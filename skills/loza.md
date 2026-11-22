@@ -204,10 +204,10 @@ LQL is the high-level query language compiled for supported Collector targets. S
 
 ```lql
 from events
-where service = "checkout" and level = "error"
-summarize count() by event
-sort count desc
-limit 100
+| where service = "checkout" and level = "error"
+| summarize count() by event
+| sort count desc
+| limit 100
 ```
 
 Use `cargo run --bin lql` only when developing the LQL repository; release users use `loza query` or the Collector's LQL endpoint. Keep user-supplied values in typed `--param key=value` parameters where supported. Never concatenate untrusted values into raw SQL. Query only authorized collector scopes and keep limits/time windows bounded.

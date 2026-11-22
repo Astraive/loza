@@ -176,7 +176,7 @@ If the installed release advertises extra gRPC/GraphQL endpoints, enable and sec
 Example:
 
 ```bash
-loza query -q 'from events where service = "checkout" and level = "error" limit 100' --format table
+loza query -q 'from events | where service = "checkout" and level = "error" | limit 100' --format table
 loza tail --service checkout --level error
 ```
 
