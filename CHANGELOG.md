@@ -13,6 +13,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
   preserve application errors when instrumentation completion or delivery fails.
 - Collector: serialize each DLQ/quarantine JSONL record through all partial-write retries.
 - Collector: rejected queue events no longer consume a half-open circuit-breaker trial.
+- OTLP JSON decoding now ignores unknown protobuf message fields as required for
+  forward-compatible receivers, while continuing to validate known fields.
 
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed

@@ -40,7 +40,7 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 	default:
-		if err := protojson.Unmarshal(body, req); err != nil {
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(body, req); err != nil {
 			logJSON("warn", "collector_otlp_json_decode_failed", map[string]any{"error": err.Error()})
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_otlp_json", "message": "invalid OTLP JSON payload"})
 			return
