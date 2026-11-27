@@ -540,37 +540,33 @@ client, err := loza.New(loza.Config{
 if err != nil {
     panic(err)
 }
-defer client.Close(context.Background())
+defer client.Close()
 ```
 
 See [Authentication](authentication.md) for key configuration.
 
-// Configuration precedence:
-// 1. Code (NewSDK options)
-// 2. Environment variables (LOZA_*)
-// 3. Config file (./loza.yaml)
-// 4. Defaults
-```
+Configuration precedence:
+1. Code options
+2. Environment variables (`LOZA_*`)
+3. `./loza.yaml`
+4. Defaults
 
 ### Python SDK
 
 ```python
-from loza import SDK
+import loza
 
-sdk = SDK()
-
-# Or with config file:
-sdk = SDK(config_file="./loza.yaml")
+config = loza.Config.test("my-service")
+client = loza.new(config)
 ```
 
 ### Rust SDK
 
 ```rust
-use loza::SDK;
+use loza::{Config, loza};
 
-let sdk = SDK::new();
-
-// Configuration from environment/file
+let config = Config::dev("my-service");
+let logger = loza::create_loza(config);
 ```
 
 ## Environment Variables
