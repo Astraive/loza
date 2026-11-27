@@ -73,7 +73,12 @@ go build -o cortex.exe ./cmd/server
 ### Run
 
 ```bash
-./cortex.exe -c configs/loza-cortex.defaults.yaml
+./cortex.exe -config configs/loza-cortex.defaults.yaml
+```
+
+Or omit `-config` to load the built-in default configuration:
+```bash
+./cortex.exe
 ```
 
 Or with Docker:
@@ -85,7 +90,7 @@ docker compose up
 
 ### Query
 
-Reconstruct an incident:
+Reconstruct an incident and retrieve its context and similar-incident matches:
 
 ```bash
 curl -X POST http://localhost:9312/reconstruct \
@@ -97,14 +102,6 @@ Get the service graph:
 
 ```bash
 curl http://localhost:9312/graph/service/payment-service
-```
-
-Find similar incidents:
-
-```bash
-curl -X POST http://localhost:9312/signatures/search \
-  -H "Content-Type: application/json" \
-  -d '{"symptoms": ["timeout", "5xx_spike"], "services": ["payment-service"]}'
 ```
 
 Submit feedback:
