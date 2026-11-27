@@ -32,7 +32,6 @@ func main() {
 		loza.WithCollectorEndpoint("http://localhost:9308"),
 	)); err != nil {
 		fmt.Printf("configure error: %v\n", err)
-		fmt.Printf("configure default logger: %v\n", err)
 		return
 	}
 	defer loza.Shutdown(ctx)
@@ -49,37 +48,19 @@ func main() {
 	}
 	fmt.Println("Event emitted successfully")
 
-	// Custom instance
-	logger, err := loza.New(loza.ApplyConfig(loza.Config{},
+	if err := newCustomLogger(
 		loza.WithService("checkout-api"),
 		loza.WithCollectorEndpoint("http://localhost:9308"),
-	))
-	if err != nil {
-		fmt.Printf("logger creation error: %v\n", err)
+	); err != nil {
+		fmt.Printf("custom logger error: %v\n", err)
 		return
 	}
-	logger.Info("custom instance ready")
 
 	// Alias — same config, different service name
 	if err := runAuditExample(loza.Alias); err != nil {
 		fmt.Printf("audit alias error: %v\n", err)
 		return
 	}
-	if err := newCustomLogger(
-		loza.WithService("checkout-api"),
-		loza.WithCollectorEndpoint("http://localhost:9308"),
-	); err != nil {
-		fmt.Printf("%v\n", err)
-		return
-	}
-
-	// Alias — same config, different service name
-	audit, err := loza.Alias("audit-service")
-	if err != nil {
-		fmt.Printf("create audit alias: %v\n", err)
-		return
-	}
-	audit.Info("audit trail started")
 }
 
 // newCustomLogger builds a custom logger from options and logs a readiness
