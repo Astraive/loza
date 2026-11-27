@@ -7,6 +7,8 @@ from pathlib import Path
 import loza.version as version
 from loza.version import SDK_VERSION, _version_from_text
 
+from loza.version import SDK_VERSION, _version_from_text
+
 
 def _point_candidates_at(tmp_path: Path, monkeypatch) -> Path:
     """Redirect both metadata search locations to a temporary directory."""
