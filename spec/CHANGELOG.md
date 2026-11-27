@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `spec/conformance/runner.py`: timeout partial output now handles byte strings using
   the locale encoding and replacement decoding, preserving output on timed-out checks.
 
-- `spec/docker/schema-service/healthcheck.py`: default the health probe to port 8080, matching
-  the schema-service image's exposed and listening port.
+- Schema-service Docker image sets `SCHEMA_SERVICE_PORT=8080` for both the server and
+  health probe, preserving the standalone health-check default.
 
 ## [0.3.4] - 2026-08-26
 
