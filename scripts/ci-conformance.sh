@@ -10,9 +10,11 @@ echo "=== CI Conformance Workflow ==="
 echo "Repo: $REPO_ROOT"
 echo ""
 
-# Run all conformance tests
-"$REPO_ROOT/conformance/run-all.sh"
-EXIT_CODE=$?
+if "$REPO_ROOT/conformance/run-all.sh"; then
+    EXIT_CODE=0
+else
+    EXIT_CODE=$?
+fi
 
 # If in GitHub Actions, set output for artifact upload
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
