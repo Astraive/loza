@@ -530,8 +530,8 @@ def _normalize_timeout_output(output: str | bytes | None) -> str:
     if output is None:
         return ""
     if isinstance(output, bytes):
-        return output.decode(locale.getpreferredencoding(False), errors="replace")
-    return output
+        output = output.decode(locale.getpreferredencoding(False), errors="replace")
+    return output.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _run_check(
