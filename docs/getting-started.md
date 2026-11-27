@@ -143,11 +143,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loza::Config::dev("my-service").with_collector_endpoint("http://localhost:9308"),
     )?;
 
-    let mut ctx = loza::start_event(loza::Params::new("order.created"));
-    loza::enrich(&mut ctx, loza::String("order_id", "ORD-12345"));
-    loza::enrich(&mut ctx, loza::String("customer_id", "CUST-789"));
-    loza::enrich(&mut ctx, loza::Int("total_cents", 5999));
-    loza::finish(&mut ctx, "success");
+    let mut ctx = loza::start_event(None, loza::Params::new("order.created"));
+    loza::enrich(
+        &mut ctx,
+        [
+            loza::String("order_id", "ORD-12345"),
+            loza::String("customer_id", "CUST-789"),
+            loza::Int("total_cents", 5999),
+        ],
+    );
+    loza::finish(&mut ctx);
     loza::emit(&mut ctx)?;
     loza::shutdown();
     Ok(())
@@ -209,7 +214,7 @@ Create isolated logger instances for different services or contexts:
 ### Go
 ```go
 logger, _ := loza.New(loza.Config{Service: "checkout-api", CollectorURL: "http://localhost:9308"})
-logger.Info(ctx, "payment processed")
+logger.Info("payment processed")
 ```
 
 ### Python
@@ -238,7 +243,7 @@ Create a same-config variant that preserves `service` and emits `loza.alias` met
 ### Go
 ```go
 audit, _ := loza.Alias("audit-service")
-audit.Info(ctx, "permission changed")
+audit.Info("permission changed")
 ```
 
 ### Python
