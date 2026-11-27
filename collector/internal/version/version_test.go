@@ -85,8 +85,7 @@ func TestVersionFromFilesSkipsFilesWithoutTopLevelVersion(t *testing.T) {
 func TestVersionFromFilesFallsBackWhenOnlyNestedVersion(t *testing.T) {
 	t.Parallel()
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "loza.yaml")
+	path := filepath.Join(t.TempDir(), "nested.yaml")
 	if err := os.WriteFile(path, []byte("component:\n  version: 9.9.9\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
