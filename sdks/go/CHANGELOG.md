@@ -15,6 +15,7 @@ All notable changes to the LOZA Go SDK are documented in this file.
 - `Event.Set` now replaces all duplicate ordinary attrs for a key, keeping
   direct reads and serialized event values consistent.
 
+- Reserve level zero for omitted severity so Debug and DebugContext retain debug level.
 
 ### Changed
 

@@ -6,7 +6,9 @@ import "strings"
 type Level uint8
 
 const (
-	LevelDebug Level = iota
+	// LevelUnspecified is the zero value for an omitted event severity.
+	LevelUnspecified Level = iota
+	LevelDebug
 	LevelInfo
 	LevelNotice
 	LevelWarn
@@ -19,7 +21,7 @@ func (l Level) String() string {
 	switch l {
 	case LevelDebug:
 		return "debug"
-	case LevelInfo:
+	case LevelUnspecified, LevelInfo:
 		return "info"
 	case LevelNotice:
 		return "notice"

@@ -25,7 +25,7 @@ type BatchSinkWriter interface {
 type PipelineItem struct {
 	Encoded []byte
 	Event   *Event
-	Level   int // 0=debug, 1=info, 2=warn, 3=error — used by drop policies
+	Level   int // numeric value of a core severity level; used by drop policies
 	IsError bool
 	// Ctx is the caller context captured at emit time. It is propagated to the
 	// sink write so caller cancellation reaches the async write path. A nil Ctx
@@ -191,7 +191,7 @@ func (p *Pipeline) Enqueue(item PipelineItem) (bool, error) {
 		}
 
 	case DropDebug:
-		if item.Level == 0 { // debug
+		if item.Level == int(LevelDebug) { // debug
 			select {
 			case p.queue <- item:
 				enqueued = true

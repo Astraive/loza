@@ -41,7 +41,7 @@ func buildEvent(params Params, cfg *Config) *Event {
 
 	// Classification
 	ev.Level = params.Level
-	if ev.Level == 0 {
+	if ev.Level == LevelUnspecified {
 		ev.Level = LevelInfo
 	}
 	ev.Event = firstNonEmpty(params.Event, params.Name)
