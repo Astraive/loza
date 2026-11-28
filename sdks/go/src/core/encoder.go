@@ -276,10 +276,9 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 	return dst, nil
 }
 
+// appendMapField preserves empty maps because they may be intentional attribute
+// values. Optional top-level groups are filtered at their call sites.
 func (e *JSONEventEncoder) appendMapField(w *jsonenc.Writer, key string, value map[string]any) {
-	if len(value) == 0 {
-		return
-	}
 	w.AppendKey(key)
 	w.BeginObject()
 	for k, v := range value {
@@ -303,6 +302,10 @@ func (e *JSONEventEncoder) appendValueField(w *jsonenc.Writer, key string, val a
 	case bool:
 		w.AppendBoolField(key, v)
 	case map[string]any:
+		if v == nil {
+			w.AppendNullField(key)
+			return
+		}
 		e.appendMapField(w, key, v)
 	case nil:
 		w.AppendNullField(key)

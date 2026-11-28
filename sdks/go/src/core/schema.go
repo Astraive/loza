@@ -733,7 +733,7 @@ func lookupPath(root map[string]any, path string) (any, bool) {
 }
 
 func cloneAnyMap(in map[string]any) map[string]any {
-	if len(in) == 0 {
+	if in == nil {
 		return nil
 	}
 	out := make(map[string]any, len(in))
