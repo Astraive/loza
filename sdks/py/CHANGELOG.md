@@ -9,8 +9,8 @@
 - Corrected the ASGI, FastAPI, Flask, and Starlette middleware examples, as
   well as the Flask example in the instrumentation guide, to use the exported
   `Middleware` class.
-- Preserve process, group, and timer start attributes in emitted entries;
-  finish/stop attributes override matching start keys.
+- Preserve process, group, and timer start attributes and apply
+  sensitive/hash/drop policies; finish/stop attributes override matching keys.
 
 ### Security
 
