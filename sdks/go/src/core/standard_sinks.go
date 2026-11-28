@@ -824,12 +824,14 @@ func (s *httpBatchSink) Name() string { return "httpbatch" }
 // enforceBufferLimitLocked drops the oldest buffered events until the buffer
 // fits MaxBufferSize. The caller must hold s.mu. It returns the number dropped.
 func (s *httpBatchSink) enforceBufferLimitLocked() int {
-	dropped := 0
-	for len(s.buf) > s.cfg.MaxBufferSize {
-		s.buf[0] = nil // release the retained bytes for GC
-		s.buf = s.buf[1:]
-		dropped++
+	dropped := len(s.buf) - s.cfg.MaxBufferSize
+	if dropped <= 0 {
+		return 0
 	}
+	for i := 0; i < dropped; i++ {
+		s.buf[i] = nil // release the retained bytes for GC
+	}
+	s.buf = s.buf[dropped:]
 	s.droppedCount += int64(dropped)
 	return dropped
 }
@@ -877,23 +879,41 @@ func (s *httpBatchSink) WriteBatch(ctx context.Context, encoded [][]byte, _ []*E
 	if len(encoded) == 0 {
 		return nil
 	}
-	// Route the batch through the buffered flush path so it can never overtake
-	// events retained in s.buf after a failed flush. Appending each item keeps
-	// the byte-for-byte concatenation of bytes.Join(encoded, nil) while
-	// preserving the order of any older, already-retained events.
+	// Keep older buffered events first, but cap retained events by dropping
+	// from the oldest end before copying the incoming batch into the buffer.
 	s.mu.Lock()
+	dropped := len(s.buf) + len(encoded) - s.cfg.MaxBufferSize
+	if dropped < 0 {
+		dropped = 0
+	}
+	dropFromBuffer := dropped
+	if dropFromBuffer > len(s.buf) {
+		dropFromBuffer = len(s.buf)
+	}
+	for i := 0; i < dropFromBuffer; i++ {
+		s.buf[i] = nil
+	}
+	s.buf = s.buf[dropFromBuffer:]
+	encoded = encoded[dropped-dropFromBuffer:]
 	for _, e := range encoded {
 		cp := make([]byte, len(e))
 		copy(cp, e)
 		s.buf = append(s.buf, cp)
 	}
+	s.droppedCount += int64(dropped)
 	s.mu.Unlock()
+	s.notifyDrops("buffer_overflow_drop_oldest", dropped)
 	return s.Flush(ctx)
 }
 
 func (s *httpBatchSink) Flush(ctx context.Context) error {
 	s.flushMu.Lock()
-	defer s.flushMu.Unlock()
+	flushLocked := true
+	defer func() {
+		if flushLocked {
+			s.flushMu.Unlock()
+		}
+	}()
 
 	s.mu.Lock()
 	if len(s.buf) == 0 {
@@ -912,6 +932,8 @@ func (s *httpBatchSink) Flush(ctx context.Context) error {
 		s.buf = batch
 		dropped := s.enforceBufferLimitLocked()
 		s.mu.Unlock()
+		flushLocked = false
+		s.flushMu.Unlock()
 		s.notifyDrops("buffer_overflow_drop_oldest", dropped)
 		return err
 	}
