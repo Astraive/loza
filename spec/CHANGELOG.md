@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Schema-service image now exposes and starts on port 9315, matching its
+  health-check default.
 
 - `spec/services/dedupe_store.py`: a configured but unreachable Redis backend no longer
   silently downgrades to per-process local dedupe. `build_store()` now fails closed with
