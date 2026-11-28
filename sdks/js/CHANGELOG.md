@@ -8,6 +8,7 @@ All notable changes to this project are documented in this file.
 
 - `Event.clone()` now recursively copies nested plain-object and array
   attributes; non-plain values remain shared by reference.
+- Koa middleware now preserves downstream errors after finishing telemetry.
 
 ## [0.3.4] - 2026-08-26
 
