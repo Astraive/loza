@@ -434,7 +434,7 @@ def _typed_starter_params(params: Params, kind: str, event: str) -> Params:
     # "event" is Params' generic default, not an explicit typed-starter override.
     return replace(
         params,
-        kind=kind if params.kind == "event" else params.kind,
+        kind=kind if not params.kind or params.kind == "event" else params.kind,
         event=params.event or event,
     )
 

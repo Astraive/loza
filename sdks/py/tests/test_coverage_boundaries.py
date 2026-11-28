@@ -649,9 +649,14 @@ def test_root_facade_and_lifecycle_surface() -> None:
         assert event["kind"] == kind
         override = starter(loza.Params(event="override.event", kind="custom"))
         assert override.params.kind == "custom"
+        empty_kind = starter(loza.Params(event="empty.kind", kind=""))
+        loza.finish(empty_kind, "success")
+        assert json.loads(loza.emit(empty_kind))["kind"] == kind
         default_ctx = starter(loza.Params())
         loza.finish(default_ctx, "success")
-        assert json.loads(loza.emit(default_ctx))["kind"] == kind
+        default_event = json.loads(loza.emit(default_ctx))
+        assert default_event["event"] == event_name
+        assert default_event["kind"] == kind
     loza.enrich(parent, loza.String("a", 1))
     loza.append(parent, b=2)
     loza.set(parent, c=3)
