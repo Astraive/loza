@@ -29,6 +29,8 @@
   objects, as well as mapping- and string-based levels.
 
 
+
+- Corrected the custom schema example to read the timestamp and request ID from `EventView.to_dict()`, which returns the canonical event fields.
 ### Security
 
 - `email_hash` and `ip_hash` now pseudonymize with keyed HMAC-SHA256 instead of
