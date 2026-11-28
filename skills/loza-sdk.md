@@ -27,6 +27,11 @@ Start exactly one canonical event at the request/job/queue/CLI boundary. Lower-l
 ## Go request pattern
 
 ```go
+import (
+    "errors"
+    loza "github.com/astraive/loza/sdks/go"
+)
+
 ctx := loza.StartHTTPEventFromRequest(r, loza.Params{
     Event: "checkout.request",
 })
@@ -37,11 +42,17 @@ loza.Enrich(ctx,
 )
 
 if err := handleCheckout(ctx); err != nil {
-    loza.FinishError(ctx, err)
+    finishErr := loza.FinishError(ctx, err)
+    emitErr := loza.Emit(ctx)
+    if finishErr != nil || emitErr != nil {
+        return errors.Join(err, finishErr, emitErr)
+    }
     return err
 }
-loza.Finish(ctx, "success")
-return nil
+if err := loza.Finish(ctx, "success"); err != nil {
+    return err
+}
+return loza.Emit(ctx)
 ```
 
 `StartHTTPEventFromRequest` takes the `*http.Request` first and derives its context. Verify the exact `Params` fields and return behavior against the installed Go SDK release.
