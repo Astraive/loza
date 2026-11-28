@@ -11,6 +11,7 @@ All notable changes to this project are documented in this file.
   and dropped-attribute counts in deterministic event IDs.
 - Preserve caller values and deadlines in NATS handler contexts, and cancel subscriptions when the caller context ends.
 - Align the bundled collector LQL compiler expectation with the Docker-selected release and test the version contract.
+- Match the browser-contract WebSocket history fixture to its environment filter and bound its initial history read.
 - Correct Collector sink reference examples to use strict fanout output configuration.
 - Preserve earlier NDJSON records when scanner buffers are reused.
 - Convert gRPC event level and outcome enums to canonical lowercase JSON values.
