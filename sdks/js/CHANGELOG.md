@@ -13,6 +13,11 @@ All notable changes to this project are documented in this file.
   canonical `processes` field.
 - Correct the JavaScript README examples to import configuration factories and
   attribute constructors separately from the `loza` logger instance.
+- Unify the facade and `Default()` on one stable global logger.
+
+### Changed
+
+- `reset()` is asynchronous and drains/closes the previous sink before resolving.
 
 ## [0.3.4] - 2026-08-26
 

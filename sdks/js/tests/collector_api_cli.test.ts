@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import * as loza from '../src/index.ts';
 
-afterEach(() => {
-  loza.reset();
+afterEach(async () => {
+  await loza.reset();
 });
 
 it('covers collector and cortex client families', async () => {

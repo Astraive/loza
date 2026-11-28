@@ -112,7 +112,7 @@ describe('Logger boundaries', () => {
   });
 
   it('covers request extraction and static/global helper paths', async () => {
-    reset();
+    await reset();
     const sink = new MemorySink();
     const logger = new Logger({ service: 'svc', sink });
     const requestEvent = fromRequest({
@@ -134,8 +134,17 @@ describe('Logger boundaries', () => {
     assert.ok(New({ service: 'new' }) instanceof Logger);
     assert.ok(TryNew({ service: 'try' }) instanceof Logger);
     configure(logger.getConfig());
-    assert.ok(Default() instanceof Logger);
-    reset();
+    const defaultLogger = Default();
+    assert.ok(defaultLogger instanceof Logger);
+    const currentConfig = defaultLogger.getConfig();
+    assert.throws(() => configure({
+      ...currentConfig,
+      collectorUrl: 'http://collector',
+      apiKey: 'secret',
+    }), /credentials require HTTPS/);
+    assert.equal(Default(), defaultLogger);
+    assert.equal(defaultLogger.getConfig().service, currentConfig.service);
+    await reset();
   });
 
   it('marks sink delivery failures and handles sampler drops and no sinks', async () => {

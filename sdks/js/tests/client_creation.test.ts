@@ -2,8 +2,8 @@ import { afterEach, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import * as loza from '../src/index.ts';
 
-afterEach(() => {
-  loza.reset();
+afterEach(async () => {
+  await loza.reset();
 });
 
 it('covers client creation, configuration, and aliasing', async () => {

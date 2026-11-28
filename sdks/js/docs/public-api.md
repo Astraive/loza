@@ -50,9 +50,9 @@ import { lozaMiddleware } from '@astraive/loza/middleware/express';
 
 | Function | Description |
 |----------|-------------|
-| `configure(config)` | Set the global default logger. |
-| `getDefault()` | Get the global default logger. |
-| `reset()` | Reset the global default logger. |
+| `configure(config)` | Configure the shared global default logger. |
+| `Default()` / `defaultLogger()` | Get the shared global default logger instance. |
+| `reset()` | `Promise<void>`; restore defaults after draining and closing the previous sink. |
 | `dev(service)` | Dev-mode config preset. |
 | `production(service)` | Production config preset. |
 | `test(service)` | Test config preset. |

@@ -2,8 +2,8 @@ import { afterEach, it } from 'node:test';
 import assert from 'node:assert/strict';
 import * as loza from '../src/index.ts';
 
-afterEach(() => {
-  loza.reset();
+afterEach(async () => {
+  await loza.reset();
 });
 
 it('covers typed attribute helpers', () => {
