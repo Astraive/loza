@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 ### Fixed
 - Documentation: correct the pipe separators in Collector and main-guide LQL examples.
 
+- Go request examples now call `Emit` after successful and failed completion and
+  preserve application errors when instrumentation completion or delivery fails.
+
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
   `Step` calls instead of `0`.

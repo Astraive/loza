@@ -116,6 +116,12 @@ Package: `github.com/astraive/loza/sdks/go`. Public factories/configuration incl
 Typical use:
 
 ```go
+import (
+    "context"
+    "errors"
+    loza "github.com/astraive/loza/sdks/go"
+)
+
 cfg := loza.Production().WithService("checkout").WithCollectorEndpoint("http://127.0.0.1:9308")
 if err := loza.Configure(cfg); err != nil { panic(err) }
 defer loza.Shutdown(context.Background())
@@ -123,10 +129,19 @@ defer loza.Shutdown(context.Background())
 ctx := loza.StartHTTPEvent(context.Background(), loza.Params{Event: "checkout.request"})
 loza.Enrich(ctx, loza.String("order_id", orderID))
 if err := doCheckout(ctx); err != nil {
-    loza.FinishError(ctx, err)
+    finishErr := loza.FinishError(ctx, err)
+    emitErr := loza.Emit(ctx)
+    if finishErr != nil || emitErr != nil {
+        return errors.Join(err, finishErr, emitErr)
+    }
     return err
 }
-loza.Finish(ctx, "success")
+if err := loza.Finish(ctx, "success"); err != nil {
+    return err
+}
+if err := loza.Emit(ctx); err != nil {
+    return err
+}
 ```
 
 Use the SDK's typed attribute helpers rather than constructing untyped maps when possible. Use `loza.TestLogger`, `loza.Capture`, and `MemorySink` only in application tests.
