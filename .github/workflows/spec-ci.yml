@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - "spec/**"
+      - "sdks/js/**"
       - ".github/workflows/spec-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "spec/**"
       - ".github/workflows/spec-ci.yml"
+      - "sdks/js/**"
 
 permissions:
   contents: read
