@@ -40,13 +40,85 @@ func testLQLBinary(t *testing.T) string {
 	return ""
 }
 
-func testLQLConfig(binary string) collectorConfig {
+func shippedCollectorDefaults(t *testing.T) fileConfig {
+	t.Helper()
+	path, err := filepath.Abs(filepath.Join("..", "..", "loza-collector.defaults.yaml"))
+	if err != nil {
+		t.Fatalf("resolve shipped collector defaults: %v", err)
+	}
+	t.Setenv("LOZA_COLLECTOR_DEFAULTS", path)
+	defaults, err := defaultFileConfig()
+	if err != nil {
+		t.Fatalf("load shipped collector defaults: %v", err)
+	}
+	return defaults
+}
+
+func testLQLConfig(t *testing.T, binary string) collectorConfig {
+	t.Helper()
+	defaults := shippedCollectorDefaults(t)
+	t.Setenv(lqlMockCompilerVersionEnv, defaults.LQL.ExpectedCompilerVersion)
 	return collectorConfig{
-		lqlBinary: binary, lqlExpectedProtocol: 1, lqlExpectedCompiler: "0.5.1",
-		lqlExpectedLanguage: "0.1", lqlStartupTimeout: 5e9, lqlCompileTimeout: 5e9,
-		lqlMaxConcurrent: 1,
+		lqlBinary:               binary,
+		lqlExpectedProtocol:     defaults.LQL.ExpectedProtocolVersion,
+		lqlExpectedCompiler:     defaults.LQL.ExpectedCompilerVersion,
+		lqlExpectedLanguage:     defaults.LQL.ExpectedLanguageVersion,
+		lqlStartupTimeout:       defaults.LQL.StartupTimeout,
+		lqlCompileTimeout:       defaults.LQL.CompileTimeout,
+		lqlMaxConcurrent:        defaults.LQL.MaxConcurrentRequests,
 	}
 }
+
+func TestBundledLQLCompilerVersionMatchesDockerfileDefault(t *testing.T) {
+	defaults := shippedCollectorDefaults(t)
+	dockerfile, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read collector Dockerfile: %v", err)
+	}
+	const prefix = "ARG LQL_VERSION="
+	dockerVersion := ""
+	for _, line := range strings.Split(string(dockerfile), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, prefix) {
+			dockerVersion = strings.TrimSpace(strings.TrimPrefix(line, prefix))
+			break
+		}
+	}
+	if dockerVersion == "" {
+		t.Fatal("collector Dockerfile does not declare a default LQL version")
+	}
+	if got := defaults.LQL.ExpectedCompilerVersion; got != dockerVersion {
+		t.Fatalf("bundled defaults expect LQL %q, Dockerfile selects %q", got, dockerVersion)
+	}
+}
+
+func TestLQLStdioCompilerAcceptsBundledDefaults(t *testing.T) {
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+	if err != nil {
+		t.Fatalf("constructor rejected the shipped LQL defaults: %v", err)
+	}
+	defer compiler.Close(context.Background())
+}
+
+func TestLQLStdioCompilerRejectsMismatchedExpectedCompiler(t *testing.T) {
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlExpectedCompiler += "-mismatch"
+	_, err = newLQLStdioCompiler(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "version mismatch") {
+		t.Fatalf("expected mismatched compiler version to be rejected, got %v", err)
+	}
+}
+
 
 func TestLQLStdioCompilerRejectsConcurrentRequests(t *testing.T) {
 	_, err := newLQLStdioCompiler(context.Background(), collectorConfig{
@@ -85,7 +157,7 @@ func TestNoDeadEscapeLQLStringHelper(t *testing.T) {
 }
 
 func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
-	cfg := testLQLConfig(testLQLBinary(t))
+	cfg := testLQLConfig(t, testLQLBinary(t))
 	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -131,7 +203,7 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 }
 
 func TestLQLStdioCompilerRestartsAfterProcessLoss(t *testing.T) {
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(testLQLBinary(t)))
+	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, testLQLBinary(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +232,7 @@ func TestLQLStdioCompilerRestartsAfterProcessLoss(t *testing.T) {
 
 func TestLQLStdioCompilerBacksOffFailedRestarts(t *testing.T) {
 	binary := testLQLBinary(t)
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(binary))
+	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +429,7 @@ func TestLQLRequestLockedRejectsMismatchedReply(t *testing.T) {
 }
 
 const lqlMockServerEnv = "LOZA_LQL_MOCK_STDIO"
+const lqlMockCompilerVersionEnv = "LOZA_LQL_MOCK_COMPILER_VERSION"
 
 // init turns the test binary into a minimal LQL stdio subprocess when it is
 // re-executed with lqlMockServerEnv set. It speaks just enough of the protocol
@@ -388,7 +461,7 @@ func runLQLMockStdioServer() {
 		switch req.Method {
 		case "handshake":
 			result = map[string]any{
-				"compiler_version": "0.5.1",
+				"compiler_version": os.Getenv(lqlMockCompilerVersionEnv),
 				"language_version": "0.1",
 				"protocol_version": 1,
 			}
@@ -422,7 +495,7 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(binary))
+	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
 	if err != nil {
 		t.Fatal(err)
 	}
