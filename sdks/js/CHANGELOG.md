@@ -11,6 +11,8 @@ All notable changes to this project are documented in this file.
 - Koa middleware now preserves downstream errors after finishing telemetry.
 - Correct the instrumentation guide's process-timing assertions to use the
   canonical `processes` field.
+- Correct the JavaScript README examples to import configuration factories and
+  attribute constructors separately from the `loza` logger instance.
 
 ## [0.3.4] - 2026-08-26
 
