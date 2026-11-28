@@ -6,6 +6,8 @@
 
 - Cortex health and readiness probes now return `False` for valid non-object
   JSON response bodies.
+- Corrected the ASGI, FastAPI, Flask, and Starlette middleware examples to use
+  the exported `Middleware` class.
 
 ### Security
 
