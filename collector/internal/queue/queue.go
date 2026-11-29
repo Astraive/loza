@@ -77,9 +77,8 @@ type State struct {
 type Queue struct {
 	cfg    QueueConfig
 	events []Event
-	// queueBytes is the cumulative payload size of the buffered events in
-	// q.events. It is guarded by mu and kept in sync with q.events so that
-	// MaxSizeBytes backpressure can be enforced alongside MaxEvents.
+	// queueBytes accounts for buffered and in-flight accepted payloads. It is
+	// guarded by mu and enforces MaxSizeBytes until delivery or permanent drop.
 	queueBytes int64
 	// oldestEventAt is the enqueue time of the oldest buffered event; it
 	// drives the partial-batch flush deadline. Guarded by mu.
@@ -425,12 +424,9 @@ func (q *Queue) doFlush() error {
 		return nil
 	}
 	q.events = deferred
-	// Only the ready events leave the queue; deferred events remain buffered,
-	// so subtract just the bytes of the events taken into this batch to keep
-	// queueBytes in sync with q.events for MaxSizeBytes backpressure.
-	for _, e := range events {
-		q.queueBytes -= int64(len(e.Payload))
-	}
+
+	// Detached events remain accounted for while delivery is in flight, so
+	// concurrent enqueues cannot consume capacity reserved for a possible retry.
 	if len(q.events) > 0 {
 		// Deferred events remain; restart their batch-timeout clock.
 		q.oldestEventAt = time.Now()
@@ -458,7 +454,7 @@ func (q *Queue) doFlush() error {
 		q.recordSuccess()
 	}
 
-	// Collect retry events under stateMu, then re-acquire q.mu to append.
+	// Collect retry events and release the in-flight/state bookkeeping.
 	var retryEvents []Event
 
 	q.inflightMu.Lock()
@@ -498,20 +494,26 @@ func (q *Queue) doFlush() error {
 	q.stateMu.Unlock()
 	q.inflightMu.Unlock()
 
-	// Re-queue retry events under q.mu (the lock that protects q.events),
-	// then arrange a wake-up for the earliest pending retry deadline instead
-	// of retrying immediately.
+	// Release bytes for delivered or permanently failed events, and requeue
+	// retry events without changing their existing reservation.
+	q.mu.Lock()
+	retryBytes := int64(0)
+	for _, e := range retryEvents {
+		retryBytes += int64(len(e.Payload))
+	}
+	for _, e := range events {
+		q.queueBytes -= int64(len(e.Payload))
+	}
+	q.queueBytes += retryBytes
 	if len(retryEvents) > 0 {
-		q.mu.Lock()
 		if len(q.events) == 0 {
 			q.oldestEventAt = time.Now()
 		}
 		q.events = append(q.events, retryEvents...)
-		for _, e := range retryEvents {
-			q.queueBytes += int64(len(e.Payload))
-		}
-		earliest := q.earliestRetry()
-		q.mu.Unlock()
+	}
+	earliest := q.earliestRetry()
+	q.mu.Unlock()
+	if len(retryEvents) > 0 {
 		if !earliest.IsZero() {
 			time.AfterFunc(time.Until(earliest), q.notifyFlush)
 		}
