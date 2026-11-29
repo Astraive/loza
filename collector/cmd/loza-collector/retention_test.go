@@ -232,3 +232,43 @@ func TestDeleteBySizeOverLimit(t *testing.T) {
 		t.Fatalf("remaining rows = %v, want [evt-middle evt-new]", remaining)
 	}
 }
+
+// TestDeleteBySizeUsesMinimalOldestPrefixForUnevenPayloads keeps the two newer
+// rows when the oldest row alone removes more than the excess byte count.
+func TestDeleteBySizeUsesMinimalOldestPrefixForUnevenPayloads(t *testing.T) {
+	db := openRetentionTestDB(t, `CREATE TABLE events (event_id VARCHAR, timestamp TIMESTAMP, raw TEXT)`,
+		`INSERT INTO events VALUES
+			('evt-old', TIMESTAMP '2024-01-01 00:00:00', '0123456789'),
+			('evt-middle', TIMESTAMP '2024-01-02 00:00:00', 'ab'),
+			('evt-new', TIMESTAMP '2024-01-03 00:00:00', 'cd')`)
+
+	state := &collectorState{
+		cfg: collectorConfig{
+			duckDBTable:      "events",
+			retentionMaxSize: 12,
+		},
+	}
+	if err := state.deleteBySize(context.Background(), db); err != nil {
+		t.Fatalf("deleteBySize over limit returned error: %v", err)
+	}
+
+	var remaining []string
+	rows, err := db.Query(`SELECT event_id FROM events ORDER BY timestamp`)
+	if err != nil {
+		t.Fatalf("query remaining rows: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID string
+		if err := rows.Scan(&eventID); err != nil {
+			t.Fatalf("scan remaining row: %v", err)
+		}
+		remaining = append(remaining, eventID)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate remaining rows: %v", err)
+	}
+	if len(remaining) != 2 || remaining[0] != "evt-middle" || remaining[1] != "evt-new" {
+		t.Fatalf("remaining rows = %v, want [evt-middle evt-new]", remaining)
+	}
+}
