@@ -3,6 +3,7 @@ package processing
 import (
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -76,6 +77,33 @@ func TestWriteQuarantinePartialWriteDoesNotDuplicate(t *testing.T) {
 		t.Fatalf("retry wrote %d bytes, want only the %d-byte unwritten suffix", f.writeLens[1], want)
 	}
 	assertSingleValidRecord(t, f.data, raw)
+}
+
+func TestRewriteDLQReportsFailedReopen(t *testing.T) {
+	dlqPath := filepath.Join(t.TempDir(), "missing", "dlq.ndjson")
+	f := &partialWriteFile{}
+	var failCount int64
+	p := &Processor{
+		cfg: Config{
+			DLQEnabled: true,
+			DLQPath:    dlqPath,
+			OnDLQWriteFail: func(n int64) {
+				failCount += n
+			},
+		},
+		dlqFile: f,
+	}
+
+	if err := p.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected the post-rewrite open to fail")
+	}
+	p.writeDLQ([]byte(`{"event":"after-reopen-failure"}`), errors.New("delivery failed"))
+	if failCount != 1 {
+		t.Fatalf("DLQ write failure callbacks = %d, want 1", failCount)
+	}
+	if len(f.writeLens) != 0 {
+		t.Fatalf("write reached the detached old descriptor after reopen failure: %v", f.writeLens)
+	}
 }
 
 func assertSingleValidRecord(t *testing.T, got []byte, raw []byte) {

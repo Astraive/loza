@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Coordinate administrative DLQ replacement with Processor appends and reopen the active writer.
 
 - Correct Collector sink reference examples to use strict fanout output configuration.
 - Preserve earlier NDJSON records when scanner buffers are reused.
