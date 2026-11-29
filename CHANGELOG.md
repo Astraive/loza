@@ -75,6 +75,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 - Docker Compose examples now build the collector from the repository root and
   use the binary installed on `PATH`.
+- Echo middleware reports emit failures before re-panicking when recovery is disabled.
 
 ### Changed
 
