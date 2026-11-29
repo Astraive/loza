@@ -694,6 +694,28 @@ func TestHandleOTLPLogsIgnoresUnknownFields(t *testing.T) {
 	}
 }
 
+func TestHandleOTLPLogsRejectsUnknownSeverityEnumName(t *testing.T) {
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:         testCollectorConfig(),
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+
+	body := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"logRecords":[{"severityNumber":"SEVERITY_NUMBER_FUTURE","body":{"stringValue":"checkout.completed"}}]}]}],"futureField":1}`
+	req := httptest.NewRequest(http.MethodPost, "/otlp/logs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	state.handleOTLPLogs(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for an unknown enum name in a known field, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(sink.events) != 0 {
+		t.Fatalf("expected no converted events, got %d", len(sink.events))
+	}
+}
+
 func TestHandleOTLPLogsProtobuf(t *testing.T) {
 	sink := &fakeSink{}
 	state := &collectorState{
