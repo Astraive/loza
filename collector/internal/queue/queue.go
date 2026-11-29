@@ -707,6 +707,14 @@ func (q *Queue) Close() error {
 			return
 		}
 
+		q.mu.Lock()
+		pendingEvents, pendingBytes := len(q.events), q.queueBytes
+		q.mu.Unlock()
+		if pendingEvents > 0 {
+			q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
+			return
+		}
+
 		q.closeErr = q.cfg.Sink.Close(ctx)
 	})
 	return q.closeErr

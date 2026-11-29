@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file.
 - Keep Redis worker messages pending until commit, renew each active claim,
   process one entry at a time, and recover abandoned entries after 30s idle.
 - Negotiate response compression using quality values and avoid explicitly rejected encodings.
+- Report incomplete queue drains on Close and leave the sink open when retries remain (#1868).
 
 ## [0.3.4] - 2026-08-26
 

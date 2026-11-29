@@ -678,6 +678,60 @@ func (*stubSink) WriteBatch(context.Context, [][]byte) error       { return nil 
 func (*stubSink) Flush(context.Context) error                      { return nil }
 func (s *stubSink) Close(context.Context) error                    { return s.closeErr }
 
+type failingCloseSink struct {
+	writeErr   error
+	closeCalls int
+}
+
+func (*failingCloseSink) WriteEvent(context.Context, []byte, []byte) error { return nil }
+func (s *failingCloseSink) WriteBatch(context.Context, [][]byte) error     { return s.writeErr }
+func (*failingCloseSink) Flush(context.Context) error                      { return nil }
+func (s *failingCloseSink) Close(context.Context) error {
+	s.closeCalls++
+	return nil
+}
+
+func TestQueueCloseReportsDeferredRetry(t *testing.T) {
+	sink := &failingCloseSink{writeErr: errors.New("write failed")}
+	event := Event{ID: "evt-1", Payload: []byte("payload")}
+	q := &Queue{
+		cfg: QueueConfig{
+			Sink:                sink,
+			RetryEnabled:        true,
+			RetryMaxAttempts:    3,
+			RetryInitialBackoff: time.Hour,
+			RetryMaxBackoff:     time.Hour,
+		},
+		events:     []Event{event},
+		queueBytes: int64(len(event.Payload)),
+		inflight:   map[string]Event{event.ID: event},
+		state:      State{InFlight: 1},
+		stopCh:     make(chan struct{}),
+		rng:        rand.New(rand.NewSource(1)),
+	}
+	q.cond = sync.NewCond(&q.mu)
+
+	if err := q.doFlush(); err == nil {
+		t.Fatal("expected initial write failure")
+	}
+	err := q.Close()
+	if err == nil || !strings.Contains(err.Error(), "incomplete queue close: 1 pending events (7 bytes)") {
+		t.Fatalf("Close() error = %v, want incomplete-drain error", err)
+	}
+	q.mu.Lock()
+	pending, pendingBytes := len(q.events), q.queueBytes
+	q.mu.Unlock()
+	if pending != 1 || pendingBytes != 7 {
+		t.Fatalf("pending queue = %d events / %d bytes, want 1 / 7", pending, pendingBytes)
+	}
+	if got := q.State().InFlight; got != 1 {
+		t.Fatalf("InFlight = %d, want 1", got)
+	}
+	if sink.closeCalls != 0 {
+		t.Fatalf("sink.Close called %d times, want 0", sink.closeCalls)
+	}
+}
+
 func newQueueWithSink(t *testing.T, sink Sink) *Queue {
 	t.Helper()
 	q, err := NewQueue(QueueConfig{Directory: t.TempDir(), Sink: sink})
