@@ -728,6 +728,45 @@ func TestCircuitBreakerHalfOpenEndToEnd(t *testing.T) {
 	}
 }
 
+func newHalfOpenAdmissionQueue(t *testing.T) *Queue {
+	t.Helper()
+	q, _ := newTestQueue(t, QueueConfig{
+		MaxSizeBytes:            4,
+		BatchSize:               100,
+		BatchTimeout:            time.Hour,
+		FlushInterval:           time.Hour,
+		CircuitBreakerThreshold: 1,
+		CircuitBreakerTimeout:   time.Hour,
+		CircuitBreakerHalfOpen:  true,
+	})
+	q.recordFailure()
+	q.circuitMu.Lock()
+	q.circuitOpenTime = time.Now().Add(-2 * q.cfg.CircuitBreakerTimeout)
+	q.circuitMu.Unlock()
+	return q
+}
+
+func TestRejectedHalfOpenEnqueueReleasesTrial(t *testing.T) {
+	q := newHalfOpenAdmissionQueue(t)
+	if err := q.Enqueue(context.Background(), Event{Payload: []byte("12345")}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("oversized enqueue error = %v, want ErrQueueFull", err)
+	}
+	if err := q.Enqueue(context.Background(), Event{Payload: []byte("a")}); err != nil {
+		t.Fatalf("valid enqueue after capacity rejection = %v, want the half-open trial", err)
+	}
+}
+
+func TestRejectedHalfOpenBatchReleasesTrial(t *testing.T) {
+	q := newHalfOpenAdmissionQueue(t)
+	errs := q.EnqueueBatch(context.Background(), []Event{{Payload: []byte("12345")}})
+	if len(errs) != 1 || !errors.Is(errs[0], ErrQueueFull) {
+		t.Fatalf("oversized batch errors = %v, want one ErrQueueFull", errs)
+	}
+	if err := q.Enqueue(context.Background(), Event{Payload: []byte("a")}); err != nil {
+		t.Fatalf("valid enqueue after rejected batch = %v, want the half-open trial", err)
+	}
+}
+
 type stubSink struct {
 	closeErr error
 }

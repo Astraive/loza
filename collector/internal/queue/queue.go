@@ -197,6 +197,7 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 	}
 
 	if q.cfg.MaxEvents > 0 && len(q.events) >= q.cfg.MaxEvents {
+		q.releaseHalfOpenTrial()
 		q.stateMu.Lock()
 		q.state.Backpressured++
 		q.stateMu.Unlock()
@@ -205,6 +206,7 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 
 	payloadBytes := int64(len(event.Payload))
 	if q.exceedsSizeLimit(payloadBytes) {
+		q.releaseHalfOpenTrial()
 		q.stateMu.Lock()
 		q.state.Backpressured++
 		q.stateMu.Unlock()
@@ -231,11 +233,13 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 }
 
 func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
+	if len(events) == 0 {
+		return []error{}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	errors := make([]error, len(events))
-
 	if q.closed {
 		for i := range events {
 			errors[i] = ErrQueueClosed
@@ -301,10 +305,21 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 	q.state.Enqueued += int64(enqueued)
 	q.state.InFlight += int64(enqueued)
 	q.stateMu.Unlock()
+	if enqueued == 0 {
+		q.releaseHalfOpenTrial()
+	}
 
 	q.notifyFlush()
 
 	return errors
+}
+
+// releaseHalfOpenTrial returns a half-open permit when an event was rejected
+// before it could be delivered to the sink.
+func (q *Queue) releaseHalfOpenTrial() {
+	q.circuitMu.Lock()
+	q.halfOpenTrial = false
+	q.circuitMu.Unlock()
 }
 
 func (q *Queue) flushLoop() {
