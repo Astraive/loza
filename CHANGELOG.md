@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - Collector: rejected queue events no longer consume a half-open circuit-breaker trial.
 - OTLP JSON decoding now ignores unknown protobuf message fields as required for
   forward-compatible receivers, while continuing to validate known fields.
+- Go SDK: `RunEvent` preserves both application and finish errors for unwrapping when both fail.
 
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed

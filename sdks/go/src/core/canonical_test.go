@@ -225,8 +225,7 @@ func TestRunEventPropagatesFinishError(t *testing.T) {
 }
 
 // TestRunEventPreservesApplicationErrorWhenFinishFails verifies that combining
-// a Finish failure into the named return does not lose the original error from
-// fn; both remain observable to the caller.
+// a Finish failure into the named return preserves both error identities.
 func TestRunEventPreservesApplicationErrorWhenFinishFails(t *testing.T) {
 	setupRunEventLogger(t)
 
@@ -241,7 +240,11 @@ func TestRunEventPreservesApplicationErrorWhenFinishFails(t *testing.T) {
 	if !errors.Is(err, appErr) {
 		t.Fatalf("expected application error to be preserved, got %v", err)
 	}
-	if !strings.Contains(err.Error(), "finish failed") {
-		t.Fatalf("expected Finish failure to be combined into the error, got %v", err)
+	var closed *EventClosedError
+	if !errors.As(err, &closed) {
+		t.Fatalf("expected EventClosedError, got %T: %v", err, err)
+	}
+	if !strings.Contains(err.Error(), "finish failed:") {
+		t.Fatalf("expected contextual Finish failure message, got %v", err)
 	}
 }
