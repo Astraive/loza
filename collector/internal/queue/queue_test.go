@@ -691,8 +691,7 @@ func (s *failingCloseSink) Close(context.Context) error {
 	return nil
 }
 
-func TestQueueCloseReportsDeferredRetry(t *testing.T) {
-	sink := &failingCloseSink{writeErr: errors.New("write failed")}
+func newQueueWithRetryableEvent(sink *failingCloseSink) *Queue {
 	event := Event{ID: "evt-1", Payload: []byte("payload")}
 	q := &Queue{
 		cfg: QueueConfig{
@@ -710,6 +709,12 @@ func TestQueueCloseReportsDeferredRetry(t *testing.T) {
 		rng:        rand.New(rand.NewSource(1)),
 	}
 	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func TestQueueCloseReportsDeferredRetry(t *testing.T) {
+	sink := &failingCloseSink{writeErr: errors.New("write failed")}
+	q := newQueueWithRetryableEvent(sink)
 
 	if err := q.doFlush(); err == nil {
 		t.Fatal("expected initial write failure")
@@ -717,6 +722,32 @@ func TestQueueCloseReportsDeferredRetry(t *testing.T) {
 	err := q.Close()
 	if err == nil || !strings.Contains(err.Error(), "incomplete queue close: 1 pending events (7 bytes)") {
 		t.Fatalf("Close() error = %v, want incomplete-drain error", err)
+	}
+	q.mu.Lock()
+	pending, pendingBytes := len(q.events), q.queueBytes
+	q.mu.Unlock()
+	if pending != 1 || pendingBytes != 7 {
+		t.Fatalf("pending queue = %d events / %d bytes, want 1 / 7", pending, pendingBytes)
+	}
+	if got := q.State().InFlight; got != 1 {
+		t.Fatalf("InFlight = %d, want 1", got)
+	}
+	if sink.closeCalls != 0 {
+		t.Fatalf("sink.Close called %d times, want 0", sink.closeCalls)
+	}
+}
+
+func TestQueueCloseReportsFinalFlushRetry(t *testing.T) {
+	writeErr := errors.New("write failed")
+	sink := &failingCloseSink{writeErr: writeErr}
+	q := newQueueWithRetryableEvent(sink)
+
+	err := q.Close()
+	if err == nil || !strings.Contains(err.Error(), "incomplete queue close: 1 pending events (7 bytes)") {
+		t.Fatalf("Close() error = %v, want incomplete-drain error", err)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("Close() error = %v, want to preserve final write error", err)
 	}
 	q.mu.Lock()
 	pending, pendingBytes := len(q.events), q.queueBytes

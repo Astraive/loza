@@ -702,19 +702,23 @@ func (q *Queue) Close() error {
 		// Final flush of any remaining buffered events
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := q.doFlush(); err != nil {
-			q.closeErr = err
-			return
-		}
+		flushErr := q.doFlush()
 
 		q.mu.Lock()
 		pendingEvents, pendingBytes := len(q.events), q.queueBytes
 		q.mu.Unlock()
 		if pendingEvents > 0 {
-			q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
+			if flushErr != nil {
+				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes): %w", pendingEvents, pendingBytes, flushErr)
+			} else {
+				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
+			}
 			return
 		}
-
+		if flushErr != nil {
+			q.closeErr = flushErr
+			return
+		}
 		q.closeErr = q.cfg.Sink.Close(ctx)
 	})
 	return q.closeErr
