@@ -427,30 +427,52 @@ func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	id := r.PathValue("id")
-	// Serialize the whole read-modify-write so concurrent deletes cannot read
-	// stale records or clobber each other's rewritten DLQ.
+	// Keep processor selection and teardown stable for the entire replacement.
+	// The Processor coordinates its append descriptor with the complete
+	// administrative read-modify-write transaction.
+	s.processorMu.RLock()
+	defer s.processorMu.RUnlock()
 	s.dlqMu.Lock()
 	defer s.dlqMu.Unlock()
-	events, err := s.readDLQRecordsLocked()
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+
+	deleted := 0
+	var readErr error
+	rewrite := func() (bool, error) {
+		events, err := s.readDLQRecordsLocked()
+		if err != nil {
+			readErr = err
+			return false, err
+		}
+		remaining := make([]map[string]any, 0, len(events))
+		deleted = 0
+		for _, event := range events {
+			if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
+				deleted++
+				continue
+			}
+			remaining = append(remaining, event)
+		}
+		if deleted == 0 {
+			return false, nil
+		}
+		return true, s.writeDLQRecordsLocked(remaining)
+	}
+	var rewriteErr error
+	if s.processor != nil {
+		rewriteErr = s.processor.RewriteDLQ(rewrite)
+	} else {
+		_, rewriteErr = rewrite()
+	}
+	if readErr != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": readErr.Error()})
 		return
 	}
-	remaining := make([]map[string]any, 0, len(events))
-	deleted := 0
-	for _, event := range events {
-		if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
-			deleted++
-			continue
-		}
-		remaining = append(remaining, event)
+	if rewriteErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "dlq_delete_failed", "message": rewriteErr.Error()})
+		return
 	}
 	if deleted == 0 {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "dlq_event_not_found"})
-		return
-	}
-	if err := s.writeDLQRecordsLocked(remaining); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "dlq_delete_failed", "message": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
