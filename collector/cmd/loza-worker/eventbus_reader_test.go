@@ -438,3 +438,75 @@ func TestEventbusHandlerUnblocksOnCancelWhenBufferFull(t *testing.T) {
 		t.Fatal("handler did not unblock after context cancellation")
 	}
 }
+
+type observedMemoryBus struct {
+	eventbus.Bus
+	entered  chan struct{}
+	finished chan struct{}
+}
+
+func (b *observedMemoryBus) Subscribe(ctx context.Context, topic, group string, handler eventbus.Handler) error {
+	return b.Bus.Subscribe(ctx, topic, group, func(handlerCtx context.Context, msg eventbus.Message) error {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		defer func() {
+			select {
+			case b.finished <- struct{}{}:
+			default:
+			}
+		}()
+		return handler(handlerCtx, msg)
+	})
+}
+
+func TestMemoryBusReaderCloseUnblocksFullBuffer(t *testing.T) {
+	actual, err := memory.New(context.Background(), eventbus.Config{})
+	if err != nil {
+		t.Fatalf("new memory bus: %v", err)
+	}
+	bus := &observedMemoryBus{
+		Bus:      actual,
+		entered:  make(chan struct{}, 1),
+		finished: make(chan struct{}, 1),
+	}
+	reader := newEventbusQueueReader(bus, "ordinary-events", "worker")
+	reader.ch = make(chan queueRecord, 1)
+	t.Cleanup(func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	})
+
+	if _, err := reader.Poll(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("initial poll: %v", err)
+	}
+	reader.ch <- queueRecord{value: []byte("queued-record")}
+	if err := actual.Publish(context.Background(), "ordinary-events", []eventbus.Envelope{{
+		ID:    "ordinary-event",
+		Event: "example.event",
+	}}); err != nil {
+		t.Fatalf("publish event: %v", err)
+	}
+
+	select {
+	case <-bus.entered:
+	case <-time.After(time.Second):
+		t.Fatal("memory-bus handler was not entered")
+	}
+	select {
+	case <-bus.finished:
+		t.Fatal("handler returned while the reader queue was full")
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close reader: %v", err)
+	}
+	select {
+	case <-bus.finished:
+	case <-time.After(time.Second):
+		t.Fatal("reader Close did not unblock the memory-bus handler")
+	}
+}
