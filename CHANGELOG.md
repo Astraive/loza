@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 - Go request examples now call `Emit` after successful and failed completion and
   preserve application errors when instrumentation completion or delivery fails.
+- Collector: serialize each DLQ/quarantine JSONL record through all partial-write retries.
 
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
