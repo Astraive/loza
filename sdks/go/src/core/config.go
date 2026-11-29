@@ -1133,7 +1133,11 @@ func NewClient(cfg Config) (*Logger, error) {
 		return nil, fmt.Errorf("loza: load defaults: %w", err)
 	}
 	combinedFileCfg = overlayFileConfig(combinedFileCfg, defaultsFileCfg)
-	if userFileCfg, err := LoadFromFile(""); err == nil {
+	if userFileCfg, err := LoadFromFile(""); err != nil {
+		if !errors.Is(err, ErrConfigFileNotFound) {
+			return nil, fmt.Errorf("loza: load config: %w", err)
+		}
+	} else {
 		combinedFileCfg = overlayFileConfig(combinedFileCfg, userFileCfg)
 	}
 

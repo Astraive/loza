@@ -19,6 +19,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
   `Step` calls instead of `0`.
+- Go SDK: `NewClient` now returns errors when an existing user config file is malformed.
 
 - Cross-SDK equivalence checks now verify stored release, attrs, notice level,
   and agent/ai kind fields instead of treating successful submission as proof

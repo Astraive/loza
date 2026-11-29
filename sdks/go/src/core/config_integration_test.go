@@ -3,9 +3,82 @@ package core
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestNewClientReturnsMalformedUserConfigError(t *testing.T) {
+	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
+	if err != nil {
+		t.Fatalf("resolve defaults file: %v", err)
+	}
+	if _, err := os.Stat(defaultsPath); err != nil {
+		t.Fatalf("stat defaults file: %v", err)
+	}
+	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
+	t.Chdir(t.TempDir())
+	for _, key := range []string{
+		"LOZA_DSN", "LOZA_COLLECTOR_URL", "LOZA_SERVICE_NAME",
+		"LOZA_ENABLE_COMPRESSION", "LOZA_BATCH_SIZE", "LOZA_MAX_BUFFER_SIZE", "LOZA_TIMEOUT",
+	} {
+		t.Setenv(key, "")
+	}
+	if err := os.WriteFile("loza.yaml", []byte("batch_size: 20a0\n"), 0600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if _, err := LoadFromFile("loza.yaml"); err == nil {
+		t.Fatal("control: LoadFromFile() accepted malformed config")
+	}
+
+	_, err = NewClient(Config{Service: "test-service"})
+	if err == nil {
+		t.Fatal("NewClient() error = nil, want malformed user config error")
+	}
+	if !strings.Contains(err.Error(), "parse config file") {
+		t.Fatalf("NewClient() error = %v, want the malformed user-file parse error", err)
+	}
+}
+
+func TestNewClientReturnsConfigDiscoveryError(t *testing.T) {
+	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
+	if err != nil {
+		t.Fatalf("resolve defaults file: %v", err)
+	}
+	if _, err := os.Stat(defaultsPath); err != nil {
+		t.Fatalf("stat defaults file: %v", err)
+	}
+	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
+	t.Chdir(t.TempDir())
+	for _, key := range []string{
+		"LOZA_DSN",
+		"LOZA_COLLECTOR_URL",
+		"LOZA_SERVICE_NAME",
+		"LOZA_ENABLE_COMPRESSION",
+		"LOZA_BATCH_SIZE",
+		"LOZA_MAX_BUFFER_SIZE",
+		"LOZA_TIMEOUT",
+	} {
+		t.Setenv(key, "")
+	}
+	if err := os.Symlink("loza.yaml", "loza.yaml"); err != nil {
+		t.Skipf("create cyclic config symlink: %v", err)
+	}
+	if _, err := os.Stat("loza.yaml"); err == nil {
+		t.Fatal("os.Stat() succeeded for cyclic config symlink")
+	} else if os.IsNotExist(err) {
+		t.Skipf("platform reports cyclic symlink as missing: %v", err)
+	}
+
+	_, err = NewClient(Config{Service: "test-service"})
+	if err == nil {
+		t.Fatal("NewClient() error = nil, want config discovery error")
+	}
+	if !strings.Contains(err.Error(), "stat config file") {
+		t.Fatalf("NewClient() error = %v, want config discovery error", err)
+	}
+}
 
 // TestSDKConfigurationIntegration tests the complete SDK configuration flow
 // as specified in task 2.5 and requirements 2.8-2.11, 32.1-32.11

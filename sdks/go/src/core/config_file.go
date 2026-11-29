@@ -41,7 +41,11 @@ var ErrConfigFileNotFound = errors.New("loza: config file not found")
 // This implements Requirement 32.3.
 func LoadFromFile(path string) (FileConfig, error) {
 	if path == "" {
-		path = findConfigFile()
+		var err error
+		path, err = findConfigFile()
+		if err != nil {
+			return FileConfig{}, fmt.Errorf("loza: discover config file: %w", err)
+		}
 	}
 	if path == "" {
 		return FileConfig{}, ErrConfigFileNotFound
@@ -78,19 +82,23 @@ func LoadDefaultsFile() (FileConfig, error) {
 }
 
 // findConfigFile searches for loza.yaml in standard locations.
-func findConfigFile() string {
-	// 1. Current directory
-	if _, err := os.Stat("loza.yaml"); err == nil {
-		return "loza.yaml"
+func findConfigFile() (string, error) {
+	const currentDirPath = "loza.yaml"
+	if _, err := os.Stat(currentDirPath); err == nil {
+		return currentDirPath, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("loza: stat config file %q: %w", currentDirPath, err)
 	}
-	// 2. Home directory
+
 	if home, err := os.UserHomeDir(); err == nil {
-		p := filepath.Join(home, ".loza", "loza.yaml")
-		if _, err := os.Stat(p); err == nil {
-			return p
+		homePath := filepath.Join(home, ".loza", "loza.yaml")
+		if _, err := os.Stat(homePath); err == nil {
+			return homePath, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("loza: stat config file %q: %w", homePath, err)
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func findDefaultsConfigFile() string {
