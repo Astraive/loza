@@ -6,7 +6,8 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- Include OTLP trace, span, and instrumentation-scope context in deterministic event IDs.
+- Include OTLP event names, trace/span IDs, resource/scope attributes, schema URLs,
+  and dropped-attribute counts in deterministic event IDs.
 - Correct Collector sink reference examples to use strict fanout output configuration.
 - Preserve earlier NDJSON records when scanner buffers are reused.
 - Convert gRPC event level and outcome enums to canonical lowercase JSON values.

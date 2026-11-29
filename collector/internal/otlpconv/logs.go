@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -43,7 +44,7 @@ func convertResourceLogs(resourceLogs []*logsv1.ResourceLogs, cfg Config) ([][]b
 		for _, scopeLogs := range resourceLog.GetScopeLogs() {
 			for _, record := range scopeLogs.GetLogRecords() {
 				attrs := kvToMap(resourceAttrs, record.GetAttributes())
-				baseID, err := eventIDFromRecord(record, attrs, resourceLog.GetResource(), scopeLogs.GetScope(), scopeLogs.GetSchemaUrl())
+				baseID, err := eventIDFromRecord(record, attrs, resourceLog.GetResource(), resourceLog.GetSchemaUrl(), scopeLogs.GetScope(), scopeLogs.GetSchemaUrl())
 				if err != nil {
 					return nil, fmt.Errorf("encode OTLP event identity: %w", err)
 				}
@@ -92,49 +93,62 @@ func convertResourceLogs(resourceLogs []*logsv1.ResourceLogs, cfg Config) ([][]b
 	return out, nil
 }
 
-// eventIDFromRecord builds a deterministic, content-based event ID. The
-// timestamp alone is not unique: batched and replayed exports frequently carry
-// many records with an identical TimeUnixNano. Hashing every field that
-// distinguishes a record keeps IDs stable across replays (so idempotency and
-// deduplication still work) while giving distinct records distinct IDs.
-func eventIDFromRecord(record *logsv1.LogRecord, attrs map[string]any, resource *resourcev1.Resource, scope *commonv1.InstrumentationScope, schemaURL string) (string, error) {
+// eventIDFromRecord builds a deterministic, content-based event ID. A
+// timestamp alone is not unique, so the fingerprint includes record and
+// resource/scope context to keep IDs stable across replayed records.
+// Exact duplicate records have no source-level identity; convertResourceLogs
+// disambiguates them only within the current export request.
+func eventIDFromRecord(record *logsv1.LogRecord, attrs map[string]any, resource *resourcev1.Resource, resourceSchemaURL string, scope *commonv1.InstrumentationScope, schemaURL string) (string, error) {
 	timestamp := record.GetTimeUnixNano()
 	fingerprint := struct {
-		TimeUnixNano         uint64         `json:"t"`
-		ObservedTimeUnixNano uint64         `json:"o"`
-		TraceID              []byte         `json:"tr"`
-		SpanID               []byte         `json:"sp"`
-		Body                 any            `json:"b"`
-		SeverityText         string         `json:"s"`
-		SeverityNumber       int32          `json:"n"`
-		Flags                uint32         `json:"f"`
-		Attributes           map[string]any `json:"a"`
-		ScopeName            string         `json:"sn"`
-		ScopeVersion         string         `json:"sv"`
-		ScopeAttributes      map[string]any `json:"sa"`
-		SchemaURL            string         `json:"su"`
+		TimeUnixNano                   uint64         `json:"t"`
+		ObservedTimeUnixNano           uint64         `json:"o"`
+		TraceID                        []byte         `json:"tr"`
+		SpanID                         []byte         `json:"sp"`
+		Body                           any            `json:"b"`
+		EventName                      string         `json:"en"`
+		SeverityText                   string         `json:"s"`
+		SeverityNumber                 int32          `json:"n"`
+		Flags                          uint32         `json:"f"`
+		Attributes                     map[string]any `json:"a"`
+		DroppedAttributesCount         uint32         `json:"dc"`
+		ResourceAttributes             map[string]any `json:"ra"`
+		ResourceDroppedAttributesCount uint32         `json:"rd"`
+		ScopeName                      string         `json:"sn"`
+		ScopeVersion                   string         `json:"sv"`
+		ScopeAttributes                map[string]any `json:"sa"`
+		ScopeDroppedAttributesCount    uint32         `json:"sd"`
+		ResourceSchemaURL              string         `json:"ru"`
+		SchemaURL                      string         `json:"su"`
 	}{
-		TimeUnixNano:         timestamp,
-		ObservedTimeUnixNano: record.GetObservedTimeUnixNano(),
-		TraceID:              record.GetTraceId(),
-		SpanID:               record.GetSpanId(),
-		Body:                 anyValue(record.GetBody()),
-		SeverityText:         record.GetSeverityText(),
-		SeverityNumber:       int32(record.GetSeverityNumber()),
-		Flags:                record.GetFlags(),
-		Attributes:           attrs,
-		ScopeName:            scope.GetName(),
-		ScopeVersion:         scope.GetVersion(),
-		ScopeAttributes:      kvToMap(nil, scope.GetAttributes()),
-		SchemaURL:            schemaURL,
+		TimeUnixNano:                   timestamp,
+		ObservedTimeUnixNano:           record.GetObservedTimeUnixNano(),
+		TraceID:                        record.GetTraceId(),
+		SpanID:                         record.GetSpanId(),
+		Body:                           anyValue(record.GetBody()),
+		EventName:                      record.GetEventName(),
+		SeverityText:                   record.GetSeverityText(),
+		SeverityNumber:                 int32(record.GetSeverityNumber()),
+		Flags:                          record.GetFlags(),
+		Attributes:                     attrs,
+		DroppedAttributesCount:         record.GetDroppedAttributesCount(),
+		ResourceAttributes:             kvToMap(nil, resource.GetAttributes()),
+		ResourceDroppedAttributesCount: resource.GetDroppedAttributesCount(),
+		ScopeName:                      scope.GetName(),
+		ScopeVersion:                   scope.GetVersion(),
+		ScopeAttributes:                kvToMap(nil, scope.GetAttributes()),
+		ScopeDroppedAttributesCount:    scope.GetDroppedAttributesCount(),
+		ResourceSchemaURL:              resourceSchemaURL,
+		SchemaURL:                      schemaURL,
 	}
 	// encoding/json emits map keys in sorted order. Valid OTLP doubles may be
 	// NaN or infinite, which JSON cannot encode; use deterministic protobuf
 	// bytes for those records rather than collapsing their IDs to a timestamp.
 	raw, err := json.Marshal(fingerprint)
 	if err != nil {
-		resourceLogs := &logsv1.ResourceLogs{
-			Resource: resource,
+		identity := &logsv1.ResourceLogs{
+			Resource:  resource,
+			SchemaUrl: resourceSchemaURL,
 			ScopeLogs: []*logsv1.ScopeLogs{{
 				Scope:     scope,
 				SchemaUrl: schemaURL,
@@ -143,13 +157,68 @@ func eventIDFromRecord(record *logsv1.LogRecord, attrs map[string]any, resource 
 				},
 			}},
 		}
-		raw, err = proto.MarshalOptions{Deterministic: true}.Marshal(resourceLogs)
+		identity = proto.Clone(identity).(*logsv1.ResourceLogs)
+		canonicalizeIdentityAttributeOrder(identity)
+		raw, err = proto.MarshalOptions{Deterministic: true}.Marshal(identity)
 		if err != nil {
 			return "", fmt.Errorf("marshal deterministic OTLP identity: %w", err)
 		}
 	}
 	sum := sha256.Sum256(raw)
 	return fmt.Sprintf("otlp_%d_%s", timestamp, hex.EncodeToString(sum[:16])), nil
+}
+
+func canonicalizeIdentityAttributeOrder(resourceLogs *logsv1.ResourceLogs) {
+	if resourceLogs == nil {
+		return
+	}
+	if resource := resourceLogs.GetResource(); resource != nil {
+		sortIdentityKeyValues(resource.GetAttributes())
+	}
+	for _, scopeLogs := range resourceLogs.GetScopeLogs() {
+		if scopeLogs == nil {
+			continue
+		}
+		if scope := scopeLogs.GetScope(); scope != nil {
+			sortIdentityKeyValues(scope.GetAttributes())
+		}
+		for _, record := range scopeLogs.GetLogRecords() {
+			if record == nil {
+				continue
+			}
+			sortIdentityKeyValues(record.GetAttributes())
+			sortIdentityAnyValue(record.GetBody())
+		}
+	}
+}
+
+func sortIdentityKeyValues(attributes []*commonv1.KeyValue) {
+	sort.SliceStable(attributes, func(i, j int) bool {
+		return attributes[i].GetKey() < attributes[j].GetKey()
+	})
+	for _, attribute := range attributes {
+		if attribute != nil {
+			sortIdentityAnyValue(attribute.GetValue())
+		}
+	}
+}
+
+func sortIdentityAnyValue(value *commonv1.AnyValue) {
+	if value == nil {
+		return
+	}
+	switch value := value.GetValue().(type) {
+	case *commonv1.AnyValue_ArrayValue:
+		if value.ArrayValue != nil {
+			for _, element := range value.ArrayValue.GetValues() {
+				sortIdentityAnyValue(element)
+			}
+		}
+	case *commonv1.AnyValue_KvlistValue:
+		if value.KvlistValue != nil {
+			sortIdentityKeyValues(value.KvlistValue.GetValues())
+		}
+	}
 }
 
 func outcomeFromAttrs(attrs map[string]any) string {

@@ -66,6 +66,51 @@ func TestConvertExportLogsRequestUniqueEventIDsForSharedTimestamp(t *testing.T) 
 	}
 }
 
+func TestConvertExportLogsRequestDuplicateIDsStableWithinSameBatch(t *testing.T) {
+	record := &logsv1.LogRecord{
+		TimeUnixNano: 1630000000000,
+		Body:         &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "order.created"}},
+	}
+	buildIDs := func() []string {
+		req := &collectorlogsv1.ExportLogsServiceRequest{
+			ResourceLogs: []*logsv1.ResourceLogs{{
+				ScopeLogs: []*logsv1.ScopeLogs{{LogRecords: []*logsv1.LogRecord{record, record}}},
+			}},
+		}
+		out, err := ConvertExportLogsRequest(req, Config{})
+		if err != nil {
+			t.Fatalf("convert error: %v", err)
+		}
+		if len(out) != 2 {
+			t.Fatalf("expected 2 events, got %d", len(out))
+		}
+		ids := make([]string, 0, len(out))
+		for _, raw := range out {
+			var event map[string]any
+			if err := json.Unmarshal(raw, &event); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			id, ok := event["event_id"].(string)
+			if !ok {
+				t.Fatalf("event_id is not a string: %v", event["event_id"])
+			}
+			ids = append(ids, id)
+		}
+		return ids
+	}
+
+	first := buildIDs()
+	replay := buildIDs()
+	if first[0] == first[1] {
+		t.Fatalf("identical records in one batch share event ID %q", first[0])
+	}
+	for i := range first {
+		if replay[i] != first[i] {
+			t.Fatalf("same-batch replay changed event ID %d: %q != %q", i, first[i], replay[i])
+		}
+	}
+}
+
 func TestConvertExportLogsRequestEventIDIsStableForIdenticalRecord(t *testing.T) {
 	// Event IDs must stay deterministic so a replayed export dedupes correctly.
 	record := &logsv1.LogRecord{
@@ -107,6 +152,7 @@ func TestConvertExportLogsRequestEventIDIncludesOTLPContext(t *testing.T) {
 		Body:         &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "order.created"}},
 		TraceId:      []byte{1, 2, 3},
 		SpanId:       []byte{4, 5, 6},
+		EventName:    "order.created",
 	}
 	baseScope := &commonv1.InstrumentationScope{Name: "logger", Version: "1.0"}
 	scopeWithAttributes := &commonv1.InstrumentationScope{
@@ -117,24 +163,38 @@ func TestConvertExportLogsRequestEventIDIncludesOTLPContext(t *testing.T) {
 			Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "worker"}},
 		}},
 	}
-	baseID := eventIDForContext(t, baseRecord, baseScope, "schema-v1")
+	baseResourceSchemaURL := "resource-schema-v1"
+	baseScopeSchemaURL := "scope-schema-v1"
+	baseID := eventIDForContext(t, baseRecord, baseScope, baseResourceSchemaURL, baseScopeSchemaURL)
 
 	tests := []struct {
-		name      string
-		record    *logsv1.LogRecord
-		scope     *commonv1.InstrumentationScope
-		schemaURL string
+		name              string
+		record            *logsv1.LogRecord
+		scope             *commonv1.InstrumentationScope
+		resourceSchemaURL string
+		scopeSchemaURL    string
 	}{
-		{name: "trace ID", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: []byte{9, 2, 3}, SpanId: baseRecord.SpanId}, scope: baseScope, schemaURL: "schema-v1"},
-		{name: "span ID", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: baseRecord.TraceId, SpanId: []byte{9, 5, 6}}, scope: baseScope, schemaURL: "schema-v1"},
-		{name: "scope name", record: baseRecord, scope: &commonv1.InstrumentationScope{Name: "other", Version: "1.0"}, schemaURL: "schema-v1"},
-		{name: "scope version", record: baseRecord, scope: &commonv1.InstrumentationScope{Name: "logger", Version: "2.0"}, schemaURL: "schema-v1"},
-		{name: "scope attributes", record: baseRecord, scope: scopeWithAttributes, schemaURL: "schema-v1"},
-		{name: "schema URL", record: baseRecord, scope: baseScope, schemaURL: "schema-v2"},
+		{
+			name: "trace ID", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: []byte{9, 2, 3}, SpanId: baseRecord.SpanId, EventName: baseRecord.EventName},
+			scope: baseScope, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: baseScopeSchemaURL,
+		},
+		{
+			name: "span ID", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: baseRecord.TraceId, SpanId: []byte{9, 5, 6}, EventName: baseRecord.EventName},
+			scope: baseScope, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: baseScopeSchemaURL,
+		},
+		{
+			name: "event name", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: baseRecord.TraceId, SpanId: baseRecord.SpanId, EventName: "order.deleted"},
+			scope: baseScope, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: baseScopeSchemaURL,
+		},
+		{name: "scope name", record: baseRecord, scope: &commonv1.InstrumentationScope{Name: "other", Version: "1.0"}, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: baseScopeSchemaURL},
+		{name: "scope version", record: baseRecord, scope: &commonv1.InstrumentationScope{Name: "logger", Version: "2.0"}, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: baseScopeSchemaURL},
+		{name: "scope attributes", record: baseRecord, scope: scopeWithAttributes, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: baseScopeSchemaURL},
+		{name: "resource schema URL", record: baseRecord, scope: baseScope, resourceSchemaURL: "resource-schema-v2", scopeSchemaURL: baseScopeSchemaURL},
+		{name: "scope schema URL", record: baseRecord, scope: baseScope, resourceSchemaURL: baseResourceSchemaURL, scopeSchemaURL: "scope-schema-v2"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			id := eventIDForContext(t, test.record, test.scope, test.schemaURL)
+			id := eventIDForContext(t, test.record, test.scope, test.resourceSchemaURL, test.scopeSchemaURL)
 			if id == baseID {
 				t.Fatalf("event_id did not include changed %s", test.name)
 			}
@@ -144,40 +204,115 @@ func TestConvertExportLogsRequestEventIDIncludesOTLPContext(t *testing.T) {
 
 func TestEventIDFingerprintPreservesNonFiniteScopeAttributes(t *testing.T) {
 	record := &logsv1.LogRecord{TimeUnixNano: 1630000000000}
-	scopeForValue := func(value float64) *commonv1.InstrumentationScope {
-		return &commonv1.InstrumentationScope{
-			Name:    "logger",
-			Version: "1.0",
-			Attributes: []*commonv1.KeyValue{{
-				Key: "ratio",
-				Value: &commonv1.AnyValue{
-					Value: &commonv1.AnyValue_DoubleValue{DoubleValue: value},
-				},
-			}},
+	scopeForValue := func(value float64, reverse bool) *commonv1.InstrumentationScope {
+		nested := []*commonv1.KeyValue{
+			{Key: "ratio", Value: doubleAttr(value)},
+			{Key: "unit", Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "percent"}}},
 		}
+		if reverse {
+			nested[0], nested[1] = nested[1], nested[0]
+		}
+		attributes := []*commonv1.KeyValue{
+			{
+				Key: "metadata",
+				Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_KvlistValue{
+					KvlistValue: &commonv1.KeyValueList{Values: nested},
+				}},
+			},
+			{Key: "component", Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "worker"}}},
+		}
+		if reverse {
+			attributes[0], attributes[1] = attributes[1], attributes[0]
+		}
+		return &commonv1.InstrumentationScope{Name: "logger", Version: "1.0", Attributes: attributes}
 	}
-	eventID := func(value float64) string {
-		id, err := eventIDFromRecord(record, nil, nil, scopeForValue(value), "schema-v1")
+	eventID := func(value float64, reverse bool, resourceSchemaURL string) string {
+		id, err := eventIDFromRecord(record, nil, nil, resourceSchemaURL, scopeForValue(value, reverse), "scope-schema-v1")
 		if err != nil {
 			t.Fatalf("eventIDFromRecord: %v", err)
 		}
 		return id
 	}
 
-	nanID := eventID(math.NaN())
-	if replayID := eventID(math.NaN()); replayID != nanID {
+	nanID := eventID(math.NaN(), false, "resource-schema-v1")
+	if replayID := eventID(math.NaN(), false, "resource-schema-v1"); replayID != nanID {
 		t.Fatalf("non-finite scope ID is not deterministic: %q != %q", nanID, replayID)
 	}
-	if infiniteID := eventID(math.Inf(1)); infiniteID == nanID {
+	if reorderedID := eventID(math.NaN(), true, "resource-schema-v1"); reorderedID != nanID {
+		t.Fatalf("attribute order changed non-finite scope ID: %q != %q", nanID, reorderedID)
+	}
+	if otherSchemaID := eventID(math.NaN(), false, "resource-schema-v2"); otherSchemaID == nanID {
+		t.Fatalf("different resource schema URLs share non-finite scope ID %q", nanID)
+	}
+	if infiniteID := eventID(math.Inf(1), false, "resource-schema-v1"); infiniteID == nanID {
 		t.Fatalf("different non-finite scope values share event ID %q", nanID)
 	}
 }
 
-func eventIDForContext(t *testing.T, record *logsv1.LogRecord, scope *commonv1.InstrumentationScope, schemaURL string) string {
+func TestEventIDFingerprintIncludesResourceAndDroppedAttributeCounts(t *testing.T) {
+	serviceName := func(value string) *commonv1.KeyValue {
+		return &commonv1.KeyValue{
+			Key:   "service.name",
+			Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: value}},
+		}
+	}
+	recordFor := func(dropped uint32) *logsv1.LogRecord {
+		return &logsv1.LogRecord{
+			TimeUnixNano:           1630000000000,
+			Attributes:             []*commonv1.KeyValue{serviceName("record-service")},
+			DroppedAttributesCount: dropped,
+		}
+	}
+	resourceFor := func(name string, dropped uint32) *resourcev1.Resource {
+		return &resourcev1.Resource{
+			Attributes:             []*commonv1.KeyValue{serviceName(name)},
+			DroppedAttributesCount: dropped,
+		}
+	}
+	scopeFor := func(dropped uint32) *commonv1.InstrumentationScope {
+		return &commonv1.InstrumentationScope{
+			Name:                   "logger",
+			Version:                "1.0",
+			DroppedAttributesCount: dropped,
+		}
+	}
+	identity := func(record *logsv1.LogRecord, resource *resourcev1.Resource, scope *commonv1.InstrumentationScope) string {
+		resourceAttrs := kvToMap(nil, resource.GetAttributes())
+		attrs := kvToMap(resourceAttrs, record.GetAttributes())
+		id, err := eventIDFromRecord(record, attrs, resource, "resource-schema-v1", scope, "scope-schema-v1")
+		if err != nil {
+			t.Fatalf("eventIDFromRecord: %v", err)
+		}
+		return id
+	}
+
+	baseID := identity(recordFor(0), resourceFor("resource-one", 0), scopeFor(0))
+	tests := []struct {
+		name     string
+		record   *logsv1.LogRecord
+		resource *resourcev1.Resource
+		scope    *commonv1.InstrumentationScope
+	}{
+		{name: "resource attribute shadowed by record attribute", record: recordFor(0), resource: resourceFor("resource-two", 0), scope: scopeFor(0)},
+		{name: "record dropped-attribute count", record: recordFor(1), resource: resourceFor("resource-one", 0), scope: scopeFor(0)},
+		{name: "resource dropped-attribute count", record: recordFor(0), resource: resourceFor("resource-one", 1), scope: scopeFor(0)},
+		{name: "scope dropped-attribute count", record: recordFor(0), resource: resourceFor("resource-one", 0), scope: scopeFor(1)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if id := identity(test.record, test.resource, test.scope); id == baseID {
+				t.Fatalf("event_id did not include changed %s", test.name)
+			}
+		})
+	}
+}
+
+func eventIDForContext(t *testing.T, record *logsv1.LogRecord, scope *commonv1.InstrumentationScope, resourceSchemaURL, scopeSchemaURL string) string {
 	t.Helper()
 	req := &collectorlogsv1.ExportLogsServiceRequest{
 		ResourceLogs: []*logsv1.ResourceLogs{{
-			ScopeLogs: []*logsv1.ScopeLogs{{Scope: scope, SchemaUrl: schemaURL, LogRecords: []*logsv1.LogRecord{record}}},
+			SchemaUrl: resourceSchemaURL,
+			ScopeLogs: []*logsv1.ScopeLogs{{Scope: scope, SchemaUrl: scopeSchemaURL, LogRecords: []*logsv1.LogRecord{record}}},
 		}},
 	}
 	out, err := ConvertExportLogsRequest(req, Config{})
