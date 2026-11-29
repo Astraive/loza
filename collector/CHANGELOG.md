@@ -20,6 +20,8 @@ All notable changes to this project are documented in this file.
 - Report incomplete queue drains on Close and leave the sink open when retries remain (#1868).
 - Reserve queue byte capacity for in-flight events until delivery or permanent failure.
 
+- Fix collector size retention byte accounting and avoid deleting more rows than required.
+
 ## [0.3.4] - 2026-08-26
 
 ### Security
