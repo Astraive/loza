@@ -90,15 +90,13 @@ func findConfigFile() (string, error) {
 		return "", fmt.Errorf("loza: stat config file %q: %w", currentDirPath, err)
 	}
 
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("loza: resolve home directory: %w", err)
-	}
-	homePath := filepath.Join(home, ".loza", "loza.yaml")
-	if _, err := os.Stat(homePath); err == nil {
-		return homePath, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("loza: stat config file %q: %w", homePath, err)
+	if home, err := os.UserHomeDir(); err == nil {
+		homePath := filepath.Join(home, ".loza", "loza.yaml")
+		if _, err := os.Stat(homePath); err == nil {
+			return homePath, nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("loza: stat config file %q: %w", homePath, err)
+		}
 	}
 	return "", nil
 }

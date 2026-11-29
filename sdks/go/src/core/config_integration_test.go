@@ -80,7 +80,7 @@ func TestNewClientReturnsConfigDiscoveryError(t *testing.T) {
 	}
 }
 
-func TestNewClientReturnsHomeDirectoryDiscoveryError(t *testing.T) {
+func TestNewClientUsesDefaultsWhenHomeDirectoryUnavailable(t *testing.T) {
 	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
 	if err != nil {
 		t.Fatalf("resolve defaults file: %v", err)
@@ -110,13 +110,14 @@ func TestNewClientReturnsHomeDirectoryDiscoveryError(t *testing.T) {
 		t.Skip("platform does not report an error for an empty home-directory environment")
 	}
 
-	_, err = NewClient(Config{Service: "test-service"})
-	if err == nil {
-		t.Fatal("NewClient() error = nil, want home-directory discovery error")
+	logger, err := NewClient(Config{Service: "test-service", Sinks: []Sink{NoopSink()}})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v, want defaults-only config to load", err)
 	}
-	if !strings.Contains(err.Error(), "resolve home directory") {
-		t.Fatalf("NewClient() error = %v, want home-directory discovery error", err)
+	if logger == nil {
+		t.Fatal("NewClient() returned nil logger with defaults-only config")
 	}
+	t.Cleanup(func() { _ = logger.Shutdown(context.Background()) })
 }
 
 // TestSDKConfigurationIntegration tests the complete SDK configuration flow
