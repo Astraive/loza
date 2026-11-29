@@ -80,6 +80,45 @@ func TestNewClientReturnsConfigDiscoveryError(t *testing.T) {
 	}
 }
 
+func TestNewClientReturnsHomeDirectoryDiscoveryError(t *testing.T) {
+	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
+	if err != nil {
+		t.Fatalf("resolve defaults file: %v", err)
+	}
+	if _, err := os.Stat(defaultsPath); err != nil {
+		t.Fatalf("stat defaults file: %v", err)
+	}
+	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
+	t.Chdir(t.TempDir())
+	for _, key := range []string{
+		"LOZA_DSN",
+		"LOZA_COLLECTOR_URL",
+		"LOZA_SERVICE_NAME",
+		"LOZA_ENABLE_COMPRESSION",
+		"LOZA_BATCH_SIZE",
+		"LOZA_MAX_BUFFER_SIZE",
+		"LOZA_TIMEOUT",
+		"HOME",
+		"USERPROFILE",
+		"HOMEDRIVE",
+		"HOMEPATH",
+		"home",
+	} {
+		t.Setenv(key, "")
+	}
+	if _, err := os.UserHomeDir(); err == nil {
+		t.Skip("platform does not report an error for an empty home-directory environment")
+	}
+
+	_, err = NewClient(Config{Service: "test-service"})
+	if err == nil {
+		t.Fatal("NewClient() error = nil, want home-directory discovery error")
+	}
+	if !strings.Contains(err.Error(), "resolve home directory") {
+		t.Fatalf("NewClient() error = %v, want home-directory discovery error", err)
+	}
+}
+
 // TestSDKConfigurationIntegration tests the complete SDK configuration flow
 // as specified in task 2.5 and requirements 2.8-2.11, 32.1-32.11
 func TestSDKConfigurationIntegration(t *testing.T) {
