@@ -171,13 +171,15 @@ type Processor struct {
 // that has not been persisted yet. mu serializes the entire logical append,
 // including retries, and maxAttempts bounds the retries.
 func appendAll(f appendWriter, mu *sync.Mutex, data []byte) error {
-	return appendAllWithWait(f, mu, data, time.Sleep)
-}
-
-func appendAllWithWait(f appendWriter, mu *sync.Mutex, data []byte, wait func(time.Duration)) error {
-	const maxAttempts = 3
 	mu.Lock()
 	defer mu.Unlock()
+	return appendAllLockedWithWait(f, data, time.Sleep)
+}
+
+// appendAllLockedWithWait retries one logical append while the caller holds the
+// mutex protecting f.
+func appendAllLockedWithWait(f appendWriter, data []byte, wait func(time.Duration)) error {
+	const maxAttempts = 3
 
 	written := 0
 	var lastErr error
@@ -679,7 +681,7 @@ func (p *Processor) writeDLQ(raw []byte, err error) {
 }
 
 func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
-	if !p.cfg.DLQEnabled || p.dlqFile == nil {
+	if !p.cfg.DLQEnabled {
 		return
 	}
 	errMsg := "delivery_failed"
@@ -700,18 +702,18 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	copy(data, b)
 	data[len(b)] = '\n'
 
-p.dlqMu.Lock()
-writeErr := p.dlqErr
-if writeErr == nil {
-	if p.dlqFile == nil {
-		p.dlqMu.Unlock()
-		return
+	p.dlqMu.Lock()
+	writeErr := p.dlqErr
+	if writeErr == nil {
+		if p.dlqFile == nil {
+			p.dlqMu.Unlock()
+			return
+		}
+		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
 	}
-	writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
-}
-p.dlqMu.Unlock()
-if writeErr != nil {
-	fmt.Fprintf(os.Stderr, "[FATAL] DLQ write failed: %v, event: %s\n", writeErr, string(raw))
+	p.dlqMu.Unlock()
+	if writeErr != nil {
+		fmt.Fprintf(os.Stderr, "[FATAL] DLQ write failed: %v, event: %s\n", writeErr, string(raw))
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}

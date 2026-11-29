@@ -95,17 +95,16 @@ func TestRewriteDLQReportsFailedReopen(t *testing.T) {
 		dlqFile: f,
 	}
 
-if err := p.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
-	t.Fatal("expected the post-rewrite open to fail")
-}
-p.writeDLQ([]byte(`{"event":"after-reopen-failure"}`), errors.New("delivery failed"))
-if failCount != 1 {
-	t.Fatalf("DLQ write failure callbacks = %d, want 1", failCount)
-}
-if len(f.writeLens) != 0 {
-	t.Fatalf("write reached the detached old descriptor after reopen failure: %v", f.writeLens)
-}
-}
+	if err := p.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected the post-rewrite open to fail")
+	}
+	p.writeDLQ([]byte(`{"event":"after-reopen-failure"}`), errors.New("delivery failed"))
+	if failCount != 1 {
+		t.Fatalf("DLQ write failure callbacks = %d, want 1", failCount)
+	}
+	if len(f.writeLens) != 0 {
+		t.Fatalf("write reached the detached old descriptor after reopen failure: %v", f.writeLens)
+	}
 }
 
 func TestWriteDLQConcurrentPartialWriteKeepsRecordsContiguous(t *testing.T) {
