@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Cancel NATS subscriptions and handler contexts when their caller context is cancelled.
 - Correct Collector sink reference examples to use strict fanout output configuration.
 - Preserve earlier NDJSON records when scanner buffers are reused.
 - Convert gRPC event level and outcome enums to canonical lowercase JSON values.
