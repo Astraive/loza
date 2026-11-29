@@ -2,6 +2,7 @@ package otlpconv
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -98,6 +99,96 @@ func TestConvertExportLogsRequestEventIDIsStableForIdenticalRecord(t *testing.T)
 	if first != replay {
 		t.Fatalf("event_id is not stable for identical records: %q != %q", first, replay)
 	}
+}
+
+func TestConvertExportLogsRequestEventIDIncludesOTLPContext(t *testing.T) {
+	baseRecord := &logsv1.LogRecord{
+		TimeUnixNano: 1630000000000,
+		Body:         &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "order.created"}},
+		TraceId:      []byte{1, 2, 3},
+		SpanId:       []byte{4, 5, 6},
+	}
+	baseScope := &commonv1.InstrumentationScope{Name: "logger", Version: "1.0"}
+	scopeWithAttributes := &commonv1.InstrumentationScope{
+		Name:    "logger",
+		Version: "1.0",
+		Attributes: []*commonv1.KeyValue{{
+			Key:   "component",
+			Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "worker"}},
+		}},
+	}
+	baseID := eventIDForContext(t, baseRecord, baseScope, "schema-v1")
+
+	tests := []struct {
+		name      string
+		record    *logsv1.LogRecord
+		scope     *commonv1.InstrumentationScope
+		schemaURL string
+	}{
+		{name: "trace ID", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: []byte{9, 2, 3}, SpanId: baseRecord.SpanId}, scope: baseScope, schemaURL: "schema-v1"},
+		{name: "span ID", record: &logsv1.LogRecord{TimeUnixNano: baseRecord.TimeUnixNano, Body: baseRecord.Body, TraceId: baseRecord.TraceId, SpanId: []byte{9, 5, 6}}, scope: baseScope, schemaURL: "schema-v1"},
+		{name: "scope name", record: baseRecord, scope: &commonv1.InstrumentationScope{Name: "other", Version: "1.0"}, schemaURL: "schema-v1"},
+		{name: "scope version", record: baseRecord, scope: &commonv1.InstrumentationScope{Name: "logger", Version: "2.0"}, schemaURL: "schema-v1"},
+		{name: "scope attributes", record: baseRecord, scope: scopeWithAttributes, schemaURL: "schema-v1"},
+		{name: "schema URL", record: baseRecord, scope: baseScope, schemaURL: "schema-v2"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			id := eventIDForContext(t, test.record, test.scope, test.schemaURL)
+			if id == baseID {
+				t.Fatalf("event_id did not include changed %s", test.name)
+			}
+		})
+	}
+}
+
+func TestEventIDFingerprintPreservesNonFiniteScopeAttributes(t *testing.T) {
+	record := &logsv1.LogRecord{TimeUnixNano: 1630000000000}
+	scopeForValue := func(value float64) *commonv1.InstrumentationScope {
+		return &commonv1.InstrumentationScope{
+			Name:    "logger",
+			Version: "1.0",
+			Attributes: []*commonv1.KeyValue{{
+				Key: "ratio",
+				Value: &commonv1.AnyValue{
+					Value: &commonv1.AnyValue_DoubleValue{DoubleValue: value},
+				},
+			}},
+		}
+	}
+	eventID := func(value float64) string {
+		id, err := eventIDFromRecord(record, nil, nil, scopeForValue(value), "schema-v1")
+		if err != nil {
+			t.Fatalf("eventIDFromRecord: %v", err)
+		}
+		return id
+	}
+
+	nanID := eventID(math.NaN())
+	if replayID := eventID(math.NaN()); replayID != nanID {
+		t.Fatalf("non-finite scope ID is not deterministic: %q != %q", nanID, replayID)
+	}
+	if infiniteID := eventID(math.Inf(1)); infiniteID == nanID {
+		t.Fatalf("different non-finite scope values share event ID %q", nanID)
+	}
+}
+
+func eventIDForContext(t *testing.T, record *logsv1.LogRecord, scope *commonv1.InstrumentationScope, schemaURL string) string {
+	t.Helper()
+	req := &collectorlogsv1.ExportLogsServiceRequest{
+		ResourceLogs: []*logsv1.ResourceLogs{{
+			ScopeLogs: []*logsv1.ScopeLogs{{Scope: scope, SchemaUrl: schemaURL, LogRecords: []*logsv1.LogRecord{record}}},
+		}},
+	}
+	out, err := ConvertExportLogsRequest(req, Config{})
+	if err != nil {
+		t.Fatalf("convert error: %v", err)
+	}
+	var evt map[string]any
+	if err := json.Unmarshal(out[0], &evt); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return evt["event_id"].(string)
 }
 
 func TestConvertExportLogsRequestBasic(t *testing.T) {

@@ -12,6 +12,8 @@ import (
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
+	resourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
+	"google.golang.org/protobuf/proto"
 )
 
 type Config struct {
@@ -41,7 +43,10 @@ func convertResourceLogs(resourceLogs []*logsv1.ResourceLogs, cfg Config) ([][]b
 		for _, scopeLogs := range resourceLog.GetScopeLogs() {
 			for _, record := range scopeLogs.GetLogRecords() {
 				attrs := kvToMap(resourceAttrs, record.GetAttributes())
-				baseID := eventIDFromRecord(record, attrs)
+				baseID, err := eventIDFromRecord(record, attrs, resourceLog.GetResource(), scopeLogs.GetScope(), scopeLogs.GetSchemaUrl())
+				if err != nil {
+					return nil, fmt.Errorf("encode OTLP event identity: %w", err)
+				}
 				occurrence := idOccurrences[baseID]
 				idOccurrences[baseID] = occurrence + 1
 				eventID := baseID
@@ -92,34 +97,59 @@ func convertResourceLogs(resourceLogs []*logsv1.ResourceLogs, cfg Config) ([][]b
 // many records with an identical TimeUnixNano. Hashing every field that
 // distinguishes a record keeps IDs stable across replays (so idempotency and
 // deduplication still work) while giving distinct records distinct IDs.
-func eventIDFromRecord(record *logsv1.LogRecord, attrs map[string]any) string {
+func eventIDFromRecord(record *logsv1.LogRecord, attrs map[string]any, resource *resourcev1.Resource, scope *commonv1.InstrumentationScope, schemaURL string) (string, error) {
 	timestamp := record.GetTimeUnixNano()
 	fingerprint := struct {
 		TimeUnixNano         uint64         `json:"t"`
 		ObservedTimeUnixNano uint64         `json:"o"`
+		TraceID              []byte         `json:"tr"`
+		SpanID               []byte         `json:"sp"`
 		Body                 any            `json:"b"`
 		SeverityText         string         `json:"s"`
 		SeverityNumber       int32          `json:"n"`
 		Flags                uint32         `json:"f"`
 		Attributes           map[string]any `json:"a"`
+		ScopeName            string         `json:"sn"`
+		ScopeVersion         string         `json:"sv"`
+		ScopeAttributes      map[string]any `json:"sa"`
+		SchemaURL            string         `json:"su"`
 	}{
 		TimeUnixNano:         timestamp,
 		ObservedTimeUnixNano: record.GetObservedTimeUnixNano(),
+		TraceID:              record.GetTraceId(),
+		SpanID:               record.GetSpanId(),
 		Body:                 anyValue(record.GetBody()),
 		SeverityText:         record.GetSeverityText(),
 		SeverityNumber:       int32(record.GetSeverityNumber()),
 		Flags:                record.GetFlags(),
 		Attributes:           attrs,
+		ScopeName:            scope.GetName(),
+		ScopeVersion:         scope.GetVersion(),
+		ScopeAttributes:      kvToMap(nil, scope.GetAttributes()),
+		SchemaURL:            schemaURL,
 	}
-	// encoding/json emits map keys in sorted order, so equal records always
-	// produce the same digest. Marshaling these primitive/map fields cannot
-	// fail in practice; fall back to the old timestamp-only form if it does.
+	// encoding/json emits map keys in sorted order. Valid OTLP doubles may be
+	// NaN or infinite, which JSON cannot encode; use deterministic protobuf
+	// bytes for those records rather than collapsing their IDs to a timestamp.
 	raw, err := json.Marshal(fingerprint)
 	if err != nil {
-		return fmt.Sprintf("otlp_%d", timestamp)
+		resourceLogs := &logsv1.ResourceLogs{
+			Resource: resource,
+			ScopeLogs: []*logsv1.ScopeLogs{{
+				Scope:     scope,
+				SchemaUrl: schemaURL,
+				LogRecords: []*logsv1.LogRecord{
+					record,
+				},
+			}},
+		}
+		raw, err = proto.MarshalOptions{Deterministic: true}.Marshal(resourceLogs)
+		if err != nil {
+			return "", fmt.Errorf("marshal deterministic OTLP identity: %w", err)
+		}
 	}
 	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("otlp_%d_%s", timestamp, hex.EncodeToString(sum[:16]))
+	return fmt.Sprintf("otlp_%d_%s", timestamp, hex.EncodeToString(sum[:16])), nil
 }
 
 func outcomeFromAttrs(attrs map[string]any) string {
