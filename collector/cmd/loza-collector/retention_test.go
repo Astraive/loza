@@ -41,7 +41,7 @@ func newRetentionTestDB(t *testing.T) *sql.DB {
 	if _, err := db.Exec(`CREATE TABLE events (
 		event_id VARCHAR,
 		timestamp TIMESTAMP,
-		raw BLOB
+		raw TEXT
 	)`); err != nil {
 		t.Fatalf("create test table: %v", err)
 	}
@@ -59,8 +59,8 @@ func TestExecuteRetentionPropagatesDeleteErrors(t *testing.T) {
 	}{
 		{
 			name:   "age delete failure is returned",
-			schema: `CREATE TABLE events (event_id VARCHAR, raw BLOB)`,
-			seed:   `INSERT INTO events (event_id, raw) VALUES ('evt1', '{}'::BLOB)`,
+			schema: `CREATE TABLE events (event_id VARCHAR, raw TEXT)`,
+			seed:   `INSERT INTO events (event_id, raw) VALUES ('evt1', '{}')`,
 			cfg: collectorConfig{
 				duckDBTable: "events", retentionDays: 1, retentionMaxSize: 1000000,
 			},
@@ -89,8 +89,8 @@ func TestExecuteRetentionPropagatesDeleteErrors(t *testing.T) {
 		},
 		{
 			name:   "successful retention returns nil",
-			schema: `CREATE TABLE events (event_id VARCHAR, timestamp VARCHAR, raw BLOB)`,
-			seed:   `INSERT INTO events (event_id, timestamp, raw) VALUES ('old', '2020-01-01T00:00:00Z', '{}'::BLOB), ('new', '2099-01-01T00:00:00Z', '{}'::BLOB)`,
+			schema: `CREATE TABLE events (event_id VARCHAR, timestamp VARCHAR, raw TEXT)`,
+			seed:   `INSERT INTO events (event_id, timestamp, raw) VALUES ('old', '2020-01-01T00:00:00Z', '{}'), ('new', '2099-01-01T00:00:00Z', '{}')`,
 			cfg: collectorConfig{
 				duckDBTable: "events", retentionDays: 1, retentionMaxSize: 1000000,
 			},
