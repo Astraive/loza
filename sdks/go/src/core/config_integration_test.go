@@ -88,16 +88,14 @@ func TestNewClientUsesDefaultsWhenHomeDirectoryUnavailable(t *testing.T) {
 	if _, err := os.Stat(defaultsPath); err != nil {
 		t.Fatalf("stat defaults file: %v", err)
 	}
-	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
 	t.Chdir(t.TempDir())
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && strings.HasPrefix(key, "LOZA_") {
+			t.Setenv(key, "")
+		}
+	}
 	for _, key := range []string{
-		"LOZA_DSN",
-		"LOZA_COLLECTOR_URL",
-		"LOZA_SERVICE_NAME",
-		"LOZA_ENABLE_COMPRESSION",
-		"LOZA_BATCH_SIZE",
-		"LOZA_MAX_BUFFER_SIZE",
-		"LOZA_TIMEOUT",
 		"HOME",
 		"USERPROFILE",
 		"HOMEDRIVE",
@@ -106,6 +104,7 @@ func TestNewClientUsesDefaultsWhenHomeDirectoryUnavailable(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
+	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
 	if _, err := os.UserHomeDir(); err == nil {
 		t.Skip("platform does not report an error for an empty home-directory environment")
 	}
