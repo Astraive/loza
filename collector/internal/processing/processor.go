@@ -168,21 +168,24 @@ type Processor struct {
 // with an error, those n bytes are already persisted. Re-writing the entire
 // buffer from the start (the previous behaviour) duplicates that prefix and
 // corrupts the JSONL record. Each attempt therefore writes only the suffix
-// that has not been persisted yet. mu serializes concurrent writers, and
-// maxAttempts bounds the retries.
+// that has not been persisted yet. mu serializes the entire logical append,
+// including retries, and maxAttempts bounds the retries.
 func appendAll(f appendWriter, mu *sync.Mutex, data []byte) error {
 	mu.Lock()
 	defer mu.Unlock()
-	return appendAllLocked(f, data)
+	return appendAllLockedWithWait(f, data, time.Sleep)
 }
 
-func appendAllLocked(f appendWriter, data []byte) error {
+// appendAllLockedWithWait retries one logical append while the caller holds the
+// mutex protecting f.
+func appendAllLockedWithWait(f appendWriter, data []byte, wait func(time.Duration)) error {
 	const maxAttempts = 3
+
 	written := 0
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			time.Sleep(10 * time.Millisecond * time.Duration(attempt+1))
+			wait(10 * time.Millisecond * time.Duration(attempt+1))
 		}
 		n, err := f.Write(data[written:])
 		written += n
@@ -674,6 +677,10 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func (p *Processor) writeDLQ(raw []byte, err error) {
+	p.writeDLQWithWait(raw, err, time.Sleep)
+}
+
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
 	if !p.cfg.DLQEnabled {
 		return
 	}
@@ -702,7 +709,7 @@ func (p *Processor) writeDLQ(raw []byte, err error) {
 			p.dlqMu.Unlock()
 			return
 		}
-		writeErr = appendAllLocked(p.dlqFile, data)
+		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
 	}
 	p.dlqMu.Unlock()
 	if writeErr != nil {

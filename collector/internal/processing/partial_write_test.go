@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // partialWriteFile simulates an O_APPEND file where the first Write persists
@@ -103,6 +104,74 @@ func TestRewriteDLQReportsFailedReopen(t *testing.T) {
 	}
 	if len(f.writeLens) != 0 {
 		t.Fatalf("write reached the detached old descriptor after reopen failure: %v", f.writeLens)
+	}
+}
+
+func TestWriteDLQConcurrentPartialWriteKeepsRecordsContiguous(t *testing.T) {
+	f := &partialWriteFile{}
+	callbacks := make(chan bool, 4)
+	p := &Processor{
+		cfg: Config{
+			DLQEnabled:     true,
+			OnDLQWrite:     func(int64) { callbacks <- true },
+			OnDLQWriteFail: func(int64) { callbacks <- false },
+		},
+		dlqFile: f,
+	}
+	var interleaved bool
+	var secondDone <-chan struct{}
+	wait := func(time.Duration) {
+		if p.dlqMu.TryLock() {
+			p.dlqMu.Unlock()
+			interleaved = true
+			p.writeDLQWithWait([]byte(`{"event":"second"}`), errors.New("failed"), time.Sleep)
+			return
+		}
+		done := make(chan struct{})
+		secondDone = done
+		go func() {
+			p.writeDLQ([]byte(`{"event":"second"}`), errors.New("failed"))
+			close(done)
+		}()
+	}
+	p.writeDLQWithWait([]byte(`{"event":"first"}`), errors.New("failed"), wait)
+	if secondDone != nil {
+		<-secondDone
+	}
+	if interleaved {
+		t.Fatal("second DLQ record reached the file between the first record's partial write and retry")
+	}
+
+	f.mu.Lock()
+	data := append([]byte(nil), f.data...)
+	f.mu.Unlock()
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected two JSONL records, got %d: %q", len(lines), string(data))
+	}
+	for i, want := range []string{`{"event":"first"}`, `{"event":"second"}`} {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(lines[i]), &entry); err != nil {
+			t.Fatalf("record %d is corrupt: %v; content: %q", i, err, string(data))
+		}
+		if got := entry["raw"]; got != want {
+			t.Fatalf("record %d raw event = %v, want %q", i, got, want)
+		}
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case success := <-callbacks:
+			if !success {
+				t.Fatal("unexpected DLQ failure callback")
+			}
+		default:
+			t.Fatal("expected two DLQ success callbacks")
+		}
+	}
+	select {
+	case success := <-callbacks:
+		t.Fatalf("unexpected extra DLQ callback (success=%v)", success)
+	default:
 	}
 }
 
