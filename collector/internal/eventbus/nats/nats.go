@@ -262,7 +262,6 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 	return nil
 }
 
-
 func (b *natsBus) removeSubscription(done chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
