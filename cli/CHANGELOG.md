@@ -10,6 +10,9 @@ All notable changes to this project are documented in this file.
   through finite command tests.
 - Use the linker-injected CLI version consistently in usage, help and `--version`
   output.
+- Count load-generator outcomes from Collector acknowledgements, including
+  partial batches.
+
 
 ## [0.3.4] - 2026-08-26
 
