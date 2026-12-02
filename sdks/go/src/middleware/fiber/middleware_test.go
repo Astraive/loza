@@ -152,7 +152,6 @@ func TestMiddlewareRecordsCustomErrorHandlerStatus(t *testing.T) {
 	}
 }
 
-
 func TestMiddlewareCompletesWhenOuterMiddlewareConsumesError(t *testing.T) {
 	store := configureFiber(t, false)
 	app := fiberpkg.New()
