@@ -16,6 +16,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - OTLP JSON decoding now ignores unknown protobuf message fields as required for
   forward-compatible receivers, while continuing to validate known fields.
 
+- Rust benchmark aggregation now marks the SDK suite skipped until a real
+  Cargo benchmark harness is executed, instead of emitting fabricated passing
+  results.
+
+
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
   `Step` calls instead of `0`.
