@@ -38,8 +38,6 @@ func TestUUIDv7SequenceOverflowContinuesInNewMillisecond(t *testing.T) {
 	base := time.Now().UnixMilli() + 1_000
 	g := &uuidV7Gen{lastMS: base, seq: 0x0FFF} // one increment from overflow
 
-
-
 	first := g.newID()  // overflow ID: (base+1, seq 0)
 	second := g.newID() // must continue as (base+1, seq 1), not restart at 0
 
