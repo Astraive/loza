@@ -225,6 +225,14 @@ func TestParseAcknowledgementCountsInvalidAndQuarantinedAsRejected(t *testing.T)
 	}
 }
 
+func TestParseAcknowledgementRejectsOutcomeCountsExceedingBatchSize(t *testing.T) {
+	const ack = `{"request_id":"ing_test","status":"quarantined","accepted":0,"rejected":0,"invalid":2,"quarantined":1}`
+	if _, err := parseAcknowledgement([]byte(ack), 2); err == nil {
+		t.Fatal("parseAcknowledgement() error = nil, want outcome counts exceeding batch size")
+	}
+}
+
+
 // TestRunCategorizesBatchOutcomes is a regression test for the always-zero
 // Report.Rejected counter: a server that refuses a batch with a 4xx status
 // must have those events counted as rejected rather than as generic errors.
