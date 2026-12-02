@@ -108,7 +108,7 @@ func runEventWithStarter(ctx context.Context, params Params, fn EventFunc, start
 			if err == nil {
 				err = finishErr
 			} else {
-				err = fmt.Errorf("%w; finish failed: %v", err, finishErr)
+				err = fmt.Errorf("%w; finish failed: %w", err, finishErr)
 			}
 		}
 
