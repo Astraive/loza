@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sys
 import time
@@ -568,8 +569,6 @@ class Logger:
         ctx.mark_partial(reason)
 
     def clone_event(self, ctx: EventContext) -> EventContext:
-        import copy
-
         return copy.deepcopy(ctx)
 
     def link_event(self, parent: EventContext, child: EventContext) -> None:

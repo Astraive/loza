@@ -4,7 +4,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from lql_client import Client, ConnectionConfig, ErrorCategory, QueryValue
+from lql_client import Client, ConnectionConfig, ErrorCategory, QueryError, QueryValue
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -47,7 +47,7 @@ def test_query_uses_scoped_route_and_typed_parameters():
 def test_invalid_configuration_has_stable_category():
     try:
         Client(ConnectionConfig(endpoint="http://remote.example", collector="", username="u", password="p"))
-    except Exception as error:
+    except QueryError as error:
         assert getattr(error, "category", None) == ErrorCategory.INVALID_CONFIGURATION
     else:
         raise AssertionError("expected invalid configuration")
@@ -60,9 +60,9 @@ def test_api_key_over_plaintext_http_is_rejected():
     ):
         try:
             Client(config)
-        except Exception as error:
+        except QueryError as error:
             assert getattr(error, "category", None) == ErrorCategory.INVALID_CONFIGURATION
-            assert "require TLS" in str(error)
+            assert "authentication requires TLS" in str(error)
         else:
             raise AssertionError(f"expected plaintext API-key rejection for {config}")
 
