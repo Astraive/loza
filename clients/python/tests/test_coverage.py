@@ -3,14 +3,21 @@ from __future__ import annotations
 import base64
 import io
 import json
-import socket
 import urllib.error
 import urllib.parse
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
-from lql_client import Client, ConnectionConfig, ErrorCategory, QueryColumn, QueryError, QueryResult, QueryValue
+from lql_client import (
+    Client,
+    ConnectionConfig,
+    ErrorCategory,
+    QueryColumn,
+    QueryError,
+    QueryResult,
+    QueryValue,
+)
 from lql_client.client import _http_error, _parse_dsn, _valid_collector
 
 
@@ -19,7 +26,7 @@ class FakeResponse:
         self.payload = payload
         self.status = status
 
-    def __enter__(self) -> "FakeResponse":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_args: object) -> None:
@@ -336,7 +343,6 @@ def test_query_sends_low_limit_as_one(monkeypatch: pytest.MonkeyPatch) -> None:
     ("exception", "category"),
     [
         (TimeoutError("slow"), ErrorCategory.TIMEOUT),
-        (socket.timeout("slow"), ErrorCategory.TIMEOUT),
         (urllib.error.URLError(TimeoutError("slow")), ErrorCategory.TIMEOUT),
         (urllib.error.URLError("offline"), ErrorCategory.TRANSPORT),
     ],
