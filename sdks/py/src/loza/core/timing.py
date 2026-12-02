@@ -275,18 +275,21 @@ def _attrs_to_fields(attrs: tuple[Attr, ...], fields: dict[str, Any]) -> dict[st
 
 
 def with_process(ctx: Any, name: str, *attrs: Attr, **fields: Any) -> ProcessHandle:
+    handle = ctx.start_process(name, **_attrs_to_fields(attrs, fields))
     _register_timing_attr_policies(ctx, attrs)
-    return ctx.start_process(name, **_attrs_to_fields(attrs, fields))
+    return handle
 
 
 def with_group(ctx: Any, name: str, *attrs: Attr, **fields: Any) -> GroupHandle:
+    handle = ctx.start_group(name, **_attrs_to_fields(attrs, fields))
     _register_timing_attr_policies(ctx, attrs)
-    return ctx.start_group(name, **_attrs_to_fields(attrs, fields))
+    return handle
 
 
 def with_timer(ctx: Any, name: str, *attrs: Attr, **fields: Any) -> TimerHandle:
+    handle = ctx.start_timer(name, **_attrs_to_fields(attrs, fields))
     _register_timing_attr_policies(ctx, attrs)
-    return ctx.start_timer(name, **_attrs_to_fields(attrs, fields))
+    return handle
 
 
 def finish_group_error(handle: GroupHandle, error: BaseException, **attrs: object) -> None:

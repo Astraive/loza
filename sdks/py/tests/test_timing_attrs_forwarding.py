@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 import loza
 
 
@@ -285,3 +286,37 @@ def test_facade_timing_policies_apply_before_completion_overrides():
         "group-completion-secret",
     ):
         assert secret not in sink.events[0]
+
+
+def test_rejected_timing_starts_do_not_register_attr_policies():
+    logger, _ = loza.TestLogger()
+    ctx = logger.start_event(loza.Params(event="test.rejected.timing.attrs"))
+    logger.finish(ctx, "success")
+
+    policies_before = (
+        ctx._sensitive_keys.copy(),
+        ctx._hash_keys.copy(),
+        ctx._drop_keys.copy(),
+    )
+    state_before = ctx.event_state
+    starts = (
+        (loza.with_process, "process"),
+        (loza.with_group, "group"),
+        (loza.with_timer, "timer"),
+    )
+    for start, name in starts:
+        with pytest.raises(loza.EventClosedError):
+            start(
+                ctx,
+                name,
+                loza.Attr(f"{name}_sensitive", "secret", sensitive=True),
+                loza.Attr(f"{name}_hashed", "value", hash_value=True),
+                loza.Attr(f"{name}_dropped", "value", drop=True),
+            )
+
+    assert ctx.event_state == state_before
+    assert (
+        ctx._sensitive_keys,
+        ctx._hash_keys,
+        ctx._drop_keys,
+    ) == policies_before
