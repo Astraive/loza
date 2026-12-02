@@ -110,6 +110,24 @@ class TestRunCheckTimeout(unittest.TestCase):
                     expected_result_stderr += f"\n{expected_stderr}"
                 self.assertEqual(result.stderr, expected_result_stderr)
 
+    def test_timeout_normalizes_bytes_and_text_output(self):
+        check = _check(sys.executable, "-c", "pass")
+        for output in (b"partial output", "partial output"):
+            with self.subTest(output_type=type(output).__name__):
+                with mock.patch.object(runner.subprocess, "run") as run:
+                    run.side_effect = subprocess.TimeoutExpired(
+                        cmd=check.command,
+                        timeout=1.0,
+                        output=output,
+                        stderr=output,
+                    )
+                    result = runner._run_check(check, verbose=False, timeout=1.0)
+
+                self.assertFalse(result.passed)
+                self.assertEqual(result.returncode, runner.TIMEOUT_RETURN_CODE)
+                self.assertEqual(result.stdout, "partial output")
+                self.assertEqual(result.stderr, "timed out after 1s\npartial output")
+
     def test_fast_command_still_passes(self):
         result = runner._run_check(
             _check(sys.executable, "-c", "print('ok')"),
