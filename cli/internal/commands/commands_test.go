@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"encoding/json"
 	"context"
 	"errors"
 	"flag"
@@ -701,6 +702,69 @@ func TestIncidentCommandRendersGraphOnSuccess(t *testing.T) {
 	}
 	if stderr != "" {
 		t.Fatalf("unexpected stderr warning on successful graph fetch: %q", stderr)
+	}
+}
+
+func TestIncidentCommandParsesFlagsAroundID(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		wantMode  string
+		wantDepth string
+		wantErr   bool
+	}{
+		{name: "ID before mode", args: []string{"inc_1", "--mode", "deep"}, wantMode: "deep", wantDepth: "3"},
+		{name: "invalid mode after ID", args: []string{"inc_1", "--mode", "invalid"}, wantErr: true},
+		{name: "depth after ID", args: []string{"inc_1", "--depth", "5"}, wantMode: "fast", wantDepth: "5"},
+		{name: "flags before ID", args: []string{"--mode", "deep", "--depth", "4", "inc_1"}, wantMode: "deep", wantDepth: "4"},
+		{name: "unknown trailing argument", args: []string{"inc_1", "--mode", "deep", "extra"}, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requested := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requested = true
+				switch r.URL.Path {
+				case "/reconstruct":
+					var body map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Errorf("decode reconstruction request: %v", err)
+					}
+					if body["incident_id"] != "inc_1" || body["mode"] != tt.wantMode {
+						t.Errorf("unexpected reconstruction payload: %#v", body)
+					}
+					_, _ = w.Write([]byte(`{"incident_id":"inc_1","related_services":[],"causal_chain":[],"symptoms":[],"suggested_remediations":[]}`))
+				case "/graph/incident/inc_1":
+					if got := r.URL.Query().Get("depth"); got != tt.wantDepth {
+						t.Errorf("graph depth = %q, want %q", got, tt.wantDepth)
+					}
+					_, _ = w.Write([]byte(`{"nodes":[],"edges":[]}`))
+				default:
+					t.Errorf("unexpected request path %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := config.Config{Cortex: &config.CortexConfig{URL: srv.URL}}
+			err := IncidentCommand(context.Background(), cfg, tt.args)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected argument validation error")
+				}
+				if requested {
+					t.Fatal("invalid arguments must be rejected before any request")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("incident command: %v", err)
+			}
+			if !requested {
+				t.Fatal("expected incident request")
+			}
+		})
 	}
 }
 

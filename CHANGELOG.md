@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 ### Fixed
 - Documentation: correct the pipe separators in Collector and main-guide LQL examples.
+- Go CLI: incident flags following the positional ID are parsed and validated.
+
 
 - CLI: leading output formats are validated before command dispatch without consuming subcommand output-file paths.
 
