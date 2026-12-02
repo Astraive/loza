@@ -1,21 +1,18 @@
 /**
- * Child-process fixture for version-browser-guard.test.ts.
- *
- * Runs in an isolated `bun test` process so the `node:fs` mock is applied
- * before anything else loads the version module. This file is intentionally
- * not named `*.test.ts` so the main suite does not pick it up directly.
+ * Bun-only child-process fixture for version-browser-guard.test.ts.
+ * The Vitest path mocks node:fs directly in its Node test process instead.
  */
-import { expect, mock, test } from 'bun:test';
+import { afterEach, expect, mock, test } from 'bun:test';
+
+afterEach(() => mock.restore());
 
 test('version module loads when node:fs is unavailable', async () => {
-  // Emulate a browser/non-Node runtime in which the `node:fs` specifier is
-  // not resolvable. A static import throws while the module is being linked,
-  // before any try/catch in the module body can run.
+  // Simulate a browser/non-Node runtime where node:fs cannot be loaded.
   mock.module('node:fs', () => ({
     get existsSync() {
       throw new Error('node:fs is unavailable in this environment');
     },
-    readFileSync() {
+    get readFileSync() {
       throw new Error('node:fs is unavailable in this environment');
     },
   }));
@@ -23,3 +20,26 @@ test('version module loads when node:fs is unavailable', async () => {
   const { SDK_VERSION } = await import('../../src/config/version.ts');
   expect(SDK_VERSION).toBe('0.4.1');
 });
+
+test('version module falls back when metadata is absent', async () => {
+  mock.module('node:fs', () => ({
+    existsSync: () => false,
+    readFileSync: () => {
+      throw new Error('readFileSync should not run when metadata is absent');
+    },
+  }));
+
+  const { SDK_VERSION } = await import('../../src/config/version.ts?metadata-absent');
+  expect(SDK_VERSION).toBe('0.4.1');
+});
+
+test('version module falls back when metadata has no version', async () => {
+  mock.module('node:fs', () => ({
+    existsSync: () => true,
+    readFileSync: () => 'version:\n',
+  }));
+
+  const { SDK_VERSION } = await import('../../src/config/version.ts?metadata-invalid');
+  expect(SDK_VERSION).toBe('0.4.1');
+});
+
