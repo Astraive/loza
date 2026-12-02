@@ -9,6 +9,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 ### Fixed
 - Documentation: correct the pipe separators in Collector and main-guide LQL examples.
 
+- CLI: leading output formats are validated before command dispatch without consuming subcommand output-file paths.
+
 - Go request examples now call `Emit` after successful and failed completion and
   preserve application errors when instrumentation completion or delivery fails.
 - Collector: serialize each DLQ/quarantine JSONL record through all partial-write retries.
