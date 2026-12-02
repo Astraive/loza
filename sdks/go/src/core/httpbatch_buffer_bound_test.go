@@ -51,14 +51,27 @@ func TestHTTPBatchSinkBoundsBufferOnOverflow(t *testing.T) {
 	_ = sink.Close(context.Background())
 }
 
-func TestHTTPBatchSinkBoundsRetainedFailedBatch(t *testing.T) {
-	server := failingCollector(t)
-	defer server.Close()
+func TestHTTPBatchSinkFailedRestoreUsesConfiguredMaxBufferSize(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			close(entered)
+			<-release
+			http.Error(w, "retry", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
 
 	var drops atomic.Int64
 	sink, err := HTTPBatchSink(HTTPBatchSinkConfig{
 		Endpoint:      server.URL,
-		BatchSize:     1, // every write triggers a failing flush
+		BatchSize:     100,
 		FlushInterval: time.Hour,
 		MaxBufferSize: 2,
 		OnDrop:        func(string) { drops.Add(1) },
@@ -66,18 +79,48 @@ func TestHTTPBatchSinkBoundsRetainedFailedBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HTTPBatchSink: %v", err)
 	}
+	t.Cleanup(func() {
+		unblock()
+		_ = sink.Close(context.Background())
+	})
 	impl := sink.(*httpBatchSink)
-	for i := 0; i < 6; i++ {
-		// Errors are expected: the collector keeps rejecting the batch.
-		_ = sink.WriteEvent(context.Background(), []byte("event\n"), nil)
+
+	first := make(chan error, 1)
+	go func() {
+		first <- impl.WriteBatch(context.Background(), [][]byte{[]byte("a\n"), []byte("b\n")}, nil)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		unblock()
+		t.Fatal("failed batch did not start delivery")
 	}
-	if got := impl.Size(); got > 2 {
-		t.Fatalf("buffered events = %d, want <= MaxBufferSize 2", got)
+
+	for _, event := range [][]byte{[]byte("c\n"), []byte("d\n")} {
+		if err := sink.WriteEvent(context.Background(), event, nil); err != nil {
+			t.Fatalf("buffer event: %v", err)
+		}
 	}
-	if impl.DroppedCount() == 0 || drops.Load() == 0 {
-		t.Fatal("expected dropped-event metrics under sustained collector failure")
+	unblock()
+	if err := <-first; err == nil {
+		t.Fatal("expected failed batch response")
 	}
-	_ = sink.Close(context.Background())
+
+	if got := impl.Size(); got != 2 {
+		t.Fatalf("restored buffer = %d, want MaxBufferSize 2", got)
+	}
+	if got := impl.DroppedCount(); got != 2 {
+		t.Fatalf("dropped count = %d, want 2", got)
+	}
+	if got := drops.Load(); got != 2 {
+		t.Fatalf("OnDrop notifications = %d, want 2", got)
+	}
+	impl.mu.Lock()
+	retained := [2]string{string(impl.buf[0]), string(impl.buf[1])}
+	impl.mu.Unlock()
+	if retained != [2]string{"c\n", "d\n"} {
+		t.Fatalf("retained events = %q, want newest events [c d]", retained)
+	}
 }
 
 func TestHTTPBatchSinkWriteBatchAppliesBufferCap(t *testing.T) {
