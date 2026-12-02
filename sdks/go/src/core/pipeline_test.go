@@ -371,6 +371,7 @@ func goroutineBlockedInPipelineEnqueue(id string, stack []byte) bool {
 
 func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
 	sink := newGateSinkWriter()
+	defer close(sink.gate)
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     1,
 		Workers:       1,
