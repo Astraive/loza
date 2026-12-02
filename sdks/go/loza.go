@@ -4,7 +4,9 @@ package loza
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1064,6 +1066,13 @@ func canonicalGoldenJSON(s string) (string, error) {
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
+		return "", err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return "", errors.New("unexpected second JSON value")
+		}
 		return "", err
 	}
 	b, err := json.Marshal(v)
