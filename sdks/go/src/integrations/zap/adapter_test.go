@@ -828,6 +828,10 @@ type partialOmitZeroPayload struct {
 	Bad   failingJSONValue `json:"bad"`
 }
 
+type partialAnyOmitZeroPayload struct {
+	Value any `json:"value,omitzero"`
+}
+
 type partialTextMapPayload struct {
 	Values map[partialTextMapKey]string `json:"values"`
 	Bad    failingJSONValue             `json:"bad"`
@@ -874,6 +878,15 @@ type partialNilPointerZeroPayload struct {
 	Value any `json:"value,omitzero"`
 }
 
+type partialNilSafePointerZeroer struct{}
+
+func (value *partialNilSafePointerZeroer) IsZero() bool {
+	return value == nil
+}
+
+type partialDeclaredZeroerPayload struct {
+	Value interface{ IsZero() bool } `json:"value,omitzero"`
+}
 
 func partialTaggedStringValue(tag, value string) any {
 	typeOfString := reflect.TypeOf("")
@@ -1038,6 +1051,43 @@ func TestAdapterCorePartialJSONFallbackPreservesEncodingJSONEdgeCases(t *testing
 			}
 			if string(encoded) != test.want {
 				t.Fatalf("partial JSON = %s, want %s", encoded, test.want)
+			}
+		})
+	}
+}
+
+func TestAdapterCorePartialJSONFallbackUsesDeclaredInterfaceForOmitZero(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{
+			name:  "any does not inspect dynamic IsZero",
+			value: partialAnyOmitZeroPayload{Value: isZeroJSONTestValue(7)},
+		},
+		{
+			name:  "declared IsZero interface omits typed nil",
+			value: partialDeclaredZeroerPayload{Value: (*partialNilSafePointerZeroer)(nil)},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			want, err := json.Marshal(test.value)
+			if err != nil {
+				t.Fatalf("marshal oracle value: %v", err)
+			}
+
+			snapshot, ok := snapshotPartialJSON(reflect.ValueOf(test.value), make(map[cloneVisit]bool))
+			if !ok {
+				t.Fatal("partial JSON fallback failed")
+			}
+			got, err := json.Marshal(snapshot)
+			if err != nil {
+				t.Fatalf("marshal partial snapshot: %v", err)
+			}
+			if string(got) != string(want) {
+				t.Fatalf("partial JSON = %s, encoding/json = %s", got, want)
 			}
 		})
 	}

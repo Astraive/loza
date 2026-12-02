@@ -636,16 +636,14 @@ func isZeroJSONField(value reflect.Value) bool {
 		if value.IsNil() {
 			return true
 		}
-		dynamic := value.Elem()
-		if dynamic.Kind() == reflect.Pointer && dynamic.IsNil() {
-			return value.IsZero()
-		}
 		if value.Type().Implements(zeroerType) {
+			dynamic := value.Elem()
+			if dynamic.Kind() == reflect.Pointer && dynamic.IsNil() {
+				return true
+			}
 			return value.Interface().(jsonIsZeroer).IsZero()
 		}
-		if dynamic.CanInterface() && dynamic.Type().Implements(zeroerType) {
-			return dynamic.Interface().(jsonIsZeroer).IsZero()
-		}
+		return value.IsZero()
 	case reflect.Pointer:
 		if value.IsNil() {
 			return true
