@@ -28,6 +28,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
   forward-compatible receivers, while continuing to validate known fields.
 - Go SDK: `RunEvent` preserves both application and finish errors for unwrapping when both fail.
 
+- Go Fiber middleware now offers an error-handler wrapper to record the final served status without consuming errors from outer middleware.
+
 - Rust benchmark aggregation now marks the SDK suite skipped until a real
   Cargo benchmark harness is executed, instead of emitting fabricated passing
   results.

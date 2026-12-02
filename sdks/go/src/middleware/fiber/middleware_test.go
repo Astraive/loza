@@ -25,7 +25,7 @@ func configureFiber(t *testing.T, panicRecovery bool) *loza.MemorySinkStore {
 
 func TestMiddlewareEmitsSuccessAndErrorEvents(t *testing.T) {
 	store := configureFiber(t, false)
-	app := fiberpkg.New()
+	app := fiberpkg.New(fiberpkg.Config{ErrorHandler: WrapErrorHandler(nil)})
 	app.Use(Middleware())
 	app.Get("/ok", func(c *fiberpkg.Ctx) error { return c.SendString("ok") })
 	app.Get("/error", func(*fiberpkg.Ctx) error { return errors.New("handler failure") })
@@ -82,7 +82,7 @@ func TestMiddlewareRecordedStatusMatchesServedStatus(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store := configureFiber(t, false)
-			app := fiberpkg.New()
+			app := fiberpkg.New(fiberpkg.Config{ErrorHandler: WrapErrorHandler(nil)})
 			app.Use(Middleware())
 			app.Get("/case", tt.handler)
 
@@ -110,9 +110,88 @@ func TestMiddlewareRecordedStatusMatchesServedStatus(t *testing.T) {
 	}
 }
 
-func TestMiddlewareSkipsRouteForUnmatchedRequests(t *testing.T) {
+func TestMiddlewareRecordsCustomErrorHandlerStatus(t *testing.T) {
+	store := configureFiber(t, false)
+	app := fiberpkg.New(fiberpkg.Config{
+		ErrorHandler: WrapErrorHandler(func(c *fiberpkg.Ctx, _ error) error {
+			return c.Status(http.StatusTeapot).SendString("custom error")
+		}),
+	})
+	outerError := error(nil)
+	app.Use(func(c *fiberpkg.Ctx) error {
+		outerError = c.Next()
+		return outerError
+	})
+	app.Use(Middleware())
+	app.Get("/error", func(*fiberpkg.Ctx) error {
+		return errors.New("handler failure")
+	})
+
+	req, err := http.NewRequest(http.MethodGet, "/error", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp.StatusCode != http.StatusTeapot {
+		t.Fatalf("served status = %d, want %d", resp.StatusCode, http.StatusTeapot)
+	}
+	if outerError == nil || outerError.Error() != "handler failure" {
+		t.Fatalf("outer middleware error = %v, want handler failure", outerError)
+	}
+	if err := loza.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("events = %d, want 1", store.Len())
+	}
+	if got := store.Events()[0].StatusCode; got != http.StatusTeapot {
+		t.Fatalf("recorded status_code = %d, want %d", got, http.StatusTeapot)
+	}
+}
+
+
+func TestMiddlewareCompletesWhenOuterMiddlewareConsumesError(t *testing.T) {
 	store := configureFiber(t, false)
 	app := fiberpkg.New()
+	app.Use(Middleware())
+	app.Use(func(c *fiberpkg.Ctx) error {
+		if err := c.Next(); err != nil {
+			return c.Status(http.StatusTeapot).SendString("handled outside")
+		}
+		return nil
+	})
+	app.Get("/error", func(*fiberpkg.Ctx) error {
+		return errors.New("handler failure")
+	})
+
+	req, err := http.NewRequest(http.MethodGet, "/error", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	resp, err := app.Test(req)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp.StatusCode != http.StatusTeapot {
+		t.Fatalf("served status = %d, want %d", resp.StatusCode, http.StatusTeapot)
+	}
+	if err := loza.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("events = %d, want 1", store.Len())
+	}
+	if got := store.Events()[0].StatusCode; got != http.StatusTeapot {
+		t.Fatalf("recorded status_code = %d, want %d", got, http.StatusTeapot)
+	}
+}
+
+func TestMiddlewareSkipsRouteForUnmatchedRequests(t *testing.T) {
+	store := configureFiber(t, false)
+	app := fiberpkg.New(fiberpkg.Config{ErrorHandler: WrapErrorHandler(nil)})
 	app.Use(Middleware())
 	app.Get("/users/:id", func(c *fiberpkg.Ctx) error { return c.SendString("ok") })
 
