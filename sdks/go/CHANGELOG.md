@@ -17,8 +17,8 @@ All notable changes to the LOZA Go SDK are documented in this file.
 
 - Saturate `uint` slow-request thresholds above `MaxInt64`, matching `uint64` behavior.
 
-- Corrected the state-machine docs and example to scope idempotent public emits to
-  calls after successful delivery; concurrent calls return `EventClosedError`.
+- Clarified public emit idempotence after successful delivery, accepted async enqueue,
+  or sampling out; concurrent in-flight calls return transition errors.
 - **Migration note:** `core.ExpandDotKeys` now returns an additional trailing `error`
   and validates that `keys`, `kinds` and `values` have equal length. Callers must
   update from five return values to six and handle the new error (mismatched inputs

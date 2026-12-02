@@ -12,7 +12,7 @@ This implementation satisfies the following requirements:
 - **1.3**: Transition to active state on Enrich, Set, or Add
 - **1.4**: Transition to finished state on Finish or FinishError
 - **1.5**: Transition to emitting state on Emit
-- **1.6**: Transition to emitted state on successful collector acknowledgment
+- **1.6**: Transition to emitted when sync delivery accepts the event, no sinks are configured, an async enqueue is accepted, or sampling drops it
 - **1.7**: Transition to validation_failed state on schema validation failure
 - **1.8**: Transition to delivery_failed state on delivery failure after retries
 - **1.9**: Rejection of invalid state transitions
@@ -50,7 +50,7 @@ const (
 - **active**: Event is being enriched with data via `Enrich()`, `Set()`, or `Add()`
 - **finished**: Event has been marked complete via `Finish()` or `FinishError()`
 - **emitting**: Event is being sent to the collector (transient state)
-- **emitted**: Event has been successfully delivered to the collector
+- **emitted**: Logger marks the event emitted after sync delivery accepts it, no sinks are configured, an async enqueue is accepted, or sampling drops it
 - **validation_failed**: Event failed schema validation
 - **delivery_failed**: Event delivery failed after all retries
 
@@ -101,18 +101,23 @@ const (
 | created             | active              | Enrich(), Set(), Add()           |
 | active              | finished            | Finish(), FinishError()          |
 | finished            | emitting            | Emit()                           |
-| emitting            | emitted             | Successful delivery              |
+| emitting            | emitted             | Sync accept, async enqueue, or sample-out |
 | emitting            | validation_failed   | Schema validation failure        |
-| emitting            | delivery_failed     | Delivery failure after retries   |
+| emitting            | delivery_failed     | Delivery failure                 |
 
 ## Invalid State Transitions
 
-The public logger API treats an event as idempotently emitted only after a
-successful delivery: repeated calls then return nil without sending it again.
-Calls made while another emit is in progress return `EventClosedError` with state
-`emitting`; they are not treated as successful repeated emits. If that delivery
-later fails, a subsequent call may also return `EventClosedError` for the
-`delivery_failed` state.
+Public logger emit calls begun after the event reaches the `emitted` state return
+nil without sending it again. The logger can mark an event emitted after sync
+delivery accepts it (or when no sinks are configured), after accepting an async
+enqueue, or after sampling drops it; for async delivery, `emitted` does not mean
+the sink has completed delivery.
+
+A call whose state check sees `emitting`, `delivery_failed`, or `validation_failed` returns
+`EventClosedError` for that state. If concurrent calls both pass the initial state
+check before either begins the transition, the `beginEmit()` guard rejects the
+second transition: it returns `EventClosedError` if the first emit is still in
+progress, or `DuplicateEmitError` if that emit has already reached `emitted`.
 
 - Cannot modify an `emitted` event (returns `EventClosedError`)
 - Cannot finish an `emitted` event (returns `EventClosedError`)
@@ -238,10 +243,12 @@ type EventClosedError struct {
 ### DuplicateEmitError
 
 `DuplicateEmitError` is returned by the internal `beginEmit()` transition when it
-rejects an already-emitted event. Public logger calls made after successful
-delivery (`Logger.Emit`, `EmitEvent`, and `EmitEventWithContext`) return nil and do
-not emit the event again. A call concurrent with an in-progress emit returns
-`EventClosedError` for the `emitting` state instead.
+rejects an already-emitted event. A public logger call whose initial state check
+sees `emitted` returns nil and does not emit the event again. If concurrent calls
+both pass that check before either begins the transition, the second call can
+instead receive `EventClosedError` (`emitting`) or `DuplicateEmitError` (`emitted`)
+from the transition guard. Calls whose initial state check sees `delivery_failed`
+or `validation_failed` return `EventClosedError`.
 
 ```go
 type DuplicateEmitError struct {
@@ -347,7 +354,7 @@ if err != nil {
     }
 }
 
-// Calling Emit again after successful emission is idempotent and returns nil.
+// Calling Emit again after the event reaches emitted is idempotent and returns nil.
 err = loza.Emit(ctx)
 if err != nil {
     fmt.Printf("Unexpected repeated Emit error: %v\n", err)
@@ -414,8 +421,8 @@ Some methods automatically transition states:
 2. **Check errors**: Always check errors from state-modifying methods
 3. **Use GetState() for debugging**: Query event state when troubleshooting
 4. **Handle terminal states**: Be prepared for `EventClosedError` in long-running contexts
-5. **Rely on idempotent public emits after success**: Calls after successful delivery
-   return nil, so an explicit call and a deferred call can coexist.
+5. **Rely on idempotent public emits once emitted**: Later calls return nil, including
+   after sampling out or acceptance into the asynchronous queue.
 
 ## Future Enhancements
 

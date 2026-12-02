@@ -10,7 +10,7 @@ The LOZA SDK implements a strict event lifecycle state machine with the followin
 - **active**: Event is being enriched with data
 - **finished**: Event has been marked complete
 - **emitting**: Event is being sent to collector (transient)
-- **emitted**: Event successfully delivered
+- **emitted**: Logger marks the event emitted after sync acceptance, no sinks, accepted async enqueue, or sampling out
 - **validation_failed**: Event failed schema validation
 - **delivery_failed**: Event delivery failed after retries
 
@@ -45,7 +45,7 @@ Demonstrates error event lifecycle:
 Shows what happens when you try invalid operations:
 - Modifying an emitted event (fails with EventClosedError)
 - Finishing an emitted event (fails with EventClosedError)
-- Repeating `Emit()` after successful emission is idempotent (returns nil; no duplicate event)
+- Repeating `Emit()` after the event reaches `emitted` is idempotent (returns nil; no duplicate event)
 
 ### 4. Array Field Operations
 
@@ -77,10 +77,13 @@ created → active → finished → emitting → emitted
 
 ### Error Types
 
-- `EventClosedError`: Returned when trying to modify a terminal state event
-- `DuplicateEmitError`: Returned by internal `beginEmit()` for already-emitted events.
-  Public logger calls are idempotent after successful emission; calls concurrent with
-  an in-progress emit return `EventClosedError` for the `emitting` state.
+- `EventClosedError`: Returned when an emit sees `emitting`, `delivery_failed`, or `validation_failed`, or when modifying a terminal event
+- `DuplicateEmitError`: The internal `beginEmit()` guard rejects an already-emitted event.
+  Calls begun after the event reaches `emitted` return nil. Concurrent calls that
+  both pass the initial state check can receive `EventClosedError` if the first
+  emit is still in progress, or `DuplicateEmitError` if it already reached
+  `emitted`; calls whose check sees `delivery_failed` or `validation_failed`
+  return `EventClosedError`.
 - `EventAlreadyFinishedError`: Returned when trying to finish an already-finished event
 
 ## Expected Output
