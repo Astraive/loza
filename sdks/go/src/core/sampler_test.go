@@ -50,6 +50,22 @@ func TestSampleSlowRequestsNumericThresholds(t *testing.T) {
 	}
 }
 
+func TestSampleSlowRequestsMaxUintThreshold(t *testing.T) {
+	maxUint := ^uint(0)
+	want := int64(maxUint)
+	if uint64(maxUint) > math.MaxInt64 {
+		want = math.MaxInt64
+	}
+	got, ok := numericThresholdMS(maxUint)
+	if !ok || got != want {
+		t.Fatalf("numericThresholdMS(MaxUint) = (%d, %t), want (%d, true)", got, ok, want)
+	}
+
+	if SampleSlowRequests(maxUint).ShouldSample(&Event{DurationMS: 150}) {
+		t.Fatal("MaxUint threshold should not sample an ordinary-duration event")
+	}
+}
+
 // TestSampleRateLimitedInitialBurst verifies that a freshly constructed limiter
 // does not start with a full bucket. Before this fix, SampleRateLimited(2, ...)
 // initialized tokens to 2 and accepted two events immediately (plus two more
