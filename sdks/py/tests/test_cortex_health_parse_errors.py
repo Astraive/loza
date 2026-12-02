@@ -36,6 +36,7 @@ def test_health_and_ready_accept_valid_json(monkeypatch: pytest.MonkeyPatch) -> 
     assert client.health() is True
     assert client.ready() is True
 
+
 @pytest.mark.parametrize("payload", [b"[]", b"null", b"42", b'"ok"'])
 def test_health_and_ready_return_false_for_non_object_json(
     monkeypatch: pytest.MonkeyPatch,
