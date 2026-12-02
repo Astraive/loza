@@ -79,13 +79,14 @@ type natsBus struct {
 }
 
 // subscription holds the shutdown hooks for one Subscribe call. cancel stops
-// the consumer's context (unblocking a pending iter.Next via NextContext) and
-// stop invalidates the message iterator.
+// the consumer context, stop invalidates the iterator, and stopBus releases
+// the hook connecting the subscription to the bus lifecycle.
 type subscription struct {
-	cancel context.CancelFunc
-	stop   func()
-	done   chan struct{}
-	subs   []*jetstream.Consumer
+	cancel  context.CancelFunc
+	stop    func()
+	stopBus func() bool
+	done    chan struct{}
+	cleanup func()
 }
 
 // New creates a new NATS JetStream event bus.
@@ -192,14 +193,10 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 		durable = b.cfg.Durable
 	}
 
+	// A subscription ends when either its caller or the whole bus closes.
 	// Preserve the caller's values and deadline while also tying the
 	// subscription lifetime to the bus.
-	subCtx, cancelSub := context.WithCancel(ctx)
-	stopBusWatch := context.AfterFunc(b.ctx, cancelSub)
-	cancel := func() {
-		stopBusWatch()
-		cancelSub()
-	}
+	subCtx, cancel := context.WithCancel(ctx)
 	consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.cfg.Stream, jetstream.ConsumerConfig{
 		Durable:       durable,
 		FilterSubject: subject,
@@ -218,7 +215,27 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 		return fmt.Errorf("eventbus/nats: messages: %w", err)
 	}
 	stoppingIter := &onceStoppableIterator{stoppableIterator: iter}
-
+	done := make(chan struct{})
+	var cleanupOnce sync.Once
+	var watchesMu sync.Mutex
+	var stopCaller func() bool
+	var stopBus func() bool
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			watchesMu.Lock()
+			stopCallerWatch, stopBusWatch := stopCaller, stopBus
+			watchesMu.Unlock()
+			if stopCallerWatch != nil {
+				stopCallerWatch()
+			}
+			if stopBusWatch != nil {
+				stopBusWatch()
+			}
+			cancel()
+			stoppingIter.Stop()
+			b.removeSubscription(done)
+		})
+	}
 	b.mu.Lock()
 	if b.closed.Load() {
 		b.mu.Unlock()
@@ -226,14 +243,19 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 		stoppingIter.Stop()
 		return eventbus.ErrBusClosed
 	}
-	done := make(chan struct{})
-	b.subs = append(b.subs, subscription{cancel: cancel, stop: stoppingIter.Stop, done: done})
+	sub := subscription{cancel: cancel, stop: stoppingIter.Stop, done: done, cleanup: cleanup}
+	b.subs = append(b.subs, sub)
+	watchesMu.Lock()
+	stopCaller = context.AfterFunc(ctx, cleanup)
+	stopBus = context.AfterFunc(b.ctx, cleanup)
+	watchesMu.Unlock()
+	b.subs[len(b.subs)-1].stopBus = stopBus
 	b.mu.Unlock()
 
 	go func() {
 		defer close(done)
 		defer b.removeSubscription(done)
-		defer cancel()
+		defer cleanup()
 		b.consume(subCtx, stoppingIter, subject, handler)
 	}()
 
@@ -327,13 +349,27 @@ func (b *natsBus) Close(_ context.Context) error {
 		return nil
 	}
 	b.mu.Lock()
-	for _, sub := range b.subs {
-		sub.cancel()
-		sub.stop()
-	}
+	subs := b.subs
 	b.subs = nil
 	b.mu.Unlock()
-	b.cancel()
+	for _, sub := range subs {
+		if sub.cleanup != nil {
+			sub.cleanup()
+			continue
+		}
+		if sub.stopBus != nil {
+			sub.stopBus()
+		}
+		if sub.cancel != nil {
+			sub.cancel()
+		}
+		if sub.stop != nil {
+			sub.stop()
+		}
+	}
+	if b.cancel != nil {
+		b.cancel()
+	}
 	if b.conn != nil {
 		b.conn.Close()
 	}

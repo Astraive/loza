@@ -509,3 +509,95 @@ func TestPublishDLQNonNilReason(t *testing.T) {
 		t.Fatal("PublishDLQ() did not set dlq_time")
 	}
 }
+
+type contextTestJetStream struct {
+	jetstream.JetStream
+	consumer jetstream.Consumer
+}
+
+func (j contextTestJetStream) CreateOrUpdateConsumer(context.Context, string, jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	return j.consumer, nil
+}
+
+type contextTestConsumer struct {
+	jetstream.Consumer
+	iter jetstream.MessagesContext
+}
+
+func (c contextTestConsumer) Messages(...jetstream.PullMessagesOpt) (jetstream.MessagesContext, error) {
+	return c.iter, nil
+}
+
+type contextTestIterator struct {
+	jetstream.MessagesContext
+	first     jetstream.Msg
+	stopped   chan struct{}
+	stopCalls atomic.Int32
+	stopOnce  sync.Once
+}
+
+func (i *contextTestIterator) Next(...jetstream.NextOpt) (jetstream.Msg, error) {
+	if i.first != nil {
+		msg := i.first
+		i.first = nil
+		return msg, nil
+	}
+	<-i.stopped
+	return nil, jetstream.ErrMsgIteratorClosed
+}
+
+func (i *contextTestIterator) Stop() {
+	i.stopCalls.Add(1)
+	i.stopOnce.Do(func() { close(i.stopped) })
+}
+
+func TestSubscribeCallerContextCancelsHandler(t *testing.T) {
+	busCtx, busCancel := context.WithCancel(context.Background())
+	iter := &contextTestIterator{first: ackTestMsg(t, "context-event"), stopped: make(chan struct{})}
+	b := &natsBus{ctx: busCtx, cancel: busCancel, js: contextTestJetStream{consumer: contextTestConsumer{iter: iter}}}
+	defer b.Close(context.Background())
+
+	callerCtx, callerCancel := context.WithCancel(context.Background())
+	defer callerCancel()
+	handled := make(chan context.Context, 1)
+	if err := b.Subscribe(callerCtx, "events", "worker", func(ctx context.Context, msg eventbus.Message) error {
+		handled <- ctx
+		return msg.Ack(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	done := b.subs[0].done
+	b.mu.Unlock()
+
+	var handlerCtx context.Context
+	select {
+	case handlerCtx = <-handled:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not called")
+	}
+	callerCancel()
+	select {
+	case <-handlerCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatalf("caller cancellation did not reach handler context: %v", handlerCtx.Err())
+	}
+	select {
+	case <-iter.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not stop the iterator")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscription did not finish after caller cancellation")
+	}
+	if got := iter.stopCalls.Load(); got != 1 {
+		t.Fatalf("iterator Stop called %d times, want exactly once", got)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.subs) != 0 {
+		t.Fatalf("caller cancellation left %d subscriptions registered", len(b.subs))
+	}
+}
