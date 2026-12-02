@@ -45,7 +45,7 @@ Demonstrates error event lifecycle:
 Shows what happens when you try invalid operations:
 - Modifying an emitted event (fails with EventClosedError)
 - Finishing an emitted event (fails with EventClosedError)
-- Repeating `Emit()` after an event is emitted is idempotent (returns nil; no duplicate event)
+- Repeating `Emit()` after successful emission is idempotent (returns nil; no duplicate event)
 
 ### 4. Array Field Operations
 
@@ -78,8 +78,9 @@ created → active → finished → emitting → emitted
 ### Error Types
 
 - `EventClosedError`: Returned when trying to modify a terminal state event
-- `DuplicateEmitError`: Returned by internal `beginEmit()` for already-emitted events;
-  repeated public logger calls after successful emission are idempotent.
+- `DuplicateEmitError`: Returned by internal `beginEmit()` for already-emitted events.
+  Public logger calls are idempotent after successful emission; calls concurrent with
+  an in-progress emit return `EventClosedError` for the `emitting` state.
 - `EventAlreadyFinishedError`: Returned when trying to finish an already-finished event
 
 ## Expected Output

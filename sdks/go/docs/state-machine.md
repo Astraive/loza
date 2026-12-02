@@ -107,8 +107,12 @@ const (
 
 ## Invalid State Transitions
 
-The following transitions are rejected with appropriate errors. The public
-`Logger.Emit` API returns nil for repeated calls after successful emission.
+The public logger API treats an event as idempotently emitted only after a
+successful delivery: repeated calls then return nil without sending it again.
+Calls made while another emit is in progress return `EventClosedError` with state
+`emitting`; they are not treated as successful repeated emits. If that delivery
+later fails, a subsequent call may also return `EventClosedError` for the
+`delivery_failed` state.
 
 - Cannot modify an `emitted` event (returns `EventClosedError`)
 - Cannot finish an `emitted` event (returns `EventClosedError`)
@@ -234,8 +238,10 @@ type EventClosedError struct {
 ### DuplicateEmitError
 
 `DuplicateEmitError` is returned by the internal `beginEmit()` transition when it
-rejects an already-emitted event. Public `Logger.Emit`, `EmitEvent`, and
-`EmitEventWithContext` calls are idempotent and return nil for emitted events.
+rejects an already-emitted event. Public logger calls made after successful
+delivery (`Logger.Emit`, `EmitEvent`, and `EmitEventWithContext`) return nil and do
+not emit the event again. A call concurrent with an in-progress emit returns
+`EventClosedError` for the `emitting` state instead.
 
 ```go
 type DuplicateEmitError struct {
@@ -408,8 +414,8 @@ Some methods automatically transition states:
 2. **Check errors**: Always check errors from state-modifying methods
 3. **Use GetState() for debugging**: Query event state when troubleshooting
 4. **Handle terminal states**: Be prepared for `EventClosedError` in long-running contexts
-5. **Rely on idempotent public emits**: Calls after successful emission return nil, so
-   an explicit call and a deferred call can coexist.
+5. **Rely on idempotent public emits after success**: Calls after successful delivery
+   return nil, so an explicit call and a deferred call can coexist.
 
 ## Future Enhancements
 
