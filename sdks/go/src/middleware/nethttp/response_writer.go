@@ -129,16 +129,9 @@ func (w *responseWriter) readFrom(r io.Reader) (int64, error) {
 
 	cr := &countingReader{r: r}
 	n, err := rf.ReadFrom(cr)
-	// Track the bytes the underlying writer reports writing to the
-	// response. cr.n counts bytes read from the source and can be larger
-	// (e.g. when the writer compresses data), which would inflate
-	// response_bytes. Fall back to the source count only when the writer
-	// reports no byte count of its own.
-	written := n
-	if written == 0 {
-		written = cr.n
-	}
-	w.bytes += written
+	// The ReaderFrom return value is the number of bytes actually written,
+	// including zero. cr.n only tracks source reads and is not a write count.
+	w.bytes += n
 	if !w.wroteHeader {
 		w.wroteHeader = true
 	}

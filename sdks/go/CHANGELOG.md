@@ -3,6 +3,9 @@
 All notable changes to the LOZA Go SDK are documented in this file.
 
 ## [Unreleased]
+### Fixed
+
+- Preserve zero-byte response counts when `io.ReaderFrom` returns zero after a write failure.
 
 ### Changed
 
