@@ -244,6 +244,11 @@ func TestRunEventPreservesApplicationErrorWhenFinishFails(t *testing.T) {
 	if !errors.As(err, &closed) {
 		t.Fatalf("expected EventClosedError, got %T: %v", err, err)
 	}
+	info := DefaultErrorExtractor(err)
+	if info.Cause != appErr.Error() {
+		t.Fatalf("extracted application cause: got=%q want=%q", info.Cause, appErr.Error())
+	}
+
 	if !strings.Contains(err.Error(), "finish failed:") {
 		t.Fatalf("expected contextual Finish failure message, got %v", err)
 	}
