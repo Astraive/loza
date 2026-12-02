@@ -11,6 +11,7 @@ on:
       - "spec/**"
       - "collector/**"
       - "tests/integration/**"
+      - "collector/docs/connect-go-sdk.md"
       - ".github/workflows/sdks-go.yml"
   pull_request:
     paths:
@@ -21,6 +22,7 @@ on:
       - "spec/**"
       - "collector/**"
       - "tests/integration/**"
+      - "collector/docs/connect-go-sdk.md"
       - ".github/workflows/sdks-go.yml"
   workflow_dispatch:
 
