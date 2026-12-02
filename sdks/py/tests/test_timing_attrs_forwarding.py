@@ -113,6 +113,7 @@ def test_real_context_emits_start_attributes_and_completion_attributes_win():
     assert payload["timers"][0]["db"] == "postgres"
     assert payload["timers"][0]["operation"] == "fetch"
 
+
 def test_timing_attr_policies_apply_to_entries_and_registered_keys():
     logger, sink = loza.TestLogger()
     ctx = logger.start_event(loza.Params(event="test.timing.attrs.policies"))
@@ -165,6 +166,7 @@ def test_timing_attr_policies_apply_to_entries_and_registered_keys():
     assert "group-secret" not in sink.events[0]
     assert "timer-secret" not in sink.events[0]
 
+
 def test_timing_path_policies_preserve_reserved_fields():
     logger, sink = loza.TestLogger()
     ctx = logger.start_event(loza.Params(event="test.timing.path.policies"))
@@ -186,17 +188,11 @@ def test_timing_path_policies_preserve_reserved_fields():
             "drop": f"{prefix}-drop",
         }
 
-    process = loza.with_process(
-        ctx, "process-name", account=account("process"), step=999, duration_ms=999
-    )
+    process = loza.with_process(ctx, "process-name", account=account("process"), step=999, duration_ms=999)
     process.finish(status_code=201)
-    group = loza.with_group(
-        ctx, "group-name", account=account("group"), step=999, duration_ms=999
-    )
+    group = loza.with_group(ctx, "group-name", account=account("group"), step=999, duration_ms=999)
     group.finish(status_code=202)
-    timer = loza.with_timer(
-        ctx, "timer-name", account=account("timer"), step=999, duration_ms=999
-    )
+    timer = loza.with_timer(ctx, "timer-name", account=account("timer"), step=999, duration_ms=999)
     timer.stop(status_code=203)
 
     logger.finish(ctx, "success")
