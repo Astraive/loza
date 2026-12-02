@@ -13,7 +13,8 @@ All notable changes to the LOZA Rust SDK are documented in this file.
   emitted, or failed. Public signatures are unchanged.
 
 - Correct the instrumentation guide's context-carrier parsing, schema configuration,
-  and encoded-event examples to match the Rust SDK APIs.
+  encoded-event examples, timing field paths, and captured-logger usage to match
+  the Rust SDK APIs.
 
 ### Changed
 

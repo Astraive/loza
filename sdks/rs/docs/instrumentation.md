@@ -374,7 +374,7 @@ The SDK provides four timing primitives, each suited to different instrumentatio
 
 | Primitive        | Returns            | Output Location   | Tracks Steps | Needs Event | Use Case                    |
 |------------------|--------------------|--------------------|--------------|-------------|-----------------------------|
-| **Process**      | `ProcessHandle`    | `event.process[]`  | Yes (numbered)| Yes        | Ordered pipeline stages     |
+| **Process**      | `ProcessHandle`    | `event.processes[]`| Yes (numbered)| Yes        | Ordered pipeline stages     |
 | **Group**        | `GroupHandle`      | `event.groups[]`   | No           | Yes         | Named phases (not ordered)  |
 | **Timer**        | `TimerHandle`      | `event.timers[]`   | No           | Yes         | Ad-hoc duration measurement |
 | **Stopwatch**    | `StopwatchHandle`  | (standalone)       | No           | No         | External timing (no event)  |
@@ -1002,7 +1002,7 @@ fn test_capture_events() {
         let mut evt = logger.start_event(Params::new("test.event").with_kind("event"));
         Append(&mut evt, String("key", "value"));
         Finish(&mut evt);
-        Emit(&mut evt).unwrap();
+        logger.emit(&evt).unwrap();
     });
 
     assert_eq!(events.len(), 1);
@@ -1027,7 +1027,7 @@ fn test_redaction() {
         Append(&mut evt, SensitiveString("user.ssn", "123-45-6789"));
         Append(&mut evt, UserID("u_123"));
         Finish(&mut evt);
-        Emit(&mut evt).unwrap();
+        logger.emit(&evt).unwrap();
     });
 
     assert_redacted(&events[0], "user.ssn");
@@ -1041,7 +1041,7 @@ fn test_checkpoints() {
         Checkpoint(&mut evt, "validated");
         Checkpoint(&mut evt, "charged");
         Finish(&mut evt);
-        Emit(&mut evt).unwrap();
+        logger.emit(&evt).unwrap();
     });
 
     assert_has_checkpoint(&events[0], "validated");
@@ -1068,7 +1068,7 @@ fn test_advanced_capture() {
         let mut evt = logger.start_event(Params::new(format!("event_{i}")).with_kind("event"));
         Append(&mut evt, Int("index", i));
         Finish(&mut evt);
-        Emit(&mut evt).unwrap();
+        logger.emit(&evt).unwrap();
     }
 
     logger.flush().unwrap();
