@@ -371,7 +371,6 @@ func goroutineBlockedInPipelineEnqueue(id string, stack []byte) bool {
 
 func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
 	sink := newGateSinkWriter()
-	defer close(sink.gate)
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     1,
 		Workers:       1,
@@ -512,6 +511,8 @@ func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
 		t.Fatal("blocked producer did not return after shutdown")
 	}
 
+	// Release the accepted writes, then verify they drain and both pipeline
+	// goroutine groups exit before checking what reached the sink.
 	releaseGate()
 	waitForPipeline()
 	select {
