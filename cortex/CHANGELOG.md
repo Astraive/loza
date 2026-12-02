@@ -15,7 +15,7 @@
 - Correlation anomaly detection now reads the typed event level and retains the
   legacy raw-level fallback.
 - Topology alias lookup failures now stop event processing unless the alias is genuinely missing.
-- Record feedback now reports operational signature lookup failures while treating missing signatures as a skipped update.
+- Signature lookup failures are returned before feedback is recorded, allowing safe retries; genuinely missing signatures still skip the update.
 - Environment override parse errors are no longer silently swallowed. `CORTEX_*`
   numeric, duration, and boolean overrides must be well-formed or configuration
   loading fails at startup with an error naming the offending variable.
