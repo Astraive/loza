@@ -8,6 +8,8 @@
   JSON response bodies.
 - Corrected the ASGI, FastAPI, Flask, and Starlette middleware examples to use
   the exported `Middleware` class.
+  and the Flask example in the instrumentation guide to use the exported
+  `Middleware` class.
 
 ### Security
 

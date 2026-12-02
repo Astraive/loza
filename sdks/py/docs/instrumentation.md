@@ -340,10 +340,10 @@ finally:
 ### Flask
 
 ```python
-from loza.middleware.flask.middleware import LozaMiddleware
+from loza.middleware.flask import Middleware
 
 app = Flask(__name__)
-app.wsgi_app = LozaMiddleware(app.wsgi_app, service="checkout")
+app.wsgi_app = Middleware(app.wsgi_app, service="checkout")
 ```
 
 ### FastAPI / Starlette
