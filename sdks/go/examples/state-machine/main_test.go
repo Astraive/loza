@@ -221,3 +221,29 @@ func TestActiveEventWithStartedEvent(t *testing.T) {
 		t.Fatal("activeEvent() event = nil, want non-nil when ok is true")
 	}
 }
+
+// TestMainRunsEachExampleOnce guards against numbered examples being omitted
+// or invoked more than once by main.
+func TestMainRunsEachExampleOnce(t *testing.T) {
+	defer func() { _ = loza.Reset() }()
+
+	output := captureStdout(t, main)
+
+	for _, heading := range []string{
+		"Example 1: Complete Event Lifecycle",
+		"Example 2: Error Handling",
+		"Example 3: Invalid State Transitions",
+		"Example 4: Array Field Operations",
+		"Example 5: State Observability",
+	} {
+		if got := strings.Count(output, heading); got != 1 {
+			t.Errorf("main() printed %q %d times, want 1", heading, got)
+		}
+	}
+	if got := strings.Count(output, "Adding items to cart:"); got != 1 {
+		t.Errorf("main() ran Array Field Operations %d times, want 1", got)
+	}
+	if got := strings.Count(output, "State progression:"); got != 1 {
+		t.Errorf("main() printed state progression %d times, want 1", got)
+	}
+}
