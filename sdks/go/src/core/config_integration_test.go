@@ -10,6 +10,7 @@ import (
 )
 
 func TestNewClientReturnsMalformedUserConfigError(t *testing.T) {
+	t.Setenv("LOZA_GO_DEFAULTS", "")
 	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
 	if err != nil {
 		t.Fatalf("resolve defaults file: %v", err)
@@ -42,6 +43,7 @@ func TestNewClientReturnsMalformedUserConfigError(t *testing.T) {
 }
 
 func TestNewClientReturnsConfigDiscoveryError(t *testing.T) {
+	t.Setenv("LOZA_GO_DEFAULTS", "")
 	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
 	if err != nil {
 		t.Fatalf("resolve defaults file: %v", err)
@@ -80,7 +82,8 @@ func TestNewClientReturnsConfigDiscoveryError(t *testing.T) {
 	}
 }
 
-func TestNewClientUsesDefaultsWhenHomeDirectoryUnavailable(t *testing.T) {
+func TestNewClientReturnsHomeDirectoryDiscoveryError(t *testing.T) {
+	t.Setenv("LOZA_GO_DEFAULTS", "")
 	defaultsPath, err := filepath.Abs(findDefaultsConfigFile())
 	if err != nil {
 		t.Fatalf("resolve defaults file: %v", err)
@@ -95,6 +98,7 @@ func TestNewClientUsesDefaultsWhenHomeDirectoryUnavailable(t *testing.T) {
 			t.Setenv(key, "")
 		}
 	}
+	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
 	for _, key := range []string{
 		"HOME",
 		"USERPROFILE",
@@ -104,19 +108,24 @@ func TestNewClientUsesDefaultsWhenHomeDirectoryUnavailable(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
-	t.Setenv("LOZA_GO_DEFAULTS", defaultsPath)
 	if _, err := os.UserHomeDir(); err == nil {
 		t.Skip("platform does not report an error for an empty home-directory environment")
 	}
 
 	logger, err := NewClient(Config{Service: "test-service", Sinks: []Sink{NoopSink()}})
-	if err != nil {
-		t.Fatalf("NewClient() error = %v, want defaults-only config to load", err)
+	if err == nil {
+		if logger != nil {
+			_ = logger.Shutdown(context.Background())
+		}
+		t.Fatal("NewClient() error = nil, want home-directory discovery error")
 	}
-	if logger == nil {
-		t.Fatal("NewClient() returned nil logger with defaults-only config")
+	if logger != nil {
+		_ = logger.Shutdown(context.Background())
+		t.Fatal("NewClient() returned a logger with a home-directory discovery error")
 	}
-	t.Cleanup(func() { _ = logger.Shutdown(context.Background()) })
+	if !strings.Contains(err.Error(), "home directory") {
+		t.Fatalf("NewClient() error = %v, want home-directory discovery error", err)
+	}
 }
 
 // TestSDKConfigurationIntegration tests the complete SDK configuration flow
