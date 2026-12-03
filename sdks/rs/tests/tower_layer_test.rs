@@ -61,6 +61,23 @@ impl Service<Request<()>> for PanicService {
     }
 }
 
+#[derive(Clone)]
+struct SynchronousPanicService;
+
+impl Service<Request<()>> for SynchronousPanicService {
+    type Response = Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<()>) -> Self::Future {
+        panic!("inner service failed before returning a future")
+    }
+}
+
 fn test_config() -> MiddlewareConfig {
     MiddlewareConfig {
         service: "checkout".into(),
@@ -143,6 +160,22 @@ fn recover_panics_converts_an_inner_panic_into_a_500_response() {
     assert_eq!(events.len(), 1);
     let value: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
     assert_eq!(value["outcome"], "error");
+}
+
+#[test]
+fn recover_panics_converts_a_synchronous_call_panic_and_emits_one_event() {
+    let (logger, store) = testkit("tower-sync-panic");
+    let mut service = LozaService::new(SynchronousPanicService, test_config(), logger.clone());
+    let req = Request::builder().uri("/orders/42").body(()).unwrap();
+    let response = block_on(service.call(req)).expect("panic should be recovered");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = logger.flush();
+
+    let events = store.events();
+    assert_eq!(events.len(), 1);
+    let value: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(value["outcome"], "error");
+    assert_eq!(value["status_code"], serde_json::json!(500));
 }
 
 #[test]
