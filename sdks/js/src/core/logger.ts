@@ -8,6 +8,7 @@ import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, v
 import type { Config, ConfigOptions } from '../config/config.ts';
 import type { Sink } from '../sinks/sink.ts';
 import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
+import type { StatsHandler } from '../sinks/standard-sinks.ts';
 import { encodeJSON } from '../jsonenc/encoder.ts';
 import { getEvent, runWithEvent } from './context.ts';
 import { LevelDebug, LevelInfo, LevelNotice, LevelWarn, LevelError, LevelFatal, parseLevel } from './level.ts';
@@ -35,6 +36,7 @@ function resolveSink(cfg: Config): Sink | null {
       maxDelay: cfg.maxBackoffMs,
       timeout: cfg.timeoutMs,
       enableCompression: cfg.enableCompression,
+      statsHandler: cfg.statsHandler as StatsHandler | undefined,
     });
   }
   return null;
