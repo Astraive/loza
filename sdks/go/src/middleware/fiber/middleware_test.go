@@ -152,9 +152,11 @@ func TestMiddlewareRecordsCustomErrorHandlerStatus(t *testing.T) {
 	}
 }
 
-func TestMiddlewareCompletesWhenOuterMiddlewareConsumesError(t *testing.T) {
+func TestMiddlewareCompletesWhenInnerMiddlewareConsumesError(t *testing.T) {
 	store := configureFiber(t, false)
 	app := fiberpkg.New()
+	// Fiber runs middleware in registration order, so telemetry is outside the
+	// middleware that consumes the handler error and can observe its final status.
 	app.Use(Middleware())
 	app.Use(func(c *fiberpkg.Ctx) error {
 		if err := c.Next(); err != nil {
