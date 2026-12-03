@@ -61,12 +61,10 @@ func TestGetIgnoresPoisonedValue(t *testing.T) {
 
 	bytePool = &sync.Pool{
 		New: func() any {
-			buf := make([]byte, 0, defaultBufSize)
-			return &buf
+			return new(int)
 		},
 	}
-	bytePool.Put("not a *[]byte")
-
+	bytePool.Put(new(int))
 	buf := Get()
 	if buf == nil {
 		t.Fatal("Get returned nil after a poisoned value")
