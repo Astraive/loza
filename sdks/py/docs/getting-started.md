@@ -214,7 +214,6 @@ All four LOZA SDKs follow the same API pattern. The table below shows equivalent
 | Start event | `loza.start_event(Params(...))` | `loza.startEvent({...})` | `loza.Default().StartEvent(...)` | `loza::start_event(...)` |
 | Enrich | `loza.enrich(ctx, ...)` | `loza.enrich(ctx, ...)` | `loza.Default().Enrich(ctx, ...)` | `loza::enrich(&ctx, ...)` |
 | Finish | `loza.finish(ctx, "ok")` | `loza.finish(ctx, "ok")` | `loza.Default().Finish(ctx, "ok")` | `loza::finish(&ctx, "ok")` |
-| Emit | `loza.emit(ctx)` | `await loza.emit(ctx)` | `loza.Default().Emit(ctx)` | `loza::emit(&ctx)` |
 | Info (shorthand) | `loza.info("msg")` | `await loza.info("msg")` | `loza.Default().Info("msg")` | `loza::info("msg")` |
 
 ## Next Steps
