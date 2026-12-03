@@ -101,7 +101,7 @@ const (
 | created             | active              | Enrich(), Set(), Add()           |
 | active              | finished            | Finish(), FinishError()          |
 | finished            | emitting            | Emit()                           |
-| emitting            | emitted             | Sync accept, async enqueue, or sample-out |
+| emitting            | emitted             | Sync accept, no sinks configured, async enqueue, or sample-out |
 | emitting            | validation_failed   | Schema validation failure        |
 | emitting            | delivery_failed     | Delivery failure                 |
 
