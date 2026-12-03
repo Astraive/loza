@@ -380,4 +380,65 @@ describe('framework middleware', () => {
       Logger.prototype.startHTTPEvent = original;
     }
   });
+  it('validates forwarded IP edge cases and Next route fallbacks', async () => {
+    const originalStart = Logger.prototype.startHTTPEvent;
+    const originalFinish = Logger.prototype.finish;
+    let capturedParams: { event?: string; path?: string; route?: string } | undefined;
+    let captured: { get(key: string): unknown } | undefined;
+    let outcome: string | undefined;
+    Logger.prototype.startHTTPEvent = function (params) {
+      capturedParams = params;
+      captured = originalStart.call(this, params);
+      return captured;
+    };
+    Logger.prototype.finish = function (ctx, result, ...attrs) {
+      outcome = result;
+      return originalFinish.call(this, ctx, result, ...attrs);
+    };
+
+    try {
+      const middleware = lozaNextMiddleware();
+      const run = async (xff: string, status = 200) => {
+        const response = { status };
+        await middleware({
+          method: '',
+          nextUrl: { pathname: '' },
+          url: '',
+          headers: { get: (name: string) => name === 'x-forwarded-for' ? xff : null },
+        }, async () => response);
+        const event = captured;
+        assert.ok(event);
+        return event.get('http.remote_ip');
+      };
+      const trustedIP = '203.0.113.10';
+
+      for (const invalidIP of [
+        '192.0.2.not-an-octet',
+        '192.0.2.256',
+        'fe80::1%eth0',
+        '1::2::3',
+        '::ffff:192.0.2.256',
+        '2001:db8::12345',
+        '1:2:3:4:5:6:7::8',
+      ]) {
+        assert.equal(await run(`${trustedIP}, ${invalidIP}`), trustedIP, invalidIP);
+      }
+
+      assert.equal(await run('::'), '::');
+      assert.equal(await run('::ffff:192.0.2.1'), '::ffff:192.0.2.1');
+      assert.equal(await run('2001:db8:0:0:0:0:0:1'), '2001:db8:0:0:0:0:0:1');
+      await run('', 503);
+
+      const params = capturedParams;
+      assert.ok(params);
+      assert.equal(params.event, 'GET ');
+      assert.equal(params.path, '');
+      assert.equal(params.route, '');
+      assert.equal(outcome, 'error');
+    } finally {
+      Logger.prototype.startHTTPEvent = originalStart;
+      Logger.prototype.finish = originalFinish;
+    }
+  });
+
 });
