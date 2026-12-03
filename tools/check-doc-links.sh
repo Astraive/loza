@@ -19,7 +19,12 @@ while IFS= read -r md_file; do
 
         # Extract markdown links: [text](path) -- handle multiple per line
         # Skip URLs (http/https), anchors-only, and mailto links
-        echo "$line" | grep -oP '\[([^\]]*)\]\(([^)]+)\)' | while IFS= read -r match; do
+        grep_status=0
+        matches=$(printf '%s\n' "$line" | grep -oP '\[([^\]]*)\]\(([^)]+)\)') || grep_status=$?
+        if [ "$grep_status" -gt 1 ]; then
+            exit "$grep_status"
+        fi
+        while IFS= read -r match; do
             # Extract the path portion from inside parentheses
             link_path=$(echo "$match" | sed 's/\[[^]]*\](//' | sed 's/)$//' | sed 's/ .*//')
 
@@ -53,7 +58,7 @@ while IFS= read -r md_file; do
                     BROKEN=$((BROKEN + 1))
                 fi
             fi
-        done
+        done <<< "$matches"
     done < "$md_file"
 done < <(find "$REPO_ROOT" -name '*.md' -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/vendor/*' 2>/dev/null)
 
