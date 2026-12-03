@@ -543,7 +543,6 @@ func TestHTTPBatchSink_WriteEventPropagatesContextCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HTTPBatchSink() error = %v", err)
 	}
-	defer sink.Close(context.Background())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer sink.Close(ctx) // canceled by the time it runs, so cleanup cannot re-send
