@@ -333,10 +333,9 @@ func (s *countingSinkWriter) WriteEvent(context.Context, []byte, *Event) error {
 func (*countingSinkWriter) Flush(context.Context) error { return nil }
 func (*countingSinkWriter) Close(context.Context) error { return nil }
 
-func TestPipelineShutdownWaitsForInFlightEnqueueBeforeClosingDone(t *testing.T) {
-	// Hold a worker inside WriteEvent and keep the queue full so that a third
-	// Enqueue is left in flight (reserved but blocked on the queue send) when
-	// Shutdown begins. Shutdown must not close done until that send completes.
+func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
+	// Hold a worker inside WriteEvent and keep the queue full so a third
+	// Enqueue is blocked on its send when Shutdown begins. Shutdown cancels it.
 	sink := newGateSinkWriter()
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     1,
@@ -372,8 +371,8 @@ func TestPipelineShutdownWaitsForInFlightEnqueueBeforeClosingDone(t *testing.T) 
 	go func() {
 		defer close(inflightDone)
 		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("inflight")})
-		if !ok || err != nil {
-			t.Errorf("inflight enqueue failed: ok=%v err=%v", ok, err)
+		if ok || !errors.Is(err, ErrPipelineClosed) {
+			t.Errorf("inflight enqueue was not canceled: ok=%v err=%v", ok, err)
 		}
 	}()
 
@@ -393,15 +392,13 @@ func TestPipelineShutdownWaitsForInFlightEnqueueBeforeClosingDone(t *testing.T) 
 		shutdownDone <- p.Shutdown(ctx)
 	}()
 
-	// The in-flight Enqueue is still blocked on the send, so done must remain
-	// open. On the buggy code Shutdown closes done immediately and this fails.
 	select {
 	case <-p.done:
-		t.Fatal("Shutdown closed done while an Enqueue was still in flight")
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not close done to cancel the blocked enqueue")
 	}
 
-	for range 3 {
+	for range 2 {
 		sink.gate <- struct{}{}
 	}
 
@@ -419,8 +416,8 @@ func TestPipelineShutdownWaitsForInFlightEnqueueBeforeClosingDone(t *testing.T) 
 		t.Fatal("in-flight enqueue did not complete")
 	}
 
-	if writes := sink.snapshotWrites(); len(writes) != 3 {
-		t.Fatalf("expected all 3 accepted events to be written, got %v", writes)
+	if writes := sink.snapshotWrites(); len(writes) != 2 {
+		t.Fatalf("expected the 2 accepted events to be written, got %v", writes)
 	}
 }
 
@@ -465,5 +462,67 @@ func TestPipelineEnqueueRacingShutdownNeverLosesAcceptedEvents(t *testing.T) {
 		if want, got := accepted.Load(), sink.writes.Load(); got != want {
 			t.Fatalf("round %d: accepted %d events but sink wrote %d", round, want, got)
 		}
+	}
+}
+func TestPipelineShutdownDeadlineWithBlockedEnqueue(t *testing.T) {
+	sink := newGateSinkWriter()
+	p := NewPipeline(PipelineConfig{
+		QueueSize:     1,
+		Workers:       1,
+		FlushInterval: time.Hour,
+		Backpressure:  Block,
+		Sinks:         []SinkWriter{sink},
+	})
+	t.Cleanup(func() {
+		sink.gate <- struct{}{}
+		sink.gate <- struct{}{}
+	})
+
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("blocked-worker")}); !ok || err != nil {
+		t.Fatalf("initial enqueue failed: ok=%v err=%v", ok, err)
+	}
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not block in sink write")
+	}
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("queued")}); !ok || err != nil {
+		t.Fatalf("queue-filling enqueue failed: ok=%v err=%v", ok, err)
+	}
+
+	enqueueDone := make(chan error, 1)
+	go func() {
+		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("blocked-enqueue")})
+		if ok && err == nil {
+			enqueueDone <- errors.New("blocked enqueue was unexpectedly accepted")
+			return
+		}
+		enqueueDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for p.pending.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := p.pending.Load(); got != 2 {
+		t.Fatalf("blocked enqueue did not reserve pending work (got %d)", got)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	err := p.Shutdown(ctx)
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("Shutdown exceeded its bounded deadline: %v", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected shutdown deadline error, got %v", err)
+	}
+	select {
+	case err := <-enqueueDone:
+		if !errors.Is(err, ErrPipelineClosed) {
+			t.Fatalf("expected blocked enqueue to be canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked enqueue did not return after Shutdown closed done")
 	}
 }
