@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { lozaHttpMiddleware } from '../src/middleware/http.ts';
 import { lozaMiddleware } from '../src/middleware/express.ts';

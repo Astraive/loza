@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { defaultConfig, withOptions } from '../src/config/config.ts';
 import { mergeFileConfig } from '../src/config/config-file.ts';
