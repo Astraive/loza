@@ -62,7 +62,7 @@ func normalizePrefix(prefix string) string {
 	clean := make([]string, 0, len(segments))
 	for _, segment := range segments {
 		segment = strings.TrimSpace(segment)
-		if segment == "" || segment == "." || segment == ".." {
+		if segment == "" || segment == "." || segment == ".." || strings.ContainsAny(segment, "?#") {
 			continue
 		}
 		clean = append(clean, segment)
