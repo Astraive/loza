@@ -265,7 +265,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, ev *collectoreven
 	payload := string(payloadBytes)
 
 	var record otellog.Record
-	record.SetBody(otellog.StringValue(payload))
+	record.SetBody(attribute.StringValue(payload))
 	record.SetSeverity(mapSeverity(ev))
 	if ev != nil {
 		if !ev.Timestamp.IsZero() {
@@ -273,10 +273,10 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, ev *collectoreven
 		}
 		record.SetEventName(ev.Event)
 		record.AddAttributes(
-			otellog.String("event_id", ev.EventID),
-			otellog.String("request_id", ev.RequestID),
-			otellog.String("service", ev.Service),
-			otellog.String("outcome", ev.Outcome),
+			attribute.String("event_id", ev.EventID),
+			attribute.String("request_id", ev.RequestID),
+			attribute.String("service", ev.Service),
+			attribute.String("outcome", ev.Outcome),
 		)
 	}
 	if err := ctx.Err(); err != nil {

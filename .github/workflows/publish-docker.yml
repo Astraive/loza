@@ -59,7 +59,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: ${{ inputs.component }}/go.mod
+          go-version: "1.26.11"
 
       - name: Install protoc
         if: inputs.component == 'collector' || inputs.component == 'cortex'

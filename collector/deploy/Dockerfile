@@ -1,4 +1,4 @@
-FROM golang:1.25-bookworm
+FROM golang:1.26.11-bookworm
 WORKDIR /workspace
 COPY . .
 RUN go mod download

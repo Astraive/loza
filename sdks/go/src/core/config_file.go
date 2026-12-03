@@ -273,6 +273,9 @@ func parseSimpleYAML(content string, fc *FileConfig) error {
 		case "batch_size":
 			n, err := parseInt(value)
 			if err != nil {
+				if errors.Is(err, errIntegerOverflow) {
+					continue
+				}
 				return invalidConfigValue(key, value)
 			}
 			fc.BatchSize = n
@@ -284,12 +287,18 @@ func parseSimpleYAML(content string, fc *FileConfig) error {
 		case "max_buffer_size":
 			n, err := parseInt(value)
 			if err != nil {
+				if errors.Is(err, errIntegerOverflow) {
+					continue
+				}
 				return invalidConfigValue(key, value)
 			}
 			fc.MaxBufferSize = n
 		case "max_retries":
 			n, err := parseInt(value)
 			if err != nil {
+				if errors.Is(err, errIntegerOverflow) {
+					continue
+				}
 				return invalidConfigValue(key, value)
 			}
 			fc.MaxRetries = n
@@ -389,6 +398,7 @@ func stripInlineComment(value string) string {
 
 func parseInt(s string) (int, error) {
 	n := 0
+	overflowed := false
 	if len(s) == 0 {
 		return 0, fmt.Errorf("empty string")
 	}
@@ -396,17 +406,26 @@ func parseInt(s string) (int, error) {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid integer: %q", s)
 		}
+		if overflowed {
+			continue
+		}
 		digit := int(c - '0')
 		// Reject values that would overflow int before accumulating, so long
 		// digit strings return an error instead of wrapping to an arbitrary
 		// (possibly negative) number.
 		if n > (math.MaxInt-digit)/10 {
-			return 0, fmt.Errorf("integer overflow: %q", s)
+			overflowed = true
+			continue
 		}
 		n = n*10 + digit
 	}
+	if overflowed {
+		return 0, fmt.Errorf("%w: %q", errIntegerOverflow, s)
+	}
 	return n, nil
 }
+
+var errIntegerOverflow = errors.New("integer overflow")
 
 // invalidConfigValue builds a descriptive error for a malformed config value,
 // including the key and offending value so typos are actionable to the user.

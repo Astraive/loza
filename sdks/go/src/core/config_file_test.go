@@ -774,3 +774,23 @@ func TestParseSimpleYAML_OverflowingIntegersIgnored(t *testing.T) {
 		t.Errorf("MaxRetries = %d, want 0 (overflow must not be applied)", fc.MaxRetries)
 	}
 }
+
+func TestParseSimpleYAML_RejectsMalformedIntegerValues(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+	}{
+		{"batch size overflow followed by non-digit", "batch_size: 999999999999999999999999999999999999x"},
+		{"buffer size overflow followed by non-digit", "max_buffer_size: 999999999999999999999999999999999999x"},
+		{"retries overflow followed by non-digit", "max_retries: 999999999999999999999999999999999999x"},
+		{"malformed non-overflow integer", "batch_size: 12x"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var fc FileConfig
+			if err := parseSimpleYAML(tt.line, &fc); err == nil {
+				t.Fatalf("parseSimpleYAML(%q) succeeded, want malformed integer error", tt.line)
+			}
+		})
+	}
+}

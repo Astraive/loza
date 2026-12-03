@@ -38,7 +38,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: sdks/go/go.mod
+          go-version: "1.26.11"
           cache: true
 
       - name: Check Go formatting
@@ -135,6 +135,14 @@ jobs:
           $modules = @(".", "src/middleware", "src/integrations", "src/sinks")
           foreach ($module in $modules) {
             Push-Location $module
-            & $govuln ./...
-            Pop-Location
+            try {
+              & $govuln ./...
+              $scanExitCode = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+            if ($scanExitCode -ne 0) {
+              Write-Error "govulncheck failed for $module (exit code $scanExitCode)"
+              exit $scanExitCode
+            }
           }
