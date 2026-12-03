@@ -31,10 +31,11 @@ func NewResolver(store storage.TopologyStore) *Resolver {
 // (id is the primary key in the topology stores). A nil validTo is encoded
 // explicitly so an open-ended alias cannot collide with a bounded one.
 func aliasID(from, to string, validFrom time.Time, validTo *time.Time) string {
+	fromID := validFrom.UTC().Format(time.RFC3339Nano)
 	if validTo != nil {
-		return fmt.Sprintf("%s->%s-%d-%d", from, to, validFrom.Unix(), validTo.Unix())
+		return fmt.Sprintf("%s->%s-%s-%s", from, to, fromID, validTo.UTC().Format(time.RFC3339Nano))
 	}
-	return fmt.Sprintf("%s->%s-%d-open", from, to, validFrom.Unix())
+	return fmt.Sprintf("%s->%s-%s-open", from, to, fromID)
 }
 
 // RegisterCallback adds a callback that fires when a new alias is registered.
