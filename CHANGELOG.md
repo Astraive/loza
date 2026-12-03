@@ -34,6 +34,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 - CLI: benchmark overflow validation now uses the same rounded, fractional-
   duration event count that the runner sends.
+- Python SDK: `emit(ctx)` returns encoded event JSON after synchronous sink
+  writes succeed or an async pipeline enqueue succeeds (not after later async
+  writes). It returns `""` for sampled events, configuration-dropped oversized
+  events, or offline buffering; synchronous sink write failures also return
+  `""`. Validation errors, async queue-full drops, and other uncaught errors
+  raise instead. A synchronous sink write may fail after another sink accepted
+  the payload. Retrieve the event ID from `ctx.event_id`.
 
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
