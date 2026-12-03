@@ -55,11 +55,23 @@ class _RecordingSink:
     def write_batch(self, encoded_events: list[str]) -> None:
         self.batches.append(list(encoded_events))
 
+    def write_until(self, encoded: str, _deadline: float) -> None:
+        self.write(encoded)
+
+    def write_batch_until(self, encoded_events: list[str], _deadline: float) -> None:
+        self.write_batch(encoded_events)
+
     def flush(self) -> None:
         self.flushed = True
 
+    def flush_with_timeout(self, _timeout: float) -> None:
+        self.flush()
+
     def close(self) -> None:
         self.closed = True
+
+    def close_with_timeout(self, _timeout: float) -> None:
+        self.close()
 
 
 class _FlakySink:

@@ -351,7 +351,10 @@ def sanitize_event(ctx: EventContext) -> EventContext:
     """
     if not ctx._drop_keys and not ctx._hash_keys and not ctx._sensitive_keys:
         return ctx
-    safe = copy.deepcopy(ctx)
+    callback = ctx._checkpoint_writer
+    # This bound method is internal state; copying its owner would traverse Logger locks.
+    memo = {} if callback is None else {id(callback): callback}
+    safe = copy.deepcopy(ctx, memo)
     from .timing import _RESERVED_EVENT_KEYS
 
     for key in ctx._drop_keys:

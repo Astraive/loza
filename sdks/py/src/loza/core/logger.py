@@ -8,6 +8,7 @@ import time
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timezone
+from threading import RLock
 from typing import Any, Callable
 
 from .config import (
@@ -37,6 +38,7 @@ from .event import (
     sanitize_event,
 )
 from .pipeline import EnqueueOutcome, MemoryOfflineBuffer, Pipeline
+from .sink import _call_with_timeout, _timeout_method
 from .redactor import default_redactor
 from .schema import DefaultSchema, EventView
 from ..sinks.httpbatch import HTTPBatchSink
@@ -53,6 +55,10 @@ class Logger:
     def __init__(self, config: Config) -> None:
         config.validate()
         self._config = config
+        self._lifecycle_lock = RLock()
+        self._closed = False
+        self._closing = False
+        self._closed_sinks: set[int] = set()
         self._pipeline: Pipeline | None = None
         self._metrics = config.metrics
         self._stats_handler = config.stats_handler
@@ -114,6 +120,9 @@ class Logger:
             self._pipeline.stop()
             self._pipeline = None
         self._config = config
+        self._closed = False
+        self._closing = False
+        self._closed_sinks.clear()
         self._metrics = config.metrics
         self._stats_handler = config.stats_handler
         self._install_default_collector_sink()
@@ -321,31 +330,34 @@ class Logger:
                     self._notify_drop("oversized_event")
                     return ""
                 raise EventValidationError("event exceeds max_event_bytes")
-            if self._pipeline is not None:
-                outcome = self._pipeline.enqueue(encoded)
-                if outcome is EnqueueOutcome.DROPPED:
-                    self._notify_drop("queue_full")
-                    raise EventValidationError("async pipeline backpressure drop")
-                if outcome is EnqueueOutcome.BUFFERED:
-                    # The queue was full and the event was only spooled to the
-                    # offline retry buffer. It has not been emitted: do not
-                    # report it as delivered or count it as emitted.
-                    ctx.emitted = False
-                    ctx.emitted_payload = ""
-                    return ""
-            else:
-                delivery_failed = False
-                for sink in self._config.sinks:
-                    try:
-                        sink.write(encoded)
-                    except Exception as sink_err:
-                        delivery_failed = True
-                        self._notify_delivery_failed(ctx, sink_err)
-                if delivery_failed:
-                    ctx.event_state = EVENT_DELIVERY_FAILED
-                    ctx.emitted = False
-                    ctx.emitted_payload = ""
-                    return ""
+            with self._lifecycle_lock:
+                if self._closed or self._closing:
+                    raise RuntimeError("logger has been shut down")
+                if self._pipeline is not None:
+                    outcome = self._pipeline.enqueue(encoded)
+                    if outcome is EnqueueOutcome.DROPPED:
+                        self._notify_drop("queue_full")
+                        raise EventValidationError("async pipeline backpressure drop")
+                    if outcome is EnqueueOutcome.BUFFERED:
+                        # The queue was full and the event was only spooled to the
+                        # offline retry buffer. It has not been emitted: do not
+                        # report it as delivered or count it as emitted.
+                        ctx.emitted = False
+                        ctx.emitted_payload = ""
+                        return ""
+                else:
+                    delivery_failed = False
+                    for sink in self._config.sinks:
+                        try:
+                            sink.write(encoded)
+                        except Exception as sink_err:
+                            delivery_failed = True
+                            self._notify_delivery_failed(ctx, sink_err)
+                    if delivery_failed:
+                        ctx.event_state = EVENT_DELIVERY_FAILED
+                        ctx.emitted = False
+                        ctx.emitted_payload = ""
+                        return ""
             ctx.emitted = True
             ctx.event_state = EVENT_EMITTED
             ctx.emitted_payload = encoded
@@ -370,29 +382,105 @@ class Logger:
             if self._metrics is not None:
                 self._metrics.observe_emit_duration(time.monotonic() - emit_start)
 
-    def flush(self, timeout: float = 30.0) -> None:
-        if self._pipeline is not None:
-            self._pipeline.drain_once()
-            self._pipeline.replay_offline()
+    def _acquire_lifecycle_lock(self, deadline: float | None) -> None:
+        if deadline is None:
+            self._lifecycle_lock.acquire()
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._lifecycle_lock.acquire(timeout=remaining):
+            raise TimeoutError("logger lifecycle operation exceeded its timeout")
+
+    def _timeout_methods(self, operation: str) -> list[tuple[object, Callable[[float], None]]]:
+        methods = []
         for sink in self._config.sinks:
-            flush = getattr(sink, "flush", None)
-            if callable(flush):
-                flush()
+            if id(sink) in self._closed_sinks:
+                continue
+            method = _timeout_method(sink, operation)
+            if method is not None:
+                methods.append((sink, method))
+        return methods
 
-    def shutdown(self, timeout: float = 30.0) -> None:
-        if self._pipeline is not None:
-            # Pipeline.close() flushes and closes every sink itself; closing them
-            # again here would double-close non-idempotent sinks.
-            self._pipeline.close(timeout=timeout)
-            self._pipeline = None
-        else:
-            self.flush(timeout=timeout)
+    @staticmethod
+    def _invoke_timeout_methods(
+        methods: list[tuple[object, Callable[[float], None]]],
+        deadline: float,
+        operation: str,
+        *,
+        completed: set[int] | None = None,
+    ) -> None:
+        for sink, method in methods:
+            sink_id = id(sink)
+            if completed is not None and sink_id in completed:
+                continue
+            _call_with_timeout(method, deadline, operation)
+            if completed is not None:
+                completed.add(sink_id)
+
+    def _flush_sinks(self, deadline: float | None) -> None:
+        if deadline is None:
             for sink in self._config.sinks:
-                close = getattr(sink, "close", None)
-                if callable(close):
-                    close()
+                if id(sink) in self._closed_sinks:
+                    continue
+                flush = getattr(sink, "flush", None)
+                if callable(flush):
+                    flush()
+            return
+        methods = self._timeout_methods("flush")
+        self._invoke_timeout_methods(methods, deadline, "sink flush")
 
-    def drain(self, timeout: float = 30.0) -> list:
+    def flush(self, timeout: float | None = None) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        self._acquire_lifecycle_lock(deadline)
+        try:
+            if self._closed:
+                return
+            if self._pipeline is not None:
+                self._pipeline.flush_until(deadline)
+            else:
+                self._flush_sinks(deadline)
+        finally:
+            self._lifecycle_lock.release()
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        self._acquire_lifecycle_lock(deadline)
+        try:
+            if self._closed:
+                return
+            if self._pipeline is not None:
+                if deadline is None:
+                    self._pipeline.close()
+                else:
+                    self._pipeline.close_until(deadline)
+                self._pipeline = None
+            elif deadline is None:
+                self._flush_sinks(None)
+                self._closing = True
+                for sink in self._config.sinks:
+                    sink_id = id(sink)
+                    if sink_id in self._closed_sinks:
+                        continue
+                    close = getattr(sink, "close", None)
+                    if callable(close):
+                        close()
+                        self._closed_sinks.add(sink_id)
+            else:
+                flush_methods = self._timeout_methods("flush")
+                close_methods = self._timeout_methods("close")
+                self._invoke_timeout_methods(flush_methods, deadline, "sink flush")
+                self._closing = True
+                self._invoke_timeout_methods(
+                    close_methods,
+                    deadline,
+                    "sink close",
+                    completed=self._closed_sinks,
+                )
+            self._closed = True
+            self._closing = False
+        finally:
+            self._lifecycle_lock.release()
+
+    def drain(self, timeout: float | None = None) -> list:
         """Drain the pipeline — stop accepting new events and flush pending."""
         if self._pipeline is not None:
             return self._pipeline.drain()

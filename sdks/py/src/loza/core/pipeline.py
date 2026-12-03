@@ -8,10 +8,17 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from queue import Empty, Full, Queue
-from threading import Event, Lock, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread
 from typing import Any, Callable, Iterable, Protocol
 
 from ..version import SDK_VERSION
+from .sink import (
+    SinkTimeoutUnsupportedError,
+    _call_until,
+    _call_with_timeout,
+    _remaining_timeout,
+    _timeout_method,
+)
 
 
 class WritableSink(Protocol):
@@ -20,6 +27,10 @@ class WritableSink(Protocol):
 
 class BatchWritableSink(Protocol):
     def write_batch(self, encoded_events: list[str]) -> None: ...
+
+
+def _remaining(deadline: float | None, operation: str) -> float | None:
+    return None if deadline is None else _remaining_timeout(deadline, operation)
 
 
 def _safe_buffer_path(path: str | os.PathLike[str]) -> Path:
@@ -263,8 +274,15 @@ class Pipeline:
         self._metrics = metrics
         self._workers: list[Thread] = []
         self._closed = False
+        self._accepting = True
         self._lock = Lock()
         self._offline_lock = Lock()
+        self._work_condition = Condition()
+        self._flush_requested = False
+        self._inflight = 0
+        self._worker_deadline: float | None = None
+        self._worker_timeout: TimeoutError | None = None
+        self._closed_sinks: set[int] = set()
 
     def write_sync(self, encoded: str) -> None:
         self._write_batch([encoded])
@@ -277,53 +295,187 @@ class Pipeline:
         """Hand an event to the async pipeline and report where it actually went.
 
         A full queue with an offline buffer means the event was *buffered* for a
-        later replay, not emitted and not dropped. Without a buffer the event is
-        genuinely dropped and must be reported as such.
+        later replay, not emitted and not dropped. Those outcomes remain distinct.
         """
-        try:
-            self.queue.put_nowait(encoded)
-        except Full:
-            if self.offline_buffer is not None:
-                self.offline_buffer.append(encoded)
-                self.stats.increase("buffered")
+        with self._lock:
+            if not self._accepting:
+                raise RuntimeError("pipeline is shutting down")
+            try:
+                self.queue.put_nowait(encoded)
+            except Full:
+                if self.offline_buffer is not None:
+                    self.offline_buffer.append(encoded)
+                    self.stats.increase("buffered")
+                    if self._metrics is not None:
+                        self._metrics.on_backpressure()
+                    return EnqueueOutcome.BUFFERED
+                self.stats.increase("dropped")
                 if self._metrics is not None:
-                    self._metrics.on_backpressure()
-                return EnqueueOutcome.BUFFERED
-            self.stats.increase("dropped")
+                    self._metrics.on_event_dropped("queue_full")
+                return EnqueueOutcome.DROPPED
+            self.stats.increase("enqueued")
             if self._metrics is not None:
-                self._metrics.on_event_dropped("queue_full")
-            return EnqueueOutcome.DROPPED
-        self.stats.increase("enqueued")
-        if self._metrics is not None:
-            self._metrics.set_buffer_size(self.queue.qsize())
-        return EnqueueOutcome.QUEUED
+                self._metrics.set_buffer_size(self.queue.qsize())
+            with self._work_condition:
+                self._work_condition.notify_all()
+            return EnqueueOutcome.QUEUED
 
-    def drain_once(self) -> int:
+    def _has_offline_events(self) -> bool:
+        return self.offline_buffer is not None and bool(self.offline_buffer.peek(limit=1))
+
+    def _validate_timed_writes(self) -> None:
+        for sink in self.sinks:
+            if callable(getattr(sink, "write_batch_until", None)):
+                continue
+            if callable(getattr(sink, "write_until", None)):
+                continue
+            if callable(getattr(sink, "write_batch", None)) or callable(getattr(sink, "write", None)):
+                raise SinkTimeoutUnsupportedError(
+                    f"{type(sink).__name__} does not implement write_until() or "
+                    "write_batch_until() required for bounded draining"
+                )
+
+    def _timed_lifecycle_methods(self, operation: str) -> list[tuple[object, Callable[[float], None]]]:
+        methods = []
+        for sink in self.sinks:
+            if id(sink) in self._closed_sinks:
+                continue
+            method = _timeout_method(sink, operation)
+            if method is not None:
+                methods.append((sink, method))
+        return methods
+
+    @staticmethod
+    def _invoke_timed_methods(
+        methods: list[tuple[object, Callable[[float], None]]],
+        deadline: float,
+        operation: str,
+        *,
+        completed: set[int] | None = None,
+    ) -> None:
+        for sink, method in methods:
+            sink_id = id(sink)
+            if completed is not None and sink_id in completed:
+                continue
+            _call_with_timeout(method, deadline, operation)
+            if completed is not None:
+                completed.add(sink_id)
+
+    def _flush_sinks(self, deadline: float | None) -> None:
+        if deadline is None:
+            for sink in self.sinks:
+                if id(sink) in self._closed_sinks:
+                    continue
+                flush = getattr(sink, "flush", None)
+                if callable(flush):
+                    flush()
+            return
+        methods = self._timed_lifecycle_methods("flush")
+        self._invoke_timed_methods(methods, deadline, "sink flush")
+
+    def _close_sinks(self, deadline: float | None) -> None:
+        if deadline is None:
+            for sink in self.sinks:
+                sink_id = id(sink)
+                if sink_id in self._closed_sinks:
+                    continue
+                close = getattr(sink, "close", None)
+                if callable(close):
+                    close()
+                    self._closed_sinks.add(sink_id)
+            return
+        methods = self._timed_lifecycle_methods("close")
+        self._invoke_timed_methods(methods, deadline, "sink close", completed=self._closed_sinks)
+
+    def flush_until(self, deadline: float | None) -> None:
+        if deadline is None:
+            self._lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise TimeoutError("pipeline flush exceeded its timeout")
+        try:
+            if self._closed:
+                return
+            with self._work_condition:
+                if deadline is not None:
+                    if not self.queue.empty() or self._inflight or self._has_offline_events():
+                        self._validate_timed_writes()
+                    flush_methods = self._timed_lifecycle_methods("flush")
+                    self._worker_deadline = deadline
+                    self._worker_timeout = None
+                else:
+                    flush_methods = []
+                    self._worker_deadline = None
+                    self._worker_timeout = None
+                self._flush_requested = True
+                self._work_condition.notify_all()
+                try:
+                    while self._inflight and self._worker_timeout is None:
+                        remaining = _remaining(deadline, "pipeline flush")
+                        self._work_condition.wait(remaining)
+                    if self._worker_timeout is not None:
+                        error = self._worker_timeout
+                        self._worker_timeout = None
+                        raise TimeoutError("pipeline worker write exceeded its timeout") from error
+                    self.drain_once(deadline=deadline)
+                    self.replay_offline(deadline=deadline)
+                    if deadline is None:
+                        self._flush_sinks(None)
+                    else:
+                        self._invoke_timed_methods(flush_methods, deadline, "sink flush")
+                finally:
+                    self._flush_requested = False
+                    self._worker_deadline = None
+                    self._work_condition.notify_all()
+        finally:
+            self._lock.release()
+
+    def drain_once(self, deadline: float | None = None) -> int:
         batcher = ByteBatcher(self.max_batch_bytes)
         drained = 0
-        while True:
-            try:
-                encoded = self.queue.get_nowait()
-            except Empty:
-                break
-            flushed = batcher.push(encoded)
-            if flushed:
-                self._write_batch(flushed)
-            drained += 1
-        tail = batcher.drain()
-        if tail:
-            self._write_batch(tail)
+        try:
+            while True:
+                try:
+                    encoded = self.queue.get_nowait()
+                except Empty:
+                    break
+                flushed = batcher.push(encoded)
+                if flushed:
+                    self._write_batch(flushed, deadline=deadline)
+                drained += 1
+            tail = batcher.drain()
+            if tail:
+                self._write_batch(tail, deadline=deadline)
+        except TimeoutError:
+            tail = batcher.drain()
+            if tail:
+                self._retain_events(tail)
+            raise
         if self._metrics is not None:
             self._metrics.set_buffer_size(self.queue.qsize())
         return drained
 
-    def replay_offline(self, limit: int = 4096) -> int:
+    def _retain_events(self, encoded_events: list[str]) -> None:
+        if self.offline_buffer is not None:
+            for encoded in encoded_events:
+                self.offline_buffer.append(encoded)
+            return
+        for encoded in encoded_events:
+            try:
+                self.queue.put_nowait(encoded)
+            except Full:
+                self.stats.record_dropped()
+
+    def replay_offline(self, limit: int = 4096, deadline: float | None = None) -> int:
         if self.offline_buffer is None:
             return 0
         delivered = 0
         with self._offline_lock:
             while buffered := self.offline_buffer.peek(limit=limit):
-                if not self._write_batch(buffered, buffer_on_failure=False):
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("offline replay exceeded its timeout")
+                if not self._write_batch(buffered, buffer_on_failure=False, deadline=deadline):
                     break
                 self.offline_buffer.ack(len(buffered))
                 delivered += len(buffered)
@@ -338,55 +490,154 @@ class Pipeline:
                 worker.start()
                 self._workers.append(worker)
 
-    def close(self, timeout: float = 30.0) -> None:
-        with self._lock:
+    def close(self, timeout: float | None = None) -> None:
+        """Close the pipeline; omitted timeout retains the legacy 30s worker join."""
+        if timeout is None:
+            self._close_until(time.monotonic() + 30.0, timed=False)
+        else:
+            self.close_until(time.monotonic() + max(0.0, timeout))
+
+    def close_until(self, deadline: float) -> None:
+        self._close_until(deadline, timed=True)
+
+    def _close_until(self, deadline: float, *, timed: bool) -> None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            raise TimeoutError("pipeline shutdown exceeded its timeout")
+        try:
             if self._closed:
                 return
-            self.stop.set()
-            deadline = time.monotonic() + max(0.0, timeout)
+            with self._work_condition:
+                if timed:
+                    if not self.queue.empty() or self._inflight or self._has_offline_events():
+                        self._validate_timed_writes()
+                    flush_methods = self._timed_lifecycle_methods("flush")
+                    close_methods = self._timed_lifecycle_methods("close")
+                    self._worker_deadline = deadline
+                    self._worker_timeout = None
+                else:
+                    flush_methods = []
+                    close_methods = []
+                    self._worker_deadline = None
+                    self._worker_timeout = None
+                self._accepting = False
+                self.stop.set()
+                self._work_condition.notify_all()
+
             for worker in self._workers:
                 worker.join(max(0.0, deadline - time.monotonic()))
             live_workers = [worker.name for worker in self._workers if worker.is_alive()]
             if live_workers:
                 names = ", ".join(live_workers)
                 raise TimeoutError(f"pipeline workers did not stop before timeout: {names}")
+            if timed and self._worker_timeout is not None:
+                error = self._worker_timeout
+                self._worker_timeout = None
+                raise TimeoutError("pipeline worker write exceeded its timeout") from error
 
-            self.drain_once()
-            self.replay_offline()
-
-            for sink in self.sinks:
-                flush = getattr(sink, "flush", None)
-                if callable(flush):
-                    flush()
-                close_fn = getattr(sink, "close", None)
-                if callable(close_fn):
-                    close_fn()
+            self.drain_once(deadline=deadline if timed else None)
+            self.replay_offline(deadline=deadline if timed else None)
+            if timed:
+                self._invoke_timed_methods(flush_methods, deadline, "sink flush")
+                self._invoke_timed_methods(
+                    close_methods,
+                    deadline,
+                    "sink close",
+                    completed=self._closed_sinks,
+                )
+            else:
+                self._flush_sinks(None)
+                self._close_sinks(None)
             self._closed = True
+        finally:
+            self._lock.release()
 
     def _run_worker(self) -> None:
         batcher = ByteBatcher(self.max_batch_bytes)
-        while not self.stop.is_set() or not self.queue.empty():
-            try:
-                encoded = self.queue.get(timeout=0.05)
-            except Empty:
-                tail = batcher.drain()
-                if tail:
-                    self._write_batch(tail)
-                continue
-            flushed = batcher.push(encoded)
-            if flushed:
-                self._write_batch(flushed)
-        tail = batcher.drain()
-        if tail:
-            self._write_batch(tail)
+        while True:
+            events: list[str] | None = None
+            write_deadline: float | None = None
+            with self._work_condition:
+                while self._flush_requested:
+                    if batcher.pending:
+                        events = batcher.drain()
+                        write_deadline = self._worker_deadline
+                        break
+                    self._work_condition.wait()
+                if events is None:
+                    if self.stop.is_set() and self.queue.empty():
+                        events = batcher.drain()
+                        write_deadline = self._worker_deadline
+                        if not events:
+                            return
+                    else:
+                        try:
+                            encoded = self.queue.get_nowait()
+                        except Empty:
+                            if batcher.pending:
+                                events = batcher.drain()
+                                if self._flush_requested or self.stop.is_set():
+                                    write_deadline = self._worker_deadline
+                            else:
+                                self._work_condition.wait()
+                                continue
+                        else:
+                            had_pending = batcher.pending > 0
+                            if not had_pending:
+                                self._inflight += 1
+                            flushed = batcher.push(encoded)
+                            if flushed:
+                                if had_pending:
+                                    self._inflight += 1
+                                events = flushed
+                                if self._flush_requested or self.stop.is_set():
+                                    write_deadline = self._worker_deadline
+                                self._work_condition.notify_all()
+                            else:
+                                self._work_condition.notify_all()
+                                continue
+            if events:
+                try:
+                    self._write_batch(events, deadline=write_deadline)
+                except TimeoutError as exc:
+                    with self._work_condition:
+                        self._worker_timeout = exc
+                        self._inflight -= 1
+                        self._work_condition.notify_all()
+                    return
+                else:
+                    with self._work_condition:
+                        self._inflight -= 1
+                        self._work_condition.notify_all()
 
-    def _write_batch(self, encoded_events: list[str], *, buffer_on_failure: bool = True) -> bool:
+    def _write_batch(
+        self,
+        encoded_events: list[str],
+        *,
+        buffer_on_failure: bool = True,
+        deadline: float | None = None,
+    ) -> bool:
+        if deadline is None:
+            with self._work_condition:
+                if self._flush_requested or self.stop.is_set():
+                    deadline = self._worker_deadline
         if not encoded_events:
             return True
         no_sinks = not self.sinks
-        errors: list[Exception] = [
-            error for sink in self.sinks if (error := self._write_sink_with_retry(sink, encoded_events)) is not None
-        ]
+        errors: list[Exception] = []
+        try:
+            errors = [
+                error
+                for sink in self.sinks
+                if (error := self._write_sink_with_retry(sink, encoded_events, deadline=deadline)) is not None
+            ]
+        except TimeoutError as exc:
+            self.stats.increase("failed", len(encoded_events))
+            self.stats.set_last_error(str(exc))
+            self.stats.increase("batches")
+            if buffer_on_failure:
+                self._retain_events(encoded_events)
+            raise
         if no_sinks:
             errors.append(RuntimeError("no sinks configured"))
         if errors:
@@ -405,23 +656,56 @@ class Pipeline:
         self.stats.increase("batches")
         return not errors
 
-    def _write_sink_with_retry(self, sink: object, encoded_events: list[str]) -> Exception | None:
+    def _write_sink_with_retry(
+        self,
+        sink: object,
+        encoded_events: list[str],
+        *,
+        deadline: float | None = None,
+    ) -> Exception | None:
+        if deadline is None:
+            with self._work_condition:
+                if self._flush_requested or self.stop.is_set():
+                    deadline = self._worker_deadline
         last_error: Exception | None = None
         for attempt in range(1, self.retry_policy.max_attempts + 1):
             try:
-                write_batch = getattr(sink, "write_batch", None)
-                if callable(write_batch):
-                    write_batch(encoded_events)
+                if deadline is None:
+                    write_batch = getattr(sink, "write_batch", None)
+                    if callable(write_batch):
+                        write_batch(encoded_events)
+                    else:
+                        for encoded in encoded_events:
+                            sink.write(encoded)
                 else:
-                    for encoded in encoded_events:
-                        sink.write(encoded)
+                    write_batch = getattr(sink, "write_batch_until", None)
+                    write = getattr(sink, "write_until", None)
+                    if callable(write_batch):
+                        _call_until(lambda limit: write_batch(encoded_events, limit), deadline, "sink write")
+                    elif callable(write):
+                        for encoded in encoded_events:
+                            _call_until(lambda limit: write(encoded, limit), deadline, "sink write")
+                    else:
+                        raise SinkTimeoutUnsupportedError(
+                            f"{type(sink).__name__} does not implement write_until() or "
+                            "write_batch_until() required for a bounded write"
+                        )
                 return None
+            except TimeoutError:
+                raise
             except Exception as exc:
                 last_error = exc
                 self.stats.increase("retried", int(attempt < self.retry_policy.max_attempts))
                 if self._metrics is not None:
                     self._metrics.on_retry(attempt)
-                time.sleep(self.retry_policy.delay(attempt))
+                if attempt < self.retry_policy.max_attempts:
+                    delay = self.retry_policy.delay(attempt)
+                    if deadline is not None:
+                        remaining = _remaining_timeout(deadline, "sink write")
+                        if delay >= remaining:
+                            time.sleep(remaining)
+                            raise TimeoutError("sink write exceeded its timeout") from exc
+                    time.sleep(delay)
         return last_error or RuntimeError("unknown sink failure")
 
 
