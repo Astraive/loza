@@ -349,6 +349,8 @@ def sanitize_event(ctx: EventContext) -> EventContext:
 
     The original EventContext is never mutated.
     """
+    if not ctx._drop_keys and not ctx._hash_keys and not ctx._sensitive_keys:
+        return ctx
     callback = ctx._checkpoint_writer
     # This bound method is internal state; copying its owner would traverse Logger locks.
     memo = {} if callback is None else {id(callback): callback}

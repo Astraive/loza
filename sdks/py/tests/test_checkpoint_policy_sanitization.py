@@ -4,6 +4,7 @@ import json
 
 import loza
 from loza.core import event as event_module
+from loza.core.redactor import noop_redactor
 from loza.core.hashing import secure_hash
 
 HASH_RAW = "HASH_RAW"
@@ -107,3 +108,22 @@ def test_standalone_sanitize_event_covers_checkpoints() -> None:
     assert checkpoint["beta"] == EXPECTED_HASH
     assert "gamma" not in checkpoint
     assert ctx.checkpoints[0]["alpha"] == "SENSITIVE_RAW"
+
+
+def test_no_policy_event_serializes_non_deepcopyable_value() -> None:
+    class NonDeepcopyableInt(int):
+        def __deepcopy__(self, memo: dict[int, object]) -> NonDeepcopyableInt:
+            raise AssertionError("event value should not be deep-copied")
+
+    sink = loza.MemorySink()
+    logger = loza.New(
+        loza.Test("sanitization-fast-path").with_sink(sink).with_redactor(noop_redactor())
+    )
+    ctx = logger.start_event(loza.Params(event="step"))
+    logger.enrich(ctx, raw=NonDeepcopyableInt(23))
+    logger.finish(ctx, "success")
+
+    encoded = logger.emit(ctx)
+
+    assert json.loads(encoded)["attrs"]["raw"] == 23
+    assert sink.events == [encoded]
