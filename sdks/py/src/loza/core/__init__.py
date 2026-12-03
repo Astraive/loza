@@ -348,5 +348,8 @@ from .schema import (
 # metrics
 from .metric import MetricsCollector, MetricsSnapshot
 
+# Sink capability contracts
+from .sink import Sink, SinkTimeoutUnsupportedError, TimeoutAwareSink
+
 # standard_sinks
 from .standard_sinks import StderrSink, RotatingFileSink, CollectorSink

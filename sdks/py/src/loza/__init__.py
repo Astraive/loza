@@ -119,6 +119,8 @@ from .core import (  # noqa: F403
     Attr,
     Params,
     EventContext,
+    SinkTimeoutUnsupportedError,
+    TimeoutAwareSink,
     Logger,
     sanitize_event,
     DuplicateEmitError,
@@ -1258,6 +1260,7 @@ __all__ = [
     "EventAlreadyFinishedError",
     "EventClosedError",
     "EventValidationError",
+    "SinkTimeoutUnsupportedError",
     # Core types
     "Attr",
     "EventContext",
@@ -1266,6 +1269,7 @@ __all__ = [
     "AsyncConfig",
     "SecurityConfig",
     "FieldNamingConfig",
+    "TimeoutAwareSink",
     # Policies
     "CanonicalWins",
     "UserWins",

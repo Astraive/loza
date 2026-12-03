@@ -33,6 +33,15 @@ class _ThreadSafeBatchSink:
         with self._lock:
             self.batches.append(list(encoded_events))
 
+    def write_batch_with_timeout(self, encoded_events: list[str], _timeout: float) -> None:
+        self.write_batch(encoded_events)
+
+    def flush_with_timeout(self, _timeout: float) -> None:
+        return None
+
+    def close_with_timeout(self, _timeout: float) -> None:
+        return None
+
 
 def test_delivery_stats_counter_updates_are_locked() -> None:
     """Regression for #248: shared stat counters must not lose increments."""

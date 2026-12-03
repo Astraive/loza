@@ -26,6 +26,18 @@ The Python SDK public API surface, aligned with the cross-language parity manife
 | `flush()` | Flush buffered events. |
 | `shutdown()` | Shut down the logger. |
 
+Timed lifecycle calls accept a numeric `timeout` in seconds. One monotonic
+deadline covers queue draining, sink flushing, and sink closing. Omitting
+`timeout` keeps the existing blocking sink behavior. A finite timeout requires
+the opt-in `TimeoutAwareSink` methods (`write_with_timeout`,
+`write_batch_with_timeout`, `flush_with_timeout`, and `close_with_timeout`);
+each receives the remaining budget and must return or raise `TimeoutError`
+before it expires. A legacy sink with a blocking lifecycle method is rejected
+with `SinkTimeoutUnsupportedError` before that method is invoked. The SDK does
+not spawn threads to interrupt sink calls. A timed-out asynchronous worker is
+left running, and its sink is not closed, until the sink operation returns;
+the caller can retry shutdown afterward.
+
 ## Immediate Logs
 
 | Function | Level |

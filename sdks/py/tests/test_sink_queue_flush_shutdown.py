@@ -1,11 +1,13 @@
 from __future__ import annotations
+
+import time
 from threading import Event
 
 import pytest
 
-from loza.core.pipeline import DiskOfflineBuffer, Pipeline, RetryPolicy
-
 import loza
+from loza.core.pipeline import DiskOfflineBuffer, Pipeline, RetryPolicy
+from loza.core.sink import SinkTimeoutUnsupportedError
 
 
 def test_sink_queue_flush_shutdown_helpers():
@@ -122,7 +124,22 @@ class _BlockingSink:
         self.entered.set()
         self.release.wait()
 
+    def write_batch_with_timeout(self, events: list[str], _timeout: float) -> None:
+        self.write_batch(events)
+
+    def write_with_timeout(self, _encoded: str, _timeout: float) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def flush_with_timeout(self, _timeout: float) -> None:
+        return None
+
     def close(self) -> None:
+        self.closed = True
+
+    def close_with_timeout(self, _timeout: float) -> None:
         self.closed = True
 
 
@@ -140,3 +157,102 @@ def test_pipeline_timeout_does_not_close_sinks_under_live_workers():
     sink.release.set()
     pipeline.close(timeout=1)
     assert sink.closed is True
+
+
+class _CooperativeSlowSink(loza.MemorySink):
+    def __init__(self, flush_delay: float = 0.0) -> None:
+        super().__init__()
+        self.flush_delay = flush_delay
+        self.flush_timeouts: list[float] = []
+        self.close_timeouts: list[float] = []
+        self.closed = False
+
+    def flush_with_timeout(self, timeout: float) -> None:
+        self.flush_timeouts.append(timeout)
+        if self.flush_delay > timeout:
+            time.sleep(timeout)
+            raise TimeoutError("finite sink flush expired")
+        time.sleep(self.flush_delay)
+
+    def close_with_timeout(self, timeout: float) -> None:
+        self.close_timeouts.append(timeout)
+        self.closed = True
+
+
+class _LegacySlowSink:
+    def __init__(self, delay: float = 0.12) -> None:
+        self.delay = delay
+        self.flush_calls = 0
+        self.close_calls = 0
+
+    def write(self, _encoded: str) -> None:
+        pass
+
+    def flush(self) -> None:
+        self.flush_calls += 1
+        time.sleep(self.delay)
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def test_actual_logger_flush_observes_cooperative_sink_timeout() -> None:
+    sink = _CooperativeSlowSink(flush_delay=0.12)
+    logger = loza.Logger(loza.Config.test("flush-timeout").with_sink(sink))
+    started = time.monotonic()
+
+    with pytest.raises(TimeoutError, match="expired"):
+        logger.flush(timeout=0.01)
+
+    assert sink.flush_timeouts[0] <= 0.01
+    assert time.monotonic() - started < 0.1
+    assert sink.closed is False
+
+
+def test_finite_timeout_rejects_legacy_sink_before_calling_it() -> None:
+    sink = _LegacySlowSink()
+    logger = loza.Logger(loza.Config.test("legacy-timeout").with_sink(sink))
+
+    with pytest.raises(SinkTimeoutUnsupportedError, match="flush_with_timeout"):
+        logger.flush(timeout=0.001)
+    assert sink.flush_calls == 0
+
+    with pytest.raises(SinkTimeoutUnsupportedError, match="flush_with_timeout"):
+        logger.shutdown(timeout=0.001)
+    assert sink.flush_calls == 0
+    assert sink.close_calls == 0
+
+
+def test_actual_sync_shutdown_keeps_sink_open_when_flush_times_out() -> None:
+    sink = _CooperativeSlowSink(flush_delay=0.12)
+    logger = loza.Logger(loza.Config.test("shutdown-timeout").with_sink(sink))
+    started = time.monotonic()
+
+    with pytest.raises(TimeoutError, match="expired"):
+        logger.shutdown(timeout=0.01)
+
+    assert time.monotonic() - started < 0.1
+    assert sink.close_timeouts == []
+    assert sink.closed is False
+
+
+def test_sync_shutdown_shares_one_remaining_deadline_across_sink_calls() -> None:
+    sink = _CooperativeSlowSink(flush_delay=0.005)
+    logger = loza.Logger(loza.Config.test("shutdown-deadline").with_sink(sink))
+
+    logger.shutdown(timeout=0.5)
+
+    assert sink.flush_timeouts[0] <= 0.5
+    assert sink.close_timeouts[0] < sink.flush_timeouts[0]
+    assert sink.closed is True
+
+
+def test_omitted_timeout_keeps_legacy_sink_lifecycle() -> None:
+    sink = _LegacySlowSink(delay=0)
+    logger = loza.Logger(loza.Config.test("legacy-default").with_sink(sink))
+
+    logger.flush()
+    logger.shutdown()
+
+    assert sink.flush_calls == 2
+    assert sink.close_calls == 1
