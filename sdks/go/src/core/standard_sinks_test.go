@@ -527,7 +527,11 @@ type contextCaptureRoundTripper struct {
 }
 
 func (rt *contextCaptureRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	rt.requestContexts <- req.Context()
+	select {
+	case rt.requestContexts <- req.Context():
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
 	<-req.Context().Done()
 	return nil, req.Context().Err()
 }
@@ -543,10 +547,8 @@ func TestHTTPBatchSink_WriteEventPropagatesContextCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HTTPBatchSink() error = %v", err)
 	}
-	defer sink.Close(context.Background())
-
 	ctx, cancel := context.WithCancel(context.Background())
-	defer sink.Close(ctx) // canceled by the time it runs, so cleanup cannot re-send
+	defer sink.Close(ctx) // canceled before Close runs, so any final flush is canceled
 	defer cancel()
 
 	done := make(chan error, 1)
