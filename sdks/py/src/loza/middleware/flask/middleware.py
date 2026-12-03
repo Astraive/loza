@@ -36,7 +36,7 @@ class Middleware:
         """
         start_response("500 Internal Server Error", [("Content-Type", "text/plain")])
         ctx = self.wrap_scope(environ)
-        FinishError(
+        _finish_error_best_effort(
             ctx,
             RuntimeError("loza.flask.middleware: no WSGI app configured (app=None)"),
             Bool("panic", True),
@@ -70,7 +70,7 @@ class Middleware:
             response = self.app(environ, capture_start_response)
             ctx.params.status_code = status_code
         except Exception as exc:
-            FinishError(ctx, exc, Bool("panic", True))
+            _finish_error_best_effort(ctx, exc, Bool("panic", True))
             _emit_best_effort(ctx)
             raise
 
@@ -78,6 +78,7 @@ class Middleware:
             nonlocal response_bytes
             finalized = False
             aborted = False
+            stream_error: BaseException | None = None
             try:
                 for chunk in response:
                     if isinstance(chunk, bytes):
@@ -95,7 +96,8 @@ class Middleware:
                 )
                 finalized = True
             except Exception as exc:
-                FinishError(ctx, exc, Bool("panic", True))
+                stream_error = exc
+                _finish_error_best_effort(ctx, exc, Bool("panic", True))
                 finalized = True
                 raise
             except GeneratorExit:
@@ -107,7 +109,8 @@ class Middleware:
                 # KeyboardInterrupt/SystemExit/etc. bypass `except Exception`;
                 # record them instead of letting the fallback call Finish as
                 # if the stream had completed normally.
-                FinishError(ctx, exc, Bool("panic", True))
+                stream_error = exc
+                _finish_error_best_effort(ctx, exc, Bool("panic", True))
                 finalized = True
                 raise
             finally:
@@ -126,12 +129,22 @@ class Middleware:
                     close = getattr(response, "close", None)
                     if callable(close):
                         close()
+                except BaseException:
+                    if stream_error is None:
+                        raise
+                    # A close/finalization failure must not replace the
+                    # application exception already propagating from iteration.
                 finally:
                     _emit_best_effort(ctx)
 
         return stream_response()
 
 
+def _finish_error_best_effort(ctx: object, exc: BaseException, *attrs: object) -> None:
+    try:
+        FinishError(ctx, exc, *attrs)
+    except BaseException:
+        pass
 
 
 def _emit_best_effort(ctx: object) -> None:
@@ -140,5 +153,7 @@ def _emit_best_effort(ctx: object) -> None:
     except BaseException:
         # Telemetry failures must not alter request or stream outcomes.
         pass
+
+
 def middleware(app=None, **config):
     return Middleware(app, **config)
