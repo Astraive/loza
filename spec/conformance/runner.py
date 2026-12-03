@@ -575,6 +575,22 @@ def _run_check(
             stdout=stdout,
             stderr=f"{reason}\n{stderr}".strip(),
         )
+    except OSError as exc:
+        duration_s = time.perf_counter() - started
+        reason = str(exc)
+        print(f"  FAIL ({reason})", file=sys.stderr)
+        return CheckResult(
+            sdk=check.sdk,
+            group=check.group,
+            description=check.description,
+            command=check.command,
+            cwd=str(check.cwd),
+            passed=False,
+            returncode=127,
+            duration_s=duration_s,
+            stdout="",
+            stderr=reason,
+        )
     duration_s = time.perf_counter() - started
     if result.returncode == 0:
         if verbose and json_output:

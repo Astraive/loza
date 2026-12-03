@@ -114,6 +114,38 @@ class TestRunCheckTimeout(unittest.TestCase):
         self.assertIn("partial stdout é", stderr.getvalue())
         self.assertIn("partial stderr", stderr.getvalue())
 
+    def test_json_missing_executable_emits_parseable_failed_report(self):
+        check = runner.Check(
+            sdk="go",
+            group="launch_probe",
+            command=("/nonexistent/loza-sdk-tool",),
+            cwd=Path(__file__).resolve().parent,
+            description="missing executable JSON regression probe",
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [check]}),
+            mock.patch.object(
+                sys, "argv", ["runner.py", "--sdk", "go", "--json"]
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            exit_code = runner.main()
+
+        self.assertEqual(exit_code, 1)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(
+            payload["summary"],
+            {"total": 1, "passed": 0, "failed": 1, "skipped": 0},
+        )
+        result = payload["checks"][0]
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["returncode"], 127)
+        self.assertIn("loza-sdk-tool", result["stderr"])
+        self.assertIn("loza-sdk-tool", stderr.getvalue())
+
     def test_sdk_probe_also_bounds_its_subprocess(self):
         with mock.patch.object(runner.subprocess, "run") as run:
             run.side_effect = subprocess.TimeoutExpired(cmd=["python"], timeout=1.0)
