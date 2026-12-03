@@ -13,15 +13,14 @@
   policies through helper and facade APIs; apply path-aware sensitive/hash/drop
   policies while protecting timing fields and allowing completion attributes to
   override matching start keys.
-- `emit(ctx)` returns encoded event JSON after synchronous sink delivery
-  succeeds or an async pipeline enqueue succeeds; async returns reflect enqueue
-  success, not later sink writes. It returns `""` when sampling skips the event,
-  an oversized event is dropped by configuration, the event is buffered offline,
-  or a synchronous sink write fails. These empty-string cases are not a
-  universal failure signal: validation errors (including non-droppable oversized
-  events), async queue-full drops, and other uncaught errors raise. A synchronous
-  sink failure may occur after another sink accepted the payload. Retrieve the
-  event ID from `ctx.event_id`.
+- `emit(ctx)` returns encoded event JSON after all synchronous sink writes
+  succeed, or after an async pipeline enqueue succeeds. In async mode, this
+  reflects enqueue success, not later sink writes. It returns `""` when
+  sampling skips the event, an oversized event is dropped by configuration,
+  the event is buffered offline, or a synchronous sink write fails. It does not
+  use `""` for every failure: validation errors, async queue-full drops, and
+  other uncaught errors raise. A synchronous sink write failure may follow
+  another sink accepting the payload. Retrieve the event ID from `ctx.event_id`.
 
 ### Security
 
