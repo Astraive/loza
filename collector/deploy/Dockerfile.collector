@@ -1,4 +1,4 @@
-FROM golang:1.25-bookworm AS builder
+FROM golang:1.26.11-bookworm AS builder
 ARG LQL_VERSION=0.5.1
 ARG TARGETARCH
 
