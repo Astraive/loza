@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: collector/Dockerfile
-    command: ["loza-collector", "run", "-c", "/app/configs/loza.local.yaml"]
+    command: ["/usr/local/bin/loza-collector", "run", "-c", "/app/configs/loza.local.yaml"]
     environment:
       LOZA_STORAGE_ENCRYPTION_KEY: dev-only-not-for-production
     ports:
