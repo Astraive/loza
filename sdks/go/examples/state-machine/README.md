@@ -80,9 +80,9 @@ created → active → finished → emitting → emitted
 - `EventClosedError`: Returned when an emit sees `emitting`, `delivery_failed`, or `validation_failed`, or when modifying a terminal event
 - `DuplicateEmitError`: The internal `beginEmit()` guard rejects an already-emitted event.
   Calls begun after the event reaches `emitted` return nil. Concurrent calls that
-  both pass the initial state check can receive `EventClosedError` if the first
-  emit is still in progress, or `DuplicateEmitError` if it already reached
-  `emitted`; calls whose check sees `delivery_failed` or `validation_failed`
+  both pass the initial state check can receive `EventClosedError` for `emitting`,
+  `delivery_failed`, or `validation_failed`, or `DuplicateEmitError` if the first
+  call has reached `emitted`. Calls whose check sees either failure state also
   return `EventClosedError`.
 - `EventAlreadyFinishedError`: Returned when trying to finish an already-finished event
 

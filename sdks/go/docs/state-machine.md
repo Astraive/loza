@@ -113,11 +113,12 @@ delivery accepts it (or when no sinks are configured), after accepting an async
 enqueue, or after sampling drops it; for async delivery, `emitted` does not mean
 the sink has completed delivery.
 
-A call whose state check sees `emitting`, `delivery_failed`, or `validation_failed` returns
-`EventClosedError` for that state. If concurrent calls both pass the initial state
-check before either begins the transition, the `beginEmit()` guard rejects the
-second transition: it returns `EventClosedError` if the first emit is still in
-progress, or `DuplicateEmitError` if that emit has already reached `emitted`.
+A call whose initial state check sees `emitting`, `delivery_failed`, or
+`validation_failed` returns `EventClosedError` for that state. If concurrent calls
+both pass that check before either begins the transition, the `beginEmit()` guard
+can return `EventClosedError` if the first emit is still in progress or has
+transitioned to `delivery_failed` or `validation_failed`, and `DuplicateEmitError`
+if that emit has already reached `emitted`.
 
 - Cannot modify an `emitted` event (returns `EventClosedError`)
 - Cannot finish an `emitted` event (returns `EventClosedError`)
@@ -246,9 +247,9 @@ type EventClosedError struct {
 rejects an already-emitted event. A public logger call whose initial state check
 sees `emitted` returns nil and does not emit the event again. If concurrent calls
 both pass that check before either begins the transition, the second call can
-instead receive `EventClosedError` (`emitting`) or `DuplicateEmitError` (`emitted`)
-from the transition guard. Calls whose initial state check sees `delivery_failed`
-or `validation_failed` return `EventClosedError`.
+receive `EventClosedError` for `emitting`, `delivery_failed`, or `validation_failed`,
+or `DuplicateEmitError` if the first call has reached `emitted`. Calls whose
+initial state check sees either failure state also return `EventClosedError`.
 
 ```go
 type DuplicateEmitError struct {
