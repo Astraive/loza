@@ -672,7 +672,7 @@ func TestHandleOTLPLogs(t *testing.T) {
 	}
 }
 
-func TestHandleOTLPLogsRejectsUnknownFields(t *testing.T) {
+func TestHandleOTLPLogsIgnoresUnknownFields(t *testing.T) {
 	sink := &fakeSink{}
 	state := &collectorState{
 		cfg:         testCollectorConfig(),
@@ -681,15 +681,35 @@ func TestHandleOTLPLogsRejectsUnknownFields(t *testing.T) {
 	}
 	state.ready.Store(true)
 
-	// protojson rejects unknown fields by default. The removed encoding/json
-	// fallback silently ignored them, producing an empty request that was
-	// answered with 202 accepted. Such malformed payloads must now be rejected.
-	body := `{"unknown":1}`
+	body := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"logRecords":[{"severityText":"INFO","body":{"stringValue":"checkout.completed"}}]}]}],"futureField":1}`
 	req := httptest.NewRequest(http.MethodPost, "/otlp/logs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	state.handleOTLPLogs(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for valid record with an unknown field, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("expected known log record to be accepted, got %d events", len(sink.events))
+	}
+}
+
+func TestHandleOTLPLogsRejectsUnknownSeverityEnumName(t *testing.T) {
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:         testCollectorConfig(),
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+
+	body := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"logRecords":[{"severityNumber":"SEVERITY_NUMBER_FUTURE","body":{"stringValue":"checkout.completed"}}]}]}],"futureField":1}`
+	req := httptest.NewRequest(http.MethodPost, "/otlp/logs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	state.handleOTLPLogs(rec, req)
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for unknown field payload, got %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 for an unknown enum name in a known field, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	if len(sink.events) != 0 {
 		t.Fatalf("expected no converted events, got %d", len(sink.events))

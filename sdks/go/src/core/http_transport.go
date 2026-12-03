@@ -193,11 +193,23 @@ func readHTTPTransportResponse(body io.Reader) ([]byte, error) {
 
 // isRetryableError determines if an error is retryable.
 func (t *HTTPTransport) isRetryableError(err error) bool {
-	// Network errors are generally retryable. Use errors.As so that wrapped
-	// transport errors (e.g. fmt.Errorf("dial: %w", netErr)) are also detected.
-	var netErr net.Error
-	if errors.As(err, &netErr) {
-		return netErr.Timeout()
+	// Inspect each wrapper independently: net/http's url.Error implements
+	// net.Error, but its Timeout result may not reflect a deeper wrapped
+	// timeout error.
+	for err != nil {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return true
+		}
+		if joined, ok := err.(interface{ Unwrap() []error }); ok {
+			for _, cause := range joined.Unwrap() {
+				if t.isRetryableError(cause) {
+					return true
+				}
+			}
+			return false
+		}
+		err = errors.Unwrap(err)
 	}
 	return false
 }

@@ -8,25 +8,17 @@ use loza::testkit::testkit;
 use loza::{Config, New};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use tower::{Layer, Service};
 
 /// Minimal executor: every future exercised here becomes ready on first poll.
-struct NoopWaker;
-impl Wake for NoopWaker {
-    fn wake(self: Arc<Self>) {}
-}
-
 fn block_on<F: Future>(future: F) -> F::Output {
-    let waker = Waker::from(Arc::new(NoopWaker));
-    let mut cx = Context::from_waker(&waker);
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
     let mut future = Box::pin(future);
-    loop {
-        match future.as_mut().poll(&mut cx) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => panic!("test future unexpectedly pending"),
-        }
+    match future.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("test future unexpectedly pending"),
     }
 }
 
@@ -66,6 +58,23 @@ impl Service<Request<()>> for PanicService {
 
     fn call(&mut self, _req: Request<()>) -> Self::Future {
         Box::pin(async { panic!("inner service failed") })
+    }
+}
+
+#[derive(Clone)]
+struct SynchronousPanicService;
+
+impl Service<Request<()>> for SynchronousPanicService {
+    type Response = Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _req: Request<()>) -> Self::Future {
+        panic!("inner service failed before returning a future")
     }
 }
 
@@ -151,6 +160,44 @@ fn recover_panics_converts_an_inner_panic_into_a_500_response() {
     assert_eq!(events.len(), 1);
     let value: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
     assert_eq!(value["outcome"], "error");
+}
+
+#[test]
+fn recover_panics_converts_a_synchronous_call_panic_and_emits_one_event() {
+    let (logger, store) = testkit("tower-sync-panic");
+    let mut service = LozaService::new(SynchronousPanicService, test_config(), logger.clone());
+    let req = Request::builder().uri("/orders/42").body(()).unwrap();
+    let response = block_on(service.call(req)).expect("panic should be recovered");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let _ = logger.flush();
+
+    let events = store.events();
+    assert_eq!(events.len(), 1);
+    let value: serde_json::Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(value["outcome"], "error");
+    assert_eq!(value["status_code"], serde_json::json!(500));
+}
+
+#[test]
+fn recover_panics_disabled_propagates_a_synchronous_call_panic_without_event() {
+    let (logger, store) = testkit("tower-sync-panic-off");
+    let config = MiddlewareConfig {
+        recover_panics: false,
+        ..test_config()
+    };
+    let mut service = LozaService::new(SynchronousPanicService, config, logger.clone());
+    let req = Request::builder().uri("/orders/42").body(()).unwrap();
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(service.call(req))));
+    assert!(
+        result.is_err(),
+        "synchronous call panic should propagate when recovery is disabled"
+    );
+    let _ = logger.flush();
+    assert!(
+        store.events().is_empty(),
+        "a propagated panic should not emit a request event"
+    );
 }
 
 #[test]

@@ -6,14 +6,12 @@ import (
 	"os"
 	"strings"
 
-	lozacli "github.com/astraive/loza/cli"
 	"github.com/astraive/loza/cli/internal/client"
 	"github.com/astraive/loza/cli/internal/commands"
 	"github.com/astraive/loza/cli/internal/config"
 	"github.com/astraive/loza/cli/internal/output"
+	"github.com/astraive/loza/cli/internal/version"
 )
-
-var version = lozacli.Version
 
 // validOutputFormats is the set of formats accepted by the global --output
 // flag. csv is included because QueryCommand reads the format from the
@@ -54,13 +52,13 @@ func commandUsesOutputPath(filtered []string) bool {
 	return false
 }
 
-// parseFlags is the shared global-flag parser. It combines both behaviors:
-// --output is recognized generically in both the space and equals forms (any
-// value is accepted before the command), while a subcommand's own
-// --output <path> flag is still preserved once a command has been seen and the
-// value is not a known global format. Global --output values after the command
-// are validated, so a missing value, a swallowed flag, or an unsupported
-// format is reported as an error.
+// parseFlags is the shared global-flag parser. Global --output values are
+// validated in both the space and equals forms wherever they occur. A
+// subcommand's own --output <path> flag is preserved once a command has been
+// seen when its value is not a recognised global format.
+//
+// A leading --output followed by the command name is treated as an invalid
+// value rather than consuming the command and dispatching without it.
 func parseFlags(args []string) (verbose bool, outputFmt string, filtered []string, err error) {
 	outputFmt = "text"
 	commandSeen := false
@@ -70,12 +68,11 @@ func parseFlags(args []string) (verbose bool, outputFmt string, filtered []strin
 			verbose = true
 		case args[i] == "--output":
 			if i+1 >= len(args) {
-				if !commandSeen || !commandUsesOutputPath(filtered) {
-					return false, "", nil, fmt.Errorf("--output requires a value (expected one of: csv, json, table, text, yaml)")
+				if commandSeen && commandUsesOutputPath(filtered) {
+					filtered = append(filtered, args[i])
+					continue
 				}
-				// Dangling subcommand --output: leave it for the subcommand.
-				filtered = append(filtered, args[i])
-				continue
+				return false, "", nil, fmt.Errorf("--output requires a value (expected one of: csv, json, table, text, yaml)")
 			}
 			value := args[i+1]
 			if strings.HasPrefix(value, "-") {
@@ -86,26 +83,20 @@ func parseFlags(args []string) (verbose bool, outputFmt string, filtered []strin
 				i++
 				outputFmt = value
 			case commandSeen && commandUsesOutputPath(filtered):
-				// Subcommand output path: leave the flag and its value in place.
 				filtered = append(filtered, args[i], value)
 				i++
-			case commandSeen:
-				return false, "", nil, validateOutputFormat(value)
 			default:
-				// Before the command any value is accepted generically.
-				i++
-				outputFmt = value
+				return false, "", nil, validateOutputFormat(value)
 			}
 		case strings.HasPrefix(args[i], "--output="):
 			value := strings.TrimPrefix(args[i], "--output=")
 			switch {
 			case isGlobalOutputFormat(value):
 				outputFmt = value
-			case commandSeen:
-				return false, "", nil, validateOutputFormat(value)
+			case commandSeen && commandUsesOutputPath(filtered):
+				filtered = append(filtered, args[i])
 			default:
-				// Before the command any value is accepted generically.
-				outputFmt = value
+				return false, "", nil, validateOutputFormat(value)
 			}
 		default:
 			filtered = append(filtered, args[i])
@@ -165,12 +156,11 @@ func isGlobalOutputFormat(value string) bool {
 	return false
 }
 
-// extractGlobalFlags removes the global flags from args and returns the
+// extractGlobalFlags removes global flags from args and returns the
 // remaining positional arguments. The space form (--output FORMAT) and the
-// equals form (--output=FORMAT) are parsed in one shared place so that both
-// accept any format value and behave identically. A subcommand's own
-// --output <path> flag is preserved once a command has been seen and the value
-// is not a known global format (e.g. `emit sample --output x.json`).
+// equals form (--output=FORMAT) are parsed and validated in one shared place.
+// A subcommand's own --output path is preserved once a command has been seen
+// and the value is not a known global format.
 func extractGlobalFlags(args []string) (verbose bool, outputFmt string, filtered []string) {
 	verbose, outputFmt, filtered, _ = parseFlags(args)
 	return verbose, outputFmt, filtered
@@ -211,7 +201,7 @@ func Run(args []string) error {
 
 	switch args[0] {
 	case "version", "-v", "--version":
-		fmt.Println("loza version", version)
+		fmt.Println("loza version", version.Version)
 		return nil
 	case "help", "--help", "-h":
 		printHelp()
@@ -311,7 +301,7 @@ func Run(args []string) error {
 }
 
 func printHelp() {
-	output.PrintSection("LOZA CLI v" + version)
+	output.PrintSection("LOZA CLI v" + version.Version)
 	fmt.Println("\nData Plane (collector):")
 	fmt.Println("  emit         Emit events to collector")
 	fmt.Println("  query        Query events via SQL")

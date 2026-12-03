@@ -150,6 +150,7 @@ type Processor struct {
 	fallbackSink   *NamedSink
 	rng            *rand.Rand
 	dlqFile        appendWriter
+	dlqErr         error
 	rngMu          sync.Mutex
 	dlqMu          sync.Mutex
 	quarantineFile appendWriter
@@ -167,19 +168,26 @@ type Processor struct {
 // with an error, those n bytes are already persisted. Re-writing the entire
 // buffer from the start (the previous behaviour) duplicates that prefix and
 // corrupts the JSONL record. Each attempt therefore writes only the suffix
-// that has not been persisted yet. mu serializes concurrent writers, and
-// maxAttempts bounds the retries.
+// that has not been persisted yet. mu serializes the entire logical append,
+// including retries, and maxAttempts bounds the retries.
 func appendAll(f appendWriter, mu *sync.Mutex, data []byte) error {
+	mu.Lock()
+	defer mu.Unlock()
+	return appendAllLockedWithWait(f, data, time.Sleep)
+}
+
+// appendAllLockedWithWait retries one logical append while the caller holds the
+// mutex protecting f.
+func appendAllLockedWithWait(f appendWriter, data []byte, wait func(time.Duration)) error {
 	const maxAttempts = 3
+
 	written := 0
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			time.Sleep(10 * time.Millisecond * time.Duration(attempt+1))
+			wait(10 * time.Millisecond * time.Duration(attempt+1))
 		}
-		mu.Lock()
 		n, err := f.Write(data[written:])
-		mu.Unlock()
 		written += n
 		if written >= len(data) {
 			return nil
@@ -264,11 +272,15 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 
 func (p *Processor) Close() error {
 	var errs []string
+	p.dlqMu.Lock()
 	if p.dlqFile != nil {
 		if err := p.dlqFile.Close(); err != nil {
 			errs = append(errs, err.Error())
 		}
+		p.dlqFile = nil
 	}
+	p.dlqErr = nil
+	p.dlqMu.Unlock()
 	if p.quarantineFile != nil {
 		if err := p.quarantineFile.Close(); err != nil {
 			errs = append(errs, err.Error())
@@ -281,6 +293,43 @@ func (p *Processor) Close() error {
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// RewriteDLQ runs an administrative path replacement while excluding all DLQ
+// appends. On success it reopens the configured path so future writes target
+// the replacement rather than the detached inode.
+func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
+	p.dlqMu.Lock()
+	defer p.dlqMu.Unlock()
+	if p.cfg.DLQEnabled && p.dlqFile == nil && p.dlqErr == nil {
+		return os.ErrClosed
+	}
+	changed, err := rewrite()
+	if err != nil {
+		return err
+	}
+	if !changed && p.dlqErr == nil {
+		return nil
+	}
+
+	var replacement appendWriter
+	if p.cfg.DLQEnabled {
+		file, err := os.OpenFile(p.cfg.DLQPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			p.dlqErr = err
+			return fmt.Errorf("reopen dlq: %w", err)
+		}
+		replacement = file
+	}
+	previous := p.dlqFile
+	p.dlqFile = replacement
+	p.dlqErr = nil
+	if previous != nil {
+		if err := previous.Close(); err != nil {
+			return fmt.Errorf("close previous dlq: %w", err)
+		}
 	}
 	return nil
 }
@@ -628,7 +677,11 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 }
 
 func (p *Processor) writeDLQ(raw []byte, err error) {
-	if !p.cfg.DLQEnabled || p.dlqFile == nil {
+	p.writeDLQWithWait(raw, err, time.Sleep)
+}
+
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
+	if !p.cfg.DLQEnabled {
 		return
 	}
 	errMsg := "delivery_failed"
@@ -645,15 +698,22 @@ func (p *Processor) writeDLQ(raw []byte, err error) {
 		fmt.Fprintf(os.Stderr, "[FATAL] DLQ marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
 		return
 	}
-
-	// Build the newline-terminated JSONL record that gets appended.
 	data := make([]byte, len(b)+1)
 	copy(data, b)
 	data[len(b)] = '\n'
 
-	if err := appendAll(p.dlqFile, &p.dlqMu, data); err != nil {
-		// All retries failed - this is a critical failure
-		fmt.Fprintf(os.Stderr, "[FATAL] DLQ write failed after 3 attempts: %v, event: %s\n", err, string(raw))
+	p.dlqMu.Lock()
+	writeErr := p.dlqErr
+	if writeErr == nil {
+		if p.dlqFile == nil {
+			p.dlqMu.Unlock()
+			return
+		}
+		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
+	}
+	p.dlqMu.Unlock()
+	if writeErr != nil {
+		fmt.Fprintf(os.Stderr, "[FATAL] DLQ write failed: %v, event: %s\n", writeErr, string(raw))
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}
@@ -718,7 +778,7 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled.
 // This is exposed so that spool delivery can fall back to DLQ on failure.
 func (p *Processor) WriteDLQ(raw []byte, err error) {
-	if !p.cfg.DLQEnabled || p.dlqFile == nil {
+	if !p.cfg.DLQEnabled {
 		return
 	}
 	dlqErr := err

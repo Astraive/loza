@@ -159,8 +159,17 @@ func defaultErrorExtractor(err error, includeStack bool) *ErrorInfo {
 		}
 	}
 
-	// Cause (unwrapped error)
-	if cause := errors.Unwrap(err); cause != nil {
+	// Cause (unwrapped error). For a multi-error, preserve its primary cause.
+	cause := errors.Unwrap(err)
+	if cause == nil {
+		if multi, ok := err.(interface{ Unwrap() []error }); ok {
+			causes := multi.Unwrap()
+			if len(causes) > 0 {
+				cause = causes[0]
+			}
+		}
+	}
+	if cause != nil {
 		info.Cause = cause.Error()
 	}
 

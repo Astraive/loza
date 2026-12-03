@@ -1,12 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/eventbus/memory"
+	redisadapter "github.com/astraive/loza/collector/internal/eventbus/redis"
+	"github.com/astraive/loza/collector/internal/processing"
+	goredis "github.com/redis/go-redis/v9"
 )
 
 // capturingBus records the handler passed to Subscribe so tests can invoke it
@@ -28,13 +37,17 @@ func (b *capturingBus) Close(context.Context) error { return nil }
 func (b *capturingBus) Health(context.Context) eventbus.Health { return eventbus.Health{OK: true} }
 
 type fakeMessage struct {
-	env eventbus.Envelope
+	env   eventbus.Envelope
+	acked bool
 }
 
-func (m *fakeMessage) ID() string                        { return m.env.ID }
-func (m *fakeMessage) Topic() string                     { return "topic" }
-func (m *fakeMessage) Envelope() eventbus.Envelope       { return m.env }
-func (m *fakeMessage) Ack(context.Context) error         { return nil }
+func (m *fakeMessage) ID() string                  { return m.env.ID }
+func (m *fakeMessage) Topic() string               { return "topic" }
+func (m *fakeMessage) Envelope() eventbus.Envelope { return m.env }
+func (m *fakeMessage) Ack(context.Context) error {
+	m.acked = true
+	return nil
+}
 func (m *fakeMessage) Nack(context.Context, error) error { return nil }
 
 // registerHandler drives Poll once to install the subscription handler. A very
@@ -55,18 +68,336 @@ func TestEventbusHandlerSendsWhenBufferHasRoom(t *testing.T) {
 	r := newEventbusQueueReader(bus, "topic", "group")
 	handler := registerHandler(t, r, bus)
 
-	msg := &fakeMessage{env: eventbus.Envelope{ID: "m1"}}
-	if err := handler(context.Background(), msg); err != nil {
-		t.Fatalf("handler returned error with room in buffer: %v", err)
-	}
+	body := []byte(`{"event":"checkout"}`)
+	msg := &fakeMessage{env: eventbus.Envelope{ID: "m1", Body: body}}
+	done := make(chan error, 1)
+	go func() {
+		done <- handler(context.Background(), msg)
+	}()
 
 	select {
 	case rec := <-r.ch:
-		if string(rec.value) == "" {
-			t.Fatal("handler produced an empty record")
+		body[0] = 'x'
+		if !bytes.Equal(rec.value, []byte(`{"event":"checkout"}`)) {
+			t.Fatalf("record value = %q, want original event body", rec.value)
 		}
-	default:
+		select {
+		case err := <-done:
+			t.Fatalf("handler returned before worker commit: %v", err)
+		default:
+		}
+		if err := rec.commit(context.Background()); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+		if !msg.acked {
+			t.Fatal("record commit did not acknowledge the bus message")
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("handler returned an error after commit: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("handler did not return after worker commit")
+		}
+	case <-time.After(time.Second):
 		t.Fatal("handler did not enqueue a record")
+	}
+}
+
+type payloadCaptureSink struct {
+	payload []byte
+}
+
+func (*payloadCaptureSink) Name() string { return "payload_capture" }
+
+func (s *payloadCaptureSink) WriteEvent(_ context.Context, payload []byte, _ *collectorevent.Event) error {
+	s.payload = append(s.payload[:0], payload...)
+	return nil
+}
+
+func (*payloadCaptureSink) Flush(context.Context) error { return nil }
+func (*payloadCaptureSink) Close(context.Context) error { return nil }
+
+func TestWorkerEventBusPreservesOriginalPayload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bus, err := memory.New(ctx, eventbus.Config{})
+	if err != nil {
+		t.Fatalf("new memory bus: %v", err)
+	}
+	reader := newEventbusQueueReader(bus, "events", "worker")
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+	if records, err := reader.Poll(ctx, 200*time.Millisecond); err != nil {
+		t.Fatalf("subscribe reader: %v", err)
+	} else if len(records) != 0 {
+		t.Fatalf("records before publish = %d, want 0", len(records))
+	}
+
+	original := []byte(`{"event_id":"evt-1","event":"checkout","service":"shop","timestamp":"2026-01-01T00:00:00Z","duration_ms":12,"attrs":{"amount":42}}`)
+	err = bus.Publish(ctx, "events", []eventbus.Envelope{{
+		ID:        "evt-1",
+		Event:     "checkout",
+		Service:   "shop",
+		Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Body:      original,
+	}})
+	if err != nil {
+		t.Fatalf("publish event: %v", err)
+	}
+	records, err := reader.Poll(ctx, time.Second)
+	if err != nil {
+		t.Fatalf("poll event: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+
+	sink := &payloadCaptureSink{}
+	processor, err := processing.New(processing.Config{}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() {
+		if err := processor.Close(); err != nil {
+			t.Errorf("close processor: %v", err)
+		}
+	}()
+	state := &workerState{processor: processor}
+	state.handleRecord(ctx, records[0])
+
+	var want, got map[string]any
+	if err := json.Unmarshal(original, &want); err != nil {
+		t.Fatalf("unmarshal original event: %v", err)
+	}
+	if err := json.Unmarshal(sink.payload, &got); err != nil {
+		t.Fatalf("unmarshal sink payload %q: %v", sink.payload, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sink payload = %s, want original event %s", sink.payload, original)
+	}
+}
+
+func TestRedisWorkerAcknowledgmentWaitsForCommit(t *testing.T) {
+	const (
+		stream = "loza.worker.ack"
+		group  = "loza-worker-ack-test"
+	)
+	mr := miniredis.RunT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	bus, err := redisadapter.New(ctx, eventbus.Config{
+		Type:          "redis",
+		Topic:         stream,
+		ConsumerGroup: group,
+		Redis: eventbus.RedisConfig{
+			Addr:   mr.Addr(),
+			Stream: stream,
+			Group:  group,
+		},
+	})
+	if err != nil {
+		t.Fatalf("new Redis bus: %v", err)
+	}
+	reader := newEventbusQueueReader(bus, stream, group)
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	}()
+
+	if records, err := reader.Poll(ctx, 50*time.Millisecond); err != nil {
+		t.Fatalf("subscribe reader: %v", err)
+	} else if len(records) != 0 {
+		t.Fatalf("records before publish = %d, want 0", len(records))
+	}
+	err = bus.Publish(ctx, stream, []eventbus.Envelope{{
+		ID:        "worker-ack-1",
+		Event:     "checkout",
+		Timestamp: time.Now().UTC(),
+		Body:      []byte(`{"event":"checkout"}`),
+	}})
+	if err != nil {
+		t.Fatalf("publish event: %v", err)
+	}
+	records, err := reader.Poll(ctx, time.Second)
+	if err != nil {
+		t.Fatalf("poll event: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+
+	pending, err := client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending before worker commit: %v", err)
+	}
+	if pending.Count != 1 {
+		t.Fatalf("pending before worker commit = %d, want 1", pending.Count)
+	}
+	if err := records[0].commit(ctx); err != nil {
+		t.Fatalf("worker commit: %v", err)
+	}
+	pending, err = client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending after worker commit: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Fatalf("pending after worker commit = %d, want 0", pending.Count)
+	}
+}
+
+func TestRedisWorkerCloseLeavesUncommittedMessageRecoverable(t *testing.T) {
+	const (
+		stream = "loza.worker.shutdown"
+		group  = "loza-worker-shutdown-test"
+	)
+	mr := miniredis.RunT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cfg := eventbus.Config{
+		Type:          "redis",
+		Topic:         stream,
+		ConsumerGroup: group,
+		Redis: eventbus.RedisConfig{
+			Addr:   mr.Addr(),
+			Stream: stream,
+			Group:  group,
+		},
+	}
+	newBus := func() eventbus.Bus {
+		bus, err := redisadapter.New(ctx, cfg)
+		if err != nil {
+			t.Fatalf("new Redis bus: %v", err)
+		}
+		return bus
+	}
+
+	bus := newBus()
+	reader := newEventbusQueueReader(bus, stream, group)
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	}()
+
+	if records, err := reader.Poll(ctx, 50*time.Millisecond); err != nil {
+		t.Fatalf("subscribe reader: %v", err)
+	} else if len(records) != 0 {
+		t.Fatalf("records before publish = %d, want 0", len(records))
+	}
+	body := []byte(`{"event":"shutdown"}`)
+	if err := bus.Publish(ctx, stream, []eventbus.Envelope{{
+		ID:        "worker-shutdown-1",
+		Event:     "shutdown",
+		Timestamp: time.Now().UTC(),
+		Body:      body,
+	}}); err != nil {
+		t.Fatalf("publish event: %v", err)
+	}
+	records, err := reader.Poll(ctx, time.Second)
+	if err != nil {
+		t.Fatalf("poll event: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want 1", len(records))
+	}
+
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close reader with an uncommitted record: %v", err)
+	}
+	pending, err := client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending after reader close: %v", err)
+	}
+	if pending.Count != 1 {
+		t.Fatalf("pending after reader close = %d, want 1 for recovery", pending.Count)
+	}
+	length, err := client.XLen(ctx, stream).Result()
+	if err != nil {
+		t.Fatalf("stream length after reader close: %v", err)
+	}
+	if length != 1 {
+		t.Fatalf("stream length after reader close = %d, want 1 without a retry copy", length)
+	}
+
+	mr.SetTime(time.Now().Add(time.Hour))
+	retryReader := newEventbusQueueReader(newBus(), stream, group)
+	defer func() {
+		if err := retryReader.Close(); err != nil {
+			t.Errorf("close retry reader: %v", err)
+		}
+	}()
+	retried, err := retryReader.Poll(ctx, time.Second)
+	if err != nil {
+		t.Fatalf("poll recovered event: %v", err)
+	}
+	if len(retried) != 1 {
+		t.Fatalf("recovered records = %d, want 1", len(retried))
+	}
+	if !bytes.Equal(retried[0].value, body) {
+		t.Fatalf("recovered payload = %s, want %s", retried[0].value, body)
+	}
+	if err := retried[0].commit(ctx); err != nil {
+		t.Fatalf("commit recovered event: %v", err)
+	}
+	pending, err = client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending after retry commit: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Fatalf("pending after retry commit = %d, want 0", pending.Count)
+	}
+}
+
+func TestEventbusHandlerUnblocksOnReaderCloseBeforeCommit(t *testing.T) {
+	bus := &capturingBus{}
+	r := newEventbusQueueReader(bus, "topic", "group")
+	handler := registerHandler(t, r, bus)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- handler(context.Background(), &fakeMessage{env: eventbus.Envelope{ID: "m1"}})
+	}()
+	select {
+	case <-r.ch:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not enqueue a record")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("handler returned before commit: %v", err)
+	default:
+	}
+
+	if err := r.Close(); err != nil {
+		t.Fatalf("close reader: %v", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handler error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handler did not unblock after reader close")
 	}
 }
 
@@ -105,5 +436,77 @@ func TestEventbusHandlerUnblocksOnCancelWhenBufferFull(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("handler did not unblock after context cancellation")
+	}
+}
+
+type observedMemoryBus struct {
+	eventbus.Bus
+	entered  chan struct{}
+	finished chan struct{}
+}
+
+func (b *observedMemoryBus) Subscribe(ctx context.Context, topic, group string, handler eventbus.Handler) error {
+	return b.Bus.Subscribe(ctx, topic, group, func(handlerCtx context.Context, msg eventbus.Message) error {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		defer func() {
+			select {
+			case b.finished <- struct{}{}:
+			default:
+			}
+		}()
+		return handler(handlerCtx, msg)
+	})
+}
+
+func TestMemoryBusReaderCloseUnblocksFullBuffer(t *testing.T) {
+	actual, err := memory.New(context.Background(), eventbus.Config{})
+	if err != nil {
+		t.Fatalf("new memory bus: %v", err)
+	}
+	bus := &observedMemoryBus{
+		Bus:      actual,
+		entered:  make(chan struct{}, 1),
+		finished: make(chan struct{}, 1),
+	}
+	reader := newEventbusQueueReader(bus, "ordinary-events", "worker")
+	reader.ch = make(chan queueRecord, 1)
+	t.Cleanup(func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	})
+
+	if _, err := reader.Poll(context.Background(), time.Millisecond); err != nil {
+		t.Fatalf("initial poll: %v", err)
+	}
+	reader.ch <- queueRecord{value: []byte("queued-record")}
+	if err := actual.Publish(context.Background(), "ordinary-events", []eventbus.Envelope{{
+		ID:    "ordinary-event",
+		Event: "example.event",
+	}}); err != nil {
+		t.Fatalf("publish event: %v", err)
+	}
+
+	select {
+	case <-bus.entered:
+	case <-time.After(time.Second):
+		t.Fatal("memory-bus handler was not entered")
+	}
+	select {
+	case <-bus.finished:
+		t.Fatal("handler returned while the reader queue was full")
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close reader: %v", err)
+	}
+	select {
+	case <-bus.finished:
+	case <-time.After(time.Second):
+		t.Fatal("reader Close did not unblock the memory-bus handler")
 	}
 }

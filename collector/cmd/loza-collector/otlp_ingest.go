@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -9,6 +12,7 @@ import (
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // handleOTLPLogs converts an OTLP/HTTP logs request into collector events.
@@ -41,9 +45,17 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 		}
 	default:
 		if err := protojson.Unmarshal(body, req); err != nil {
-			logJSON("warn", "collector_otlp_json_decode_failed", map[string]any{"error": err.Error()})
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_otlp_json", "message": "invalid OTLP JSON payload"})
-			return
+			if enumErr := rejectUnknownEnumNames(body, req.ProtoReflect().Descriptor()); enumErr != nil {
+				err = enumErr
+			} else {
+				proto.Reset(req)
+				err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(body, req)
+			}
+			if err != nil {
+				logJSON("warn", "collector_otlp_json_decode_failed", map[string]any{"error": err.Error()})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_otlp_json", "message": "invalid OTLP JSON payload"})
+				return
+			}
 		}
 	}
 
@@ -64,4 +76,155 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"partialSuccess": map[string]any{}, "accepted": accepted})
+}
+
+// rejectUnknownEnumNames preserves known-field validation when protojson's
+// DiscardUnknown option is needed for forward-compatible OTLP message fields.
+// The OTLP ExportLogsServiceRequest message tree contains no google.protobuf.Any.
+func rejectUnknownEnumNames(data []byte, desc protoreflect.MessageDescriptor) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	token, err := decoder.Token()
+	if err != nil {
+		return nil // protojson reports malformed JSON
+	}
+	if delimiter, ok := token.(json.Delim); !ok || delimiter != '{' {
+		return nil // protojson reports an invalid top-level value
+	}
+	return validateMessageEnumNames(decoder, desc)
+}
+
+func validateMessageEnumNames(decoder *json.Decoder, desc protoreflect.MessageDescriptor) error {
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil // protojson reports malformed JSON
+		}
+		name, ok := token.(string)
+		if !ok {
+			return nil
+		}
+		field := desc.Fields().ByJSONName(name)
+		if field == nil {
+			field = desc.Fields().ByName(protoreflect.Name(name))
+		}
+		if field == nil {
+			if err := skipJSONValue(decoder); err != nil {
+				return nil // protojson reports malformed JSON
+			}
+			continue
+		}
+		if err := validateFieldEnumNames(decoder, field); err != nil {
+			return err
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil // protojson reports malformed JSON
+	}
+	return nil
+}
+
+func validateFieldEnumNames(decoder *json.Decoder, field protoreflect.FieldDescriptor) error {
+	if field.IsMap() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil
+		}
+		delimiter, ok := token.(json.Delim)
+		if !ok || delimiter != '{' {
+			return skipJSONValueAfterToken(decoder, token)
+		}
+		for decoder.More() {
+			if _, err := decoder.Token(); err != nil {
+				return nil
+			}
+			if err := validateSingleEnumName(decoder, field.MapValue()); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil
+		}
+		return nil
+	}
+	if field.IsList() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil
+		}
+		delimiter, ok := token.(json.Delim)
+		if !ok || delimiter != '[' {
+			return skipJSONValueAfterToken(decoder, token)
+		}
+		for decoder.More() {
+			if err := validateSingleEnumName(decoder, field); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return nil
+		}
+		return nil
+	}
+	return validateSingleEnumName(decoder, field)
+}
+
+func validateSingleEnumName(decoder *json.Decoder, field protoreflect.FieldDescriptor) error {
+	switch field.Kind() {
+	case protoreflect.EnumKind:
+		token, err := decoder.Token()
+		if err != nil {
+			return nil
+		}
+		if name, ok := token.(string); ok && field.Enum().Values().ByName(protoreflect.Name(name)) == nil {
+			return fmt.Errorf("unknown enum value %q for %s", name, field.FullName())
+		}
+		return skipJSONValueAfterToken(decoder, token)
+	case protoreflect.MessageKind, protoreflect.GroupKind:
+		token, err := decoder.Token()
+		if err != nil {
+			return nil
+		}
+		if delimiter, ok := token.(json.Delim); ok && delimiter == '{' {
+			return validateMessageEnumNames(decoder, field.Message())
+		}
+		return skipJSONValueAfterToken(decoder, token)
+	default:
+		return skipJSONValue(decoder)
+	}
+}
+
+func skipJSONValue(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	return skipJSONValueAfterToken(decoder, token)
+}
+
+func skipJSONValueAfterToken(decoder *json.Decoder, token any) error {
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		for decoder.More() {
+			if _, err := decoder.Token(); err != nil {
+				return err
+			}
+			if err := skipJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+	case '[':
+		for decoder.More() {
+			if err := skipJSONValue(decoder); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err := decoder.Token()
+	return err
 }

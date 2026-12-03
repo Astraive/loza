@@ -315,6 +315,89 @@ func TestRecordFeedbackEmptyFeedbackIsNotAnError(t *testing.T) {
 	}
 }
 
+func TestRecordFeedbackSignatureLookupError(t *testing.T) {
+	lookupErr := errors.New("signature store unavailable")
+	remStore := &fakeRemediationStore{
+		remediations: map[string]*models.Remediation{
+			"rem-1": {RemediationID: "rem-1", SignatureID: "sig-1"},
+		},
+	}
+	fbStore := &fakeFeedbackStore{
+		feedbackByRemediation: map[string][]*models.RemediationFeedback{},
+	}
+	sigStore := &fakeSignatureStoreForLearner{sigs: map[string]*models.IncidentSignature{}, getErr: lookupErr}
+	l := NewLearner(remStore, fbStore, sigStore)
+
+	err := l.RecordFeedback(context.Background(), &models.RemediationFeedback{
+		RemediationID: "rem-1", IncidentID: "inc-1", OutcomeCode: 200, OutcomeCategory: "success",
+	})
+	if !errors.Is(err, lookupErr) {
+		t.Fatalf("expected signature lookup error, got %v", err)
+	}
+	if len(fbStore.saved) != 0 {
+		t.Fatal("feedback should not be persisted when signature lookup fails")
+	}
+}
+
+func TestRecordFeedbackCanRetrySignatureLookupFailure(t *testing.T) {
+	lookupErr := errors.New("signature store unavailable")
+	feedback := &models.RemediationFeedback{
+		RemediationID: "rem-1", IncidentID: "inc-1", OutcomeCode: 200, OutcomeCategory: "success",
+	}
+	remStore := &fakeRemediationStore{
+		remediations: map[string]*models.Remediation{
+			"rem-1": {RemediationID: "rem-1", SignatureID: "sig-1"},
+		},
+	}
+	fbStore := &fakeFeedbackStore{
+		feedbackByRemediation: map[string][]*models.RemediationFeedback{},
+	}
+	sigStore := &fakeSignatureStoreForLearner{
+		sigs:   map[string]*models.IncidentSignature{"sig-1": {SignatureID: "sig-1"}},
+		getErr: lookupErr,
+	}
+	l := NewLearner(remStore, fbStore, sigStore)
+
+	if err := l.RecordFeedback(context.Background(), feedback); !errors.Is(err, lookupErr) {
+		t.Fatalf("expected signature lookup error, got %v", err)
+	}
+	if len(fbStore.saved) != 0 {
+		t.Fatal("feedback should not be persisted before the retry")
+	}
+
+	sigStore.getErr = nil
+	if err := l.RecordFeedback(context.Background(), feedback); err != nil {
+		t.Fatalf("retry should succeed after signature store recovers, got %v", err)
+	}
+	if len(fbStore.saved) != 1 {
+		t.Fatalf("expected one persisted feedback after retry, got %d", len(fbStore.saved))
+	}
+	if len(sigStore.saved) != 1 || sigStore.saved[0].OccurrenceCount != 1 {
+		t.Fatalf("expected one signature update after retry, got %#v", sigStore.saved)
+	}
+}
+
+func TestRecordFeedbackMissingSignatureIsNotAnError(t *testing.T) {
+	remStore := &fakeRemediationStore{
+		remediations: map[string]*models.Remediation{
+			"rem-1": {RemediationID: "rem-1", SignatureID: "sig-1"},
+		},
+	}
+	fbStore := &fakeFeedbackStore{
+		feedbackByRemediation: map[string][]*models.RemediationFeedback{
+			"rem-1": {{RemediationID: "rem-1", OutcomeCode: 200, TimeToResolve: 42}},
+		},
+	}
+	l := NewLearner(remStore, fbStore, &fakeSignatureStoreForLearner{sigs: map[string]*models.IncidentSignature{}})
+
+	err := l.RecordFeedback(context.Background(), &models.RemediationFeedback{
+		RemediationID: "rem-1", IncidentID: "inc-1", OutcomeCode: 200, OutcomeCategory: "success",
+	})
+	if err != nil {
+		t.Fatalf("expected missing signature to be skipped, got %v", err)
+	}
+}
+
 // TestSignatureGetErrorHandling verifies that signature lookup failures are
 // only treated as "not found" for genuine missing-signature results. Transient
 // failures (DB outage, timeout, etc.) must be propagated so learning does not

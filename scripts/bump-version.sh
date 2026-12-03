@@ -39,7 +39,7 @@ FILES=(
 
   # Rust SDK — Cargo.toml version = "X.Y.Z"
   "sdks/rs/Cargo.toml"
-  # Rust lockfile package version — Cargo package requires a clean lockfile.
+  # Rust lockfile package version — update only the loza package entry.
   "sdks/rs/Cargo.lock"
 
   # JS SDK — package.json "version": "X.Y.Z"
@@ -148,7 +148,8 @@ detect_old_version() {
   die "Could not auto-detect current version from any tracked file"
 }
 
-# Replace OLD_VER with NEW_VER in a file using sed.
+# Replace OLD_VER with NEW_VER in a file using sed, except Cargo.lock where
+# versions must be scoped to the package named loza.
 # Prints the file path and a diff-like summary.
 bump_file() {
   local file="$1"
@@ -158,6 +159,38 @@ bump_file() {
 
   if [[ ! -f "$file" ]]; then
     echo "  SKIP (file not found): ${file#"$REPO_ROOT/"}"
+    return 0
+  fi
+
+  if [[ "$file" == */sdks/rs/Cargo.lock ]]; then
+    local current
+    current=$(awk '
+      /^\[\[package\]\]$/ { in_package=1; is_loza=0 }
+      in_package && /^name = "loza"$/ { is_loza=1 }
+      in_package && is_loza && /^version = "/ {
+        sub(/^version = "/, ""); sub(/"$/, ""); print; exit
+      }
+    ' "$file")
+    if [[ "$current" != "$old" ]]; then
+      echo "  SKIP (loza lockfile version '$current' does not match '$old'): ${file#"$REPO_ROOT/"}"
+      return 0
+    fi
+    if [[ "$dry_run" == "true" ]]; then
+      echo "  WOULD UPDATE: ${file#"$REPO_ROOT/"}  ($old -> $new)"
+    else
+      local tmp="${file}.tmp"
+      awk -v old="$old" -v new="$new" '
+        /^\[\[package\]\]$/ { in_package=1; is_loza=0 }
+        in_package && /^name = "loza"$/ { is_loza=1 }
+        in_package && is_loza && $0 == "version = \"" old "\"" {
+          sub(old, new); changed=1
+        }
+        { print }
+        END { if (!changed) exit 1 }
+      ' "$file" > "$tmp" || { rm -f "$tmp"; die "Could not update loza package in $file"; }
+      mv "$tmp" "$file"
+      echo "  UPDATED: ${file#"$REPO_ROOT/"}  ($old -> $new)"
+    fi
     return 0
   fi
 
@@ -190,8 +223,15 @@ check_versions() {
       all_ok=false
       return
     fi
-    local v
-    if [[ "$file" == */package.json ]]; then
+    if [[ "$file" == */sdks/rs/Cargo.lock ]]; then
+      v=$(awk '
+        /^\[\[package\]\]$/ { in_package=1; is_loza=0 }
+        in_package && /^name = "loza"$/ { is_loza=1 }
+        in_package && is_loza && /^version = "/ {
+          sub(/^version = "/, ""); sub(/"$/, ""); print; exit
+        }
+      ' "$file")
+    elif [[ "$file" == */package.json ]]; then
       v=$(grep -m1 '"version"' "$file" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+') || true
     else
       v=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' "$file" | head -1) || true

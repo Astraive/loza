@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Coordinate administrative DLQ replacement with Processor appends and reopen the active writer.
+
+- Include OTLP event names, trace/span IDs, resource/scope attributes, schema URLs,
+  and dropped-attribute counts in deterministic event IDs.
+- Preserve caller values and deadlines in NATS handler contexts, and cancel subscriptions when the caller context ends.
+- Align the bundled collector LQL compiler expectation with the Docker-selected release and test the version contract.
+- Match the browser-contract WebSocket history fixture to its environment filter and bound its initial history read.
+- Correct Collector sink reference examples to use strict fanout output configuration.
+- Preserve earlier NDJSON records when scanner buffers are reused.
+- Convert gRPC event level and outcome enums to canonical lowercase JSON values.
+- Pass the event-bus envelope body to the worker processor without serializing transport metadata.
+- Keep Redis worker messages pending until commit, renew each active claim,
+  process one entry at a time, and recover abandoned entries after 30s idle.
+- Negotiate response compression using quality values and avoid explicitly rejected encodings.
+- Report incomplete queue drains on Close and leave the sink open when retries remain (#1868).
+- Reserve queue byte capacity for in-flight events until delivery or permanent failure.
+
+- Fix collector size retention byte accounting and avoid deleting more rows than required.
+
 ## [0.3.4] - 2026-08-26
 
 ### Security

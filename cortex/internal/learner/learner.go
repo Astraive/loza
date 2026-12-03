@@ -67,13 +67,30 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 		feedback.Timestamp = time.Now()
 	}
 
-	if err := l.feedbackStore.Save(ctx, feedback); err != nil {
-		return fmt.Errorf("failed to save feedback: %w", err)
-	}
-
 	remediation, err := l.remediationStore.Get(ctx, feedback.RemediationID)
 	if err != nil {
 		return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
+	}
+
+	var sig *models.IncidentSignature
+	if remediation.SignatureID != "" {
+		// Look up the signature before persisting feedback so transient lookup
+		// failures can be retried without leaving a duplicate feedback record.
+		// Hold the lock through the read-modify-write to avoid lost updates.
+		l.signatureMu.Lock()
+		defer l.signatureMu.Unlock()
+
+		sig, err = l.signatureStore.Get(ctx, remediation.SignatureID)
+		if err != nil {
+			if !isSignatureNotFound(err) {
+				return fmt.Errorf("get signature %q: %w", remediation.SignatureID, err)
+			}
+			sig = nil // feedback is persisted; skip a genuinely missing signature
+		}
+	}
+
+	if err := l.feedbackStore.Save(ctx, feedback); err != nil {
+		return fmt.Errorf("failed to save feedback: %w", err)
 	}
 
 	allFeedback, err := l.feedbackStore.GetByRemediation(ctx, feedback.RemediationID)
@@ -93,30 +110,24 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 		totalTime += fb.TimeToResolve
 	}
 
-	if remediation.SignatureID != "" {
-		// Serialize the signature read-modify-write so concurrent feedback
-		// records cannot overwrite each other's counter and average updates.
-		l.signatureMu.Lock()
-		sig, err := l.signatureStore.Get(ctx, remediation.SignatureID)
-		if err == nil {
-			sig.OccurrenceCount++
+	if sig != nil {
+		sig.OccurrenceCount++
 
-			avgTime := totalTime / int64(len(allFeedback))
-			if avgTime > 0 && sig.OccurrenceCount > 1 {
-				oldTotal := sig.AvgResolutionTime * int64(sig.OccurrenceCount-1)
-				sig.AvgResolutionTime = (oldTotal + avgTime) / int64(sig.OccurrenceCount)
-			} else if avgTime > 0 {
-				sig.AvgResolutionTime = avgTime
-			}
-
-			if saveErr := l.signatureStore.Save(ctx, sig); saveErr != nil {
-				log.Warn().Err(saveErr).Str("signature_id", sig.SignatureID).Msg("failed to save updated signature")
-			}
+		avgTime := totalTime / int64(len(allFeedback))
+		if avgTime > 0 && sig.OccurrenceCount > 1 {
+			oldTotal := sig.AvgResolutionTime * int64(sig.OccurrenceCount-1)
+			sig.AvgResolutionTime = (oldTotal + avgTime) / int64(sig.OccurrenceCount)
+		} else if avgTime > 0 {
+			sig.AvgResolutionTime = avgTime
 		}
-		l.signatureMu.Unlock()
+
+		if saveErr := l.signatureStore.Save(ctx, sig); saveErr != nil {
+			log.Warn().Err(saveErr).Str("signature_id", sig.SignatureID).Msg("failed to save updated signature")
+		}
 	}
 
 	return nil
+
 }
 
 func (l *Learner) GetSuccessRate(ctx context.Context, action string, signatureID string) (float64, error) {

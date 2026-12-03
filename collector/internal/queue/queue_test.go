@@ -148,6 +148,64 @@ func TestMaxSizeBytesBackpressureReleasedOnFlush(t *testing.T) {
 	}
 }
 
+func TestMaxSizeBytesReservedDuringRetryableFlush(t *testing.T) {
+	sink := &blockedFailureSink{started: make(chan struct{}), release: make(chan struct{})}
+	q, err := NewQueue(QueueConfig{
+		Directory:           filepath.Join(t.TempDir(), "queue"),
+		Sink:                sink,
+		MaxSizeBytes:        4,
+		BatchSize:           100,
+		BatchTimeout:        time.Hour,
+		FlushInterval:       time.Hour,
+		RetryEnabled:        true,
+		RetryMaxAttempts:    3,
+		RetryInitialBackoff: time.Hour,
+		RetryMaxBackoff:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	t.Cleanup(func() { _ = q.Close() })
+	if err := q.Enqueue(context.Background(), Event{ID: "first", Payload: []byte("abcd")}); err != nil {
+		t.Fatalf("enqueue first: %v", err)
+	}
+
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- q.doFlush() }()
+	<-sink.started
+	if err := q.Enqueue(context.Background(), Event{ID: "second", Payload: []byte("efgh")}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("enqueue while first write is in flight: expected ErrQueueFull, got %v", err)
+	}
+	close(sink.release)
+	if err := <-flushDone; err == nil {
+		t.Fatal("expected transient write failure")
+	}
+
+	q.mu.Lock()
+	n, bytes := len(q.events), q.queueBytes
+	q.mu.Unlock()
+	if n != 1 || bytes != 4 {
+		t.Fatalf("after retry requeue = (%d events, %d bytes), want (1, 4)", n, bytes)
+	}
+	if err := q.Enqueue(context.Background(), Event{ID: "third", Payload: []byte("wxyz")}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("enqueue while retry is buffered: expected ErrQueueFull, got %v", err)
+	}
+}
+
+type blockedFailureSink struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedFailureSink) WriteEvent(context.Context, []byte, []byte) error { return nil }
+func (s *blockedFailureSink) WriteBatch(context.Context, [][]byte) error {
+	close(s.started)
+	<-s.release
+	return errors.New("transient failure")
+}
+func (*blockedFailureSink) Flush(context.Context) error { return nil }
+func (*blockedFailureSink) Close(context.Context) error { return nil }
+
 func TestDiskSinkEncryptsPayloadAtRest(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.ndjson")
 	sink, err := NewDiskSink(DiskSinkConfig{
@@ -392,10 +450,11 @@ func TestFailedFlushDefersRetryUntilBackoff(t *testing.T) {
 			RetryInitialBackoff: 120 * time.Millisecond,
 			RetryMaxBackoff:     time.Second,
 		},
-		events:   []Event{{ID: "evt-1", Payload: []byte("payload")}},
-		inflight: map[string]Event{"evt-1": {ID: "evt-1"}},
-		stopCh:   make(chan struct{}),
-		rng:      rand.New(rand.NewSource(3)),
+		events:     []Event{{ID: "evt-1", Payload: []byte("payload")}},
+		queueBytes: int64(len("payload")),
+		inflight:   map[string]Event{"evt-1": {ID: "evt-1"}},
+		stopCh:     make(chan struct{}),
+		rng:        rand.New(rand.NewSource(3)),
 	}
 	q.cond = sync.NewCond(&q.mu)
 
@@ -669,6 +728,45 @@ func TestCircuitBreakerHalfOpenEndToEnd(t *testing.T) {
 	}
 }
 
+func newHalfOpenAdmissionQueue(t *testing.T) *Queue {
+	t.Helper()
+	q, _ := newTestQueue(t, QueueConfig{
+		MaxSizeBytes:            4,
+		BatchSize:               100,
+		BatchTimeout:            time.Hour,
+		FlushInterval:           time.Hour,
+		CircuitBreakerThreshold: 1,
+		CircuitBreakerTimeout:   time.Hour,
+		CircuitBreakerHalfOpen:  true,
+	})
+	q.recordFailure()
+	q.circuitMu.Lock()
+	q.circuitOpenTime = time.Now().Add(-2 * q.cfg.CircuitBreakerTimeout)
+	q.circuitMu.Unlock()
+	return q
+}
+
+func TestRejectedHalfOpenEnqueueReleasesTrial(t *testing.T) {
+	q := newHalfOpenAdmissionQueue(t)
+	if err := q.Enqueue(context.Background(), Event{Payload: []byte("12345")}); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("oversized enqueue error = %v, want ErrQueueFull", err)
+	}
+	if err := q.Enqueue(context.Background(), Event{Payload: []byte("a")}); err != nil {
+		t.Fatalf("valid enqueue after capacity rejection = %v, want the half-open trial", err)
+	}
+}
+
+func TestRejectedHalfOpenBatchReleasesTrial(t *testing.T) {
+	q := newHalfOpenAdmissionQueue(t)
+	errs := q.EnqueueBatch(context.Background(), []Event{{Payload: []byte("12345")}})
+	if len(errs) != 1 || !errors.Is(errs[0], ErrQueueFull) {
+		t.Fatalf("oversized batch errors = %v, want one ErrQueueFull", errs)
+	}
+	if err := q.Enqueue(context.Background(), Event{Payload: []byte("a")}); err != nil {
+		t.Fatalf("valid enqueue after rejected batch = %v, want the half-open trial", err)
+	}
+}
+
 type stubSink struct {
 	closeErr error
 }
@@ -677,6 +775,91 @@ func (*stubSink) WriteEvent(context.Context, []byte, []byte) error { return nil 
 func (*stubSink) WriteBatch(context.Context, [][]byte) error       { return nil }
 func (*stubSink) Flush(context.Context) error                      { return nil }
 func (s *stubSink) Close(context.Context) error                    { return s.closeErr }
+
+type failingCloseSink struct {
+	writeErr   error
+	closeCalls int
+}
+
+func (*failingCloseSink) WriteEvent(context.Context, []byte, []byte) error { return nil }
+func (s *failingCloseSink) WriteBatch(context.Context, [][]byte) error     { return s.writeErr }
+func (*failingCloseSink) Flush(context.Context) error                      { return nil }
+func (s *failingCloseSink) Close(context.Context) error {
+	s.closeCalls++
+	return nil
+}
+
+func newQueueWithRetryableEvent(sink *failingCloseSink) *Queue {
+	event := Event{ID: "evt-1", Payload: []byte("payload")}
+	q := &Queue{
+		cfg: QueueConfig{
+			Sink:                sink,
+			RetryEnabled:        true,
+			RetryMaxAttempts:    3,
+			RetryInitialBackoff: time.Hour,
+			RetryMaxBackoff:     time.Hour,
+		},
+		events:     []Event{event},
+		queueBytes: int64(len(event.Payload)),
+		inflight:   map[string]Event{event.ID: event},
+		state:      State{InFlight: 1},
+		stopCh:     make(chan struct{}),
+		rng:        rand.New(rand.NewSource(1)),
+	}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func TestQueueCloseReportsDeferredRetry(t *testing.T) {
+	sink := &failingCloseSink{writeErr: errors.New("write failed")}
+	q := newQueueWithRetryableEvent(sink)
+
+	if err := q.doFlush(); err == nil {
+		t.Fatal("expected initial write failure")
+	}
+	err := q.Close()
+	if err == nil || !strings.Contains(err.Error(), "incomplete queue close: 1 pending events (7 bytes)") {
+		t.Fatalf("Close() error = %v, want incomplete-drain error", err)
+	}
+	q.mu.Lock()
+	pending, pendingBytes := len(q.events), q.queueBytes
+	q.mu.Unlock()
+	if pending != 1 || pendingBytes != 7 {
+		t.Fatalf("pending queue = %d events / %d bytes, want 1 / 7", pending, pendingBytes)
+	}
+	if got := q.State().InFlight; got != 1 {
+		t.Fatalf("InFlight = %d, want 1", got)
+	}
+	if sink.closeCalls != 0 {
+		t.Fatalf("sink.Close called %d times, want 0", sink.closeCalls)
+	}
+}
+
+func TestQueueCloseReportsFinalFlushRetry(t *testing.T) {
+	writeErr := errors.New("write failed")
+	sink := &failingCloseSink{writeErr: writeErr}
+	q := newQueueWithRetryableEvent(sink)
+
+	err := q.Close()
+	if err == nil || !strings.Contains(err.Error(), "incomplete queue close: 1 pending events (7 bytes)") {
+		t.Fatalf("Close() error = %v, want incomplete-drain error", err)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("Close() error = %v, want to preserve final write error", err)
+	}
+	q.mu.Lock()
+	pending, pendingBytes := len(q.events), q.queueBytes
+	q.mu.Unlock()
+	if pending != 1 || pendingBytes != 7 {
+		t.Fatalf("pending queue = %d events / %d bytes, want 1 / 7", pending, pendingBytes)
+	}
+	if got := q.State().InFlight; got != 1 {
+		t.Fatalf("InFlight = %d, want 1", got)
+	}
+	if sink.closeCalls != 0 {
+		t.Fatalf("sink.Close called %d times, want 0", sink.closeCalls)
+	}
+}
 
 func newQueueWithSink(t *testing.T, sink Sink) *Queue {
 	t.Helper()

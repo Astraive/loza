@@ -24,6 +24,9 @@ async function startCortex(): Promise<{ server: http.Server; url: string }> {
 }
 
 async function stopCortex(server: http.Server): Promise<void> {
+  server.closeAllConnections();
+  // Bun also stops the listener here; Node leaves it listening.
+  if (!server.listening) return;
   const gate = Promise.withResolvers<void>();
   server.close(error => error ? gate.reject(error) : gate.resolve());
   await gate.promise;
@@ -262,7 +265,7 @@ describe('Cortex client boundaries', () => {
     try {
       const result = await client.reconstruct('incident');
       assert.equal(result.incident_id, 'incident 🚀 fire');
-      assert.equal((result as any).note, 'café ☕');
+      assert.equal(Reflect.get(result, 'note'), 'café ☕');
     } finally {
       await stopCortex(server);
     }
