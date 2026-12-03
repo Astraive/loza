@@ -12,7 +12,7 @@ The LOZA SDK implements a strict event lifecycle state machine with the followin
 - **emitting**: Event is being sent to collector (transient)
 - **emitted**: Logger marks the event emitted after sync acceptance, no sinks, accepted async enqueue, or sampling out
 - **validation_failed**: Event failed schema validation
-- **delivery_failed**: Event delivery failed after retries
+- **delivery_failed**: No sync sink accepted delivery, async enqueue failed or was rejected, or a configured size limit dropped an oversized event
 
 ## Running the Example
 
