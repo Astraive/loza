@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import {
   Event, String, Int, Bool, Group, Null, Any,
   SensitiveString, HashString, MarkSensitive,
@@ -313,5 +314,96 @@ describe('Event.clone deep copy', () => {
     // Mutating the clone never changes the original.
     clone.groups[0].attrs!.g = 777;
     assert.equal(ev.groups[0].attrs!.g, 99);
+  });
+  it('deep-clones nested attrs in both mutation directions', () => {
+    const event = new Event({ event: 'clone.attrs', service: 'svc' }, 'svc', 'test');
+    event.attrs = { profile: { name: 'before', preferences: ['a'] } };
+
+    const clone = event.clone();
+    assert.notEqual(clone.attrs, event.attrs);
+    assert.notEqual(clone.attrs.profile, event.attrs.profile);
+    assert.notEqual(clone.attrs.profile.preferences, event.attrs.profile.preferences);
+
+    clone.attrs.profile.name = 'clone changed';
+    clone.attrs.profile.preferences.push('b');
+    assert.equal(event.attrs.profile.name, 'before');
+    assert.deepEqual(event.attrs.profile.preferences, ['a']);
+
+    event.attrs.profile.name = 'original changed';
+    event.attrs.profile.preferences.push('c');
+    assert.equal(clone.attrs.profile.name, 'clone changed');
+    assert.deepEqual(clone.attrs.profile.preferences, ['a', 'b']);
+  });
+
+
+  it('deep-clones nested error extension payloads', () => {
+    const error = {
+      type: 'CustomError',
+      message: 'failure',
+      details: { tags: ['original'] },
+    };
+    const event = new Event({ event: 'clone.error', service: 'svc' }, 'svc', 'test');
+    event.error = error;
+
+    const clone = event.clone();
+    clone.error!.details.tags.push('clone');
+    clone.error!.details.extra = true;
+
+    assert.deepEqual(error.details, { tags: ['original'] });
+  });
+  it('preserves cycles and repeated references in attrs', () => {
+    const event = new Event({ event: 'clone.graph', service: 'svc' }, 'svc', 'test');
+    const cycle: Record<string, unknown> = {};
+    cycle.self = cycle;
+    const shared = { nested: { count: 1 } };
+    event.attrs = { cycle, first: shared, second: shared };
+
+    const clone = event.clone();
+    assert.notEqual(clone.attrs.cycle, cycle);
+    assert.equal(clone.attrs.cycle.self, clone.attrs.cycle);
+    assert.equal(clone.attrs.first, clone.attrs.second);
+    assert.notEqual(clone.attrs.first, shared);
+
+    clone.attrs.first.nested.count = 2;
+    assert.equal(shared.nested.count, 1);
+  });
+
+  it('preserves own __proto__ attrs and null-prototype objects', () => {
+    const event = new Event({ event: 'clone.proto', service: 'svc' }, 'svc', 'test');
+    const nullPrototype = Object.create(null) as Record<string, { value: number }>;
+    nullPrototype.nested = { value: 1 };
+    event.attrs = JSON.parse('{"__proto__":{"value":1}}');
+    event.attrs.nullPrototype = nullPrototype;
+
+    const clone = event.clone();
+    assert.equal(Object.getPrototypeOf(clone.attrs), Object.prototype);
+    assert.equal(Object.prototype.hasOwnProperty.call(clone.attrs, '__proto__'), true);
+    assert.deepEqual(clone.attrs['__proto__'], { value: 1 });
+    assert.equal(Object.getPrototypeOf(clone.attrs.nullPrototype), null);
+    assert.notEqual(clone.attrs.nullPrototype, nullPrototype);
+
+    clone.attrs['__proto__'].value = 2;
+    clone.attrs.nullPrototype.nested.value = 2;
+    assert.equal(event.attrs['__proto__'].value, 1);
+    assert.equal(nullPrototype.nested.value, 1);
+  });
+
+  it('deep-clones ordinary cross-realm object literals', () => {
+    const foreign = runInNewContext('({ profile: { name: "Ada", tags: ["admin"] } })') as {
+      profile: { name: string; tags: string[] };
+    };
+    const event = new Event({ event: 'clone.cross-realm', service: 'svc' }, 'svc', 'test');
+    event.attrs = { foreign };
+
+    const clone = event.clone();
+    assert.notEqual(clone.attrs.foreign, foreign);
+    assert.notEqual(clone.attrs.foreign.profile, foreign.profile);
+    assert.notEqual(clone.attrs.foreign.profile.tags, foreign.profile.tags);
+
+    clone.attrs.foreign.profile.name = 'Grace';
+    clone.attrs.foreign.profile.tags.push('editor');
+    assert.equal(foreign.profile.name, 'Ada');
+    assert.equal(foreign.profile.tags.length, 1);
+    assert.equal(foreign.profile.tags[0], 'admin');
   });
 });
