@@ -538,13 +538,13 @@ impl EventContext {
         }
         self.mark_active_if_created();
         if let Some(child) = key.strip_prefix("user.") {
-            remove_nested(&mut self.user, child);
+            remove_dotted_or_flat(&mut self.user, child);
         } else if let Some(child) = key.strip_prefix("tenant.") {
-            remove_nested(&mut self.tenant, child);
+            remove_dotted_or_flat(&mut self.tenant, child);
         } else if let Some(child) = key.strip_prefix("http.") {
-            remove_nested(&mut self.http, child);
+            remove_dotted_or_flat(&mut self.http, child);
         } else if let Some(child) = key.strip_prefix("resource.") {
-            remove_nested(&mut self.resource, child);
+            remove_dotted_or_flat(&mut self.resource, child);
         } else {
             remove_nested(&mut self.attrs, key);
         }
@@ -848,6 +848,11 @@ fn remove_nested(target: &mut Map<String, Value>, key: &str) {
             return;
         };
         current = child;
+    }
+}
+fn remove_dotted_or_flat(target: &mut Map<String, Value>, key: &str) {
+    if target.remove(key).is_none() {
+        remove_nested(target, key);
     }
 }
 
