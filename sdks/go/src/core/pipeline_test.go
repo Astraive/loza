@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -350,9 +352,24 @@ func (s *countingSinkWriter) WriteEvent(context.Context, []byte, *Event) error {
 func (*countingSinkWriter) Flush(context.Context) error { return nil }
 func (*countingSinkWriter) Close(context.Context) error { return nil }
 
+func goroutineID() string {
+	var stack [64]byte
+	n := runtime.Stack(stack[:], false)
+	return strings.Fields(string(stack[:n]))[1]
+}
+
+func goroutineBlockedInPipelineEnqueue(id string, stack []byte) bool {
+	n := runtime.Stack(stack, true)
+	prefix := "goroutine " + id + " [select"
+	for _, goroutine := range strings.Split(string(stack[:n]), "\n\n") {
+		if strings.HasPrefix(goroutine, prefix) && strings.Contains(goroutine, "(*Pipeline).Enqueue(") {
+			return true
+		}
+	}
+	return false
+}
+
 func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
-	// Hold a worker inside WriteEvent and keep the queue full so a third
-	// Enqueue is blocked on its send when Shutdown begins. Shutdown cancels it.
 	sink := newGateSinkWriter()
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     1,
@@ -362,14 +379,61 @@ func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
 		Sinks:         []SinkWriter{sink},
 	})
 
-	blocker := make(chan struct{})
-	go func() {
-		defer close(blocker)
-		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("blocker")})
-		if !ok || err != nil {
-			t.Errorf("blocker enqueue failed: ok=%v err=%v", ok, err)
+	var releaseGateOnce sync.Once
+	releaseGate := func() {
+		releaseGateOnce.Do(func() { close(sink.gate) })
+	}
+	var shutdownOnce sync.Once
+	shutdownDone := make(chan error, 1)
+	shutdownFinished := make(chan struct{})
+	startShutdown := func(ctx context.Context) {
+		shutdownOnce.Do(func() {
+			go func() {
+				shutdownDone <- p.Shutdown(ctx)
+				close(shutdownFinished)
+			}()
+		})
+	}
+	var waitForPipelineOnce sync.Once
+	pipelineDone := make(chan struct{})
+	waitForPipeline := func() {
+		waitForPipelineOnce.Do(func() {
+			go func() {
+				p.workerWG.Wait()
+				p.flusherWG.Wait()
+				close(pipelineDone)
+			}()
+		})
+	}
+	var producerExited chan struct{}
+	t.Cleanup(func() {
+		releaseGate()
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		startShutdown(cleanupCtx)
+		select {
+		case <-shutdownFinished:
+		case <-time.After(2 * time.Second):
+			t.Errorf("Shutdown did not return during bounded cleanup")
 		}
-	}()
+		cancel()
+		waitForPipeline()
+		select {
+		case <-pipelineDone:
+		case <-time.After(2 * time.Second):
+			t.Errorf("pipeline workers or flusher did not exit during bounded cleanup")
+		}
+		if producerExited != nil {
+			select {
+			case <-producerExited:
+			case <-time.After(2 * time.Second):
+				t.Errorf("enqueue producer did not exit during bounded cleanup")
+			}
+		}
+	})
+
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("blocker")}); !ok || err != nil {
+		t.Fatalf("blocker enqueue failed: ok=%v err=%v", ok, err)
+	}
 	select {
 	case got := <-sink.entered:
 		if got != "blocker" {
@@ -378,63 +442,84 @@ func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker did not start blocker write")
 	}
-	<-blocker
-
 	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("filler")}); !ok || err != nil {
 		t.Fatalf("filler enqueue failed: ok=%v err=%v", ok, err)
 	}
+	if len(p.queue) != cap(p.queue) {
+		t.Fatalf("expected queue to be full before blocked enqueue: len=%d cap=%d", len(p.queue), cap(p.queue))
+	}
 
-	inflightDone := make(chan struct{})
+	producerDone := make(chan error, 1)
+	producerStarted := make(chan string, 1)
+	producerExited = make(chan struct{})
 	go func() {
-		defer close(inflightDone)
-		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("inflight")})
-		if ok || !errors.Is(err, ErrPipelineClosed) {
-			t.Errorf("inflight enqueue was not canceled: ok=%v err=%v", ok, err)
+		defer close(producerExited)
+		producerStarted <- goroutineID()
+		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("blocked")})
+		if ok {
+			producerDone <- errors.New("blocked producer was unexpectedly accepted")
+			return
 		}
+		producerDone <- err
 	}()
-
-	// Wait until the third item is reserved and blocked on the full queue.
-	deadline := time.Now().Add(2 * time.Second)
-	for p.pending.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if got := p.pending.Load(); got < 3 {
-		t.Fatalf("inflight enqueue did not reach pending=3 (got %d)", got)
-	}
-
-	shutdownDone := make(chan error, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		shutdownDone <- p.Shutdown(ctx)
-	}()
-
+	var producerID string
 	select {
-	case <-p.done:
+	case producerID = <-producerStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Shutdown did not close done to cancel the blocked enqueue")
+		t.Fatal("blocked producer did not start")
 	}
 
-	for range 2 {
-		sink.gate <- struct{}{}
+	// Observe the producer inside Enqueue's blocking send select, not merely
+	// after it reserved pending work. The worker is held in the blocker write
+	// and the filler occupies the only queue slot.
+	watchdog := time.NewTimer(2 * time.Second)
+	defer watchdog.Stop()
+	stack := make([]byte, 1<<20)
+	for !goroutineBlockedInPipelineEnqueue(producerID, stack) {
+		select {
+		case <-watchdog.C:
+			t.Fatalf("producer did not block on the full queue (pending=%d, queue=%d/%d)", p.pending.Load(), len(p.queue), cap(p.queue))
+		default:
+			runtime.Gosched()
+		}
+	}
+	if got := p.pending.Load(); got != 3 {
+		t.Fatalf("blocked enqueue did not reserve pending work (got %d)", got)
+	}
+	if len(p.queue) != cap(p.queue) {
+		t.Fatalf("queue was not full when producer blocked: len=%d cap=%d", len(p.queue), cap(p.queue))
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	startShutdown(ctx)
+	var shutdownErr error
 	select {
-	case err := <-shutdownDone:
-		if err != nil {
-			t.Fatalf("shutdown failed: %v", err)
+	case shutdownErr = <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not return before the independent watchdog")
+	}
+	if !errors.Is(shutdownErr, context.DeadlineExceeded) {
+		t.Fatalf("expected shutdown deadline error, got %v", shutdownErr)
+	}
+	select {
+	case err := <-producerDone:
+		if !errors.Is(err, ErrPipelineClosed) {
+			t.Fatalf("expected blocked enqueue to be canceled, got %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("shutdown did not complete after releasing in-flight enqueue")
-	}
-	select {
-	case <-inflightDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("in-flight enqueue did not complete")
+		t.Fatal("blocked producer did not return after shutdown")
 	}
 
-	if writes := sink.snapshotWrites(); len(writes) != 2 {
-		t.Fatalf("expected the 2 accepted events to be written, got %v", writes)
+	releaseGate()
+	waitForPipeline()
+	select {
+	case <-pipelineDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pipeline workers or flusher did not exit after accepted work drained")
+	}
+	if writes := sink.snapshotWrites(); len(writes) != 2 || writes[0] != "blocker" || writes[1] != "filler" {
+		t.Fatalf("expected only accepted events [blocker filler] to be written, got %v", writes)
 	}
 }
 
