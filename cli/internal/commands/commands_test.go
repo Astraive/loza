@@ -1,8 +1,8 @@
 package commands
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"

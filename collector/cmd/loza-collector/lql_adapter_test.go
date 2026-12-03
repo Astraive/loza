@@ -59,13 +59,13 @@ func testLQLConfig(t *testing.T, binary string) collectorConfig {
 	defaults := shippedCollectorDefaults(t)
 	t.Setenv(lqlMockCompilerVersionEnv, defaults.LQL.ExpectedCompilerVersion)
 	return collectorConfig{
-		lqlBinary:               binary,
-		lqlExpectedProtocol:     defaults.LQL.ExpectedProtocolVersion,
-		lqlExpectedCompiler:     defaults.LQL.ExpectedCompilerVersion,
-		lqlExpectedLanguage:     defaults.LQL.ExpectedLanguageVersion,
-		lqlStartupTimeout:       defaults.LQL.StartupTimeout,
-		lqlCompileTimeout:       defaults.LQL.CompileTimeout,
-		lqlMaxConcurrent:        defaults.LQL.MaxConcurrentRequests,
+		lqlBinary:           binary,
+		lqlExpectedProtocol: defaults.LQL.ExpectedProtocolVersion,
+		lqlExpectedCompiler: defaults.LQL.ExpectedCompilerVersion,
+		lqlExpectedLanguage: defaults.LQL.ExpectedLanguageVersion,
+		lqlStartupTimeout:   defaults.LQL.StartupTimeout,
+		lqlCompileTimeout:   defaults.LQL.CompileTimeout,
+		lqlMaxConcurrent:    defaults.LQL.MaxConcurrentRequests,
 	}
 }
 
@@ -118,7 +118,6 @@ func TestLQLStdioCompilerRejectsMismatchedExpectedCompiler(t *testing.T) {
 		t.Fatalf("expected mismatched compiler version to be rejected, got %v", err)
 	}
 }
-
 
 func TestLQLStdioCompilerRejectsConcurrentRequests(t *testing.T) {
 	_, err := newLQLStdioCompiler(context.Background(), collectorConfig{
