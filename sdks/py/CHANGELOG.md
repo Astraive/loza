@@ -21,6 +21,8 @@
   use `""` for every failure: validation errors, async queue-full drops, and
   other uncaught errors raise. A synchronous sink write failure may follow
   another sink accepting the payload. Retrieve the event ID from `ctx.event_id`.
+- Flask middleware now captures the WSGI status when a lazy response calls
+  `start_response` during iteration.
 
 ### Security
 

@@ -7,6 +7,7 @@ BaseException during streaming must never be reported as a successful request.
 from __future__ import annotations
 
 import json
+import sys
 
 import loza
 from loza.middleware.flask import Middleware as FlaskMiddleware
@@ -89,3 +90,64 @@ def test_completed_stream_is_still_reported_as_success() -> None:
     assert len(sink.events) == 1
     payload = json.loads(sink.events[0])
     assert payload["outcome"] == "success", payload
+
+
+def test_lazy_application_records_status_from_start_response_during_iteration() -> None:
+    """A generator WSGI app may start its response only when first iterated."""
+
+    def app(_environ, start_response):
+        def body():
+            start_response("201 Created", [])
+            yield b"created"
+
+        return body()
+
+    middleware, sink = _middleware(app)
+
+    assert list(middleware(_environ(), lambda *_args: None)) == [b"created"]
+
+    assert len(sink.events) == 1
+    payload = json.loads(sink.events[0])
+    assert payload["outcome"] == "success"
+    assert payload["status_code"] == 201
+    assert payload["http"]["status_code"] == 201
+
+
+def test_rejected_exc_info_start_response_does_not_replace_accepted_status() -> None:
+    """A rejected post-headers response must not overwrite the accepted status."""
+
+    def app(_environ, start_response):
+        start_response("201 Created", [])
+
+        def body():
+            yield b"created"
+            try:
+                raise RuntimeError("headers already sent")
+            except RuntimeError:
+                start_response("500 Internal Server Error", [], sys.exc_info())
+
+        return body()
+
+    middleware, sink = _middleware(app)
+    accepted_statuses = []
+
+    def server_start_response(status, _headers, exc_info=None):
+        if exc_info is not None:
+            raise exc_info[1]
+        accepted_statuses.append(status)
+        return lambda _data: None
+
+    try:
+        list(middleware(_environ(), server_start_response))
+    except RuntimeError as error:
+        assert str(error) == "headers already sent"
+    else:
+        raise AssertionError("expected the server to reject the replacement response")
+
+    assert accepted_statuses == ["201 Created"]
+    assert len(sink.events) == 1
+    payload = json.loads(sink.events[0])
+    assert payload["outcome"] == "error"
+    assert payload["status_code"] == 201
+    assert payload["http"]["status_code"] == 201
+    assert payload["error"]["message"] == "headers already sent"
