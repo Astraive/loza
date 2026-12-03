@@ -6,14 +6,13 @@ import "strings"
 type Level uint8
 
 const (
-	// LevelUnspecified is the zero value for an omitted event severity.
-	LevelUnspecified Level = iota
-	LevelDebug
-	LevelInfo
-	LevelNotice
-	LevelWarn
-	LevelError
-	LevelFatal
+	// Keep these numeric values stable: Level is persisted and transmitted as uint8.
+	LevelDebug  Level = 0
+	LevelInfo   Level = 1
+	LevelNotice Level = 2
+	LevelWarn   Level = 3
+	LevelError  Level = 4
+	LevelFatal  Level = 5
 )
 
 // String returns the lower-case string representation of the level.
@@ -21,7 +20,7 @@ func (l Level) String() string {
 	switch l {
 	case LevelDebug:
 		return "debug"
-	case LevelUnspecified, LevelInfo:
+	case LevelInfo:
 		return "info"
 	case LevelNotice:
 		return "notice"

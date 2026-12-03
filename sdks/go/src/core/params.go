@@ -11,7 +11,8 @@ type Params struct {
 	Name    string
 	Kind    string
 	Message string
-	Level   Level
+	Level    Level
+	LevelSet bool // Set when LevelDebug is explicitly requested; zero otherwise means omitted.
 
 	// ── Correlation IDs ──────────────────────────────────────────────────────
 	RequestID  string
@@ -64,5 +65,12 @@ func (p Params) With(attrs ...Attr) Params {
 	// array when cap > len, so sibling Params built from one base would write to
 	// the same index and corrupt each other despite the value receiver.
 	p.Custom = append(append([]Attr(nil), p.Custom...), attrs...)
+	return p
+}
+
+// WithLevel sets the event severity, including LevelDebug (whose numeric value is zero).
+func (p Params) WithLevel(level Level) Params {
+	p.Level = level
+	p.LevelSet = true
 	return p
 }

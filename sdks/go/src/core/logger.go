@@ -675,7 +675,7 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 		item := PipelineItem{
 			Encoded: buf,
 			Event:   deliverEv,
-			Level:   int(ev.Level),
+			Level:   pipelineLevel(ev.Level),
 			IsError: ev.Error != nil || ev.Level >= LevelError,
 			Ctx:     ctx,
 		}

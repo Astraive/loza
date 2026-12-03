@@ -33,6 +33,11 @@ type PipelineItem struct {
 	Ctx context.Context
 }
 
+// pipelineLevel preserves the public Level numeric value in the documented pipeline mapping.
+func pipelineLevel(level Level) int {
+	return int(level)
+}
+
 // PipelineConfig carries the settings the pipeline needs.
 type PipelineConfig struct {
 	QueueSize     int
