@@ -467,17 +467,18 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 		name       string
 		statusCode int
 		wantErr    bool
+		wantCalls  int
 	}{
-		{name: "success", statusCode: http.StatusNoContent},
-		{name: "error status", statusCode: http.StatusBadGateway, wantErr: true},
+		{name: "success", statusCode: http.StatusNoContent, wantCalls: 1},
+		{name: "error status", statusCode: http.StatusBadGateway, wantErr: true, wantCalls: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			batchSize := 1
-			if tc.wantErr {
-				batchSize = 2
-			}
-			body := &drainTrackingBody{reader: strings.NewReader("collector response payload")}
+			var calls int
+			var bodies []*drainTrackingBody
 			client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				body := &drainTrackingBody{reader: strings.NewReader("collector response payload")}
+				bodies = append(bodies, body)
 				return &http.Response{
 					StatusCode: tc.statusCode,
 					Body:       body,
@@ -486,7 +487,7 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 			})}
 			got, err := New(Config{
 				URL:       "http://collector.invalid/ingest",
-				BatchSize: batchSize,
+				BatchSize: 1,
 				Client:    client,
 			})
 			if err != nil {
@@ -494,11 +495,14 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 			}
 
 			if tc.wantErr {
-				if err := got.(*sink).WriteEvent(context.Background(), []byte("event\n"), nil); err != nil {
-					t.Fatalf("WriteEvent: %v", err)
+				if err := got.(*sink).WriteEvent(context.Background(), []byte("event\n"), nil); err == nil || !strings.Contains(err.Error(), "502") {
+					t.Fatalf("WriteEvent error = %v, want 502", err)
+				}
+				if calls != 1 {
+					t.Fatalf("requests after WriteEvent = %d, want 1", calls)
 				}
 				if err := got.Close(context.Background()); err == nil || !strings.Contains(err.Error(), "502") {
-					t.Fatalf("Close error = %v, want retried 502", err)
+					t.Fatalf("Close error = %v, want 502", err)
 				}
 			} else {
 				if err := got.(*sink).WriteBatch(context.Background(), [][]byte{[]byte("event\n")}, nil); err != nil {
@@ -509,13 +513,19 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 				}
 			}
 
-			body.mu.Lock()
-			defer body.mu.Unlock()
-			if !body.drained {
-				t.Fatal("response body was not read to EOF; connection cannot be reused")
+			if calls != tc.wantCalls {
+				t.Fatalf("request count = %d, want %d", calls, tc.wantCalls)
 			}
-			if !body.closed {
-				t.Fatal("response body was not closed")
+			for i, body := range bodies {
+				body.mu.Lock()
+				drained, closed := body.drained, body.closed
+				body.mu.Unlock()
+				if !drained {
+					t.Errorf("response body %d was not read to EOF; connection cannot be reused", i+1)
+				}
+				if !closed {
+					t.Errorf("response body %d was not closed", i+1)
+				}
 			}
 		})
 	}
