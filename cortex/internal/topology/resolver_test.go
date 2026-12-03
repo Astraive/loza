@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync"
 	"path/filepath"
+	"sync"
+	"testing"
 	"time"
 
 	"github.com/astraive/loza/cortex/internal/models"
