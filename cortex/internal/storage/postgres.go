@@ -909,9 +909,9 @@ func (s *PostgresTopologyStore) SaveAlias(ctx context.Context, alias *models.Ser
 }
 
 func (s *PostgresTopologyStore) GetAlias(ctx context.Context, alias string, timestamp string) (*models.ServiceAlias, error) {
-	ts, err := time.Parse(time.RFC3339Nano, timestamp)
+	ts, err := parseTopologyTimestamp(timestamp)
 	if err != nil {
-		return nil, fmt.Errorf("invalid timestamp %q: %w", timestamp, err)
+		return nil, err
 	}
 	var a models.ServiceAlias
 	err = s.db.QueryRowContext(ctx,

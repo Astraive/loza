@@ -41,6 +41,12 @@ func aliasID(from, to string, validFrom time.Time, validTo *time.Time) string {
 	}
 	return fmt.Sprintf("v2:%d:%s:%d:%s:%s:%s", len(from), from, len(to), to, fromID, toID)
 }
+func legacyAliasID(from, to string, validFrom time.Time, validTo *time.Time) string {
+	if validTo != nil {
+		return fmt.Sprintf("%s->%s-%d-%d", from, to, validFrom.Unix(), validTo.Unix())
+	}
+	return fmt.Sprintf("%s->%s-%d-open", from, to, validFrom.Unix())
+}
 
 func sameAliasWindow(existing *models.ServiceAlias, from, to string, validFrom time.Time, validTo *time.Time) bool {
 	if existing.Alias != from || existing.Canonical != to || !aliasTimestamp(existing.ValidFrom).Equal(aliasTimestamp(validFrom)) {
@@ -50,6 +56,27 @@ func sameAliasWindow(existing *models.ServiceAlias, from, to string, validFrom t
 		return existing.ValidTo == nil && validTo == nil
 	}
 	return aliasTimestamp(*existing.ValidTo).Equal(aliasTimestamp(*validTo))
+}
+func sameAliasWallTime(a, b time.Time) bool {
+	a = a.Round(time.Microsecond)
+	b = b.Round(time.Microsecond)
+	return a.Year() == b.Year() &&
+		a.Month() == b.Month() &&
+		a.Day() == b.Day() &&
+		a.Hour() == b.Hour() &&
+		a.Minute() == b.Minute() &&
+		a.Second() == b.Second() &&
+		a.Nanosecond() == b.Nanosecond()
+}
+
+func sameLegacyAliasWindow(existing *models.ServiceAlias, from, to string, validFrom time.Time, validTo *time.Time, id string) bool {
+	if existing.ID != id || existing.Alias != from || existing.Canonical != to || !sameAliasWallTime(existing.ValidFrom, validFrom) {
+		return false
+	}
+	if existing.ValidTo == nil || validTo == nil {
+		return existing.ValidTo == nil && validTo == nil
+	}
+	return sameAliasWallTime(*existing.ValidTo, *validTo)
 }
 
 // RegisterCallback adds a callback that fires when a new alias is registered.
@@ -74,6 +101,12 @@ func (r *Resolver) ResolveService(ctx context.Context, alias string, timestamp t
 }
 
 func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, validFrom time.Time, validTo *time.Time) error {
+	legacyID := legacyAliasID(from, to, validFrom, validTo)
+	legacyValidFrom, legacyValidTo := validFrom, validTo
+	if validTo != nil {
+		originalValidTo := *validTo
+		legacyValidTo = &originalValidTo
+	}
 	validFrom = aliasTimestamp(validFrom)
 	if validTo != nil {
 		normalizedValidTo := aliasTimestamp(*validTo)
@@ -87,8 +120,13 @@ func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, va
 		return fmt.Errorf("verify alias history for service %s: %w", from, err)
 	}
 	for _, existing := range existingAliases {
+		if sameLegacyAliasWindow(existing, from, to, legacyValidFrom, legacyValidTo, legacyID) {
+			// Older stores persisted the caller's wall-clock bounds; the legacy
+			// ID is based on instants, so match it before normalizing the input.
+			return nil
+		}
 		if sameAliasWindow(existing, from, to, validFrom, validTo) {
-			// Existing records may carry the pre-v2 ID. Reuse the logical record
+			// Existing records may carry a legacy ID. Reuse the logical record
 			// rather than inserting a duplicate with the new ID format.
 			return nil
 		}

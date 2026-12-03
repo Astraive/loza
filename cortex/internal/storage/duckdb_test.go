@@ -72,6 +72,40 @@ func TestDuckDBGetAliasWithValidTimestamp(t *testing.T) {
 		t.Fatalf("GetAlias = %+v, want canonical %q", got, "gateway")
 	}
 }
+func TestTopologyTimestampNormalizesOffsetForTimestampColumns(t *testing.T) {
+	ts, err := parseTopologyTimestamp("2026-01-01T12:30:00.0000009+02:00")
+	if err != nil {
+		t.Fatalf("parse topology timestamp: %v", err)
+	}
+	want := time.Date(2026, 1, 1, 10, 30, 0, 1_000, time.UTC)
+	if !ts.Equal(want) || ts.Location() != time.UTC {
+		t.Fatalf("parsed timestamp = %s (%s), want normalized UTC %s", ts, ts.Location(), want)
+	}
+}
+
+func TestDuckDBGetAliasWithOffsetTimestamp(t *testing.T) {
+	topo := newTestTopologyStore(t)
+	ctx := context.Background()
+	validTo := time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC)
+	alias := &models.ServiceAlias{
+		ID:        "offset-alias",
+		Alias:     "api",
+		Canonical: "gateway",
+		ValidFrom: time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC),
+		ValidTo:   &validTo,
+	}
+	if err := topo.SaveAlias(ctx, alias); err != nil {
+		t.Fatalf("SaveAlias: %v", err)
+	}
+
+	got, err := topo.GetAlias(ctx, "api", "2026-01-01T12:30:00.0000009+02:00")
+	if err != nil {
+		t.Fatalf("GetAlias with offset timestamp: %v", err)
+	}
+	if got == nil || got.Canonical != "gateway" {
+		t.Fatalf("GetAlias = %+v, want canonical %q", got, "gateway")
+	}
+}
 
 func TestDuckDBFindSimilarRanksFallbackBeforeLimit(t *testing.T) {
 	ctx := context.Background()

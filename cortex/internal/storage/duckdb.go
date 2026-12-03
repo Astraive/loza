@@ -658,9 +658,9 @@ func (s *DuckDBTopologyStore) SaveAlias(ctx context.Context, alias *models.Servi
 }
 
 func (s *DuckDBTopologyStore) GetAlias(ctx context.Context, alias string, timestamp string) (*models.ServiceAlias, error) {
-	ts, err := time.Parse(time.RFC3339Nano, timestamp)
+	ts, err := parseTopologyTimestamp(timestamp)
 	if err != nil {
-		return nil, fmt.Errorf("invalid timestamp %q: %w", timestamp, err)
+		return nil, err
 	}
 	var a models.ServiceAlias
 	err = s.db.QueryRowContext(ctx,

@@ -407,6 +407,57 @@ func TestRegisterAliasReusesLegacyIDForExistingWindow(t *testing.T) {
 		t.Fatalf("re-registering existing legacy alias inserted %d duplicate records", len(store.saved))
 	}
 }
+func TestRegisterAliasReusesLegacyOffsetWallTimeRecord(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.FixedZone("offset", 2*60*60))
+	validTo := validFrom.Add(time.Hour)
+	// A TIMESTAMP WITHOUT TIME ZONE row from the old implementation retained
+	// the caller's 10:30/11:30 wall-clock fields, not the UTC instants 08:30/09:30.
+	legacyValidFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC)
+	legacyValidTo := legacyValidFrom.Add(time.Hour)
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-%d-%d", validFrom.Unix(), validTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: legacyValidFrom,
+		ValidTo:   &legacyValidTo,
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", validFrom, &validTo); err != nil {
+		t.Fatalf("re-register existing offset alias: %v", err)
+	}
+	if len(store.saved) != 0 {
+		t.Fatalf("re-registering existing legacy offset alias inserted %d duplicate records", len(store.saved))
+	}
+}
+func TestRegisterAliasDoesNotReuseLegacyIDForDifferentSubsecondWindow(t *testing.T) {
+	existingFrom := time.Date(2026, 1, 1, 10, 30, 0, 100_000, time.FixedZone("offset", 2*60*60))
+	existingTo := existingFrom.Add(time.Hour)
+	requestedFrom := existingFrom.Add(800 * time.Microsecond)
+	requestedTo := existingTo.Add(800 * time.Microsecond)
+	// The legacy ID discarded fractions, but the stored wall-clock bounds did not.
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-%d-%d", existingFrom.Unix(), existingTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: time.Date(2026, 1, 1, 10, 30, 0, 100_000, time.UTC),
+		ValidTo:   ptrTime(time.Date(2026, 1, 1, 11, 30, 0, 100_000, time.UTC)),
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", requestedFrom, &requestedTo); err != nil {
+		t.Fatalf("register distinct subsecond window: %v", err)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("distinct subsecond window sharing a legacy ID was not saved: got %d saves", len(store.saved))
+	}
+}
 
 func TestAliasIDIncludesTimestampPrecision(t *testing.T) {
 	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 100_000_000, time.FixedZone("offset", 2*60*60))
