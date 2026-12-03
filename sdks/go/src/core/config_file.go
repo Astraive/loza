@@ -398,6 +398,7 @@ func stripInlineComment(value string) string {
 
 func parseInt(s string) (int, error) {
 	n := 0
+	overflowed := false
 	if len(s) == 0 {
 		return 0, fmt.Errorf("empty string")
 	}
@@ -405,14 +406,21 @@ func parseInt(s string) (int, error) {
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("invalid integer: %q", s)
 		}
+		if overflowed {
+			continue
+		}
 		digit := int(c - '0')
 		// Reject values that would overflow int before accumulating, so long
 		// digit strings return an error instead of wrapping to an arbitrary
 		// (possibly negative) number.
 		if n > (math.MaxInt-digit)/10 {
-			return 0, fmt.Errorf("%w: %q", errIntegerOverflow, s)
+			overflowed = true
+			continue
 		}
 		n = n*10 + digit
+	}
+	if overflowed {
+		return 0, fmt.Errorf("%w: %q", errIntegerOverflow, s)
 	}
 	return n, nil
 }
