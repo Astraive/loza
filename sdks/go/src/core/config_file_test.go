@@ -756,21 +756,14 @@ func TestParseIntOverflow(t *testing.T) {
 	}
 }
 
-func TestParseSimpleYAML_OverflowingIntegersIgnored(t *testing.T) {
-	content := "batch_size: 999999999999999999999999999999999999\n" +
-		"max_buffer_size: 999999999999999999999999999999999999\n" +
-		"max_retries: 999999999999999999999999999999999999\n"
-	var fc FileConfig
-	if err := parseSimpleYAML(content, &fc); err != nil {
-		t.Fatalf("parseSimpleYAML() error = %v", err)
-	}
-	if fc.BatchSize != 0 {
-		t.Errorf("BatchSize = %d, want 0 (overflow must not be applied)", fc.BatchSize)
-	}
-	if fc.MaxBufferSize != 0 {
-		t.Errorf("MaxBufferSize = %d, want 0 (overflow must not be applied)", fc.MaxBufferSize)
-	}
-	if fc.MaxRetries != 0 {
-		t.Errorf("MaxRetries = %d, want 0 (overflow must not be applied)", fc.MaxRetries)
+func TestParseSimpleYAML_RejectsOverflowingIntegers(t *testing.T) {
+	for _, key := range []string{"batch_size", "max_buffer_size", "max_retries"} {
+		t.Run(key, func(t *testing.T) {
+			content := key + ": 999999999999999999999999999999999999\n"
+			var fc FileConfig
+			if err := parseSimpleYAML(content, &fc); err == nil {
+				t.Fatalf("parseSimpleYAML() succeeded with overflowing %s", key)
+			}
+		})
 	}
 }
