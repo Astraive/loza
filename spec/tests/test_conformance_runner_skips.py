@@ -8,8 +8,10 @@ skips as passes, and a fully skipped run exited 0 with zero tests executed.
 import io
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest import mock
@@ -212,6 +214,110 @@ class TestSkippedCheckAccounting(unittest.TestCase):
         self.assertIn("timeout stderr", result["stderr"])
         self.assertIn("timeout stdout", stderr.getvalue())
         self.assertIn("timeout stderr", stderr.getvalue())
+
+
+class TestLqlClientWorkspaceGate(unittest.TestCase):
+    def _run_checks(self, standalone_repo_present, missing_client=None):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "loza"
+            workspace.mkdir()
+            standalone_lql_root = workspace.parent / "lql"
+            cwd_by_command = {
+                "cargo": standalone_lql_root / "clients" / "rust",
+                "go": workspace / "clients" / "go",
+                sys.executable: workspace / "clients" / "python",
+                "bun": workspace / "clients" / "javascript",
+            }
+            if standalone_repo_present:
+                standalone_lql_root.mkdir()
+            for command, cwd in cwd_by_command.items():
+                if command != missing_client:
+                    cwd.mkdir(parents=True)
+
+            checks = [
+                replace(check, cwd=cwd_by_command[check.command[0]])
+                for check in runner.SDK_GROUPS["lql"]
+            ]
+            executed = []
+            results = []
+
+            def run_check(check, verbose, timeout=None):
+                executed.append(check.description)
+                return _passed_result(check)
+
+            def capture_results(check_results):
+                results.extend(check_results)
+
+            with (
+                mock.patch.object(runner, "WORKSPACE_ROOT", workspace),
+                mock.patch.object(runner, "SDK_GROUPS", {"lql": checks}),
+                mock.patch.object(runner, "_run_check", side_effect=run_check),
+                mock.patch.object(runner, "_print_json", side_effect=capture_results),
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    ["runner.py", "--sdk", "lql", "--group", "lql", "--json"],
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                exit_code = runner.main()
+
+            return exit_code, executed, results
+
+    def test_missing_sibling_skips_only_rust_client(self):
+        exit_code, executed, results = self._run_checks(standalone_repo_present=False)
+        checks = runner.SDK_GROUPS["lql"]
+        rust_check = next(check for check in checks if check.command[0] == "cargo")
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            executed,
+            [check.description for check in checks if check is not rust_check],
+        )
+        skipped = [result for result in results if result.skipped]
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0].description, rust_check.description)
+        self.assertEqual(skipped[0].skip_reason, "standalone LQL repository unavailable")
+        self.assertEqual(sum(result.passed for result in results), 3)
+
+    def test_missing_client_directory_skips_only_that_check(self):
+        checks = runner.SDK_GROUPS["lql"]
+        for missing_command in ("cargo", "go", sys.executable, "bun"):
+            with self.subTest(command=missing_command):
+                exit_code, executed, results = self._run_checks(
+                    standalone_repo_present=True, missing_client=missing_command
+                )
+                missing_check = next(
+                    check for check in checks if check.command[0] == missing_command
+                )
+
+                self.assertEqual(exit_code, 0)
+                self.assertEqual(
+                    executed,
+                    [
+                        check.description
+                        for check in checks
+                        if check is not missing_check
+                    ],
+                )
+                skipped = [result for result in results if result.skipped]
+                self.assertEqual(len(skipped), 1)
+                self.assertEqual(skipped[0].description, missing_check.description)
+                self.assertEqual(
+                    skipped[0].skip_reason,
+                    f"LQL client directory unavailable: {skipped[0].cwd}",
+                )
+                self.assertEqual(sum(result.passed for result in results), 3)
+
+    def test_all_client_directories_present_runs_four_checks(self):
+        exit_code, executed, results = self._run_checks(standalone_repo_present=True)
+        checks = runner.SDK_GROUPS["lql"]
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(executed, [check.description for check in checks])
+        self.assertEqual(len(results), 4)
+        self.assertFalse(any(result.skipped for result in results))
 
 
 if __name__ == "__main__":
