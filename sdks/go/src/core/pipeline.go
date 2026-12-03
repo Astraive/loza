@@ -254,7 +254,6 @@ func (p *Pipeline) finishEnqueue() {
 	p.enqueueWG.Done()
 }
 
-
 func (p *Pipeline) reserveItem() {
 	p.drainMu.Lock()
 	p.pending.Add(1)
@@ -372,7 +371,6 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 			}
 		}
 	}
-
 
 	var errs []error
 	if err := p.waitForDrain(ctx); err != nil {
