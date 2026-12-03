@@ -28,7 +28,7 @@ func NewResolver(store storage.TopologyStore) *Resolver {
 // aliasTimestamp normalizes timestamps to the microsecond precision supported by
 // the topology stores.
 func aliasTimestamp(t time.Time) time.Time {
-	return t.UTC().Round(0).Truncate(time.Microsecond)
+	return t.UTC().Round(time.Microsecond)
 }
 
 // aliasID builds a deterministic, unique ID for a service alias. The versioned
@@ -60,9 +60,8 @@ func (r *Resolver) RegisterCallback(cb AliasCallback) {
 }
 
 func (r *Resolver) ResolveService(ctx context.Context, alias string, timestamp time.Time) (string, error) {
-	aliasObj, err := r.topologyStore.GetAlias(ctx, alias, timestamp.Format(time.RFC3339))
+	aliasObj, err := r.topologyStore.GetAlias(ctx, alias, timestamp.Format(time.RFC3339Nano))
 	if err != nil {
-		// Only an explicit "no alias recorded" result is a successful identity
 		// resolution. Genuine store failures must be surfaced so callers can
 		// distinguish a missing alias from an outage instead of silently
 		// routing on the unresolved name.
@@ -75,10 +74,14 @@ func (r *Resolver) ResolveService(ctx context.Context, alias string, timestamp t
 }
 
 func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, validFrom time.Time, validTo *time.Time) error {
+	validFrom = aliasTimestamp(validFrom)
+	if validTo != nil {
+		normalizedValidTo := aliasTimestamp(*validTo)
+		validTo = &normalizedValidTo
+	}
 	if validTo != nil && validFrom.After(*validTo) {
 		return fmt.Errorf("valid_from must be before valid_to")
 	}
-
 	existingAliases, err := r.topologyStore.GetHistory(ctx, from)
 	if err != nil {
 		return fmt.Errorf("verify alias history for service %s: %w", from, err)

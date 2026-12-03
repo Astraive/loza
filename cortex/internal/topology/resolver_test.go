@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"testing"
+	"path/filepath"
 	"time"
 
 	"github.com/astraive/loza/cortex/internal/models"
@@ -61,6 +61,51 @@ func TestResolveService(t *testing.T) {
 	}
 	if got != "svc-b" {
 		t.Fatalf("expected canonical service, got %s", got)
+	}
+}
+func TestResolveServicePreservesSubsecondTimestampAndOffset(t *testing.T) {
+	ts := time.Date(2026, 1, 1, 0, 0, 0, 123_456_789, time.FixedZone("offset", 2*60*60))
+	store := &fakeTopologyStore{
+		aliasByKey: map[string]*models.ServiceAlias{
+			"svc-a|" + ts.Format(time.RFC3339Nano): {Canonical: "svc-b"},
+		},
+	}
+	resolver := NewResolver(store)
+
+	got, err := resolver.ResolveService(context.Background(), "svc-a", ts)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if got != "svc-b" {
+		t.Fatalf("expected canonical service, got %s", got)
+	}
+}
+func TestRegisterAliasPreservesDistinctMicrosecondWindows(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 900, time.FixedZone("offset", 2*60*60))
+	validTo1 := validFrom.Add(time.Second).Add(100 * time.Microsecond)
+	validTo2 := validFrom.Add(time.Second).Add(900 * time.Microsecond)
+	store := &fakeTopologyStore{history: map[string][]*models.ServiceAlias{}}
+	resolver := NewResolver(store)
+
+	for _, validTo := range []*time.Time{&validTo1, &validTo2} {
+		if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", validFrom, validTo); err != nil {
+			t.Fatalf("register alias ending at %s: %v", validTo, err)
+		}
+	}
+	if len(store.saved) != 2 {
+		t.Fatalf("expected two saved aliases, got %d", len(store.saved))
+	}
+	if store.saved[0].ID == store.saved[1].ID {
+		t.Fatalf("distinct microsecond windows produced colliding ID %q", store.saved[0].ID)
+	}
+	for i, validTo := range []*time.Time{&validTo1, &validTo2} {
+		saved := store.saved[i]
+		if !saved.ValidFrom.Equal(aliasTimestamp(validFrom)) || saved.ValidFrom.Location() != time.UTC {
+			t.Errorf("saved valid_from = %s (%s), want normalized UTC %s", saved.ValidFrom, saved.ValidFrom.Location(), aliasTimestamp(validFrom))
+		}
+		if saved.ValidTo == nil || !saved.ValidTo.Equal(aliasTimestamp(*validTo)) || saved.ValidTo.Location() != time.UTC {
+			t.Errorf("saved valid_to = %v, want normalized UTC %s", saved.ValidTo, aliasTimestamp(*validTo))
+		}
 	}
 }
 
@@ -330,8 +375,8 @@ func TestAliasIDSeparatesNamesContainingDelimiters(t *testing.T) {
 func TestAliasIDUsesStorageTimestampPrecision(t *testing.T) {
 	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 100, time.UTC)
 	validTo := validFrom.Add(time.Hour)
-	equivalentFrom := validFrom.Add(800 * time.Nanosecond)
-	equivalentTo := validTo.Add(800 * time.Nanosecond)
+	equivalentFrom := validFrom.Add(200 * time.Nanosecond)
+	equivalentTo := validTo.Add(200 * time.Nanosecond)
 
 	if got, want := aliasID("svc-a", "svc-b", validFrom, &validTo),
 		aliasID("svc-a", "svc-b", equivalentFrom, &equivalentTo); got != want {
@@ -432,5 +477,51 @@ func TestRegisterAliasDistinctIDsForDistinctValidityWindows(t *testing.T) {
 	}
 	if store.saved[0].ID == store.saved[1].ID {
 		t.Fatalf("both aliases saved with colliding ID %q", store.saved[0].ID)
+	}
+}
+func TestRegisterAliasRetriesWithDatabaseTimestampNormalization(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.NewDuckDBStorage(filepath.Join(t.TempDir(), "topology.duckdb"))
+	if err != nil {
+		t.Fatalf("open DuckDB: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Errorf("close DuckDB: %v", err)
+		}
+	})
+	if err := db.Init(ctx); err != nil {
+		t.Fatalf("initialize DuckDB: %v", err)
+	}
+
+	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 900, time.FixedZone("offset", 2*60*60))
+	validTo := validFrom.Add(time.Hour)
+	resolver := NewResolver(db.Topology())
+
+	if err := resolver.RegisterAlias(ctx, "svc-a", "svc-b", validFrom, &validTo); err != nil {
+		t.Fatalf("register alias: %v", err)
+	}
+	history, err := db.Topology().GetHistory(ctx, "svc-a")
+	if err != nil {
+		t.Fatalf("read registered alias: %v", err)
+	}
+	wantFrom := aliasTimestamp(validFrom)
+	wantTo := aliasTimestamp(validTo)
+	if len(history) != 1 || !history[0].ValidFrom.Equal(wantFrom) || history[0].ValidTo == nil || !history[0].ValidTo.Equal(wantTo) {
+		t.Fatalf("stored window = %+v, want normalized UTC bounds [%s, %s]", history, wantFrom, wantTo)
+	}
+
+	// A retry expressed in UTC is the same stored instant and must not conflict
+	// with the primary key after the database rounds +900ns up to a microsecond.
+	validFromUTC, validToUTC := validFrom.UTC(), validTo.UTC()
+	if err := resolver.RegisterAlias(ctx, "svc-a", "svc-b", validFromUTC, &validToUTC); err != nil {
+		t.Fatalf("retry alias with equivalent UTC bounds: %v", err)
+	}
+	history, err = db.Topology().GetHistory(ctx, "svc-a")
+	if err != nil {
+		t.Fatalf("read alias history after retry: %v", err)
+	}
+	if len(history) != 1 {
+		t.Fatalf("retry inserted a duplicate alias: got %d records", len(history))
 	}
 }

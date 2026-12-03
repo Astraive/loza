@@ -249,7 +249,7 @@ func (p *EventProcessor) createLinkEdges(ctx context.Context, event *models.Even
 }
 
 func (p *EventProcessor) resolveCanonicalService(ctx context.Context, event *models.Event) (string, error) {
-	alias, err := p.topology.GetAlias(ctx, event.Service, event.Timestamp.Format(time.RFC3339))
+	alias, err := p.topology.GetAlias(ctx, event.Service, event.Timestamp.Format(time.RFC3339Nano))
 	if err == nil {
 		return alias.Canonical, nil
 	}
