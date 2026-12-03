@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +73,61 @@ func sameLegacyAliasWindow(existing *models.ServiceAlias, from, to string, valid
 	return sameLegacyTimestampPrecision(*existing.ValidTo, *validTo)
 }
 
+// parseLegacyAliasID recovers the Unix-second components of the v1 ID. The
+// persisted TIMESTAMP fields retain the original fractional microseconds, which
+// can be combined with those seconds to reconstruct absolute validity bounds.
+func parseLegacyAliasID(alias, canonical, id string) (int64, *int64, bool) {
+	prefix := fmt.Sprintf("%s->%s-", alias, canonical)
+	if !strings.HasPrefix(id, prefix) {
+		return 0, nil, false
+	}
+	suffix := strings.TrimPrefix(id, prefix)
+	if strings.HasSuffix(suffix, "-open") {
+		start, err := strconv.ParseInt(strings.TrimSuffix(suffix, "-open"), 10, 64)
+		return start, nil, err == nil
+	}
+
+	var start, end int64
+	matches := 0
+	for i := 1; i < len(suffix); i++ {
+		if suffix[i] != '-' {
+			continue
+		}
+		parsedStart, startErr := strconv.ParseInt(suffix[:i], 10, 64)
+		parsedEnd, endErr := strconv.ParseInt(suffix[i+1:], 10, 64)
+		if startErr == nil && endErr == nil {
+			start, end = parsedStart, parsedEnd
+			matches++
+		}
+	}
+	if matches != 1 {
+		return 0, nil, false
+	}
+	return start, &end, true
+}
+
+func aliasBoundsForOverlap(existing *models.ServiceAlias) (time.Time, *time.Time, bool) {
+	if existing.ID == aliasID(existing.Alias, existing.Canonical, existing.ValidFrom, existing.ValidTo) {
+		from := aliasTimestamp(existing.ValidFrom)
+		if existing.ValidTo == nil {
+			return from, nil, true
+		}
+		to := aliasTimestamp(*existing.ValidTo)
+		return from, &to, true
+	}
+
+	fromSeconds, toSeconds, ok := parseLegacyAliasID(existing.Alias, existing.Canonical, existing.ID)
+	if !ok || (toSeconds == nil) != (existing.ValidTo == nil) {
+		return time.Time{}, nil, false
+	}
+	from := time.Unix(fromSeconds, int64(existing.ValidFrom.Nanosecond())).UTC()
+	if toSeconds == nil {
+		return from, nil, true
+	}
+	to := time.Unix(*toSeconds, int64(existing.ValidTo.Nanosecond())).UTC()
+	return from, &to, true
+}
+
 // RegisterCallback adds a callback that fires when a new alias is registered.
 func (r *Resolver) RegisterCallback(cb AliasCallback) {
 	r.mu.Lock()
@@ -120,15 +177,22 @@ func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, va
 			// ID is based on instants, so match it before normalizing the input.
 			return nil
 		}
-		if sameAliasWindow(existing, from, to, validFrom, validTo) {
-			// Existing records may carry a legacy ID. Reuse the logical record
-			// rather than inserting a duplicate with the new ID format.
+		if existing.ID == aliasID(existing.Alias, existing.Canonical, existing.ValidFrom, existing.ValidTo) &&
+			sameAliasWindow(existing, from, to, validFrom, validTo) {
+			// Reuse a matching v2 record instead of inserting a duplicate.
+			// Its UTC bounds are already canonical at storage precision.
 			return nil
 		}
 		if existing.Canonical == to {
 			continue
 		}
-		if aliasPeriodsOverlap(existing.ValidFrom, existing.ValidTo, validFrom, validTo) {
+		existingFrom, existingTo, knownBounds := aliasBoundsForOverlap(existing)
+		if !knownBounds {
+			// Unknown/custom IDs do not reveal whether naive timestamps are UTC
+			// or legacy wall time; fail closed rather than assume UTC.
+			return fmt.Errorf("cannot verify validity window for existing alias of service %s", from)
+		}
+		if aliasPeriodsOverlap(existingFrom, existingTo, validFrom, validTo) {
 			return fmt.Errorf("overlapping alias period for service %s", from)
 		}
 	}

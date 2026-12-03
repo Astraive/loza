@@ -358,7 +358,7 @@ func TestRegisterAliasOverlapChecksFullIntervals(t *testing.T) {
 			store := &fakeTopologyStore{
 				history: map[string][]*models.ServiceAlias{
 					"svc-a": {
-						{Canonical: "svc-b", ValidFrom: tt.existingFrom, ValidTo: tt.existingTo},
+						{ID: aliasID("svc-a", "svc-b", tt.existingFrom, tt.existingTo), Alias: "svc-a", Canonical: "svc-b", ValidFrom: tt.existingFrom, ValidTo: tt.existingTo},
 					},
 				},
 			}
@@ -494,6 +494,35 @@ func TestRegisterAliasDoesNotReuseLegacyIDForDifferentSubsecondWindow(t *testing
 	}
 	if len(store.saved) != 1 {
 		t.Fatalf("distinct subsecond window sharing a legacy ID was not saved: got %d saves", len(store.saved))
+	}
+}
+func TestRegisterAliasRejectsOverlapWithLegacyOffsetWindow(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.FixedZone("offset", 2*60*60))
+	validTo := validFrom.Add(time.Hour)
+	// The legacy database row stores these original wall-clock fields, while
+	// its v1 ID records the absolute UTC seconds.
+	legacyValidFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC)
+	legacyValidTo := legacyValidFrom.Add(time.Hour)
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-%d-%d", validFrom.Unix(), validTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: legacyValidFrom,
+		ValidTo:   &legacyValidTo,
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+	overlapFrom := time.Date(2026, 1, 1, 8, 45, 0, 0, time.UTC)
+	overlapTo := time.Date(2026, 1, 1, 9, 15, 0, 0, time.UTC)
+
+	err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-c", overlapFrom, &overlapTo)
+	if err == nil {
+		t.Fatal("overlapping UTC alias was accepted alongside legacy +02:00 alias")
+	}
+	if len(store.saved) != 0 {
+		t.Fatalf("overlapping alias saved %d records", len(store.saved))
 	}
 }
 
