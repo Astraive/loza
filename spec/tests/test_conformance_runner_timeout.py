@@ -36,6 +36,25 @@ class TestRunCheckTimeout(unittest.TestCase):
         self.assertIn("timed out", result.stderr)
         self.assertLessEqual(result.duration_s, 5.0)
 
+    def test_timeout_decodes_byte_output(self):
+        check = _check(sys.executable, "-c", "pass")
+        with mock.patch.object(
+            runner.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(
+                cmd=check.command,
+                timeout=1.0,
+                output=b"partial stdout\n",
+                stderr=b"partial stderr\n",
+            ),
+        ):
+            result = runner._run_check(check, verbose=False, timeout=1.0)
+
+        self.assertFalse(result.passed)
+        self.assertEqual(result.returncode, runner.TIMEOUT_RETURN_CODE)
+        self.assertEqual(result.stdout, "partial stdout\n")
+        self.assertEqual(result.stderr, "timed out after 1s\npartial stderr")
+
     def test_fast_command_still_passes(self):
         result = runner._run_check(
             _check(sys.executable, "-c", "print('ok')"),

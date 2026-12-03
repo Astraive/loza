@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import locale
 import os
 import subprocess
 import sys
@@ -134,6 +135,12 @@ def _all_groups() -> list[str]:
     return sorted(groups)
 
 
+def _timeout_output_text(output: str | bytes | None) -> str:
+    if isinstance(output, bytes):
+        return output.decode(locale.getpreferredencoding(False), errors="replace")
+    return output or ""
+
+
 def _run_check(check: Check, verbose: bool, timeout: float | None = None) -> CheckResult:
     print(f"[{check.sdk}:{check.group}] {' '.join(check.command)}")
     print(f"  {check.description}")
@@ -151,8 +158,8 @@ def _run_check(check: Check, verbose: bool, timeout: float | None = None) -> Che
     except subprocess.TimeoutExpired as exc:
         duration_s = time.perf_counter() - started
         reason = f"timed out after {timeout:g}s"
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
+        stdout = _timeout_output_text(exc.stdout)
+        stderr = _timeout_output_text(exc.stderr)
         print(f"  FAIL ({reason})")
         if not verbose:
             partial_output = stdout + stderr
