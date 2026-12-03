@@ -73,7 +73,6 @@ def test_checkpoint_uses_previously_registered_policy_keys() -> None:
     assert payload["checkpoints"][0]["alpha"] == "[REDACTED]"
 
 
-
 def test_sanitize_event_preserves_checkpoint_writer_and_copies_attrs() -> None:
     sink = loza.MemorySink()
     cfg = loza.Test("checkpoint-policy").with_sink(sink)
@@ -116,9 +115,7 @@ def test_no_policy_event_serializes_non_deepcopyable_value() -> None:
             raise AssertionError("event value should not be deep-copied")
 
     sink = loza.MemorySink()
-    logger = loza.New(
-        loza.Test("sanitization-fast-path").with_sink(sink).with_redactor(noop_redactor())
-    )
+    logger = loza.New(loza.Test("sanitization-fast-path").with_sink(sink).with_redactor(noop_redactor()))
     ctx = logger.start_event(loza.Params(event="step"))
     logger.enrich(ctx, raw=NonDeepcopyableInt(23))
     logger.finish(ctx, "success")
