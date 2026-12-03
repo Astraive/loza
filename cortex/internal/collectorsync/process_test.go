@@ -17,7 +17,7 @@ import (
 // cancel() has a real effect on the process, instead of discarding the context
 // and relying on an ad-hoc Process.Kill. configure, when non-nil, is applied to
 // the command before it is started (e.g. to set Dir, Stdout, or Stderr).
-func startManagedProcess(name string, args []string, configure func(*exec.Cmd)) (*exec.Cmd, func(), error) {
+func startManagedProcess(name string, args []string, configure func(*exec.Cmd)) (<-chan struct{}, func(), error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, name, args...)
 	if configure != nil {
@@ -27,14 +27,17 @@ func startManagedProcess(name string, args []string, configure func(*exec.Cmd)) 
 		cancel()
 		return nil, func() {}, err
 	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
 	var once sync.Once
 	stop := func() {
-		once.Do(func() {
-			cancel()
-			_ = cmd.Wait()
-		})
+		once.Do(cancel)
+		<-exited
 	}
-	return cmd, stop, nil
+	return exited, stop, nil
 }
 
 // TestManagedProcessStopTerminatesChild is a regression test for the discarded
@@ -47,7 +50,7 @@ func TestManagedProcessStopTerminatesChild(t *testing.T) {
 		t.Skip("sleep is not available on Windows")
 	}
 
-	cmd, stop, err := startManagedProcess("sleep", []string{"60"}, nil)
+	_, stop, err := startManagedProcess("sleep", []string{"60"}, nil)
 	if err != nil {
 		t.Fatalf("start managed process: %v", err)
 	}
@@ -61,8 +64,6 @@ func TestManagedProcessStopTerminatesChild(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
 		t.Fatal("stop() did not terminate the child process via context cancellation")
 	}
 }
