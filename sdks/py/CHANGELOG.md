@@ -9,6 +9,10 @@
 - Corrected the ASGI, FastAPI, Flask, and Starlette middleware examples, as
   well as the Flask example in the instrumentation guide, to use the exported
   `Middleware` class.
+- Preserve process, group, and timer start attributes and positional `Attr`
+  policies through helper and facade APIs; apply path-aware sensitive/hash/drop
+  policies while protecting timing fields and allowing completion attributes to
+  override matching start keys.
 
 ### Security
 
