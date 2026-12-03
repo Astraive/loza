@@ -9,17 +9,21 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// expectedSecretFields enumerates every field that carries a credential or a
-// credential reference. It must stay in sync with printableAllowlist: these
-// fields must never be allowlisted, and every other schema field must be.
-var expectedSecretFields = []string{
+// expectedRedactedFields enumerates schema fields intentionally kept out of
+// printableAllowlist. Redaction is the safe default; every field must be
+// explicitly reviewed and classified here or as printable.
+var expectedRedactedFields = []string{
 	"AuthConfig.ValueEnv",
 	"AuthConfig.Value",
 	"AuthConfig.ServerSecret",
+	"AuthConfig.JWT",
 	"AuthGrantConfig.PasswordEnv",
 	"AuthGrantConfig.PublicIDEnv",
 	"AuthKeyConfig.SecretEnv",
 	"AuthTokenConfig.TokenEnv",
+	"AuthJWTConfig.Audience",
+	"AuthJWTConfig.Issuer",
+	"AuthJWTConfig.Subject",
 	"StorageConfig.EncryptionKeyEnv",
 	"StorageConfig.EncryptionKey",
 	"DatabaseConnectionConfig.UsernameEnv",
@@ -34,6 +38,7 @@ var expectedSecretFields = []string{
 	"CortexBridgeConfig.APIKey",
 	"EBRedisConfig.Password",
 	"EBNATSConfig.Password",
+	"HTTPConfig.DevAllowLocalhostOrigins",
 }
 
 func allSchemaFieldKeys() map[string]struct{} {
@@ -68,24 +73,24 @@ func TestPrintableAllowlistIsExact(t *testing.T) {
 	all := allSchemaFieldKeys()
 
 	expected := map[string]struct{}{}
-	for _, key := range expectedSecretFields {
+	for _, key := range expectedRedactedFields {
 		expected[key] = struct{}{}
 	}
 
 	// Every allowlisted key must correspond to a real schema field (catches
-	// typos) and must not be a known secret field.
+	// typos) and must not be a redacted field.
 	for key := range printableAllowlist {
 		if _, ok := all[key]; !ok {
 			t.Errorf("allowlist contains unknown field %q", key)
 		}
 		if _, ok := expected[key]; ok {
-			t.Errorf("allowlist must not contain secret field %q", key)
+			t.Errorf("allowlist must not contain redacted field %q", key)
 		}
 	}
 
 	// Every schema field that is not allowlisted is redacted by construction;
-	// the complete set of such fields must be exactly the known secrets. This
-	// makes a newly added field fail the test until it is explicitly reviewed.
+	// the complete set of such fields must be exactly the expected redacted
+	// fields. This makes a newly added field fail the test until it is explicitly reviewed.
 	var unallowlisted []string
 	for key := range all {
 		if _, ok := printableAllowlist[key]; !ok {
@@ -93,7 +98,7 @@ func TestPrintableAllowlistIsExact(t *testing.T) {
 		}
 	}
 	sort.Strings(unallowlisted)
-	want := append([]string(nil), expectedSecretFields...)
+	want := append([]string(nil), expectedRedactedFields...)
 	sort.Strings(want)
 	if !reflect.DeepEqual(unallowlisted, want) {
 		t.Errorf("redacted (non-allowlisted) fields changed.\n got: %v\nwant: %v", unallowlisted, want)
