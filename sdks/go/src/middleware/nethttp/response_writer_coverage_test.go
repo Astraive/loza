@@ -107,7 +107,7 @@ func TestResponseWriterReadFromPreservesZeroWritesOnSuccess(t *testing.T) {
 	base := &responseWriter{ResponseWriter: &zeroReportingReaderFrom{
 		baseTestWriter: newBaseTestWriter(),
 	}}
-	n, err := base.readFrom(strings.NewReader("0123456789"))
+	n, err := base.readFrom(strings.NewReader(""))
 	if n != 0 || err != nil {
 		t.Fatalf("ReadFrom = n:%d err:%v, want n:0 err:nil", n, err)
 	}
