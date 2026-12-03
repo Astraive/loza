@@ -128,6 +128,10 @@ mod tests {
 /// service and `config.route` as the matched route pattern (falling back to
 /// the request path). This is the capture path used by [`LozaService`].
 ///
+/// # Errors
+///
+/// Returns [`LozaError`] when the event cannot be finished or emitted.
+///
 /// [`LozaService`]: crate::middleware::tower::LozaService
 pub fn capture_request_with_config(
     logger: &Logger,
@@ -135,7 +139,7 @@ pub fn capture_request_with_config(
     method: &str,
     path: &str,
     status_code: u16,
-) -> Result<MiddlewareResult, serde_json::Error> {
+) -> Result<MiddlewareResult, LozaError> {
     let mut params = Params::new(format!("{method} {path}")).with_kind("http");
     params.method = Some(method.to_string());
     params.path = Some(path.to_string());
@@ -145,18 +149,9 @@ pub fn capture_request_with_config(
     }
     params.status_code = Some(status_code);
     let mut ctx = logger.start_event(params);
-    let _ = logger.finish(
-        &mut ctx,
-        if status_code >= 500 {
-            "error"
-        } else {
-            "success"
-        },
-    );
+    finish_request(logger, &mut ctx, status_code)?;
     let event_id = ctx.event_id.clone();
-    let encoded = logger
-        .emit(&ctx)
-        .map_err(|err| serde_json::Error::io(std::io::Error::other(err.to_string())))?;
+    let encoded = logger.emit(&ctx)?;
     Ok(MiddlewareResult { event_id, encoded })
 }
 
