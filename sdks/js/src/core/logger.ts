@@ -34,6 +34,7 @@ function resolveSink(cfg: Config): Sink | null {
       retries: cfg.maxRetries,
       baseDelay: 100,
       maxDelay: cfg.maxBackoffMs,
+      timeout: cfg.timeoutMs,
       enableCompression: cfg.enableCompression,
       statsHandler: cfg.statsHandler as StatsHandler | undefined,
     });
