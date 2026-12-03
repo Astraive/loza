@@ -57,26 +57,18 @@ func sameAliasWindow(existing *models.ServiceAlias, from, to string, validFrom t
 	}
 	return aliasTimestamp(*existing.ValidTo).Equal(aliasTimestamp(*validTo))
 }
-func sameAliasWallTime(a, b time.Time) bool {
-	a = a.Round(time.Microsecond)
-	b = b.Round(time.Microsecond)
-	return a.Year() == b.Year() &&
-		a.Month() == b.Month() &&
-		a.Day() == b.Day() &&
-		a.Hour() == b.Hour() &&
-		a.Minute() == b.Minute() &&
-		a.Second() == b.Second() &&
-		a.Nanosecond() == b.Nanosecond()
+func sameLegacyTimestampPrecision(a, b time.Time) bool {
+	return a.Round(time.Microsecond).Nanosecond() == b.Round(time.Microsecond).Nanosecond()
 }
 
 func sameLegacyAliasWindow(existing *models.ServiceAlias, from, to string, validFrom time.Time, validTo *time.Time, id string) bool {
-	if existing.ID != id || existing.Alias != from || existing.Canonical != to || !sameAliasWallTime(existing.ValidFrom, validFrom) {
+	if existing.ID != id || existing.Alias != from || existing.Canonical != to || !sameLegacyTimestampPrecision(existing.ValidFrom, validFrom) {
 		return false
 	}
 	if existing.ValidTo == nil || validTo == nil {
 		return existing.ValidTo == nil && validTo == nil
 	}
-	return sameAliasWallTime(*existing.ValidTo, *validTo)
+	return sameLegacyTimestampPrecision(*existing.ValidTo, *validTo)
 }
 
 // RegisterCallback adds a callback that fires when a new alias is registered.
@@ -101,6 +93,9 @@ func (r *Resolver) ResolveService(ctx context.Context, alias string, timestamp t
 }
 
 func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, validFrom time.Time, validTo *time.Time) error {
+	if validTo != nil && !validFrom.Before(*validTo) {
+		return fmt.Errorf("valid_from must be before valid_to")
+	}
 	legacyID := legacyAliasID(from, to, validFrom, validTo)
 	legacyValidFrom, legacyValidTo := validFrom, validTo
 	if validTo != nil {
@@ -112,7 +107,7 @@ func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, va
 		normalizedValidTo := aliasTimestamp(*validTo)
 		validTo = &normalizedValidTo
 	}
-	if validTo != nil && validFrom.After(*validTo) {
+	if validTo != nil && !validFrom.Before(*validTo) {
 		return fmt.Errorf("valid_from must be before valid_to")
 	}
 	existingAliases, err := r.topologyStore.GetHistory(ctx, from)

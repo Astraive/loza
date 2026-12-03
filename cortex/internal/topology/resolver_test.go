@@ -174,6 +174,38 @@ func TestRegisterAliasAndHistory(t *testing.T) {
 		t.Fatalf("unexpected history fallback: %+v", history)
 	}
 }
+func TestRegisterAliasRejectsReversedAndCollapsedWindows(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name      string
+		validFrom time.Time
+		validTo   time.Time
+	}{
+		{
+			name:      "reversed raw bounds that round equal",
+			validFrom: base.Add(400 * time.Nanosecond),
+			validTo:   base.Add(300 * time.Nanosecond),
+		},
+		{
+			name:      "valid raw bounds that collapse after rounding",
+			validFrom: base.Add(100 * time.Nanosecond),
+			validTo:   base.Add(200 * time.Nanosecond),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := &fakeTopologyStore{history: map[string][]*models.ServiceAlias{}}
+			resolver := NewResolver(store)
+			if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", tt.validFrom, &tt.validTo); err == nil {
+				t.Fatal("RegisterAlias succeeded for a reversed or empty validity window")
+			}
+			if len(store.saved) != 0 {
+				t.Fatalf("invalid window saved %d aliases", len(store.saved))
+			}
+		})
+	}
+}
 
 func TestGetServiceHistoryFallback(t *testing.T) {
 	resolver := NewResolver(&fakeTopologyStore{history: map[string][]*models.ServiceAlias{}})
@@ -429,8 +461,14 @@ func TestRegisterAliasReusesLegacyOffsetWallTimeRecord(t *testing.T) {
 	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", validFrom, &validTo); err != nil {
 		t.Fatalf("re-register existing offset alias: %v", err)
 	}
+	// The same instant in UTC has a different wall time but the same legacy ID
+	// and stored microsecond fraction.
+	utcFrom, utcTo := validFrom.UTC(), validTo.UTC()
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", utcFrom, &utcTo); err != nil {
+		t.Fatalf("re-register legacy offset alias in UTC: %v", err)
+	}
 	if len(store.saved) != 0 {
-		t.Fatalf("re-registering existing legacy offset alias inserted %d duplicate records", len(store.saved))
+		t.Fatalf("re-registering equivalent legacy aliases inserted %d duplicate records", len(store.saved))
 	}
 }
 func TestRegisterAliasDoesNotReuseLegacyIDForDifferentSubsecondWindow(t *testing.T) {
