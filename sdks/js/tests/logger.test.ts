@@ -197,8 +197,10 @@ describe('Logger', () => {
     assert.equal(sink.getLength(), 1, 'explicit sink should receive events');
   });
 
-  it('forwards statsHandler to the logger-created HTTP sink', async () => {
-    const server = createServer((_request, response) => {
+  it('forwards statsHandler and compression to the logger-created HTTP sink', async () => {
+    let contentEncoding: string | undefined;
+    const server = createServer((request, response) => {
+      contentEncoding = request.headers['content-encoding'];
       response.writeHead(200, { 'content-type': 'application/json' });
       response.end(JSON.stringify({
         request_id: 'request-1',
@@ -216,12 +218,14 @@ describe('Logger', () => {
     const loza = new Logger({
       service: 'checkout',
       collectorUrl: `http://127.0.0.1:${address.port}`,
+      enableCompression: false,
       statsHandler: { onCollectorAck: data => acknowledgements.push(data) },
     });
     try {
       await loza.info('checkout.completed');
       await loza.close();
       assert.equal(acknowledgements.length, 1);
+      assert.equal(contentEncoding, undefined, 'configured compression setting should reach the logger-created sink');
       assert.deepEqual(acknowledgements[0], {
         acks: [{ event_id: 'event-1', status: 'accepted', retryable: false }],
         errors: [],
