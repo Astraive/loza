@@ -7,6 +7,7 @@ import type { Attr, Params } from './event.ts';
 import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
 import type { Config, ConfigOptions } from '../config/config.ts';
 import type { StatsHandler } from '../sinks/standard-sinks.ts';
+import type { Sink } from '../sinks/sink.ts';
 import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
 import { encodeJSON } from '../jsonenc/encoder.ts';
 import { getEvent, runWithEvent } from './context.ts';
