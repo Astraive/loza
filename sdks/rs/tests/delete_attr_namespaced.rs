@@ -75,6 +75,26 @@ fn delete_attr_removes_appended_dotted_namespace_attributes() {
 }
 
 #[test]
+fn delete_attr_prefers_flat_dotted_key_before_nested_key() {
+    let mut ctx = EventContext::new("svc", Params::new("test.event"));
+
+    ctx.set_attr("user.profile.name", "nested");
+    ctx.append_attr(Attr::new("user.profile.name", "flat"));
+
+    assert_eq!(ctx.user["profile.name"].as_str(), Some("flat"));
+    assert_eq!(ctx.user["profile"]["name"].as_str(), Some("nested"));
+
+    ctx.delete_attr("user.profile.name");
+
+    assert!(!ctx.user.contains_key("profile.name"));
+    assert_eq!(ctx.user["profile"]["name"].as_str(), Some("nested"));
+
+    ctx.delete_attr("user.profile.name");
+
+    assert!(ctx.user["profile"].get("name").is_none());
+}
+
+#[test]
 fn delete_attr_ignores_missing_keys() {
     let mut ctx = EventContext::new("svc", Params::new("test.event"));
 
