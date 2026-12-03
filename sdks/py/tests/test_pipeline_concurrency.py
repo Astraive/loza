@@ -36,10 +36,10 @@ class _RecordingSink:
         with self._lock:
             self.events.extend(encoded_events)
 
-    def write_batch_with_timeout(self, encoded_events: list[str], _timeout: float) -> None:
+    def write_batch_until(self, encoded_events: list[str], _deadline: float) -> None:
         self.write_batch(encoded_events)
 
-    def write_with_timeout(self, encoded: str, _timeout: float) -> None:
+    def write_until(self, encoded: str, _deadline: float) -> None:
         self.write_batch([encoded])
 
     def flush_with_timeout(self, _timeout: float) -> None:

@@ -29,10 +29,11 @@ The Python SDK public API surface, aligned with the cross-language parity manife
 Timed lifecycle calls accept a numeric `timeout` in seconds. One monotonic
 deadline covers queue draining, sink flushing, and sink closing. Omitting
 `timeout` keeps the existing blocking sink behavior. A finite timeout requires
-the opt-in `TimeoutAwareSink` methods (`write_with_timeout`,
-`write_batch_with_timeout`, `flush_with_timeout`, and `close_with_timeout`);
-each receives the remaining budget and must return or raise `TimeoutError`
-before it expires. A legacy sink with a blocking lifecycle method is rejected
+the opt-in `TimeoutAwareSink` methods (`write_until`, `write_batch_until`,
+`flush_with_timeout`, and `close_with_timeout`). Write methods receive the
+absolute monotonic deadline; flush and close receive the remaining budget.
+Each method must honor its budget and return or raise `TimeoutError` before it
+expires. A legacy sink with a blocking lifecycle method is rejected
 with `SinkTimeoutUnsupportedError` before that method is invoked. The SDK does
 not spawn threads to interrupt sink calls. A timed-out asynchronous worker is
 left running, and its sink is not closed, until the sink operation returns;

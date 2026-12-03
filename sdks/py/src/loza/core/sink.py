@@ -14,13 +14,13 @@ class Sink(Protocol):
 class TimeoutAwareSink(Protocol):
     """Opt-in sink operations for finite logger deadlines.
 
-    Each method receives the remaining time in seconds and must complete or
-    raise ``TimeoutError`` before that budget expires. These methods run
-    directly; the SDK never uses helper threads to interrupt sink callbacks.
+    Write methods receive the absolute monotonic deadline. Flush and close
+    methods receive the remaining time in seconds. Implementations must honor
+    those budgets; the SDK never spawns helper threads to interrupt callbacks.
     """
 
-    def write_with_timeout(self, encoded: str, timeout: float) -> None: ...
-    def write_batch_with_timeout(self, encoded_events: list[str], timeout: float) -> None: ...
+    def write_until(self, encoded: str, deadline: float) -> None: ...
+    def write_batch_until(self, encoded_events: list[str], deadline: float) -> None: ...
     def flush_with_timeout(self, timeout: float) -> None: ...
     def close_with_timeout(self, timeout: float) -> None: ...
 
@@ -50,5 +50,12 @@ def _remaining_timeout(deadline: float, operation: str) -> float:
 
 def _call_with_timeout(method: Callable[[float], None], deadline: float, operation: str) -> None:
     method(_remaining_timeout(deadline, operation))
+    if monotonic() >= deadline:
+        raise TimeoutError(f"{operation} exceeded its timeout")
+
+
+def _call_until(method: Callable[[float], None], deadline: float, operation: str) -> None:
+    _remaining_timeout(deadline, operation)
+    method(deadline)
     if monotonic() >= deadline:
         raise TimeoutError(f"{operation} exceeded its timeout")

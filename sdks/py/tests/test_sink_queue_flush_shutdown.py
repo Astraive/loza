@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from threading import Event
+from threading import Event, Thread, current_thread
 
 import pytest
 
@@ -124,10 +124,12 @@ class _BlockingSink:
         self.entered.set()
         self.release.wait()
 
-    def write_batch_with_timeout(self, events: list[str], _timeout: float) -> None:
-        self.write_batch(events)
+    def write_batch_until(self, _events: list[str], deadline: float) -> None:
+        remaining = max(0.0, deadline - time.monotonic())
+        if not self.release.wait(remaining):
+            raise TimeoutError("blocking test sink expired")
 
-    def write_with_timeout(self, _encoded: str, _timeout: float) -> None:
+    def write_until(self, _encoded: str, _deadline: float) -> None:
         return None
 
     def flush(self) -> None:
@@ -157,6 +159,118 @@ def test_pipeline_timeout_does_not_close_sinks_under_live_workers():
     sink.release.set()
     pipeline.close(timeout=1)
     assert sink.closed is True
+
+
+class _LegacyBlockingSink:
+    def __init__(self) -> None:
+        self.entered = Event()
+        self.release = Event()
+        self.close_calls = 0
+
+    def write_batch(self, _events: list[str]) -> None:
+        self.entered.set()
+        self.release.wait()
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+def test_timed_async_shutdown_preflights_legacy_worker_write() -> None:
+    sink = _LegacyBlockingSink()
+    pipeline = Pipeline([sink], retry_policy=RetryPolicy(max_attempts=1, base_delay=0))
+    pipeline.start()
+    assert pipeline.try_enqueue("event")
+    assert sink.entered.wait(1)
+
+    with pytest.raises(SinkTimeoutUnsupportedError, match="write_until"):
+        pipeline.close_until(time.monotonic() + 0.1)
+    assert sink.close_calls == 0
+    assert pipeline.stop.is_set() is False
+
+    sink.release.set()
+    pipeline.close()
+
+
+def test_timed_pipeline_preflights_legacy_write_before_worker_signal() -> None:
+    sink = _LegacyBlockingSink()
+    pipeline = Pipeline([sink], retry_policy=RetryPolicy(max_attempts=1, base_delay=0))
+    assert pipeline.try_enqueue("event")
+
+    with pytest.raises(SinkTimeoutUnsupportedError, match="write_until"):
+        pipeline.flush_until(time.monotonic() + 0.1)
+    assert sink.entered.is_set() is False
+    assert pipeline.queue.qsize() == 1
+    assert pipeline._flush_requested is False
+
+    with pytest.raises(SinkTimeoutUnsupportedError, match="write_until"):
+        pipeline.close_until(time.monotonic() + 0.1)
+    assert sink.entered.is_set() is False
+    assert pipeline.stop.is_set() is False
+    assert pipeline.queue.qsize() == 1
+
+    sink.release.set()
+    pipeline.close()
+    assert sink.entered.is_set() is True
+
+
+class _TimedWorkerSink(loza.MemorySink):
+    def __init__(self) -> None:
+        super().__init__()
+        self.deadlines: list[float] = []
+        self.write_threads: list[str] = []
+        self.legacy_writes = 0
+        self.timed_write_called = Event()
+
+    def write(self, encoded: str) -> None:
+        self.legacy_writes += 1
+        super().write(encoded)
+
+    def write_batch_until(self, encoded_events: list[str], deadline: float) -> None:
+        self.deadlines.append(deadline)
+        self.write_threads.append(current_thread().name)
+        self.timed_write_called.set()
+        raise TimeoutError("cooperative worker write expired")
+
+
+def test_timed_async_flush_uses_worker_cooperative_write_deadline() -> None:
+    sink = _TimedWorkerSink()
+    pipeline = Pipeline([sink], max_batch_bytes=1024, retry_policy=RetryPolicy(max_attempts=1, base_delay=0))
+    worker_at_pending_batch = Event()
+    release_worker = Event()
+    write_batch = pipeline._write_batch
+
+    def pause_worker_batch(events: list[str], **kwargs) -> bool:
+        worker_at_pending_batch.set()
+        assert release_worker.wait(1)
+        return write_batch(events, **kwargs)
+
+    pipeline._write_batch = pause_worker_batch
+    pipeline.start()
+    assert pipeline.try_enqueue("event")
+    assert worker_at_pending_batch.wait(1)
+
+    deadline = time.monotonic() + 1
+
+    def release_after_flush_request() -> None:
+        with pipeline._work_condition:
+            assert pipeline._work_condition.wait_for(lambda: pipeline._flush_requested, timeout=1)
+        release_worker.set()
+
+    releaser = Thread(target=release_after_flush_request)
+    releaser.start()
+    with pytest.raises(TimeoutError, match="worker write"):
+        pipeline.flush_until(deadline)
+    releaser.join(1)
+
+    assert release_worker.is_set()
+    assert sink.timed_write_called.is_set()
+    assert sink.deadlines == [deadline]
+    assert sink.write_threads[0].startswith("loza-pipeline-")
+    assert sink.legacy_writes == 0
+    assert pipeline.queue.qsize() == 1
 
 
 class _CooperativeSlowSink(loza.MemorySink):
@@ -256,3 +370,33 @@ def test_omitted_timeout_keeps_legacy_sink_lifecycle() -> None:
 
     assert sink.flush_calls == 2
     assert sink.close_calls == 1
+
+
+class _CloseRetrySink(loza.MemorySink):
+    def __init__(self, fail_first_close: bool = False) -> None:
+        super().__init__()
+        self.fail_first_close = fail_first_close
+        self.close_calls = 0
+
+    def close_with_timeout(self, _timeout: float) -> None:
+        self.close_calls += 1
+        if self.fail_first_close and self.close_calls == 1:
+            raise TimeoutError("later sink close expired")
+
+
+def test_shutdown_retry_does_not_close_earlier_sinks_twice() -> None:
+    first = _CloseRetrySink()
+    second = _CloseRetrySink(fail_first_close=True)
+    config = loza.Config.test("partial-close").with_sink(first).with_sink(second)
+    logger = loza.Logger(config)
+
+    with pytest.raises(TimeoutError, match="later sink"):
+        logger.shutdown(timeout=0.5)
+
+    assert first.close_calls == 1
+    assert second.close_calls == 1
+
+    logger.shutdown(timeout=0.5)
+
+    assert first.close_calls == 1
+    assert second.close_calls == 2

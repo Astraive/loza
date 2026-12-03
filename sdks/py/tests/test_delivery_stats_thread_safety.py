@@ -33,7 +33,7 @@ class _ThreadSafeBatchSink:
         with self._lock:
             self.batches.append(list(encoded_events))
 
-    def write_batch_with_timeout(self, encoded_events: list[str], _timeout: float) -> None:
+    def write_batch_until(self, encoded_events: list[str], _deadline: float) -> None:
         self.write_batch(encoded_events)
 
     def flush_with_timeout(self, _timeout: float) -> None:

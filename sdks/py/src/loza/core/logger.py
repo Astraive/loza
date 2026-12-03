@@ -57,6 +57,8 @@ class Logger:
         self._config = config
         self._lifecycle_lock = RLock()
         self._closed = False
+        self._closing = False
+        self._closed_sinks: set[int] = set()
         self._pipeline: Pipeline | None = None
         self._metrics = config.metrics
         self._stats_handler = config.stats_handler
@@ -119,6 +121,8 @@ class Logger:
             self._pipeline = None
         self._config = config
         self._closed = False
+        self._closing = False
+        self._closed_sinks.clear()
         self._metrics = config.metrics
         self._stats_handler = config.stats_handler
         self._install_default_collector_sink()
@@ -327,7 +331,7 @@ class Logger:
                     return ""
                 raise EventValidationError("event exceeds max_event_bytes")
             with self._lifecycle_lock:
-                if self._closed:
+                if self._closed or self._closing:
                     raise RuntimeError("logger has been shut down")
                 if self._pipeline is not None:
                     outcome = self._pipeline.enqueue(encoded)
@@ -389,6 +393,8 @@ class Logger:
     def _timeout_methods(self, operation: str) -> list[tuple[object, Callable[[float], None]]]:
         methods = []
         for sink in self._config.sinks:
+            if id(sink) in self._closed_sinks:
+                continue
             method = _timeout_method(sink, operation)
             if method is not None:
                 methods.append((sink, method))
@@ -399,13 +405,22 @@ class Logger:
         methods: list[tuple[object, Callable[[float], None]]],
         deadline: float,
         operation: str,
+        *,
+        completed: set[int] | None = None,
     ) -> None:
-        for _sink, method in methods:
+        for sink, method in methods:
+            sink_id = id(sink)
+            if completed is not None and sink_id in completed:
+                continue
             _call_with_timeout(method, deadline, operation)
+            if completed is not None:
+                completed.add(sink_id)
 
     def _flush_sinks(self, deadline: float | None) -> None:
         if deadline is None:
             for sink in self._config.sinks:
+                if id(sink) in self._closed_sinks:
+                    continue
                 flush = getattr(sink, "flush", None)
                 if callable(flush):
                     flush()
@@ -440,16 +455,28 @@ class Logger:
                 self._pipeline = None
             elif deadline is None:
                 self._flush_sinks(None)
+                self._closing = True
                 for sink in self._config.sinks:
+                    sink_id = id(sink)
+                    if sink_id in self._closed_sinks:
+                        continue
                     close = getattr(sink, "close", None)
                     if callable(close):
                         close()
+                        self._closed_sinks.add(sink_id)
             else:
                 flush_methods = self._timeout_methods("flush")
                 close_methods = self._timeout_methods("close")
                 self._invoke_timeout_methods(flush_methods, deadline, "sink flush")
-                self._invoke_timeout_methods(close_methods, deadline, "sink close")
+                self._closing = True
+                self._invoke_timeout_methods(
+                    close_methods,
+                    deadline,
+                    "sink close",
+                    completed=self._closed_sinks,
+                )
             self._closed = True
+            self._closing = False
         finally:
             self._lifecycle_lock.release()
 
