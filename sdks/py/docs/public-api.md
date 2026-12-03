@@ -23,6 +23,7 @@ The Python SDK public API surface, aligned with the cross-language parity manife
 | `finish(ctx, outcome, *attrs)` | Finish the event with an outcome. |
 | `finish_error(ctx, error, *attrs)` | Finish the event with an error outcome. |
 | `emit(ctx)` | Serialize and send the event to the sink. Returns encoded event JSON when synchronous sink delivery completes or an async pipeline enqueue succeeds; returns `""` for sampled events, oversized-event drops, offline buffering, or sink delivery failure. A sink failure may occur after another sink accepted the payload. Access the event ID via `ctx.event_id`. |
+| `emit(ctx)` | Serialize and send the event to the sink. On synchronous success, returns the encoded event JSON; with an async pipeline, returns that JSON when enqueue succeeds (not when a later sink write completes). Returns `""` when sampling skips the event, an oversized event is dropped by configuration, the event is buffered offline, or a synchronous sink write fails. These empty-string cases do not cover every failure: validation errors (including a non-droppable oversized event) raise `EventValidationError`, and async queue-full drops and other uncaught errors also raise. A synchronous sink failure can occur after another sink accepted the payload. Access the event ID via `ctx.event_id`. |
 | `flush()` | Flush buffered events. |
 | `shutdown()` | Shut down the logger. |
 
