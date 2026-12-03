@@ -26,12 +26,6 @@ type uuidV7Gen struct {
 	now func() int64
 }
 
-func (g *uuidV7Gen) nowMS() int64 {
-	if g.now != nil {
-		return g.now()
-	}
-	return time.Now().UnixMilli()
-}
 
 var globalIDGen = &uuidV7Gen{}
 
