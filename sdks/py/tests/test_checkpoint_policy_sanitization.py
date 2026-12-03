@@ -72,6 +72,27 @@ def test_checkpoint_uses_previously_registered_policy_keys() -> None:
     assert payload["checkpoints"][0]["alpha"] == "[REDACTED]"
 
 
+
+def test_sanitize_event_preserves_checkpoint_writer_and_copies_attrs() -> None:
+    sink = loza.MemorySink()
+    cfg = loza.Test("checkpoint-policy").with_sink(sink)
+    cfg.checkpoint_emit_immediately = True
+    logger = loza.New(cfg)
+    ctx = logger.start_event(loza.Params(event="step"))
+    logger.enrich(ctx, loza.Attr("alpha", "SENSITIVE_RAW", sensitive=True))
+    checkpoint_writer = ctx._checkpoint_writer
+
+    safe = event_module.sanitize_event(ctx)
+
+    assert checkpoint_writer is not None
+    assert safe is not ctx
+    assert safe._checkpoint_writer is checkpoint_writer
+    assert safe._sensitive_keys == ctx._sensitive_keys
+    assert safe._sensitive_keys is not ctx._sensitive_keys
+    assert safe.attrs["alpha"] == "[REDACTED]"
+    assert ctx.attrs["alpha"] == "SENSITIVE_RAW"
+
+
 def test_standalone_sanitize_event_covers_checkpoints() -> None:
     ctx = loza.EventContext(service="svc", params=loza.Params(event="step"))
     ctx._drop_keys.add("gamma")
