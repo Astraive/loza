@@ -26,6 +26,12 @@ type uuidV7Gen struct {
 	now func() int64
 }
 
+func (g *uuidV7Gen) nowMS() int64 {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now().UnixMilli()
+}
 
 var globalIDGen = &uuidV7Gen{}
 
@@ -60,7 +66,7 @@ func (g *uuidV7Gen) NewID() string { return g.newID() }
 func (g *uuidV7Gen) newID() string {
 	g.mu.Lock()
 
-	now := time.Now().UnixMilli()
+	now := g.nowMS()
 	if now > g.lastMS {
 		// Wall clock advanced: begin a new millisecond.
 		g.lastMS = now
