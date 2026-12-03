@@ -663,6 +663,10 @@ class Pipeline:
         *,
         deadline: float | None = None,
     ) -> Exception | None:
+        if deadline is None:
+            with self._work_condition:
+                if self._flush_requested or self.stop.is_set():
+                    deadline = self._worker_deadline
         last_error: Exception | None = None
         for attempt in range(1, self.retry_policy.max_attempts + 1):
             try:

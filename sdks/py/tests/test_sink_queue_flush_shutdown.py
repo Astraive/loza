@@ -235,22 +235,27 @@ class _TimedWorkerSink(loza.MemorySink):
         raise TimeoutError("cooperative worker write expired")
 
 
-def test_timed_async_flush_uses_worker_cooperative_write_deadline() -> None:
+def test_timed_async_flush_deadline_race_uses_worker_cooperative_write_deadline() -> None:
     sink = _TimedWorkerSink()
     pipeline = Pipeline([sink], max_batch_bytes=1024, retry_policy=RetryPolicy(max_attempts=1, base_delay=0))
-    worker_at_pending_batch = Event()
+    worker_before_sink_dispatch = Event()
     release_worker = Event()
-    write_batch = pipeline._write_batch
+    write_sink = pipeline._write_sink_with_retry
 
-    def pause_worker_batch(events: list[str], **kwargs) -> bool:
-        worker_at_pending_batch.set()
+    def pause_before_sink_dispatch(
+        target: object,
+        events: list[str],
+        *,
+        deadline: float | None = None,
+    ) -> Exception | None:
+        worker_before_sink_dispatch.set()
         assert release_worker.wait(1)
-        return write_batch(events, **kwargs)
+        return write_sink(target, events, deadline=deadline)
 
-    pipeline._write_batch = pause_worker_batch
+    pipeline._write_sink_with_retry = pause_before_sink_dispatch
     pipeline.start()
     assert pipeline.try_enqueue("event")
-    assert worker_at_pending_batch.wait(1)
+    assert worker_before_sink_dispatch.wait(1)
 
     deadline = time.monotonic() + 1
 
@@ -271,7 +276,6 @@ def test_timed_async_flush_uses_worker_cooperative_write_deadline() -> None:
     assert sink.write_threads[0].startswith("loza-pipeline-")
     assert sink.legacy_writes == 0
     assert pipeline.queue.qsize() == 1
-
 
 class _CooperativeSlowSink(loza.MemorySink):
     def __init__(self, flush_delay: float = 0.0) -> None:
