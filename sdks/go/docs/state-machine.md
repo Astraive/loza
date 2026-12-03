@@ -14,7 +14,7 @@ This implementation satisfies the following requirements:
 - **1.5**: Transition to emitting state on Emit
 - **1.6**: Transition to emitted when sync delivery accepts the event, no sinks are configured, an async enqueue is accepted, or sampling drops it
 - **1.7**: Transition to validation_failed state on schema validation failure
-- **1.8**: Transition to delivery_failed when no synchronous sink accepts delivery, async enqueue fails or is rejected, or a configured size limit drops an oversized event
+- **1.8**: Transition to delivery_failed when all configured synchronous sinks (and fallback, if configured) fail, async enqueue fails or is rejected, or size-limit policy drops an oversized event
 - **1.9**: Rejection of invalid state transitions
 - **1.10**: GetState() method for observability
 - **1.11**: Enforcement of state transition order: created → active → finished → emitting → emitted
@@ -50,9 +50,9 @@ const (
 - **active**: Event is being enriched with data via `Enrich()`, `Set()`, or `Add()`
 - **finished**: Event has been marked complete via `Finish()` or `FinishError()`
 - **emitting**: Event is being sent to the collector (transient state)
-- **emitted**: Logger marks the event emitted after sync delivery accepts it, no sinks are configured, an async enqueue is accepted, or sampling drops it
+- **emitted**: Logger marks the event emitted after sync delivery accepts it, zero sinks are configured, an async enqueue is accepted, or sampling drops it
 - **validation_failed**: Event failed schema validation
-- **delivery_failed**: No synchronous sink accepted delivery, async enqueue failed or was rejected, or a configured size limit dropped an oversized event
+- **delivery_failed**: All configured sync sinks (and fallback, if configured) failed to accept delivery; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With zero sinks configured, the logger marks it `emitted`.
 
 ## State Transition Diagram
 
@@ -101,9 +101,9 @@ const (
 | created             | active              | Enrich(), Set(), Add()           |
 | active              | finished            | Finish(), FinishError()          |
 | finished            | emitting            | Emit()                           |
-| emitting            | emitted             | Sync accept, no sinks configured, async enqueue, or sample-out |
+| emitting            | emitted             | Sync accept, zero sinks configured, async enqueue, or sample-out |
 | emitting            | validation_failed   | Schema validation failure        |
-| emitting            | delivery_failed     | No sync sink accepts, async enqueue failure/rejection, or oversize drop |
+| emitting            | delivery_failed     | All configured sync sinks (and fallback, if set) fail, async enqueue fails, or oversize drop |
 
 ## Invalid State Transitions
 
