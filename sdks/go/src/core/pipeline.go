@@ -63,6 +63,7 @@ type Pipeline struct {
 	workerWG      sync.WaitGroup
 	flusherWG     sync.WaitGroup // tracks the background flusher goroutine
 	flushGate     sync.Mutex     // serializes all sink flush calls
+	sinksClosed   bool           // protected by flushGate
 	sinkCloseOnce sync.Once
 	sinkCloseErr  error
 	pending       atomic.Int64
@@ -253,6 +254,16 @@ func (p *Pipeline) finishEnqueue() {
 	p.enqueueWG.Done()
 }
 
+func (p *Pipeline) finishAdmission() {
+	p.enqueueMu.Lock()
+	p.admissionCount--
+	if p.admissionCount == 0 {
+		close(p.admissionIdle)
+	}
+	p.enqueueMu.Unlock()
+	p.admissionWG.Done()
+}
+
 func (p *Pipeline) reserveItem() {
 	p.drainMu.Lock()
 	p.pending.Add(1)
@@ -371,6 +382,7 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 		}
 	}
 
+
 	var errs []error
 	if err := p.waitForDrain(ctx); err != nil {
 		errs = append(errs, err)
@@ -389,11 +401,18 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 	case <-waitCh:
 	}
 
-	// Flush and close sinks on every path, including drain/cancellation errors.
-	if err := p.flushSinks(ctx); err != nil {
-		errs = append(errs, err)
+	// Keep the final flush and close in one flushGate critical section. This
+	// waits for active Flush calls and prevents another shutdown from flushing
+	// after the sinks have been closed.
+	p.flushGate.Lock()
+	if !p.sinksClosed {
+		if err := p.flushSinksLocked(ctx); err != nil {
+			errs = append(errs, err)
+		}
+		p.sinkCloseOnce.Do(func() { p.sinkCloseErr = p.closeSinks(ctx) })
+		p.sinksClosed = true
 	}
-	p.sinkCloseOnce.Do(func() { p.sinkCloseErr = p.closeSinks(ctx) })
+	p.flushGate.Unlock()
 	if p.sinkCloseErr != nil {
 		errs = append(errs, p.sinkCloseErr)
 	}
@@ -551,7 +570,13 @@ func (p *Pipeline) finishItems(count int) {
 func (p *Pipeline) flushSinks(ctx context.Context) error {
 	p.flushGate.Lock()
 	defer p.flushGate.Unlock()
+	if p.sinksClosed {
+		return nil
+	}
+	return p.flushSinksLocked(ctx)
+}
 
+func (p *Pipeline) flushSinksLocked(ctx context.Context) error {
 	var last error
 	for _, s := range p.cfg.Sinks {
 		if err := s.Flush(ctx); err != nil {
