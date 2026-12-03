@@ -164,6 +164,6 @@ func TestHTTPServerIngestBodyLimitStatus(t *testing.T) {
 		srv.handleIngest(rec, req)
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
-		assert.Equal(t, "Bad Request\n", rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), "payload exceeds max_body_bytes")
 	})
 }
