@@ -53,6 +53,8 @@ type Pipeline struct {
 	// preventing new registrations while allowing blocked sends to be canceled.
 	enqueueMu     sync.Mutex
 	enqueueWG     sync.WaitGroup
+	enqueueCount  int
+	enqueueIdle   chan struct{}
 	shuttingDown  bool
 	cfg           PipelineConfig
 	queue         chan PipelineItem
@@ -87,10 +89,12 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 	}
 
 	p := &Pipeline{
-		cfg:   cfg,
-		queue: make(chan PipelineItem, cfg.QueueSize),
-		done:  make(chan struct{}),
+		cfg:         cfg,
+		queue:       make(chan PipelineItem, cfg.QueueSize),
+		done:        make(chan struct{}),
+		enqueueIdle: make(chan struct{}),
 	}
+	close(p.enqueueIdle)
 	p.drainCond = sync.NewCond(&p.drainMu)
 	p.workerWG.Add(cfg.Workers)
 	for i := 0; i < cfg.Workers; i++ {
@@ -111,8 +115,12 @@ func (p *Pipeline) Enqueue(item PipelineItem) (bool, error) {
 		return false, ErrPipelineClosed
 	}
 	p.enqueueWG.Add(1)
+	if p.enqueueCount == 0 {
+		p.enqueueIdle = make(chan struct{})
+	}
+	p.enqueueCount++
 	p.enqueueMu.Unlock()
-	defer p.enqueueWG.Done()
+	defer p.finishEnqueue()
 
 	select {
 	case <-p.done:
@@ -235,6 +243,15 @@ func (p *Pipeline) Enqueue(item PipelineItem) (bool, error) {
 	}
 	return enqueued, nil
 }
+func (p *Pipeline) finishEnqueue() {
+	p.enqueueMu.Lock()
+	p.enqueueCount--
+	if p.enqueueCount == 0 {
+		close(p.enqueueIdle)
+	}
+	p.enqueueMu.Unlock()
+	p.enqueueWG.Done()
+}
 
 func (p *Pipeline) reserveItem() {
 	p.drainMu.Lock()
@@ -325,17 +342,34 @@ func (p *Pipeline) Flush(ctx context.Context) error {
 	return p.flushSinks(ctx)
 }
 
-// Shutdown closes the pipeline, waits for drain and goroutines, then flushes
-// and closes sinks. Sinks are always closed, even when draining or waiting
-// fails, so a shutdown error never leaks them. All errors are aggregated.
+// Shutdown closes the pipeline, waits for admitted enqueues, drain and
+// goroutines, then flushes and closes sinks. If the deadline expires while an
+// admitted enqueue is active, it returns without touching sinks; a later call
+// can finish shutdown after that enqueue exits. All errors are aggregated.
 func (p *Pipeline) Shutdown(ctx context.Context) error {
 	// Stop admitting sends, then cancel sends already registered below. Unlike
 	// waiting for Enqueue's send lock, this preserves the shutdown deadline.
 	p.enqueueMu.Lock()
 	p.shuttingDown = true
 	p.stopOnce.Do(func() { close(p.done) })
+	idle := p.enqueueIdle
+	if p.enqueueCount == 0 {
+		idle = nil
+	}
 	p.enqueueMu.Unlock()
-	p.enqueueWG.Wait()
+	if idle != nil {
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			// Do not flush or close sinks while an admitted direct write may
+			// still be using them. A later Shutdown can retry after it exits.
+			select {
+			case <-idle:
+			default:
+				return ctx.Err()
+			}
+		}
+	}
 
 	var errs []error
 	if err := p.waitForDrain(ctx); err != nil {

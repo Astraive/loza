@@ -58,6 +58,23 @@ func (s *gateSinkWriter) snapshotWrites() []string {
 	return out
 }
 
+type shutdownGateSink struct {
+	entered chan struct{}
+	release chan struct{}
+	closes  atomic.Int64
+}
+
+func (s *shutdownGateSink) WriteEvent(context.Context, []byte, *Event) error {
+	s.entered <- struct{}{}
+	<-s.release
+	return nil
+}
+func (*shutdownGateSink) Flush(context.Context) error { return nil }
+func (s *shutdownGateSink) Close(context.Context) error {
+	s.closes.Add(1)
+	return nil
+}
+
 func TestPipelineEnqueueAfterShutdown(t *testing.T) {
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     8,
@@ -524,5 +541,78 @@ func TestPipelineShutdownDeadlineWithBlockedEnqueue(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("blocked enqueue did not return after Shutdown closed done")
+	}
+}
+
+func TestPipelineShutdownDeadlineWithBlockedSyncFallbackWrite(t *testing.T) {
+	sink := &shutdownGateSink{
+		entered: make(chan struct{}, 4),
+		release: make(chan struct{}, 4),
+	}
+	p := NewPipeline(PipelineConfig{
+		QueueSize:     1,
+		Workers:       1,
+		FlushInterval: time.Hour,
+		Backpressure:  SyncFallback,
+		Sinks:         []SinkWriter{sink},
+	})
+
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("worker")}); !ok || err != nil {
+		t.Fatalf("initial enqueue failed: ok=%v err=%v", ok, err)
+	}
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start sink write")
+	}
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("queued")}); !ok || err != nil {
+		t.Fatalf("queue-filling enqueue failed: ok=%v err=%v", ok, err)
+	}
+	directDone := make(chan error, 1)
+	go func() {
+		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("direct")})
+		if !ok && err == nil {
+			err = errors.New("direct enqueue was not accepted")
+		}
+		directDone <- err
+	}()
+	select {
+	case <-sink.entered:
+	case <-time.After(time.Second):
+		t.Fatal("direct write did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	started := time.Now()
+	err := p.Shutdown(ctx)
+	cancel()
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("Shutdown exceeded its bounded deadline: %v", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected shutdown deadline error, got %v", err)
+	}
+	if got := sink.closes.Load(); got != 0 {
+		t.Fatalf("sink closed while direct enqueue was active (closes=%d)", got)
+	}
+
+	sink.release <- struct{}{}
+	sink.release <- struct{}{}
+	select {
+	case err := <-directDone:
+		if err != nil {
+			t.Fatalf("direct enqueue failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("direct enqueue did not finish")
+	}
+	sink.release <- struct{}{}
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), time.Second)
+	defer retryCancel()
+	if err := p.Shutdown(retryCtx); err != nil {
+		t.Fatalf("retry shutdown failed: %v", err)
+	}
+	if got := sink.closes.Load(); got != 1 {
+		t.Fatalf("expected sink to close once after retry, got %d", got)
 	}
 }
