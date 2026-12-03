@@ -316,6 +316,52 @@ func TestRegisterAliasFailsWhenHistoryLookupFails(t *testing.T) {
 	}
 }
 
+func TestAliasIDSeparatesNamesContainingDelimiters(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	validTo := validFrom.Add(time.Hour)
+
+	leftID := aliasID("svc", "a->b", validFrom, &validTo)
+	rightID := aliasID("svc->a", "b", validFrom, &validTo)
+	if leftID == rightID {
+		t.Fatalf("distinct alias names produced identical ID %q", leftID)
+	}
+}
+
+func TestAliasIDUsesStorageTimestampPrecision(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 100, time.UTC)
+	validTo := validFrom.Add(time.Hour)
+	equivalentFrom := validFrom.Add(800 * time.Nanosecond)
+	equivalentTo := validTo.Add(800 * time.Nanosecond)
+
+	if got, want := aliasID("svc-a", "svc-b", validFrom, &validTo),
+		aliasID("svc-a", "svc-b", equivalentFrom, &equivalentTo); got != want {
+		t.Fatalf("timestamps collapsing to the same stored microsecond produced different IDs: %q != %q", got, want)
+	}
+}
+
+func TestRegisterAliasReusesLegacyIDForExistingWindow(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	validTo := validFrom.Add(time.Hour)
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-%d-%d", validFrom.Unix(), validTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: validFrom,
+		ValidTo:   &validTo,
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-b", validFrom, &validTo); err != nil {
+		t.Fatalf("re-register existing alias: %v", err)
+	}
+	if len(store.saved) != 0 {
+		t.Fatalf("re-registering existing legacy alias inserted %d duplicate records", len(store.saved))
+	}
+}
+
 func TestAliasIDIncludesTimestampPrecision(t *testing.T) {
 	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 100_000_000, time.FixedZone("offset", 2*60*60))
 	validTo1 := validFrom.Add(time.Hour).Add(100 * time.Millisecond)

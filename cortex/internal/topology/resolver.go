@@ -25,17 +25,31 @@ func NewResolver(store storage.TopologyStore) *Resolver {
 	return &Resolver{topologyStore: store}
 }
 
-// aliasID builds a deterministic, unique ID for a service alias. The validity
-// window is part of the identity: two aliases with the same from/to/validFrom
-// but different validTo values are distinct records and must not share an ID
-// (id is the primary key in the topology stores). A nil validTo is encoded
-// explicitly so an open-ended alias cannot collide with a bounded one.
+// aliasTimestamp normalizes timestamps to the microsecond precision supported by
+// the topology stores.
+func aliasTimestamp(t time.Time) time.Time {
+	return t.UTC().Round(0).Truncate(time.Microsecond)
+}
+
+// aliasID builds a deterministic, unique ID for a service alias. The versioned
+// length-prefixed name fields and the validity window form an unambiguous ID.
 func aliasID(from, to string, validFrom time.Time, validTo *time.Time) string {
-	fromID := validFrom.UTC().Format(time.RFC3339Nano)
+	fromID := aliasTimestamp(validFrom).Format(time.RFC3339Nano)
+	toID := "open"
 	if validTo != nil {
-		return fmt.Sprintf("%s->%s-%s-%s", from, to, fromID, validTo.UTC().Format(time.RFC3339Nano))
+		toID = aliasTimestamp(*validTo).Format(time.RFC3339Nano)
 	}
-	return fmt.Sprintf("%s->%s-%s-open", from, to, fromID)
+	return fmt.Sprintf("v2:%d:%s:%d:%s:%s:%s", len(from), from, len(to), to, fromID, toID)
+}
+
+func sameAliasWindow(existing *models.ServiceAlias, from, to string, validFrom time.Time, validTo *time.Time) bool {
+	if existing.Alias != from || existing.Canonical != to || !aliasTimestamp(existing.ValidFrom).Equal(aliasTimestamp(validFrom)) {
+		return false
+	}
+	if existing.ValidTo == nil || validTo == nil {
+		return existing.ValidTo == nil && validTo == nil
+	}
+	return aliasTimestamp(*existing.ValidTo).Equal(aliasTimestamp(*validTo))
 }
 
 // RegisterCallback adds a callback that fires when a new alias is registered.
@@ -70,6 +84,11 @@ func (r *Resolver) RegisterAlias(ctx context.Context, from string, to string, va
 		return fmt.Errorf("verify alias history for service %s: %w", from, err)
 	}
 	for _, existing := range existingAliases {
+		if sameAliasWindow(existing, from, to, validFrom, validTo) {
+			// Existing records may carry the pre-v2 ID. Reuse the logical record
+			// rather than inserting a duplicate with the new ID format.
+			return nil
+		}
 		if existing.Canonical == to {
 			continue
 		}
