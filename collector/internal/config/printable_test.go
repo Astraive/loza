@@ -105,10 +105,10 @@ func TestPrintableAllowlistIsExact(t *testing.T) {
 	}
 }
 
-// TestPrintableYAMLOmitsSecrets exercises the same encode path used by
+// TestPrintableYAMLOmitsRedactedFields exercises the same encode path used by
 // `config print` (marshalPrintableConfig) without pulling in the full command
 // dependency tree, so it still runs in dependency-restricted environments.
-func TestPrintableYAMLOmitsSecrets(t *testing.T) {
+func TestPrintableYAMLOmitsRedactedFields(t *testing.T) {
 	cfg := Default()
 	secrets := []string{
 		"yaml-secret-server", "yaml-secret-value", "yaml-secret-encryption",
@@ -137,7 +137,7 @@ func TestPrintableYAMLOmitsSecrets(t *testing.T) {
 		t.Errorf("expected %q marker in printable YAML", RedactedMarker)
 	}
 	if !strings.Contains(printed, cfg.Collector.Addr) {
-		t.Errorf("non-secret field collector.addr missing from printable YAML")
+		t.Errorf("non-redacted field collector.addr missing from printable YAML")
 	}
 }
 
