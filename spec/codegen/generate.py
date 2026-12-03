@@ -31,6 +31,7 @@ def main() -> int:
     # the generator overwrite its own source of truth, destroys direct edits,
     # and turns --check into a tautology. Only generated/ paths are outputs.
     outputs = {
+        spec_root / "generated" / "conformance_manifest.json": render_conformance_manifest(loza_contract),
         spec_root / "generated" / "contract" / "loza-contract.json": render_contract_json(loza_contract),
         spec_root / "generated" / "contract" / "cortex-contract.json": render_cortex_contract_json(cortex_contract),
         spec_root / "generated" / "contract" / "conformance_manifest.json": render_conformance_manifest(loza_contract),
