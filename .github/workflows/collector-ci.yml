@@ -58,8 +58,9 @@ jobs:
       - name: Build cortex from clean clone
         working-directory: cortex
         run: go build ./...
-  proto-sync:
-    name: Check proto files are in sync
+
+  bootstrap-path:
+    name: Check documented bootstrap path
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -96,7 +97,7 @@ jobs:
     defaults:
       run:
         working-directory: collector
-    needs: [proto-sync]
+    needs: [bootstrap-path]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,7 +130,7 @@ jobs:
     defaults:
       run:
         working-directory: collector
-    needs: [proto-sync]
+    needs: [bootstrap-path]
     services:
       kafka:
         image: apache/kafka:3.9.0
