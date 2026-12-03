@@ -413,23 +413,53 @@ export interface Params {
 // --- Event ---
 
 /**
- * Recursively clone arrays and plain objects so a clone never shares those
- * mutable values with the original. Non-plain values (Date, Map, functions,
- * class instances, ...) are retained by reference.
+ * Recursively clone arrays and plain objects, preserving cycles and repeated
+ * references. Non-plain values (Date, Map, functions, class instances, ...) are
+ * retained by reference.
  */
-function deepCloneValue<T>(value: T): T {
+function isPlainObject(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype === null || prototype === Object.prototype) return true;
+
+  const constructor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
+  return (
+    Object.getPrototypeOf(prototype) === null &&
+    typeof constructor === 'function' &&
+    Reflect.get(constructor, 'prototype') === prototype &&
+    Function.prototype.toString.call(constructor) === Function.prototype.toString.call(Object)
+  );
+}
+
+function deepCloneValue<T>(value: T, seen: WeakMap<object, unknown> = new WeakMap()): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value as object)) return seen.get(value as object) as T;
+
   if (Array.isArray(value)) {
-    return value.map((item) => deepCloneValue(item)) as unknown as T;
-  }
-  if (value !== null && typeof value === 'object') {
-    const proto = Object.getPrototypeOf(value);
-    if (proto === Object.prototype || proto === null) {
-      const out: Record<string, any> = {};
-      for (const key of Object.keys(value as Record<string, any>)) {
-        out[key] = deepCloneValue((value as Record<string, any>)[key]);
-      }
-      return out as T;
+    const source = value as unknown as unknown[];
+    const out: unknown[] = new Array(source.length);
+    seen.set(value as object, out);
+    for (let i = 0; i < source.length; i++) {
+      if (i in source) out[i] = deepCloneValue(source[i], seen);
     }
+    return out as T;
+  }
+
+  if (isPlainObject(value as object)) {
+    const prototype = Object.getPrototypeOf(value);
+    const out: Record<string, unknown> = Object.create(
+      prototype === null ? null : Object.prototype,
+    );
+    const source = value as unknown as Record<string, unknown>;
+    seen.set(value as object, out);
+    for (const key of Object.keys(source)) {
+      Object.defineProperty(out, key, {
+        value: deepCloneValue(source[key], seen),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return out as T;
   }
   return value;
 }
@@ -727,18 +757,19 @@ export class Event {
     return this._state;
   }
 
-  /** Clone the event (deep copy). */
+  /** Clone arrays/plain objects recursively; other object values remain shared. */
   clone(): Event {
     const ev = new Event({ event: this.event, service: this.service }, this.service, this.environment);
     // Use property descriptors to preserve getters/setters instead of Object.assign
     const descriptors = Object.getOwnPropertyDescriptors(this);
     Object.defineProperties(ev, descriptors);
     // Deep-clone mutable collections so the clone is independent
-    ev.attrs = deepCloneValue(this.attrs);
-    ev.checkpoints = deepCloneValue(this.checkpoints);
-    ev.processes = deepCloneValue(this.processes);
-    ev.groups = deepCloneValue(this.groups);
-    ev.timers = deepCloneValue(this.timers);
+    const seen = new WeakMap<object, unknown>();
+    ev.attrs = deepCloneValue(this.attrs, seen);
+    ev.checkpoints = deepCloneValue(this.checkpoints, seen);
+    ev.processes = deepCloneValue(this.processes, seen);
+    ev.groups = deepCloneValue(this.groups, seen);
+    ev.timers = deepCloneValue(this.timers, seen);
     ev.error = this.error ? { ...this.error } : null;
     ev._state = this._state;
     ev._emitted = this._emitted;
