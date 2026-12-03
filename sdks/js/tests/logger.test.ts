@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Logger } from '../src/core/logger.ts';
@@ -7,6 +8,7 @@ import { String as AttrString, SensitiveString } from '../src/core/event.ts';
 describe('Logger', () => {
   it('creates logger with config', () => {
     const loza = new Logger({ service: 'test' });
+
     const cfg = loza.getConfig();
     assert.equal(cfg.service, 'test');
   });
@@ -193,6 +195,48 @@ describe('Logger', () => {
     loza.finish(ctx, 'success');
     await loza.emit(ctx);
     assert.equal(sink.getLength(), 1, 'explicit sink should receive events');
+  });
+
+  it('forwards statsHandler to the logger-created HTTP sink', async () => {
+    const server = createServer((_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({
+        request_id: 'request-1',
+        status: 'accepted',
+        accepted: 1,
+        rejected: 0,
+        acks: [{ event_id: 'event-1', status: 'accepted', retryable: false }],
+      }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+
+    const acknowledgements: unknown[] = [];
+    const loza = new Logger({
+      service: 'checkout',
+      collectorUrl: `http://127.0.0.1:${address.port}`,
+      statsHandler: { onCollectorAck: data => acknowledgements.push(data) },
+    });
+    try {
+      await loza.info('checkout.completed');
+      await loza.close();
+      assert.equal(acknowledgements.length, 1);
+      assert.deepEqual(acknowledgements[0], {
+        acks: [{ event_id: 'event-1', status: 'accepted', retryable: false }],
+        errors: [],
+        requestId: 'request-1',
+        deduped: 0,
+      });
+    } finally {
+      try {
+        await loza.close();
+      } finally {
+        await new Promise<void>((resolve, reject) => {
+          server.close(error => error ? reject(error) : resolve());
+        });
+      }
+    }
   });
 
   it('shutdown aliases close', async () => {
