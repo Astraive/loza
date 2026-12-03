@@ -919,6 +919,9 @@ pub struct ProcessHandle {
 impl ProcessHandle {
     /// Finish the process with optional attrs.
     pub fn finish(self, event: &mut EventContext, attrs: &[Attr]) {
+        if event.ensure_mutable().is_err() {
+            return;
+        }
         let ended_ms = now_unix_ms().saturating_sub(event.started_unix_ms) as u64;
         let mut entry = Map::new();
         entry.insert("step".to_string(), Value::Number(self.step.into()));
@@ -964,6 +967,9 @@ pub struct TimerHandle {
 impl TimerHandle {
     /// Stop the timer with optional attrs.
     pub fn stop(self, event: &mut EventContext, attrs: &[Attr]) {
+        if event.ensure_mutable().is_err() {
+            return;
+        }
         let duration_ms = self.started_at_instant.elapsed().as_millis() as u64;
         let mut entry = Map::new();
         entry.insert("name".to_string(), Value::String(self.name));
@@ -994,6 +1000,9 @@ pub struct GroupHandle {
 impl GroupHandle {
     /// Finish the group with optional attrs.
     pub fn finish(self, event: &mut EventContext, attrs: &[Attr]) {
+        if event.ensure_mutable().is_err() {
+            return;
+        }
         let ended_ms = now_unix_ms().saturating_sub(event.started_unix_ms) as u64;
         let mut entry = Map::new();
         entry.insert("name".to_string(), Value::String(self.name));
