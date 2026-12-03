@@ -116,7 +116,7 @@ loza.configure(loza.production("my-service").with_api_key("lz_sec_live_k_xxx_yyy
 loza.configure(loza.dev("my-service").with_api_key("lz_local_dev_mytoken"))
 ```
 
-See [Security](../../docs/security.md) for key types and RBAC roles.
+See [Security](../../../docs/security.md) for key types and RBAC roles.
 
 ## Custom Instances
 
