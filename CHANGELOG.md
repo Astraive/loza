@@ -58,6 +58,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - `sinkHealth()` now consults the sink's optional `health()` method instead of always
   reporting `healthy`; sinks whose health check resolves to `false` report `unhealthy`.
 
+- Docker Compose examples now build the collector from the repository root and
+  use the binary installed on `PATH`.
+
 ### Changed
 
 - Go SDK migration note (breaking): `core.FinishGroupError`,
