@@ -234,10 +234,12 @@ func SampleRateLimited(rate float64, window time.Duration) Sampler {
 	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 || window <= 0 {
 		return SampleNone()
 	}
+	now := time.Now()
 	return &rateLimitedSampler{
 		rate:   rate,
 		window: window,
-		last:   time.Now(),
+		last:   now,
+		now:    time.Now,
 		tokens: 1,
 	}
 }
@@ -336,13 +338,14 @@ type rateLimitedSampler struct {
 	mu     sync.Mutex
 	tokens float64
 	last   time.Time
+	now    func() time.Time
 }
 
 func (s *rateLimitedSampler) ShouldSample(_ *Event) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
+	now := s.now()
 	if s.last.IsZero() {
 		s.last = now
 	}

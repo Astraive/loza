@@ -37,19 +37,22 @@ func TestSampleRateLimitedRejectsInvalidRate(t *testing.T) {
 // TestSampleRateLimitedValidRateStillWorks guards against over-restricting the
 // fix: a normal finite rate must still produce a working token bucket.
 func TestSampleRateLimitedValidRateStillWorks(t *testing.T) {
-	window := 20 * time.Millisecond
-	s := SampleRateLimited(2, window)
+	s := SampleRateLimited(2, time.Second).(*rateLimitedSampler)
+	now := s.last
+	s.now = func() time.Time { return now }
+
 	if !s.ShouldSample(nil) {
 		t.Fatal("expected first event to be sampled")
 	}
 	if s.ShouldSample(nil) {
 		t.Fatal("expected second immediate event to be rate-limited")
 	}
-	time.Sleep(window / 2)
+
+	now = now.Add(500 * time.Millisecond)
 	if !s.ShouldSample(nil) {
-		t.Fatal("expected second event to be sampled after the rate budget refilled")
+		t.Fatal("expected another event to be sampled after the rate budget refilled")
 	}
 	if s.ShouldSample(nil) {
-		t.Fatal("expected third immediate event to be rate-limited")
+		t.Fatal("expected the next immediate event to be rate-limited")
 	}
 }
