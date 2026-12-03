@@ -7,6 +7,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 ## [Unreleased]
 
 ### Fixed
+- Kafka adapter: honor Kafka's retriable flag for delivery callbacks, with a
+  code-based fallback; permanent and unclassified errors still fail fast.
+
 - JavaScript SDK: `withoutEvent` now reliably runs callbacks outside the active event context.
 - JavaScript SDK: logger-created HTTP sinks now forward configured collector stats handlers.
 - Documentation: correct the pipe separators in Collector and main-guide LQL examples.
