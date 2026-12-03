@@ -1,4 +1,4 @@
-import { afterEach, it } from 'node:test';
+import { afterEach, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import * as loza from '../src/index.ts';
 
