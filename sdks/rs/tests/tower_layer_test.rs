@@ -179,6 +179,28 @@ fn recover_panics_converts_a_synchronous_call_panic_and_emits_one_event() {
 }
 
 #[test]
+fn recover_panics_disabled_propagates_a_synchronous_call_panic_without_event() {
+    let (logger, store) = testkit("tower-sync-panic-off");
+    let config = MiddlewareConfig {
+        recover_panics: false,
+        ..test_config()
+    };
+    let mut service = LozaService::new(SynchronousPanicService, config, logger.clone());
+    let req = Request::builder().uri("/orders/42").body(()).unwrap();
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(service.call(req))));
+    assert!(
+        result.is_err(),
+        "synchronous call panic should propagate when recovery is disabled"
+    );
+    let _ = logger.flush();
+    assert!(
+        store.events().is_empty(),
+        "a propagated panic should not emit a request event"
+    );
+}
+
+#[test]
 fn recover_panics_disabled_propagates_the_panic() {
     let (logger, _store) = testkit("tower-panic-off");
     let config = MiddlewareConfig {
