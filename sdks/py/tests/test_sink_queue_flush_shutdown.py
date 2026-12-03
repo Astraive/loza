@@ -277,6 +277,7 @@ def test_timed_async_flush_deadline_race_uses_worker_cooperative_write_deadline(
     assert sink.legacy_writes == 0
     assert pipeline.queue.qsize() == 1
 
+
 class _CooperativeSlowSink(loza.MemorySink):
     def __init__(self, flush_delay: float = 0.0) -> None:
         super().__init__()
