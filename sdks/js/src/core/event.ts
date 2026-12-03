@@ -770,7 +770,7 @@ export class Event {
     ev.processes = deepCloneValue(this.processes, seen);
     ev.groups = deepCloneValue(this.groups, seen);
     ev.timers = deepCloneValue(this.timers, seen);
-    ev.error = this.error ? { ...this.error } : null;
+    ev.error = this.error ? deepCloneValue(this.error, seen) : null;
     ev._state = this._state;
     ev._emitted = this._emitted;
     ev._sensitiveKeys = new Set(this._sensitiveKeys);

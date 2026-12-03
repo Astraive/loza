@@ -335,6 +335,22 @@ describe('Event.clone deep copy', () => {
     assert.deepEqual(clone.attrs.profile.preferences, ['a', 'b']);
   });
 
+
+  it('deep-clones nested error extension payloads', () => {
+    const error = {
+      type: 'CustomError',
+      message: 'failure',
+      details: { tags: ['original'] },
+    };
+    const event = new Event({ event: 'clone.error', service: 'svc' }, 'svc', 'test');
+    event.error = error;
+
+    const clone = event.clone();
+    clone.error!.details.tags.push('clone');
+    clone.error!.details.extra = true;
+
+    assert.deepEqual(error.details, { tags: ['original'] });
+  });
   it('preserves cycles and repeated references in attrs', () => {
     const event = new Event({ event: 'clone.graph', service: 'svc' }, 'svc', 'test');
     const cycle: Record<string, unknown> = {};
