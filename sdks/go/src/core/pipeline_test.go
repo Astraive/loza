@@ -500,10 +500,10 @@ func TestPipelineShutdownDeadlineWithBlockedEnqueue(t *testing.T) {
 		enqueueDone <- err
 	}()
 	deadline := time.Now().Add(time.Second)
-	for p.pending.Load() < 2 && time.Now().Before(deadline) {
+	for p.pending.Load() < 3 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if got := p.pending.Load(); got != 2 {
+	if got := p.pending.Load(); got != 3 {
 		t.Fatalf("blocked enqueue did not reserve pending work (got %d)", got)
 	}
 
