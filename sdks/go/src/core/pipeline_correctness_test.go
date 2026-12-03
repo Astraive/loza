@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -157,12 +158,14 @@ func TestPipelineSerializesFlushAndStopsFlusher(t *testing.T) {
 	}
 }
 
-// closeOnErrorSink blocks a write and counts Close calls.
+// closeOnErrorSink blocks a write and counts finalization calls.
 type closeOnErrorSink struct {
 	entered     chan struct{}
 	block       chan struct{}
 	closed      atomic.Int32
+	flushes     atomic.Int32
 	enteredOnce sync.Once
+	releaseOnce sync.Once
 }
 
 func (s *closeOnErrorSink) WriteEvent(context.Context, []byte, *Event) error {
@@ -170,17 +173,25 @@ func (s *closeOnErrorSink) WriteEvent(context.Context, []byte, *Event) error {
 	<-s.block
 	return nil
 }
-func (s *closeOnErrorSink) Flush(context.Context) error { return nil }
+func (s *closeOnErrorSink) Flush(context.Context) error {
+	s.flushes.Add(1)
+	return nil
+}
 func (s *closeOnErrorSink) Close(context.Context) error {
 	s.closed.Add(1)
 	return nil
 }
 
-func TestPipelineShutdownClosesSinksWhenDrainFails(t *testing.T) {
+func TestPipelineShutdownDoesNotCloseSinksWhenDrainFails(t *testing.T) {
 	sink := &closeOnErrorSink{
 		entered: make(chan struct{}),
 		block:   make(chan struct{}),
 	}
+	releaseWrite := func() {
+		sink.releaseOnce.Do(func() { close(sink.block) })
+	}
+	defer releaseWrite()
+
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     4,
 		Workers:       1,
@@ -197,24 +208,279 @@ func TestPipelineShutdownClosesSinksWhenDrainFails(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
 	err := p.Shutdown(ctx)
+	cancel()
 	if err == nil {
 		t.Fatal("shutdown should report the drain failure")
 	}
-	if got := sink.closed.Load(); got != 1 {
-		t.Fatalf("sink Close calls = %d, want 1 on shutdown error path", got)
+	if got := sink.closed.Load(); got != 0 {
+		t.Fatalf("sink Close calls while write is blocked = %d, want 0", got)
+	}
+	if got := sink.flushes.Load(); got != 0 {
+		t.Fatalf("sink Flush calls while write is blocked = %d, want 0", got)
 	}
 
-	close(sink.block)
-	waitDone := make(chan struct{})
+	releaseWrite()
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer retryCancel()
+	if err := p.Shutdown(retryCtx); err != nil {
+		t.Fatalf("retry shutdown: %v", err)
+	}
+	if got := sink.flushes.Load(); got != 1 {
+		t.Fatalf("sink Flush calls after retry = %d, want 1", got)
+	}
+	if got := sink.closed.Load(); got != 1 {
+		t.Fatalf("sink Close calls after retry = %d, want 1", got)
+	}
+}
+
+type directWriteAdmissionSink struct {
+	workerEntered chan struct{}
+	directEntered chan struct{}
+	workerGate    chan struct{}
+	directGate    chan struct{}
+	flushes       atomic.Int32
+	closeCalls    atomic.Int32
+}
+
+func (s *directWriteAdmissionSink) WriteEvent(_ context.Context, encoded []byte, _ *Event) error {
+	switch string(encoded) {
+	case "blocker":
+		close(s.workerEntered)
+		<-s.workerGate
+	case "direct":
+		close(s.directEntered)
+		<-s.directGate
+	}
+	return nil
+}
+
+func (s *directWriteAdmissionSink) Flush(context.Context) error {
+	s.flushes.Add(1)
+	return nil
+}
+
+func (s *directWriteAdmissionSink) Close(context.Context) error {
+	s.closeCalls.Add(1)
+	return nil
+}
+
+func TestPipelineShutdownWaitsForAdmittedDirectWrite(t *testing.T) {
+	sink := &directWriteAdmissionSink{
+		workerEntered: make(chan struct{}),
+		directEntered: make(chan struct{}),
+		workerGate:    make(chan struct{}),
+		directGate:    make(chan struct{}),
+	}
+	p := NewPipeline(PipelineConfig{
+		QueueSize:     1,
+		Workers:       1,
+		FlushInterval: time.Hour,
+		Backpressure:  SyncFallback,
+		Sinks:         []SinkWriter{sink},
+	})
+
+	var releaseWorkerOnce, releaseDirectOnce sync.Once
+	releaseWorker := func() { releaseWorkerOnce.Do(func() { close(sink.workerGate) }) }
+	releaseDirect := func() { releaseDirectOnce.Do(func() { close(sink.directGate) }) }
+	t.Cleanup(func() {
+		releaseDirect()
+		releaseWorker()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := p.Shutdown(ctx); err != nil {
+			t.Errorf("cleanup shutdown: %v", err)
+		}
+	})
+
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("blocker")}); err != nil || !ok {
+		t.Fatalf("blocker enqueue: ok=%v err=%v", ok, err)
+	}
+	select {
+	case <-sink.workerEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not start blocker write")
+	}
+	if ok, err := p.Enqueue(PipelineItem{Encoded: []byte("filler")}); err != nil || !ok {
+		t.Fatalf("filler enqueue: ok=%v err=%v", ok, err)
+	}
+
+	producerDone := make(chan error, 1)
 	go func() {
-		p.workerWG.Wait()
-		close(waitDone)
+		ok, err := p.Enqueue(PipelineItem{Encoded: []byte("direct")})
+		if err == nil && !ok {
+			err = errors.New("direct fallback enqueue was rejected")
+		}
+		producerDone <- err
 	}()
 	select {
-	case <-waitDone:
+	case <-sink.directEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("worker did not exit after the gate was released")
+		t.Fatal("SyncFallback did not start its direct write")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Millisecond)
+	defer cancel()
+	shutdownDone := make(chan error, 1)
+	shutdownStarted := time.Now()
+	go func() { shutdownDone <- p.Shutdown(ctx) }()
+	var shutdownErr error
+	select {
+	case shutdownErr = <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not respect its deadline while a direct write was active")
+	}
+	if !errors.Is(shutdownErr, context.DeadlineExceeded) {
+		t.Fatalf("shutdown error = %v, want context deadline exceeded", shutdownErr)
+	}
+	if elapsed := time.Since(shutdownStarted); elapsed > time.Second {
+		t.Fatalf("Shutdown returned after %v, want a bounded deadline response", elapsed)
+	}
+	select {
+	case err := <-producerDone:
+		t.Fatalf("direct write ended before its gate was released: %v", err)
+	default:
+	}
+	if got := sink.flushes.Load(); got != 0 {
+		t.Fatalf("sink Flush calls before admitted write drained = %d, want 0", got)
+	}
+	if got := sink.closeCalls.Load(); got != 0 {
+		t.Fatalf("sink Close calls before admitted write drained = %d, want 0", got)
+	}
+
+	releaseDirect()
+	select {
+	case err := <-producerDone:
+		if err != nil {
+			t.Fatalf("direct fallback enqueue: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("direct write did not finish after releasing its gate")
+	}
+	releaseWorker()
+
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer retryCancel()
+	if err := p.Shutdown(retryCtx); err != nil {
+		t.Fatalf("shutdown retry: %v", err)
+	}
+	if got := sink.flushes.Load(); got != 1 {
+		t.Fatalf("sink Flush calls after retry = %d, want 1", got)
+	}
+	if got := sink.closeCalls.Load(); got != 1 {
+		t.Fatalf("sink Close calls after retry = %d, want 1", got)
+	}
+}
+
+type finalizationOrderingSink struct {
+	firstFlushEntered chan struct{}
+	releaseFirstFlush chan struct{}
+	flushes           atomic.Int32
+	activeFlushes     atomic.Int32
+	closeDuringFlush  atomic.Int32
+	closeCalls        atomic.Int32
+}
+
+func (s *finalizationOrderingSink) WriteEvent(context.Context, []byte, *Event) error {
+	return nil
+}
+
+func (s *finalizationOrderingSink) Flush(context.Context) error {
+	s.activeFlushes.Add(1)
+	if s.flushes.Add(1) == 1 {
+		close(s.firstFlushEntered)
+		<-s.releaseFirstFlush
+	}
+	s.activeFlushes.Add(-1)
+	return nil
+}
+
+func (s *finalizationOrderingSink) Close(context.Context) error {
+	if s.activeFlushes.Load() != 0 {
+		s.closeDuringFlush.Add(1)
+	}
+	s.closeCalls.Add(1)
+	return nil
+}
+
+func TestPipelineShutdownSerializesFinalFlushAndClose(t *testing.T) {
+	sink := &finalizationOrderingSink{
+		firstFlushEntered: make(chan struct{}),
+		releaseFirstFlush: make(chan struct{}),
+	}
+	p := NewPipeline(PipelineConfig{
+		QueueSize:     1,
+		Workers:       1,
+		FlushInterval: time.Hour,
+		Sinks:         []SinkWriter{sink},
+	})
+	var releaseOnce sync.Once
+	releaseFirstFlush := func() { releaseOnce.Do(func() { close(sink.releaseFirstFlush) }) }
+	t.Cleanup(func() {
+		releaseFirstFlush()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := p.Shutdown(ctx); err != nil {
+			t.Errorf("cleanup shutdown: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- p.Flush(ctx) }()
+	select {
+	case <-sink.firstFlushEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("public Flush did not enter the sink")
+	}
+
+	startShutdown := make(chan struct{})
+	shutdownDone := make(chan error, 2)
+	for range 2 {
+		go func() {
+			<-startShutdown
+			shutdownDone <- p.Shutdown(ctx)
+		}()
+	}
+	close(startShutdown)
+	if got := sink.closeCalls.Load(); got != 0 {
+		t.Fatalf("sink Close calls during active public Flush = %d, want 0", got)
+	}
+
+	releaseFirstFlush()
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("public Flush: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("public Flush did not finish after release")
+	}
+	for range 2 {
+		select {
+		case err := <-shutdownDone:
+			if err != nil {
+				t.Fatalf("Shutdown: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent Shutdown did not finish")
+		}
+	}
+
+	if got := sink.flushes.Load(); got != 2 {
+		t.Fatalf("sink Flush calls = %d, want one public and one final flush", got)
+	}
+	if got := sink.closeDuringFlush.Load(); got != 0 {
+		t.Fatalf("sink Close overlapped %d Flush calls", got)
+	}
+	if got := sink.closeCalls.Load(); got != 1 {
+		t.Fatalf("sink Close calls = %d, want 1", got)
+	}
+	if err := p.Flush(ctx); err != nil {
+		t.Fatalf("Flush after shutdown: %v", err)
+	}
+	if got := sink.flushes.Load(); got != 2 {
+		t.Fatalf("sink Flush calls after shutdown = %d, want 2", got)
 	}
 }

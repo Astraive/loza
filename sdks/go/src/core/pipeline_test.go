@@ -511,6 +511,8 @@ func TestPipelineShutdownCancelsInFlightEnqueueBeforeDraining(t *testing.T) {
 		t.Fatal("blocked producer did not return after shutdown")
 	}
 
+	// Release the accepted writes, then verify they drain and both pipeline
+	// goroutine groups exit before checking what reached the sink.
 	releaseGate()
 	waitForPipeline()
 	select {

@@ -63,6 +63,7 @@ type Pipeline struct {
 	workerWG      sync.WaitGroup
 	flusherWG     sync.WaitGroup // tracks the background flusher goroutine
 	flushGate     sync.Mutex     // serializes all sink flush calls
+	sinksClosed   bool           // protected by flushGate
 	sinkCloseOnce sync.Once
 	sinkCloseErr  error
 	pending       atomic.Int64
@@ -383,17 +384,35 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 		close(waitCh)
 	}()
 
+	workersDone := false
 	select {
 	case <-ctx.Done():
 		errs = append(errs, ctx.Err())
+		select {
+		case <-waitCh:
+			workersDone = true
+		default:
+		}
 	case <-waitCh:
+		workersDone = true
 	}
 
-	// Flush and close sinks on every path, including drain/cancellation errors.
-	if err := p.flushSinks(ctx); err != nil {
-		errs = append(errs, err)
+	if !workersDone {
+		return errors.Join(errs...)
 	}
-	p.sinkCloseOnce.Do(func() { p.sinkCloseErr = p.closeSinks(ctx) })
+
+	// Keep the final flush and close in one flushGate critical section. This
+	// waits for active Flush calls and prevents another shutdown from flushing
+	// after the sinks have been closed.
+	p.flushGate.Lock()
+	if !p.sinksClosed {
+		if err := p.flushSinksLocked(ctx); err != nil {
+			errs = append(errs, err)
+		}
+		p.sinkCloseOnce.Do(func() { p.sinkCloseErr = p.closeSinks(ctx) })
+		p.sinksClosed = true
+	}
+	p.flushGate.Unlock()
 	if p.sinkCloseErr != nil {
 		errs = append(errs, p.sinkCloseErr)
 	}
@@ -551,7 +570,13 @@ func (p *Pipeline) finishItems(count int) {
 func (p *Pipeline) flushSinks(ctx context.Context) error {
 	p.flushGate.Lock()
 	defer p.flushGate.Unlock()
+	if p.sinksClosed {
+		return nil
+	}
+	return p.flushSinksLocked(ctx)
+}
 
+func (p *Pipeline) flushSinksLocked(ctx context.Context) error {
 	var last error
 	for _, s := range p.cfg.Sinks {
 		if err := s.Flush(ctx); err != nil {
