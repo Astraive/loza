@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import locale
 import os
 import subprocess
 import sys
@@ -37,7 +38,6 @@ def _check_timeout_seconds() -> float:
     return value if value > 0 else DEFAULT_CHECK_TIMEOUT_SECONDS
 
 
-
 @dataclass(frozen=True)
 class Check:
     sdk: str
@@ -65,66 +65,458 @@ class CheckResult:
 
 SDK_GROUPS: dict[str, list[Check]] = {
     "javascript": [
-        Check("javascript", "state_machine", ("bun", "test", "tests/event.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "core lifecycle state machine"),
-        Check("javascript", "canonical_fields", ("bun", "test", "tests/conformance.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "canonical field ownership"),
-        Check("javascript", "duplicate_policy", ("bun", "test", "tests/conformance.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "duplicate policy and behavior"),
-        Check("javascript", "sampling", ("bun", "test", "tests/sampler.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "sampling behavior"),
-        Check("javascript", "delivery_semantics", ("bun", "test", "tests/sink.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "delivery and sink semantics"),
-        Check("javascript", "panic_error_safety", ("bun", "test", "tests/event.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "panic-safe error paths"),
-        Check("javascript", "config_precedence", ("bun", "test", "tests/facade.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "config and facade behavior"),
-        Check("javascript", "metrics", ("bun", "test", "tests/sink.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "metrics-adjacent checks"),
-        Check("javascript", "golden_fixtures", ("bun", "test", "tests/conformance.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "shared fixture conformance"),
-        Check("javascript", "collector_integration", ("bun", "test", "tests/e2e-collector.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "collector integration"),
-        Check("javascript", "cortex_emitted_shape", ("bun", "test", "tests/emitted-shape.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "Cortex-consumable emitted event shape"),
-        Check("javascript", "parity", ("bun", "test", "tests/conformance.test.ts"), WORKSPACE_ROOT / "sdks" / "js", "API parity"),
+        Check(
+            "javascript",
+            "state_machine",
+            ("bun", "test", "tests/event.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "core lifecycle state machine",
+        ),
+        Check(
+            "javascript",
+            "canonical_fields",
+            ("bun", "test", "tests/conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "canonical field ownership",
+        ),
+        Check(
+            "javascript",
+            "duplicate_policy",
+            ("bun", "test", "tests/conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "duplicate policy and behavior",
+        ),
+        Check(
+            "javascript",
+            "sampling",
+            ("bun", "test", "tests/sampler.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "sampling behavior",
+        ),
+        Check(
+            "javascript",
+            "delivery_semantics",
+            ("bun", "test", "tests/sink.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "delivery and sink semantics",
+        ),
+        Check(
+            "javascript",
+            "panic_error_safety",
+            ("bun", "test", "tests/event.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "panic-safe error paths",
+        ),
+        Check(
+            "javascript",
+            "config_precedence",
+            ("bun", "test", "tests/facade.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "config and facade behavior",
+        ),
+        Check(
+            "javascript",
+            "metrics",
+            ("bun", "test", "tests/sink.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "metrics-adjacent checks",
+        ),
+        Check(
+            "javascript",
+            "golden_fixtures",
+            ("bun", "test", "tests/conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "shared fixture conformance",
+        ),
+        Check(
+            "javascript",
+            "collector_integration",
+            ("bun", "test", "tests/e2e-collector.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "collector integration",
+        ),
+        Check(
+            "javascript",
+            "cortex_emitted_shape",
+            ("bun", "test", "tests/emitted-shape.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "Cortex-consumable emitted event shape",
+        ),
+        Check(
+            "javascript",
+            "parity",
+            ("bun", "test", "tests/conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "API parity",
+        ),
     ],
     "go": [
-        Check("go", "state_machine", ("go", "test", "./src/core"), WORKSPACE_ROOT / "sdks" / "go", "core lifecycle and state transitions"),
-        Check("go", "canonical_fields", ("go", "test", "./src/core"), WORKSPACE_ROOT / "sdks" / "go", "canonical field ownership and collisions"),
-        Check("go", "duplicate_policy", ("go", "test", "./tests/conformance", "-run", "TestPublicAPISurfaceCoreFlow|TestConformanceFixtures"), WORKSPACE_ROOT / "sdks" / "go", "duplicate policy and public lifecycle flow"),
-        Check("go", "sampling", ("go", "test", "./src/core"), WORKSPACE_ROOT / "sdks" / "go", "sampler and emission behavior"),
-        Check("go", "delivery_semantics", ("go", "test", "./src/core", "-run", "TestCollectorAckBehaviorFixtures|TestSharedEmittedShapeFixture|Test.*HTTPTransport.*"), WORKSPACE_ROOT / "sdks" / "go", "collector ack and transport retry semantics"),
-        Check("go", "panic_error_safety", ("go", "test", "./src/core"), WORKSPACE_ROOT / "sdks" / "go", "panic-safe error paths"),
-        Check("go", "config_precedence", ("go", "test", "./src/core", "-run", "Test.*Config.*"), WORKSPACE_ROOT / "sdks" / "go", "config and env precedence"),
-        Check("go", "metrics", ("go", "test", "./src/core", "-run", "Test.*Stats.*|Test.*Metrics.*"), WORKSPACE_ROOT / "sdks" / "go", "stats and metrics hooks"),
-        Check("go", "golden_fixtures", ("go", "test", "./tests/conformance", "-run", "TestConformanceFixtures"), WORKSPACE_ROOT / "sdks" / "go", "shared fixture and manifest checks"),
-        Check("go", "collector_integration", ("go", "test", "."), WORKSPACE_ROOT / "sdks" / "go" / "tests" / "integration", "end-to-end collector delivery"),
-        Check("go", "cortex_emitted_shape", ("go", "test", "./src/core", "-run", "TestSharedEmittedShapeFixture"), WORKSPACE_ROOT / "sdks" / "go", "Cortex-consumable emitted event shape"),
-        Check("go", "parity", ("go", "test", "./tests/conformance", "-run", "TestPublicAPISurfaceCoreFlow|TestRootModuleDependencyBoundary"), WORKSPACE_ROOT / "sdks" / "go", "stable-v1 manifest and dependency boundary"),
+        Check(
+            "go",
+            "state_machine",
+            ("go", "test", "./src/core"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "core lifecycle and state transitions",
+        ),
+        Check(
+            "go",
+            "canonical_fields",
+            ("go", "test", "./src/core"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "canonical field ownership and collisions",
+        ),
+        Check(
+            "go",
+            "duplicate_policy",
+            (
+                "go",
+                "test",
+                "./tests/conformance",
+                "-run",
+                "TestPublicAPISurfaceCoreFlow|TestConformanceFixtures",
+            ),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "duplicate policy and public lifecycle flow",
+        ),
+        Check(
+            "go",
+            "sampling",
+            ("go", "test", "./src/core"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "sampler and emission behavior",
+        ),
+        Check(
+            "go",
+            "delivery_semantics",
+            (
+                "go",
+                "test",
+                "./src/core",
+                "-run",
+                "TestCollectorAckBehaviorFixtures|TestSharedEmittedShapeFixture|Test.*HTTPTransport.*",
+            ),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "collector ack and transport retry semantics",
+        ),
+        Check(
+            "go",
+            "panic_error_safety",
+            ("go", "test", "./src/core"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "panic-safe error paths",
+        ),
+        Check(
+            "go",
+            "config_precedence",
+            ("go", "test", "./src/core", "-run", "Test.*Config.*"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "config and env precedence",
+        ),
+        Check(
+            "go",
+            "metrics",
+            ("go", "test", "./src/core", "-run", "Test.*Stats.*|Test.*Metrics.*"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "stats and metrics hooks",
+        ),
+        Check(
+            "go",
+            "golden_fixtures",
+            ("go", "test", "./tests/conformance", "-run", "TestConformanceFixtures"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "shared fixture and manifest checks",
+        ),
+        Check(
+            "go",
+            "collector_integration",
+            ("go", "test", "."),
+            WORKSPACE_ROOT / "sdks" / "go" / "tests" / "integration",
+            "end-to-end collector delivery",
+        ),
+        Check(
+            "go",
+            "cortex_emitted_shape",
+            ("go", "test", "./src/core", "-run", "TestSharedEmittedShapeFixture"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "Cortex-consumable emitted event shape",
+        ),
+        Check(
+            "go",
+            "parity",
+            (
+                "go",
+                "test",
+                "./tests/conformance",
+                "-run",
+                "TestPublicAPISurfaceCoreFlow|TestRootModuleDependencyBoundary",
+            ),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "stable-v1 manifest and dependency boundary",
+        ),
     ],
     "python": [
-        Check("python", "state_machine", (sys.executable, "-m", "pytest", "-q", "tests/test_state_machine.py"), WORKSPACE_ROOT / "sdks" / "py", "core lifecycle state machine"),
-        Check("python", "canonical_fields", (sys.executable, "-m", "pytest", "-q", "tests/test_canonical_fields.py"), WORKSPACE_ROOT / "sdks" / "py", "canonical field ownership"),
-        Check("python", "duplicate_policy", (sys.executable, "-m", "pytest", "-q", "tests/test_behavior.py", "tests/test_canonical_fields.py"), WORKSPACE_ROOT / "sdks" / "py", "duplicate field handling and general behavior"),
-        Check("python", "sampling", (sys.executable, "-m", "pytest", "-q", "tests/test_behavior.py"), WORKSPACE_ROOT / "sdks" / "py", "sampling and lifecycle behavior"),
-        Check("python", "delivery_semantics", (sys.executable, "-m", "pytest", "-q", "tests/test_delivery_semantics.py", "tests/test_httpbatch_sink.py", "tests/test_collector_ack_fixture.py", "tests/test_ingest_envelope_fixture.py"), WORKSPACE_ROOT / "sdks" / "py", "collector delivery and ack handling"),
-        Check("python", "panic_error_safety", (sys.executable, "-m", "pytest", "-q", "tests/test_panic_safety.py"), WORKSPACE_ROOT / "sdks" / "py", "panic-safe error behavior"),
-        Check("python", "config_precedence", (sys.executable, "-m", "pytest", "-q", "tests/test_config_loader.py"), WORKSPACE_ROOT / "sdks" / "py", "config and env precedence"),
-        Check("python", "metrics", (sys.executable, "-m", "pytest", "-q", "tests/test_metrics_export.py"), WORKSPACE_ROOT / "sdks" / "py", "stats and metrics exports"),
-        Check("python", "golden_fixtures", (sys.executable, "-m", "pytest", "-q", "tests/test_spec_conformance.py", "tests/test_emitted_shape_fixture.py"), WORKSPACE_ROOT / "sdks" / "py", "shared fixture conformance"),
-        Check("python", "collector_integration", (sys.executable, "-m", "pytest", "-q", "tests/test_integration.py", "tests/test_middleware_integration.py"), WORKSPACE_ROOT / "sdks" / "py", "collector and middleware integration"),
-        Check("python", "cortex_emitted_shape", (sys.executable, "-m", "pytest", "-q", "tests/test_emitted_shape_fixture.py"), WORKSPACE_ROOT / "sdks" / "py", "Cortex-consumable emitted event shape"),
-        Check("python", "parity", (sys.executable, "-m", "pytest", "-q", "tests/test_parity.py"), WORKSPACE_ROOT / "sdks" / "py", "stable-v1 API parity vs superset manifest"),
+        Check(
+            "python",
+            "state_machine",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_state_machine.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "core lifecycle state machine",
+        ),
+        Check(
+            "python",
+            "canonical_fields",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_canonical_fields.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "canonical field ownership",
+        ),
+        Check(
+            "python",
+            "duplicate_policy",
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "tests/test_behavior.py",
+                "tests/test_canonical_fields.py",
+            ),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "duplicate field handling and general behavior",
+        ),
+        Check(
+            "python",
+            "sampling",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_behavior.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "sampling and lifecycle behavior",
+        ),
+        Check(
+            "python",
+            "delivery_semantics",
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "tests/test_delivery_semantics.py",
+                "tests/test_httpbatch_sink.py",
+                "tests/test_collector_ack_fixture.py",
+                "tests/test_ingest_envelope_fixture.py",
+            ),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "collector delivery and ack handling",
+        ),
+        Check(
+            "python",
+            "panic_error_safety",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_panic_safety.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "panic-safe error behavior",
+        ),
+        Check(
+            "python",
+            "config_precedence",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_config_loader.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "config and env precedence",
+        ),
+        Check(
+            "python",
+            "metrics",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_metrics_export.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "stats and metrics exports",
+        ),
+        Check(
+            "python",
+            "golden_fixtures",
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "tests/test_spec_conformance.py",
+                "tests/test_emitted_shape_fixture.py",
+            ),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "shared fixture conformance",
+        ),
+        Check(
+            "python",
+            "collector_integration",
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "tests/test_integration.py",
+                "tests/test_middleware_integration.py",
+            ),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "collector and middleware integration",
+        ),
+        Check(
+            "python",
+            "cortex_emitted_shape",
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "tests/test_emitted_shape_fixture.py",
+            ),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "Cortex-consumable emitted event shape",
+        ),
+        Check(
+            "python",
+            "parity",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_parity.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "stable-v1 API parity vs superset manifest",
+        ),
     ],
     "rust": [
-        Check("rust", "state_machine", ("cargo", "test", "-q", "--test", "state_machine"), WORKSPACE_ROOT / "sdks" / "rs", "core lifecycle state machine"),
-        Check("rust", "canonical_fields", ("cargo", "test", "-q", "--test", "api_behavior_test"), WORKSPACE_ROOT / "sdks" / "rs", "canonical fields and context behavior"),
-        Check("rust", "duplicate_policy", ("cargo", "test", "-q", "--test", "behavior"), WORKSPACE_ROOT / "sdks" / "rs", "duplicate policy and behavior"),
-        Check("rust", "sampling", ("cargo", "test", "-q", "--test", "behavior"), WORKSPACE_ROOT / "sdks" / "rs", "sampling and lifecycle behavior"),
-        Check("rust", "delivery_semantics", ("cargo", "test", "-q", "--test", "collector_ack_fixture", "--test", "httpbatch_transport", "--test", "ingest_envelope_fixture"), WORKSPACE_ROOT / "sdks" / "rs", "collector delivery and ack handling"),
-        Check("rust", "panic_error_safety", ("cargo", "test", "-q", "--test", "smoke"), WORKSPACE_ROOT / "sdks" / "rs", "panic-safe error behavior"),
-        Check("rust", "config_precedence", ("cargo", "test", "-q", "--test", "config_defaults"), WORKSPACE_ROOT / "sdks" / "rs", "config defaults and precedence"),
-        Check("rust", "metrics", ("cargo", "test", "-q", "--test", "e2e"), WORKSPACE_ROOT / "sdks" / "rs", "runtime behavior and metric-adjacent checks"),
-        Check("rust", "golden_fixtures", ("cargo", "test", "-q", "--test", "spec_contract_test", "--test", "conformance_fixtures"), WORKSPACE_ROOT / "sdks" / "rs", "shared fixture and manifest checks"),
-        Check("rust", "collector_integration", ("cargo", "test", "-q", "--test", "integration", "--test", "e2e"), WORKSPACE_ROOT / "sdks" / "rs", "collector delivery and integration"),
-        Check("rust", "cortex_emitted_shape", ("cargo", "test", "-q", "--test", "collector_cortex_conformance", "--test", "emitted_shape_fixture"), WORKSPACE_ROOT / "sdks" / "rs", "Cortex-consumable emitted event shape"),
-        Check("rust", "parity", ("cargo", "test", "-q", "--test", "parity"), WORKSPACE_ROOT / "sdks" / "rs", "stable-v1 API parity vs superset manifest"),
+        Check(
+            "rust",
+            "state_machine",
+            ("cargo", "test", "-q", "--test", "state_machine"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "core lifecycle state machine",
+        ),
+        Check(
+            "rust",
+            "canonical_fields",
+            ("cargo", "test", "-q", "--test", "api_behavior_test"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "canonical fields and context behavior",
+        ),
+        Check(
+            "rust",
+            "duplicate_policy",
+            ("cargo", "test", "-q", "--test", "behavior"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "duplicate policy and behavior",
+        ),
+        Check(
+            "rust",
+            "sampling",
+            ("cargo", "test", "-q", "--test", "behavior"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "sampling and lifecycle behavior",
+        ),
+        Check(
+            "rust",
+            "delivery_semantics",
+            (
+                "cargo",
+                "test",
+                "-q",
+                "--test",
+                "collector_ack_fixture",
+                "--test",
+                "httpbatch_transport",
+                "--test",
+                "ingest_envelope_fixture",
+            ),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "collector delivery and ack handling",
+        ),
+        Check(
+            "rust",
+            "panic_error_safety",
+            ("cargo", "test", "-q", "--test", "smoke"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "panic-safe error behavior",
+        ),
+        Check(
+            "rust",
+            "config_precedence",
+            ("cargo", "test", "-q", "--test", "config_defaults"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "config defaults and precedence",
+        ),
+        Check(
+            "rust",
+            "metrics",
+            ("cargo", "test", "-q", "--test", "e2e"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "runtime behavior and metric-adjacent checks",
+        ),
+        Check(
+            "rust",
+            "golden_fixtures",
+            (
+                "cargo",
+                "test",
+                "-q",
+                "--test",
+                "spec_contract_test",
+                "--test",
+                "conformance_fixtures",
+            ),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "shared fixture and manifest checks",
+        ),
+        Check(
+            "rust",
+            "collector_integration",
+            ("cargo", "test", "-q", "--test", "integration", "--test", "e2e"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "collector delivery and integration",
+        ),
+        Check(
+            "rust",
+            "cortex_emitted_shape",
+            (
+                "cargo",
+                "test",
+                "-q",
+                "--test",
+                "collector_cortex_conformance",
+                "--test",
+                "emitted_shape_fixture",
+            ),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "Cortex-consumable emitted event shape",
+        ),
+        Check(
+            "rust",
+            "parity",
+            ("cargo", "test", "-q", "--test", "parity"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "stable-v1 API parity vs superset manifest",
+        ),
     ],
     "lql": [
-        Check("lql", "lql", ("cargo", "test", "-q"), WORKSPACE_ROOT.parent / "lql" / "clients" / "rust", "standalone Rust LQL client"),
-        Check("lql", "lql", ("go", "test", "./..."), WORKSPACE_ROOT / "clients" / "go", "standalone Go LQL client"),
-        Check("lql", "lql", (sys.executable, "-m", "pytest", "-q"), WORKSPACE_ROOT / "clients" / "python", "standalone Python LQL client"),
-        Check("lql", "lql", ("bun", "test", "tests"), WORKSPACE_ROOT / "clients" / "javascript", "standalone JavaScript LQL client"),
+        Check(
+            "lql",
+            "lql",
+            ("cargo", "test", "-q"),
+            WORKSPACE_ROOT.parent / "lql" / "clients" / "rust",
+            "standalone Rust LQL client",
+        ),
+        Check(
+            "lql",
+            "lql",
+            ("go", "test", "./..."),
+            WORKSPACE_ROOT / "clients" / "go",
+            "standalone Go LQL client",
+        ),
+        Check(
+            "lql",
+            "lql",
+            (sys.executable, "-m", "pytest", "-q"),
+            WORKSPACE_ROOT / "clients" / "python",
+            "standalone Python LQL client",
+        ),
+        Check(
+            "lql",
+            "lql",
+            ("bun", "test", "tests"),
+            WORKSPACE_ROOT / "clients" / "javascript",
+            "standalone JavaScript LQL client",
+        ),
     ],
 }
 
@@ -134,7 +526,17 @@ def _all_groups() -> list[str]:
     return sorted(groups)
 
 
-def _run_check(check: Check, verbose: bool, timeout: float | None = None) -> CheckResult:
+def _normalize_timeout_output(output: str | bytes | None) -> str:
+    if output is None:
+        return ""
+    if isinstance(output, bytes):
+        return output.decode(locale.getpreferredencoding(False), errors="replace")
+    return output
+
+
+def _run_check(
+    check: Check, verbose: bool, timeout: float | None = None
+) -> CheckResult:
     print(f"[{check.sdk}:{check.group}] {' '.join(check.command)}")
     print(f"  {check.description}")
     if timeout is None:
@@ -151,8 +553,8 @@ def _run_check(check: Check, verbose: bool, timeout: float | None = None) -> Che
     except subprocess.TimeoutExpired as exc:
         duration_s = time.perf_counter() - started
         reason = f"timed out after {timeout:g}s"
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
+        stdout = _normalize_timeout_output(exc.stdout)
+        stderr = _normalize_timeout_output(exc.stderr)
         print(f"  FAIL ({reason})")
         if not verbose:
             partial_output = stdout + stderr
@@ -206,7 +608,9 @@ def _run_check(check: Check, verbose: bool, timeout: float | None = None) -> Che
 
 def _is_collector_reachable() -> bool:
     """Check the configured Collector's public health endpoint."""
-    base_url = os.environ.get("LOZA_TEST_COLLECTOR_URL", "http://127.0.0.1:9308").rstrip("/")
+    base_url = os.environ.get(
+        "LOZA_TEST_COLLECTOR_URL", "http://127.0.0.1:9308"
+    ).rstrip("/")
     try:
         req = urllib.request.Request(base_url + "/health", method="GET")
         with urllib.request.urlopen(req, timeout=3):
@@ -262,7 +666,10 @@ def _selected_checks(sdk: str, group: str) -> list[Check]:
 
 def _print_matrix() -> None:
     groups = _all_groups()
-    header = "group".ljust(24) + "".join(sdk.rjust(MATRIX_COLUMN_WIDTH) for sdk in ("go", "python", "rust", "javascript", "lql"))
+    header = "group".ljust(24) + "".join(
+        sdk.rjust(MATRIX_COLUMN_WIDTH)
+        for sdk in ("go", "python", "rust", "javascript", "lql")
+    )
     print(header)
     print("-" * len(header))
     for group in groups:
@@ -296,19 +703,35 @@ def _print_json(results: list[CheckResult]) -> None:
     payload["summary"] = {
         "total": len(results),
         "passed": sum(1 for result in results if result.passed and not result.skipped),
-        "failed": sum(1 for result in results if not result.passed and not result.skipped),
+        "failed": sum(
+            1 for result in results if not result.passed and not result.skipped
+        ),
         "skipped": sum(1 for result in results if result.skipped),
     }
     print(json.dumps(payload, indent=2))
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run grouped LOZA SDK conformance checks.")
-    parser.add_argument("--sdk", choices=("all", "go", "python", "rust", "javascript", "lql"), default="all")
+    parser = argparse.ArgumentParser(
+        description="Run grouped LOZA SDK conformance checks."
+    )
+    parser.add_argument(
+        "--sdk",
+        choices=("all", "go", "python", "rust", "javascript", "lql"),
+        default="all",
+    )
     parser.add_argument("--group", choices=("all", *_all_groups()), default="all")
     parser.add_argument("--verbose", action="store_true")
-    parser.add_argument("--matrix", action="store_true", help="Print grouped conformance matrix and exit.")
-    parser.add_argument("--json", action="store_true", help="Print structured per-check results as JSON.")
+    parser.add_argument(
+        "--matrix",
+        action="store_true",
+        help="Print grouped conformance matrix and exit.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured per-check results as JSON.",
+    )
     args = parser.parse_args()
 
     if args.matrix:
@@ -352,7 +775,10 @@ def main() -> int:
             file=sys.stderr,
         )
         for result in skipped:
-            print(f"  - [{result.sdk}:{result.group}] {result.skip_reason}", file=sys.stderr)
+            print(
+                f"  - [{result.sdk}:{result.group}] {result.skip_reason}",
+                file=sys.stderr,
+            )
 
     # Skipped checks are not passes. A run only succeeds if at least one check
     # actually executed and every executed check passed; a fully skipped run
