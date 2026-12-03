@@ -48,12 +48,12 @@ type PipelineConfig struct {
 
 // Pipeline manages the async event emission queue.
 type Pipeline struct {
-	// enqueueMu is the shutdown gate. Enqueue holds a read lock for its whole
-	// check-then-reserve-then-send sequence; Shutdown takes the write lock before
-	// closing done. This guarantees that once done is closed no Enqueue is still
-	// in flight, so every accepted item is already in the queue before workers
-	// begin draining and waitForDrain observes pending == 0.
-	enqueueMu     sync.RWMutex
+	// enqueueMu protects shutdown admission registration. Enqueue registers
+	// before it can send; Shutdown closes done while holding the same mutex,
+	// preventing new registrations while allowing blocked sends to be canceled.
+	enqueueMu     sync.Mutex
+	enqueueWG     sync.WaitGroup
+	shuttingDown  bool
 	cfg           PipelineConfig
 	queue         chan PipelineItem
 	done          chan struct{}
@@ -103,12 +103,16 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 
 // Enqueue sends an item to the async queue per the backpressure policy.
 func (p *Pipeline) Enqueue(item PipelineItem) (bool, error) {
-	// Hold the read lock across the entire admission path so Shutdown cannot
-	// close done (and let workers exit) while this call is between its done
-	// check and its queue send. A writer waiting in Shutdown also blocks new
-	// readers, so no Enqueue can be admitted once shutdown has begun.
-	p.enqueueMu.RLock()
-	defer p.enqueueMu.RUnlock()
+	// Register admitted sends before releasing the shutdown gate. Shutdown can
+	// then close done to cancel blocked sends and wait for their cleanup.
+	p.enqueueMu.Lock()
+	if p.shuttingDown {
+		p.enqueueMu.Unlock()
+		return false, ErrPipelineClosed
+	}
+	p.enqueueWG.Add(1)
+	p.enqueueMu.Unlock()
+	defer p.enqueueWG.Done()
 
 	select {
 	case <-p.done:
@@ -325,12 +329,13 @@ func (p *Pipeline) Flush(ctx context.Context) error {
 // and closes sinks. Sinks are always closed, even when draining or waiting
 // fails, so a shutdown error never leaks them. All errors are aggregated.
 func (p *Pipeline) Shutdown(ctx context.Context) error {
-	// Wait for every in-flight Enqueue to publish its item before closing done.
-	// Once done is closed, workers are free to exit on an empty queue; admitting
-	// an Enqueue after that point could strand its item and leave it unflushed.
+	// Stop admitting sends, then cancel sends already registered below. Unlike
+	// waiting for Enqueue's send lock, this preserves the shutdown deadline.
 	p.enqueueMu.Lock()
+	p.shuttingDown = true
 	p.stopOnce.Do(func() { close(p.done) })
 	p.enqueueMu.Unlock()
+	p.enqueueWG.Wait()
 
 	var errs []error
 	if err := p.waitForDrain(ctx); err != nil {
@@ -394,6 +399,7 @@ func (p *Pipeline) worker() {
 
 		select {
 		case <-p.done:
+			p.enqueueWG.Wait()
 			for {
 				item, ok := p.tryNextQueuedItem(&carry)
 				if !ok {
@@ -418,6 +424,7 @@ func (p *Pipeline) nextItem(carry **PipelineItem) (PipelineItem, bool) {
 	case item, ok := <-p.queue:
 		return item, ok
 	case <-p.done:
+		p.enqueueWG.Wait()
 		return p.tryNextQueuedItem(carry)
 	}
 }
