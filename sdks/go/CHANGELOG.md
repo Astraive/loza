@@ -25,7 +25,7 @@ All notable changes to the LOZA Go SDK are documented in this file.
 - **Migration note:** `Params` gained a `LevelSet` field to distinguish omitted severity
   from `LevelDebug` (numeric zero). External unkeyed `Params` composite literals no
   longer compile; convert them to keyed literals. To explicitly set debug, use
-  `Params{Level: LevelDebug, LevelSet: true}` or `.WithLevel(LevelDebug)`. An unmarked
+  `Params{Level: LevelDebug, LevelSet: true}` or `Params{}.WithLevel(LevelDebug)`. An unmarked
   zero-valued `Params.Level` means severity was omitted and is normalized to `LevelInfo`.
 
 - Clarified emit idempotence after successful sync delivery, when no primary sinks are
