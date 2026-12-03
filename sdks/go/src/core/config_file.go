@@ -427,7 +427,6 @@ func parseInt(s string) (int, error) {
 
 var errIntegerOverflow = errors.New("integer overflow")
 
-
 // invalidConfigValue builds a descriptive error for a malformed config value,
 // including the key and offending value so typos are actionable to the user.
 func invalidConfigValue(key, value string) error {
