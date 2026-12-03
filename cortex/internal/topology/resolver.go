@@ -73,9 +73,15 @@ func sameLegacyAliasWindow(existing *models.ServiceAlias, from, to string, valid
 	return sameLegacyTimestampPrecision(*existing.ValidTo, *validTo)
 }
 
-// parseLegacyAliasID recovers the Unix-second components of the v1 ID. The
-// persisted TIMESTAMP fields retain the original fractional microseconds, which
-// can be combined with those seconds to reconstruct absolute validity bounds.
+// parseCanonicalUnixSecond accepts only the exact decimal representation emitted
+// by the v1 alias ID formatter.
+func parseCanonicalUnixSecond(raw string) (int64, bool) {
+	seconds, err := strconv.ParseInt(raw, 10, 64)
+	return seconds, err == nil && strconv.FormatInt(seconds, 10) == raw
+}
+
+// parseLegacyAliasID recovers v1 Unix-second components. Persisted timestamp
+// fractions complete the absolute bounds used for overlap checks.
 func parseLegacyAliasID(alias, canonical, id string) (int64, *int64, bool) {
 	prefix := fmt.Sprintf("%s->%s-", alias, canonical)
 	if !strings.HasPrefix(id, prefix) {
@@ -83,8 +89,8 @@ func parseLegacyAliasID(alias, canonical, id string) (int64, *int64, bool) {
 	}
 	suffix := strings.TrimPrefix(id, prefix)
 	if strings.HasSuffix(suffix, "-open") {
-		start, err := strconv.ParseInt(strings.TrimSuffix(suffix, "-open"), 10, 64)
-		return start, nil, err == nil
+		start, ok := parseCanonicalUnixSecond(strings.TrimSuffix(suffix, "-open"))
+		return start, nil, ok
 	}
 
 	var start, end int64
@@ -93,9 +99,9 @@ func parseLegacyAliasID(alias, canonical, id string) (int64, *int64, bool) {
 		if suffix[i] != '-' {
 			continue
 		}
-		parsedStart, startErr := strconv.ParseInt(suffix[:i], 10, 64)
-		parsedEnd, endErr := strconv.ParseInt(suffix[i+1:], 10, 64)
-		if startErr == nil && endErr == nil {
+		parsedStart, startOK := parseCanonicalUnixSecond(suffix[:i])
+		parsedEnd, endOK := parseCanonicalUnixSecond(suffix[i+1:])
+		if startOK && endOK {
 			start, end = parsedStart, parsedEnd
 			matches++
 		}
@@ -125,6 +131,11 @@ func aliasBoundsForOverlap(existing *models.ServiceAlias) (time.Time, *time.Time
 		return from, nil, true
 	}
 	to := time.Unix(*toSeconds, int64(existing.ValidTo.Nanosecond())).UTC()
+	if existing.ValidTo.Nanosecond() == 0 {
+		// A zero stored fraction may have rounded up from the prior second;
+		// widen conservatively because v1 IDs retain the pre-rounding Unix second.
+		to = to.Add(time.Second)
+	}
 	return from, &to, true
 }
 

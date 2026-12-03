@@ -525,6 +525,97 @@ func TestRegisterAliasRejectsOverlapWithLegacyOffsetWindow(t *testing.T) {
 		t.Fatalf("overlapping alias saved %d records", len(store.saved))
 	}
 }
+func TestParseLegacyAliasIDRequiresCanonicalUnixSeconds(t *testing.T) {
+	tests := []struct {
+		id   string
+		want bool
+	}{
+		{id: "svc-a->svc-b-123-456", want: true},
+		{id: "svc-a->svc-b-+123-456"},
+		{id: "svc-a->svc-b-00123-456"},
+		{id: "svc-a->svc-b-123-00456"},
+		{id: "svc-a->svc-b-+123-open"},
+	}
+	for _, tt := range tests {
+		_, _, got := parseLegacyAliasID("svc-a", "svc-b", tt.id)
+		if got != tt.want {
+			t.Errorf("parseLegacyAliasID(%q) valid = %v, want %v", tt.id, got, tt.want)
+		}
+	}
+}
+
+func TestRegisterAliasFailsClosedForNoncanonicalLegacyID(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.FixedZone("offset", 2*60*60))
+	validTo := validFrom.Add(time.Hour)
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-+%d-%d", validFrom.Unix(), validTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC),
+		ValidTo:   ptrTime(time.Date(2026, 1, 1, 11, 30, 0, 0, time.UTC)),
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-c", validFrom, &validTo); err == nil {
+		t.Fatal("registration succeeded with a noncanonical legacy ID")
+	}
+	if len(store.saved) != 0 {
+		t.Fatalf("registration with an unrecognized legacy ID saved %d aliases", len(store.saved))
+	}
+}
+
+func TestRegisterAliasRejectsOverlapWithLegacyRoundedEndRollover(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.FixedZone("offset", 2*60*60))
+	validTo := validFrom.Add(time.Hour - 100*time.Nanosecond)
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-%d-%d", validFrom.Unix(), validTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC),
+		ValidTo:   ptrTime(time.Date(2026, 1, 1, 11, 30, 0, 0, time.UTC)),
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+	overlapFrom := time.Date(2026, 1, 1, 9, 29, 59, 500_000_000, time.UTC)
+	overlapTo := time.Date(2026, 1, 1, 9, 30, 0, 500_000_000, time.UTC)
+
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-c", overlapFrom, &overlapTo); err == nil {
+		t.Fatal("overlap after rounded legacy end rollover was accepted")
+	}
+	if len(store.saved) != 0 {
+		t.Fatalf("overlapping alias saved %d records", len(store.saved))
+	}
+}
+
+func TestRegisterAliasPreservesHalfOpenLegacyEndpoint(t *testing.T) {
+	validFrom := time.Date(2026, 1, 1, 10, 30, 0, 0, time.FixedZone("offset", 2*60*60))
+	validTo := time.Date(2026, 1, 1, 11, 30, 0, 1_000, time.FixedZone("offset", 2*60*60))
+	legacy := &models.ServiceAlias{
+		ID:        fmt.Sprintf("svc-a->svc-b-%d-%d", validFrom.Unix(), validTo.Unix()),
+		Alias:     "svc-a",
+		Canonical: "svc-b",
+		ValidFrom: time.Date(2026, 1, 1, 10, 30, 0, 0, time.UTC),
+		ValidTo:   ptrTime(time.Date(2026, 1, 1, 11, 30, 0, 1_000, time.UTC)),
+	}
+	store := &fakeTopologyStore{
+		history: map[string][]*models.ServiceAlias{"svc-a": {legacy}},
+	}
+	resolver := NewResolver(store)
+	touchingFrom := time.Date(2026, 1, 1, 9, 30, 0, 1_000, time.UTC)
+	touchingTo := touchingFrom.Add(time.Hour)
+
+	if err := resolver.RegisterAlias(context.Background(), "svc-a", "svc-c", touchingFrom, &touchingTo); err != nil {
+		t.Fatalf("register alias touching legacy end: %v", err)
+	}
+	if len(store.saved) != 1 {
+		t.Fatalf("touching alias saved %d records, want 1", len(store.saved))
+	}
+}
 
 func TestAliasIDIncludesTimestampPrecision(t *testing.T) {
 	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 100_000_000, time.FixedZone("offset", 2*60*60))
