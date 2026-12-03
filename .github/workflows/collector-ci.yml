@@ -32,8 +32,6 @@ permissions:
   contents: read
 
 jobs:
-  fresh-clone-bootstrap:
-    name: Verify clean-clone protobuf bootstrap
   clean-clone-build:
     name: Fresh clone builds without codegen
     runs-on: ubuntu-latest
@@ -65,8 +63,8 @@ jobs:
         working-directory: cortex
         run: go build ./...
 
-  proto-sync:
-    name: Check proto files are in sync
+  fresh-clone-bootstrap:
+    name: Verify clean-clone protobuf bootstrap
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
