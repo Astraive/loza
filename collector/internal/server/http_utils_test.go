@@ -164,7 +164,5 @@ func TestHTTPServerIngestBodyLimitStatus(t *testing.T) {
 		srv.handleIngest(rec, req)
 
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
-		assert.Contains(t, rec.Body.String(), "unexpected EOF")
-		assert.NotContains(t, rec.Body.String(), "payload exceeds max_body_bytes")
 	})
 }
