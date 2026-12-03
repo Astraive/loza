@@ -497,7 +497,11 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 			if !tc.wantErr && sendErr != nil {
 				t.Fatalf("WriteBatch: %v", sendErr)
 			}
-			if err := got.Close(context.Background()); err != nil {
+			if err := got.Close(context.Background()); tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "502") {
+					t.Fatalf("Close: got %v, want retained retry status 502", err)
+				}
+			} else if err != nil {
 				t.Fatalf("Close: %v", err)
 			}
 
