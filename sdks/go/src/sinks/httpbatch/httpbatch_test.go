@@ -472,6 +472,10 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 		{name: "error status", statusCode: http.StatusBadGateway, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			batchSize := 1
+			if tc.wantErr {
+				batchSize = 2
+			}
 			body := &drainTrackingBody{reader: strings.NewReader("collector response payload")}
 			client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{
@@ -481,24 +485,28 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 				}, nil
 			})}
 			got, err := New(Config{
-				URL:           "http://collector.invalid/ingest",
-				BatchSize:     1,
-				FlushInterval: time.Hour,
-				Client:        client,
+				URL:       "http://collector.invalid/ingest",
+				BatchSize: batchSize,
+				Client:    client,
 			})
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
 
-			sendErr := got.(*sink).WriteBatch(context.Background(), [][]byte{[]byte("event\n")}, nil)
-			if tc.wantErr && sendErr == nil {
-				t.Fatal("error status did not return an error")
-			}
-			if !tc.wantErr && sendErr != nil {
-				t.Fatalf("WriteBatch: %v", sendErr)
-			}
-			if err := got.Close(context.Background()); err != nil {
-				t.Fatalf("Close: %v", err)
+			if tc.wantErr {
+				if err := got.(*sink).WriteEvent(context.Background(), []byte("event\n"), nil); err != nil {
+					t.Fatalf("WriteEvent: %v", err)
+				}
+				if err := got.Close(context.Background()); err == nil || !strings.Contains(err.Error(), "502") {
+					t.Fatalf("Close error = %v, want retried 502", err)
+				}
+			} else {
+				if err := got.(*sink).WriteBatch(context.Background(), [][]byte{[]byte("event\n")}, nil); err != nil {
+					t.Fatalf("WriteBatch: %v", err)
+				}
+				if err := got.Close(context.Background()); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
 			}
 
 			body.mu.Lock()
