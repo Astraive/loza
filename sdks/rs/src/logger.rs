@@ -478,6 +478,9 @@ impl Logger {
     }
 
     pub fn link_event(&self, ctx: &mut EventContext, linked_id: impl Into<String>) {
+        if ctx.ensure_mutable().is_err() {
+            return;
+        }
         let mut link = serde_json::Map::new();
         link.insert(
             "type".to_string(),

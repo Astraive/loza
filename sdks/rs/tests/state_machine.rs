@@ -94,6 +94,7 @@ fn handles_and_links_cannot_mutate_an_emitted_event() {
     timer.stop(&mut ctx, &[]);
     group.finish(&mut ctx, &[]);
     loza::LinkEvent(&mut ctx, "linked-event");
+    logger.link_event(&mut ctx, "logger-linked-event");
 
     assert_eq!(serde_json::to_value(&ctx).unwrap(), before);
     assert_eq!(ctx.lifecycle_state(), "emitted");
