@@ -128,6 +128,10 @@ mod tests {
 /// service and `config.route` as the matched route pattern (falling back to
 /// the request path). This is the capture path used by [`LozaService`].
 ///
+/// # Errors
+///
+/// Returns [`LozaError`] when the event cannot be finished or emitted.
+///
 /// [`LozaService`]: crate::middleware::tower::LozaService
 pub fn capture_request_with_config(
     logger: &Logger,
@@ -135,7 +139,7 @@ pub fn capture_request_with_config(
     method: &str,
     path: &str,
     status_code: u16,
-) -> Result<MiddlewareResult, serde_json::Error> {
+) -> Result<MiddlewareResult, LozaError> {
     let mut params = Params::new(format!("{method} {path}")).with_kind("http");
     params.method = Some(method.to_string());
     params.path = Some(path.to_string());
@@ -145,18 +149,9 @@ pub fn capture_request_with_config(
     }
     params.status_code = Some(status_code);
     let mut ctx = logger.start_event(params);
-    let _ = logger.finish(
-        &mut ctx,
-        if status_code >= 500 {
-            "error"
-        } else {
-            "success"
-        },
-    );
+    finish_request(logger, &mut ctx, status_code)?;
     let event_id = ctx.event_id.clone();
-    let encoded = logger
-        .emit(&ctx)
-        .map_err(|err| serde_json::Error::io(std::io::Error::other(err.to_string())))?;
+    let encoded = logger.emit(&ctx)?;
     Ok(MiddlewareResult { event_id, encoded })
 }
 
@@ -215,11 +210,40 @@ where
 
         let config = self.config.clone();
         let logger = self.logger.clone();
-        let fut = self.inner.call(req);
+        let fut = if config.recover_panics {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.inner.call(req))) {
+                Ok(fut) => Ok(fut),
+                Err(_) => Err(()),
+            }
+        } else {
+            Ok(self.inner.call(req))
+        };
 
         Box::pin(async move {
+            let result = match fut {
+                Err(()) => {
+                    emit_http_event(
+                        &logger,
+                        &config,
+                        HttpEvent {
+                            method: &method,
+                            path: &path,
+                            user_agent: &user_agent,
+                            status_code: 500,
+                            duration_ms: started.elapsed().as_millis() as u64,
+                            outcome: "error",
+                        },
+                    );
+                    return Ok(Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(RespBody::default())
+                        .expect("a 500 response with a default body is valid"));
+                }
+                Ok(fut) => fut,
+            };
+
             let result = if config.recover_panics {
-                match AssertUnwindSafe(fut).catch_unwind().await {
+                match AssertUnwindSafe(result).catch_unwind().await {
                     Ok(result) => result,
                     Err(_) => {
                         emit_http_event(
@@ -241,7 +265,7 @@ where
                     }
                 }
             } else {
-                fut.await
+                result.await
             };
 
             match result {
