@@ -34,17 +34,25 @@ func TestSampleRateLimitedRejectsInvalidRate(t *testing.T) {
 	}
 }
 
-// TestSampleRateLimitedValidRateStillWorks guards against over-restricting the
-// fix: a normal finite rate must still produce a working token bucket.
+// TestSampleRateLimitedValidRateStillWorks verifies a valid rate permits the
+// initial token, rejects an immediate extra event, and admits one after refill.
 func TestSampleRateLimitedValidRateStillWorks(t *testing.T) {
-	s := SampleRateLimited(2, time.Minute)
-	if !s.ShouldSample(nil) {
+	const window = time.Minute
+	limiter := SampleRateLimited(2, window).(*rateLimitedSampler)
+	if !limiter.ShouldSample(nil) {
 		t.Fatal("expected first event to be sampled")
 	}
-	if !s.ShouldSample(nil) {
-		t.Fatal("expected second event to be sampled")
+	if limiter.ShouldSample(nil) {
+		t.Fatal("expected second immediate event to be rate-limited")
 	}
-	if s.ShouldSample(nil) {
-		t.Fatal("expected third immediate event to be rate-limited")
+
+	limiter.mu.Lock()
+	limiter.last = time.Now().Add(-window / 2)
+	limiter.mu.Unlock()
+	if !limiter.ShouldSample(nil) {
+		t.Fatal("expected event to be sampled after one token refilled")
+	}
+	if limiter.ShouldSample(nil) {
+		t.Fatal("expected next immediate event to be rate-limited")
 	}
 }
