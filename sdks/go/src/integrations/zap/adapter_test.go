@@ -86,10 +86,36 @@ func TestAdapterCoreMirrorsLogsThroughZapLogger(t *testing.T) {
 func TestAdapterCoreWithPreservesMirroring(t *testing.T) {
 	logger, store, output := configureMirroringTest(t)
 
-	logger.With(zap.String("component", "test")).Info("with message")
+	logger.With(zap.String("component", "test")).
+		With(zap.String("chain", "api")).
+		Info("with message")
 
 	if output.Len() == 0 {
 		t.Fatal("wrapped core received no output")
+	}
+	if err := loza.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("loza events = %d, want 1", store.Len())
+	}
+	event := store.Events()[0]
+	if got, ok := event.Get("component"); !ok || got != "test" {
+		t.Fatalf("component = %v (present=%v), want test", got, ok)
+	}
+	if got, ok := event.Get("chain"); !ok || got != "api" {
+		t.Fatalf("chain = %v (present=%v), want api", got, ok)
+	}
+}
+
+func TestCoreWrappingAdapterIsIdempotent(t *testing.T) {
+	logger, store, output := configureMirroringTest(t)
+	nested := zap.New(Core(logger.Core()))
+
+	nested.Info("nested core message")
+
+	if got := bytes.Count(output.Bytes(), []byte("\n")); got != 1 {
+		t.Fatalf("wrapped core writes = %d, want 1", got)
 	}
 	if err := loza.Flush(context.Background()); err != nil {
 		t.Fatalf("Flush: %v", err)

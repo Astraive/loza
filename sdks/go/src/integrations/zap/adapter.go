@@ -20,12 +20,14 @@ import (
 // AdapterCore wraps a zapcore.Core and mirrors entries into loza.
 type AdapterCore struct {
 	zapcore.Core
-	fields []zapcore.Field
 }
 
 // Core wraps a base zap core with loza mirroring.
 func Core(base zapcore.Core) *AdapterCore {
-	return &AdapterCore{Core: base}
+	if adapter, ok := base.(*AdapterCore); ok {
+		return adapter
+	}
+	return &AdapterCore{Core: &mirrorCore{base: base}}
 }
 
 // Deprecated: use Core.
@@ -35,11 +37,49 @@ func NewCore(base zapcore.Core) *AdapterCore { return Core(base) }
 // mirroring into loza. Without this override the embedded core's With would
 // return a bare clone and drop the adapter.
 func (c *AdapterCore) With(fields []zapcore.Field) zapcore.Core {
+	base, ok := c.Core.(*mirrorCore)
+	if !ok {
+		base = &mirrorCore{base: c.Core}
+	}
+	return &AdapterCore{Core: base.With(fields)}
+}
+
+// mirrorCore keeps bound fields out of AdapterCore's public one-field shape.
+type mirrorCore struct {
+	base   zapcore.Core
+	fields []zapcore.Field
+}
+
+func (c *mirrorCore) Enabled(level zapcore.Level) bool {
+	return c.base.Enabled(level)
+}
+
+func (c *mirrorCore) With(fields []zapcore.Field) zapcore.Core {
 	snapshot := snapshotFields(fields)
 	fieldsWithBound := make([]zapcore.Field, 0, len(c.fields)+len(snapshot))
 	fieldsWithBound = append(fieldsWithBound, c.fields...)
 	fieldsWithBound = append(fieldsWithBound, snapshot...)
-	return &AdapterCore{Core: c.Core.With(fields), fields: fieldsWithBound}
+	return &mirrorCore{base: c.base.With(fields), fields: fieldsWithBound}
+}
+
+func (c *mirrorCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return c.base.Check(ent, ce)
+}
+
+func (c *mirrorCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	return c.base.Write(ent, fields)
+}
+
+func (c *mirrorCore) Sync() error {
+	return c.base.Sync()
+}
+
+// boundFields returns the fields retained by the private wrapper, if present.
+func (c *AdapterCore) boundFields() []zapcore.Field {
+	if base, ok := c.Core.(*mirrorCore); ok {
+		return base.fields
+	}
+	return nil
 }
 
 // orderedObjectEncoder records output key write order while delegating values
@@ -967,15 +1007,16 @@ func (c *AdapterCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcor
 
 // Write forwards to the wrapped core and emits to loza.
 func (c *AdapterCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	boundFields := c.boundFields()
 	var attrs []loza.Attr
 	switch {
-	case len(c.fields) == 0:
+	case len(boundFields) == 0:
 		attrs = fieldsToAttrs(fields)
 	case len(fields) == 0:
-		attrs = fieldsToAttrs(c.fields)
+		attrs = fieldsToAttrs(boundFields)
 	default:
-		allFields := make([]zapcore.Field, 0, len(c.fields)+len(fields))
-		allFields = append(allFields, c.fields...)
+		allFields := make([]zapcore.Field, 0, len(boundFields)+len(fields))
+		allFields = append(allFields, boundFields...)
 		allFields = append(allFields, fields...)
 		attrs = fieldsToAttrs(allFields)
 	}
