@@ -7,10 +7,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 ## [Unreleased]
 
 ### Fixed
+- JavaScript SDK: `withoutEvent` now reliably runs callbacks outside the active event context.
+- Documentation: correct the pipe separators in Collector and main-guide LQL examples.
+- Go CLI: incident flags following the positional ID are parsed and validated.
+
+
+- CLI: leading output formats are validated before command dispatch without consuming subcommand output-file paths.
+
+- Go request examples now call `Emit` after successful and failed completion and
+  preserve application errors when instrumentation completion or delivery fails.
+- Collector: serialize each DLQ/quarantine JSONL record through all partial-write retries.
+- Collector: rejected queue events no longer consume a half-open circuit-breaker trial.
+- OTLP JSON decoding now ignores unknown protobuf message fields as required for
+  forward-compatible receivers, while continuing to validate known fields.
+- Go SDK: `RunEvent` preserves both application and finish errors for unwrapping when both fail.
+
+- Rust benchmark aggregation now marks the SDK suite skipped until a real
+  Cargo benchmark harness is executed, instead of emitting fabricated passing
+  results.
+
+
+- CLI load generation now uses Collector acknowledgement counts, including
+  partial, invalid, and quarantined outcomes, when reporting accepted events
+  and throughput.
+
+- CLI: benchmark overflow validation now uses the same rounded, fractional-
+  duration event count that the runner sends.
 
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
   `Step` calls instead of `0`.
+- Go SDK: `NewClient` now returns errors when an existing user config file is malformed.
+
+- Cross-SDK equivalence checks now verify stored release, attrs, notice level,
+  and agent/ai kind fields instead of treating successful submission as proof
+  that the fields were preserved.
+
+- Go benchmark JSON parsers now read `ns/op`, `B/op`, and `allocs/op` from
+  their correct tokens and report malformed or empty benchmark output as a
+  failure instead of passing with no results.
+
+- `sinkHealth()` now consults the sink's optional `health()` method instead of always
+  reporting `healthy`; sinks whose health check resolves to `false` report `unhealthy`.
 
 ### Changed
 
@@ -19,11 +57,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
   explicit `statusCode int` between `err` and the trailing attrs, mirroring
   `FinishProcessError`. Update `FinishGroupError(h, err, attrs...)` to
   `FinishGroupError(h, err, statusCode, attrs...)`.
-- `sinkHealth()` now consults the sink's optional `health()` method instead of always
-  reporting `healthy`; sinks whose health check resolves to `false` report `unhealthy`.
-
-### Changed
-
 - Migration note: `sinkHealth()` (the `health()` helper in the JavaScript SDK) is now
   `async` and resolves to `{ name, status }` with `status` being `'healthy' | 'unhealthy'`.
   Callers must `await` the result (`await sinkHealth(sink)`) instead of reading the object

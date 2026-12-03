@@ -40,6 +40,14 @@ type stoppableIterator interface {
 	messageIterator
 	Stop()
 }
+type onceStoppableIterator struct {
+	stoppableIterator
+	once sync.Once
+}
+
+func (i *onceStoppableIterator) Stop() {
+	i.once.Do(i.stoppableIterator.Stop)
+}
 
 // sleepFunc waits for d or until ctx is done. It reports whether the wait
 // completed; false tells the caller to stop consuming.
@@ -63,20 +71,22 @@ type natsBus struct {
 	dlqCfg string
 	closed atomic.Bool
 	mu     sync.Mutex
-	// ctx is the bus lifecycle context. Subscription contexts derive from it so
-	// cancelling the bus stops every consumer through one cancel.
+	// ctx is the bus lifecycle context. It cancels each subscription while
+	// subscriptions still derive their values and deadlines from their callers.
 	ctx    context.Context
 	subs   []subscription
 	cancel context.CancelFunc
 }
 
 // subscription holds the shutdown hooks for one Subscribe call. cancel stops
-// the consumer's context (unblocking a pending iter.Next via NextContext) and
-// stop invalidates the message iterator.
+// the consumer context, stop invalidates the iterator, and stopBus releases
+// the hook connecting the subscription to the bus lifecycle.
 type subscription struct {
-	cancel context.CancelFunc
-	stop   func()
-	subs   []*jetstream.Consumer
+	cancel  context.CancelFunc
+	stop    func()
+	stopBus func() bool
+	done    chan struct{}
+	cleanup func()
 }
 
 // New creates a new NATS JetStream event bus.
@@ -183,10 +193,10 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 		durable = b.cfg.Durable
 	}
 
-	// Derive the consumer's lifetime context from the bus context so that
-	// Close stops every consumer, while the bus itself stays alive.
-	subCtx, cancel := context.WithCancel(b.ctx)
-
+	// A subscription ends when either its caller or the whole bus closes.
+	// Preserve the caller's values and deadline while also tying the
+	// subscription lifetime to the bus.
+	subCtx, cancel := context.WithCancel(ctx)
 	consumer, err := b.js.CreateOrUpdateConsumer(ctx, b.cfg.Stream, jetstream.ConsumerConfig{
 		Durable:       durable,
 		FilterSubject: subject,
@@ -204,20 +214,65 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 		cancel()
 		return fmt.Errorf("eventbus/nats: messages: %w", err)
 	}
-
+	stoppingIter := &onceStoppableIterator{stoppableIterator: iter}
+	done := make(chan struct{})
+	var cleanupOnce sync.Once
+	var watchesMu sync.Mutex
+	var stopCaller func() bool
+	var stopBus func() bool
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			watchesMu.Lock()
+			stopCallerWatch, stopBusWatch := stopCaller, stopBus
+			watchesMu.Unlock()
+			if stopCallerWatch != nil {
+				stopCallerWatch()
+			}
+			if stopBusWatch != nil {
+				stopBusWatch()
+			}
+			cancel()
+			stoppingIter.Stop()
+			b.removeSubscription(done)
+		})
+	}
 	b.mu.Lock()
 	if b.closed.Load() {
 		b.mu.Unlock()
 		cancel()
-		iter.Stop()
+		stoppingIter.Stop()
 		return eventbus.ErrBusClosed
 	}
-	b.subs = append(b.subs, subscription{cancel: cancel, stop: iter.Stop})
+	sub := subscription{cancel: cancel, stop: stoppingIter.Stop, done: done, cleanup: cleanup}
+	b.subs = append(b.subs, sub)
+	watchesMu.Lock()
+	stopCaller = context.AfterFunc(ctx, cleanup)
+	stopBus = context.AfterFunc(b.ctx, cleanup)
+	watchesMu.Unlock()
+	b.subs[len(b.subs)-1].stopBus = stopBus
 	b.mu.Unlock()
 
-	go b.consume(subCtx, iter, subject, handler)
+	go func() {
+		defer close(done)
+		defer b.removeSubscription(done)
+		defer cleanup()
+		b.consume(subCtx, stoppingIter, subject, handler)
+	}()
 
 	return nil
+}
+
+func (b *natsBus) removeSubscription(done chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.subs {
+		if b.subs[i].done != done {
+			continue
+		}
+		copy(b.subs[i:], b.subs[i+1:])
+		b.subs = b.subs[:len(b.subs)-1]
+		return
+	}
 }
 
 // consumeMessages drains iter and dispatches messages to handler. An error
@@ -284,6 +339,7 @@ func handleMessage(ctx context.Context, msg jetstream.Msg, subject string, handl
 // (the bus closed flag and context cancellation) into consumeMessages, using
 // the standard capped iterator backoff settings.
 func (b *natsBus) consume(ctx context.Context, iter stoppableIterator, subject string, handler eventbus.Handler) {
+	defer iter.Stop()
 	consumeMessages(ctx, &b.closed, iter, subject, handler, sleepWithContext,
 		iterErrorInitialBackoff, iterErrorMaxBackoff)
 }
@@ -293,13 +349,27 @@ func (b *natsBus) Close(_ context.Context) error {
 		return nil
 	}
 	b.mu.Lock()
-	for _, sub := range b.subs {
-		sub.cancel()
-		sub.stop()
-	}
+	subs := b.subs
 	b.subs = nil
 	b.mu.Unlock()
-	b.cancel()
+	for _, sub := range subs {
+		if sub.cleanup != nil {
+			sub.cleanup()
+			continue
+		}
+		if sub.stopBus != nil {
+			sub.stopBus()
+		}
+		if sub.cancel != nil {
+			sub.cancel()
+		}
+		if sub.stop != nil {
+			sub.stop()
+		}
+	}
+	if b.cancel != nil {
+		b.cancel()
+	}
 	if b.conn != nil {
 		b.conn.Close()
 	}

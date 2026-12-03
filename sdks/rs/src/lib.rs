@@ -972,6 +972,9 @@ pub fn CloneEvent(event: &EventContext) -> EventContext {
 }
 
 pub fn LinkEvent(event: &mut EventContext, linked_id: impl Into<String>) {
+    if event.ensure_mutable().is_err() {
+        return;
+    }
     let mut link = serde_json::Map::new();
     link.insert("type".to_string(), Value::String("event".to_string()));
     link.insert("target".to_string(), Value::String(linked_id.into()));

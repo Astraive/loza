@@ -617,7 +617,7 @@ func TestTailWebSocketBrowserContract(t *testing.T) {
 		filters:    make(chan TailFilters, 1),
 		subscriber: make(chan chan []byte, 1),
 		removed:    make(chan struct{}),
-		history:    [][]byte{[]byte(`{"event_id":"evt-1","timestamp":"2026-08-24T00:00:00Z","service":"checkout"}`)},
+		history:    [][]byte{[]byte(`{"event_id":"evt-1","timestamp":"2026-08-24T00:00:00Z","environment":"production","service":"checkout"}`)},
 	}
 	credential := "lz_sec_live_ksec1_testsecret"
 	handler := NewTailWebSocketHandler(HTTPConfig{
@@ -646,8 +646,16 @@ func TestTailWebSocketBrowserContract(t *testing.T) {
 	if got := conn.Subprotocol(); got != auth.WebSocketTailProtocol {
 		t.Fatalf("negotiated protocol = %q, want %q", got, auth.WebSocketTailProtocol)
 	}
-	if _, raw, err := conn.ReadMessage(); err != nil || string(raw) == "" {
-		t.Fatalf("read initial history: %q, %v", raw, err)
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("set initial history read deadline: %v", err)
+	}
+	_, raw, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read initial history: %v", err)
+	}
+	const expectedHistory = `{"event_id":"evt-1","timestamp":"2026-08-24T00:00:00Z","environment":"production","service":"checkout"}`
+	if got := string(raw); got != expectedHistory {
+		t.Fatalf("initial history = %s, want %s", got, expectedHistory)
 	}
 	filters := <-state.filters
 	if filters.Service != "checkout" {

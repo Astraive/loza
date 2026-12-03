@@ -45,21 +45,6 @@ function extractStatusCode(attrs: any[]): { code: number; extra: Record<string, 
   return { code, extra };
 }
 
-/** Collect Attr-shaped objects into entry attrs and an optional status code. */
-function collectAttrs(attrs: any[]): { extra: Record<string, any>; statusCode: number } {
-  const extra: Record<string, any> = {};
-  let statusCode = 0;
-  for (const a of attrs) {
-    if (a && a.key) {
-      if (a.key === 'status_code' && typeof a.value === 'number') {
-        statusCode = a.value;
-      } else {
-        extra[a.key] = a.value;
-      }
-    }
-  }
-  return { extra, statusCode };
-}
 
 /** Handle for a named process step with automatic duration tracking. */
 export class ProcessHandle {

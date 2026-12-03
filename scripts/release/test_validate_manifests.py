@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -104,16 +105,42 @@ class SemverValidationTests(unittest.TestCase):
 
     def test_semver_regex_accepts_prerelease_and_build(self) -> None:
         pattern = validate_manifests.SEMVER_RE
-        self.assertTrue(pattern.match("1.2.3"))
-        self.assertTrue(pattern.match("1.2.3-rc.1"))
-        self.assertTrue(pattern.match("1.2.3+build.5"))
-        self.assertTrue(pattern.match("1.2.3-rc.1+build.5"))
-        self.assertFalse(pattern.match("v1.2.3"))
-        self.assertFalse(pattern.match("01.2.3"))
+        self.assertTrue(pattern.fullmatch("1.2.3"))
+        self.assertTrue(pattern.fullmatch("1.2.3-rc.1"))
+        self.assertTrue(pattern.fullmatch("1.2.3+build.5"))
+        self.assertTrue(pattern.fullmatch("1.2.3-rc.1+build.5"))
+        self.assertFalse(pattern.fullmatch("v1.2.3"))
+        self.assertFalse(pattern.fullmatch("01.2.3"))
 
     def test_changed_components_parses_prerelease_and_build(self) -> None:
-        version = "1.2.3-rc.1+build.5"
+        version = "1.2.3-alpha.1+build.001"
         self.assertEqual(changed_components.parse_semver(version, "loza"), (1, 2, 3, version))
+
+    def test_rejects_invalid_identifiers(self) -> None:
+        invalid_versions = (
+            "1.2.3-01",
+            "1.2.3-alpha..1",
+            "1.2.3+build..x",
+        )
+        for version in invalid_versions:
+            with self.subTest(version=version):
+                self.assertIsNone(validate_manifests.SEMVER_RE.fullmatch(version))
+                with self.assertRaises(ValueError):
+                    changed_components.parse_semver(version, "loza")
+
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    manifest_path = write_release_manifest(Path(temporary_directory), version)
+                    errors = validate_manifests.validate_component("loza", manifest_path.as_posix())
+                self.assertTrue(
+                    any("version must be semantic version" in error for error in errors),
+                    errors,
+                )
+
+    def test_rejects_long_invalid_prerelease_quickly(self) -> None:
+        version = f"1.2.3-{'a' * 10_000}!"
+        started = time.perf_counter()
+        self.assertIsNone(validate_manifests.SEMVER_RE.fullmatch(version))
+        self.assertLess(time.perf_counter() - started, 0.5)
 
 
 class MalformedNativeMetadataTests(unittest.TestCase):
@@ -151,6 +178,29 @@ class MalformedNativeMetadataTests(unittest.TestCase):
         self.assert_parse_error_collected(
             "sdk-rs", "Cargo.toml", "[package\nname = 'loza'", "loza-rs.yaml"
         )
+
+    def test_non_mapping_native_metadata_is_collected(self) -> None:
+        cases = (
+            ("sdk-js", "package.json", "[]", "loza-js.yaml", "must contain a JSON object"),
+            ("sdk-py", "pyproject.toml", 'project = "unexpected"\n', "loza-py.yaml", "project must be a mapping"),
+            ("sdk-rs", "Cargo.toml", 'package = "unexpected"\n', "loza-rs.yaml", "package must be a mapping"),
+        )
+        for component, filename, content, manifest_name, expected_error in cases:
+            with self.subTest(component=component):
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    package_root = Path(temporary_directory)
+                    (package_root / filename).write_text(content, encoding="utf-8")
+                    manifest = {
+                        "version": "0.3.0",
+                        "paths": {"root": package_root.as_posix()},
+                    }
+                    errors = validate_manifests.validate_native_metadata(
+                        component, manifest, package_root / manifest_name
+                    )
+
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(filename, errors[0])
+                self.assertIn(expected_error, errors[0])
 
 
 if __name__ == "__main__":

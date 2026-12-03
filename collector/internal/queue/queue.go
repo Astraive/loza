@@ -77,9 +77,8 @@ type State struct {
 type Queue struct {
 	cfg    QueueConfig
 	events []Event
-	// queueBytes is the cumulative payload size of the buffered events in
-	// q.events. It is guarded by mu and kept in sync with q.events so that
-	// MaxSizeBytes backpressure can be enforced alongside MaxEvents.
+	// queueBytes accounts for buffered and in-flight accepted payloads. It is
+	// guarded by mu and enforces MaxSizeBytes until delivery or permanent drop.
 	queueBytes int64
 	// oldestEventAt is the enqueue time of the oldest buffered event; it
 	// drives the partial-batch flush deadline. Guarded by mu.
@@ -198,6 +197,7 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 	}
 
 	if q.cfg.MaxEvents > 0 && len(q.events) >= q.cfg.MaxEvents {
+		q.releaseHalfOpenTrial()
 		q.stateMu.Lock()
 		q.state.Backpressured++
 		q.stateMu.Unlock()
@@ -206,6 +206,7 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 
 	payloadBytes := int64(len(event.Payload))
 	if q.exceedsSizeLimit(payloadBytes) {
+		q.releaseHalfOpenTrial()
 		q.stateMu.Lock()
 		q.state.Backpressured++
 		q.stateMu.Unlock()
@@ -232,11 +233,13 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 }
 
 func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
+	if len(events) == 0 {
+		return []error{}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	errors := make([]error, len(events))
-
 	if q.closed {
 		for i := range events {
 			errors[i] = ErrQueueClosed
@@ -302,10 +305,21 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 	q.state.Enqueued += int64(enqueued)
 	q.state.InFlight += int64(enqueued)
 	q.stateMu.Unlock()
+	if enqueued == 0 {
+		q.releaseHalfOpenTrial()
+	}
 
 	q.notifyFlush()
 
 	return errors
+}
+
+// releaseHalfOpenTrial returns a half-open permit when an event was rejected
+// before it could be delivered to the sink.
+func (q *Queue) releaseHalfOpenTrial() {
+	q.circuitMu.Lock()
+	q.halfOpenTrial = false
+	q.circuitMu.Unlock()
 }
 
 func (q *Queue) flushLoop() {
@@ -425,12 +439,9 @@ func (q *Queue) doFlush() error {
 		return nil
 	}
 	q.events = deferred
-	// Only the ready events leave the queue; deferred events remain buffered,
-	// so subtract just the bytes of the events taken into this batch to keep
-	// queueBytes in sync with q.events for MaxSizeBytes backpressure.
-	for _, e := range events {
-		q.queueBytes -= int64(len(e.Payload))
-	}
+
+	// Detached events remain accounted for while delivery is in flight, so
+	// concurrent enqueues cannot consume capacity reserved for a possible retry.
 	if len(q.events) > 0 {
 		// Deferred events remain; restart their batch-timeout clock.
 		q.oldestEventAt = time.Now()
@@ -458,7 +469,7 @@ func (q *Queue) doFlush() error {
 		q.recordSuccess()
 	}
 
-	// Collect retry events under stateMu, then re-acquire q.mu to append.
+	// Collect retry events and release the in-flight/state bookkeeping.
 	var retryEvents []Event
 
 	q.inflightMu.Lock()
@@ -498,20 +509,26 @@ func (q *Queue) doFlush() error {
 	q.stateMu.Unlock()
 	q.inflightMu.Unlock()
 
-	// Re-queue retry events under q.mu (the lock that protects q.events),
-	// then arrange a wake-up for the earliest pending retry deadline instead
-	// of retrying immediately.
+	// Release bytes for delivered or permanently failed events, and requeue
+	// retry events without changing their existing reservation.
+	q.mu.Lock()
+	retryBytes := int64(0)
+	for _, e := range retryEvents {
+		retryBytes += int64(len(e.Payload))
+	}
+	for _, e := range events {
+		q.queueBytes -= int64(len(e.Payload))
+	}
+	q.queueBytes += retryBytes
 	if len(retryEvents) > 0 {
-		q.mu.Lock()
 		if len(q.events) == 0 {
 			q.oldestEventAt = time.Now()
 		}
 		q.events = append(q.events, retryEvents...)
-		for _, e := range retryEvents {
-			q.queueBytes += int64(len(e.Payload))
-		}
-		earliest := q.earliestRetry()
-		q.mu.Unlock()
+	}
+	earliest := q.earliestRetry()
+	q.mu.Unlock()
+	if len(retryEvents) > 0 {
 		if !earliest.IsZero() {
 			time.AfterFunc(time.Until(earliest), q.notifyFlush)
 		}
@@ -702,11 +719,23 @@ func (q *Queue) Close() error {
 		// Final flush of any remaining buffered events
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := q.doFlush(); err != nil {
-			q.closeErr = err
+		flushErr := q.doFlush()
+
+		q.mu.Lock()
+		pendingEvents, pendingBytes := len(q.events), q.queueBytes
+		q.mu.Unlock()
+		if pendingEvents > 0 {
+			if flushErr != nil {
+				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes): %w", pendingEvents, pendingBytes, flushErr)
+			} else {
+				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
+			}
 			return
 		}
-
+		if flushErr != nil {
+			q.closeErr = flushErr
+			return
+		}
 		q.closeErr = q.cfg.Sink.Close(ctx)
 	})
 	return q.closeErr

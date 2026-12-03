@@ -98,7 +98,7 @@ func (s *collectorState) deleteBySize(ctx context.Context, db *sql.DB) error {
 	// into int64. A nullable target leaves Int64 at zero in that case, which the
 	// limit check below treats as "under the limit".
 	var currentSize sql.NullInt64
-	err = db.QueryRowContext(ctx, "SELECT SUM(octet_length(raw)) FROM "+tableIdent).Scan(&currentSize)
+	err = db.QueryRowContext(ctx, "SELECT SUM(strlen(raw)) FROM "+tableIdent).Scan(&currentSize)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -111,11 +111,15 @@ func (s *collectorState) deleteBySize(ctx context.Context, db *sql.DB) error {
 	query := fmt.Sprintf(`
 		DELETE FROM %s
 		WHERE event_id IN (
-			SELECT event_id FROM %s
-			ORDER BY timestamp ASC
-			LIMIT (SELECT COUNT(*) FROM %s WHERE octet_length(raw) > 0 LIMIT CEIL($1 / (SELECT AVG(octet_length(raw)) FROM %s)))
+			SELECT event_id
+			FROM (
+				SELECT event_id,
+					SUM(strlen(raw)) OVER (ORDER BY timestamp ASC, event_id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative_size
+				FROM %s
+			)
+			WHERE cumulative_size - strlen(raw) < $1
 		)
-	`, tableIdent, tableIdent, tableIdent, tableIdent)
+	`, tableIdent, tableIdent)
 
 	result, err := db.ExecContext(ctx, query, excessSize)
 	if err != nil {

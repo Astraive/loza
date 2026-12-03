@@ -88,6 +88,10 @@ jobs:
         run: cargo install cargo-llvm-cov --version 0.6.16 --locked
 
       - name: Coverage
+        # Cargo 1.100's new build-dir layout moves test binaries where cargo-llvm-cov
+        # 0.6.16 cannot discover them. Opt out until the coverage tool supports it.
+        env:
+          __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
         # Set below the measured suite baseline so coverage remains enforced.
         run: >
           cargo llvm-cov --all-features --all-targets

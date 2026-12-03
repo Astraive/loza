@@ -76,17 +76,25 @@ class Middleware:
         except BaseException as exc:
             # asyncio.CancelledError (a BaseException since 3.8) must finish the
             # event with an error too, otherwise `finally` emits it incomplete.
-            if ctx is None:
-                # route_resolver raised before the event existed. Fall back to
-                # the raw path so the failure is still recorded and emitted.
-                ctx = self._event_context(scope, scope.get("path", ""))
-                FinishError(ctx, exc, Bool("panic", True))
-            else:
-                FinishError(ctx, exc)
+            try:
+                if ctx is None:
+                    # route_resolver raised before the event existed. Fall back to
+                    # the raw path so the failure is still recorded and emitted.
+                    ctx = self._event_context(scope, scope.get("path", ""))
+                    FinishError(ctx, exc, Bool("panic", True))
+                else:
+                    FinishError(ctx, exc)
+            except BaseException:
+                # Error-event construction is best-effort; preserve the request error.
+                pass
             raise
         finally:
             if ctx is not None:
-                Emit(ctx)
+                try:
+                    Emit(ctx)
+                except BaseException:
+                    # Telemetry failure must not replace an in-flight request error.
+                    pass
 
 
 def _header(scope: dict[str, Any], wanted: bytes) -> str:

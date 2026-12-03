@@ -11,6 +11,10 @@ Central benchmark orchestration for the LOZA monorepo. All benchmark results are
 ./bench/run-cortex.sh                 # Run cortex PCE benchmarks only
 ```
 
+## Exit Status
+
+`run-sdk.sh` and `run-collector.sh` return nonzero if any requested benchmark child fails. Missing SDK runtimes remain skipped, and the collector's optional `BenchmarkLoad` remains a `SKIP` when the benchmark is absent.
+
 ## Benchmark Suites
 
 | Suite | Component | Language | What is Measured | Target |
@@ -23,6 +27,10 @@ Central benchmark orchestration for the LOZA monorepo. All benchmark results are
 | Projection | collector | Go | JSON decode + path extraction | <1us/op |
 | Load Test | collector | Go | Sustained throughput (5000 events/5s) | >500 events/sec |
 | Cortex PCE | cortex (via sdks/py) | Python | Cold start, throughput, reconstruction latency | p95 <2s |
+
+The aggregate runner reports the Rust SDK benchmark suite as skipped until a
+real Cargo benchmark harness is available; it does not emit placeholder
+results.
 
 ## JSON Output Format
 

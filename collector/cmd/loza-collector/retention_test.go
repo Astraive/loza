@@ -1,11 +1,11 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"context"
 	"strings"
 	"testing"
 
@@ -41,7 +41,7 @@ func newRetentionTestDB(t *testing.T) *sql.DB {
 	if _, err := db.Exec(`CREATE TABLE events (
 		event_id VARCHAR,
 		timestamp TIMESTAMP,
-		raw BLOB
+		raw TEXT
 	)`); err != nil {
 		t.Fatalf("create test table: %v", err)
 	}
@@ -59,8 +59,8 @@ func TestExecuteRetentionPropagatesDeleteErrors(t *testing.T) {
 	}{
 		{
 			name:   "age delete failure is returned",
-			schema: `CREATE TABLE events (event_id VARCHAR, raw BLOB)`,
-			seed:   `INSERT INTO events (event_id, raw) VALUES ('evt1', '{}'::BLOB)`,
+			schema: `CREATE TABLE events (event_id VARCHAR, raw TEXT)`,
+			seed:   `INSERT INTO events (event_id, raw) VALUES ('evt1', '{}')`,
 			cfg: collectorConfig{
 				duckDBTable: "events", retentionDays: 1, retentionMaxSize: 1000000,
 			},
@@ -89,8 +89,8 @@ func TestExecuteRetentionPropagatesDeleteErrors(t *testing.T) {
 		},
 		{
 			name:   "successful retention returns nil",
-			schema: `CREATE TABLE events (event_id VARCHAR, timestamp VARCHAR, raw BLOB)`,
-			seed:   `INSERT INTO events (event_id, timestamp, raw) VALUES ('old', '2020-01-01T00:00:00Z', '{}'::BLOB), ('new', '2099-01-01T00:00:00Z', '{}'::BLOB)`,
+			schema: `CREATE TABLE events (event_id VARCHAR, timestamp VARCHAR, raw TEXT)`,
+			seed:   `INSERT INTO events (event_id, timestamp, raw) VALUES ('old', '2020-01-01T00:00:00Z', '{}'), ('new', '2099-01-01T00:00:00Z', '{}')`,
 			cfg: collectorConfig{
 				duckDBTable: "events", retentionDays: 1, retentionMaxSize: 1000000,
 			},
@@ -151,6 +151,23 @@ func TestHandleRetentionApplyReportsDeleteFailure(t *testing.T) {
 	}
 }
 
+// TestDeleteBySizeEmptyProductionSchema covers the startup-created TEXT raw column.
+func TestDeleteBySizeEmptyProductionSchema(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open test database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	cfg := testCollectorConfig()
+	if err := ensureSchema(db, cfg); err != nil {
+		t.Fatalf("ensure production schema: %v", err)
+	}
+	state := &collectorState{cfg: cfg}
+	if err := state.deleteBySize(context.Background(), db); err != nil {
+		t.Fatalf("deleteBySize on production empty table: %v", err)
+	}
+}
+
 // TestDeleteBySizeEmptyTable reproduces the empty-table case: SUM over an
 // empty table returns NULL, which must not be reported as a scan error.
 func TestDeleteBySizeEmptyTable(t *testing.T) {
@@ -176,45 +193,82 @@ func TestDeleteBySizeEmptyTable(t *testing.T) {
 	}
 }
 
-// TestDeleteBySizeOverLimit ensures the nullable-SUM fix still performs a
-// deletion (without error) when the stored size exceeds the configured limit.
+// TestDeleteBySizeOverLimit removes only enough oldest rows to reach the byte budget.
 func TestDeleteBySizeOverLimit(t *testing.T) {
-	db := newRetentionTestDB(t)
-	rows := []struct {
-		eventID   string
-		timestamp string
-	}{
-		{"evt-old", "2024-01-01 00:00:00"},
-		{"evt-middle", "2024-01-02 00:00:00"},
-		{"evt-new", "2024-01-03 00:00:00"},
-	}
-	payload := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
-	for _, row := range rows {
-		if _, err := db.Exec(
-			`INSERT INTO events (event_id, timestamp, raw) VALUES (?, CAST(? AS TIMESTAMP), ?)`,
-			row.eventID, row.timestamp, payload,
-		); err != nil {
-			t.Fatalf("insert test data: %v", err)
-		}
-	}
+	db := openRetentionTestDB(t, `CREATE TABLE events (event_id VARCHAR, timestamp TIMESTAMP, raw TEXT)`,
+		`INSERT INTO events VALUES
+			('evt-old', TIMESTAMP '2024-01-01 00:00:00', 'ab'),
+			('evt-middle', TIMESTAMP '2024-01-02 00:00:00', 'cd'),
+			('evt-new', TIMESTAMP '2024-01-03 00:00:00', 'ef')`)
 
 	state := &collectorState{
 		cfg: collectorConfig{
 			duckDBTable:      "events",
-			retentionMaxSize: 150,
+			retentionMaxSize: 4,
 		},
-		queryDB: db,
 	}
 
 	if err := state.deleteBySize(context.Background(), db); err != nil {
 		t.Fatalf("deleteBySize over limit returned error: %v", err)
 	}
 
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&count); err != nil {
-		t.Fatalf("count rows: %v", err)
+	var remaining []string
+	rows, err := db.Query(`SELECT event_id FROM events ORDER BY timestamp`)
+	if err != nil {
+		t.Fatalf("query remaining rows: %v", err)
 	}
-	if count >= 3 {
-		t.Fatalf("expected at least one row to be deleted over the limit, got %d rows remaining", count)
+	defer rows.Close()
+	for rows.Next() {
+		var eventID string
+		if err := rows.Scan(&eventID); err != nil {
+			t.Fatalf("scan remaining row: %v", err)
+		}
+		remaining = append(remaining, eventID)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate remaining rows: %v", err)
+	}
+	if len(remaining) != 2 || remaining[0] != "evt-middle" || remaining[1] != "evt-new" {
+		t.Fatalf("remaining rows = %v, want [evt-middle evt-new]", remaining)
+	}
+}
+
+// TestDeleteBySizeUsesMinimalOldestPrefixForUnevenPayloads keeps the two newer
+// rows when the oldest row alone removes more than the excess byte count.
+func TestDeleteBySizeUsesMinimalOldestPrefixForUnevenPayloads(t *testing.T) {
+	db := openRetentionTestDB(t, `CREATE TABLE events (event_id VARCHAR, timestamp TIMESTAMP, raw TEXT)`,
+		`INSERT INTO events VALUES
+			('evt-old', TIMESTAMP '2024-01-01 00:00:00', '0123456789'),
+			('evt-middle', TIMESTAMP '2024-01-02 00:00:00', 'ab'),
+			('evt-new', TIMESTAMP '2024-01-03 00:00:00', 'cd')`)
+
+	state := &collectorState{
+		cfg: collectorConfig{
+			duckDBTable:      "events",
+			retentionMaxSize: 12,
+		},
+	}
+	if err := state.deleteBySize(context.Background(), db); err != nil {
+		t.Fatalf("deleteBySize over limit returned error: %v", err)
+	}
+
+	var remaining []string
+	rows, err := db.Query(`SELECT event_id FROM events ORDER BY timestamp`)
+	if err != nil {
+		t.Fatalf("query remaining rows: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var eventID string
+		if err := rows.Scan(&eventID); err != nil {
+			t.Fatalf("scan remaining row: %v", err)
+		}
+		remaining = append(remaining, eventID)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate remaining rows: %v", err)
+	}
+	if len(remaining) != 2 || remaining[0] != "evt-middle" || remaining[1] != "evt-new" {
+		t.Fatalf("remaining rows = %v, want [evt-middle evt-new]", remaining)
 	}
 }

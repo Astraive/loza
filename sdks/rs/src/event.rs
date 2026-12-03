@@ -538,13 +538,13 @@ impl EventContext {
         }
         self.mark_active_if_created();
         if let Some(child) = key.strip_prefix("user.") {
-            remove_nested(&mut self.user, child);
+            remove_dotted_or_flat(&mut self.user, child);
         } else if let Some(child) = key.strip_prefix("tenant.") {
-            remove_nested(&mut self.tenant, child);
+            remove_dotted_or_flat(&mut self.tenant, child);
         } else if let Some(child) = key.strip_prefix("http.") {
-            remove_nested(&mut self.http, child);
+            remove_dotted_or_flat(&mut self.http, child);
         } else if let Some(child) = key.strip_prefix("resource.") {
-            remove_nested(&mut self.resource, child);
+            remove_dotted_or_flat(&mut self.resource, child);
         } else {
             remove_nested(&mut self.attrs, key);
         }
@@ -850,6 +850,11 @@ fn remove_nested(target: &mut Map<String, Value>, key: &str) {
         current = child;
     }
 }
+fn remove_dotted_or_flat(target: &mut Map<String, Value>, key: &str) {
+    if target.remove(key).is_none() {
+        remove_nested(target, key);
+    }
+}
 
 fn default_lifecycle() -> Arc<Mutex<LifecycleState>> {
     Arc::new(Mutex::new(LifecycleState {
@@ -914,6 +919,9 @@ pub struct ProcessHandle {
 impl ProcessHandle {
     /// Finish the process with optional attrs.
     pub fn finish(self, event: &mut EventContext, attrs: &[Attr]) {
+        if event.ensure_mutable().is_err() {
+            return;
+        }
         let ended_ms = now_unix_ms().saturating_sub(event.started_unix_ms) as u64;
         let mut entry = Map::new();
         entry.insert("step".to_string(), Value::Number(self.step.into()));
@@ -959,6 +967,9 @@ pub struct TimerHandle {
 impl TimerHandle {
     /// Stop the timer with optional attrs.
     pub fn stop(self, event: &mut EventContext, attrs: &[Attr]) {
+        if event.ensure_mutable().is_err() {
+            return;
+        }
         let duration_ms = self.started_at_instant.elapsed().as_millis() as u64;
         let mut entry = Map::new();
         entry.insert("name".to_string(), Value::String(self.name));
@@ -989,6 +1000,9 @@ pub struct GroupHandle {
 impl GroupHandle {
     /// Finish the group with optional attrs.
     pub fn finish(self, event: &mut EventContext, attrs: &[Attr]) {
+        if event.ensure_mutable().is_err() {
+            return;
+        }
         let ended_ms = now_unix_ms().saturating_sub(event.started_unix_ms) as u64;
         let mut entry = Map::new();
         entry.insert("name".to_string(), Value::String(self.name));

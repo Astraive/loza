@@ -12,6 +12,129 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
+type subscribeTestJetStream struct {
+	jetstream.JetStream
+	consumer jetstream.Consumer
+}
+
+func (j subscribeTestJetStream) CreateOrUpdateConsumer(context.Context, string, jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	return j.consumer, nil
+}
+
+type subscribeTestConsumer struct {
+	jetstream.Consumer
+	iter stoppableIterator
+}
+
+func (c subscribeTestConsumer) Messages(...jetstream.PullMessagesOpt) (jetstream.MessagesContext, error) {
+	return c.iter.(jetstream.MessagesContext), nil
+}
+
+type subscribeTestIterator struct {
+	jetstream.MessagesContext
+	message   jetstream.Msg
+	delivered chan struct{}
+	stopped   chan struct{}
+	once      sync.Once
+}
+
+func (i *subscribeTestIterator) Next(...jetstream.NextOpt) (jetstream.Msg, error) {
+	var msg jetstream.Msg
+	i.once.Do(func() {
+		msg = i.message
+		close(i.delivered)
+	})
+	if msg != nil {
+		return msg, nil
+	}
+	return nil, jetstream.ErrMsgIteratorClosed
+}
+
+func (i *subscribeTestIterator) Stop() {
+	select {
+	case <-i.stopped:
+	default:
+		close(i.stopped)
+	}
+}
+
+type subscribeTestMessage struct{ jetstream.Msg }
+
+func (subscribeTestMessage) Data() []byte { return []byte(`{"id":"test"}`) }
+func (subscribeTestMessage) Ack() error   { return nil }
+func (subscribeTestMessage) Nak() error   { return nil }
+
+// TestSubscribeCallerCancelCancelsHandlerContext exercises Subscribe's actual
+// consumer wiring and verifies caller cancellation reaches the handler.
+func TestSubscribeCallerCancelCancelsHandlerContext(t *testing.T) {
+	callerCtx, callerCancel := context.WithCancel(context.Background())
+	defer callerCancel()
+	iter := &subscribeTestIterator{
+		message:   subscribeTestMessage{},
+		delivered: make(chan struct{}),
+		stopped:   make(chan struct{}),
+	}
+	busCtx, busCancel := context.WithCancel(context.Background())
+	bus := &natsBus{
+		ctx:    busCtx,
+		cancel: busCancel,
+		js: subscribeTestJetStream{
+			consumer: subscribeTestConsumer{iter: iter},
+		},
+	}
+	defer bus.Close(context.Background())
+	handlerCtx := make(chan context.Context, 1)
+	if err := bus.Subscribe(callerCtx, "test.subject", "", func(ctx context.Context, _ eventbus.Message) error {
+		handlerCtx <- ctx
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	select {
+	case <-iter.delivered:
+	case <-time.After(time.Second):
+		t.Fatal("Subscribe did not dispatch the fake message")
+	}
+	var got context.Context
+	select {
+	case got = <-handlerCtx:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not called")
+	}
+	bus.mu.Lock()
+	if len(bus.subs) != 1 {
+		bus.mu.Unlock()
+		t.Fatalf("active subscriptions = %d, want 1", len(bus.subs))
+	}
+	done := bus.subs[0].done
+	bus.mu.Unlock()
+	callerCancel()
+	select {
+	case <-got.Done():
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not cancel handler context")
+	}
+	select {
+	case <-iter.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not stop the JetStream iterator")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscription did not exit after caller cancellation")
+	}
+	bus.mu.Lock()
+	remaining := len(bus.subs)
+	bus.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("cancelled subscription remains registered: %d", remaining)
+	}
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 // Tests require a running NATS server. Use build tag for CI.
 // go test -tags=integration ./internal/eventbus/nats/...
 
@@ -288,38 +411,56 @@ func TestCloseCancelsAndStopsSubscriptions(t *testing.T) {
 	}
 }
 
-// TestCloseCancelsBusContextUsedBySubscriptions guards MASS-0183: busCtx was
-// discarded with "_ = busCtx" and Close cancelled a context no consumer used.
-// The bus context must be the parent of subscription contexts so that Close
-// actually stops consumers through it.
-func TestCloseCancelsBusContextUsedBySubscriptions(t *testing.T) {
+// TestSubscribeCloseCancelsHandlerContext verifies bus shutdown reaches the
+// handler context created by the production Subscribe path.
+func TestSubscribeCloseCancelsHandlerContext(t *testing.T) {
 	busCtx, busCancel := context.WithCancel(context.Background())
-	subCtx, subCancel := context.WithCancel(busCtx)
-	defer subCancel()
-
-	stopCalled := make(chan struct{})
+	iter := &subscribeTestIterator{
+		message:   subscribeTestMessage{},
+		delivered: make(chan struct{}),
+		stopped:   make(chan struct{}),
+	}
 	bus := &natsBus{
 		ctx:    busCtx,
 		cancel: busCancel,
-		subs: []subscription{
-			{cancel: subCancel, stop: func() { close(stopCalled) }},
+		js: subscribeTestJetStream{
+			consumer: subscribeTestConsumer{iter: iter},
 		},
 	}
-
+	defer bus.Close(context.Background())
+	handlerCtx := make(chan context.Context, 1)
+	if err := bus.Subscribe(context.Background(), "test.subject", "", func(ctx context.Context, _ eventbus.Message) error {
+		handlerCtx <- ctx
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	select {
+	case <-iter.delivered:
+	case <-time.After(time.Second):
+		t.Fatal("Subscribe did not dispatch the fake message")
+	}
+	var got context.Context
+	select {
+	case got = <-handlerCtx:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not called")
+	}
 	if err := bus.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-
+	select {
+	case <-got.Done():
+	case <-time.After(time.Second):
+		t.Fatal("bus Close did not cancel handler context")
+	}
 	if !errors.Is(busCtx.Err(), context.Canceled) {
 		t.Fatalf("bus context not cancelled by Close: %v", busCtx.Err())
 	}
-	if !errors.Is(subCtx.Err(), context.Canceled) {
-		t.Fatalf("subscription context derived from bus context not cancelled: %v", subCtx.Err())
-	}
 	select {
-	case <-stopCalled:
+	case <-iter.stopped:
 	case <-time.After(time.Second):
-		t.Fatal("subscription stop hook was not called by Close")
+		t.Fatal("Close did not stop the iterator")
 	}
 }
 
@@ -366,5 +507,97 @@ func TestPublishDLQNonNilReason(t *testing.T) {
 	}
 	if env.Headers["dlq_time"] == "" {
 		t.Fatal("PublishDLQ() did not set dlq_time")
+	}
+}
+
+type contextTestJetStream struct {
+	jetstream.JetStream
+	consumer jetstream.Consumer
+}
+
+func (j contextTestJetStream) CreateOrUpdateConsumer(context.Context, string, jetstream.ConsumerConfig) (jetstream.Consumer, error) {
+	return j.consumer, nil
+}
+
+type contextTestConsumer struct {
+	jetstream.Consumer
+	iter jetstream.MessagesContext
+}
+
+func (c contextTestConsumer) Messages(...jetstream.PullMessagesOpt) (jetstream.MessagesContext, error) {
+	return c.iter, nil
+}
+
+type contextTestIterator struct {
+	jetstream.MessagesContext
+	first     jetstream.Msg
+	stopped   chan struct{}
+	stopCalls atomic.Int32
+	stopOnce  sync.Once
+}
+
+func (i *contextTestIterator) Next(...jetstream.NextOpt) (jetstream.Msg, error) {
+	if i.first != nil {
+		msg := i.first
+		i.first = nil
+		return msg, nil
+	}
+	<-i.stopped
+	return nil, jetstream.ErrMsgIteratorClosed
+}
+
+func (i *contextTestIterator) Stop() {
+	i.stopCalls.Add(1)
+	i.stopOnce.Do(func() { close(i.stopped) })
+}
+
+func TestSubscribeCallerContextCancelsHandler(t *testing.T) {
+	busCtx, busCancel := context.WithCancel(context.Background())
+	iter := &contextTestIterator{first: ackTestMsg(t, "context-event"), stopped: make(chan struct{})}
+	b := &natsBus{ctx: busCtx, cancel: busCancel, js: contextTestJetStream{consumer: contextTestConsumer{iter: iter}}}
+	defer b.Close(context.Background())
+
+	callerCtx, callerCancel := context.WithCancel(context.Background())
+	defer callerCancel()
+	handled := make(chan context.Context, 1)
+	if err := b.Subscribe(callerCtx, "events", "worker", func(ctx context.Context, msg eventbus.Message) error {
+		handled <- ctx
+		return msg.Ack(ctx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	done := b.subs[0].done
+	b.mu.Unlock()
+
+	var handlerCtx context.Context
+	select {
+	case handlerCtx = <-handled:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not called")
+	}
+	callerCancel()
+	select {
+	case <-handlerCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatalf("caller cancellation did not reach handler context: %v", handlerCtx.Err())
+	}
+	select {
+	case <-iter.stopped:
+	case <-time.After(time.Second):
+		t.Fatal("caller cancellation did not stop the iterator")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("subscription did not finish after caller cancellation")
+	}
+	if got := iter.stopCalls.Load(); got != 1 {
+		t.Fatalf("iterator Stop called %d times, want exactly once", got)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.subs) != 0 {
+		t.Fatalf("caller cancellation left %d subscriptions registered", len(b.subs))
 	}
 }

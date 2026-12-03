@@ -17,10 +17,19 @@ func IncidentCommand(ctx context.Context, cfg config.Config, args []string) erro
 	mode := fs.String("mode", "fast", "reconstruction mode: fast or deep")
 	depth := fs.Int("depth", 3, "graph depth")
 	format := fs.String("format", "", "output format: json or text")
+	if len(args) > 0 && args[0] != "" && args[0][0] != '-' {
+		// Go's flag parser stops at the first positional argument. Move an
+		// ID-first invocation's ID after its flags so documented ordering is
+		// parsed exactly like the legacy flags-first form.
+		ordered := make([]string, 0, len(args))
+		ordered = append(ordered, args[1:]...)
+		ordered = append(ordered, args[0])
+		args = ordered
+	}
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() == 0 {
+	if fs.NArg() != 1 {
 		return fmt.Errorf("usage: loza incident <id> [--mode fast|deep] [--depth N]")
 	}
 	incidentID := fs.Arg(0)

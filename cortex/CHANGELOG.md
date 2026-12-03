@@ -3,9 +3,26 @@
 ## [Unreleased]
 
 ### Fixed
+- Rust matcher configuration now reports the backend unavailable so server
+  startup uses its existing Go fallback instead of selecting an unusable stub.
+- DuckDB remediation statistics round fractional average resolution times to the nearest second.
+- Correlation synthesis now applies the minimum qualifying anomalous event-pair
+  count per service pair before persisting co-occurrence edges.
+- Go signature matching now honors the configured minimum similarity threshold, including storage fallback results.
+- DuckDB signature similarity fallback now ranks matches before applying the requested limit.
+- GraphQL ingestion now parses required RFC3339 timestamps into typed events for
+  single and batch mutations.
+- Correlation anomaly detection now reads the typed event level and retains the
+  legacy raw-level fallback.
+- Topology alias lookup failures now stop event processing unless the alias is genuinely missing.
+- Signature lookup failures are returned before feedback is recorded, allowing safe retries; genuinely missing signatures still skip the update.
 - Environment override parse errors are no longer silently swallowed. `CORTEX_*`
   numeric, duration, and boolean overrides must be well-formed or configuration
   loading fails at startup with an error naming the offending variable.
+- Graph adjacency caches now refresh after successful graph writes made through
+  the shared graph store, including correlation analysis and event processing.
+- Rust matcher `with_k` now preserves the configured similarity threshold and
+  metric instead of resetting them to defaults.
 
 ### Changed
 - Migration note: `config.Default()` now returns `(*Config, error)` so invalid

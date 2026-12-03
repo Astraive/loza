@@ -136,13 +136,13 @@ func TestExtractGlobalFlagsOutputForms(t *testing.T) {
 			wantArgs: []string{"query"},
 		},
 		{
-			name:     "equals form with an arbitrary value",
-			args:     []string{"--output=anything"},
-			wantFmt:  "anything",
+			name:     "equals form with table",
+			args:     []string{"--output=table"},
+			wantFmt:  "table",
 			wantArgs: nil,
 		},
 		{
-			name:     "space form accepts any value",
+			name:     "space form with yaml",
 			args:     []string{"--output", "yaml", "config"},
 			wantFmt:  "yaml",
 			wantArgs: []string{"config"},
@@ -189,7 +189,7 @@ func TestExtractGlobalFlagsOutputForms(t *testing.T) {
 // default case and become the first positional argument, yielding
 // "unknown command: --output=yaml". It must now be consumed as a global flag.
 func TestRunEqualsOutputIsNotPositional(t *testing.T) {
-	for _, value := range []string{"yaml", "csv", "anything"} {
+	for _, value := range []string{"yaml", "csv", "table"} {
 		flag := "--output=" + value
 		if err := Run([]string{flag, "version"}); err != nil {
 			t.Errorf("Run([%q, \"version\"]) = %v, want nil", flag, err)
@@ -290,6 +290,18 @@ func TestParseGlobalFlagsValid(t *testing.T) {
 			wantOutputFormat: "csv",
 		},
 		{
+			name:             "yaml global format",
+			args:             []string{"--output=yaml", "version"},
+			wantArgs:         []string{"version"},
+			wantOutputFormat: "yaml",
+		},
+		{
+			name:             "subcommand equals output path is preserved",
+			args:             []string{"emit", "sample", "--output=/tmp/x.json"},
+			wantArgs:         []string{"emit", "sample", "--output=/tmp/x.json"},
+			wantOutputFormat: "text",
+		},
+		{
 			name:             "no output flag defaults to text",
 			args:             []string{"status"},
 			wantArgs:         []string{"status"},
@@ -340,6 +352,9 @@ func TestParseGlobalFlagsRejectsInvalidFormat(t *testing.T) {
 	for _, args := range [][]string{
 		{"status", "--output", "bogus"},
 		{"status", "--output=bogus"},
+		{"--output", "status"},
+		{"--output=unsupported", "version"},
+		{"--output=", "version"},
 	} {
 		_, _, _, err := parseGlobalFlags(args)
 		if err == nil {

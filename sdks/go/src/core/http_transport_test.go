@@ -697,6 +697,56 @@ func TestHTTPTransport_RetryableError_StillRetries(t *testing.T) {
 	}
 }
 
+func TestHTTPTransport_TimeoutErrors_RetryThroughHTTPClient(t *testing.T) {
+	testCases := []struct {
+		name    string
+		wrapErr func(error) error
+	}{
+		{name: "direct", wrapErr: func(err error) error { return err }},
+		{name: "fmt wrapped", wrapErr: func(err error) error { return fmt.Errorf("dial context: %w", err) }},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			client := &http.Client{
+				Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					if attempts.Add(1) == 1 {
+						return nil, tc.wrapErr(&timeoutError{})
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(`{"status":"ok"}`)),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				}),
+			}
+			transport := NewHTTPTransport(HTTPTransportConfig{
+				MaxRetries: 1,
+				MaxBackoff: time.Millisecond,
+				Client:     client,
+			})
+			req, err := http.NewRequest(http.MethodGet, "http://local-fake.invalid", nil)
+			if err != nil {
+				t.Fatalf("create request: %v", err)
+			}
+
+			resp, err := transport.Do(context.Background(), req)
+			if err != nil {
+				t.Fatalf("expected success after retrying timeout, got %v", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got := attempts.Load(); got != 2 {
+				t.Fatalf("round trips = %d, want 2", got)
+			}
+		})
+	}
+}
+
+
 func TestHTTPTransport_IsRetryableError(t *testing.T) {
 	transport := NewHTTPTransport(HTTPTransportConfig{})
 

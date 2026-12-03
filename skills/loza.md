@@ -116,6 +116,12 @@ Package: `github.com/astraive/loza/sdks/go`. Public factories/configuration incl
 Typical use:
 
 ```go
+import (
+    "context"
+    "errors"
+    loza "github.com/astraive/loza/sdks/go"
+)
+
 cfg := loza.Production().WithService("checkout").WithCollectorEndpoint("http://127.0.0.1:9308")
 if err := loza.Configure(cfg); err != nil { panic(err) }
 defer loza.Shutdown(context.Background())
@@ -123,10 +129,19 @@ defer loza.Shutdown(context.Background())
 ctx := loza.StartHTTPEvent(context.Background(), loza.Params{Event: "checkout.request"})
 loza.Enrich(ctx, loza.String("order_id", orderID))
 if err := doCheckout(ctx); err != nil {
-    loza.FinishError(ctx, err)
+    finishErr := loza.FinishError(ctx, err)
+    emitErr := loza.Emit(ctx)
+    if finishErr != nil || emitErr != nil {
+        return errors.Join(err, finishErr, emitErr)
+    }
     return err
 }
-loza.Finish(ctx, "success")
+if err := loza.Finish(ctx, "success"); err != nil {
+    return err
+}
+if err := loza.Emit(ctx); err != nil {
+    return err
+}
 ```
 
 Use the SDK's typed attribute helpers rather than constructing untyped maps when possible. Use `loza.TestLogger`, `loza.Capture`, and `MemorySink` only in application tests.
@@ -204,10 +219,10 @@ LQL is the high-level query language compiled for supported Collector targets. S
 
 ```lql
 from events
-where service = "checkout" and level = "error"
-summarize count() by event
-sort count desc
-limit 100
+| where service = "checkout" and level = "error"
+| summarize count() by event
+| sort count desc
+| limit 100
 ```
 
 Use `cargo run --bin lql` only when developing the LQL repository; release users use `loza query` or the Collector's LQL endpoint. Keep user-supplied values in typed `--param key=value` parameters where supported. Never concatenate untrusted values into raw SQL. Query only authorized collector scopes and keep limits/time windows bounded.

@@ -5,6 +5,7 @@ export default defineConfig({
   resolve: {
     alias: {
       'node:test': fileURLToPath(new URL('./tests/node-test-vitest-shim.ts', import.meta.url)),
+      'bun:test': fileURLToPath(new URL('./tests/node-test-vitest-shim.ts', import.meta.url)),
     },
   },
   test: {
