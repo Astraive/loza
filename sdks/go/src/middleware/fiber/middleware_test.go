@@ -25,7 +25,7 @@ func configureFiber(t *testing.T, panicRecovery bool) *loza.MemorySinkStore {
 
 func TestMiddlewareEmitsSuccessAndErrorEvents(t *testing.T) {
 	store := configureFiber(t, false)
-	app := fiberpkg.New(fiberpkg.Config{ErrorHandler: WrapErrorHandler(nil)})
+	app := fiberpkg.New()
 	app.Use(Middleware())
 	app.Get("/ok", func(c *fiberpkg.Ctx) error { return c.SendString("ok") })
 	app.Get("/error", func(*fiberpkg.Ctx) error { return errors.New("handler failure") })
@@ -34,8 +34,12 @@ func TestMiddlewareEmitsSuccessAndErrorEvents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("request: %v", err)
 		}
-		if _, err := app.Test(req); err != nil {
+		resp, err := app.Test(req)
+		if err != nil {
 			t.Fatalf("app.Test %s: %v", path, err)
+		}
+		if path == "/error" && resp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("error response status = %d, want %d", resp.StatusCode, http.StatusInternalServerError)
 		}
 	}
 	if err := loza.Flush(context.Background()); err != nil {
@@ -43,6 +47,10 @@ func TestMiddlewareEmitsSuccessAndErrorEvents(t *testing.T) {
 	}
 	if store.Len() != 2 {
 		t.Fatalf("events = %d, want 2", store.Len())
+	}
+	events := store.Events()
+	if events[1].Error == nil || events[1].StatusCode != http.StatusInternalServerError {
+		t.Fatalf("default error event = %+v, want error with status %d", events[1], http.StatusInternalServerError)
 	}
 }
 

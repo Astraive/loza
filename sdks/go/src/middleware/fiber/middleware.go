@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"sync"
 
 	"github.com/astraive/loza/sdks/go"
 	fiberpkg "github.com/gofiber/fiber/v2"
@@ -16,10 +18,10 @@ type Config struct {
 
 // Middleware starts and emits canonical events for fiber handlers. Install it
 // before middleware that may consume handler errors so it can record the final
-// response status. Errors that reach Fiber's configured handler require
-// WrapErrorHandler to capture the status that handler serves. An inner
-// middleware cannot observe an outer middleware consuming an error after it
-// returns; Fiber has no post-chain middleware hook.
+// response status. Use WrapErrorHandler when a custom error handler sets the
+// response status, so the event records that status. An inner middleware cannot
+// observe an outer middleware consuming an error after it returns; Fiber has no
+// post-chain middleware hook.
 func Middleware(cfg ...Config) fiberpkg.Handler {
 	c := Config{}
 	if len(cfg) > 0 {
@@ -83,10 +85,16 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 		}
 		if err != nil {
 			// Fiber invokes the configured error handler only after the entire
-			// middleware chain returns. Keep the error visible to outer
-			// middleware, and let WrapErrorHandler emit after the final status
-			// has been set.
-			c.Locals(errorEventContextKey, ctx)
+			// middleware chain returns. A wrapped handler emits once it has set the
+			// final status; with Fiber's ordinary handler, emit the status it will
+			// serve without requiring users to configure a wrapper.
+			if isWrappedErrorHandler(c.App().Config().ErrorHandler) {
+				c.Locals(errorEventContextKey, ctx)
+				return err
+			}
+			status := effectiveStatus(err)
+			loza.FinishError(ctx, err, loza.Int("status_code", status))
+			_ = loza.Emit(ctx)
 			return err
 		}
 		loza.Finish(ctx, "success", loza.Int("status_code", c.Response().StatusCode()))
@@ -105,7 +113,7 @@ func WrapErrorHandler(handler fiberpkg.ErrorHandler) fiberpkg.ErrorHandler {
 	if handler == nil {
 		handler = fiberpkg.DefaultErrorHandler
 	}
-	return func(c *fiberpkg.Ctx, err error) error {
+	wrapped := func(c *fiberpkg.Ctx, err error) error {
 		handlerErr := handler(c, err)
 		if handlerErr != nil {
 			_ = c.SendStatus(fiberpkg.StatusInternalServerError)
@@ -116,6 +124,21 @@ func WrapErrorHandler(handler fiberpkg.ErrorHandler) fiberpkg.ErrorHandler {
 		}
 		return nil
 	}
+	wrappedErrorHandlerPCOnce.Do(func() {
+		wrappedErrorHandlerPC = reflect.ValueOf(wrapped).Pointer()
+	})
+	return wrapped
+}
+
+var (
+	wrappedErrorHandlerPC     uintptr
+	wrappedErrorHandlerPCOnce sync.Once
+)
+
+func isWrappedErrorHandler(handler fiberpkg.ErrorHandler) bool {
+	return handler != nil &&
+		wrappedErrorHandlerPC != 0 &&
+		reflect.ValueOf(handler).Pointer() == wrappedErrorHandlerPC
 }
 
 // effectiveStatus reports the status Fiber's default error handler will serve
