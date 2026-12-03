@@ -232,7 +232,6 @@ func TestParseAcknowledgementRejectsOutcomeCountsExceedingBatchSize(t *testing.T
 	}
 }
 
-
 // TestRunCategorizesBatchOutcomes is a regression test for the always-zero
 // Report.Rejected counter: a server that refuses a batch with a 4xx status
 // must have those events counted as rejected rather than as generic errors.

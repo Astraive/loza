@@ -746,7 +746,6 @@ func TestHTTPTransport_TimeoutErrors_RetryThroughHTTPClient(t *testing.T) {
 	}
 }
 
-
 func TestHTTPTransport_IsRetryableError(t *testing.T) {
 	transport := NewHTTPTransport(HTTPTransportConfig{})
 
