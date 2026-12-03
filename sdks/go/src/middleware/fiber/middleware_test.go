@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -157,6 +158,49 @@ func TestMiddlewareRecordsCustomErrorHandlerStatus(t *testing.T) {
 	}
 	if got := store.Events()[0].StatusCode; got != http.StatusTeapot {
 		t.Fatalf("recorded status_code = %d, want %d", got, http.StatusTeapot)
+	}
+}
+func TestMiddlewareInitializesCustomErrorHandlerStatus(t *testing.T) {
+	tests := []struct {
+		name       string
+		errorCode  int
+		handler    fiberpkg.ErrorHandler
+		wantStatus int
+	}{
+		{
+			name:      "body only",
+			errorCode: http.StatusUnprocessableEntity,
+			handler: func(c *fiberpkg.Ctx, _ error) error {
+				return c.SendString("custom error")
+			},
+			wantStatus: http.StatusUnprocessableEntity,
+		},
+		{
+			name:      "explicit override",
+			errorCode: http.StatusUnprocessableEntity,
+			handler: func(c *fiberpkg.Ctx, _ error) error {
+				return c.Status(http.StatusTeapot).SendString("custom error")
+			},
+			wantStatus: http.StatusTeapot,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			configureFiber(t, false)
+			app := fiberpkg.New(fiberpkg.Config{ErrorHandler: tc.handler})
+			app.Use(Middleware())
+			app.Get("/error", func(*fiberpkg.Ctx) error {
+				return fiberpkg.NewError(tc.errorCode, "handler failure")
+			})
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/error", nil))
+			if err != nil {
+				t.Fatalf("app.Test: %v", err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("served status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
 	}
 }
 

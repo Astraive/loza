@@ -85,14 +85,14 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 		}
 		if err != nil {
 			// Fiber invokes the configured error handler only after the entire
-			// middleware chain returns. A wrapped handler emits once it has set the
-			// final status; with Fiber's ordinary handler, emit the status it will
-			// serve without requiring users to configure a wrapper.
+			// middleware chain returns. Initialize its response status with the
+			// error's predicted status; a custom handler can still override it.
+			status := effectiveStatus(err)
+			c.Status(status)
 			if isWrappedErrorHandler(c.App().Config().ErrorHandler) {
 				c.Locals(errorEventContextKey, ctx)
 				return err
 			}
-			status := effectiveStatus(err)
 			loza.FinishError(ctx, err, loza.Int("status_code", status))
 			_ = loza.Emit(ctx)
 			return err
