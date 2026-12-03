@@ -107,6 +107,17 @@ func (p *EventProcessor) ProcessEvent(ctx context.Context, event *models.Event) 
 }
 
 func (p *EventProcessor) ProcessBatch(ctx context.Context, events []*models.Event) error {
+	return p.processBatch(ctx, events, true)
+}
+
+// ProcessFetchedBatch processes events already fetched from the collector. The
+// collector remains the event-store source of truth, so this path builds graph
+// artifacts without attempting to write events back through EventStore.
+func (p *EventProcessor) ProcessFetchedBatch(ctx context.Context, events []*models.Event) error {
+	return p.processBatch(ctx, events, false)
+}
+
+func (p *EventProcessor) processBatch(ctx context.Context, events []*models.Event, persist bool) error {
 	var validEvents []*models.Event
 	var lifecycles []*storage.LifecycleData
 
@@ -116,11 +127,15 @@ func (p *EventProcessor) ProcessBatch(ctx context.Context, events []*models.Even
 		}
 		normalized := p.normalizeEvent(e)
 		validEvents = append(validEvents, normalized)
-		lifecycles = append(lifecycles, p.extractLifecycle(normalized))
+		if persist {
+			lifecycles = append(lifecycles, p.extractLifecycle(normalized))
+		}
 	}
 
-	if err := p.eventStore.SaveBatch(ctx, validEvents, lifecycles); err != nil {
-		return fmt.Errorf("failed to save batch: %w", err)
+	if persist {
+		if err := p.eventStore.SaveBatch(ctx, validEvents, lifecycles); err != nil {
+			return fmt.Errorf("failed to save batch: %w", err)
+		}
 	}
 
 	if err := p.createGraphNodesBatch(ctx, validEvents); err != nil {

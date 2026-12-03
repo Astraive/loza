@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -232,17 +233,29 @@ type syncTestTopologyStore struct{}
 
 func (*syncTestTopologyStore) SaveAlias(context.Context, *models.ServiceAlias) error { return nil }
 func (*syncTestTopologyStore) GetAlias(context.Context, string, string) (*models.ServiceAlias, error) {
-	return nil, errors.New("not found")
+	return nil, storage.ErrNotFound
 }
 func (*syncTestTopologyStore) GetHistory(context.Context, string) ([]*models.ServiceAlias, error) {
 	return nil, nil
 }
 
-type syncTestGraphStore struct{}
+type syncTestGraphStore struct {
+	nodes map[string]*models.Node
+}
 
-func (*syncTestGraphStore) SaveNode(context.Context, *models.Node) error { return nil }
-func (*syncTestGraphStore) GetNode(context.Context, string) (*models.Node, error) {
-	return nil, errors.New("not found")
+func (f *syncTestGraphStore) SaveNode(_ context.Context, node *models.Node) error {
+	if f.nodes == nil {
+		f.nodes = make(map[string]*models.Node)
+	}
+	f.nodes[node.ID] = node
+	return nil
+}
+func (f *syncTestGraphStore) GetNode(_ context.Context, id string) (*models.Node, error) {
+	node, ok := f.nodes[id]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return node, nil
 }
 func (*syncTestGraphStore) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
@@ -301,21 +314,57 @@ func TestSyncProcessorAppliesPIIRedaction(t *testing.T) {
 		Service:    "worker",
 		Provenance: "collector",
 		Raw: map[string]any{
-			"email": "bob@example.com",
-			"note":  "contact bob@example.com for details",
+			"message": "contact bob@example.com for details",
 		},
 	}}
 	if err := proc.ProcessBatch(context.Background(), batch); err != nil {
 		t.Fatalf("process batch: %v", err)
 	}
-	if len(events.saved) != 1 || len(events.saved[0]) != 1 {
-		t.Fatalf("expected one saved batch event, got %+v", events.saved)
+	if len(events.saved) != 0 {
+		t.Fatalf("fetched sync events must not be written through the read-only event store: %+v", events.saved)
 	}
-	raw := events.saved[0][0].Raw
-	if got := raw["email"]; got != "[REDACTED]" {
-		t.Fatalf("sync email not redacted: %v", got)
+	node, err := stor.graph.GetNode(context.Background(), "evt-sync")
+	if err != nil {
+		t.Fatalf("read processed event node: %v", err)
 	}
-	if got := raw["note"]; got != "contact [REDACTED] for details" {
-		t.Fatalf("sync pattern PII not redacted: %v", got)
+	if got := node.Attributes["message"]; got != "contact [REDACTED] for details" {
+		t.Fatalf("sync message not redacted in graph artifact: %v", got)
+	}
+}
+
+func TestSourceOfTruthSyncProcessesFetchedBatchWithReadOnlyStore(t *testing.T) {
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Storage.Backend = "duckdb"
+	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "sync.duckdb")
+	cfg.Collector.SourceOfTruth = true
+	cfg.Collector.Mode = "pull"
+	cfg.Collector.URL = "http://127.0.0.1:1"
+
+	stor, err := storage.NewStorage(cfg)
+	if err != nil {
+		t.Fatalf("create source-of-truth storage: %v", err)
+	}
+	defer stor.Close()
+
+	proc := newSyncProcessor(cfg, stor, graph.NewVersionedGraphStore(stor.Graph()))
+	event := &models.Event{
+		ID:         "evt-fetched-sync",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindLog,
+		Service:    "orders",
+		Provenance: "collector",
+	}
+	if err := proc.ProcessBatch(context.Background(), []*models.Event{event}); err != nil {
+		t.Fatalf("process already-fetched collector batch: %v", err)
+	}
+	node, err := stor.Graph().GetNode(context.Background(), event.ID)
+	if err != nil {
+		t.Fatalf("read graph artifact for fetched event: %v", err)
+	}
+	if node == nil {
+		t.Fatal("sync did not create a graph node for the fetched event")
 	}
 }

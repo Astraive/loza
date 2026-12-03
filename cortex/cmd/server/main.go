@@ -17,6 +17,7 @@ import (
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/graph"
 	"github.com/astraive/loza/cortex/internal/logging"
+	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/processor"
 	"github.com/astraive/loza/cortex/internal/storage"
 	grpcserver "github.com/astraive/loza/cortex/server/grpc"
@@ -157,11 +158,21 @@ func runHTTPServer(httpSrv *http.Server, errCh chan<- error) {
 	}
 }
 
-// newSyncProcessor builds the EventProcessor used by the collector source-of-truth
-// sync. It routes through the shared factory so PII redaction is applied on the
-// sync ingestion path just like HTTP, gRPC and GraphQL.
-func newSyncProcessor(cfg *config.Config, stor storage.Storage, graphStore storage.GraphStore) *processor.EventProcessor {
-	return processor.NewConfiguredEventProcessor(stor.Events(), stor.Topology(), graphStore, cfg.PIIRedaction)
+// newSyncProcessor builds the read-only source-of-truth sync processor. Pulled
+// collector events are already persisted at their source; only graph artifacts
+// are written by this processor.
+func newSyncProcessor(cfg *config.Config, stor storage.Storage, graphStore storage.GraphStore) collectorsync.BatchProcessor {
+	return fetchedEventBatchProcessor{
+		processor: processor.NewConfiguredEventProcessor(stor.Events(), stor.Topology(), graphStore, cfg.PIIRedaction),
+	}
+}
+
+type fetchedEventBatchProcessor struct {
+	processor *processor.EventProcessor
+}
+
+func (p fetchedEventBatchProcessor) ProcessBatch(ctx context.Context, events []*models.Event) error {
+	return p.processor.ProcessFetchedBatch(ctx, events)
 }
 
 func startCollectorSync(ctx context.Context, cfg config.CollectorConfig, proc collectorsync.BatchProcessor) <-chan struct{} {
