@@ -254,15 +254,6 @@ func (p *Pipeline) finishEnqueue() {
 	p.enqueueWG.Done()
 }
 
-func (p *Pipeline) finishAdmission() {
-	p.enqueueMu.Lock()
-	p.admissionCount--
-	if p.admissionCount == 0 {
-		close(p.admissionIdle)
-	}
-	p.enqueueMu.Unlock()
-	p.admissionWG.Done()
-}
 
 func (p *Pipeline) reserveItem() {
 	p.drainMu.Lock()
@@ -395,10 +386,21 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 		close(waitCh)
 	}()
 
+	workersDone := false
 	select {
 	case <-ctx.Done():
 		errs = append(errs, ctx.Err())
+		select {
+		case <-waitCh:
+			workersDone = true
+		default:
+		}
 	case <-waitCh:
+		workersDone = true
+	}
+
+	if !workersDone {
+		return errors.Join(errs...)
 	}
 
 	// Keep the final flush and close in one flushGate critical section. This

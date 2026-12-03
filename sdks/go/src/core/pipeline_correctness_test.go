@@ -158,12 +158,14 @@ func TestPipelineSerializesFlushAndStopsFlusher(t *testing.T) {
 	}
 }
 
-// closeOnErrorSink blocks a write and counts Close calls.
+// closeOnErrorSink blocks a write and counts finalization calls.
 type closeOnErrorSink struct {
 	entered     chan struct{}
 	block       chan struct{}
 	closed      atomic.Int32
+	flushes     atomic.Int32
 	enteredOnce sync.Once
+	releaseOnce sync.Once
 }
 
 func (s *closeOnErrorSink) WriteEvent(context.Context, []byte, *Event) error {
@@ -171,17 +173,25 @@ func (s *closeOnErrorSink) WriteEvent(context.Context, []byte, *Event) error {
 	<-s.block
 	return nil
 }
-func (s *closeOnErrorSink) Flush(context.Context) error { return nil }
+func (s *closeOnErrorSink) Flush(context.Context) error {
+	s.flushes.Add(1)
+	return nil
+}
 func (s *closeOnErrorSink) Close(context.Context) error {
 	s.closed.Add(1)
 	return nil
 }
 
-func TestPipelineShutdownClosesSinksWhenDrainFails(t *testing.T) {
+func TestPipelineShutdownDoesNotCloseSinksWhenDrainFails(t *testing.T) {
 	sink := &closeOnErrorSink{
 		entered: make(chan struct{}),
 		block:   make(chan struct{}),
 	}
+	releaseWrite := func() {
+		sink.releaseOnce.Do(func() { close(sink.block) })
+	}
+	defer releaseWrite()
+
 	p := NewPipeline(PipelineConfig{
 		QueueSize:     4,
 		Workers:       1,
@@ -198,25 +208,29 @@ func TestPipelineShutdownClosesSinksWhenDrainFails(t *testing.T) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
 	err := p.Shutdown(ctx)
+	cancel()
 	if err == nil {
 		t.Fatal("shutdown should report the drain failure")
 	}
-	if got := sink.closed.Load(); got != 1 {
-		t.Fatalf("sink Close calls = %d, want 1 on shutdown error path", got)
+	if got := sink.closed.Load(); got != 0 {
+		t.Fatalf("sink Close calls while write is blocked = %d, want 0", got)
+	}
+	if got := sink.flushes.Load(); got != 0 {
+		t.Fatalf("sink Flush calls while write is blocked = %d, want 0", got)
 	}
 
-	close(sink.block)
-	waitDone := make(chan struct{})
-	go func() {
-		p.workerWG.Wait()
-		close(waitDone)
-	}()
-	select {
-	case <-waitDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("worker did not exit after the gate was released")
+	releaseWrite()
+	retryCtx, retryCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer retryCancel()
+	if err := p.Shutdown(retryCtx); err != nil {
+		t.Fatalf("retry shutdown: %v", err)
+	}
+	if got := sink.flushes.Load(); got != 1 {
+		t.Fatalf("sink Flush calls after retry = %d, want 1", got)
+	}
+	if got := sink.closed.Load(); got != 1 {
+		t.Fatalf("sink Close calls after retry = %d, want 1", got)
 	}
 }
 
