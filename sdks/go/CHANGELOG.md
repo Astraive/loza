@@ -16,10 +16,16 @@ All notable changes to the LOZA Go SDK are documented in this file.
   direct reads and serialized event values consistent.
 
 - Reserve level zero for omitted severity so Debug and DebugContext retain debug level.
+- Go SDK: `Logger.Debug` and `DebugContext` preserve debug severity while omitted
+  event severity defaults to info and existing `Level` numeric values remain stable.
 
 ### Changed
 
 - Saturate `uint` slow-request thresholds above `MaxInt64`, matching `uint64` behavior.
+- **Migration note:** To explicitly set `Params.Level` to `LevelDebug` (numeric zero),
+  use `Params.WithLevel(LevelDebug)` or `Params{Level: LevelDebug, LevelSet: true}.
+  An unmarked zero-valued `Params.Level` means severity was omitted and is normalized
+  to `LevelInfo`.
 
 - Clarified emit idempotence after successful sync delivery, when no primary sinks are
   configured (even if a fallback is set), after accepted async enqueue, or after sampling

@@ -167,7 +167,6 @@ const (
 	LOZA_INGEST_API_VERSION = core.LOZA_INGEST_API_VERSION
 	LOZA_EVENT_VERSION      = core.LOZA_EVENT_VERSION
 
-	LevelUnspecified = core.LevelUnspecified
 	LevelDebug       = core.LevelDebug
 	LevelInfo        = core.LevelInfo
 	LevelNotice      = core.LevelNotice

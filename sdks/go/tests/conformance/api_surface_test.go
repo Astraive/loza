@@ -182,7 +182,8 @@ func TestImmediateLoggerAndHelpers(t *testing.T) {
 	lg.Error("err")
 	debugCtx := lg.StartEvent(context.Background(), loza.Params{
 		Event: "logger.debug_params",
-		Level: loza.LevelDebug,
+		Level:    loza.LevelDebug,
+		LevelSet: true,
 	})
 	if err := lg.Finish(debugCtx, "success"); err != nil {
 		t.Fatalf("finish debug-level event: %v", err)
