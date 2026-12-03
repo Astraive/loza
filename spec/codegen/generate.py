@@ -15,6 +15,21 @@ from emitters.rust import render_rust_contract
 from model import build_contract, build_cortex_contract
 
 
+def format_go_source(source: str) -> str:
+    try:
+        return subprocess.run(
+            ["gofmt"],
+            input=source,
+            text=True,
+            check=True,
+            capture_output=True,
+        ).stdout
+    except FileNotFoundError as exc:
+        raise SystemExit(
+            "error: gofmt is required to generate the Go contract; install Go and ensure gofmt is on PATH"
+        ) from exc
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--spec-root", default=str(Path(__file__).resolve().parents[1]))
@@ -35,13 +50,9 @@ def main() -> int:
         spec_root / "generated" / "contract" / "loza-contract.json": render_contract_json(loza_contract),
         spec_root / "generated" / "contract" / "cortex-contract.json": render_cortex_contract_json(cortex_contract),
         spec_root / "generated" / "contract" / "conformance_manifest.json": render_conformance_manifest(loza_contract),
-        spec_root / "generated" / "go" / "contract" / "contract.go": subprocess.run(
-            ["gofmt"],
-            input=render_go_contract(loza_contract),
-            capture_output=True,
-            check=True,
-            text=True,
-        ).stdout,
+        spec_root / "generated" / "go" / "contract" / "contract.go": format_go_source(
+            render_go_contract(loza_contract)
+        ),
         spec_root / "generated" / "python" / "loza_contract.py": python_contract,
         spec_root / "generated" / "rust" / "contract.rs": render_rust_contract(loza_contract),
     }
