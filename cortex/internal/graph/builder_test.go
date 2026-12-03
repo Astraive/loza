@@ -307,6 +307,9 @@ func TestAnalyzerWritesRefreshExistingBuilder(t *testing.T) {
 		{ID: "event-b", Service: "service-b", Kind: models.EventKindIncidentSignal, Timestamp: now.Add(time.Second)},
 	}}
 	cfg := correlation.DefaultConfig()
+	// This fixture has one qualifying pair, so it must opt out of the default
+	// three-pair co-occurrence threshold.
+	cfg.MinCoOccurrenceCount = 1
 	cfg.Enabled = true
 	analyzer := correlation.NewAnalyzer(cfg, events, builder.GraphStore())
 	analyzerCtx, cancel := context.WithCancel(ctx)
