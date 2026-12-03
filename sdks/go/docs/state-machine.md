@@ -12,9 +12,9 @@ This implementation satisfies the following requirements:
 - **1.3**: Transition to active state on Enrich, Set, or Add
 - **1.4**: Transition to finished state on Finish or FinishError
 - **1.5**: Transition to emitting state on Emit
-- **1.6**: Transition to emitted when sync delivery accepts the event, no sinks are configured, an async enqueue is accepted, or sampling drops it
+- **1.6**: Transition to emitted when sync delivery accepts the event, `cfg.Sinks` is empty (even if a fallback is set), an async enqueue is accepted, or sampling drops it
 - **1.7**: Transition to validation_failed state on schema validation failure
-- **1.8**: Transition to delivery_failed when all configured synchronous sinks (and fallback, if configured) fail, async enqueue fails or is rejected, or size-limit policy drops an oversized event
+- **1.8**: Transition to delivery_failed when at least one primary sink is configured and all fail, and any fallback attempted after primary failure also fails; when async enqueue fails or is rejected; or when size-limit policy drops an oversized event
 - **1.9**: Rejection of invalid state transitions
 - **1.10**: GetState() method for observability
 - **1.11**: Enforcement of state transition order: created → active → finished → emitting → emitted
@@ -50,9 +50,9 @@ const (
 - **active**: Event is being enriched with data via `Enrich()`, `Set()`, or `Add()`
 - **finished**: Event has been marked complete via `Finish()` or `FinishError()`
 - **emitting**: Event is being sent to the collector (transient state)
-- **emitted**: Logger marks the event emitted after sync delivery accepts it, zero sinks are configured, an async enqueue is accepted, or sampling drops it
+- **emitted**: Logger marks the event emitted after sync delivery accepts it, when `cfg.Sinks` is empty (even if a fallback is set), after an async enqueue is accepted, or after sampling drops it. Fallback is attempted only after a configured primary sink fails.
 - **validation_failed**: Event failed schema validation
-- **delivery_failed**: All configured sync sinks (and fallback, if configured) failed to accept delivery; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With zero sinks configured, the logger marks it `emitted`.
+- **delivery_failed**: At least one primary sink was configured and all configured primary sinks failed; any fallback attempted after a primary failure also failed; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With empty `cfg.Sinks`, the logger marks it `emitted` even if a fallback is set.
 
 ## State Transition Diagram
 
@@ -101,9 +101,9 @@ const (
 | created             | active              | Enrich(), Set(), Add()           |
 | active              | finished            | Finish(), FinishError()          |
 | finished            | emitting            | Emit()                           |
-| emitting            | emitted             | Sync accept, zero sinks configured, async enqueue, or sample-out |
+| emitting            | emitted             | Sync accept, empty `cfg.Sinks`, accepted async enqueue, or sample-out |
 | emitting            | validation_failed   | Schema validation failure        |
-| emitting            | delivery_failed     | All configured sync sinks (and fallback, if set) fail, async enqueue fails, or oversize drop |
+| emitting            | delivery_failed     | All configured primary sinks fail, attempted fallback fails, async rejection, or oversize drop |
 
 ## Invalid State Transitions
 

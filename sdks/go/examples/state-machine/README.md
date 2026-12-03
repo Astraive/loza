@@ -10,9 +10,9 @@ The LOZA SDK implements a strict event lifecycle state machine with the followin
 - **active**: Event is being enriched with data
 - **finished**: Event has been marked complete
 - **emitting**: Event is being sent to collector (transient)
-- **emitted**: Logger marks the event emitted after sync acceptance, zero sinks configured, accepted async enqueue, or sampling out
+- **emitted**: Logger marks the event emitted after sync acceptance, when `cfg.Sinks` is empty (even if a fallback is set), after accepted async enqueue, or after sampling out. Fallback is attempted only after a configured primary sink fails.
 - **validation_failed**: Event failed schema validation
-- **delivery_failed**: All configured sync sinks (and fallback, if configured) failed to accept delivery; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With zero sinks configured, it is `emitted`.
+- **delivery_failed**: At least one primary sink was configured and all configured primary sinks failed; any fallback attempted after a primary failure also failed; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With empty `cfg.Sinks`, the logger marks it `emitted` even if a fallback is set.
 
 ## Running the Example
 
