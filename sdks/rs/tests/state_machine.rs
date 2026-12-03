@@ -77,6 +77,47 @@ fn logger_mutators_are_no_ops_on_an_emitted_event() {
 }
 
 #[test]
+fn handles_and_links_cannot_mutate_an_emitted_event() {
+    let logger = New(Config::test("checkout").with_sink(SinkConfig::Noop));
+    let mut ctx = logger.start_event(Params::new("closed.handles"));
+    let process = ctx.start_process("process");
+    let error_process = ctx.start_process("error_process");
+    let timer = ctx.start_timer("timer");
+    let group = ctx.start_group("group");
+
+    logger.finish(&mut ctx, "success").unwrap();
+    logger.emit(&ctx).unwrap();
+    let before = serde_json::to_value(&ctx).unwrap();
+
+    process.finish(&mut ctx, &[]);
+    error_process.finish_error(&mut ctx, "failed", &[]);
+    timer.stop(&mut ctx, &[]);
+    group.finish(&mut ctx, &[]);
+    loza::LinkEvent(&mut ctx, "linked-event");
+
+    assert_eq!(serde_json::to_value(&ctx).unwrap(), before);
+    assert_eq!(ctx.lifecycle_state(), "emitted");
+}
+
+#[test]
+fn handles_can_complete_a_finished_event_before_emit() {
+    let logger = New(Config::test("checkout").with_sink(SinkConfig::Noop));
+    let mut ctx = logger.start_event(Params::new("finished.handles"));
+    let process = ctx.start_process("process");
+    let timer = ctx.start_timer("timer");
+    let group = ctx.start_group("group");
+
+    logger.finish(&mut ctx, "success").unwrap();
+    process.finish(&mut ctx, &[]);
+    timer.stop(&mut ctx, &[]);
+    group.finish(&mut ctx, &[]);
+
+    assert_eq!(ctx.processes.len(), 1);
+    assert_eq!(ctx.timers.len(), 1);
+    assert_eq!(ctx.groups.len(), 1);
+    assert_eq!(ctx.lifecycle_state(), "finished");
+}
+#[test]
 fn mutators_are_no_ops_on_a_validation_failed_event() {
     let logger = New(Config::test("checkout"));
     let mut ctx = EventContext::new("", Params::new("bad"));
