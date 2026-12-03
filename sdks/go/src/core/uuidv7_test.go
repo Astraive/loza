@@ -35,17 +35,10 @@ func uuidV7Prefix(t *testing.T, id string) (int64, uint16) {
 // reset seq to 0 again, producing a second ID with the identical (ts, seq=0)
 // prefix and leaving ordering to the random tail.
 func TestUUIDv7SequenceOverflowContinuesInNewMillisecond(t *testing.T) {
-	base := int64(1_700_000_000_000)
+	// Keep the logical timestamp far ahead of wall time so this exercises the
+	// overflow branch even if the test is paused or runs very slowly.
+	const base int64 = 253402300800000         // 10000-01-01 UTC, within UUIDv7's 48-bit timestamp.
 	g := &uuidV7Gen{lastMS: base, seq: 0x0FFF} // one increment from overflow
-
-	calls := 0
-	g.now = func() int64 {
-		calls++
-		if calls == 1 {
-			return base // entry at base: seq++ overflows
-		}
-		return base + 1 // wait resolves; subsequent calls stay in new ms
-	}
 
 	first := g.newID()  // overflow ID: (base+1, seq 0)
 	second := g.newID() // must continue as (base+1, seq 1), not restart at 0

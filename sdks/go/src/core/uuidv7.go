@@ -20,17 +20,6 @@ type uuidV7Gen struct {
 	mu     sync.Mutex
 	lastMS int64
 	seq    uint16
-	// now returns the current Unix time in milliseconds. When nil, the wall
-	// clock is used. It exists as a seam so sequence-overflow behavior can be
-	// exercised deterministically in tests.
-	now func() int64
-}
-
-func (g *uuidV7Gen) nowMS() int64 {
-	if g.now != nil {
-		return g.now()
-	}
-	return time.Now().UnixMilli()
 }
 
 var globalIDGen = &uuidV7Gen{}
