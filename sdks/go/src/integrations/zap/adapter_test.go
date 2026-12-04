@@ -13,6 +13,7 @@ import (
 	loza "github.com/astraive/loza/sdks/go"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestAdapterCoreWritesAllLevelsToWrappedCoreAndLoza(t *testing.T) {
@@ -58,10 +59,9 @@ func configureMirroringTest(t *testing.T) (*zap.Logger, *loza.MemorySinkStore, *
 	return zap.New(Core(base)), store, &output
 }
 
-// Regression: logging through zap.New(adapter) must mirror into loza. Calling
-// adapter.Write directly (as older tests did) hid that Check was promoted from
-// the embedded core, so the base core was added to the CheckedEntry and
-// AdapterCore.Write was never invoked.
+// Regression: logging through zap.New(adapter) must mirror into loza and use
+// the wrapped core's Check admission. Calling adapter.Write directly would not
+// exercise the CheckedEntry path used by zap.Logger.
 func TestAdapterCoreMirrorsLogsThroughZapLogger(t *testing.T) {
 	logger, store, output := configureMirroringTest(t)
 
@@ -78,6 +78,37 @@ func TestAdapterCoreMirrorsLogsThroughZapLogger(t *testing.T) {
 	}
 	if store.Len() != 4 {
 		t.Fatalf("loza events = %d, want 4", store.Len())
+	}
+}
+
+func TestAdapterCorePreservesSamplerAdmissionAndBoundFields(t *testing.T) {
+	sink, store := loza.MemorySink()
+	if err := loza.Configure(loza.Test().WithSink(sink)); err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+	t.Cleanup(func() { _ = loza.Shutdown(context.Background()) })
+
+	earlierCore, earlier := observer.New(zapcore.DebugLevel)
+	observedCore, observed := observer.New(zapcore.DebugLevel)
+	sampler := zapcore.NewSamplerWithOptions(observedCore, time.Hour, 1, 0)
+	logger := zap.New(zapcore.NewTee(earlierCore, Core(sampler))).With(zap.String("component", "sampler"))
+	logger.Info("repeated message")
+	logger.Info("repeated message")
+
+	if earlier.Len() != 2 {
+		t.Fatalf("earlier Tee core writes = %d, want 2", earlier.Len())
+	}
+	if observed.Len() != 1 {
+		t.Fatalf("underlying core writes = %d, want 1", observed.Len())
+	}
+	if err := loza.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if store.Len() != 1 {
+		t.Fatalf("loza events = %d, want 1", store.Len())
+	}
+	if got, ok := store.Events()[0].Get("component"); !ok || got != "sampler" {
+		t.Fatalf("component = %v (present=%v), want sampler", got, ok)
 	}
 }
 
