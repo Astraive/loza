@@ -62,6 +62,12 @@ func (w *responseWriter) WriteHeader(code int) {
 	if w.wroteHeader {
 		return
 	}
+	// Informational responses do not commit the final response status, except
+	// 101 Switching Protocols, which is the response.
+	if code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(code)
+		return
+	}
 	w.wroteHeader = true
 	w.statusCode = code
 	w.ResponseWriter.WriteHeader(code)
@@ -77,6 +83,18 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *responseWriter) flush() {
+	// The standard net/http server exposes FlushError and commits an implicit
+	// 200 response when it flushes. The http.Flusher interface alone does not
+	// guarantee that: for example, net/http/cgi only flushes its buffer. Keep
+	// the tracked response open for Flusher-only writers so a later WriteHeader
+	// can still set the actual final status.
+	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
+		f.FlushError()
+		if !w.wroteHeader {
+			w.wroteHeader = true
+		}
+		return
+	}
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
