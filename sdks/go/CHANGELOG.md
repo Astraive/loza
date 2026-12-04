@@ -6,6 +6,8 @@ All notable changes to the LOZA Go SDK are documented in this file.
 
 ### Changed
 
+- Saturate `uint` slow-request thresholds above `MaxInt64`, matching `uint64` behavior.
+
 - **Migration note:** `core.ExpandDotKeys` now returns an additional trailing `error`
   and validates that `keys`, `kinds` and `values` have equal length. Callers must
   update from five return values to six and handle the new error (mismatched inputs

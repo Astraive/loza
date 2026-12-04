@@ -104,6 +104,9 @@ func numericThresholdMS(threshold any) (int64, bool) {
 	case int64:
 		return v, true
 	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return math.MaxInt64, true
+		}
 		return int64(v), true
 	case uint8:
 		return int64(v), true
