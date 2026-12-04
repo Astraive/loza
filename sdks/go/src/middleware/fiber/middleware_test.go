@@ -246,67 +246,64 @@ func TestMiddlewareSkipsRouteForUnmatchedRequests(t *testing.T) {
 	store := configureFiber(t, false)
 	app := fiberpkg.New(fiberpkg.Config{ErrorHandler: WrapErrorHandler(nil)})
 	app.Use(Middleware())
-	app.Get("/users/:id", func(c *fiberpkg.Ctx) error { return c.SendString("ok") })
+	app.Use("/missing", func(c *fiberpkg.Ctx) error { return c.Next() })
+	app.Get("/users/:id", func(c *fiberpkg.Ctx) error {
+		switch c.Params("id") {
+		case "not-found":
+			return fiberpkg.ErrNotFound
+		case "method-not-allowed":
+			return fiberpkg.ErrMethodNotAllowed
+		default:
+			return c.SendString("ok")
+		}
+	})
 
-	// A matched request is emitted first so it can be told apart from the
-	// unmatched one below. Fiber's Ctx.Path() aliases the request buffer, so
-	// the emitted Path attribute is not a reliable event identifier here.
-	matchedReq, err := http.NewRequest(http.MethodGet, "/users/123", nil)
-	if err != nil {
-		t.Fatalf("request: %v", err)
+	requests := []struct {
+		path       string
+		statusCode int
+		route      string
+	}{
+		{path: "/users/123", statusCode: http.StatusOK, route: "/users/:id"},
+		{path: "/users/not-found", statusCode: http.StatusNotFound, route: "/users/:id"},
+		{path: "/users/method-not-allowed", statusCode: http.StatusMethodNotAllowed, route: "/users/:id"},
+		{path: "/missing/secret", statusCode: http.StatusNotFound},
 	}
-	if _, err := app.Test(matchedReq); err != nil {
-		t.Fatalf("app.Test matched: %v", err)
-	}
-
-	unmatchedReq, err := http.NewRequest(http.MethodGet, "/missing/secret", nil)
-	if err != nil {
-		t.Fatalf("request: %v", err)
-	}
-	resp, err := app.Test(unmatchedReq)
-	if err != nil {
-		t.Fatalf("app.Test unmatched: %v", err)
-	}
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("unmatched status = %d, want 404", resp.StatusCode)
+	for _, tc := range requests {
+		req, err := http.NewRequest(http.MethodGet, tc.path, nil)
+		if err != nil {
+			t.Fatalf("request %s: %v", tc.path, err)
+		}
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("app.Test %s: %v", tc.path, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.statusCode {
+			t.Errorf("status for %s = %d, want %d", tc.path, resp.StatusCode, tc.statusCode)
+		}
 	}
 
 	if err := loza.Flush(context.Background()); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	if store.Len() != 2 {
-		t.Fatalf("events = %d, want 2", store.Len())
-	}
 	events := store.Events()
-
-	route, ok := events[0].Get("route")
-	if !ok || route != "/users/:id" {
-		t.Fatalf("matched route = %v (ok=%v), want %q", route, ok, "/users/:id")
+	if len(events) != len(requests) {
+		t.Fatalf("events = %d, want %d", len(events), len(requests))
 	}
-	if route, ok := events[1].Get("route"); ok {
-		t.Fatalf("unmatched request recorded route %v; raw request paths must not be recorded", route)
-	}
-}
-
-func TestIsUnmatchedRoute(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "nil", err: nil, want: false},
-		{name: "not found", err: fiberpkg.NewError(fiberpkg.StatusNotFound, "nope"), want: true},
-		{name: "method not allowed", err: fiberpkg.ErrMethodNotAllowed, want: true},
-		{name: "other fiber error", err: fiberpkg.NewError(fiberpkg.StatusInternalServerError, "boom"), want: false},
-		{name: "plain error", err: errors.New("boom"), want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := isUnmatchedRoute(tc.err); got != tc.want {
-				t.Fatalf("isUnmatchedRoute(%v) = %v, want %v", tc.err, got, tc.want)
+	for i, tc := range requests {
+		route, ok := events[i].Get("route")
+		if tc.route == "" {
+			if ok {
+				t.Errorf("event %d recorded unmatched route %v; raw request paths must not be recorded", i, route)
 			}
-		})
+			continue
+		}
+		if !ok || route != tc.route {
+			t.Errorf("event %d route = %v (ok=%v), want %q", i, route, ok, tc.route)
+		}
 	}
 }
+
 
 func TestMiddlewareRecoversPanicAndAddsRoute(t *testing.T) {
 	store := configureFiber(t, true)
