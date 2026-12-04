@@ -994,19 +994,50 @@ func cloneZapReflect(value reflect.Value, seen map[cloneVisit]reflect.Value) ref
 	}
 }
 
-// Check adds the AdapterCore (rather than the embedded base core) to the
-// CheckedEntry so that CheckedEntry.Write calls AdapterCore.Write. Without
-// this override the base core's Check would be promoted and every
-// logger.Info/Debug/... call would bypass mirroring entirely.
+// Check asks the wrapped core to check an empty CheckedEntry so a rejection
+// remains distinguishable when a Tee has already checked earlier cores. The
+// admitted write is forwarded at this core's position in the outer CheckedEntry.
 func (c *AdapterCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
-	if c.Enabled(ent.Level) {
-		return ce.AddCore(ent, c)
+	checked := c.Core.Check(ent, nil)
+	if checked == nil {
+		return ce
 	}
-	return ce
+	checked.Before(ent, func(ent zapcore.Entry, fields []zapcore.Field) (zapcore.Entry, []zapcore.Field) {
+		c.mirror(ent, fields)
+		return ent, fields
+	})
+	if ce == nil {
+		return checked
+	}
+	forwarder := &checkedEntryCore{Core: c, checked: checked}
+	outer := ce.AddCore(ent, forwarder)
+	forwarder.outer = outer
+	return outer
+}
+
+// checkedEntryCore forwards an admitted CheckedEntry when the outer entry
+// reaches AdapterCore's position in a Tee. This keeps the wrapped core's own
+// hooks and write while preserving cores checked before and after the adapter.
+type checkedEntryCore struct {
+	zapcore.Core
+	checked *zapcore.CheckedEntry
+	outer   *zapcore.CheckedEntry
+}
+
+func (c *checkedEntryCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	c.checked.Entry = ent
+	c.checked.ErrorOutput = c.outer.ErrorOutput
+	c.checked.Write(fields...)
+	return nil
 }
 
 // Write forwards to the wrapped core and emits to loza.
 func (c *AdapterCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	c.mirror(ent, fields)
+	return c.Core.Write(ent, fields)
+}
+
+func (c *AdapterCore) mirror(ent zapcore.Entry, fields []zapcore.Field) {
 	boundFields := c.boundFields()
 	var attrs []loza.Attr
 	switch {
@@ -1038,7 +1069,6 @@ func (c *AdapterCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 	default:
 		loza.ErrorContext(ctx, ent.Message, nil, "zap.event", attrs...)
 	}
-	return c.Core.Write(ent, fields)
 }
 
 // fieldsToAttrs translates zap structured fields into loza attributes so the
