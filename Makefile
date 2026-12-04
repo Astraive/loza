@@ -21,6 +21,7 @@ bootstrap:
 	@./scripts/bootstrap.sh
 
 # Ensure all code generators match the pinned versions before generation.
+# SHA-256 digests are the published digest fields for the protoc v$(PROTOC_VERSION) release assets.
 proto-tools:
 	@set -eu; \
 		actual=""; \
@@ -31,16 +32,23 @@ proto-tools:
 			os=$$(uname -s); \
 			arch=$$(uname -m); \
 			case "$$os/$$arch" in \
-				Linux/x86_64) platform=linux-x86_64 ;; \
-				Linux/aarch64) platform=linux-aarch_64 ;; \
-				Darwin/x86_64) platform=osx-x86_64 ;; \
-				Darwin/arm64|Darwin/aarch64) platform=osx-aarch_64 ;; \
+				Linux/x86_64) platform=linux-x86_64; sha256=af27ea66cd26938fe48587804ca7d4817457a08350021a1c6e23a27ccc8c6904 ;; \
+				Linux/aarch64) platform=linux-aarch_64; sha256=31c5e9e3c7bf013cf41fb97765ee255c140024a6b175b6cc9b64beddd7c23ba7 ;; \
+				Darwin/x86_64) platform=osx-x86_64; sha256=ab124429c1f49951f03b6c0c0e911fec04e2c7c20de5c935e0cde7353bbd016c ;; \
+				Darwin/arm64|Darwin/aarch64) platform=osx-aarch_64; sha256=2c7e92b8b578916937df132b3032e2e8e6c170862ecf7a8333094a6f3d03650c ;; \
 				*) echo "Unsupported protoc bootstrap platform: $$os/$$arch" >&2; exit 1 ;; \
 			esac; \
 			echo "Installing protoc $(PROTOC_VERSION) for $$platform"; \
 			tmp=$$(mktemp -d); \
 			trap 'rm -rf "$$tmp"' EXIT; \
 			curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v$(PROTOC_VERSION)/protoc-$(PROTOC_VERSION)-$$platform.zip" -o "$$tmp/protoc.zip"; \
+			if command -v sha256sum >/dev/null 2>&1; then \
+				printf '%s  %s\n' "$$sha256" "$$tmp/protoc.zip" | sha256sum -c -; \
+			elif command -v shasum >/dev/null 2>&1; then \
+				printf '%s  %s\n' "$$sha256" "$$tmp/protoc.zip" | shasum -a 256 -c -; \
+			else \
+				echo "No SHA-256 checksum utility found (need sha256sum or shasum)" >&2; exit 1; \
+			fi; \
 			unzip -oq "$$tmp/protoc.zip" -d "$$(go env GOPATH)"; \
 		fi
 	@set -eu; \

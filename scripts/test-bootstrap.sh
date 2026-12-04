@@ -64,6 +64,42 @@ done
 grep -Eq '^proto:[[:space:]]*proto-tools([[:space:]]|$)' Makefile ||
     fail "'make proto' does not install its pinned tools"
 
+# A downloaded protoc archive with the wrong digest must never be extracted.
+CHECKSUM_TEST_DIR="$(mktemp -d)"
+cat > "$CHECKSUM_TEST_DIR/protoc" <<'EOF'
+#!/bin/sh
+echo "libprotoc 0"
+EOF
+cat > "$CHECKSUM_TEST_DIR/curl" <<'EOF'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-o" ]; then
+        shift
+        printf 'tampered archive' > "$1"
+        exit 0
+    fi
+    shift
+done
+exit 1
+EOF
+cat > "$CHECKSUM_TEST_DIR/unzip" <<'EOF'
+#!/bin/sh
+touch "$PROTOC_UNZIP_MARKER"
+EOF
+chmod +x "$CHECKSUM_TEST_DIR/protoc" "$CHECKSUM_TEST_DIR/curl" "$CHECKSUM_TEST_DIR/unzip"
+if PATH="$CHECKSUM_TEST_DIR:$PATH" PROTOC_UNZIP_MARKER="$CHECKSUM_TEST_DIR/unzip-called" \
+    make GOBIN_DIR="$CHECKSUM_TEST_DIR" proto-tools >"$CHECKSUM_TEST_DIR/output" 2>&1; then
+    rm -rf "$CHECKSUM_TEST_DIR"
+    fail "proto-tools accepts a protoc archive with a mismatched checksum"
+fi
+if ! grep -Eq 'FAILED|did NOT match' "$CHECKSUM_TEST_DIR/output"; then
+    rm -rf "$CHECKSUM_TEST_DIR"
+    fail "proto-tools failed for a reason other than a protoc checksum mismatch"
+fi
+[ ! -e "$CHECKSUM_TEST_DIR/unzip-called" ] ||
+    fail "proto-tools extracts a protoc archive before validating its checksum"
+rm -rf "$CHECKSUM_TEST_DIR"
+
 # All seven expected generated outputs are present and committed.
 for gen in "${EXPECTED_GEN[@]}"; do
     [ -f "$GEN_DIR/$gen" ] || fail "missing generated file: $gen"
