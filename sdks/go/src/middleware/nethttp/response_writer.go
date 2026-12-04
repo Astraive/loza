@@ -83,14 +83,20 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *responseWriter) flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-		// A successful flush commits the implicit 200 response when no final
-		// status has been written yet. Keep later WriteHeader calls from
-		// changing the status recorded for telemetry.
+	// The standard net/http server exposes FlushError and commits an implicit
+	// 200 response when it flushes. The http.Flusher interface alone does not
+	// guarantee that: for example, net/http/cgi only flushes its buffer. Keep
+	// the tracked response open for Flusher-only writers so a later WriteHeader
+	// can still set the actual final status.
+	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
+		f.FlushError()
 		if !w.wroteHeader {
 			w.wroteHeader = true
 		}
+		return
+	}
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }
 

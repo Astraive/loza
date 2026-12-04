@@ -4,6 +4,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"net/textproto"
+	"sync/atomic"
 	"testing"
 )
 
@@ -90,9 +93,26 @@ func TestMiddlewareRetainsFinalStatusAfterEarlyHintsAndNormalResponses(t *testin
 			})))
 			defer server.Close()
 
-			response, err := server.Client().Get(server.URL)
+			var gotEarlyHints atomic.Bool
+			trace := &httptrace.ClientTrace{
+				Got1xxResponse: func(code int, _ textproto.MIMEHeader) error {
+					if code == http.StatusEarlyHints {
+						gotEarlyHints.Store(true)
+					}
+					return nil
+				},
+			}
+			request, err := http.NewRequest(http.MethodGet, server.URL, nil)
 			if err != nil {
-				t.Fatalf("GET: %v", err)
+				t.Fatalf("NewRequest: %v", err)
+			}
+			request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
+			response, err := server.Client().Do(request)
+			if err != nil {
+				t.Fatalf("Do: %v", err)
+			}
+			if tc.writeHints && !gotEarlyHints.Load() {
+				t.Fatal("client did not receive 103 Early Hints")
 			}
 			body, err := io.ReadAll(response.Body)
 			if closeErr := response.Body.Close(); err == nil {
@@ -118,6 +138,58 @@ func TestMiddlewareRetainsFinalStatusAfterEarlyHintsAndNormalResponses(t *testin
 		})
 	}
 }
+
+func TestMiddlewareFlushDoesNotCommitStatusForFlushOnlyWriter(t *testing.T) {
+	store := configureMemoryStore(t)
+	writer := &flushWithoutCommitWriter{header: make(http.Header)}
+	h := Middleware()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.(http.Flusher).Flush()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, "created")
+	}))
+
+	h.ServeHTTP(writer, httptest.NewRequest(http.MethodGet, "/flush", nil))
+
+	if writer.statusCode != http.StatusCreated {
+		t.Fatalf("served status = %d, want %d", writer.statusCode, http.StatusCreated)
+	}
+	ev := singleEvent(t, store)
+	if ev.StatusCode != writer.statusCode {
+		t.Fatalf("event status_code = %d, want served status %d", ev.StatusCode, writer.statusCode)
+	}
+}
+
+// flushWithoutCommitWriter models supported writers such as net/http/cgi's
+// response writer, whose Flush only flushes a buffer and does not commit a
+// response status.
+type flushWithoutCommitWriter struct {
+	header      http.Header
+	statusCode  int
+	wroteHeader bool
+}
+
+func (w *flushWithoutCommitWriter) Header() http.Header { return w.header }
+
+func (w *flushWithoutCommitWriter) WriteHeader(code int) {
+	if code >= http.StatusContinue && code < http.StatusOK && code != http.StatusSwitchingProtocols {
+		return
+	}
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	w.statusCode = code
+}
+
+func (w *flushWithoutCommitWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return len(p), nil
+}
+
+func (*flushWithoutCommitWriter) Flush() {}
 
 func TestMiddlewareFlushAfterEarlyHintsCommitsImplicitStatus(t *testing.T) {
 	store := configureMemoryStore(t)
