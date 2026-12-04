@@ -304,6 +304,77 @@ func TestMiddlewareSkipsRouteForUnmatchedRequests(t *testing.T) {
 	}
 }
 
+func TestMiddlewareTracksRoutesRegisteredAfterCache(t *testing.T) {
+	store := configureFiber(t, false)
+	app := fiberpkg.New()
+	app.Use(Middleware())
+	app.Get("/first", func(c *fiberpkg.Ctx) error { return c.SendString("first") })
+
+	for _, path := range []string{"/first", "/second"} {
+		if path == "/second" {
+			app.Get(path, func(c *fiberpkg.Ctx) error { return c.SendString("second") })
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		resp, err := app.Test(req)
+		if err != nil {
+			t.Fatalf("app.Test %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	if err := loza.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	events := store.Events()
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2", len(events))
+	}
+	if events[1].Route != "/second" {
+		t.Fatalf("route after registration = %q, want %q", events[1].Route, "/second")
+	}
+}
+
+func TestMiddlewareRecoveredPanicOnlyAttributesEndpointRoute(t *testing.T) {
+	tests := []struct {
+		name, path, wantRoute string
+	}{
+		{name: "matched endpoint", path: "/x", wantRoute: "/x"},
+		{name: "unmatched app.Use", path: "/x/other"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := configureFiber(t, true)
+			app := fiberpkg.New()
+			app.Use(Middleware())
+			handlers := []fiberpkg.Handler{func(c *fiberpkg.Ctx) error {
+				_ = c.Next()
+				panic("boom")
+			}}
+			app.Group("/x", handlers...)
+			app.Get("/x", handlers...)
+
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if err != nil {
+				t.Fatalf("app.Test: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("panic status = %d, want %d", resp.StatusCode, http.StatusInternalServerError)
+			}
+			if err := loza.Flush(context.Background()); err != nil {
+				t.Fatalf("Flush: %v", err)
+			}
+			events := store.Events()
+			if len(events) != 1 {
+				t.Fatalf("events = %d, want 1", len(events))
+			}
+			if events[0].Route != tc.wantRoute {
+				t.Fatalf("panic route = %q, want %q", events[0].Route, tc.wantRoute)
+			}
+		})
+	}
+}
+
 
 func TestMiddlewareRecoversPanicAndAddsRoute(t *testing.T) {
 	store := configureFiber(t, true)

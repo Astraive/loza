@@ -67,7 +67,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 				// make Fiber's error handler disclose it in the response body.
 				status := effectiveStatus(perr)
 				_ = c.SendStatus(status)
-				enrichRoute(ctx, c)
+				enrichRoute(ctx, c, &endpointRoutes)
 				loza.FinishError(ctx, perr, loza.Int("status_code", status))
 				_ = loza.Emit(ctx)
 				err = nil
@@ -151,17 +151,14 @@ func effectiveStatus(err error) int {
 	return fiberpkg.StatusInternalServerError
 }
 
-// enrichRoute attaches the matched fiber route to the event when available.
-// It is shared by the normal and panic paths so route enrichment is not skipped
-// when a handler panics and control unwinds before the post-Next code. Route is
-// a canonical field, so it must be Set (not Enriched) to survive emit-time
-// duplicate-field processing.
-func enrichRoute(ctx context.Context, c *fiberpkg.Ctx) {
-	if c.Route() == nil {
-		return
-	}
-	if route := c.Route().Path; route != "" {
-		_ = loza.Set(ctx, loza.Route(route))
+// enrichRoute attaches a registered endpoint route to the event when available.
+// GetRoutes(true) excludes app.Use routes, which can otherwise be mistaken for
+// an endpoint during recovered-panic attribution.
+func enrichRoute(ctx context.Context, c *fiberpkg.Ctx, cache *endpointRouteCache) {
+	if route := c.Route(); route != nil && !isUnmatchedRoute(route, c.App(), cache) {
+		if route.Path != "" {
+			_ = loza.Set(ctx, loza.Route(route.Path))
+		}
 	}
 }
 
@@ -173,12 +170,14 @@ func (e panicErr) Error() string {
 	return fmt.Sprintf("panic recovered: %v", e.value)
 }
 
-// endpointRouteKey identifies a Fiber route independently of its route type.
-// GetRoutes(true) returns shallow copies that retain the route handlers slice.
+// endpointRouteKey narrows route matches by public fields. Fiber v2 does not
+// expose whether a Route is a USE route, so candidates must also be compared
+// with the registered endpoint Route value, including its private route flags.
 type endpointRouteKey struct {
-	method      string
-	path        string
+	method       string
+	path         string
 	firstHandler *fiberpkg.Handler
+	handlerCount int
 }
 
 func endpointRouteKeyFor(route *fiberpkg.Route) (endpointRouteKey, bool) {
@@ -189,17 +188,21 @@ func endpointRouteKeyFor(route *fiberpkg.Route) (endpointRouteKey, bool) {
 		method:       route.Method,
 		path:         route.Path,
 		firstHandler: &route.Handlers[0],
+		handlerCount: len(route.Handlers),
 	}, true
 }
 
+const maxCachedApps = 8
+
 type cachedEndpointRoutes struct {
-	mu            sync.RWMutex
+	app           *fiberpkg.App
 	handlersCount uint32
-	routes        map[endpointRouteKey]struct{}
+	routes        map[endpointRouteKey][]fiberpkg.Route
 }
 
 type endpointRouteCache struct {
-	apps sync.Map
+	mu   sync.Mutex
+	apps []cachedEndpointRoutes // Most recently used first; bounded to maxCachedApps.
 }
 
 func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Route) bool {
@@ -208,33 +211,61 @@ func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Rou
 		return false
 	}
 
-	value, _ := cache.apps.LoadOrStore(app, &cachedEndpointRoutes{})
-	cached := value.(*cachedEndpointRoutes)
 	handlersCount := app.HandlersCount()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
 
-	cached.mu.RLock()
-	if cached.routes != nil && cached.handlersCount == handlersCount {
-		_, found := cached.routes[key]
-		cached.mu.RUnlock()
+	for i := range cache.apps {
+		cached := &cache.apps[i]
+		if cached.app != app {
+			continue
+		}
+		if cached.handlersCount != handlersCount {
+			cached.handlersCount = handlersCount
+			cached.routes = registeredEndpointRoutes(app)
+		}
+		found := hasEndpointRoute(cached.routes, key, route)
+		if i != 0 {
+			entry := *cached
+			copy(cache.apps[1:i+1], cache.apps[0:i])
+			cache.apps[0] = entry
+		}
 		return found
 	}
-	cached.mu.RUnlock()
 
-	cached.mu.Lock()
-	if cached.routes == nil || cached.handlersCount != handlersCount {
-		routes := make(map[endpointRouteKey]struct{})
-		for _, registered := range app.GetRoutes(true) {
-			if key, ok := endpointRouteKeyFor(&registered); ok {
-				routes[key] = struct{}{}
-			}
-		}
-		cached.routes = routes
-		cached.handlersCount = handlersCount
+	entry := cachedEndpointRoutes{
+		app:           app,
+		handlersCount: handlersCount,
+		routes:        registeredEndpointRoutes(app),
 	}
-	_, found := cached.routes[key]
-	cached.mu.Unlock()
-	return found
+	if len(cache.apps) == maxCachedApps {
+		cache.apps = cache.apps[:maxCachedApps-1]
+	}
+	cache.apps = append(cache.apps, cachedEndpointRoutes{})
+	copy(cache.apps[1:], cache.apps[:len(cache.apps)-1])
+	cache.apps[0] = entry
+	return hasEndpointRoute(entry.routes, key, route)
 }
+
+func registeredEndpointRoutes(app *fiberpkg.App) map[endpointRouteKey][]fiberpkg.Route {
+	routes := make(map[endpointRouteKey][]fiberpkg.Route)
+	for _, registered := range app.GetRoutes(true) {
+		if key, ok := endpointRouteKeyFor(&registered); ok {
+			routes[key] = append(routes[key], registered)
+		}
+	}
+	return routes
+}
+
+func hasEndpointRoute(routes map[endpointRouteKey][]fiberpkg.Route, key endpointRouteKey, route *fiberpkg.Route) bool {
+	for _, registered := range routes[key] {
+		if reflect.DeepEqual(route, &registered) {
+			return true
+		}
+	}
+	return false
+}
+
 
 // isUnmatchedRoute reports whether Fiber's current route is not a registered
 // endpoint route. Ctx.Route can refer to an app.Use route when no endpoint
