@@ -194,7 +194,6 @@ func TestResponseWriterReadFromTracksBytesActuallyWritten(t *testing.T) {
 	}
 }
 
-
 // TestReadFromFallbackReachability pins down the contract documented on
 // responseWriter.readFrom: the io.Copy fallback is unreachable in production
 // because newResponseWriter only exposes ReadFrom for underlying writers that
