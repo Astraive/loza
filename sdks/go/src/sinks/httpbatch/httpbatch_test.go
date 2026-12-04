@@ -486,9 +486,10 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 				}, nil
 			})}
 			got, err := New(Config{
-				URL:       "http://collector.invalid/ingest",
-				BatchSize: 1,
-				Client:    client,
+				URL:           "http://collector.invalid/ingest",
+				BatchSize:     1,
+				FlushInterval: time.Hour,
+				Client:        client,
 			})
 			if err != nil {
 				t.Fatalf("New: %v", err)
