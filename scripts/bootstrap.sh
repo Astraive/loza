@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# bootstrap.sh -- One-command setup for a fresh clone (issue #59).
+# bootstrap.sh -- Regenerate committed protobuf outputs and verify the Go module.
 #
-# Generated protobuf Go code under gen/go/loza/core/ is intentionally not
-# committed. This script installs the pinned protobuf tools if needed,
-# generates that code, and verifies the generated module builds. The ordinary
-# `go build ./...` / `go test ./...` commands for collector and cortex then
-# work as documented.
+# Generated protobuf Go code under gen/go/loza/core/ is committed so fresh
+# checkouts build immediately. This script regenerates it with pinned tools
+# and verifies the generated module still builds.
+#
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
