@@ -6,6 +6,7 @@ All notable changes to the LOZA Go SDK are documented in this file.
 ### Fixed
 
 - Preserve zero-byte response counts when `io.ReaderFrom` returns zero after a write failure.
+- Preserve matched Fiber route templates when handlers return 404 or 405 errors.
 
 ### Changed
 
