@@ -2,7 +2,10 @@
 
 ## Overview
 
-The LOZA specification has been restructured to use canonical sources under `spec/` with deterministic contract generation. Legacy mirror folders (`schema/`, `openapi/`, `proto/`) will continue to work for backward compatibility but are no longer the sources of truth.
+The LOZA specification uses canonical JSON schemas and Collector OpenAPI under
+`spec/`, with deterministic contract generation. Canonical protobuf sources live
+under repository-root `proto/loza/core/`; `spec/schema/` is a deprecated
+read-only compatibility mirror.
 
 This guide helps you migrate to the new structure.
 
@@ -12,11 +15,6 @@ This guide helps you migrate to the new structure.
 spec/
 │   ├── schemas/json/          # ← Canonical LOZA JSON schemas
 │   ├── openapi/               # ← Canonical LOZA OpenAPI specs
-│   ├── cortex/                # ← Canonical Cortex specification
-│   │   ├── CORTEX_*.md        # Documentation
-│   │   ├── schemas/json/      # JSON schemas
-│   │   ├── openapi/           # OpenAPI specs
-│   │   └── proto/             # Protocol buffers
 │   └── shared/                # Shared definitions
 │
 ├── generated/
@@ -29,8 +27,8 @@ spec/
 │
 proto/
   loza/
-    v1/
-      event.proto              # ← Canonical proto source (was spec/proto/loza/core)
+    core/
+      event.proto              # ← Canonical proto source
       ingest.proto
       collector.proto
       cortex.proto
@@ -38,12 +36,15 @@ proto/
 gen/
   go/
     loza/
-      v1/*.pb.go              # ← Generated Go code (was spec/proto/loza/core/*.pb.go)
+      core/*.pb.go             # ← Generated Go code
 
-schema/                  # ← OLD: Compatibility mirror (read-only)
-openapi/                 # ← OLD: Compatibility mirror (read-only)
-proto/                   # ← OLD: Compatibility mirror (read-only)
+spec/schema/               # ← OLD: JSON schema compatibility mirror (read-only)
 ```
+
+The current spec does not publish a `spec/cortex/` source tree or a Cortex
+OpenAPI definition. Its generated Cortex contract has an empty `schemas` object.
+Cortex protobuf sources live under `proto/loza/core/`; historical
+`spec/cortex/...` paths are not loadable current resources.
 
 ## Migration Paths
 
@@ -81,11 +82,9 @@ with open("spec/schemas/json/event.schema.json") as f:
 openapi: $ref: openapi/collector.openapi.yaml
 ```
 
-**NEW** (recommended):
+**Current collector OpenAPI**:
 ```yaml
 openapi: $ref: spec/openapi/collector.openapi.yaml
-# Or for Cortex:
-openapi: $ref: spec/cortex/openapi/cortex.openapi.yaml
 ```
 
 ### For Code That Imports Proto Definitions
@@ -96,14 +95,14 @@ protoc --proto_path=proto \
   proto/loza/core/loza.proto
 ```
 
-**NEW** (recommended):
+**Current protobuf sources**:
 ```bash
 protoc --proto_path=proto \
   proto/loza/core/event.proto
 
-# Or for Cortex:
-protoc --proto_path=spec/cortex/proto \
-  spec/cortex/proto/loza/core/cortex.proto
+# Cortex:
+protoc --proto_path=proto \
+  proto/loza/core/cortex.proto
 ```
 
 ### For Code That Validates Against Generated Contracts
@@ -229,7 +228,7 @@ go run ./cmd/loza proto  # or: make proto
 
 ## Getting Help
 
-- **Questions?** Check `spec/docs/` and `spec/cortex/CORTEX_*.md`
+- **Questions?** See [spec documentation](docs/).
 - **Contract format?** See `generated/contract/loza-contract.json`
 - **Fixtures?** See `fixtures/` and `fixtures/cortex/`
 - **Issues?** File an issue with your migration path question
