@@ -37,6 +37,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 	if eventName == "" {
 		eventName = "http.request"
 	}
+	var endpointRoutes endpointRouteCache
 
 	return func(c *fiberpkg.Ctx) (err error) {
 		ctx := loza.StartEvent(c.UserContext(), loza.Params{
@@ -74,14 +75,9 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 		}()
 
 		err = c.Next()
-		route := ""
-		if !isUnmatchedRoute(err) {
-			if matched := c.Route(); matched != nil {
-				route = matched.Path
-			}
-		}
-		if route != "" {
-			loza.Set(ctx, loza.Route(route))
+		matchedRoute := c.Route()
+		if !isUnmatchedRoute(matchedRoute, c.App(), &endpointRoutes) {
+			loza.Set(ctx, loza.Route(matchedRoute.Path))
 		}
 		if err != nil {
 			// Fiber invokes the configured error handler only after the entire
@@ -177,19 +173,74 @@ func (e panicErr) Error() string {
 	return fmt.Sprintf("panic recovered: %v", e.value)
 }
 
-// isUnmatchedRoute reports whether err is the error Fiber's router produces
-// when no registered route matched the request (404 Not Found) or when the
-// request method is not allowed for a matched path (405 Method Not Allowed).
-//
-// Fiber's Ctx.Route() never returns nil: for an unmatched request it falls
-// back to a synthetic Route whose Path is the raw original request path.
-// Recording that value creates high-cardinality telemetry and can leak
-// path-segment values, so unmatched requests are detected here instead of
-// relying on an always-true nil check.
-func isUnmatchedRoute(err error) bool {
-	var fiberErr *fiberpkg.Error
-	if !errors.As(err, &fiberErr) {
+// endpointRouteKey identifies a Fiber route independently of its route type.
+// GetRoutes(true) returns shallow copies that retain the route handlers slice.
+type endpointRouteKey struct {
+	method      string
+	path        string
+	firstHandler *fiberpkg.Handler
+}
+
+func endpointRouteKeyFor(route *fiberpkg.Route) (endpointRouteKey, bool) {
+	if route == nil || len(route.Handlers) == 0 {
+		return endpointRouteKey{}, false
+	}
+	return endpointRouteKey{
+		method:       route.Method,
+		path:         route.Path,
+		firstHandler: &route.Handlers[0],
+	}, true
+}
+
+type cachedEndpointRoutes struct {
+	mu            sync.RWMutex
+	handlersCount uint32
+	routes        map[endpointRouteKey]struct{}
+}
+
+type endpointRouteCache struct {
+	apps sync.Map
+}
+
+func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Route) bool {
+	key, ok := endpointRouteKeyFor(route)
+	if !ok {
 		return false
 	}
-	return fiberErr.Code == fiberpkg.StatusNotFound || fiberErr.Code == fiberpkg.StatusMethodNotAllowed
+
+	value, _ := cache.apps.LoadOrStore(app, &cachedEndpointRoutes{})
+	cached := value.(*cachedEndpointRoutes)
+	handlersCount := app.HandlersCount()
+
+	cached.mu.RLock()
+	if cached.routes != nil && cached.handlersCount == handlersCount {
+		_, found := cached.routes[key]
+		cached.mu.RUnlock()
+		return found
+	}
+	cached.mu.RUnlock()
+
+	cached.mu.Lock()
+	if cached.routes == nil || cached.handlersCount != handlersCount {
+		routes := make(map[endpointRouteKey]struct{})
+		for _, registered := range app.GetRoutes(true) {
+			if key, ok := endpointRouteKeyFor(&registered); ok {
+				routes[key] = struct{}{}
+			}
+		}
+		cached.routes = routes
+		cached.handlersCount = handlersCount
+	}
+	_, found := cached.routes[key]
+	cached.mu.Unlock()
+	return found
+}
+
+// isUnmatchedRoute reports whether Fiber's current route is not a registered
+// endpoint route. Ctx.Route can refer to an app.Use route when no endpoint
+// matched; App.GetRoutes(true) excludes those middleware routes. Checking the
+// route registry also avoids relying on the response status, since a matched
+// handler can return a 404 or 405 error.
+func isUnmatchedRoute(route *fiberpkg.Route, app *fiberpkg.App, cache *endpointRouteCache) bool {
+	return !cache.contains(app, route)
 }
