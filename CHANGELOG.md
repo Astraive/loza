@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 ## [Unreleased]
 
 ### Fixed
+- Go SDK: GoldenTest rejects snapshots or golden files containing trailing junk or a second JSON value.
 - Kafka adapter: honor Kafka's retriable flag for delivery callbacks, with a
   code-based fallback; permanent and unclassified errors still fail fast.
 

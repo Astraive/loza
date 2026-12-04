@@ -53,3 +53,24 @@ func TestGoldenTestCanonicalComparison(t *testing.T) {
 		t.Fatal("expected canonical JSON comparison to ignore key order and whitespace")
 	}
 }
+func TestGoldenTestRejectsTrailingJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "golden.json")
+	if !loza.GoldenTest(path, `{"value":1}`, true) {
+		t.Fatal("expected update=true to succeed")
+	}
+
+	for _, input := range []string{
+		`{"value":1} trailing`,
+		`{"value":1} {"value":2}`,
+	} {
+		if loza.GoldenTest(path, input) {
+			t.Errorf("expected snapshot %q with trailing content to fail", input)
+		}
+		if err := os.WriteFile(path, []byte(input), 0o644); err != nil {
+			t.Fatalf("failed to write golden file: %v", err)
+		}
+		if loza.GoldenTest(path, `{"value":1}`) {
+			t.Errorf("expected golden file %q with trailing content to fail", input)
+		}
+	}
+}
