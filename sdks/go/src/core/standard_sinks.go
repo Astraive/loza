@@ -430,11 +430,8 @@ func (s *collectorSink) WriteEvent(ctx context.Context, encoded []byte, ev *Even
 		if transportResp.StatusCode >= 300 {
 			return fmt.Errorf("loza: collector returned status %d: %s", transportResp.StatusCode, truncateErrorBody(string(transportResp.Body)))
 		}
-		if retryable, message := collectorResponseHasRetryableError(transportResp.Body); retryable {
-			return fmt.Errorf("loza: collector reported retryable error: %s", message)
-		}
-		if failed, message := collectorResponseHasPermanentBatchFailure(transportResp.Body); failed {
-			return fmt.Errorf("loza: collector reported batch failure: %s", message)
+		if err := collectorAcknowledgementError(transportResp.Body, "loza"); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -454,11 +451,18 @@ func (s *collectorSink) WriteEvent(ctx context.Context, encoded []byte, ev *Even
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("loza: collector returned status %d: %s", resp.StatusCode, truncateErrorBody(string(raw)))
 	}
+	if err := collectorAcknowledgementError(raw, "loza"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func collectorAcknowledgementError(raw []byte, prefix string) error {
 	if retryable, message := collectorResponseHasRetryableError(raw); retryable {
-		return fmt.Errorf("loza: collector reported retryable error: %s", message)
+		return fmt.Errorf("%s: collector reported retryable error: %s", prefix, message)
 	}
 	if failed, message := collectorResponseHasPermanentBatchFailure(raw); failed {
-		return fmt.Errorf("loza: collector reported batch failure: %s", message)
+		return fmt.Errorf("%s: collector reported batch failure: %s", prefix, message)
 	}
 	return nil
 }
@@ -510,6 +514,64 @@ func collectorResponseHasPermanentBatchFailure(raw []byte) (bool, string) {
 	failed, message := resp.PermanentFailure()
 	if !failed {
 		return false, ""
+	}
+	// An aggregate quarantine may report the same outcome both as an error
+	// and as a quarantined ACK. Treat that error as accounted for when the
+	// ACK identifies its event, including by position when its index is absent.
+	var details struct {
+		Quarantined int `json:"quarantined"`
+		Errors      []struct {
+			Index   *int   `json:"index"`
+			EventID string `json:"event_id"`
+		} `json:"errors"`
+		Acks []struct {
+			Index   *int   `json:"index"`
+			EventID string `json:"event_id"`
+			Status  string `json:"status"`
+		} `json:"acks"`
+	}
+	if json.Unmarshal(raw, &details) == nil && details.Quarantined > 0 &&
+		resp.Rejected == 0 && resp.Invalid == 0 {
+		matched := make([]bool, len(resp.Errors))
+		for i, ack := range details.Acks {
+			if i >= len(resp.Acks) || ack.Status != "quarantined" || resp.Acks[i].Retryable {
+				continue
+			}
+			for j, item := range resp.Errors {
+				if j >= len(details.Errors) || item.Retryable || matched[j] {
+					continue
+				}
+				errorDetails := details.Errors[j]
+				identifiersAgree := errorDetails.EventID == "" || ack.EventID == "" ||
+					errorDetails.EventID == ack.EventID
+				samePosition := identifiersAgree && i == j &&
+					(errorDetails.Index == nil || *errorDetails.Index == i) &&
+					(ack.Index == nil || *ack.Index == i)
+				if identifiersAgree &&
+					((errorDetails.EventID != "" && errorDetails.EventID == ack.EventID) ||
+						(errorDetails.Index != nil && ack.Index != nil && *errorDetails.Index == *ack.Index) ||
+						samePosition) {
+					matched[j] = true
+					break
+				}
+			}
+		}
+		allErrorsQuarantined := len(resp.Errors) > 0
+		for i, item := range resp.Errors {
+			if item.Retryable || !matched[i] {
+				allErrorsQuarantined = false
+				break
+			}
+		}
+		for _, ack := range resp.Acks {
+			if !ack.Retryable && (ack.Status == "invalid" || ack.Status == "rejected") {
+				allErrorsQuarantined = false
+				break
+			}
+		}
+		if allErrorsQuarantined {
+			return false, ""
+		}
 	}
 	if strings.TrimSpace(message) == "" || message == "schema_invalid" {
 		for _, ack := range resp.Acks {
@@ -772,7 +834,7 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte) error {
 		if transportResp.StatusCode >= 300 {
 			return fmt.Errorf("httpbatch: unexpected status %d: %s", transportResp.StatusCode, truncateErrorBody(string(transportResp.Body)))
 		}
-		return nil
+		return collectorAcknowledgementError(transportResp.Body, "httpbatch")
 	}
 
 	resp, err := s.cfg.Client.Do(req)
@@ -791,16 +853,7 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte) error {
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("httpbatch: unexpected status %d: %s", resp.StatusCode, truncateErrorBody(string(raw)))
 	}
-	// A successful HTTP status can still carry collector-level failures in the
-	// response body (for example a 207 with rejected/invalid acks). Treat those
-	// the same way collectorSink does so rejected events are not silently lost.
-	if retryable, message := collectorResponseHasRetryableError(raw); retryable {
-		return fmt.Errorf("httpbatch: collector reported retryable error: %s", message)
-	}
-	if failed, message := collectorResponseHasPermanentBatchFailure(raw); failed {
-		return fmt.Errorf("httpbatch: collector reported batch failure: %s", message)
-	}
-	return nil
+	return collectorAcknowledgementError(raw, "httpbatch")
 }
 
 func (s *httpBatchSink) Close(ctx context.Context) error {
