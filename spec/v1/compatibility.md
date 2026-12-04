@@ -119,20 +119,26 @@ Collectors support multiple validation modes for compatibility:
 - Values: `internal`, `confidential`, `restricted`
 - Collectors must respect PII annotations for redaction
 
-## Testing Compatibility
-
 ### Validation Commands
 
 ```bash
-# Validate event against v1 schema
-loza schema validate --file event.json --schema-version v1
+# Validate an event file; strict validation is optional
+loza schema validate event.json
+loza schema validate --strict event.json
 
-# Check compatibility between versions
-loza schema diff --from v0.0.1 --to v0.0.1
+# Send schema metadata to the collector's diff endpoint
+loza schema diff --schema-version v1 --event-version v1 --required event_id,event
 
-# List all schema versions
+# Fetch schema data exposed by the collector
 loza schema list
 ```
+
+Validation accepts an event file as a positional argument; `--file` and
+`--schema-version` are not validation flags. With no file argument the command
+checks local spec assets and does not consume stdin. `schema diff` and
+`schema publish` accept `--schema-version`, `--event-version`, `--required`,
+and `--file`; named-version comparison flags (`--from`/`--to`) are not
+implemented.
 
 ### Golden Test Files
 

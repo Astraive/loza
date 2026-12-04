@@ -80,23 +80,34 @@ spec/                          # ← Canonical sources
 
 ### Validate an Event
 
-```bash
-# Validate against v1 schema
-loza schema validate --file event.json --schema-version v1
-
-# Validate from stdin
-echo '{"schema_version":"v1","event_version":"v1","event_id":"...","timestamp":"...","service":"...","event":"user.login","kind":"event"}' | loza schema validate
+# Validate an event file (strict mode is optional)
+loza schema validate event.json
+loza schema validate --strict event.json
 ```
 
-### View Schema Versions
+With no event-file argument, `loza schema validate` checks the local spec
+assets; it does not read an event from stdin. The CLI does not currently offer
+schema selection on validation.
+
+### View Schema Data
 
 ```bash
-# List all available schema versions
+# Fetch the schema data exposed by the collector
 loza schema list
 
-# Show differences between versions
-loza schema diff --from v1 --to v1
+# Submit a schema-diff request using supported mutation fields
+loza schema diff --schema-version v1 --event-version v1 --required event_id,event
 ```
+
+`schema diff` and `schema publish` accept `--schema-version`, `--event-version`,
+`--required`, or `--file` (a JSON payload file). They do not compare named
+versions via `--from`/`--to`; comparison semantics are not implemented by this
+CLI. `schema fetch` downloads local spec assets; it is not a schema listing
+operation.
+
+Schema syntax and compatibility checks remain available through the documented
+repository scripts below, not `schema validate-schema` or
+`schema check-compatibility` CLI subcommands.
 
 ## Schema Overview
 
@@ -271,11 +282,11 @@ python scripts/check_conformance.py
 ### Schema Validation
 
 ```bash
-# Validate schema syntax
-loza schema validate-schema --file v1/event.schema.json
+# Validate event data (pass the file as a positional argument)
+loza schema validate event.json
 
-# Check backward compatibility
-loza schema check-compatibility --base v1 --target v1
+# Check local references, README/auth docs, registry, and strict-schema consistency
+python scripts/check_spec_contract.py
 ```
 
 ## License
