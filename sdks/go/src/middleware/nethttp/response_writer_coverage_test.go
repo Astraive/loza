@@ -75,13 +75,45 @@ func (*shrinkingReaderFrom) ReadFrom(r io.Reader) (int64, error) {
 	return 3, nil
 }
 
-// zeroReportingReaderFrom models a ReaderFrom implementation that consumes the
-// source but does not report a byte count, exercising the fallback to cr.n.
-type zeroReportingReaderFrom struct{ *baseTestWriter }
+// zeroReportingReaderFrom reads the source and reports zero bytes written.
+type zeroReportingReaderFrom struct {
+	*baseTestWriter
+	err error
+}
 
-func (*zeroReportingReaderFrom) ReadFrom(r io.Reader) (int64, error) {
+func (w *zeroReportingReaderFrom) ReadFrom(r io.Reader) (int64, error) {
 	_, _ = io.Copy(io.Discard, r)
-	return 0, nil
+	return 0, w.err
+}
+
+func TestResponseWriterReadFromPreservesZeroWritesOnError(t *testing.T) {
+	base := &responseWriter{ResponseWriter: &zeroReportingReaderFrom{
+		baseTestWriter: newBaseTestWriter(),
+		err:            io.ErrShortWrite,
+	}}
+	n, err := base.readFrom(strings.NewReader("0123456789"))
+	if n != 0 {
+		t.Fatalf("ReadFrom returned n=%d, want 0", n)
+	}
+	if err != io.ErrShortWrite {
+		t.Fatalf("ReadFrom error = %v, want %v", err, io.ErrShortWrite)
+	}
+	if base.bytes != 0 {
+		t.Fatalf("response bytes = %d, want 0", base.bytes)
+	}
+}
+
+func TestResponseWriterReadFromPreservesZeroWritesOnSuccess(t *testing.T) {
+	base := &responseWriter{ResponseWriter: &zeroReportingReaderFrom{
+		baseTestWriter: newBaseTestWriter(),
+	}}
+	n, err := base.readFrom(strings.NewReader(""))
+	if n != 0 || err != nil {
+		t.Fatalf("ReadFrom = n:%d err:%v, want n:0 err:nil", n, err)
+	}
+	if base.bytes != 0 {
+		t.Fatalf("response bytes = %d, want 0", base.bytes)
+	}
 }
 
 type maskHPR struct{ *baseTestWriter }
@@ -159,22 +191,6 @@ func TestResponseWriterReadFromTracksBytesActuallyWritten(t *testing.T) {
 	}
 	if base.bytes != 3 {
 		t.Fatalf("response bytes = %d, want 3 (bytes written, not the 10 bytes read)", base.bytes)
-	}
-}
-
-func TestResponseWriterReadFromFallsBackToSourceCountWhenWriterReportsZero(t *testing.T) {
-	// When the underlying ReaderFrom reports no byte count, the number of
-	// bytes read from the source is the best available estimate.
-	base := &responseWriter{ResponseWriter: &zeroReportingReaderFrom{newBaseTestWriter()}}
-	n, err := base.readFrom(strings.NewReader("0123456789"))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if n != 0 {
-		t.Fatalf("ReadFrom returned n=%d, want 0 (caller contract preserved)", n)
-	}
-	if base.bytes != 10 {
-		t.Fatalf("response bytes = %d, want 10 (fallback to source count)", base.bytes)
 	}
 }
 
