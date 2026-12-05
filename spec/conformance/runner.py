@@ -530,8 +530,8 @@ def _normalize_timeout_output(output: str | bytes | None) -> str:
     if output is None:
         return ""
     if isinstance(output, bytes):
-        return output.decode(locale.getpreferredencoding(False), errors="replace")
-    return output
+        output = output.decode(locale.getpreferredencoding(False), errors="replace")
+    return output.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _run_check(
@@ -573,7 +573,7 @@ def _run_check(
             returncode=TIMEOUT_RETURN_CODE,
             duration_s=duration_s,
             stdout=stdout,
-            stderr=f"{reason}\n{stderr}".strip(),
+            stderr=f"{reason}\n{stderr}" if stderr else reason,
         )
     except OSError as exc:
         duration_s = time.perf_counter() - started
