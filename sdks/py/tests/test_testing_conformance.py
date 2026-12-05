@@ -8,6 +8,12 @@ import loza
 from loza.testkit.helpers import golden_test
 
 
+def test_assert_event_reads_nested_attributes_from_event_payload():
+    from loza.testkit.helpers import AssertEvent
+
+    AssertEvent({"attrs": {"user": {"id": "u_123"}}}, **{"attrs.user.id": "u_123"})
+
+
 def test_testing_and_conformance_helpers():
     logger, sink = loza.TestLogger()
     logger.info("hello")
