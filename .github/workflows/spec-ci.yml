@@ -82,6 +82,8 @@ jobs:
         working-directory: sdks/js
       - name: Install conformance dependencies
         run: python -m pip install --upgrade pip jsonschema pytest
+      - name: Test conformance runner workspace gating
+        run: python -m unittest spec.tests.test_conformance_runner_skips
       - name: Install Python SDK
         run: pip install -e sdks/py
       - name: Check fixture conformance

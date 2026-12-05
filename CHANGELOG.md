@@ -14,6 +14,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 - JavaScript SDK: `withoutEvent` now reliably runs callbacks outside the active event context.
 - JavaScript SDK: logger-created HTTP sinks now forward configured collector stats handlers.
+- Spec conformance runner now gates each LQL check on its own client directory,
+  preserving available Go, Python, and JavaScript checks when the standalone
+  Rust LQL checkout is unavailable.
+
 - Documentation: correct the pipe separators in Collector and main-guide LQL examples.
 - Go SDK HTTP batch sinks now surface collector rejection acknowledgements consistently across direct and transport-backed clients.
 - Go SDK: storage path prefixes now drop segments containing query (`?`) or fragment (`#`) delimiters.

@@ -231,7 +231,9 @@ class TestLqlClientWorkspaceGate(unittest.TestCase):
             if standalone_repo_present:
                 standalone_lql_root.mkdir()
             for command, cwd in cwd_by_command.items():
-                if command != missing_client:
+                if command != missing_client and (
+                    command != "cargo" or standalone_repo_present
+                ):
                     cwd.mkdir(parents=True)
 
             checks = [
@@ -241,10 +243,9 @@ class TestLqlClientWorkspaceGate(unittest.TestCase):
             executed = []
             results = []
 
-            def run_check(check, verbose, timeout=None):
+            def run_check(check, verbose, timeout=None, json_output=False):
                 executed.append(check.description)
                 return _passed_result(check)
-
             def capture_results(check_results):
                 results.extend(check_results)
 
