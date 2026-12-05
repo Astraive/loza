@@ -4,7 +4,6 @@ import (
 	"testing"
 )
 
-
 func TestBuildEventSeverityDefaultsAndMappings(t *testing.T) {
 	want := []struct {
 		level Level

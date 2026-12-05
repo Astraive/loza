@@ -67,9 +67,9 @@ func TestDebugAndDebugContextKeepDebugLevel(t *testing.T) {
 }
 func TestDebugSeverityIsSerialized(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
+		name   string
 		params Params
-		want  string
+		want   string
 	}{
 		{name: "explicit debug", params: (Params{Event: "explicit.debug"}).WithLevel(LevelDebug), want: "debug"},
 		{name: "omitted defaults to info", params: Params{Event: "omitted.level"}, want: "info"},

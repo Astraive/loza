@@ -181,7 +181,7 @@ func TestImmediateLoggerAndHelpers(t *testing.T) {
 	lg.Warn("wrn")
 	lg.Error("err")
 	debugCtx := lg.StartEvent(context.Background(), loza.Params{
-		Event: "logger.debug_params",
+		Event:    "logger.debug_params",
 		Level:    loza.LevelDebug,
 		LevelSet: true,
 	})

@@ -7,10 +7,10 @@ import "time"
 // goes in Custom or is added later via Enrich.
 type Params struct {
 	// ── Identity ────────────────────────────────────────────────────────────
-	Event   string
-	Name    string
-	Kind    string
-	Message string
+	Event    string
+	Name     string
+	Kind     string
+	Message  string
 	Level    Level
 	LevelSet bool // Set when LevelDebug is explicitly requested; zero otherwise means omitted.
 

@@ -167,12 +167,12 @@ const (
 	LOZA_INGEST_API_VERSION = core.LOZA_INGEST_API_VERSION
 	LOZA_EVENT_VERSION      = core.LOZA_EVENT_VERSION
 
-	LevelDebug       = core.LevelDebug
-	LevelInfo        = core.LevelInfo
-	LevelNotice      = core.LevelNotice
-	LevelWarn        = core.LevelWarn
-	LevelError       = core.LevelError
-	LevelFatal       = core.LevelFatal
+	LevelDebug  = core.LevelDebug
+	LevelInfo   = core.LevelInfo
+	LevelNotice = core.LevelNotice
+	LevelWarn   = core.LevelWarn
+	LevelError  = core.LevelError
+	LevelFatal  = core.LevelFatal
 
 	// Backpressure policies
 	Block        = core.Block
