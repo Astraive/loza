@@ -62,10 +62,15 @@ func TestHandleSchemaPublishSaveFailureDoesNotMutateRegistry(t *testing.T) {
 				t.Fatalf("write original registry: %v", err)
 			}
 
-			// Force saveSchemaRegistryFile to fail: it writes to path+".tmp",
-			// which cannot be a directory.
-			if err := os.Mkdir(regPath+".tmp", 0o755); err != nil {
-				t.Fatalf("block tmp file: %v", err)
+			// Preserve the prior registry bytes, then make the destination a
+			// directory. The save's temporary file can be written, but its
+			// atomic rename over a directory must fail on every filesystem.
+			originalPath := filepath.Join(dir, "original-registry.json")
+			if err := os.Rename(regPath, originalPath); err != nil {
+				t.Fatalf("preserve original registry: %v", err)
+			}
+			if err := os.Mkdir(regPath, 0o755); err != nil {
+				t.Fatalf("block registry destination: %v", err)
 			}
 
 			cfg := testCollectorConfig()
@@ -87,9 +92,9 @@ func TestHandleSchemaPublishSaveFailureDoesNotMutateRegistry(t *testing.T) {
 				t.Fatalf("in-memory registry mutated on save failure: got %#v, want %#v", state.cfg.schemaRegistry, original)
 			}
 
-			diskData, err := os.ReadFile(regPath)
+			diskData, err := os.ReadFile(originalPath)
 			if err != nil {
-				t.Fatalf("read persisted registry: %v", err)
+				t.Fatalf("read preserved registry: %v", err)
 			}
 			if string(diskData) != string(originalData) {
 				t.Fatalf("persisted registry changed on save failure: got %s, want %s", diskData, originalData)
