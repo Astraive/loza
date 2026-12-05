@@ -232,7 +232,7 @@ func (l *Logger) StartEvent(ctx context.Context, params Params) context.Context 
 
 	ev := buildEvent(params, &cfg)
 	ev.SetLogger(l)
-	notifyEventCreated(cfg.StatsHandler)
+	notifyEventCreated(cfg.StatsHandler, ev)
 	return storeEvent(ctx, ev)
 }
 
@@ -545,6 +545,9 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 			}
 		}
 	}
+	releaseEventSlot := func() {
+		notifyEventTerminated(stats, ev)
+	}
 	notifyError := func(err error) {
 		if err != nil && stats != nil {
 			stats.OnError(err)
@@ -561,27 +564,32 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 
 	// Sampling
 	if cfg.Sampler != nil && !cfg.Sampler.ShouldSample(ev) {
-		notifyDrop("sampled_out")
 		if err := ev.beginEmit(); err != nil {
 			return err
 		}
-		ev.markEmitted()
+		notifyDrop("sampled_out")
+		if ev.markEmitted() {
+			releaseEventSlot()
+		}
 		return nil
 	}
 	if cfg.Strict {
 		if err := validateStrictEvent(ev, cfg); err != nil {
 			notifyError(err)
-			ev.markValidationFailed()
+			if ev.markValidationFailed() {
+				releaseEventSlot()
+			}
 			return err
 		}
 	}
 	if err := applyDuplicateFieldPolicy(ev, cfg.DuplicateFieldPolicy); err != nil {
 		notifyError(err)
-		ev.markValidationFailed()
+		if ev.markValidationFailed() {
+			releaseEventSlot()
+		}
 		return err
 	}
 	if err := ev.beginEmit(); err != nil {
-		notifyDrop("already_closed")
 		return err
 	}
 
@@ -620,24 +628,32 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 	if err != nil {
 		pool.Put(buf)
 		notifyError(err)
-		ev.markValidationFailed()
+		if ev.markValidationFailed() {
+			releaseEventSlot()
+		}
 		return fmt.Errorf("loza: encode: %w", err)
 	}
 	if cfg.Security.MaxEventBytes > 0 && len(buf) > cfg.Security.MaxEventBytes && cfg.Security.DropOversizedEvents {
 		pool.Put(buf)
 		notifyDrop("oversized_event")
-		ev.markDeliveryFailed()
+		if ev.markDeliveryFailed() {
+			releaseEventSlot()
+		}
 		return nil
 	}
 	if cfg.Strict && cfg.Security.MaxEventBytes > 0 && len(buf) > cfg.Security.MaxEventBytes {
 		pool.Put(buf)
-		ev.markValidationFailed()
+		if ev.markValidationFailed() {
+			releaseEventSlot()
+		}
 		return fmt.Errorf("loza: strict mode: event exceeds max_event_bytes (%d > %d)", len(buf), cfg.Security.MaxEventBytes)
 	}
 	if cfg.Strict && cfg.ValidateEncoded {
 		if err := speccontract.ValidateEventBytes(bytes.TrimSpace(buf), true); err != nil {
 			pool.Put(buf)
-			ev.markValidationFailed()
+			if ev.markValidationFailed() {
+				releaseEventSlot()
+			}
 			return fmt.Errorf("loza: strict mode: generated spec validation failed: %w", err)
 		}
 	}
@@ -655,14 +671,18 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 		enqueued, err = pipeline.Enqueue(item)
 		if err != nil {
 			notifyError(err)
-			ev.markDeliveryFailed()
-			notifyDeliveryFailed(err)
+			if ev.markDeliveryFailed() {
+				notifyDeliveryFailed(err)
+				releaseEventSlot()
+			}
 		} else if enqueued {
-			notifyEmit()
-			ev.markEmitted()
-		} else {
-			ev.markDeliveryFailed()
+			if ev.markEmitted() {
+				notifyEmit()
+				releaseEventSlot()
+			}
+		} else if ev.markDeliveryFailed() {
 			notifyDeliveryFailed(errors.New("async enqueue rejected"))
+			releaseEventSlot()
 		}
 	} else {
 		failed := false
@@ -685,11 +705,13 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 			}
 		}
 		if delivered {
-			notifyEmit()
-			ev.markEmitted()
-		} else {
-			ev.markDeliveryFailed()
+			if ev.markEmitted() {
+				notifyEmit()
+				releaseEventSlot()
+			}
+		} else if ev.markDeliveryFailed() {
 			notifyDeliveryFailed(err)
+			releaseEventSlot()
 		}
 	}
 
@@ -709,9 +731,15 @@ type eventFinishedObserver interface {
 type emitDurationObserver interface {
 	ObserveEmitDuration(time.Duration)
 }
+type eventTerminalHandler interface {
+	OnEventTerminated(ev *Event)
+}
 
-func notifyEventCreated(handler StatsHandler) {
+func notifyEventCreated(handler StatsHandler, ev *Event) {
 	if observer, ok := handler.(eventCreatedObserver); ok {
+		if terminal, ok := handler.(eventTerminalHandler); ok {
+			ev.bufferSlotOwner = terminal
+		}
 		observer.OnEventCreated()
 	}
 }
@@ -726,6 +754,12 @@ func notifyEmitDuration(handler StatsHandler, duration time.Duration) {
 	if observer, ok := handler.(emitDurationObserver); ok {
 		observer.ObserveEmitDuration(duration)
 	}
+}
+func notifyEventTerminated(_ StatsHandler, ev *Event) {
+	if ev == nil || ev.bufferSlotOwner == nil || !ev.bufferSlotReleased.CompareAndSwap(false, true) {
+		return
+	}
+	ev.bufferSlotOwner.OnEventTerminated(ev)
 }
 
 func validateStrictEvent(ev *Event, cfg Config) error {
