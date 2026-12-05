@@ -48,8 +48,10 @@ sequenceDiagram
 
 ### Build from Source
 
-The collector imports generated protobuf Go code that is not committed. From a
-fresh clone, run the one-command bootstrap from the repository root first:
+Generated protobuf Go code under `gen/go/loza/core/` is committed, so a fresh
+checkout can build the collector without running code generation first. After
+changing a `.proto` file under `proto/loza/core/`, run `make bootstrap` from the
+repository root to regenerate the code with pinned tools:
 
 ```bash
 make bootstrap

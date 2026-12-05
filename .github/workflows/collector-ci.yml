@@ -12,8 +12,6 @@ on:
       - "Makefile"
       - "scripts/**"
       - "gen/go/**"
-      - "Makefile"
-      - "scripts/check-proto-sync.sh"
   pull_request:
     branches: [main]
     paths:
@@ -25,15 +23,11 @@ on:
       - "Makefile"
       - "scripts/**"
       - "gen/go/**"
-      - "Makefile"
-      - "scripts/check-proto-sync.sh"
 
 permissions:
   contents: read
 
 jobs:
-  fresh-clone-bootstrap:
-    name: Verify clean-clone protobuf bootstrap
   clean-clone-build:
     name: Fresh clone builds without codegen
     runs-on: ubuntu-latest
@@ -53,8 +47,8 @@ jobs:
               echo "Missing generated file: gen/go/loza/core/$f"
               exit 1
             }
+            git ls-files --error-unmatch "gen/go/loza/core/$f" >/dev/null
           done
-          git ls-files --error-unmatch gen/go/loza/core/event.pb.go >/dev/null
 
       # Deliberately no `make proto` here: this proves a fresh checkout builds.
       - name: Build collector from clean clone
@@ -64,7 +58,6 @@ jobs:
       - name: Build cortex from clean clone
         working-directory: cortex
         run: go build ./...
-
   proto-sync:
     name: Check proto files are in sync
     runs-on: ubuntu-latest
@@ -76,19 +69,8 @@ jobs:
         with:
           go-version: "1.26.11"
 
-      - name: Bootstrap with the documented one-command path
+      - name: Test committed-output bootstrap and sync
         run: bash scripts/test-bootstrap.sh
-
-  proto-sync:
-    name: Check proto files are in sync
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: "1.26.11"
 
       - name: Check Go formatting
         run: bash scripts/fmt-check.sh

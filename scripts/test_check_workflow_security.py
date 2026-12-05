@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import re
 import importlib.util
+
 import unittest
 from pathlib import Path
 
@@ -20,9 +22,58 @@ USES_RE = _MODULE.USES_RE
 PINNED_ACTION_RE = _MODULE.PINNED_ACTION_RE
 
 SHA = "a" * 40
+INDEPENDENT_USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
+
+
+def external_action_refs(lines: list[str]) -> list[tuple[int, str]]:
+    refs = []
+    for lineno, line in enumerate(lines, 1):
+        match = INDEPENDENT_USES_RE.match(line)
+        if match is None:
+            continue
+        ref = match.group(1)
+        if not ref.startswith("./"):
+            refs.append((lineno, ref))
+    return refs
+
 
 
 class CheckWorkflowSecurityTests(unittest.TestCase):
+    def test_inventory_covers_named_steps_and_reusable_jobs(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            f"      - name: checkout\n"
+            f"        uses: actions/checkout@{SHA}\n"
+            "  reuse:\n"
+            f"    uses: actions/reusable-workflow@{SHA}\n"
+        )
+        lines = workflow.splitlines()
+        refs = external_action_refs(lines)
+        self.assertEqual(
+            [ref for _, ref in refs],
+            [f"actions/checkout@{SHA}", f"actions/reusable-workflow@{SHA}"],
+        )
+        self.assertEqual(
+            external_action_refs(["uses: ./.github/workflows/local.yml"]), []
+        )
+        for lineno, ref in refs:
+            mutated = lines.copy()
+            mutated[lineno - 1] = mutated[lineno - 1].replace(
+                ref, f"{ref.split('@', 1)[0]}@not-a-sha", 1
+            )
+            findings = check_file("\n".join(mutated), "inventory.yml")
+            self.assertTrue(
+                any(
+                    f"inventory.yml:{lineno}: action must" in finding
+                    for finding in findings
+                ),
+                f"checker missed {ref!r}",
+            )
+
     def test_unpinned_action_is_rejected(self) -> None:
         workflow = (
             "permissions:\n"
@@ -133,24 +184,32 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
         findings = check_directory(directory)
         self.assertEqual(findings, [], "\n".join(findings))
 
-        # Explicitly assert every external ref keeps its owner/repo prefix so
-        # a bare-SHA regression cannot slip through again.
-        external = []
+        # Independently inventory action references; a checker parser regression
+        # must not silently skip one while this workflow check still passes.
         for path in sorted(directory.glob("*.y*ml")):
-            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                match = USES_RE.match(line)
-                if match is None:
-                    continue
-                ref = match.group(1)
-                if ref.startswith("./"):
-                    continue
-                external.append((path.name, lineno, ref))
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for lineno, ref in external_action_refs(lines):
                 self.assertIsNotNone(
                     PINNED_ACTION_RE.fullmatch(ref),
                     f"{path.name}:{lineno}: invalid action reference {ref!r}",
                 )
-                self.assertNotRegex(ref, r"^[0-9a-f]{40}$", "bare SHA is not resolvable")
-        self.assertEqual(len(external), 110)
+
+                # Prove the checker actually visits this independently found ref.
+                mutated_lines = lines.copy()
+                action = ref.split("@", 1)[0]
+                mutated_lines[lineno - 1] = lines[lineno - 1].replace(
+                    ref, f"{action}@not-a-sha", 1
+                )
+                mutated_findings = check_file(
+                    "\n".join(mutated_lines), path.name
+                )
+                self.assertTrue(
+                    any(
+                        f"{path.name}:{lineno}: action must" in finding
+                        for finding in mutated_findings
+                    ),
+                    f"{path.name}:{lineno}: checker missed {ref!r}",
+                )
 
 
 if __name__ == "__main__":

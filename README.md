@@ -537,17 +537,18 @@ cd collector && go test ./...
 
 ## Development
 
-The Go protobuf code in `gen/go/loza/core/` is generated, not committed. From a
-fresh clone, run the single bootstrap command once to install the pinned protobuf
-tools and generate that code before building any Go service:
+Generated Go protobuf code in `gen/go/loza/core/` is committed, so a fresh
+clone can build the Go services without running code generation. After changing
+a `.proto` file under `proto/loza/core/`, regenerate and verify the committed
+outputs from the repository root:
 
 ```bash
-git clone https://github.com/astraive/loza.git
-cd loza
 make bootstrap
+make check-proto
 ```
 
-Afterwards, the usual commands work:
+`make bootstrap` installs the pinned tools, regenerates the protobuf code, and
+builds the generated Go module.
 
 ```bash
 # Collector tests
