@@ -1374,16 +1374,30 @@ func TestTailStreamsAcceptedEvents(t *testing.T) {
 		done <- strings.TrimSpace(line)
 	}()
 
-	postResp, err := http.Post(srv.URL+"/ingest", "application/json", strings.NewReader(`{"event":"tail.event"}`))
+	event := `{"event_id":"tail-event","schema_version":"v1","event_version":"v1","timestamp":"2026-12-05T00:00:00Z","service":"test","event":"tail.event","kind":"event","collector":"default"}`
+	postResp, err := http.Post(srv.URL+"/ingest", "application/json", strings.NewReader(event))
 	if err != nil {
 		t.Fatalf("post ingest: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, postResp.Body)
+	var ingestResp ingest.Response
+	if err := json.NewDecoder(postResp.Body).Decode(&ingestResp); err != nil {
+		postResp.Body.Close()
+		t.Fatalf("decode ingest response: %v", err)
+	}
 	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected ingest status %d, got %d: %+v", http.StatusAccepted, postResp.StatusCode, ingestResp)
+	}
+	if ingestResp.Accepted != 1 || ingestResp.Invalid != 0 {
+		t.Fatalf("expected one accepted event and no invalid events, got %+v", ingestResp)
+	}
+	if len(ingestResp.Acks) != 1 || ingestResp.Acks[0].EventID != "tail-event" {
+		t.Fatalf("expected acknowledgement for tail-event, got %+v", ingestResp.Acks)
+	}
 
 	select {
 	case line := <-done:
-		if line != `{"event":"tail.event"}` {
+		if line != event {
 			t.Fatalf("unexpected tail line: %q", line)
 		}
 	case <-time.After(2 * time.Second):

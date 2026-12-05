@@ -102,18 +102,15 @@ func TestCloseFlushesBufferedDataOnce(t *testing.T) {
 }
 
 // newFailingFlushSink builds a sink whose final flush fails deterministically
-// without any network access: the GCS writer validates the object name
-// client-side and rejects the invalid UTF-8 key before issuing a request.
+// without any network access.
 func newFailingFlushSink() *sink {
-	invalidKey := string([]byte{0xff, 0xfe})
 	s := &sink{
-		cfg: Config{
-			Client:      &storage.Client{},
-			Bucket:      "bucket",
-			ObjectKeyFn: func() string { return invalidKey },
-		},
+		cfg:       Config{Bucket: "bucket"},
 		batchSize: 10,
 		stop:      make(chan struct{}),
+		putObjectFn: func(context.Context, []byte) error {
+			return errors.New("object name is not valid UTF-8")
+		},
 	}
 	s.buf.WriteString(`{"event_id":"e1"}` + "\n")
 	s.count = 1

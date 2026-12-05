@@ -266,6 +266,20 @@ type discardWriteCloser struct{}
 func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
 func (discardWriteCloser) Close() error                { return nil }
 
+type responseWriteCloser struct {
+	writer   *io.PipeWriter
+	response string
+}
+
+func (w responseWriteCloser) Write(p []byte) (int, error) {
+	if _, err := io.WriteString(w.writer, w.response); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (w responseWriteCloser) Close() error { return w.writer.Close() }
+
 // signalingReader reports the first Read call and can be held open with gate.
 // It lets a test observe which pipe a reader goroutine actually attached to.
 type signalingReader struct {
@@ -292,15 +306,24 @@ func (r *signalingReader) Read(p []byte) (int, error) {
 // a reply belonging to another (for example, stale) request must not satisfy
 // the in-flight one.
 func TestRequestLockedRejectsMismatchedResponseID(t *testing.T) {
+	reader, writer := io.Pipe()
 	compiler := &lqlStdioCompiler{
-		stdin:    discardWriteCloser{},
-		stdout:   bufio.NewReader(strings.NewReader(`{"id":999,"result":{"ok":true}}` + "\n")),
+		stdin:    responseWriteCloser{writer: writer, response: "{\"id\":999,\"result\":{\"stale\":true}}\n"},
+		stdout:   bufio.NewReader(reader),
 		protocol: 1,
 		language: "0.1",
 	}
-	_, err := compiler.requestLocked(context.Background(), "compile", map[string]any{})
-	if err == nil || !strings.Contains(err.Error(), "id mismatch") {
-		t.Fatalf("expected response id mismatch error, got %v", err)
+	compiler.mu.Lock()
+	compiler.startReaderLocked()
+	compiler.mu.Unlock()
+	defer func() {
+		_ = writer.Close()
+		<-compiler.readerDone
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := compiler.requestLocked(ctx, "compile", map[string]any{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected mismatched response to be ignored until the request deadline, got %v", err)
 	}
 }
 
@@ -329,6 +352,9 @@ func TestRequestLockedBindsReaderBeforeTimeout(t *testing.T) {
 			protocol: 1,
 			language: "0.1",
 		}
+		compiler.mu.Lock()
+		compiler.startReaderLocked()
+		compiler.mu.Unlock()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // make the request return through ctx.Done() immediately
 
@@ -356,30 +382,48 @@ func TestRequestLockedBindsReaderBeforeTimeout(t *testing.T) {
 // lqlRecordingWriter captures the request frame without requiring the external
 // lql binary, so reply correlation can be tested in isolation.
 type lqlRecordingWriter struct {
-	buf *bytes.Buffer
+	buf      *bytes.Buffer
+	response responseWriteCloser
 }
 
-func (w lqlRecordingWriter) Write(p []byte) (int, error) { return w.buf.Write(p) }
-func (lqlRecordingWriter) Close() error                  { return nil }
+func (w lqlRecordingWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if _, err := w.response.Write(p); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
 
-func newFramedTestCompiler(replies []string, nextID int64) (*lqlStdioCompiler, *bytes.Buffer) {
+func (w lqlRecordingWriter) Close() error { return w.response.Close() }
+
+func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlStdioCompiler, *bytes.Buffer) {
+	t.Helper()
 	written := &bytes.Buffer{}
 	framed := ""
 	if len(replies) > 0 {
 		framed = strings.Join(replies, "\n") + "\n"
 	}
+	reader, writer := io.Pipe()
 	compiler := &lqlStdioCompiler{
-		stdin:  lqlRecordingWriter{buf: written},
-		stdout: bufio.NewReader(strings.NewReader(framed)),
+		stdin:  lqlRecordingWriter{buf: written, response: responseWriteCloser{writer: writer, response: framed}},
+		stdout: bufio.NewReader(reader),
 		nextID: nextID,
 	}
+	compiler.startReaderLocked()
+	t.Cleanup(func() {
+		_ = compiler.stdin.Close()
+		<-compiler.readerDone
+	})
 	return compiler, written
 }
 
 // A stale reply (from a previous request or older process) that arrives before
 // the matching reply must not be returned as the current response.
 func TestLQLRequestLockedCorrelatesReplyByID(t *testing.T) {
-	compiler, written := newFramedTestCompiler([]string{
+	compiler, written := newFramedTestCompiler(t, []string{
 		`{"id":1,"result":{"marker":"stale-from-old-process"}}`,
 		`{"id":41,"result":{"marker":"stale-previous-request"}}`,
 		`{"id":42,"result":{"marker":"correct"}}`,
@@ -415,15 +459,15 @@ func TestLQLRequestLockedCorrelatesReplyByID(t *testing.T) {
 // When the only available reply carries a different id, the request must fail
 // rather than silently accepting that reply as its own.
 func TestLQLRequestLockedRejectsMismatchedReply(t *testing.T) {
-	compiler, _ := newFramedTestCompiler([]string{
+	compiler, _ := newFramedTestCompiler(t, []string{
 		`{"id":7,"result":{"marker":"stale"}}`,
 	}, 41)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	response, err := compiler.requestLocked(ctx, "compile", map[string]any{})
-	if err == nil {
-		t.Fatalf("expected mismatched-id reply to be rejected, got response %+v", response)
+	_, err := compiler.requestLocked(ctx, "compile", map[string]any{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected mismatched-id reply to be ignored until the request deadline, got %v", err)
 	}
 }
 

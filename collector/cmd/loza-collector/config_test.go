@@ -558,7 +558,7 @@ func TestMarshalPrintableConfigRedactsEveryCredential(t *testing.T) {
 			t.Errorf("config print leaked %s value %q", field, secret)
 		}
 	}
-	if got := strings.Count(printed, redactedSecret); got < len(secrets) {
+	if got := strings.Count(printed, collectorconfig.RedactedMarker); got < len(secrets) {
 		t.Errorf("expected at least %d redaction markers, got %d:\n%s", len(secrets), got, printed)
 	}
 
@@ -588,7 +588,7 @@ collector:
 	if strings.Contains(out, apiKey) {
 		t.Fatalf("config print leaked API key: %s", out)
 	}
-	if !strings.Contains(out, redactedSecret) {
+	if !strings.Contains(out, collectorconfig.RedactedMarker) {
 		t.Fatalf("expected redacted marker in config print output: %s", out)
 	}
 }
