@@ -54,3 +54,73 @@ func TestEncodeEventRepeatedCompositeArrays(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeEventPreservesEmptyAttributeMaps(t *testing.T) {
+	ev := &Event{
+		Attrs: []Attr{
+			Map("empty", map[string]any{}),
+			Map("nil", nil),
+			Map("nested", map[string]any{
+				"empty":   map[string]any{},
+				"deeper":  map[string]any{"empty": map[string]any{}},
+				"present": "ok",
+			}),
+			Map("nonempty_control", map[string]any{"count": 1}),
+			Group("http"),
+			Group("user"),
+			Group("tenant"),
+			Group("resource"),
+		},
+	}
+
+	out, err := JSONEncoder().EncodeEvent(nil, ev)
+	if err != nil {
+		t.Fatalf("EncodeEvent: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("encoded event is not valid JSON: %v\n%s", err, out)
+	}
+
+	attrs, ok := doc["attrs"].(map[string]any)
+	if !ok {
+		t.Fatalf("attrs is not an object: %T", doc["attrs"])
+	}
+	empty, ok := attrs["empty"].(map[string]any)
+	if !ok || len(empty) != 0 {
+		t.Fatalf("attrs.empty = %#v, want an empty object", attrs["empty"])
+	}
+	if nilMap, exists := attrs["nil"]; !exists || nilMap != nil {
+		t.Fatalf("attrs.nil = %#v, want null", nilMap)
+	}
+	nested, ok := attrs["nested"].(map[string]any)
+	if !ok {
+		t.Fatalf("attrs.nested is not an object: %T", attrs["nested"])
+	}
+	nestedEmpty, ok := nested["empty"].(map[string]any)
+	if !ok || len(nestedEmpty) != 0 {
+		t.Fatalf("attrs.nested.empty = %#v, want an empty object", nested["empty"])
+	}
+	deeper, ok := nested["deeper"].(map[string]any)
+	if !ok {
+		t.Fatalf("attrs.nested.deeper is not an object: %T", nested["deeper"])
+	}
+	deepEmpty, ok := deeper["empty"].(map[string]any)
+	if !ok || len(deepEmpty) != 0 {
+		t.Fatalf("attrs.nested.deeper.empty = %#v, want an empty object", deeper["empty"])
+	}
+	if nested["present"] != "ok" {
+		t.Fatalf("attrs.nested.present = %#v, want %q", nested["present"], "ok")
+	}
+	nonempty, ok := attrs["nonempty_control"].(map[string]any)
+	if !ok || nonempty["count"] != float64(1) {
+		t.Fatalf("attrs.nonempty_control = %#v, want an object containing count 1", attrs["nonempty_control"])
+	}
+
+	for _, key := range []string{"http", "user", "tenant", "resource"} {
+		if _, ok := doc[key]; ok {
+			t.Errorf("empty top-level %s group was emitted", key)
+		}
+	}
+}
