@@ -29,6 +29,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - Go SDK buffer metrics now release event slots on delivery failure, not on error observation.
 - Go SDK batch E2E tests now emit through their client and require collector acceptance for each batch.
 
+- Go SDK HTTP batch sinks now enforce `MaxBufferSize` for batch admission and
+  failed-batch restoration, with matching drop counts and callbacks.
+
 - Go request examples now call `Emit` after successful and failed completion and
   preserve application errors when instrumentation completion or delivery fails.
 - Collector: serialize each DLQ/quarantine JSONL record through all partial-write retries.

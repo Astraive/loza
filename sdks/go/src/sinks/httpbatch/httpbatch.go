@@ -13,12 +13,6 @@ import (
 	"github.com/astraive/loza/sdks/go"
 )
 
-// maxBufferedFactor bounds the retained buffer to a small multiple of the
-// configured batch size. Without a cap, a failed batch is folded back into the
-// buffer together with every event written during the send, so sustained send
-// failures grow memory in proportion to the incoming event rate.
-const maxBufferedFactor = 2
-
 // Config controls HTTP batch sink behavior.
 type Config struct {
 	URL           string
@@ -81,38 +75,12 @@ func New(cfg Config) (loza.Sink, error) {
 
 func (s *sink) Name() string { return "httpbatch" }
 
-// maxBuffered returns the hard cap on the number of buffered events. New
-// normalizes BatchSize to a positive value, but keep a defensive floor in case
-// a sink is constructed directly in tests.
-func (s *sink) maxBuffered() int {
-	if s.cfg.BatchSize <= 0 {
-		return maxBufferedFactor
-	}
-	return s.cfg.BatchSize * maxBufferedFactor
-}
-
-// trimBuf drops the oldest buffered events when the buffer exceeds its cap and
-// returns the number of events dropped. Callers must hold s.mu.
-func (s *sink) trimBuf() int {
-	max := s.maxBuffered()
-	if len(s.buf) <= max {
-		return 0
-	}
-	dropped := len(s.buf) - max
-	copy(s.buf, s.buf[dropped:])
-	for i := len(s.buf) - dropped; i < len(s.buf); i++ {
-		s.buf[i] = nil
-	}
-	s.buf = s.buf[:max]
-	return dropped
-}
-
 // retainFailed puts a failed batch back ahead of events buffered during the
-// send and applies the cap, dropping the oldest events if needed. Callers must
-// hold s.mu.
+// send and applies MaxBufferSize, dropping the oldest events if needed. Callers
+// must hold s.mu.
 func (s *sink) retainFailed(batch [][]byte) int {
 	s.buf = append(batch, s.buf...)
-	return s.trimBuf()
+	return s.enforceBufferLimitLocked()
 }
 
 func (s *sink) notifyDropped(dropped int) {
@@ -124,12 +92,14 @@ func (s *sink) notifyDropped(dropped int) {
 // enforceBufferLimitLocked drops the oldest buffered events until the buffer
 // fits MaxBufferSize. The caller must hold s.mu. It returns the number dropped.
 func (s *sink) enforceBufferLimitLocked() int {
-	dropped := 0
-	for len(s.buf) > s.cfg.MaxBufferSize {
-		s.buf[0] = nil // release the retained bytes for GC
-		s.buf = s.buf[1:]
-		dropped++
+	dropped := len(s.buf) - s.cfg.MaxBufferSize
+	if dropped <= 0 {
+		return 0
 	}
+	for i := 0; i < dropped; i++ {
+		s.buf[i] = nil // release the retained bytes for GC
+	}
+	s.buf = s.buf[dropped:]
 	s.droppedCount += int64(dropped)
 	return dropped
 }
@@ -177,17 +147,30 @@ func (s *sink) WriteBatch(ctx context.Context, encoded [][]byte, _ []*loza.Event
 	if len(encoded) == 0 {
 		return nil
 	}
-	// Route the batch through the buffered flush path so it can never overtake
-	// events retained in s.buf after a failed flush. Appending each item keeps
-	// the byte-for-byte concatenation of bytes.Join(encoded, nil) while
-	// preserving the order of any older, already-retained events.
+	// Keep older buffered events first, but cap retained events by dropping
+	// from the oldest end before copying the incoming batch into the buffer.
 	s.mu.Lock()
+	dropped := len(s.buf) + len(encoded) - s.cfg.MaxBufferSize
+	if dropped < 0 {
+		dropped = 0
+	}
+	dropFromBuffer := dropped
+	if dropFromBuffer > len(s.buf) {
+		dropFromBuffer = len(s.buf)
+	}
+	for i := 0; i < dropFromBuffer; i++ {
+		s.buf[i] = nil
+	}
+	s.buf = s.buf[dropFromBuffer:]
+	encoded = encoded[dropped-dropFromBuffer:]
 	for _, e := range encoded {
 		cp := make([]byte, len(e))
 		copy(cp, e)
 		s.buf = append(s.buf, cp)
 	}
+	s.droppedCount += int64(dropped)
 	s.mu.Unlock()
+	s.notifyDrops("buffer_overflow_drop_oldest", dropped)
 	return s.Flush(ctx)
 }
 
@@ -210,6 +193,7 @@ func (s *sink) Flush(ctx context.Context) error {
 		dropped = s.retainFailed(batch)
 		s.mu.Unlock()
 		s.flushMu.Unlock()
+		s.notifyDrops("buffer_overflow_drop_oldest", dropped)
 		s.notifyDropped(dropped)
 		return err
 	}

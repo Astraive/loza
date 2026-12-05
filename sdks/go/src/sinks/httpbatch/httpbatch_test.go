@@ -342,24 +342,20 @@ func TestBatchSinkCapsBufferOnSustainedFailures(t *testing.T) {
 	}))
 	defer server.Close()
 
-	dropped := make(chan error, 1)
+	const events = 200
+	dropped := make(chan struct{}, events)
 	got, err := New(Config{
 		URL:           server.URL,
 		BatchSize:     2,
 		FlushInterval: time.Hour,
-		OnError: func(err error) {
-			select {
-			case dropped <- err:
-			default:
-			}
-		},
+		MaxBufferSize: 4,
+		OnDrop:        func(string) { dropped <- struct{}{} },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer func() { _ = got.Close(context.Background()) }()
 
-	const events = 200
 	for i := 0; i < events; i++ {
 		// Every send fails, so the old implementation retained all events.
 		_ = got.WriteEvent(context.Background(), []byte(fmt.Sprintf("event-%03d\n", i)), nil)
@@ -372,7 +368,7 @@ func TestBatchSinkCapsBufferOnSustainedFailures(t *testing.T) {
 	if buffered > 0 {
 		last = string(impl.buf[buffered-1])
 	}
-	cap := impl.maxBuffered()
+	cap := impl.cfg.MaxBufferSize
 	impl.mu.Unlock()
 
 	if buffered > cap {
@@ -382,13 +378,11 @@ func TestBatchSinkCapsBufferOnSustainedFailures(t *testing.T) {
 		t.Fatalf("newest retained event = %q, want %q (oldest should be dropped first)", last, fmt.Sprintf("event-%03d\n", events-1))
 	}
 
-	select {
-	case err := <-dropped:
-		if !strings.Contains(err.Error(), "dropped") {
-			t.Fatalf("drop notification = %v, want a dropped-events error", err)
-		}
-	default:
-		t.Fatal("no OnError notification for dropped events")
+	if len(dropped) == 0 {
+		t.Fatal("no OnDrop notification for dropped events")
+	}
+	if got := impl.DroppedCount(); got != int64(len(dropped)) {
+		t.Fatalf("DroppedCount = %d, want %d OnDrop notifications", got, len(dropped))
 	}
 }
 
