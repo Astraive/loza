@@ -287,6 +287,8 @@ if let Some(val) = Get(&mut evt, "order.id") {
     println!("order: {}", val);
 }
 
+Dotted paths traverse nested objects (for example, `order.id`); they do not index arrays.
+
 // Read an attrs group using the original Value-returning accessor
 if let Some(val) = GetGroup(&evt, "order") {
     println!("order group: {:?}", val);
