@@ -1,4 +1,4 @@
-import { Logger } from '../core/logger.ts';
+import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
 import { runWithEvent } from '../core/context.ts';
 
@@ -7,7 +7,7 @@ export interface KoaMiddlewareOptions {
 }
 
 export function lozaKoaMiddleware(opts: KoaMiddlewareOptions = {}) {
-  const loza = new Logger({ service: opts.service });
+  const loza = defaultLogger();
 
   return async (ctx: any, next: any) => {
     const startedAt = Date.now();
