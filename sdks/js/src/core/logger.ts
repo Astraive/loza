@@ -397,9 +397,22 @@ export class Logger {
 
   private async closeSink(sink: Sink | null): Promise<void> {
     if (!sink) return;
-    if (sink.drain) await sink.drain();
-    else await sink.flush();
-    await sink.close();
+    let primaryError: unknown;
+    let drainFailed = false;
+    try {
+      if (sink.drain) await sink.drain();
+      else await sink.flush();
+    } catch (error) {
+      drainFailed = true;
+      primaryError = error;
+    }
+
+    try {
+      await sink.close();
+    } catch (error) {
+      if (!drainFailed) throw error;
+    }
+    if (drainFailed) throw primaryError;
   }
 
   /** Shutdown drains and closes the sink. */
