@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - JavaScript SDK: `withoutEvent` now reliably runs callbacks outside the active event context.
 - JavaScript SDK: logger-created HTTP sinks now forward configured collector stats handlers.
 - Documentation: correct the pipe separators in Collector and main-guide LQL examples.
+- Go SDK HTTP batch sinks now surface collector rejection acknowledgements consistently across direct and transport-backed clients.
 - Go SDK: storage path prefixes now drop segments containing query (`?`) or fragment (`#`) delimiters.
 - Go CLI: incident flags following the positional ID are parsed and validated.
 

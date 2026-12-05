@@ -441,9 +441,110 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			wantErr:    "slow down",
 		},
 		{
+			name:       "quarantined ack matches indexed error without ack index",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"event-zero","code":"validation_failed","retryable":false}],"acks":[{"event_id":"event-zero","status":"quarantined","retryable":false}]}`,
+		},
+		{
+			name:       "quarantined ack does not hide unmatched error",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"event invalid","retryable":false}],"acks":[{"index":1,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "event invalid",
+		},
+		{
+			name:       "quarantined ack with conflicting event id does not hide error",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"error-event","code":"validation_failed","message":"event invalid","retryable":false}],"acks":[{"index":0,"event_id":"ack-event","status":"quarantined","retryable":false}]}`,
+			wantErr:    "event invalid",
+		},
+		{
+			name:       "accepted ack does not prevent quarantine error correlation",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"index":1,"status":"quarantined","retryable":false}]}`,
+		},
+		{
+			name:       "unmatched permanent error is not masked by accepted aggregate counts",
+			statusCode: http.StatusOK,
+			body:       `{"status":"accepted","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"second event invalid","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "second event invalid",
+		},
+		{
+			name:       "quarantined ack does not hide invalid ack without aggregate count",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"index":1,"status":"quarantined","retryable":false},{"index":2,"status":"invalid","message":"unaccounted invalid","retryable":false}]}`,
+			wantErr:    "unaccounted invalid",
+		},
+		{
+			name:       "quarantined ack does not hide rejected ack without aggregate count",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"index":1,"status":"quarantined","retryable":false},{"index":2,"status":"rejected","message":"unaccounted rejection","retryable":false}]}`,
+			wantErr:    "unaccounted rejection",
+		},
+		{
+			name:       "one quarantined ack cannot account for multiple errors",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"duplicate-event","code":"validation_failed","message":"first invalid","retryable":false},{"index":1,"event_id":"duplicate-event","code":"validation_failed","message":"second invalid","retryable":false}],"acks":[{"index":0,"event_id":"duplicate-event","status":"quarantined","retryable":false}]}`,
+			wantErr:    "second invalid",
+		},
+		{
+			name:       "quarantine count limits matched quarantined acks",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"first invalid","retryable":false},{"index":1,"code":"validation_failed","message":"second invalid","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false},{"index":1,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "first invalid",
+		},
+		{
+			name:       "one quarantined event accounts for multiple indexed errors",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"same-event","code":"validation_failed","message":"first issue","retryable":false},{"index":0,"event_id":"same-event","code":"validation_failed","message":"second issue","retryable":false}],"acks":[{"index":0,"event_id":"same-event","status":"quarantined","retryable":false},{"index":0,"event_id":"same-event","status":"quarantined","retryable":false}]}`,
+		},
+		{
+			name:       "unindexed quarantined ack covers multiple errors at its event index",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"event-zero","code":"validation_failed","message":"first issue","retryable":false},{"index":0,"event_id":"event-zero","code":"validation_failed","message":"second issue","retryable":false}],"acks":[{"event_id":"event-zero","status":"quarantined","retryable":false}]}`,
+		},
+		{
+			name:       "event id cannot override conflicting indexes",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"same-event","code":"validation_failed","message":"index zero error","retryable":false}],"acks":[{"index":1,"event_id":"same-event","status":"quarantined","retryable":false}]}`,
+			wantErr:    "index zero error",
+		},
+		{
+			name:       "indexed quarantined ack cannot hide unidentified error by position",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"code":"validation_failed","message":"unidentified error","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "unidentified error",
+		},
+		{
+			name:       "indexless ack order cannot match sparse indexed error",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"indexed failure","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"status":"quarantined","retryable":false}]}`,
+			wantErr:    "indexed failure",
+		},
+		{
+			name:       "quarantined error does not suppress rejected top-level status",
+			statusCode: http.StatusOK,
+			body:       `{"status":"rejected","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "quarantine detail",
+		},
+		{
+			name:       "quarantined error does not suppress invalid top-level status",
+			statusCode: http.StatusOK,
+			body:       `{"status":"invalid","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "quarantine detail",
+		},
+		{
 			name:       "accepted response",
 			statusCode: http.StatusOK,
 			body:       `{"status":"accepted","accepted":1}`,
+		},
+		{
+			name:       "empty object response",
+			statusCode: http.StatusOK,
+			body:       `{}`,
+		},
+		{
+			name:       "empty body response remains accepted",
+			statusCode: http.StatusOK,
 		},
 	}
 
@@ -480,6 +581,130 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 				t.Fatalf("WriteEvent() error = %q, want containing %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestHTTPBatchSink_AcknowledgementParityAcrossClients(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		body       string
+		wantErr    string
+	}{
+		{
+			name:       "207 invalid acknowledgement",
+			statusCode: http.StatusMultiStatus,
+			body:       `{"status":"partial","invalid":1,"acks":[{"status":"invalid","reason":"schema_invalid","message":"invalid event"}]}`,
+			wantErr:    "invalid event",
+		},
+		{
+			name:       "207 rejected acknowledgement",
+			statusCode: http.StatusMultiStatus,
+			body:       `{"status":"rejected","rejected":1,"acks":[{"status":"rejected","reason":"policy","message":"event rejected"}]}`,
+			wantErr:    "event rejected",
+		},
+		{
+			name:       "retryable acknowledgement",
+			statusCode: http.StatusOK,
+			body:       `{"errors":[{"code":"rate_limited","message":"slow down","retryable":true}]}`,
+			wantErr:    "retryable error: slow down",
+		},
+		{
+			name:       "malformed quarantined count",
+			statusCode: http.StatusOK,
+			body:       `{"status":"accepted","accepted":1,"quarantined":"1","errors":[{"index":0,"code":"validation_failed","message":"event invalid","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "malformed collector acknowledgement",
+		},
+		{
+			name:       "malformed acknowledgement index",
+			statusCode: http.StatusOK,
+			body:       `{"status":"accepted","accepted":1,"quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"event invalid","retryable":false}],"acks":[{"index":"0","status":"quarantined","retryable":false}]}`,
+			wantErr:    "malformed collector acknowledgement",
+		},
+		{
+			name:       "null response with surrounding whitespace",
+			statusCode: http.StatusOK,
+			body:       " \n\t null \r\n ",
+			wantErr:    "malformed collector acknowledgement",
+		},
+	}
+
+	for _, tc := range tests {
+		for _, useTransport := range []bool{false, true} {
+			path := "client"
+			if useTransport {
+				path = "transport"
+			}
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				client := &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.statusCode,
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				})}
+				cfg := HTTPBatchSinkConfig{
+					Endpoint:      "https://collector.example/ingest",
+					BatchSize:     1,
+					FlushInterval: time.Hour,
+					Client:        client,
+				}
+				if useTransport {
+					cfg.Transport = NewHTTPTransport(HTTPTransportConfig{Client: client, MaxRetries: 0})
+				}
+				sink, err := HTTPBatchSink(cfg)
+				if err != nil {
+					t.Fatalf("HTTPBatchSink() error = %v", err)
+				}
+				defer sink.Close(context.Background())
+
+				err = sink.WriteEvent(context.Background(), []byte(`{"event":"test"}`), nil)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("WriteEvent() error = %v, want error containing %q", err, tc.wantErr)
+				}
+			})
+		}
+	}
+}
+
+func TestNewClientBatchSinkChecksTransportAcknowledgements(t *testing.T) {
+	logger, err := NewClient(Config{
+		Service:       "test-service",
+		CollectorURL:  "https://collector.example",
+		BatchSize:     1,
+		FlushInterval: time.Hour,
+		MaxRetries:    0,
+	})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	if len(logger.cfg.Sinks) != 1 {
+		t.Fatalf("configured sinks = %d, want 1", len(logger.cfg.Sinks))
+	}
+	sink, ok := logger.cfg.Sinks[0].(*httpBatchSink)
+	if !ok {
+		t.Fatalf("configured sink has type %T, want *httpBatchSink", logger.cfg.Sinks[0])
+	}
+	if sink.cfg.Transport == nil {
+		t.Fatal("NewClient() did not configure the batch sink transport")
+	}
+	sink.cfg.Transport = NewHTTPTransport(HTTPTransportConfig{
+		MaxRetries: 0,
+		Client: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusMultiStatus,
+				Body:       io.NopCloser(strings.NewReader(`{"status":"partial","invalid":1,"acks":[{"status":"invalid","reason":"schema_invalid","message":"invalid event"}]}`)),
+				Header:     make(http.Header),
+				Request:    req,
+			}, nil
+		})},
+	})
+	t.Cleanup(func() { _ = sink.Close(context.Background()) })
+
+	err = sink.WriteEvent(context.Background(), []byte(`{"event":"test"}`), nil)
+	if err == nil || !strings.Contains(err.Error(), "invalid event") {
+		t.Fatalf("WriteEvent() error = %v, want collector acknowledgement failure", err)
 	}
 }
 
