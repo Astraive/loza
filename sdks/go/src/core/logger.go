@@ -495,8 +495,16 @@ func (l *Logger) FinishGroupError(h *GroupHandle, err error, statusCode int, att
 	return FinishGroupError(h, err, statusCode, attrs...)
 }
 
-// Emit encodes and delivers the canonical event in ctx to all sinks.
-// Idempotent — safe to call via defer and also explicitly.
+// Emit processes the canonical event in ctx for emission.
+// Once the event reaches the emitted state, repeated calls return nil without
+// emitting it again. This state follows sync delivery acceptance, an empty
+// primary-sink list (`cfg.Sinks`, even if a fallback is set), accepted async
+// enqueue, or sampling out. A fallback sink is attempted only after a configured
+// primary sink fails; an accepted async enqueue does not mean delivery completed.
+// Overlapping calls can return `EventClosedError` if the event is `emitting`,
+// `delivery_failed`, or `validation_failed`, or `DuplicateEmitError` if it reaches
+// `emitted` before the call's transition guard runs. Safe to call explicitly and
+// via defer once emitted.
 func (l *Logger) Emit(ctx context.Context) error {
 	ev := loadEvent(ctx)
 	if ev == nil {

@@ -12,9 +12,9 @@ This implementation satisfies the following requirements:
 - **1.3**: Transition to active state on Enrich, Set, or Add
 - **1.4**: Transition to finished state on Finish or FinishError
 - **1.5**: Transition to emitting state on Emit
-- **1.6**: Transition to emitted state on successful collector acknowledgment
+- **1.6**: Transition to emitted when sync delivery accepts the event, `cfg.Sinks` is empty (even if a fallback is set), an async enqueue is accepted, or sampling drops it
 - **1.7**: Transition to validation_failed state on schema validation failure
-- **1.8**: Transition to delivery_failed state on delivery failure after retries
+- **1.8**: Transition to delivery_failed when at least one primary sink is configured and all fail, and any fallback attempted after primary failure also fails; when async enqueue fails or is rejected; or when size-limit policy drops an oversized event
 - **1.9**: Rejection of invalid state transitions
 - **1.10**: GetState() method for observability
 - **1.11**: Enforcement of state transition order: created → active → finished → emitting → emitted
@@ -50,9 +50,9 @@ const (
 - **active**: Event is being enriched with data via `Enrich()`, `Set()`, or `Add()`
 - **finished**: Event has been marked complete via `Finish()` or `FinishError()`
 - **emitting**: Event is being sent to the collector (transient state)
-- **emitted**: Event has been successfully delivered to the collector
+- **emitted**: Logger marks the event emitted after sync delivery accepts it, when `cfg.Sinks` is empty (even if a fallback is set), after an async enqueue is accepted, or after sampling drops it. Fallback is attempted only after a configured primary sink fails.
 - **validation_failed**: Event failed schema validation
-- **delivery_failed**: Event delivery failed after all retries
+- **delivery_failed**: At least one primary sink was configured and all configured primary sinks failed; any fallback attempted after a primary failure also failed; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With empty `cfg.Sinks`, the logger marks it `emitted` even if a fallback is set.
 
 ## State Transition Diagram
 
@@ -101,17 +101,32 @@ const (
 | created             | active              | Enrich(), Set(), Add()           |
 | active              | finished            | Finish(), FinishError()          |
 | finished            | emitting            | Emit()                           |
-| emitting            | emitted             | Successful delivery              |
+| emitting            | emitted             | Sync accept, empty `cfg.Sinks`, accepted async enqueue, or sample-out |
 | emitting            | validation_failed   | Schema validation failure        |
-| emitting            | delivery_failed     | Delivery failure after retries   |
+| emitting            | delivery_failed     | All configured primary sinks fail, attempted fallback fails, async rejection, or oversize drop |
 
 ## Invalid State Transitions
 
-The following transitions are **rejected** with appropriate errors:
+Public logger emit calls begun after the event reaches the `emitted` state return
+nil without sending it again. The logger can mark an event emitted after sync
+delivery accepts it (or when no primary sinks are configured), after accepting an
+async enqueue, or after sampling drops it; for async delivery, `emitted` does not
+mean the sink has completed delivery.
+
+A later call is not a retry when an earlier call failed. Once the event is in
+`delivery_failed` or `validation_failed`, another public emit call returns
+`EventClosedError`; retry policy, if any, belongs to the sink or delivery pipeline.
+
+A call whose initial state check sees `emitting`, `delivery_failed`, or
+`validation_failed` returns `EventClosedError` for that state. If concurrent calls
+both pass that check before either begins the transition, the `beginEmit()` guard
+can return `EventClosedError` if the first emit is still in progress or has
+transitioned to `delivery_failed` or `validation_failed`, and `DuplicateEmitError`
+if that emit has already reached `emitted`.
 
 - Cannot modify an `emitted` event (returns `EventClosedError`)
 - Cannot finish an `emitted` event (returns `EventClosedError`)
-- Cannot emit an `emitted` event twice (returns `DuplicateEmitError`)
+- Internal `beginEmit()` rejects an already-emitted event (returns `DuplicateEmitError`)
 - Cannot finish an event twice (returns `EventAlreadyFinishedError`)
 - Cannot modify a `validation_failed` event (returns `EventClosedError`)
 - Cannot modify a `delivery_failed` event (returns `EventClosedError`)
@@ -232,7 +247,13 @@ type EventClosedError struct {
 
 ### DuplicateEmitError
 
-Returned when attempting to emit an event that has already been emitted.
+`DuplicateEmitError` is returned by the internal `beginEmit()` transition when it
+rejects an already-emitted event. A public logger call whose initial state check
+sees `emitted` returns nil and does not emit the event again. If concurrent calls
+both pass that check before either begins the transition, the second call can
+receive `EventClosedError` for `emitting`, `delivery_failed`, or `validation_failed`,
+or `DuplicateEmitError` if the first call has reached `emitted`. Calls whose
+initial state check sees either failure state also return `EventClosedError`.
 
 ```go
 type DuplicateEmitError struct {
@@ -338,14 +359,10 @@ if err != nil {
     }
 }
 
-// Try to emit again - will fail
+// Calling Emit again after the event reaches emitted is idempotent and returns nil.
 err = loza.Emit(ctx)
 if err != nil {
-    var duplicate *loza.DuplicateEmitError
-    if errors.As(err, &duplicate) {
-        // Event already emitted
-        fmt.Printf("Event %s already emitted\n", duplicate.EventID)
-    }
+    fmt.Printf("Unexpected repeated Emit error: %v\n", err)
 }
 ```
 
@@ -409,7 +426,8 @@ Some methods automatically transition states:
 2. **Check errors**: Always check errors from state-modifying methods
 3. **Use GetState() for debugging**: Query event state when troubleshooting
 4. **Handle terminal states**: Be prepared for `EventClosedError` in long-running contexts
-5. **Don't retry emitted events**: Check for `DuplicateEmitError` to avoid duplicate emissions
+5. **Rely on idempotent public emits once emitted**: Later calls return nil, including
+   after sampling out or acceptance into the asynchronous queue.
 
 ## Future Enhancements
 

@@ -17,6 +17,10 @@ All notable changes to the LOZA Go SDK are documented in this file.
 
 - Saturate `uint` slow-request thresholds above `MaxInt64`, matching `uint64` behavior.
 
+- Clarified emit idempotence after successful sync delivery, when no primary sinks are
+  configured (even if a fallback is set), after accepted async enqueue, or after sampling
+  out. Fallback sinks are tried only after primary sink failures; in-flight and failed
+  emits return state errors.
 - **Migration note:** `core.ExpandDotKeys` now returns an additional trailing `error`
   and validates that `keys`, `kinds` and `values` have equal length. Callers must
   update from five return values to six and handle the new error (mismatched inputs

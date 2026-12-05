@@ -10,9 +10,9 @@ The LOZA SDK implements a strict event lifecycle state machine with the followin
 - **active**: Event is being enriched with data
 - **finished**: Event has been marked complete
 - **emitting**: Event is being sent to collector (transient)
-- **emitted**: Event successfully delivered
+- **emitted**: Logger marks the event emitted after sync acceptance, when `cfg.Sinks` is empty (even if a fallback is set), after accepted async enqueue, or after sampling out. Fallback is attempted only after a configured primary sink fails.
 - **validation_failed**: Event failed schema validation
-- **delivery_failed**: Event delivery failed after retries
+- **delivery_failed**: At least one primary sink was configured and all configured primary sinks failed; any fallback attempted after a primary failure also failed; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With empty `cfg.Sinks`, the logger marks it `emitted` even if a fallback is set.
 
 ## Running the Example
 
@@ -45,7 +45,7 @@ Demonstrates error event lifecycle:
 Shows what happens when you try invalid operations:
 - Modifying an emitted event (fails with EventClosedError)
 - Finishing an emitted event (fails with EventClosedError)
-- Emitting an event twice (fails with DuplicateEmitError)
+- Repeating `Emit()` after the event reaches `emitted` is idempotent (returns nil; no duplicate event)
 
 ### 4. Array Field Operations
 
@@ -73,12 +73,17 @@ created → active → finished → emitting → emitted
 - `StartEvent()`: Creates event in `created` state
 - `Enrich()`, `Set()`, `Add()`: Transition to `active` state
 - `Finish()`, `FinishError()`: Transition to `finished` state
-- `Emit()`: Transitions through `emitting` to `emitted` state
+- `Emit()`: Transitions through `emitting` to a terminal outcome (`emitted`, `validation_failed`, or `delivery_failed`)
 
 ### Error Types
 
-- `EventClosedError`: Returned when trying to modify a terminal state event
-- `DuplicateEmitError`: Returned when trying to emit an already-emitted event
+- `EventClosedError`: Returned when an emit sees `emitting`, `delivery_failed`, or `validation_failed`, or when modifying a terminal event. Calling `Emit()` again after failure does not retry the same event; sink or pipeline retry behavior is separate.
+- `DuplicateEmitError`: The internal `beginEmit()` guard rejects an already-emitted event.
+  Calls begun after the event reaches `emitted` return nil. Concurrent calls that
+  both pass the initial state check can receive `EventClosedError` for `emitting`,
+  `delivery_failed`, or `validation_failed`, or `DuplicateEmitError` if the first
+  call has reached `emitted`. Calls whose check sees either failure state also
+  return `EventClosedError`.
 - `EventAlreadyFinishedError`: Returned when trying to finish an already-finished event
 
 ## Expected Output
@@ -109,7 +114,7 @@ Attempting to finish emitted event:
 ✗ Cannot finish: Event <id> is in state emitted
 
 Attempting to emit again:
-✗ Cannot emit: Event <id> already emitted
+✓ Repeated Emit returned nil; no duplicate event
 
 Example 4: Array Field Operations
 Initial state: created
