@@ -69,29 +69,35 @@ class TestRunCheckTimeout(unittest.TestCase):
             ),
             (
                 "stderr",
-                "import sys, time; "
-                "print('partial stderr', file=sys.stderr, flush=True); "
-                "time.sleep(30)",
+                (
+                    "import sys, time; "
+                    "print('partial stderr', file=sys.stderr, flush=True); "
+                    "time.sleep(30)"
+                ),
                 "",
                 "partial stderr\n",
             ),
             (
                 "both",
-                "import sys, time; "
-                "print('partial stdout', flush=True); "
-                "print('partial stderr', file=sys.stderr, flush=True); "
-                "time.sleep(30)",
+                (
+                    "import sys, time; "
+                    "print('partial stdout', flush=True); "
+                    "print('partial stderr', file=sys.stderr, flush=True); "
+                    "time.sleep(30)"
+                ),
                 "partial stdout\n",
                 "partial stderr\n",
             ),
             (
                 "crlf",
-                "import sys, time; "
-                "sys.stdout.buffer.write(b'partial stdout' + bytes((13, 10))); "
-                "sys.stdout.flush(); "
-                "sys.stderr.buffer.write(b'partial stderr' + bytes((13, 10))); "
-                "sys.stderr.flush(); "
-                "time.sleep(30)",
+                (
+                    "import sys, time; "
+                    "sys.stdout.buffer.write(b'partial stdout' + bytes((13, 10))); "
+                    "sys.stdout.flush(); "
+                    "sys.stderr.buffer.write(b'partial stderr' + bytes((13, 10))); "
+                    "sys.stderr.flush(); "
+                    "time.sleep(30)"
+                ),
                 "partial stdout\n",
                 "partial stderr\n",
             ),
