@@ -113,26 +113,41 @@ class TestSchemaServiceImageLayout(unittest.TestCase):
         dockerfile = repo_root / "spec" / "docker" / "schema-service" / "Dockerfile"
         copy_instructions = []
         for line in dockerfile.read_text(encoding="utf-8").splitlines():
-            if not line.startswith("COPY "):
+            directive = line.lstrip().split(maxsplit=1)
+            if not directive or directive[0].upper() != "COPY":
                 continue
-            parts = shlex.split(line)
-            self.assertEqual(len(parts), 3, f"unsupported COPY instruction: {line}")
-            copy_instructions.append((parts[1], parts[2]))
+            parts = shlex.split(line, comments=True)
+            arguments = parts[1:]
+            while arguments and arguments[0].startswith("--"):
+                arguments.pop(0)
+            self.assertGreaterEqual(len(arguments), 2, f"invalid COPY instruction: {line}")
+            copy_instructions.append((arguments[:-1], arguments[-1]))
         self.assertTrue(copy_instructions)
 
         with tempfile.TemporaryDirectory() as tmp:
             image_root = Path(tmp) / "app" / "spec"
             image_root.mkdir(parents=True)
-            for source, destination in copy_instructions:
-                source_path = repo_root / source
+            for sources, destination in copy_instructions:
                 destination_path = image_root / destination
-                if source_path.is_dir():
-                    shutil.copytree(source_path, destination_path, dirs_exist_ok=True)
-                    continue
-                if destination.endswith("/") or destination in (".", "./") or destination_path.is_dir():
-                    destination_path /= source_path.name
-                destination_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_path, destination_path)
+                for source in sources:
+                    source_path = repo_root / source
+                    if source_path.is_dir():
+                        shutil.copytree(
+                            source_path,
+                            destination_path,
+                            dirs_exist_ok=True,
+                        )
+                        continue
+                    target_path = destination_path
+                    if (
+                        len(sources) > 1
+                        or destination.endswith("/")
+                        or destination in (".", "./")
+                        or destination_path.is_dir()
+                    ):
+                        target_path /= source_path.name
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source_path, target_path)
 
             with patch.object(SchemaServiceHandler, "_spec_root", return_value=image_root):
                 server = ThreadingHTTPServer(("127.0.0.1", 0), SchemaServiceHandler)
