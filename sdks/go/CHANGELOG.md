@@ -12,6 +12,9 @@ All notable changes to the LOZA Go SDK are documented in this file.
 
 - Preserve explicitly empty Go SDK attribute maps as JSON objects, encode nil
   maps as null, and omit empty structured groups.
+- `Event.Set` now replaces all duplicate ordinary attrs for a key, keeping
+  direct reads and serialized event values consistent.
+
 
 ### Changed
 
