@@ -4,6 +4,38 @@ import (
 	"testing"
 )
 
+func TestBuildEventSeverityDefaultsAndMappings(t *testing.T) {
+	want := []struct {
+		level Level
+		value uint8
+	}{
+		{LevelDebug, 0},
+		{LevelInfo, 1},
+		{LevelNotice, 2},
+		{LevelWarn, 3},
+		{LevelError, 4},
+		{LevelFatal, 5},
+	}
+	for _, tc := range want {
+		if got := pipelineLevel(tc.level); got != int(tc.value) {
+			t.Errorf("pipeline level for %s = %d, want %d", tc.level, got, tc.value)
+		}
+	}
+	for _, tc := range want {
+		if got := uint8(tc.level); got != tc.value {
+			t.Errorf("level %s numeric value = %d, want %d", tc.level, got, tc.value)
+		}
+	}
+
+	cfg := Test()
+	if got := buildEvent(Params{Event: "omitted.level"}, &cfg).Level; got != LevelInfo {
+		t.Errorf("omitted severity = %s, want info", got)
+	}
+	if got := buildEvent((Params{Event: "explicit.debug"}).WithLevel(LevelDebug), &cfg).Level; got != LevelDebug {
+		t.Errorf("explicit debug severity = %s, want debug", got)
+	}
+}
+
 // TestBuildEventGeneratesTraceContext verifies that trace/span IDs are generated via ensureTraceContext.
 // buildEvent no longer generates IDs (deferred to after sampling for performance).
 // Requirements: 39.6

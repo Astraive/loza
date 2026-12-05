@@ -675,7 +675,7 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 		item := PipelineItem{
 			Encoded: buf,
 			Event:   deliverEv,
-			Level:   int(ev.Level),
+			Level:   pipelineLevel(ev.Level),
 			IsError: ev.Error != nil || ev.Level >= LevelError,
 			Ctx:     ctx,
 		}
@@ -935,10 +935,11 @@ func (l *Logger) logImmediate(ctx context.Context, level Level, msg, eventName s
 	}
 
 	ev := buildEvent(Params{
-		Level:   level,
-		Event:   eventName,
-		Kind:    "log",
-		Message: msg,
+		Level:    level,
+		LevelSet: true,
+		Event:    eventName,
+		Kind:     "log",
+		Message:  msg,
 	}, &cfg)
 
 	if err != nil {

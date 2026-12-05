@@ -6,12 +6,13 @@ import "strings"
 type Level uint8
 
 const (
-	LevelDebug Level = iota
-	LevelInfo
-	LevelNotice
-	LevelWarn
-	LevelError
-	LevelFatal
+	// Keep these numeric values stable: Level is persisted and transmitted as uint8.
+	LevelDebug  Level = 0
+	LevelInfo   Level = 1
+	LevelNotice Level = 2
+	LevelWarn   Level = 3
+	LevelError  Level = 4
+	LevelFatal  Level = 5
 )
 
 // String returns the lower-case string representation of the level.

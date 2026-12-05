@@ -180,6 +180,17 @@ func TestImmediateLoggerAndHelpers(t *testing.T) {
 	lg.Info("inf")
 	lg.Warn("wrn")
 	lg.Error("err")
+	debugCtx := lg.StartEvent(context.Background(), loza.Params{
+		Event:    "logger.debug_params",
+		Level:    loza.LevelDebug,
+		LevelSet: true,
+	})
+	if err := lg.Finish(debugCtx, "success"); err != nil {
+		t.Fatalf("finish debug-level event: %v", err)
+	}
+	if err := lg.Emit(debugCtx); err != nil {
+		t.Fatalf("emit debug-level event: %v", err)
+	}
 
 	captured, err := testkit.Capture(func() {
 		cctx := loza.StartEvent(context.Background(), loza.Params{Event: "capture.event"})
@@ -192,6 +203,28 @@ func TestImmediateLoggerAndHelpers(t *testing.T) {
 	}
 	if len(captured) == 0 || store.Len() == 0 {
 		t.Fatalf("expected captured and emitted logs")
+	}
+	debugEvents := 0
+	defaultEventLevelFound := false
+	for _, event := range store.Events() {
+		switch event.Event {
+		case "log.debug", "debug.event", "logger.debug_params":
+			if event.Level != loza.LevelDebug {
+				t.Errorf("event %q level = %q, want debug", event.Event, event.Level.String())
+			}
+			debugEvents++
+		case "logger.event":
+			defaultEventLevelFound = true
+			if event.Level != loza.LevelInfo {
+				t.Errorf("default event level = %q, want info", event.Level.String())
+			}
+		}
+	}
+	if debugEvents != 4 {
+		t.Errorf("captured %d debug events, want 4", debugEvents)
+	}
+	if !defaultEventLevelFound {
+		t.Error("default-level event was not captured")
 	}
 	testkit.AssertEvent(t, captured[0], "a", "b")
 }
