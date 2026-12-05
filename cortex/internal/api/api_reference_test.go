@@ -37,7 +37,6 @@ func TestDocumentedEventIngestionBodiesDecodeAndValidate(t *testing.T) {
 		}
 	})
 
-
 	t.Run("batch events", func(t *testing.T) {
 		body := documentedRequestBody(t, document, "### POST /events/batch")
 		var batch struct {
