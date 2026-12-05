@@ -1023,6 +1023,7 @@ def test_testkit_lifecycle_helpers_and_non_live_integrations() -> None:
     # fake ``structlog`` module (structlog is an optional, undeclared dependency).
     assert processor(emit_immediate=False)
 
+
 def test_loguru_sink_emits_record_level_severity(monkeypatch: pytest.MonkeyPatch) -> None:
     from loza.integrations.loguru import adapter
 
