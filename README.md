@@ -318,12 +318,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_collector_endpoint("http://127.0.0.1:9308"),
     )?;
 
-    let mut ctx = loza::start_event(
-        loza::Params::new("checkout.request").with_kind("http"),
-    );
+    let mut ctx = loza::start_event(None, loza::Params::new("checkout.request").with_kind("http"));
 
-    loza::enrich(&mut ctx, loza::UserID("u-1"));
-    loza::finish(&mut ctx, "success");
+    loza::enrich(&mut ctx, [loza::UserID("u-1")]);
+    loza::finish(&mut ctx);
     loza::emit(&mut ctx)?;
     loza::shutdown();
 
