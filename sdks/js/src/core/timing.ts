@@ -1,3 +1,4 @@
+import { EventClosedError } from "./errors.ts";
 /** Timing primitives: Process, Timer, Group, Stopwatch. */
 
 export interface ProcessEntry {
@@ -26,16 +27,26 @@ export interface TimerEntry {
   attrs?: Record<string, any>;
 }
 
+function ensureEventMutable(event: unknown): void {
+  if (event && typeof event === "object" && "ensureMutable" in event) {
+    const guard = event.ensureMutable;
+    if (typeof guard === "function") guard.call(event);
+  }
+}
+
 /**
  * Split timing attrs into a numeric status code and the remaining attributes.
  * Shared by process/group `finish` and timer `stop` so the parsing stays consistent.
  */
-function extractStatusCode(attrs: any[]): { code: number; extra: Record<string, any> } {
+function extractStatusCode(attrs: any[]): {
+  code: number;
+  extra: Record<string, any>;
+} {
   let code = 0;
   const extra: Record<string, any> = {};
   for (const a of attrs) {
     if (a && a.key) {
-      if (a.key === 'status_code' && typeof a.value === 'number') {
+      if (a.key === "status_code" && typeof a.value === "number") {
         code = a.value;
       } else {
         extra[a.key] = a.value;
@@ -44,7 +55,6 @@ function extractStatusCode(attrs: any[]): { code: number; extra: Record<string, 
   }
   return { code, extra };
 }
-
 
 /** Handle for a named process step with automatic duration tracking. */
 export class ProcessHandle {
@@ -55,7 +65,13 @@ export class ProcessHandle {
   private _startedAtMs: number;
   private _attrs: any[];
 
-  constructor(event: any, name: string, step: number, startedAt: number, attrs: any[] = []) {
+  constructor(
+    event: any,
+    name: string,
+    step: number,
+    startedAt: number,
+    attrs: any[] = [],
+  ) {
     this._event = event;
     this._name = name;
     this._step = step;
@@ -65,9 +81,14 @@ export class ProcessHandle {
   }
 
   finish(...attrs: any[]): void {
+    ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
-    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
+    const { code: statusCode, extra } = extractStatusCode([
+      ...this._attrs,
+      ...attrs,
+    ]);
+    ensureEventMutable(this._event);
     const entry: ProcessEntry = {
       step: this._step,
       name: this._name,
@@ -77,12 +98,19 @@ export class ProcessHandle {
     };
     if (statusCode) entry.status_code = statusCode;
     if (Object.keys(extra).length > 0) entry.attrs = extra;
-    if (!this._event.processes) this._event.processes = [];
-    this._event.processes.push(entry);
+    let processes = this._event.processes;
+    ensureEventMutable(this._event);
+    if (!processes) {
+      processes = [];
+      this._event.processes = processes;
+      ensureEventMutable(this._event);
+    }
+    processes.push(entry);
   }
 
   finishError(err: unknown, ...attrs: any[]): void {
-    this.finish({ key: 'error_message', value: String(err) }, ...attrs);
+    ensureEventMutable(this._event);
+    this.finish({ key: "error_message", value: String(err) }, ...attrs);
   }
 
   duration(): number {
@@ -105,23 +133,35 @@ export class TimerHandle {
   }
 
   stop(...attrs: any[]): void {
+    ensureEventMutable(this._event);
     const durationMs = Date.now() - this._startedAt;
-    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
+    const { code: statusCode, extra } = extractStatusCode([
+      ...this._attrs,
+      ...attrs,
+    ]);
+    ensureEventMutable(this._event);
     const entry: TimerEntry = {
       name: this._name,
       duration_ms: durationMs,
     };
     if (statusCode) entry.status_code = statusCode;
     if (Object.keys(extra).length > 0) entry.attrs = extra;
-    if (!this._event.timers) this._event.timers = [];
-    this._event.timers.push(entry);
+    let timers = this._event.timers;
+    ensureEventMutable(this._event);
+    if (!timers) {
+      timers = [];
+      this._event.timers = timers;
+      ensureEventMutable(this._event);
+    }
+    timers.push(entry);
   }
   stopTimer(...attrs: any[]): void {
     this.stop(...attrs);
   }
 
   stopError(err: unknown, ...attrs: any[]): void {
-    this.stop({ key: 'error_message', value: String(err) }, ...attrs);
+    ensureEventMutable(this._event);
+    this.stop({ key: "error_message", value: String(err) }, ...attrs);
   }
 
   duration(): number {
@@ -130,21 +170,66 @@ export class TimerHandle {
 }
 
 /** withProcess wraps fn inside a named process step. */
-export function withProcess(event: any, name: string, fn: () => void, ...attrs: any[]): void {
+export function withProcess(
+  event: any,
+  name: string,
+  fn: () => void,
+  ...attrs: any[]
+): void {
   const h = event.startProcess(name, ...attrs);
-  try { fn(); h.finish(); } catch (e) { h.finishError(e); throw e; }
+  try {
+    fn();
+  } catch (e) {
+    try {
+      h.finishError(e);
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof EventClosedError)) throw cleanupError;
+    }
+    throw e;
+  }
+  h.finish();
 }
 
 /** withGroup wraps fn inside a named group phase. */
-export function withGroup(event: any, name: string, fn: () => void, ...attrs: any[]): void {
+export function withGroup(
+  event: any,
+  name: string,
+  fn: () => void,
+  ...attrs: any[]
+): void {
   const h = event.startGroup(name, ...attrs);
-  try { fn(); h.finish(); } catch (e) { h.finishError(e); throw e; }
+  try {
+    fn();
+  } catch (e) {
+    try {
+      h.finishError(e);
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof EventClosedError)) throw cleanupError;
+    }
+    throw e;
+  }
+  h.finish();
 }
 
 /** withTimer wraps fn inside a named timer. */
-export function withTimer(event: any, name: string, fn: () => void, ...attrs: any[]): void {
+export function withTimer(
+  event: any,
+  name: string,
+  fn: () => void,
+  ...attrs: any[]
+): void {
   const h = event.startTimer(name, ...attrs);
-  try { fn(); h.stop(); } catch (e) { h.stopError(e); throw e; }
+  try {
+    fn();
+  } catch (e) {
+    try {
+      h.stopError(e);
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof EventClosedError)) throw cleanupError;
+    }
+    throw e;
+  }
+  h.stop();
 }
 
 /** Handle for a named group phase with automatic duration tracking. */
@@ -164,9 +249,14 @@ export class GroupHandle {
   }
 
   finish(...attrs: any[]): void {
+    ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
-    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
+    const { code: statusCode, extra } = extractStatusCode([
+      ...this._attrs,
+      ...attrs,
+    ]);
+    ensureEventMutable(this._event);
     const entry: GroupEntry = {
       name: this._name,
       started_at_ms: this._startedAtMs,
@@ -175,12 +265,19 @@ export class GroupHandle {
     };
     if (statusCode) entry.status_code = statusCode;
     if (Object.keys(extra).length > 0) entry.attrs = extra;
-    if (!this._event.groups) this._event.groups = [];
-    this._event.groups.push(entry);
+    let groups = this._event.groups;
+    ensureEventMutable(this._event);
+    if (!groups) {
+      groups = [];
+      this._event.groups = groups;
+      ensureEventMutable(this._event);
+    }
+    groups.push(entry);
   }
 
   finishError(err: unknown, ...attrs: any[]): void {
-    this.finish({ key: 'error_message', value: String(err) }, ...attrs);
+    ensureEventMutable(this._event);
+    this.finish({ key: "error_message", value: String(err) }, ...attrs);
   }
 
   finishGroupError(err: unknown, ...attrs: any[]): void {
@@ -193,7 +290,9 @@ export class GroupHandle {
 }
 
 /** Measure creates a standalone stopwatch. */
-export function measure(): StopwatchHandle { return new StopwatchHandle(); }
+export function measure(): StopwatchHandle {
+  return new StopwatchHandle();
+}
 
 /** Phase is a convenience alias for starting a group on an event. */
 export function phase(event: any, name: string, ...attrs: any[]): GroupHandle {

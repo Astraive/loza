@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 - Go SDK: GoldenTest rejects snapshots or golden files containing trailing junk or a second JSON value.
 - Kafka adapter: honor Kafka's retriable flag for delivery callbacks, with a
   code-based fallback; permanent and unclassified errors still fail fast.
+- JavaScript SDK: timing handles reject completion after event emission (issue #1888).
 
 - JavaScript SDK: `withoutEvent` now reliably runs callbacks outside the active event context.
 - JavaScript SDK: logger-created HTTP sinks now forward configured collector stats handlers.
