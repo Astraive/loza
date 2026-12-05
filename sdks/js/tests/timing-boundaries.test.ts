@@ -132,6 +132,48 @@ describe("Timing boundaries", () => {
     }
   });
 
+  it("preserves callback errors when wrappers emit before throwing", async () => {
+    const wrappers: {
+      name: string;
+      run: (event: Event, callback: () => void) => void;
+    }[] = [
+      {
+        name: "process",
+        run: (event, callback) => withProcess(event, "wrapped", callback),
+      },
+      {
+        name: "group",
+        run: (event, callback) => withGroup(event, "wrapped", callback),
+      },
+      {
+        name: "timer",
+        run: (event, callback) => withTimer(event, "wrapped", callback),
+      },
+    ];
+
+    for (const wrapper of wrappers) {
+      const sink = new MemorySink();
+      const logger = new Logger({ service: "svc", sink });
+      const event = logger.startEvent({ event: "timed" });
+      const originalError = new Error(`${wrapper.name} callback failed`);
+      let emission: Promise<string | null> | undefined;
+
+      assert.throws(
+        () =>
+          wrapper.run(event, () => {
+            emission = logger.emit(event);
+            throw originalError;
+          }),
+        (error) => error === originalError,
+        wrapper.name,
+      );
+      assert.ok(emission, `${wrapper.name} did not emit`);
+      await emission;
+      assert.equal(sink.getLength(), 1);
+      await logger.shutdown();
+    }
+  });
+
   it("rechecks mutability when error coercion emits the event", async () => {
     const completions: {
       name: string;

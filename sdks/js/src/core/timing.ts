@@ -178,11 +178,15 @@ export function withProcess(
   const h = event.startProcess(name, ...attrs);
   try {
     fn();
-    h.finish();
   } catch (e) {
-    h.finishError(e);
+    try {
+      h.finishError(e);
+    } catch {
+      // Preserve the callback error if the event was emitted in the callback.
+    }
     throw e;
   }
+  h.finish();
 }
 
 /** withGroup wraps fn inside a named group phase. */
@@ -195,11 +199,15 @@ export function withGroup(
   const h = event.startGroup(name, ...attrs);
   try {
     fn();
-    h.finish();
   } catch (e) {
-    h.finishError(e);
+    try {
+      h.finishError(e);
+    } catch {
+      // Preserve the callback error if the event was emitted in the callback.
+    }
     throw e;
   }
+  h.finish();
 }
 
 /** withTimer wraps fn inside a named timer. */
@@ -212,11 +220,15 @@ export function withTimer(
   const h = event.startTimer(name, ...attrs);
   try {
     fn();
-    h.stop();
   } catch (e) {
-    h.stopError(e);
+    try {
+      h.stopError(e);
+    } catch {
+      // Preserve the callback error if the event was emitted in the callback.
+    }
     throw e;
   }
+  h.stop();
 }
 
 /** Handle for a named group phase with automatic duration tracking. */
