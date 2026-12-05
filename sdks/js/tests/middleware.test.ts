@@ -9,6 +9,9 @@ import { lozaFastifyPlugin } from '../src/middleware/fastify.ts';
 import { lozaHonoMiddleware } from '../src/middleware/hono.ts';
 import { lozaNextMiddleware } from '../src/middleware/next.ts';
 import { Logger } from '../src/core/logger.ts';
+import * as facade from '../src/loza.ts';
+import { test as testConfig } from '../src/config/config.ts';
+import { MemorySink } from '../src/sinks/standard-sinks.ts';
 
 /** Capture attribute values the middleware enriches onto an event. */
 async function captureHonoRemoteIP(ctx: any): Promise<unknown> {
@@ -277,6 +280,52 @@ describe('framework middleware', () => {
     assert.equal(receivedError, original);
     assert.equal(finishErrorCalls, 1);
     assert.equal(emitCalls, 1);
+  });
+
+  it('uses the configured global sink for Koa and Hono requests', async () => {
+    const originalConfig = facade.defaultLogger().getConfig();
+    try {
+      const koaSink = new MemorySink();
+      facade.configure(testConfig('configured-app').withSink(koaSink));
+      let koaNextRan = false;
+      await lozaKoaMiddleware({ service: 'koa-configured' })(
+        {
+          method: 'GET',
+          path: '/finite',
+          route: { path: '/finite' },
+          headers: {},
+          socket: {},
+          status: 200,
+        },
+        async () => { koaNextRan = true; },
+      );
+      assert.equal(koaNextRan, true);
+      assert.equal(koaSink.getLength(), 1);
+      const koaPayload = JSON.parse(koaSink.getEvents()[0]!);
+      assert.equal(koaPayload.service, 'koa-configured');
+
+      const honoSink = new MemorySink();
+      facade.configure(testConfig('configured-app').withSink(honoSink));
+      let honoNextRan = false;
+      await lozaHonoMiddleware({ service: 'hono-configured' })(
+        {
+          req: {
+            method: 'GET',
+            path: '/finite',
+            routePath: '/finite',
+            header: () => '',
+          },
+          res: { status: 200 },
+        },
+        async () => { honoNextRan = true; },
+      );
+      assert.equal(honoNextRan, true);
+      assert.equal(honoSink.getLength(), 1);
+      const honoPayload = JSON.parse(honoSink.getEvents()[0]!);
+      assert.equal(honoPayload.service, 'hono-configured');
+    } finally {
+      facade.configure(originalConfig);
+    }
   });
 
   it('finishes Fastify reply promises on fulfillment and rejection', async () => {
