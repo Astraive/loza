@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -63,6 +65,49 @@ func TestSchemaMutationDispatch(t *testing.T) {
 				t.Fatalf("expected payload with schema_version %s, got %s", tt.wantVersion, gotBody)
 			}
 		})
+	}
+}
+
+// TestSchemaDocumentedFlagsAreParserSupported checks the CLI syntax documented
+// by the schema guides without contacting a collector or reading event files.
+func TestSchemaDocumentedFlagsAreParserSupported(t *testing.T) {
+	err := SchemaCommand(config.Config{}, []string{"validate", "--strict"})
+	if err == nil || strings.Contains(err.Error(), "flag provided but not defined") {
+		t.Errorf("schema validate --strict did not reach post-parse validation: %v", err)
+	}
+
+	err = runSchemaMutation(context.Background(), config.Config{}, func(context.Context, string, []byte) ([]byte, error) {
+		return nil, nil
+	}, []string{"--schema-version", "v1", "--event-version", "v1", "--required", "event_id,event"})
+	if err != nil {
+		t.Errorf("schema diff supported flags: %v", err)
+	}
+
+	payloadPath := filepath.Join(t.TempDir(), "schema.json")
+	wantPayload := []byte(`{"schema_version":"v1"}`)
+	if err := os.WriteFile(payloadPath, wantPayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var gotPayload []byte
+	err = runSchemaMutation(context.Background(), config.Config{}, func(_ context.Context, _ string, payload []byte) ([]byte, error) {
+		gotPayload = payload
+		return nil, nil
+	}, []string{"--file", payloadPath})
+	if err != nil {
+		t.Errorf("schema diff --file: %v", err)
+	}
+	if string(gotPayload) != string(wantPayload) {
+		t.Errorf("schema diff --file payload = %s, want %s", gotPayload, wantPayload)
+	}
+
+	for _, args := range [][]string{
+		{"validate", "--file", "event.json"},
+		{"validate", "--schema-version", "v1"},
+		{"diff", "--from", "v1", "--to", "v2"},
+	} {
+		if err := SchemaCommand(config.Config{}, args); err == nil || !strings.Contains(err.Error(), "flag provided but not defined") {
+			t.Errorf("schema %v: expected unsupported flag parse error, got %v", args, err)
+		}
 	}
 }
 

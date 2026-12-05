@@ -47,20 +47,26 @@ SDKs should:
 - Include `schema_version` field in all events
 - Support graceful degradation for unknown fields
 
-## Compatibility Testing
-
 ### Validation Tools
 
 ```bash
-# Validate against specific version
-loza schema validate --file event.json --schema-version v1
+# Validate an event file; strict validation is optional
+loza schema validate event.json
+loza schema validate --strict event.json
 
-# Check compatibility between versions
-loza schema diff --from v0.0.1 --to v0.0.1
+# Send schema metadata to the collector's diff endpoint
+loza schema diff --schema-version v1 --event-version v1 --required event_id,event
 
-# List all available versions
+# Fetch schema data exposed by the collector
 loza schema list
 ```
+
+Validation accepts an event file as a positional argument; `--file` and
+`--schema-version` are not validation flags. With no file argument the command
+checks local spec assets and does not consume stdin. `schema diff` and
+`schema publish` accept `--schema-version`, `--event-version`, `--required`,
+and `--file`; named-version comparison flags (`--from`/`--to`) are not
+implemented.
 
 ### Golden Test Suites
 

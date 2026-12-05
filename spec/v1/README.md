@@ -54,14 +54,18 @@ Fields marked with `x-pii` annotations indicate personally identifiable informat
 - `confidential`: Requires redaction in certain contexts
 - `restricted`: Highly sensitive, requires strict access controls
 
-## Validation
-
-Events can be validated against this schema using standard JSON Schema validators or the LOZA CLI:
+Events can be validated using the LOZA CLI by passing the event file as a
+positional argument:
 
 ```bash
-loza schema validate --file event.json --schema-version v1
+loza schema validate event.json
+loza schema validate --strict event.json
 ```
 
+The CLI does not accept `--file` or `--schema-version` for validation. Without
+an event-file argument, it validates local spec assets; it does not read event
+data from stdin. The archived schema is deprecated, so new event files should
+be validated against the canonical event model.
 ## Version
 
 - Schema Version: v0.0.2
