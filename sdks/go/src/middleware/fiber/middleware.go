@@ -37,6 +37,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 	if eventName == "" {
 		eventName = "http.request"
 	}
+	var endpointRoutes endpointRouteCache
 
 	return func(c *fiberpkg.Ctx) (err error) {
 		ctx := loza.StartEvent(c.UserContext(), loza.Params{
@@ -66,7 +67,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 				// make Fiber's error handler disclose it in the response body.
 				status := effectiveStatus(perr)
 				_ = c.SendStatus(status)
-				enrichRoute(ctx, c)
+				enrichRoute(ctx, c, &endpointRoutes)
 				loza.FinishError(ctx, perr, loza.Int("status_code", status))
 				_ = loza.Emit(ctx)
 				err = nil
@@ -74,14 +75,9 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 		}()
 
 		err = c.Next()
-		route := ""
-		if !isUnmatchedRoute(err) {
-			if matched := c.Route(); matched != nil {
-				route = matched.Path
-			}
-		}
-		if route != "" {
-			loza.Set(ctx, loza.Route(route))
+		matchedRoute := c.Route()
+		if !isUnmatchedRoute(matchedRoute, c.App(), &endpointRoutes) {
+			loza.Set(ctx, loza.Route(matchedRoute.Path))
 		}
 		if err != nil {
 			// Fiber invokes the configured error handler only after the entire
@@ -155,17 +151,14 @@ func effectiveStatus(err error) int {
 	return fiberpkg.StatusInternalServerError
 }
 
-// enrichRoute attaches the matched fiber route to the event when available.
-// It is shared by the normal and panic paths so route enrichment is not skipped
-// when a handler panics and control unwinds before the post-Next code. Route is
-// a canonical field, so it must be Set (not Enriched) to survive emit-time
-// duplicate-field processing.
-func enrichRoute(ctx context.Context, c *fiberpkg.Ctx) {
-	if c.Route() == nil {
-		return
-	}
-	if route := c.Route().Path; route != "" {
-		_ = loza.Set(ctx, loza.Route(route))
+// enrichRoute attaches a registered endpoint route to the event when available.
+// GetRoutes(true) excludes app.Use routes, which can otherwise be mistaken for
+// an endpoint during recovered-panic attribution.
+func enrichRoute(ctx context.Context, c *fiberpkg.Ctx, cache *endpointRouteCache) {
+	if route := c.Route(); route != nil && !isUnmatchedRoute(route, c.App(), cache) {
+		if route.Path != "" {
+			_ = loza.Set(ctx, loza.Route(route.Path))
+		}
 	}
 }
 
@@ -177,19 +170,89 @@ func (e panicErr) Error() string {
 	return fmt.Sprintf("panic recovered: %v", e.value)
 }
 
-// isUnmatchedRoute reports whether err is the error Fiber's router produces
-// when no registered route matched the request (404 Not Found) or when the
-// request method is not allowed for a matched path (405 Method Not Allowed).
-//
-// Fiber's Ctx.Route() never returns nil: for an unmatched request it falls
-// back to a synthetic Route whose Path is the raw original request path.
-// Recording that value creates high-cardinality telemetry and can leak
-// path-segment values, so unmatched requests are detected here instead of
-// relying on an always-true nil check.
-func isUnmatchedRoute(err error) bool {
-	var fiberErr *fiberpkg.Error
-	if !errors.As(err, &fiberErr) {
+// endpointRouteCache stores Fiber's registered endpoint Route pointers. Ctx.Route
+// returns the same pointer from the raw router stack, making pointer identity a
+// stable registration identity even when separate handlers share a code pointer.
+// Fiber does not expose Route.use, so inspect that private flag to exclude USE
+// routes from Stack; GetRoutes(true) copies Route values and loses identity.
+const maxCachedApps = 8
+
+type cachedEndpointRoutes struct {
+	app           *fiberpkg.App
+	handlersCount uint32
+	routes        map[*fiberpkg.Route]struct{}
+}
+
+type endpointRouteCache struct {
+	mu   sync.Mutex
+	apps []cachedEndpointRoutes // Most recently used first; bounded to maxCachedApps.
+}
+
+func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Route) bool {
+	if route == nil {
 		return false
 	}
-	return fiberErr.Code == fiberpkg.StatusNotFound || fiberErr.Code == fiberpkg.StatusMethodNotAllowed
+
+	handlersCount := app.HandlersCount()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	for i := range cache.apps {
+		cached := &cache.apps[i]
+		if cached.app != app {
+			continue
+		}
+		if cached.handlersCount != handlersCount {
+			cached.handlersCount = handlersCount
+			cached.routes = registeredEndpointRoutes(app)
+		}
+		found := isRegisteredEndpoint(cached.routes, route)
+		if i != 0 {
+			entry := *cached
+			copy(cache.apps[1:i+1], cache.apps[0:i])
+			cache.apps[0] = entry
+		}
+		return found
+	}
+
+	entry := cachedEndpointRoutes{
+		app:           app,
+		handlersCount: handlersCount,
+		routes:        registeredEndpointRoutes(app),
+	}
+	if len(cache.apps) == maxCachedApps {
+		cache.apps = cache.apps[:maxCachedApps-1]
+	}
+	cache.apps = append(cache.apps, cachedEndpointRoutes{})
+	copy(cache.apps[1:], cache.apps[:len(cache.apps)-1])
+	cache.apps[0] = entry
+	return isRegisteredEndpoint(entry.routes, route)
+}
+
+func registeredEndpointRoutes(app *fiberpkg.App) map[*fiberpkg.Route]struct{} {
+	routes := make(map[*fiberpkg.Route]struct{})
+	for _, methodRoutes := range app.Stack() {
+		for _, route := range methodRoutes {
+			useField := reflect.ValueOf(route).Elem().FieldByName("use")
+			if useField.IsValid() && useField.Bool() {
+				continue
+			}
+			routes[route] = struct{}{}
+		}
+	}
+	return routes
+}
+
+func isRegisteredEndpoint(routes map[*fiberpkg.Route]struct{}, route *fiberpkg.Route) bool {
+	_, ok := routes[route]
+	return ok
+}
+
+// isUnmatchedRoute reports whether Fiber's current route is not a registered
+// endpoint route. Ctx.Route can refer to an app.Use route when no endpoint
+// matched; App.GetRoutes(true) excludes those middleware routes. Checking the
+// route registry also avoids relying on the response status, since a matched
+// handler can return a 404 or 405 error.
+func isUnmatchedRoute(route *fiberpkg.Route, app *fiberpkg.App, cache *endpointRouteCache) bool {
+	return !cache.contains(app, route)
 }
