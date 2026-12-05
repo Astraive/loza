@@ -85,7 +85,7 @@ func rejectUnknownEnumNames(data []byte, desc protoreflect.MessageDescriptor) er
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	token, err := decoder.Token()
 	if err != nil {
-		return nil // protojson reports malformed JSON
+		return err
 	}
 	if delimiter, ok := token.(json.Delim); !ok || delimiter != '{' {
 		return nil // protojson reports an invalid top-level value
@@ -97,7 +97,7 @@ func validateMessageEnumNames(decoder *json.Decoder, desc protoreflect.MessageDe
 	for decoder.More() {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil // protojson reports malformed JSON
+			return err
 		}
 		name, ok := token.(string)
 		if !ok {
@@ -109,7 +109,7 @@ func validateMessageEnumNames(decoder *json.Decoder, desc protoreflect.MessageDe
 		}
 		if field == nil {
 			if err := skipJSONValue(decoder); err != nil {
-				return nil // protojson reports malformed JSON
+				return err
 			}
 			continue
 		}
@@ -118,7 +118,7 @@ func validateMessageEnumNames(decoder *json.Decoder, desc protoreflect.MessageDe
 		}
 	}
 	if _, err := decoder.Token(); err != nil {
-		return nil // protojson reports malformed JSON
+		return err
 	}
 	return nil
 }
@@ -127,7 +127,7 @@ func validateFieldEnumNames(decoder *json.Decoder, field protoreflect.FieldDescr
 	if field.IsMap() {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil
+			return err
 		}
 		delimiter, ok := token.(json.Delim)
 		if !ok || delimiter != '{' {
@@ -135,21 +135,21 @@ func validateFieldEnumNames(decoder *json.Decoder, field protoreflect.FieldDescr
 		}
 		for decoder.More() {
 			if _, err := decoder.Token(); err != nil {
-				return nil
+				return err
 			}
 			if err := validateSingleEnumName(decoder, field.MapValue()); err != nil {
 				return err
 			}
 		}
 		if _, err := decoder.Token(); err != nil {
-			return nil
+			return err
 		}
 		return nil
 	}
 	if field.IsList() {
 		token, err := decoder.Token()
 		if err != nil {
-			return nil
+			return err
 		}
 		delimiter, ok := token.(json.Delim)
 		if !ok || delimiter != '[' {
@@ -161,7 +161,7 @@ func validateFieldEnumNames(decoder *json.Decoder, field protoreflect.FieldDescr
 			}
 		}
 		if _, err := decoder.Token(); err != nil {
-			return nil
+			return err
 		}
 		return nil
 	}
@@ -173,7 +173,7 @@ func validateSingleEnumName(decoder *json.Decoder, field protoreflect.FieldDescr
 	case protoreflect.EnumKind:
 		token, err := decoder.Token()
 		if err != nil {
-			return nil
+			return err
 		}
 		if name, ok := token.(string); ok && field.Enum().Values().ByName(protoreflect.Name(name)) == nil {
 			return fmt.Errorf("unknown enum value %q for %s", name, field.FullName())
@@ -182,7 +182,7 @@ func validateSingleEnumName(decoder *json.Decoder, field protoreflect.FieldDescr
 	case protoreflect.MessageKind, protoreflect.GroupKind:
 		token, err := decoder.Token()
 		if err != nil {
-			return nil
+			return err
 		}
 		if delimiter, ok := token.(json.Delim); ok && delimiter == '{' {
 			return validateMessageEnumNames(decoder, field.Message())

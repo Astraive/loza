@@ -76,6 +76,13 @@ func TestHandleOTLPLogsDoesNotReflectInternalDetails(t *testing.T) {
 			wantMessage: "invalid OTLP protobuf payload",
 		},
 		{
+			name:        "unknown field with invalid enum",
+			body:        bytes.NewReader([]byte(`{"unknownField":"ignored","resourceLogs":[{"scopeLogs":[{"logRecords":[{"severityNumber":"INTERNAL_SECRET"}]}]}]}`)),
+			wantStatus:  http.StatusBadRequest,
+			wantCode:    "invalid_otlp_json",
+			wantMessage: "invalid OTLP JSON payload",
+		},
+		{
 			name:        "json decode failure",
 			body:        bytes.NewReader([]byte(`{"resourceLogs":[`)),
 			wantStatus:  http.StatusBadRequest,
