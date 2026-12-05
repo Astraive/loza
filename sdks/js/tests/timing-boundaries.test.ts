@@ -174,6 +174,49 @@ describe("Timing boundaries", () => {
     }
   });
 
+  it("propagates non-closure timing cleanup errors", () => {
+    const wrappers: {
+      name: string;
+      run: (event: Event, callback: () => void) => void;
+    }[] = [
+      {
+        name: "process",
+        run: (event, callback) => withProcess(event, "wrapped", callback),
+      },
+      {
+        name: "group",
+        run: (event, callback) => withGroup(event, "wrapped", callback),
+      },
+      {
+        name: "timer",
+        run: (event, callback) => withTimer(event, "wrapped", callback),
+      },
+    ];
+    const cleanupError = new Error("cleanup coercion failed");
+
+    for (const wrapper of wrappers) {
+      const event = new Event(
+        { event: "timed", service: "svc" },
+        "svc",
+        "test",
+      );
+      const callbackError = {
+        [Symbol.toPrimitive]() {
+          throw cleanupError;
+        },
+      };
+
+      assert.throws(
+        () =>
+          wrapper.run(event, () => {
+            throw callbackError;
+          }),
+        (error) => error === cleanupError,
+        wrapper.name,
+      );
+    }
+  });
+
   it("rechecks mutability when error coercion emits the event", async () => {
     const completions: {
       name: string;

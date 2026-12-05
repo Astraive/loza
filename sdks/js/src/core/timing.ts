@@ -1,3 +1,4 @@
+import { EventClosedError } from "./errors.ts";
 /** Timing primitives: Process, Timer, Group, Stopwatch. */
 
 export interface ProcessEntry {
@@ -181,8 +182,8 @@ export function withProcess(
   } catch (e) {
     try {
       h.finishError(e);
-    } catch {
-      // Preserve the callback error if the event was emitted in the callback.
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof EventClosedError)) throw cleanupError;
     }
     throw e;
   }
@@ -202,8 +203,8 @@ export function withGroup(
   } catch (e) {
     try {
       h.finishError(e);
-    } catch {
-      // Preserve the callback error if the event was emitted in the callback.
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof EventClosedError)) throw cleanupError;
     }
     throw e;
   }
@@ -223,8 +224,8 @@ export function withTimer(
   } catch (e) {
     try {
       h.stopError(e);
-    } catch {
-      // Preserve the callback error if the event was emitted in the callback.
+    } catch (cleanupError) {
+      if (!(cleanupError instanceof EventClosedError)) throw cleanupError;
     }
     throw e;
   }
