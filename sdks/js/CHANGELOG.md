@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Fix the alias getting-started example to enrich the audit event context.
 
 - `Event.clone()` now recursively copies nested plain-object and array
   attributes; non-plain values remain shared by reference.
