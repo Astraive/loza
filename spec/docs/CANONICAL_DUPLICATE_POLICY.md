@@ -167,8 +167,9 @@ loza.Configure(loza.Production().
 
 ### Python SDK
 ```python
-client = CollectorClient(service="api", sink=sink,
-    duplicate_field_policy="canonical_wins")
+from loza import Config
+
+config = Config.dev("api").with_duplicate_policy("canonical_wins")
 ```
 
 ### Rust SDK
