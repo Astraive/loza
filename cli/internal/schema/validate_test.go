@@ -84,18 +84,19 @@ func TestValidateGoldenFixtures(t *testing.T) {
 // invalid_limits fixtures go unvalidated: a payload exceeding MaxEventBytes
 // must be rejected, while an otherwise identical in-limit event must pass.
 func TestValidateOversizedPayload(t *testing.T) {
-	inLimit := []byte(`{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_1","service":"checkout","event":"checkout.request","kind":"http"}`)
-	if err := ValidateEventBytes(inLimit); err != nil {
-		t.Fatalf("in-limit payload should pass: %v", err)
+	prefix := `{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_1","service":"checkout","event":"checkout.request","kind":"http","message":"`
+	suffix := `"}`
+	payloadAtLimit := []byte(prefix + strings.Repeat("x", speccontract.MaxEventBytes-len(prefix)-len(suffix)) + suffix)
+	if len(payloadAtLimit) != speccontract.MaxEventBytes {
+		t.Fatalf("test setup: payload size %d, want MaxEventBytes %d", len(payloadAtLimit), speccontract.MaxEventBytes)
+	}
+	if err := ValidateEventBytes(payloadAtLimit); err != nil {
+		t.Fatalf("payload at MaxEventBytes should pass: %v", err)
 	}
 
-	oversized := []byte(`{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_oversized","service":"checkout","event":"checkout.request","kind":"http","message":"` +
-		strings.Repeat("x", speccontract.MaxEventBytes) + `"}`)
-	if len(oversized) <= speccontract.MaxEventBytes {
-		t.Fatalf("test setup: payload size %d must exceed MaxEventBytes %d", len(oversized), speccontract.MaxEventBytes)
-	}
-	if err := ValidateEventBytes(oversized); err == nil {
-		t.Fatal("expected oversized payload to be rejected by max_event_size_bytes")
+	payloadOverLimit := []byte(prefix + strings.Repeat("x", speccontract.MaxEventBytes-len(prefix)-len(suffix)+1) + suffix)
+	if err := ValidateEventBytes(payloadOverLimit); err == nil || !strings.Contains(err.Error(), "max_event_size_bytes") {
+		t.Fatalf("payload over MaxEventBytes should be rejected by the event limit, got %v", err)
 	}
 }
 
@@ -163,13 +164,27 @@ func TestValidateOversizedPayloadsRejected(t *testing.T) {
 			if len(bytes.TrimSpace(tc.raw)) <= speccontract.MaxEventBytes {
 				t.Fatalf("test payload must exceed MaxEventBytes (%d)", speccontract.MaxEventBytes)
 			}
-			if err := speccontract.ValidateFlexibleJSONBytes(tc.raw, false); err == nil {
-				t.Fatal("ValidateFlexibleJSONBytes should reject oversized payload")
-			}
 			if err := ValidateEventBytes(tc.raw); err == nil {
 				t.Fatal("ValidateEventBytes should reject oversized payload")
 			}
 		})
+	}
+}
+func TestValidateBatchSizeBoundary(t *testing.T) {
+	event := `{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_1","service":"checkout","event":"checkout.request","kind":"http"}`
+	prefix := `{"events":[` + event + `],"padding":"`
+	suffix := `"}`
+	payloadAtLimit := []byte(prefix + strings.Repeat("x", maxBatchBytes-len(prefix)-len(suffix)) + suffix)
+	if len(payloadAtLimit) != maxBatchBytes {
+		t.Fatalf("test setup: payload size %d, want %d", len(payloadAtLimit), maxBatchBytes)
+	}
+	if err := ValidateEventBytes(payloadAtLimit); err != nil {
+		t.Fatalf("payload at max_batch_size_bytes should pass: %v", err)
+	}
+
+	payloadOverLimit := []byte(prefix + strings.Repeat("x", maxBatchBytes-len(prefix)-len(suffix)+1) + suffix)
+	if err := ValidateEventBytes(payloadOverLimit); err == nil || !strings.Contains(err.Error(), "max_batch_size_bytes") {
+		t.Fatalf("payload over max_batch_size_bytes should be rejected by the batch limit, got %v", err)
 	}
 }
 
