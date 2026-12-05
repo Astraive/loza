@@ -4,7 +4,9 @@ LOZA Spec defines the shared contract between SDKs and collectors.
 
 - `sdks/go`, `sdks/py`, `sdks/rs`, and `sdks/js` emit LOZA events that follow this spec.
 - `collector` accepts LOZA events that follow this spec.
-- This directory is the source of truth for schemas, ingest payload formats, compatibility rules, and wire-level examples.
+This directory is the source of truth for JSON schemas, ingest payload formats,
+compatibility rules, and wire-level examples. Canonical protobuf sources live at
+repository-root `proto/loza/core/`.
 
 ## Current Versions
 
@@ -40,14 +42,7 @@ The specification is now organized under `spec/` with deterministic contract gen
 spec/                          # ← Canonical sources
 │   ├── schemas/json/            # LOZA JSON schemas
 │   ├── openapi/                 # LOZA OpenAPI specs
-│   ├── proto/                   # LOZA protocol buffers
 │   ├── docs/                    # LOZA documentation
-│   ├── cortex/                  # Cortex specification
-│   │   ├── CORTEX_*.md          # Documentation
-│   │   ├── schemas/json/        # JSON schemas
-│   │   ├── openapi/             # OpenAPI specs
-│   │   └── proto/               # Protocol buffers
-│   │
 │   └── shared/                  # Shared definitions
 │
 ├── generated/                   # ← Generated artifacts
@@ -64,8 +59,6 @@ spec/                          # ← Canonical sources
 │   └── cortex/{valid,invalid}/
 │
 ├── schema/                      # [Deprecated] Compatibility mirror
-├── openapi/                     # [Deprecated] Compatibility mirror
-├── proto/                       # [Deprecated] Compatibility mirror
 ├── v1/                          # [Deprecated] Version 1 archive
 ├── examples/                    # Additional examples
 ├── docs/                        # Documentation
@@ -73,6 +66,8 @@ spec/                          # ← Canonical sources
 ├── compatibility.md             # Compatibility guide
 └── README.md                    # This file
 ```
+Canonical protobuf sources live at repository-root `proto/loza/core/`; generated
+Go protobuf files live under `gen/go/loza/core/`.
 
 **See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) for path updates if using legacy locations.**
 
@@ -214,6 +209,10 @@ Generated at: `generated/contract/loza-contract.json`
 ```
 
 Generated at: `generated/contract/cortex-contract.json`
+
+The generated `schemas` object is empty because this repository does not
+publish canonical Cortex schema files. Consumers must not resolve historical
+file paths as current schema resources.
 
 ### Using Generated Contracts
 
