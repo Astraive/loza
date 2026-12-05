@@ -44,8 +44,8 @@ type nameRecordingSink struct{}
 
 func (nameRecordingSink) Name() string { return "name-recording" }
 
-func (nameRecordingSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
-	return nil
+func (nameRecordingSink) WriteEvent(ctx context.Context, _ []byte, _ *collectorevent.Event) error {
+	return ctx.Err()
 }
 
 func (nameRecordingSink) Flush(context.Context) error { return nil }

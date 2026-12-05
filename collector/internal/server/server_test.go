@@ -688,7 +688,7 @@ func TestTailWebSocketFiltersHistoryFrames(t *testing.T) {
 		removed:    make(chan struct{}),
 		history:    [][]byte{nonMatchingHistory, matchingHistory},
 	}
-	handler := NewTailWebSocketHandler(HTTPConfig{}, state)
+	handler := NewTailWebSocketHandler(HTTPConfig{DevAllowLocalhostOrigins: true}, state)
 	srv := httptest.NewServer(handler)
 	defer srv.Close()
 
