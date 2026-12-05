@@ -45,7 +45,7 @@ class TestRunCheckTimeout(unittest.TestCase):
             cmd=check.command,
             timeout=1.0,
             output=b"partial\xff",
-            stderr="text stderr",
+            stderr="text stderr \t",
         )
         with (
             mock.patch.object(runner.subprocess, "run", side_effect=timeout),
@@ -57,7 +57,7 @@ class TestRunCheckTimeout(unittest.TestCase):
 
         self.assertEqual(result.stdout, "partial\ufffd")
         self.assertIn("timed out after 1s", result.stderr)
-        self.assertTrue(result.stderr.endswith("text stderr"))
+        self.assertTrue(result.stderr.endswith("text stderr \t"))
 
     def test_timeout_preserves_output_from_each_stream(self):
         cases = (
