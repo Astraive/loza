@@ -11,6 +11,7 @@ on:
       - "spec/**"
       - "collector/**"
       - "tests/integration/**"
+      - "collector/docs/connect-go-sdk.md"
       - ".github/workflows/sdks-go.yml"
   pull_request:
     paths:
@@ -21,6 +22,7 @@ on:
       - "spec/**"
       - "collector/**"
       - "tests/integration/**"
+      - "collector/docs/connect-go-sdk.md"
       - ".github/workflows/sdks-go.yml"
   workflow_dispatch:
 
@@ -76,7 +78,7 @@ jobs:
       - name: Build (all modules)
         shell: pwsh
         run: |
-          $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration")
+          $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration", "examples/httpbatch-to-collector")
           foreach ($module in $modules) {
             Push-Location $module
             go build ./...
@@ -86,7 +88,7 @@ jobs:
       - name: Vet (all modules)
         shell: pwsh
         run: |
-          $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration")
+          $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration", "examples/httpbatch-to-collector")
           foreach ($module in $modules) {
             Push-Location $module
             go vet ./...
@@ -108,7 +110,7 @@ jobs:
       - name: Tests (all modules)
         shell: pwsh
         run: |
-          $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration")
+          $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration", "examples/httpbatch-to-collector")
           foreach ($module in $modules) {
             Push-Location $module
             go test ./... -count=1 -race

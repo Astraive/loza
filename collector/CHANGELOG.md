@@ -25,6 +25,8 @@ All notable changes to this project are documented in this file.
 
 - Fix collector size retention byte accounting and avoid deleting more rows than required.
 
+- Correct the Go SDK connection example to handle HTTP sink construction errors.
+
 ## [0.3.4] - 2026-08-26
 
 ### Security
