@@ -545,6 +545,10 @@ def _run_check(
     if timeout is None:
         timeout = _check_timeout_seconds()
     started = time.perf_counter()
+    env = None
+    if check.sdk == "lql":
+        env = os.environ.copy()
+        env.pop("LOZA_API_KEY", None)
     try:
         result = subprocess.run(
             list(check.command),
@@ -552,6 +556,7 @@ def _run_check(
             capture_output=not verbose or json_output,
             text=True,
             timeout=timeout,
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         duration_s = time.perf_counter() - started

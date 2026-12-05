@@ -152,6 +152,44 @@ class TestRunCheckTimeout(unittest.TestCase):
             runner._run_check(check, verbose=False, timeout=12.5)
         self.assertEqual(run.call_args.kwargs["timeout"], 12.5)
 
+    def test_lql_check_drops_only_ambient_api_key(self):
+        env = {
+            "LOZA_API_KEY": "ambient-token",
+            "LOZA_TEST_COLLECTOR_URL": "http://127.0.0.1:12345",
+            "LOZA_COLLECTOR_API_KEY": "collector-token",
+            "LOZA_TEST_COLLECTOR_ADMIN_KEY": "admin-token",
+            "UNRELATED_SETTING": "preserved",
+        }
+        check = runner.Check(
+            sdk="lql",
+            group="lql",
+            command=("go", "test", "./..."),
+            cwd=Path("/tmp"),
+            description="standalone LQL client",
+        )
+        with (
+            mock.patch.dict(runner.os.environ, env, clear=True),
+            mock.patch.object(runner.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
+            runner._run_check(check, verbose=False, timeout=1.0)
+
+        self.assertEqual(
+            run.call_args.kwargs["env"],
+            {key: value for key, value in env.items() if key != "LOZA_API_KEY"},
+        )
+
+    def test_non_lql_check_keeps_inherited_environment(self):
+        check = _check(sys.executable, "-c", "pass")
+        with (
+            mock.patch.dict(runner.os.environ, {"LOZA_API_KEY": "ambient-token"}, clear=True),
+            mock.patch.object(runner.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
+            runner._run_check(check, verbose=False, timeout=1.0)
+
+        self.assertIsNone(run.call_args.kwargs["env"])
+
     def test_json_timeout_with_partial_bytes_emits_parseable_report(self):
         check = runner.Check(
             sdk="go",
