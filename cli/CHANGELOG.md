@@ -8,6 +8,8 @@ All notable changes to this project are documented in this file.
 
 - Align CLI command examples with the current parsers and verify their output
   through finite command tests.
+- Keep standalone payload-size validation compatible with the published spec
+  module and verify `GOWORK=off` builds in the release gate.
 - Use the linker-injected CLI version consistently in usage, help and `--version`
   output.
 - Count load-generator outcomes from Collector acknowledgements, including
