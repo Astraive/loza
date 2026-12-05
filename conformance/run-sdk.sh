@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run-sdk.sh -- Run SDK conformance tests for one or all SDKs.
-# Usage: ./conformance/run-sdk.sh --sdk go|py|rs|js|all
+# Usage: ./conformance/run-sdk.sh --sdk all|go|python|rust|javascript|lql
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -12,10 +12,27 @@ mkdir -p "$RESULTS_DIR"
 SDK="all"
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --sdk) SDK="$2"; shift 2 ;;
-        *) echo "Unknown arg: $1"; exit 1 ;;
+        --sdk)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: --sdk requires a value" >&2
+                exit 1
+            fi
+            SDK="$2"
+            shift 2
+            ;;
+        *)
+            echo "Unknown arg: $1" >&2
+            exit 1
+            ;;
     esac
 done
+case "$SDK" in
+    all|go|python|rust|javascript|lql) ;;
+    *)
+        echo "Unknown SDK: $SDK (valid: all, go, python, rust, javascript, lql)" >&2
+        exit 1
+        ;;
+esac
 
 RUNNER="$REPO_ROOT/spec/conformance/runner.py"
 if ! command -v python3 &>/dev/null; then
@@ -32,19 +49,16 @@ echo "SDK: $SDK"
 echo "Timestamp: $TIMESTAMP"
 echo ""
 
-case "$SDK" in
-    go|py|rs|js)
-        OUT="$RESULTS_DIR/sdk-${SDK}-conformance-${TIMESTAMP}.json"
-        python3 "$RUNNER" --sdk "$SDK" --verbose --output "$OUT"
-        echo "Results: $OUT"
-        ;;
-    all)
-        OUT="$RESULTS_DIR/sdk-conformance-${TIMESTAMP}.json"
-        python3 "$RUNNER" --sdk all --verbose --output "$OUT"
-        echo "Results: $OUT"
-        ;;
-    *)
-        echo "Unknown SDK: $SDK (valid: go, py, rs, js, all)"
-        exit 1
-        ;;
-esac
+if [[ "$SDK" == "all" ]]; then
+    OUT="$RESULTS_DIR/sdk-conformance-${TIMESTAMP}.json"
+else
+    OUT="$RESULTS_DIR/sdk-${SDK}-conformance-${TIMESTAMP}.json"
+fi
+
+set +e
+python3 "$RUNNER" --sdk "$SDK" --verbose --json > "$OUT"
+STATUS=$?
+set -e
+
+echo "Results: $OUT"
+exit "$STATUS"
