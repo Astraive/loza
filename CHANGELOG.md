@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 - CLI: leading output formats are validated before command dispatch without consuming subcommand output-file paths.
 - Go SDK buffer metrics now release event slots on delivery failure, not on error observation.
+- Go SDK batch E2E tests now emit through their client and require collector acceptance for each batch.
 
 - Go request examples now call `Emit` after successful and failed completion and
   preserve application errors when instrumentation completion or delivery fails.

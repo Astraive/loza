@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,8 +10,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,7 +76,7 @@ func newTestClient(t *testing.T, opts ...loza.ConfigOption) *loza.Logger {
 		Service:      "e2e-test",
 		CollectorURL: collectorURL(),
 		APIKey:       ingestAPIKey(),
-	}
+	}.WithInsecure(true)
 	for _, opt := range opts {
 		cfg = opt(cfg)
 	}
@@ -84,56 +89,81 @@ func newTestClient(t *testing.T, opts ...loza.ConfigOption) *loza.Logger {
 }
 
 func TestE2E_HTTPBatchSink_BasicEvent(t *testing.T) {
-	l := newTestClient(t)
+	recorder := newCollectorAckRecorder(t)
+	l := newTestClient(t, loza.WithCollectorURL(recorder.endpoint))
 
-	ctx := context.Background()
-	l.StartEvent(ctx, loza.Params{Event: "e2e.batch.basic"})
-	loza.Set(ctx, loza.String("test_id", "batch-001"))
-	loza.Set(ctx, loza.String("env", "e2e"))
-	if err := loza.Finish(ctx, "success"); err != nil {
+	ctx := l.StartEvent(context.Background(), loza.Params{Event: "e2e.batch.basic"})
+	eventID := loza.EventID(ctx)
+	if err := l.Set(ctx, loza.String("test_id", "batch-001")); err != nil {
+		t.Fatalf("set test_id: %v", err)
+	}
+	if err := l.Set(ctx, loza.String("env", "e2e")); err != nil {
+		t.Fatalf("set env: %v", err)
+	}
+	if err := l.Finish(ctx, "success"); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-
+	if err := l.Emit(ctx); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
 	if err := l.Flush(ctx); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 
-	time.Sleep(500 * time.Millisecond)
-	body := getCollectorStatus(t)
-	t.Logf("Collector status: %s", string(body))
+	recorder.waitForAcceptedEvents(t, []string{eventID})
+	t.Logf("Collector accepted event %s", eventID)
 }
 
 func TestE2E_HTTPBatchSink_WithRedaction(t *testing.T) {
-	l := newTestClient(t, loza.WithRedactor(loza.DefaultRedactor()))
+	recorder := newCollectorAckRecorder(t)
+	l := newTestClient(t,
+		loza.WithCollectorURL(recorder.endpoint),
+		loza.WithRedactor(loza.DefaultRedactor()),
+	)
 
-	ctx := context.Background()
-	l.StartEvent(ctx, loza.Params{Event: "e2e.batch.redaction"})
-	loza.Set(ctx, loza.String("password", "supersecret"))
-	loza.Set(ctx, loza.String("user_input", "normal value"))
-	if err := loza.Finish(ctx, "success"); err != nil {
+	ctx := l.StartEvent(context.Background(), loza.Params{Event: "e2e.batch.redaction"})
+	eventID := loza.EventID(ctx)
+	if err := l.Set(ctx, loza.String("password", "supersecret")); err != nil {
+		t.Fatalf("set password: %v", err)
+	}
+	if err := l.Set(ctx, loza.String("user_input", "normal value")); err != nil {
+		t.Fatalf("set user_input: %v", err)
+	}
+	if err := l.Finish(ctx, "success"); err != nil {
 		t.Fatalf("finish: %v", err)
 	}
-
+	if err := l.Emit(ctx); err != nil {
+		t.Fatalf("emit: %v", err)
+	}
 	if err := l.Flush(ctx); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 
-	time.Sleep(500 * time.Millisecond)
-	getCollectorStatus(t)
+	recorder.waitForAcceptedEvents(t, []string{eventID})
+	t.Logf("Collector accepted redacted event %s", eventID)
 }
 
 func TestE2E_HTTPBatchSink_AsyncBatch(t *testing.T) {
+	recorder := newCollectorAckRecorder(t)
 	l := newTestClient(t,
+		loza.WithCollectorURL(recorder.endpoint),
 		loza.WithAsync(true),
 		loza.WithWorkers(2),
 	)
 
 	ctx := context.Background()
+	eventIDs := make([]string, 0, 10)
 	for i := range 10 {
-		l.StartEvent(ctx, loza.Params{Event: "e2e.batch.async"})
-		loza.Set(ctx, loza.Int("seq", i))
-		if err := loza.Finish(ctx, "success"); err != nil {
+		eventCtx := l.StartEvent(ctx, loza.Params{Event: "e2e.batch.async"})
+		eventIDs = append(eventIDs, loza.EventID(eventCtx))
+		if err := l.Set(eventCtx, loza.Int("seq", i)); err != nil {
+			t.Fatalf("set seq %d: %v", i, err)
+		}
+		if err := l.Finish(eventCtx, "success"); err != nil {
 			t.Fatalf("finish %d: %v", i, err)
+		}
+		if err := l.Emit(eventCtx); err != nil {
+			t.Fatalf("emit %d: %v", i, err)
 		}
 	}
 
@@ -141,8 +171,8 @@ func TestE2E_HTTPBatchSink_AsyncBatch(t *testing.T) {
 		t.Fatalf("flush: %v", err)
 	}
 
-	time.Sleep(1 * time.Second)
-	getCollectorStatus(t)
+	recorder.waitForAcceptedEvents(t, eventIDs)
+	t.Logf("Collector accepted %d batch events", len(eventIDs))
 }
 
 func TestE2E_HTTPBatchSink_VersionCheck(t *testing.T) {
@@ -177,27 +207,34 @@ func fetchCollectorVersion(t fataler, client *http.Client, baseURL string) (map[
 }
 
 func TestE2E_HTTPBatchSink_MultipleFlushes(t *testing.T) {
-	l := newTestClient(t)
+	recorder := newCollectorAckRecorder(t)
+	l := newTestClient(t, loza.WithCollectorURL(recorder.endpoint))
 
 	ctx := context.Background()
 	for batch := range 3 {
+		eventIDs := make([]string, 0, 5)
 		for i := range 5 {
-			l.StartEvent(ctx, loza.Params{Event: "e2e.batch.multi"})
-			loza.Set(ctx, loza.Int("batch", batch))
-			loza.Set(ctx, loza.Int("seq", i))
-			if err := loza.Finish(ctx, "success"); err != nil {
+			eventCtx := l.StartEvent(ctx, loza.Params{Event: "e2e.batch.multi"})
+			eventIDs = append(eventIDs, loza.EventID(eventCtx))
+			if err := l.Set(eventCtx, loza.Int("batch", batch)); err != nil {
+				t.Fatalf("set batch=%d: %v", batch, err)
+			}
+			if err := l.Set(eventCtx, loza.Int("seq", i)); err != nil {
+				t.Fatalf("set seq batch=%d: %v", batch, err)
+			}
+			if err := l.Finish(eventCtx, "success"); err != nil {
 				t.Fatalf("finish batch=%d seq=%d: %v", batch, i, err)
+			}
+			if err := l.Emit(eventCtx); err != nil {
+				t.Fatalf("emit batch=%d seq=%d: %v", batch, i, err)
 			}
 		}
 		if err := l.Flush(ctx); err != nil {
 			t.Fatalf("flush batch %d: %v", batch, err)
 		}
-		time.Sleep(200 * time.Millisecond)
+		recorder.waitForAcceptedEvents(t, eventIDs)
+		t.Logf("Collector accepted batch %d (%d events)", batch+1, len(eventIDs))
 	}
-
-	time.Sleep(500 * time.Millisecond)
-	body := getCollectorStatus(t)
-	t.Logf("After 3 batches of 5: %s", string(body))
 }
 
 func getCollectorStatus(t *testing.T) []byte {
@@ -207,6 +244,282 @@ func getCollectorStatus(t *testing.T) []byte {
 		t.Fatalf("status: %v", err)
 	}
 	return body
+}
+
+type collectorAckRecorder struct {
+	endpoint string
+	mu       sync.Mutex
+	acks     []recordedCollectorAck
+}
+
+type recordedCollectorAck struct {
+	expected []string
+	acks     []collectorEventAck
+}
+
+type collectorEventAck struct {
+	Index   int    `json:"index"`
+	EventID string `json:"event_id"`
+	Status  string `json:"status"`
+}
+
+func newCollectorAckRecorder(t *testing.T) *collectorAckRecorder {
+	t.Helper()
+	target, err := url.Parse(collectorURL())
+	if err != nil {
+		t.Fatalf("parse collector URL: %v", err)
+	}
+	recorder := &collectorAckRecorder{}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	defaultDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		defaultDirector(req)
+		var (
+			ids []string
+			err error
+		)
+		if req.Body == nil {
+			err = fmt.Errorf("missing collector request body")
+		} else {
+			body, readErr := io.ReadAll(req.Body)
+			_ = req.Body.Close()
+			if readErr != nil {
+				err = fmt.Errorf("read collector request: %w", readErr)
+			} else {
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				req.ContentLength = int64(len(body))
+				payload := body
+				if strings.EqualFold(req.Header.Get("Content-Encoding"), "gzip") {
+					reader, gzipErr := gzip.NewReader(bytes.NewReader(body))
+					if gzipErr != nil {
+						err = fmt.Errorf("decode compressed collector request: %w", gzipErr)
+					} else {
+						payload, err = io.ReadAll(reader)
+						_ = reader.Close()
+						if err != nil {
+							err = fmt.Errorf("read compressed collector request: %w", err)
+						}
+					}
+				}
+				if err == nil {
+					ids, err = parseCollectorRequestIDs(payload)
+				}
+			}
+		}
+		ctx := context.WithValue(req.Context(), collectorExpectedIDsKey{}, collectorRequestIDs{ids: ids, err: err})
+		*req = *req.WithContext(ctx)
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if request, ok := resp.Request.Context().Value(collectorExpectedIDsKey{}).(collectorRequestIDs); !ok {
+			return fmt.Errorf("missing submitted event IDs for collector response")
+		} else if request.err != nil {
+			return fmt.Errorf("decode submitted collector events: %w", request.err)
+		}
+		if resp.Body == nil {
+			return nil
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return fmt.Errorf("read collector response: %w", err)
+		}
+		_ = resp.Body.Close()
+		captureBody := body
+		if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+			reader, err := gzip.NewReader(bytes.NewReader(body))
+			if err != nil {
+				return fmt.Errorf("decode compressed collector response: %w", err)
+			}
+			captureBody, err = io.ReadAll(reader)
+			_ = reader.Close()
+			if err != nil {
+				return fmt.Errorf("read compressed collector response: %w", err)
+			}
+		}
+		var result struct {
+			Acks []collectorEventAck `json:"acks"`
+		}
+		if err := json.Unmarshal(captureBody, &result); err != nil {
+			return fmt.Errorf("decode collector acknowledgements: %w", err)
+		}
+		expected := resp.Request.Context().Value(collectorExpectedIDsKey{}).(collectorRequestIDs).ids
+		recorder.mu.Lock()
+		recorder.acks = append(recorder.acks, recordedCollectorAck{expected: expected, acks: result.Acks})
+		recorder.mu.Unlock()
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		resp.ContentLength = int64(len(body))
+		resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(body)))
+		return nil
+	}
+	server := httptest.NewServer(proxy)
+	recorder.endpoint = server.URL
+	t.Cleanup(server.Close)
+	return recorder
+}
+
+type collectorExpectedIDsKey struct{}
+
+type collectorRequestIDs struct {
+	ids []string
+	err error
+}
+
+func parseCollectorRequestIDs(body []byte) ([]string, error) {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
+		return nil, fmt.Errorf("empty collector request")
+	}
+	var events []struct {
+		EventID string `json:"event_id"`
+	}
+	if body[0] == '[' {
+		if err := json.Unmarshal(body, &events); err != nil {
+			return nil, err
+		}
+	} else {
+		decoder := json.NewDecoder(bytes.NewReader(body))
+		for {
+			var event struct {
+				EventID string `json:"event_id"`
+			}
+			if err := decoder.Decode(&event); err != nil {
+				if err == io.EOF {
+					break
+				}
+				return nil, err
+			}
+			events = append(events, event)
+		}
+	}
+	if len(events) == 0 {
+		return nil, fmt.Errorf("collector request contains no events")
+	}
+	ids := make([]string, len(events))
+	for i, event := range events {
+		if event.EventID == "" {
+			return nil, fmt.Errorf("collector event %d has no event_id", i)
+		}
+		ids[i] = event.EventID
+	}
+	return ids, nil
+}
+
+func validateCollectorAcks(expected []string, acks []collectorEventAck) error {
+	if len(acks) != len(expected) {
+		return fmt.Errorf("got %d acknowledgements for %d submitted events", len(acks), len(expected))
+	}
+	for i, ack := range acks {
+		if ack.Index != i {
+			return fmt.Errorf("ack %d has index %d", i, ack.Index)
+		}
+		if ack.EventID != expected[i] {
+			return fmt.Errorf("ack %d has event ID %q, want %q", i, ack.EventID, expected[i])
+		}
+		if ack.Status != "accepted" {
+			return fmt.Errorf("ack %d for %q has status %q, want accepted", i, ack.EventID, ack.Status)
+		}
+	}
+	return nil
+}
+
+func (recorder *collectorAckRecorder) waitForAcceptedEvents(t *testing.T, expected []string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		recorder.mu.Lock()
+		records := append([]recordedCollectorAck(nil), recorder.acks...)
+		recorder.mu.Unlock()
+		expectedIDs := make(map[string]struct{}, len(expected))
+		for _, id := range expected {
+			expectedIDs[id] = struct{}{}
+		}
+		covered := make(map[string]bool, len(expected))
+		var validationErr error
+		for _, record := range records {
+			relevant := false
+			for _, id := range record.expected {
+				if _, ok := expectedIDs[id]; ok {
+					relevant = true
+					break
+				}
+			}
+			if !relevant {
+				continue
+			}
+			if err := validateCollectorAcks(record.expected, record.acks); err != nil {
+				validationErr = err
+				continue
+			}
+			for _, id := range record.expected {
+				if _, ok := expectedIDs[id]; !ok {
+					validationErr = fmt.Errorf("unexpected acknowledged event %q", id)
+					continue
+				}
+				if covered[id] {
+					validationErr = fmt.Errorf("event %q was acknowledged more than once", id)
+				}
+				covered[id] = true
+			}
+		}
+		allAccepted := validationErr == nil && len(covered) == len(expected)
+		if allAccepted {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("collector did not acknowledge exactly the expected events with matching accepted index and ID")
+}
+
+func TestParseCollectorRequestIDs(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want []string
+		ok   bool
+	}{
+		{name: "multi-event NDJSON", body: "{\"event_id\":\"one\"}\n{\"event_id\":\"two\"}\n", want: []string{"one", "two"}, ok: true},
+		{name: "JSON array", body: "[{\"event_id\":\"one\"},{\"event_id\":\"two\"}]", want: []string{"one", "two"}, ok: true},
+		{name: "malformed NDJSON", body: "{\"event_id\":\"one\"}\nnot-json\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ids, err := parseCollectorRequestIDs([]byte(tt.body))
+			if (err == nil) != tt.ok {
+				t.Fatalf("parseCollectorRequestIDs() error = %v, want success %v", err, tt.ok)
+			}
+			if err == nil && strings.Join(ids, ",") != strings.Join(tt.want, ",") {
+				t.Fatalf("parseCollectorRequestIDs() = %v, want %v", ids, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateCollectorAcks(t *testing.T) {
+	expected := []string{"first", "second"}
+	valid := []collectorEventAck{
+		{Index: 0, EventID: "first", Status: "accepted"},
+		{Index: 1, EventID: "second", Status: "accepted"},
+	}
+	tests := []struct {
+		name string
+		acks []collectorEventAck
+		ok   bool
+	}{
+		{name: "matching batch", acks: valid, ok: true},
+		{name: "missing acknowledgement", acks: valid[:1]},
+		{name: "duplicate acknowledgement", acks: []collectorEventAck{valid[0], valid[0]}},
+		{name: "unexpected event", acks: []collectorEventAck{valid[0], {Index: 1, EventID: "other", Status: "accepted"}}},
+		{name: "reordered acknowledgements", acks: []collectorEventAck{valid[1], valid[0]}},
+		{name: "wrong index", acks: []collectorEventAck{{Index: 1, EventID: "first", Status: "accepted"}, valid[1]}},
+		{name: "rejected status", acks: []collectorEventAck{valid[0], {Index: 1, EventID: "second", Status: "rejected"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateCollectorAcks(expected, tt.acks)
+			if (err == nil) != tt.ok {
+				t.Fatalf("validateCollectorAcks() error = %v, want success %v", err, tt.ok)
+			}
+		})
+	}
 }
 
 // fetchCollectorStatus performs the /status probe with the supplied client so
