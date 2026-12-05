@@ -243,7 +243,12 @@ pub fn Get<'a>(event: &'a EventContext, key: &str) -> Option<&'a Value> {
     map.get(key).or_else(|| get_nested(map, key))
 }
 
-pub fn GetGroup<'a>(event: &'a EventContext, group: &str) -> Option<&'a Map<String, Value>> {
+pub fn GetGroup<'a>(event: &'a EventContext, group: &str) -> Option<&'a Value> {
+    event.attrs.get(group)
+}
+
+/// Return a borrowed map for a named group, including reserved event groups.
+pub fn GetGroupMap<'a>(event: &'a EventContext, group: &str) -> Option<&'a Map<String, Value>> {
     let map = match group {
         "user" => &event.user,
         "tenant" => &event.tenant,
@@ -2039,8 +2044,13 @@ pub fn get<'a>(event: &'a EventContext, key: &str) -> Option<&'a Value> {
     Get(event, key)
 }
 
-pub fn get_group<'a>(event: &'a EventContext, group: &str) -> Option<&'a Map<String, Value>> {
+pub fn get_group<'a>(event: &'a EventContext, group: &str) -> Option<&'a Value> {
     GetGroup(event, group)
+}
+
+/// Return a borrowed map for a named group, including reserved event groups.
+pub fn get_group_map<'a>(event: &'a EventContext, group: &str) -> Option<&'a Map<String, Value>> {
+    GetGroupMap(event, group)
 }
 
 pub fn checkpoint(event: &mut EventContext, name: impl Into<String>) {

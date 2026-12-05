@@ -287,9 +287,14 @@ if let Some(val) = Get(&mut evt, "order.id") {
     println!("order: {}", val);
 }
 
-// Read a group attribute
-if let Some(val) = GetGroup(&mut evt, "user") {
-    println!("user group: {:?}", val);
+// Read an attrs group using the original Value-returning accessor
+if let Some(val) = GetGroup(&evt, "order") {
+    println!("order group: {:?}", val);
+}
+
+// Read a reserved or attrs group as a borrowed map
+if let Some(user) = GetGroupMap(&evt, "user") {
+    println!("user id: {:?}", user.get("id"));
 }
 ```
 
