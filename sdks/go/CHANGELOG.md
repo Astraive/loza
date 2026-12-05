@@ -7,11 +7,11 @@ All notable changes to the LOZA Go SDK are documented in this file.
 
 - Preserve zero-byte response counts when `io.ReaderFrom` returns zero after a write failure.
 - Preserve matched Fiber route templates when handlers return 404 or 405 errors.
-
-### Fixed
-
 - Preserve explicitly empty Go SDK attribute maps as JSON objects, encode nil
   maps as null, and omit empty structured groups.
+- `Event.Set` now replaces all duplicate ordinary attrs for a key, keeping
+  direct reads and serialized event values consistent.
+
 
 ### Changed
 
