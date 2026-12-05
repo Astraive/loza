@@ -1012,13 +1012,31 @@ def test_testkit_lifecycle_helpers_and_non_live_integrations() -> None:
     )
     handler.emit(record)
     loguru = LoguruSink()
+
+    loguru(SimpleNamespace(message="hello", record={"level": SimpleNamespace(name="INFO")}))
     loguru(SimpleNamespace(message="hello", record={"level": {"name": "INFO"}}))
+    loguru(SimpleNamespace(message="hello", record={"level": "INFO"}))
     structlog = StructlogProcessor()
     event_dict = {"event": "info", "key": "value"}
     assert structlog(None, "info", event_dict)["key"] == "value"
     # ``bind_loza`` is covered by test_structlog_bind_loza.py, which injects a
     # fake ``structlog`` module (structlog is an optional, undeclared dependency).
     assert processor(emit_immediate=False)
+
+
+def test_loguru_sink_emits_record_level_severity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from loza.integrations.loguru import adapter
+
+    emitted: list[tuple[str, str]] = []
+    monkeypatch.setattr(adapter, "Info", lambda message: emitted.append(("info", message)))
+    monkeypatch.setattr(adapter, "Warn", lambda message: emitted.append(("warn", message)))
+    monkeypatch.setattr(adapter, "Error", lambda message: emitted.append(("error", message)))
+    sink = adapter.LoguruSink()
+
+    sink(SimpleNamespace(message="attribute level", record={"level": SimpleNamespace(name="ERROR")}))
+    sink(SimpleNamespace(message="mapping level", record={"level": {"name": "WARNING"}}))
+
+    assert emitted == [("error", "attribute level"), ("warn", "mapping level")]
 
 
 def test_structlog_processor_does_not_mutate_event_dict(monkeypatch: pytest.MonkeyPatch) -> None:

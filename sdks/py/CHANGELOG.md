@@ -25,6 +25,8 @@
   `start_response` during iteration.
 - Corrected the Python integration guide to use supported logging, Loguru, and
   structlog adapters and configure the service name through LOZA.
+- Loguru integration now reads level names from Loguru's attribute-based level
+  objects, as well as mapping- and string-based levels.
 
 
 ### Security
