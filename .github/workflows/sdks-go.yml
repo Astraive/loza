@@ -6,12 +6,16 @@ on:
     paths:
       - "sdks/go/**"
       - "clients/go/**"
+      - "sdks/py/src/loza/core/metric.py"
+      - "sdks/py/src/loza/metrics.py"
       - "spec/**"
       - ".github/workflows/sdks-go.yml"
   pull_request:
     paths:
       - "sdks/go/**"
       - "clients/go/**"
+      - "sdks/py/src/loza/core/metric.py"
+      - "sdks/py/src/loza/metrics.py"
       - "spec/**"
       - ".github/workflows/sdks-go.yml"
   workflow_dispatch:
@@ -59,6 +63,10 @@ jobs:
           pip install pytest
           pip install -e ../py
 
+      - name: Python Prometheus exposition interoperability
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -tags=prometheus_interop ./src/core -run '^TestPythonPrometheusTextRoundTrip$' -count=1
+
       # --- Build + Vet ---
 
       - name: Build (all modules)
@@ -102,6 +110,7 @@ jobs:
             go test ./... -count=1 -race
             Pop-Location
           }
+
 
       - name: SDK coverage gate
         if: matrix.os == 'ubuntu-latest'
