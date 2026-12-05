@@ -39,11 +39,48 @@ mod coverage_tests {
         Append(&mut event, String("one", "1"));
         Enrich(&mut event, vec![Int("two", 2), Bool("three", true)]);
         Set(&mut event, "four", json!(4));
+        Set(&mut event, "order.id", "o-123");
+        Append(&mut event, String("user.id", "u-123"));
+        Append(&mut event, String("tenant.id", "t-123"));
+        Append(&mut event, String("http.method", "GET"));
+        Append(&mut event, String("resource.name", "worker"));
         let mut fields = serde_json::Map::new();
         fields.insert("five".into(), json!(5));
         Merge(&mut event, fields);
         assert_eq!(Get(&event, "one"), Some(&json!("1")));
-        assert!(GetGroup(&event, "missing").is_none());
+        assert_eq!(Get(&event, "order.id"), Some(&json!("o-123")));
+        assert_eq!(get(&event, "order.id"), Some(&json!("o-123")));
+        assert_eq!(Get(&event, "user.id"), Some(&json!("u-123")));
+        // Keep the original Value-returning API source-compatible for groups in attrs.
+        let legacy_group: Option<&serde_json::Value> = GetGroup(&event, "order");
+        assert_eq!(legacy_group, Some(&json!({"id": "o-123"})));
+        let legacy_alias_group: Option<&serde_json::Value> = get_group(&event, "order");
+        assert_eq!(legacy_alias_group, Some(&json!({"id": "o-123"})));
+        assert_eq!(
+            GetGroupMap(&event, "user").and_then(|group| group.get("id")),
+            Some(&json!("u-123"))
+        );
+        assert_eq!(
+            get_group_map(&event, "user").and_then(|group| group.get("id")),
+            Some(&json!("u-123"))
+        );
+        assert_eq!(
+            GetGroupMap(&event, "order").and_then(|group| group.get("id")),
+            Some(&json!("o-123"))
+        );
+        assert!(GetGroupMap(&event, "missing").is_none());
+        assert_eq!(
+            GetGroupMap(&event, "tenant").and_then(|group| group.get("id")),
+            Some(&json!("t-123"))
+        );
+        assert_eq!(
+            GetGroupMap(&event, "http").and_then(|group| group.get("method")),
+            Some(&json!("GET"))
+        );
+        assert_eq!(
+            GetGroupMap(&event, "resource").and_then(|group| group.get("name")),
+            Some(&json!("worker"))
+        );
         Checkpoint(&mut event, "checkpoint");
         CheckpointWithAttrs(&mut event, "checkpoint2", &[String("ok", "yes")]);
         Delete(&mut event, "one");

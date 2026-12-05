@@ -11,6 +11,10 @@ All notable changes to the LOZA Rust SDK are documented in this file.
 - ECS event durations now convert `duration_ms` to nanoseconds and clamp
   overflow at the destination's signed 64-bit maximum.
 
+- `Get`/`get` now traverse dotted attribute paths. Added `GetGroupMap`/
+  `get_group_map` to read reserved event groups as maps without changing the
+  existing `GetGroup`/`get_group` return types.
+
 - Event mutators no longer discard the `ensure_mutable` lifecycle check:
   `set_attr`, `append_attr`, `merge_group`, `delete_attr`,
   `checkpoint_with_attrs`, `start_process`, `start_timer`, `start_group`, and
