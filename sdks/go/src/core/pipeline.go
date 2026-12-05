@@ -62,7 +62,7 @@ type Pipeline struct {
 	stopOnce      sync.Once
 	workerWG      sync.WaitGroup
 	flusherWG     sync.WaitGroup // tracks the background flusher goroutine
-	flushGate     sync.Mutex     // serializes all sink flush calls
+	flushGate     chan struct{}  // context-aware serialization of sink flush calls
 	sinksClosed   bool           // protected by flushGate
 	sinkCloseOnce sync.Once
 	sinkCloseErr  error
@@ -71,7 +71,7 @@ type Pipeline struct {
 	drainCond     *sync.Cond
 }
 
-// ErrPipelineClosed is returned when enqueueing after shutdown starts.
+// ErrPipelineClosed is returned when enqueueing or flushing after shutdown starts.
 var ErrPipelineClosed = errors.New("pipeline closed")
 
 // NewPipeline creates and starts the async pipeline.
@@ -94,7 +94,9 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 		queue:       make(chan PipelineItem, cfg.QueueSize),
 		done:        make(chan struct{}),
 		enqueueIdle: make(chan struct{}),
+		flushGate:   make(chan struct{}, 1),
 	}
+	p.flushGate <- struct{}{}
 	close(p.enqueueIdle)
 	p.drainCond = sync.NewCond(&p.drainMu)
 	p.workerWG.Add(cfg.Workers)
@@ -337,6 +339,9 @@ func writeBatchToSink(ctx context.Context, sink SinkWriter, items []PipelineItem
 
 // Flush drains the queue and flushes sinks.
 func (p *Pipeline) Flush(ctx context.Context) error {
+	if p.isShuttingDown() {
+		return ErrPipelineClosed
+	}
 	if err := p.waitForDrain(ctx); err != nil {
 		return err
 	}
@@ -404,7 +409,11 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 	// Keep the final flush and close in one flushGate critical section. This
 	// waits for active Flush calls and prevents another shutdown from flushing
 	// after the sinks have been closed.
-	p.flushGate.Lock()
+	if err := p.acquireFlushGate(ctx); err != nil {
+		errs = append(errs, err)
+		return errors.Join(errs...)
+	}
+	defer p.releaseFlushGate()
 	if !p.sinksClosed {
 		if err := p.flushSinksLocked(ctx); err != nil {
 			errs = append(errs, err)
@@ -412,7 +421,6 @@ func (p *Pipeline) Shutdown(ctx context.Context) error {
 		p.sinkCloseOnce.Do(func() { p.sinkCloseErr = p.closeSinks(ctx) })
 		p.sinksClosed = true
 	}
-	p.flushGate.Unlock()
 	if p.sinkCloseErr != nil {
 		errs = append(errs, p.sinkCloseErr)
 	}
@@ -567,9 +575,37 @@ func (p *Pipeline) finishItems(count int) {
 	}
 }
 
+func (p *Pipeline) isShuttingDown() bool {
+	p.enqueueMu.Lock()
+	defer p.enqueueMu.Unlock()
+	return p.shuttingDown
+}
+
+func (p *Pipeline) acquireFlushGate(ctx context.Context) error {
+	select {
+	case <-p.flushGate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		p.releaseFlushGate()
+		return err
+	}
+	return nil
+}
+
+func (p *Pipeline) releaseFlushGate() {
+	p.flushGate <- struct{}{}
+}
+
 func (p *Pipeline) flushSinks(ctx context.Context) error {
-	p.flushGate.Lock()
-	defer p.flushGate.Unlock()
+	if err := p.acquireFlushGate(ctx); err != nil {
+		return err
+	}
+	defer p.releaseFlushGate()
+	if p.isShuttingDown() {
+		return ErrPipelineClosed
+	}
 	if p.sinksClosed {
 		return nil
 	}
@@ -577,20 +613,20 @@ func (p *Pipeline) flushSinks(ctx context.Context) error {
 }
 
 func (p *Pipeline) flushSinksLocked(ctx context.Context) error {
-	var last error
+	var errs []error
 	for _, s := range p.cfg.Sinks {
 		if err := s.Flush(ctx); err != nil {
 			p.notifyError(err)
-			last = err
+			errs = append(errs, err)
 		}
 	}
 	if p.cfg.Fallback != nil {
 		if err := p.cfg.Fallback.Flush(ctx); err != nil {
 			p.notifyError(err)
-			last = err
+			errs = append(errs, err)
 		}
 	}
-	return last
+	return errors.Join(errs...)
 }
 
 func (p *Pipeline) notifyDrop(reason string) {

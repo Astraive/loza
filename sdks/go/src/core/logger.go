@@ -20,9 +20,12 @@ var _ = NewPipeline
 
 // Logger is an instance of the LOZA-Go logging pipeline.
 type Logger struct {
-	cfg      Config
-	mu       sync.RWMutex
-	pipeline *Pipeline
+	cfg          Config
+	mu           sync.RWMutex
+	pipeline     *Pipeline
+	syncGate     chan struct{}
+	syncClosed   bool
+	syncCloseErr error
 }
 
 // New creates a Logger from cfg, validating and applying defaults.
@@ -34,7 +37,8 @@ func New(cfg Config) (*Logger, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Logger{cfg: cfg}
+	l := &Logger{cfg: cfg, syncGate: make(chan struct{}, 1)}
+	l.syncGate <- struct{}{}
 	if cfg.Async.Enabled {
 		l.pipeline = NewPipeline(l.makePipelineCfg())
 	}
@@ -812,12 +816,21 @@ func (l *Logger) Flush(ctx context.Context) error {
 	l.mu.RLock()
 	pipeline := l.pipeline
 	sinks := l.cfg.Sinks
+	fallback := l.cfg.FallbackSink
 	l.mu.RUnlock()
 
 	if pipeline != nil {
-		if err := pipeline.Flush(ctx); err != nil {
-			return err
-		}
+		// The pipeline owns all configured sinks and serializes their flushes
+		// with shutdown. Flushing them here as well would bypass that gate.
+		return pipeline.Flush(ctx)
+	}
+
+	if err := l.acquireSyncGate(ctx); err != nil {
+		return err
+	}
+	defer l.releaseSyncGate()
+	if l.syncClosed {
+		return ErrPipelineClosed
 	}
 	var errs []error
 	for _, s := range sinks {
@@ -825,7 +838,29 @@ func (l *Logger) Flush(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
+	if fallback != nil {
+		if err := fallback.Flush(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
+}
+
+func (l *Logger) acquireSyncGate(ctx context.Context) error {
+	select {
+	case <-l.syncGate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		l.releaseSyncGate()
+		return err
+	}
+	return nil
+}
+
+func (l *Logger) releaseSyncGate() {
+	l.syncGate <- struct{}{}
 }
 
 // Shutdown drains, flushes, and closes all sinks.
@@ -840,6 +875,13 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 		// errors) the same sinks, so closing them here again would double-close.
 		return pipeline.Shutdown(ctx)
 	}
+	if err := l.acquireSyncGate(ctx); err != nil {
+		return err
+	}
+	defer l.releaseSyncGate()
+	if l.syncClosed {
+		return l.syncCloseErr
+	}
 	var errs []error
 	for _, s := range sinks {
 		if err := s.Close(ctx); err != nil {
@@ -851,7 +893,9 @@ func (l *Logger) Shutdown(ctx context.Context) error {
 			errs = append(errs, err)
 		}
 	}
-	return errors.Join(errs...)
+	l.syncCloseErr = errors.Join(errs...)
+	l.syncClosed = true
+	return l.syncCloseErr
 }
 
 // Close is an alias for Shutdown. It implements Requirement 2.9 and 32.10.
@@ -1179,5 +1223,7 @@ func newDefaultLogger() *Logger {
 		return fallback
 	}
 	applyConfigDefaults(&cfg)
-	return &Logger{cfg: cfg}
+	logger := &Logger{cfg: cfg, syncGate: make(chan struct{}, 1)}
+	logger.syncGate <- struct{}{}
+	return logger
 }

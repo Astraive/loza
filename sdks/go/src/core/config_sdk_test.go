@@ -2,7 +2,10 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -309,5 +312,130 @@ func TestFlushAndShutdown(t *testing.T) {
 	// Shutdown should work
 	if err := logger.Shutdown(context.TODO()); err != nil {
 		t.Errorf("Shutdown() error = %v", err)
+	}
+}
+
+type flushTrackingSink struct {
+	flushErr     error
+	flushes      atomic.Int64
+	closes       atomic.Int64
+	flushEntered chan struct{}
+	releaseFlush chan struct{}
+}
+
+func (*flushTrackingSink) Name() string { return "flush-tracking" }
+func (*flushTrackingSink) WriteEvent(context.Context, []byte, *Event) error {
+	return nil
+}
+func (s *flushTrackingSink) Flush(context.Context) error {
+	s.flushes.Add(1)
+	if s.flushEntered != nil {
+		close(s.flushEntered)
+		<-s.releaseFlush
+	}
+	return s.flushErr
+}
+func (s *flushTrackingSink) Close(context.Context) error {
+	s.closes.Add(1)
+	return nil
+}
+
+func TestLoggerFlushRoutesAndAggregatesSinkErrors(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(map[bool]string{false: "sync", true: "async"}[async], func(t *testing.T) {
+			primaryErr := errors.New("primary flush failed")
+			fallbackErr := errors.New("fallback flush failed")
+			primary := &flushTrackingSink{flushErr: primaryErr}
+			fallback := &flushTrackingSink{flushErr: fallbackErr}
+			cfg := Dev()
+			cfg.Sinks = []Sink{primary}
+			cfg.FallbackSink = fallback
+			cfg.Async = AsyncConfig{
+				Enabled:       async,
+				QueueSize:     8,
+				Workers:       1,
+				FlushInterval: time.Hour,
+			}
+			logger, err := New(cfg)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			err = logger.Flush(context.Background())
+			if !errors.Is(err, primaryErr) || !errors.Is(err, fallbackErr) {
+				t.Fatalf("Flush() error = %v, want both sink errors", err)
+			}
+			if primary.flushes.Load() != 1 || fallback.flushes.Load() != 1 {
+				t.Fatalf("Flush calls = (%d, %d), want (1, 1)", primary.flushes.Load(), fallback.flushes.Load())
+			}
+			shutdownErr := logger.Shutdown(context.Background())
+			if async && (!errors.Is(shutdownErr, primaryErr) || !errors.Is(shutdownErr, fallbackErr)) {
+				t.Fatalf("Shutdown() error = %v, want both final flush errors", shutdownErr)
+			}
+			beforePrimary, beforeFallback := primary.flushes.Load(), fallback.flushes.Load()
+			if err := logger.Flush(context.Background()); !errors.Is(err, ErrPipelineClosed) {
+				t.Fatalf("Flush after shutdown = %v, want ErrPipelineClosed", err)
+			}
+			if primary.flushes.Load() != beforePrimary || fallback.flushes.Load() != beforeFallback {
+				t.Fatal("Flush after shutdown called a sink")
+			}
+		})
+	}
+}
+
+func TestSyncLoggerFlushSerializesWithShutdown(t *testing.T) {
+	sink := &flushTrackingSink{
+		flushEntered: make(chan struct{}),
+		releaseFlush: make(chan struct{}),
+	}
+	cfg := Dev()
+	cfg.Sinks = []Sink{sink}
+	logger, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	var releaseOnce sync.Once
+	releaseFlush := func() { releaseOnce.Do(func() { close(sink.releaseFlush) }) }
+	t.Cleanup(func() {
+		releaseFlush()
+		_ = logger.Shutdown(context.Background())
+	})
+
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- logger.Flush(context.Background()) }()
+	select {
+	case <-sink.flushEntered:
+	case <-time.After(time.Second):
+		t.Fatal("Flush did not enter sink")
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := logger.Shutdown(shutdownCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Shutdown waiting for Flush = %v, want context deadline exceeded", err)
+	}
+	if got := sink.closes.Load(); got != 0 {
+		t.Fatalf("sink Close calls during Flush = %d, want 0", got)
+	}
+
+	releaseFlush()
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Flush did not finish after release")
+	}
+	if err := logger.Shutdown(context.Background()); err != nil {
+		t.Fatalf("Shutdown retry: %v", err)
+	}
+	if got := sink.closes.Load(); got != 1 {
+		t.Fatalf("sink Close calls = %d, want 1", got)
+	}
+	before := sink.flushes.Load()
+	if err := logger.Flush(context.Background()); !errors.Is(err, ErrPipelineClosed) {
+		t.Fatalf("Flush after shutdown = %v, want ErrPipelineClosed", err)
+	}
+	if sink.flushes.Load() != before {
+		t.Fatal("Flush after Close called sink")
 	}
 }
