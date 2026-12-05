@@ -47,6 +47,8 @@
 
 - Updated the instrumentation guide to use supported starter, timing-handle,
   and testkit APIs.
+- Lowercase typed event starters now apply their typed kind for generic default
+  or empty `Params.kind`, while preserving explicit non-default overrides.
 
 ### Changed
 - `HTTPBatchSink` NDJSON mode now validates each event and rejects empty
