@@ -65,7 +65,7 @@ func TestGetIgnoresPoisonedValue(t *testing.T) {
 			return &buf
 		},
 	}
-	bytePool.Put(new(string))
+	bytePool.Put((*string)(nil))
 
 	buf := Get()
 	if buf == nil {
