@@ -9,6 +9,8 @@ import (
 
 	loza "github.com/astraive/loza/sdks/go"
 	grpcpkg "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // selectiveSink fails writes for failEvent and captures every other event. It
@@ -147,5 +149,96 @@ func TestStreamInterceptorLogsEmitFailure(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("stream emit failure not surfaced as a telemetry log; logs=%+v", telemetryLogs(sink))
+	}
+}
+
+func TestInterceptorsReportPanicTelemetryFailures(t *testing.T) {
+	for _, streamMode := range []bool{false, true} {
+		for _, recoverPanics := range []bool{false, true} {
+			for _, stage := range []string{"finish_error", "emit"} {
+				name := "unary"
+				event := "grpc.request"
+				if streamMode {
+					name = "stream"
+					event = "grpc.stream"
+				}
+				if recoverPanics {
+					name += "/recovered"
+				} else {
+					name += "/propagated"
+				}
+				name += "/" + stage
+
+				t.Run(name, func(t *testing.T) {
+					sinkErr := errors.New("canonical event write failed")
+					failEvent := event
+					if stage == "finish_error" {
+						failEvent = ""
+					}
+					sink := &selectiveSink{failEvent: failEvent, failErr: sinkErr}
+					cfg := loza.Test().WithSink(sink).WithPanicRecovery(recoverPanics)
+					if err := loza.Configure(cfg); err != nil {
+						t.Fatalf("configure: %v", err)
+					}
+					t.Cleanup(func() { _ = loza.Shutdown(context.Background()) })
+
+					panicHandler := func(ctx context.Context) {
+						if stage == "finish_error" {
+							// Pre-finish the event so the panic finalizer's
+							// FinishError fails without affecting Emit.
+							if err := loza.FinishError(ctx, errors.New("handler error")); err != nil {
+								t.Fatalf("handler FinishError: %v", err)
+							}
+						}
+						panic("fixture panic")
+					}
+					if streamMode {
+						info := &grpcpkg.StreamServerInfo{FullMethod: "/demo.Service/Stream"}
+						stream := fakeStream{ctx: context.Background()}
+						invoke := func() {
+							err := StreamInterceptor()(nil, stream, info, func(_ any, ss grpcpkg.ServerStream) error {
+								panicHandler(ss.Context())
+								return nil
+							})
+							if recoverPanics && status.Code(err) != codes.Internal {
+								t.Fatalf("recovered stream status = %v, want Internal", err)
+							}
+						}
+						if recoverPanics {
+							invoke()
+						} else {
+							assertPanic(t, "fixture panic", invoke)
+						}
+					} else {
+						info := &grpcpkg.UnaryServerInfo{FullMethod: "/demo.Service/Call"}
+						invoke := func() {
+							_, err := UnaryInterceptor()(context.Background(), nil, info, func(ctx context.Context, _ any) (any, error) {
+								panicHandler(ctx)
+								return nil, nil
+							})
+							if recoverPanics && status.Code(err) != codes.Internal {
+								t.Fatalf("recovered unary status = %v, want Internal", err)
+							}
+						}
+						if recoverPanics {
+							invoke()
+						} else {
+							assertPanic(t, "fixture panic", invoke)
+						}
+					}
+
+					if err := loza.Flush(context.Background()); err != nil {
+						t.Fatalf("Flush: %v", err)
+					}
+					logs := telemetryLogs(sink)
+					if len(logs) != 1 || stageAttr(logs[0]) != stage || logs[0].Error == nil {
+						t.Fatalf("panic diagnostics = %+v, want one %s diagnostic", logs, stage)
+					}
+					if stage == "emit" && !strings.Contains(logs[0].Error.Message, sinkErr.Error()) {
+						t.Fatalf("emit diagnostic = %+v, want %q", logs[0], sinkErr)
+					}
+				})
+			}
+		}
 	}
 }
