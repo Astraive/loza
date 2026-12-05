@@ -227,10 +227,13 @@ class TestSchemaServiceDockerHealthcheck(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                with http.client.HTTPConnection("127.0.0.1", image_port) as connection:
+                connection = http.client.HTTPConnection("127.0.0.1", image_port)
+                try:
                     connection.request("GET", "/health")
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
+                finally:
+                    connection.close()
 
                 with patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(healthcheck.main(), 0)
