@@ -515,9 +515,9 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			wantErr:    "unidentified error",
 		},
 		{
-			name:       "indexless ack order cannot match indexed error",
+			name:       "indexless ack order cannot match sparse indexed error",
 			statusCode: http.StatusOK,
-			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"indexed failure","retryable":false}],"acks":[{"status":"accepted"},{"status":"quarantined","retryable":false}]}`,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"indexed failure","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"status":"quarantined","retryable":false}]}`,
 			wantErr:    "indexed failure",
 		},
 		{
