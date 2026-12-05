@@ -160,7 +160,7 @@ func TestSetPreservesAttributeOrderOnWire(t *testing.T) {
 		t.Fatalf("unmarshal event: %v", err)
 	}
 	attrs, ok := payload["attrs"].(map[string]any)
-	if !ok || attrs["a"] != "scalar" {
-		t.Fatalf("wire attrs.a = %v; want scalar", payload["attrs"])
+	if !ok || attrs["a"] != "scalar" || attrs["a.b"] != "replacement" {
+		t.Fatalf("wire attrs = %v; want a=scalar and a.b=replacement", payload["attrs"])
 	}
 }
