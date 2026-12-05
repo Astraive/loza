@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -107,6 +108,90 @@ func TestRouterServesHealthz(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected router healthz ok, got %d", rec.Code)
 	}
+}
+
+func TestRouterRecordsRemediationPayload(t *testing.T) {
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("Default: %v", err)
+	}
+	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "remediation-cortex.duckdb")
+	stor, err := storage.NewStorage(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stor.Close()
+
+	ctx := context.Background()
+	if err := stor.Incidents().Save(ctx, &models.Incident{
+		ID: "inc-001", Timestamp: time.Now(), Status: "active", Severity: "high", PrimaryService: "payment-service",
+	}); err != nil {
+		t.Fatalf("seed incident: %v", err)
+	}
+
+	body := readRemediationRequestExample(t)
+	var example models.Remediation
+	if err := json.Unmarshal(body, &example); err != nil {
+		t.Fatalf("decode README remediation request: %v", err)
+	}
+	if example.RemediationID == "" || example.IncidentID == "" || example.Action == "" {
+		t.Fatalf("README remediation request is missing required remediation fields: %+v", example)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/feedback/remediation", bytes.NewReader(body))
+	rec := httptest.NewRecorder()
+	NewServer(cfg, stor).Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected remediation to be recorded, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	remediation, err := stor.Remediations().Get(ctx, example.RemediationID)
+	if err != nil {
+		t.Fatalf("load recorded remediation: %v", err)
+	}
+	if remediation.RemediationID != example.RemediationID ||
+		remediation.IncidentID != example.IncidentID ||
+		remediation.Action != example.Action ||
+		remediation.Operator != example.Operator ||
+		remediation.Attributes["source"] != example.Attributes["source"] {
+		t.Fatalf("recorded remediation does not match README request: got %+v, want %+v", remediation, example)
+	}
+}
+
+func readRemediationRequestExample(t *testing.T) []byte {
+	t.Helper()
+	_, sourceFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not locate API test source")
+	}
+	readme, err := os.ReadFile(filepath.Join(filepath.Dir(sourceFile), "..", "..", "README.md"))
+	if err != nil {
+		t.Fatalf("read Cortex README: %v", err)
+	}
+
+	const commandMarker = "curl -X POST http://localhost:9312/feedback/remediation"
+	readmeText := string(readme)
+	commandStart := strings.Index(readmeText, commandMarker)
+	if commandStart < 0 {
+		t.Fatalf("could not find remediation request example in Cortex README")
+	}
+	command := readmeText[commandStart:]
+	commandEnd := strings.Index(command, "\n```")
+	if commandEnd < 0 {
+		t.Fatal("could not find end of README remediation request example")
+	}
+	command = command[:commandEnd]
+
+	const payloadFlag = "-d '"
+	payloadStart := strings.Index(command, payloadFlag)
+	if payloadStart < 0 {
+		t.Fatal("could not find JSON payload in README remediation request example")
+	}
+	payloadStart += len(payloadFlag)
+	payloadEnd := strings.Index(command[payloadStart:], "'")
+	if payloadEnd < 0 {
+		t.Fatal("could not find end of JSON payload in README remediation request example")
+	}
+	return []byte(command[payloadStart : payloadStart+payloadEnd])
 }
 
 // TestRouterRateLimitIgnoresSpoofedForwardedFor guards against reintroducing
