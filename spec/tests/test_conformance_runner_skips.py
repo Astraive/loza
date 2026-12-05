@@ -57,7 +57,9 @@ def _passed_result(check):
 class TestSkippedCheckAccounting(unittest.TestCase):
     def test_skip_result_is_explicitly_skipped_and_not_a_pass(self):
         with redirect_stdout(io.StringIO()):
-            result = runner._skip_result(_check("collector_integration"), "no collector")
+            result = runner._skip_result(
+                _check("collector_integration"), "no collector"
+            )
         self.assertTrue(result.skipped)
         self.assertFalse(result.passed)
         self.assertEqual(result.skip_reason, "no collector")
@@ -65,7 +67,9 @@ class TestSkippedCheckAccounting(unittest.TestCase):
     def test_json_summary_separates_skipped_from_passed(self):
         passed = _passed_result(_check("state_machine"))
         with redirect_stdout(io.StringIO()):
-            skipped = runner._skip_result(_check("collector_integration"), "no collector")
+            skipped = runner._skip_result(
+                _check("collector_integration"), "no collector"
+            )
 
         out = io.StringIO()
         with redirect_stdout(out):
@@ -82,11 +86,17 @@ class TestSkippedCheckAccounting(unittest.TestCase):
 
     def test_all_skipped_run_exits_nonzero(self):
         skip_check = _check("collector_integration")
-        with mock.patch.object(runner, "SDK_GROUPS", {"go": [skip_check]}), mock.patch.object(
-            runner, "_is_collector_reachable", return_value=False
-        ), mock.patch.object(
-            sys, "argv", ["runner.py", "--sdk", "go", "--group", "collector_integration"]
-        ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [skip_check]}),
+            mock.patch.object(runner, "_is_collector_reachable", return_value=False),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["runner.py", "--sdk", "go", "--group", "collector_integration"],
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
             exit_code = runner.main()
         self.assertEqual(exit_code, 1)
 
@@ -94,13 +104,18 @@ class TestSkippedCheckAccounting(unittest.TestCase):
         pass_check = _check("state_machine")
         skip_check = _check("collector_integration")
         stderr = io.StringIO()
-        with mock.patch.object(runner, "SDK_GROUPS", {"go": [pass_check, skip_check]}), mock.patch.object(
-            runner, "_run_check", return_value=_passed_result(pass_check)
-        ), mock.patch.object(
-            runner, "_is_collector_reachable", return_value=False
-        ), mock.patch.object(
-            sys, "argv", ["runner.py", "--sdk", "go", "--group", "all"]
-        ), redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [pass_check, skip_check]}),
+            mock.patch.object(
+                runner, "_run_check", return_value=_passed_result(pass_check)
+            ),
+            mock.patch.object(runner, "_is_collector_reachable", return_value=False),
+            mock.patch.object(
+                sys, "argv", ["runner.py", "--sdk", "go", "--group", "all"]
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+        ):
             exit_code = runner.main()
         self.assertEqual(exit_code, 0)
         self.assertIn("WARNING", stderr.getvalue())
@@ -116,17 +131,87 @@ class TestSkippedCheckAccounting(unittest.TestCase):
         )
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with mock.patch.object(runner, "SDK_GROUPS", {"go": [check]}), mock.patch.object(
-            sys, "argv", ["runner.py", "--sdk", "go", "--verbose", "--json"]
-        ), redirect_stdout(stdout), redirect_stderr(stderr):
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [check]}),
+            mock.patch.object(
+                sys, "argv", ["runner.py", "--sdk", "go", "--verbose", "--json"]
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
             exit_code = runner.main()
 
         self.assertEqual(exit_code, 0)
         payload = json.loads(stdout.getvalue())
-        self.assertEqual(payload["summary"], {"total": 1, "passed": 1, "failed": 0, "skipped": 0})
+        self.assertEqual(
+            payload["summary"], {"total": 1, "passed": 1, "failed": 0, "skipped": 0}
+        )
         self.assertEqual(payload["checks"][0]["stdout"].strip(), "ok")
         self.assertIn("PASS", stderr.getvalue())
         self.assertIn("ok", stderr.getvalue())
+
+    def test_json_skips_keep_stdout_parseable(self):
+        skip_check = _check("collector_integration")
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [skip_check]}),
+            mock.patch.object(runner, "_is_collector_reachable", return_value=False),
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "runner.py",
+                    "--sdk",
+                    "go",
+                    "--group",
+                    "collector_integration",
+                    "--json",
+                ],
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            exit_code = runner.main()
+
+        self.assertEqual(exit_code, 1)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(
+            payload["summary"], {"total": 1, "passed": 0, "failed": 0, "skipped": 1}
+        )
+        self.assertTrue(payload["checks"][0]["skipped"])
+        self.assertIn("SKIP", stderr.getvalue())
+
+    def test_json_verbose_timeout_decodes_byte_streams(self):
+        check = _check("state_machine")
+        timeout = runner.subprocess.TimeoutExpired(
+            check.command,
+            0.5,
+            output=b"timeout stdout\n",
+            stderr=b"timeout stderr\n",
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [check]}),
+            mock.patch.object(runner.subprocess, "run", side_effect=timeout),
+            mock.patch.object(
+                sys, "argv", ["runner.py", "--sdk", "go", "--verbose", "--json"]
+            ),
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+        ):
+            exit_code = runner.main()
+
+        self.assertEqual(exit_code, 1)
+        payload = json.loads(stdout.getvalue())
+        result = payload["checks"][0]
+        self.assertEqual(result["returncode"], runner.TIMEOUT_RETURN_CODE)
+        self.assertIn("timeout stdout", result["stdout"])
+        self.assertIn("timed out", result["stderr"])
+        self.assertIn("timeout stderr", result["stderr"])
+        self.assertIn("timeout stdout", stderr.getvalue())
+        self.assertIn("timeout stderr", stderr.getvalue())
 
 
 if __name__ == "__main__":

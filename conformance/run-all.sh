@@ -27,7 +27,7 @@ echo "--- Cross-SDK Conformance ---"
 RUNNER="$REPO_ROOT/spec/conformance/runner.py"
 if command -v "$PYTHON_BIN" >/dev/null 2>&1 && [ -f "$RUNNER" ]; then
     SDK_CONFORMANCE_OUT="$RESULTS_DIR/sdk-conformance-${TIMESTAMP}.json"
-    if "$PYTHON_BIN" "$RUNNER" --sdk all --verbose --json > "$SDK_CONFORMANCE_OUT" 2>/dev/null; then
+    if "$PYTHON_BIN" "$RUNNER" --sdk all --verbose --json > "$SDK_CONFORMANCE_OUT"; then
         echo "  PASS: sdk-conformance"
         PASSED=$((PASSED + 1))
     else
