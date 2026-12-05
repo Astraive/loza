@@ -274,6 +274,8 @@ def _start_collector(
                 "      secret_env: COLLECTOR_ADMIN_KEY_SECRET",
                 "      kind: sec",
                 "      roles: [project_admin]",
+                "lql:",
+                "  enabled: false",
                 "storage:",
                 "  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY",
                 "duckdb:",
@@ -782,6 +784,49 @@ def run_shared_sdk_conformance() -> list[StepResult]:
             _stop_process(collector_proc)
     return results
 
+def run_go_collector_e2e() -> list[StepResult]:
+    if not _tool_available("go"):
+        return [_blocked("sdk.go.collector_e2e", "sdk_conformance", "go is unavailable")]
+
+    with tempfile.TemporaryDirectory(prefix="loza-go-e2e-") as raw_dir:
+        temp_dir = Path(raw_dir)
+        collector_proc, startup_results, collector = _start_collector(temp_dir, _find_free_port())
+        results = list(startup_results)
+        if collector_proc is None or collector is None:
+            return results
+        try:
+            if not _wait_for_http(collector.base_url + "/health", timeout_s=30):
+                results.append(
+                    _blocked(
+                        "sdk.go.collector_e2e",
+                        "sdk_conformance",
+                        "collector did not become healthy",
+                        "implemented_and_failing",
+                    )
+                )
+                return results
+
+            env = os.environ.copy()
+            env["LOZA_TEST_COLLECTOR_URL"] = collector.base_url
+            env["LOZA_API_KEY"] = collector.ingest_token
+            env["LOZA_COLLECTOR_API_KEY"] = collector.ingest_token
+            env["LOZA_TEST_COLLECTOR_ADMIN_KEY"] = collector.admin_token
+            results.append(
+                _run(
+                    "sdk.go.collector_e2e",
+                    "sdk_conformance",
+                    ["go", "test", ".", "-count=1"],
+                    WORKSPACE_ROOT / "sdks" / "go" / "tests" / "e2e",
+                    env=env,
+                    timeout_s=180,
+                )
+            )
+        finally:
+            _stop_process(collector_proc)
+    return results
+
+
+
 
 # Each SDK method family is verified by its own dedicated behavioral test. A
 # family that is absent from this table has no test covering it and must never be
@@ -971,7 +1016,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run platform-safe LOZA verification flows and emit a machine-readable matrix.")
     parser.add_argument(
         "--flow",
-        choices=("collector_smoke", "cli_flow", "cortex_full_stack", "sdk_collector_e2e", "matrix"),
+        choices=("collector_smoke", "cli_flow", "cortex_full_stack", "sdk_collector_e2e", "go_collector_e2e", "matrix"),
         default="matrix",
     )
     parser.add_argument("--json-out", help="Write JSON output to this path.")
@@ -988,6 +1033,9 @@ def main() -> int:
         payload = {"flow": args.flow, "results": [asdict(result) for result in results]}
     elif args.flow == "sdk_collector_e2e":
         results = run_shared_sdk_conformance()
+        payload = {"flow": args.flow, "results": [asdict(result) for result in results]}
+    elif args.flow == "go_collector_e2e":
+        results = run_go_collector_e2e()
         payload = {"flow": args.flow, "results": [asdict(result) for result in results]}
     else:
         results = []

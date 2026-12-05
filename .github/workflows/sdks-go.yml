@@ -9,6 +9,8 @@ on:
       - "sdks/py/src/loza/core/metric.py"
       - "sdks/py/src/loza/metrics.py"
       - "spec/**"
+      - "collector/**"
+      - "tests/integration/**"
       - ".github/workflows/sdks-go.yml"
   pull_request:
     paths:
@@ -17,6 +19,8 @@ on:
       - "sdks/py/src/loza/core/metric.py"
       - "sdks/py/src/loza/metrics.py"
       - "spec/**"
+      - "collector/**"
+      - "tests/integration/**"
       - ".github/workflows/sdks-go.yml"
   workflow_dispatch:
 
@@ -129,6 +133,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: spec
         run: python conformance/runner.py --sdk go --group all
+
+      - name: Go collector E2E tests
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: .
+        run: python tests/integration/verification_matrix.py --flow go_collector_e2e
 
       # --- Vulnerability check ---
 
