@@ -546,7 +546,9 @@ def _run_check(
         timeout = _check_timeout_seconds()
     started = time.perf_counter()
     env = None
-    if check.sdk == "lql":
+    if check.sdk == "lql" or (
+        check.sdk == "go" and check.group != "collector_integration"
+    ):
         env = os.environ.copy()
         env.pop("LOZA_API_KEY", None)
     try:
