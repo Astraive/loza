@@ -58,6 +58,7 @@ class TestRunCheckTimeout(unittest.TestCase):
         self.assertEqual(result.stdout, "partial\ufffd")
         self.assertIn("timed out after 1s", result.stderr)
         self.assertTrue(result.stderr.endswith("text stderr"))
+
     def test_timeout_preserves_output_from_each_stream(self):
         cases = (
             (
