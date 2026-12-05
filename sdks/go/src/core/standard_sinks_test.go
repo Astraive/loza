@@ -463,6 +463,12 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			body:       `{"status":"partial","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"index":1,"status":"quarantined","retryable":false}]}`,
 		},
 		{
+			name:       "unmatched permanent error is not masked by accepted aggregate counts",
+			statusCode: http.StatusOK,
+			body:       `{"status":"accepted","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"second event invalid","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "second event invalid",
+		},
+		{
 			name:       "quarantined ack does not hide invalid ack without aggregate count",
 			statusCode: http.StatusOK,
 			body:       `{"status":"partial","accepted":1,"quarantined":1,"errors":[{"index":1,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"accepted"},{"index":1,"status":"quarantined","retryable":false},{"index":2,"status":"invalid","message":"unaccounted invalid","retryable":false}]}`,
@@ -484,6 +490,15 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			name:       "accepted response",
 			statusCode: http.StatusOK,
 			body:       `{"status":"accepted","accepted":1}`,
+		},
+		{
+			name:       "empty object response",
+			statusCode: http.StatusOK,
+			body:       `{}`,
+		},
+		{
+			name:       "empty body response remains accepted",
+			statusCode: http.StatusOK,
 		},
 	}
 
@@ -547,6 +562,24 @@ func TestHTTPBatchSink_AcknowledgementParityAcrossClients(t *testing.T) {
 			statusCode: http.StatusOK,
 			body:       `{"errors":[{"code":"rate_limited","message":"slow down","retryable":true}]}`,
 			wantErr:    "retryable error: slow down",
+		},
+		{
+			name:       "malformed quarantined count",
+			statusCode: http.StatusOK,
+			body:       `{"status":"accepted","accepted":1,"quarantined":"1","errors":[{"index":0,"code":"validation_failed","message":"event invalid","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "malformed collector acknowledgement",
+		},
+		{
+			name:       "malformed acknowledgement index",
+			statusCode: http.StatusOK,
+			body:       `{"status":"accepted","accepted":1,"quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"event invalid","retryable":false}],"acks":[{"index":"0","status":"quarantined","retryable":false}]}`,
+			wantErr:    "malformed collector acknowledgement",
+		},
+		{
+			name:       "null response with surrounding whitespace",
+			statusCode: http.StatusOK,
+			body:       " \n\t null \r\n ",
+			wantErr:    "malformed collector acknowledgement",
 		},
 	}
 

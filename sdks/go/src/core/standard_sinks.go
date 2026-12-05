@@ -458,11 +458,12 @@ func (s *collectorSink) WriteEvent(ctx context.Context, encoded []byte, ev *Even
 }
 
 func collectorAcknowledgementError(raw []byte, prefix string) error {
-	if retryable, message := collectorResponseHasRetryableError(raw); retryable {
-		return fmt.Errorf("%s: collector reported retryable error: %s", prefix, message)
+	failed, message, err := collectorResponseFailure(raw)
+	if err != nil {
+		return fmt.Errorf("%s: malformed collector acknowledgement: %w", prefix, err)
 	}
-	if failed, message := collectorResponseHasPermanentBatchFailure(raw); failed {
-		return fmt.Errorf("%s: collector reported batch failure: %s", prefix, message)
+	if failed {
+		return fmt.Errorf("%s: collector reported %s", prefix, message)
 	}
 	return nil
 }
@@ -492,95 +493,155 @@ func (s *collectorSink) envelope(encoded []byte, ev *Event) ([]byte, bool) {
 	return out, err == nil
 }
 
-func collectorResponseHasRetryableError(raw []byte) (bool, string) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return false, ""
+func collectorResponseFailure(raw []byte) (bool, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false, "", nil
 	}
-	resp, err := speccontract.ParseCollectorResponse(raw)
+	if trimmed[0] != '{' {
+		return false, "", errors.New("response must be a JSON object")
+	}
+	resp, err := speccontract.ParseCollectorResponse(trimmed)
 	if err != nil {
-		return false, ""
+		return false, "", err
 	}
-	return resp.RetryableError()
-}
 
-func collectorResponseHasPermanentBatchFailure(raw []byte) (bool, string) {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return false, ""
-	}
-	resp, err := speccontract.ParseCollectorResponse(raw)
-	if err != nil {
-		return false, ""
-	}
-	failed, message := resp.PermanentFailure()
-	if !failed {
-		return false, ""
-	}
-	// An aggregate quarantine may report the same outcome both as an error
-	// and as a quarantined ACK. Treat that error as accounted for when the
-	// ACK identifies its event, including by position when its index is absent.
 	var details struct {
-		Quarantined int `json:"quarantined"`
+		Quarantined json.RawMessage `json:"quarantined"`
 		Errors      []struct {
-			Index   *int   `json:"index"`
-			EventID string `json:"event_id"`
+			Index json.RawMessage `json:"index"`
 		} `json:"errors"`
 		Acks []struct {
-			Index   *int   `json:"index"`
-			EventID string `json:"event_id"`
-			Status  string `json:"status"`
+			Index json.RawMessage `json:"index"`
 		} `json:"acks"`
 	}
-	if json.Unmarshal(raw, &details) == nil && details.Quarantined > 0 &&
-		resp.Rejected == 0 && resp.Invalid == 0 {
-		matched := make([]bool, len(resp.Errors))
-		for i, ack := range details.Acks {
-			if i >= len(resp.Acks) || ack.Status != "quarantined" || resp.Acks[i].Retryable {
+	if err := json.Unmarshal(trimmed, &details); err != nil {
+		return false, "", err
+	}
+	quarantined, err := collectorResponseCount(details.Quarantined, "quarantined")
+	if err != nil {
+		return false, "", err
+	}
+	errorIndexes := make([]*int, len(details.Errors))
+	for i, item := range details.Errors {
+		errorIndexes[i], err = collectorResponseIndex(item.Index, fmt.Sprintf("errors[%d].index", i))
+		if err != nil {
+			return false, "", err
+		}
+	}
+	ackIndexes := make([]*int, len(details.Acks))
+	for i, ack := range details.Acks {
+		ackIndexes[i], err = collectorResponseIndex(ack.Index, fmt.Sprintf("acks[%d].index", i))
+		if err != nil {
+			return false, "", err
+		}
+	}
+
+	if retryable, message := resp.RetryableError(); retryable {
+		return true, "retryable error: " + message, nil
+	}
+	permanentFailure, message := resp.PermanentFailure()
+	matched := make([]bool, len(resp.Errors))
+	if quarantined > 0 && resp.Rejected == 0 && resp.Invalid == 0 {
+		for i, ack := range resp.Acks {
+			if i >= len(ackIndexes) || ack.Status != "quarantined" || ack.Retryable {
 				continue
 			}
 			for j, item := range resp.Errors {
-				if j >= len(details.Errors) || item.Retryable || matched[j] {
+				if j >= len(errorIndexes) || item.Retryable || matched[j] {
 					continue
 				}
-				errorDetails := details.Errors[j]
-				identifiersAgree := errorDetails.EventID == "" || ack.EventID == "" ||
-					errorDetails.EventID == ack.EventID
+				errorIndex := errorIndexes[j]
+				ackIndex := ackIndexes[i]
+				identifiersAgree := item.EventID == "" || ack.EventID == "" || item.EventID == ack.EventID
 				samePosition := identifiersAgree && i == j &&
-					(errorDetails.Index == nil || *errorDetails.Index == i) &&
-					(ack.Index == nil || *ack.Index == i)
+					(errorIndex == nil || *errorIndex == i) &&
+					(ackIndex == nil || *ackIndex == i)
 				if identifiersAgree &&
-					((errorDetails.EventID != "" && errorDetails.EventID == ack.EventID) ||
-						(errorDetails.Index != nil && ack.Index != nil && *errorDetails.Index == *ack.Index) ||
+					((item.EventID != "" && item.EventID == ack.EventID) ||
+						(errorIndex != nil && ackIndex != nil && *errorIndex == *ackIndex) ||
 						samePosition) {
 					matched[j] = true
 					break
 				}
 			}
 		}
-		allErrorsQuarantined := len(resp.Errors) > 0
-		for i, item := range resp.Errors {
-			if item.Retryable || !matched[i] {
-				allErrorsQuarantined = false
-				break
-			}
+	}
+
+	allErrorsQuarantined := len(resp.Errors) > 0
+	for i, item := range resp.Errors {
+		if item.Retryable {
+			allErrorsQuarantined = false
+			continue
 		}
-		for _, ack := range resp.Acks {
-			if !ack.Retryable && (ack.Status == "invalid" || ack.Status == "rejected") {
-				allErrorsQuarantined = false
-				break
-			}
+		if matched[i] {
+			continue
 		}
-		if allErrorsQuarantined {
-			return false, ""
+		errorMessage := ""
+		if permanentFailure {
+			errorMessage = message
 		}
+		if strings.TrimSpace(errorMessage) == "" || errorMessage == "schema_invalid" {
+			errorMessage = firstNonEmpty(item.Message, item.Code, errorMessage)
+		}
+		if errorMessage == "" {
+			errorMessage = "permanent collector error"
+		}
+		return true, "batch failure: " + errorMessage, nil
+	}
+	for _, ack := range resp.Acks {
+		if !ack.Retryable && (ack.Status == "invalid" || ack.Status == "rejected") {
+			ackMessage := firstNonEmpty(ack.Message, ack.Reason, ack.Status, message)
+			return true, "batch failure: " + ackMessage, nil
+		}
+	}
+	if allErrorsQuarantined || !permanentFailure {
+		return false, "", nil
 	}
 	if strings.TrimSpace(message) == "" || message == "schema_invalid" {
 		for _, ack := range resp.Acks {
 			if (ack.Status == "invalid" || ack.Status == "rejected") && strings.TrimSpace(ack.Message) != "" {
-				return true, ack.Message
+				return true, "batch failure: " + ack.Message, nil
 			}
 		}
 	}
-	return true, message
+	return true, "batch failure: " + message, nil
+}
+
+func collectorResponseCount(raw json.RawMessage, field string) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return 0, fmt.Errorf("%s must be a non-negative integer", field)
+	}
+	var count int
+	if err := json.Unmarshal(trimmed, &count); err != nil {
+		return 0, fmt.Errorf("%s must be a non-negative integer: %w", field, err)
+	}
+	if count < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", field)
+	}
+	return count, nil
+}
+
+func collectorResponseIndex(raw json.RawMessage, field string) (*int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("%s must be a non-negative integer", field)
+	}
+	var index int
+	if err := json.Unmarshal(trimmed, &index); err != nil {
+		return nil, fmt.Errorf("%s must be a non-negative integer: %w", field, err)
+	}
+	if index < 0 {
+		return nil, fmt.Errorf("%s must be a non-negative integer", field)
+	}
+	return &index, nil
 }
 
 func (s *collectorSink) Flush(context.Context) error { return nil }
