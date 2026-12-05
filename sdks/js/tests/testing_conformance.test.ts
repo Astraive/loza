@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import * as loza from '../src/index.ts';
 import { resetClock } from '../src/core/event.ts';
 
-afterEach(() => {
-  loza.reset();
+afterEach(async () => {
+  await loza.reset();
   // Injected test globals (ID generator, clock, captured events) must be torn
   // down after every test, including tests that fail before their body ends.
   loza.resetForTest();
@@ -32,8 +32,8 @@ async function captureConformanceEvent(): Promise<string[]> {
   });
 }
 
-afterEach(() => {
-  loza.reset();
+afterEach(async () => {
+  await loza.reset();
   loza.resetForTest();
   resetClock();
 });

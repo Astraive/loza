@@ -14,13 +14,13 @@
  *   logger.info("started");
  */
 
-import { reset, Logger } from './core/logger.ts';
+import { getDefault, reset, Logger } from './core/logger.ts';
 import type { Config } from './config/config.ts';
 import type { Event, Params, Attr } from './core/event.ts';
 import type { ProcessHandle, TimerHandle, GroupHandle } from './core/timing.ts';
 
 /** The default global Logger instance. Use `loza.info(...)`, `loza.enrich(...)`, etc. */
-export const loza: Logger = new Logger();
+export const loza: Logger = getDefault();
 
 /** Configure the default global logger. Updates the exported `loza` instance in-place. */
 export function configure(cfg: Config): void {

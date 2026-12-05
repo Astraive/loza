@@ -6,8 +6,8 @@ import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import { String, Int } from '../src/core/event.ts';
 import { runWithEvent } from '../src/core/context.ts';
 
-afterEach(() => {
-  facade.reset();
+afterEach(async () => {
+  await facade.reset();
 });
 
 describe('Loza facade boundaries', () => {

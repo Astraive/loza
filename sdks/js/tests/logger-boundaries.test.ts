@@ -31,6 +31,62 @@ class FailingSink {
   close() {}
 }
 
+
+class FailingCloseDrainSink {
+  closeAttempts = 0;
+  constructor(private readonly drainError: Error) {}
+  name() { return 'failing-close-drain'; }
+  write() {}
+  flush() {}
+  drain() { throw this.drainError; }
+  close() {
+    this.closeAttempts++;
+    throw new Error('close failed');
+  }
+}
+
+class FailingCloseFlushSink {
+  closeAttempts = 0;
+  name() { return 'failing-close-flush'; }
+  write() {}
+  flush() { throw this.flushError; }
+  constructor(private readonly flushError: Error) {}
+  close() {
+    this.closeAttempts++;
+    throw new Error('close failed');
+  }
+}
+
+describe('Logger close failures', () => {
+  it('attempts close after a drain error and preserves the drain error', async () => {
+    const drainError = new Error('drain failed');
+    const sink = new FailingCloseDrainSink(drainError);
+    const logger = new Logger({ service: 'svc', sink });
+    await assert.rejects(logger.close(), (error) => error === drainError);
+    assert.equal(sink.closeAttempts, 1);
+  });
+
+  it('attempts close after a fallback flush error and preserves the flush error', async () => {
+    const flushError = new Error('flush failed');
+    const sink = new FailingCloseFlushSink(flushError);
+    const logger = new Logger({ service: 'svc', sink });
+    await assert.rejects(logger.close(), (error) => error === flushError);
+    assert.equal(sink.closeAttempts, 1);
+  });
+
+  it('propagates a close error when drain succeeds', async () => {
+    const closeError = new Error('close failed');
+    const sink = {
+      name: () => 'failing-close',
+      write: () => {},
+      flush: () => {},
+      drain: () => {},
+      close: () => { throw closeError; },
+    };
+    const logger = new Logger({ service: 'svc', sink });
+    await assert.rejects(logger.close(), (error) => error === closeError);
+  });
+});
 describe('Logger boundaries', () => {
   it('covers child aliases, event accessors, timing handles, and sink controls', async () => {
     const sink = new FullSink();
@@ -112,7 +168,7 @@ describe('Logger boundaries', () => {
   });
 
   it('covers request extraction and static/global helper paths', async () => {
-    reset();
+    await reset();
     const sink = new MemorySink();
     const logger = new Logger({ service: 'svc', sink });
     const requestEvent = fromRequest({
@@ -134,8 +190,17 @@ describe('Logger boundaries', () => {
     assert.ok(New({ service: 'new' }) instanceof Logger);
     assert.ok(TryNew({ service: 'try' }) instanceof Logger);
     configure(logger.getConfig());
-    assert.ok(Default() instanceof Logger);
-    reset();
+    const defaultLogger = Default();
+    assert.ok(defaultLogger instanceof Logger);
+    const currentConfig = defaultLogger.getConfig();
+    assert.throws(() => configure({
+      ...currentConfig,
+      collectorUrl: 'http://collector',
+      apiKey: 'secret',
+    }), /credentials require HTTPS/);
+    assert.equal(Default(), defaultLogger);
+    assert.equal(defaultLogger.getConfig().service, currentConfig.service);
+    await reset();
   });
 
   it('marks sink delivery failures and handles sampler drops and no sinks', async () => {

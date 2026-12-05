@@ -6,7 +6,7 @@ import {
   checkpoint, set, get, del, getGroup, merge, shutdown,
   startProcess, finishProcess, finishProcessError,
   startGroup, finishGroup, finishGroupError, groupHandle, timer, stopTimer,
-  defaultLogger, MemorySink,
+  defaultLogger, Default, MemorySink,
   production, dev, test as testPreset,
   stdoutSink, memorySink, noopSink,
   userId, cartId, featureFlag, int, group,
@@ -15,8 +15,8 @@ import {
 } from '../src/index.ts';
 
 describe('Facade', () => {
-  afterEach(() => {
-    reset();
+  afterEach(async () => {
+    await reset();
   });
 
   it('configure + startEvent + append + finish + emit works', async () => {
@@ -137,6 +137,44 @@ describe('Facade', () => {
     const logger = defaultLogger();
     assert.ok(logger instanceof Logger);
   });
+  it('Default shares the facade-configured logger', async () => {
+    const sink = memorySink();
+    configure(production('configured-service').withSink(sink));
+
+    assert.equal(Default(), defaultLogger());
+    await Default().info('through Default');
+
+    assert.equal(sink.getLength(), 1);
+    const parsed = JSON.parse(sink.getEvents()[0]);
+    assert.equal(parsed.service, 'configured-service');
+  });
+
+  it('reset clears facade configuration and closes the previous sink', async () => {
+    const events: string[] = [];
+    let drained = false;
+    let closed = false;
+    const sink = {
+      name: () => 'reset-test',
+      write: (encoded: string) => { events.push(encoded); },
+      flush: () => {},
+      drain: () => { drained = true; },
+      close: () => { closed = true; },
+    };
+    configure(production('configured-service').withSink(sink));
+    const logger = defaultLogger();
+
+    await Default().info('before reset');
+    assert.equal(events.length, 1);
+
+    await reset();
+
+    assert.equal(drained, true);
+    assert.equal(closed, true);
+    assert.equal(defaultLogger(), logger);
+    assert.notEqual(defaultLogger().getConfig().service, 'configured-service');
+    await Default().info('after reset');
+    assert.equal(events.length, 1);
+  });
 
   it('production preset supports fluent builder', () => {
     const cfg = production('checkout')
@@ -170,8 +208,8 @@ describe('Facade', () => {
 });
 
 describe('loza default instance', () => {
-  afterEach(() => {
-    reset();
+  afterEach(async () => {
+    await reset();
   });
 
   it('loza is exported as a Logger instance', () => {
@@ -231,8 +269,8 @@ describe('loza default instance', () => {
 });
 
 describe('createLoza and alias', () => {
-  afterEach(() => {
-    reset();
+  afterEach(async () => {
+    await reset();
   });
 
   it('createLoza returns independent Logger', () => {

@@ -385,11 +385,34 @@ export class Logger {
 
   /** Drain pending work, then close the sink. */
   async close(): Promise<void> {
+    await this.closeSink(this._resolvedSink);
+  }
+
+  /** @internal Reset this logger and retire the previous sink. */
+  async _reset(): Promise<void> {
     const sink = this._resolvedSink;
+    this._reconfigure(defaultConfig());
+    await this.closeSink(sink);
+  }
+
+  private async closeSink(sink: Sink | null): Promise<void> {
     if (!sink) return;
-    if (sink.drain) await sink.drain();
-    else await sink.flush();
-    await sink.close();
+    let primaryError: unknown;
+    let drainFailed = false;
+    try {
+      if (sink.drain) await sink.drain();
+      else await sink.flush();
+    } catch (error) {
+      drainFailed = true;
+      primaryError = error;
+    }
+
+    try {
+      await sink.close();
+    } catch (error) {
+      if (!drainFailed) throw error;
+    }
+    if (drainFailed) throw primaryError;
   }
 
   /** Shutdown drains and closes the sink. */
@@ -432,7 +455,7 @@ export class Logger {
 
   /** Reconfigure this logger in-place (used by configure() to update the exported loza instance). */
   _reconfigure(cfg: Config): void {
-    this.cfg = { ...cfg };
+    this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
     this._resolvedSink = resolveSink(this.cfg);
   }
 }
@@ -519,10 +542,11 @@ export function getDefault(): Logger {
 
 /** Configure the global default logger. Auto-creates HTTPBatchSink if collectorUrl is set. */
 export function configure(cfg: Config): void {
-  _default = new Logger(cfg);
+  if (_default) _default._reconfigure(cfg);
+  else _default = new Logger(cfg);
 }
 
-/** Reset the global logger (for testing). */
-export function reset(): void {
-  _default = null;
+/** Reset the global logger to its default configuration and close its prior sink. */
+export async function reset(): Promise<void> {
+  if (_default) await _default._reset();
 }
