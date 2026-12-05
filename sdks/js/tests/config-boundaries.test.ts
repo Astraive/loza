@@ -16,6 +16,18 @@ import { OTelSchema } from '../src/core/schema.ts';
 import { Logger } from '../src/core/logger.ts';
 import { Event } from '../src/core/event.ts';
 
+
+function withoutAmbientApiKey<T>(operation: () => T): T {
+  const apiKey = process.env.LOZA_API_KEY;
+  delete process.env.LOZA_API_KEY;
+  try {
+    return operation();
+  } finally {
+    if (apiKey === undefined) delete process.env.LOZA_API_KEY;
+    else process.env.LOZA_API_KEY = apiKey;
+  }
+}
+
 const noopLogger = new Logger({ service: '' });
 describe('Config boundaries', () => {
   it('builds presets and applies every fluent option', () => {
@@ -143,29 +155,29 @@ describe('Config boundaries', () => {
   });
 
   it('requires HTTPS for API-key credentials on non-local hosts', () => {
-    const apiKeyOnly = defaultConfig();
+    const apiKeyOnly = withoutAmbientApiKey(() => defaultConfig());
     apiKeyOnly.collectorUrl = 'http://collector.example/events';
     apiKeyOnly.apiKey = 'secret-key';
     assert.throws(() => validateConfig(apiKeyOnly), /require HTTPS/);
 
-    const apiKeyAndBasic = defaultConfig();
+    const apiKeyAndBasic = withoutAmbientApiKey(() => defaultConfig());
     apiKeyAndBasic.collectorUrl = 'http://collector.example/events';
     apiKeyAndBasic.apiKey = 'secret-key';
     apiKeyAndBasic.username = 'user';
     apiKeyAndBasic.password = 'pass';
     assert.throws(() => validateConfig(apiKeyAndBasic), /require HTTPS/);
 
-    const localhost = defaultConfig();
+    const localhost = withoutAmbientApiKey(() => defaultConfig());
     localhost.collectorUrl = 'http://localhost:9308/events';
     localhost.apiKey = 'secret-key';
     assert.equal(validateConfig(localhost), localhost);
 
-    const https = defaultConfig();
+    const https = withoutAmbientApiKey(() => defaultConfig());
     https.collectorUrl = 'https://collector.example/events';
     https.apiKey = 'secret-key';
     assert.equal(validateConfig(https), https);
 
-    const noCredentials = defaultConfig();
+    const noCredentials = withoutAmbientApiKey(() => defaultConfig());
     noCredentials.collectorUrl = 'http://collector.example/events';
     assert.equal(validateConfig(noCredentials), noCredentials);
   });
@@ -196,13 +208,13 @@ describe('Config boundaries', () => {
   });
 
   it('rejects API-key auth over plaintext HTTP on non-local endpoints', () => {
-    const remote = withOptions(defaultConfig(), { collectorUrl: 'http://collector.example/events' });
+    const remote = withOptions(withoutAmbientApiKey(() => defaultConfig()), { collectorUrl: 'http://collector.example/events' });
     assert.throws(() => validateConfig({ ...remote, apiKey: 'lz_sec_live_key' }), /require HTTPS/);
-    assert.throws(() => withOptions(defaultConfig(), { apiKey: 'lz_sec_live_key', collectorUrl: 'http://collector.example/events' }), /require HTTPS/);
-    const plaintextDSN = withOptions(defaultConfig(), { collectorUrl: 'loza://collector.example/events?tls=false' });
+    assert.throws(() => withOptions(withoutAmbientApiKey(() => defaultConfig()), { apiKey: 'lz_sec_live_key', collectorUrl: 'http://collector.example/events' }), /require HTTPS/);
+    const plaintextDSN = withOptions(withoutAmbientApiKey(() => defaultConfig()), { collectorUrl: 'loza://collector.example/events?tls=false' });
     assert.throws(() => validateConfig({ ...plaintextDSN, apiKey: 'lz_sec_live_key' }), /require HTTPS/);
     // Loopback remains allowed for local development.
-    assert.doesNotThrow(() => validateConfig({ ...defaultConfig(), collectorUrl: 'http://localhost:9308', apiKey: 'local-key' }));
+    assert.doesNotThrow(() => validateConfig({ ...withoutAmbientApiKey(() => defaultConfig()), collectorUrl: 'http://localhost:9308', apiKey: 'local-key' }));
   });
 
   it('handles collector DSNs with public capabilities', () => {

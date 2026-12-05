@@ -3,6 +3,17 @@ import assert from 'node:assert/strict';
 import { parseSimpleYAML, loadFileConfig, mergeFileConfig } from '../src/config/config-file.ts';
 import { defaultConfig, fromEnv } from '../src/config/config.ts';
 
+function withoutAmbientApiKey<T>(operation: () => T): T {
+  const apiKey = process.env.LOZA_API_KEY;
+  delete process.env.LOZA_API_KEY;
+  try {
+    return operation();
+  } finally {
+    if (apiKey === undefined) delete process.env.LOZA_API_KEY;
+    else process.env.LOZA_API_KEY = apiKey;
+  }
+}
+
 describe('parseSimpleYAML', () => {
   it('parses flat key: value pairs', () => {
     const result = parseSimpleYAML(`
@@ -325,7 +336,7 @@ describe('fromEnv with DSN', () => {
     try {
       process.env.LOZA_DSN = 'loza://collector.example.com/my-app';
       process.env.LOZA_COLLECTOR_URL = 'http://override:9308';
-      const cfg = fromEnv();
+      const cfg = withoutAmbientApiKey(() => fromEnv());
       assert.equal(cfg.collectorUrl, 'http://override:9308');
     } finally {
       if (originalDsn !== undefined) {
@@ -369,7 +380,7 @@ describe('fromEnv with DSN', () => {
     try {
       process.env.LOZA_DSN = 'not-a-valid-dsn';
       process.env.LOZA_COLLECTOR_URL = 'http://fallback:9308';
-      const cfg = fromEnv();
+      const cfg = withoutAmbientApiKey(() => fromEnv());
       assert.equal(cfg.collectorUrl, 'http://fallback:9308');
     } finally {
       if (originalDsn !== undefined) {

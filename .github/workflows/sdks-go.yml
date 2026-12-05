@@ -8,6 +8,9 @@ on:
       - "clients/go/**"
       - "sdks/py/src/loza/core/metric.py"
       - "sdks/py/src/loza/metrics.py"
+      - "sdks/js/**"
+      - "sdks/py/**"
+      - "sdks/rs/**"
       - "spec/**"
       - "collector/**"
       - "tests/integration/**"
@@ -19,6 +22,9 @@ on:
       - "clients/go/**"
       - "sdks/py/src/loza/core/metric.py"
       - "sdks/py/src/loza/metrics.py"
+      - "sdks/js/**"
+      - "sdks/py/**"
+      - "sdks/rs/**"
       - "spec/**"
       - "collector/**"
       - "tests/integration/**"
@@ -68,6 +74,23 @@ jobs:
         run: |
           pip install pytest
           pip install -e ../py
+
+      - name: Setup Bun
+        if: matrix.os == 'ubuntu-latest'
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Install JavaScript SDK dependencies
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: sdks/js
+        run: bun install --frozen-lockfile
+
+      - name: Setup Rust
+        if: matrix.os == 'ubuntu-latest'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
 
       - name: Python Prometheus exposition interoperability
         if: matrix.os == 'ubuntu-latest'
@@ -140,6 +163,11 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         working-directory: .
         run: python tests/integration/verification_matrix.py --flow go_collector_e2e
+
+      - name: SDK collector E2E tests
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: .
+        run: python tests/integration/verification_matrix.py --flow sdk_collector_e2e
 
       # --- Vulnerability check ---
 
