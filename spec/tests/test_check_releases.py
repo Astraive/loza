@@ -1,8 +1,8 @@
 """Regression tests for spec/scripts/check_releases.py.
 
-The script validates release folder *structure*; immutability enforcement
-(git diff + CHANGELOG requirement) is a separate CI job. The module docstring
-and function name used to claim enforcement that this code never performed.
+The script validates release folder *structure*; the release-protection job
+separately rejects changes to existing snapshots while allowing additions
+under a new major-version directory.
 """
 
 import importlib.util
@@ -109,6 +109,20 @@ class TestCheckReleasesStructure(unittest.TestCase):
         ok, messages = self.module.check_releases_structure(self.root)
         self.assertFalse(ok)
         self.assertTrue(any("invalid version name" in m for m in messages))
+
+
+    def test_symlink_in_snapshot_is_invalid(self):
+        release = self._releases() / "v2"
+        release.mkdir()
+        (release / "README.md").write_text("# v2", encoding="utf-8")
+        target = self.root / "outside.json"
+        target.write_text("{}", encoding="utf-8")
+        (release / "contract.json").symlink_to(target)
+
+        ok, messages = self.module.check_releases_structure(self.root)
+
+        self.assertFalse(ok)
+        self.assertTrue(any("symlink" in message.lower() for message in messages))
 
     def test_plain_file_in_releases_is_ignored(self):
         self._releases().joinpath("notes.txt").write_text("hi", encoding="utf-8")

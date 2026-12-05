@@ -131,7 +131,7 @@ configure(production('my-service').withApiKey('lz_sec_live_k_xxx_yyyy'));
 configure(dev('my-service').withApiKey('lz_local_dev_mytoken'));
 ```
 
-See [Security](../../docs/security.md) for key types and RBAC roles.
+See [Security](../../../docs/security.md) for key types and RBAC roles.
 
 ## Immediate Log Helpers
 

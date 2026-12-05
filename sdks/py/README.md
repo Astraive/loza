@@ -489,10 +489,10 @@ python ../../spec/conformance/runner.py --sdk python --group all
 - [Instrumentation Guide](docs/business-instrumentation.md) — instrumenting checkout, payments, auth, jobs, queues, cron
 - [docs/public-api.md](docs/public-api.md)
 - [docs/getting-started.md](docs/getting-started.md)
-- [docs/middleware.md](docs/middleware.md)
-- [docs/integrations.md](docs/integrations.md)
+- [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md)
+- [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)
 - [docs/security.md](docs/security.md)
-- [docs/testing.md](docs/testing.md)
+- [docs/TESTING.md](docs/TESTING.md)
 
 ## Cross-Language Parity
 

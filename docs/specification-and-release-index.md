@@ -26,7 +26,7 @@
 ### For QA/Testing
 - **[Golden Fixtures](spec/examples/golden)** - 12 valid + 5 invalid test cases
 - **[Conformance Runner](spec/conformance_runner.py)** - Run all SDK conformance tests
-- **[Test Report](../TEST_REPORT.md)** - Current test coverage and results
+- [Historical Regression Report](regression-report.md) — v0.2.4-era audit snapshot, not current test coverage.
 
 ---
 

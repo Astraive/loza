@@ -1,342 +1,173 @@
 # Release Process
 
-This document describes how to create, verify, and publish releases of the LOZA specification.
+This document describes releases of the LOZA specification component. Its
+product version is separate from the schema, event, and API contract versions.
+
+## Versioning
+
+`spec/loza-spec.yaml` is the source of truth for the specification product
+version (currently `0.4.1`). Releases use Semantic Versioning and the matching
+component tag format `spec/vX.Y.Z`. The schema, event, and API contracts
+currently remain at `v1`; those wire-contract versions do not change for every
+product release.
+
+`spec/releases/v1/` is the frozen snapshot of the `v1` wire contract. It is not
+a per-product-version archive: do not create a new snapshot for a patch or
+minor product release, and do not modify `releases/v1/`. A new incompatible
+wire-contract major version requires a separately reviewed snapshot such as
+`releases/v2/`, with a README or manifest describing its contents.
 
 ## Release Lifecycle
 
-```
-Specification Development
-        ↓
-CI Verification (generation, mirrors, conformance)
-        ↓
-Manual QA & Testing
-        ↓
-CHANGELOG Update
-        ↓
-Version Bump
-        ↓
-Tag & Release
-        ↓
-Snapshot Frozen (immutable)
-```
+1. Update the product version and changelog.
+2. Generate and validate the contracts and conformance fixtures.
+3. Review and merge the release changes to `main`.
+4. Create and push the `spec/vX.Y.Z` component tag.
+5. Verify the tag and published Go module version.
 
 ## Pre-Release Checklist
 
-Before creating a release, ensure:
+Before proposing a release:
 
-- [ ] All specs under `spec/` and `spec/cortex/` are finalized
-- [ ] All conformance fixtures pass validation
-- [ ] `codegen/generate.py --check` passes
-- [ ] `scripts/check_mirrors.py` passes
-- [ ] All SDKs are tested against new contracts
-- [ ] Breaking changes (if any) are documented
+- [ ] Finalize the intended changes under `spec/`.
+- [ ] Keep schema, event, and API contract versions unchanged for compatible
+  product releases; document any contract change and its migration path.
+- [ ] Update `spec/loza-spec.yaml` and `spec/CHANGELOG.md`.
+- [ ] Regenerate and validate contracts, mirrors, and conformance fixtures.
+- [ ] Leave existing frozen snapshots under `spec/releases/` unchanged.
 
-## Creating a Release
+## Creating a Product Release
 
-### Step 1: Update Version in Code
+### Step 1: Update the Product Version
 
-Edit `codegen/model.py`:
+Update the `version` in `spec/loza-spec.yaml` to the next `X.Y.Z` product
+version. Do not edit `spec/codegen/model.py` to bump the product version; the
+generator reads it from the manifest. The schema, event, and API contract
+versions are defined separately by their schemas.
 
-```python
-SPEC_VERSION = "0.0.2"       # Updated
-EVENT_VERSION = "0.0.2"      # Updated
-API_VERSION = "v1"           # Usually unchanged unless major version
-```
+### Step 2: Update the Changelog
 
-### Step 2: Update CHANGELOG.md
+Add a dated version section at the top of `spec/CHANGELOG.md`, following its
+Keep a Changelog format. Describe user-visible additions, changes, fixes, and
+any compatibility or migration implications. Do not copy old release notes
+that do not apply to this release.
 
-Add new section at the top:
+### Step 3: Generate and Validate
 
-```markdown
-# Changelog
-
-## [0.0.2] - 2024-01-20
-
-### Added
-- New field `trace_context` in event schema
-- Cortex conformance fixtures for graph reconstruction
-
-### Fixed
-- Strict validation now rejects event_type aliases before normalization
-- Ingest envelope validation improved
-
-### Deprecated
-- Legacy `schema/` folder paths (use `spec/schemas/json/`)
-
-### Changed
-- Increased `max_event_size_bytes` from 1000 to 65536
-
-[0.0.2] - 2024-01-01
-```
-
-### Step 3: Generate Release Artifacts
+Run these commands from the repository root:
 
 ```bash
-cd spec
-
-# Ensure generated artifacts are up-to-date
-python codegen/generate.py
-
-# Verify everything passes checks
-python codegen/generate.py --check
-python scripts/check_mirrors.py
-python scripts/check_conformance.py
-python scripts/check_releases.py
+python spec/codegen/generate.py
+python spec/codegen/generate.py --check
+python spec/scripts/check_mirrors.py
+python spec/scripts/check_spec_contract.py
+python spec/scripts/check_conformance.py
+python spec/scripts/check_releases.py
+python spec/conformance/runner.py --sdk all --group all
 ```
 
-### Step 4: Create Release Snapshot
+Review the generated contract changes along with the source changes. If
+conformance dependencies are not installed, install the dependencies used by
+the CI workflow before running the conformance checks.
 
-Create release directory with immutable snapshot:
+### Step 4: Review Snapshot Changes
+
+Ordinary product releases do not create snapshots. The `releases/v1/` snapshot
+is immutable and retained as the frozen `v1` wire-contract archive.
+
+Only a new wire-contract major version needs a new snapshot directory, named
+for that contract version (for example, `releases/v2/`). Include the reviewed
+versioned contract assets and a README or manifest that explains the snapshot.
+Keep the existing `releases/v1/` contents unchanged. The
+`scripts/check_releases.py` check validates snapshot directory names and the
+presence of a README or manifest; it does not build or compare snapshot
+contents.
+
+### Step 5: Merge and Tag
+
+Submit the release changes through the normal pull-request review and merge
+process. After they are merged to `main`, install PyYAML if needed and run
+these commands from the repository root:
 
 ```bash
-# For version 0.0.2
-mkdir -p releases/v0.0.1
+python -m pip install pyyaml
 
-# Copy canonical specs
-cp -r spec releases/v0.0.1/
-cp -r spec/cortex releases/v0.0.1/
+# Print and check the component tag derived from spec/loza-spec.yaml.
+python scripts/release/tag-component.py spec --dry-run
 
-# Copy generated contracts
-cp generated/contract/loza-contract.json releases/v0.0.1/
-cp generated/contract/cortex-contract.json releases/v0.0.1/
-
-# Create release manifest
-cat > releases/v0.0.1/README.md << 'EOF'
-# LOZA Specification v0.0.1
-
-Generated: [ISO timestamp]
-Spec Version: 0.0.2
-Event Version: 0.0.2
-API Version: v1
-
-## Contents
-
-- `spec/` - Canonical specification sources
-- `loza-contract.json` - Generated Loza contract
-- `cortex-contract.json` - Generated Cortex contract
-
-## Verification
-
-To verify this release:
-
-```bash
-# Checksums
-sha256sum -c manifest.sha256
-
-# Contract validation
-python -c "import json; json.load(open('loza-contract.json'))"
-python -c "import json; json.load(open('cortex-contract.json'))"
+# After confirming the version and that the release commit is on main,
+# create and push the annotated spec/vX.Y.Z tag.
+python scripts/release/tag-component.py spec --push
 ```
 
-## Deprecations
-
-- Legacy `schema/`, `openapi/`, `proto/` folders (still supported in v1.x)
-- Path-based imports (use contract-driven approach)
-
-See [MIGRATION_GUIDE.md](../../MIGRATION_GUIDE.md) for details.
-EOF
-```
-
-### Step 5: Generate Checksums
-
-```bash
-cd releases/v0.0.1
-
-# Generate checksums for verification
-sha256sum loza-contract.json cortex-contract.json > manifest.sha256
-
-# Include checksums in README
-echo "
-## Integrity Verification
-
-```bash
-sha256sum -c manifest.sha256
-```
-
-Checksums:
-" >> README.md
-
-cat manifest.sha256 >> README.md
-```
-
-### Step 6: Commit & Tag
-
-```bash
-# Commit changes
-git add codegen/model.py CHANGELOG.md releases/v0.0.1/
-git commit -m "release: loza-spec v0.0.1
-
-Features:
-- New trace_context field in event schema
-- Cortex graph reconstruction conformance fixtures
-
-Fixes:
-- Strict validation now rejects event_type aliases
-- Ingest envelope validation improved
-
-Changes:
-- Increased max_event_size_bytes to 65536 bytes
-
-See releases/v0.0.1/ for immutable snapshot.
-
-Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>"
-
-# Create annotated tag
-git tag -a v0.0.1 -m "LOZA Spec v0.0.1
-
-Spec Version: 0.0.2
-Event Version: 0.0.2
-
-See CHANGELOG.md and releases/v0.0.1/ for details."
-
-# Push
-git push origin main v0.0.1
-```
-
-### Step 7: Release on GitHub
-
-Go to GitHub → Releases → Create Release:
-
-1. Tag: `v0.0.1`
-2. Title: `LOZA Spec v0.0.1`
-3. Description:
-
-```markdown
-## LOZA Specification v0.0.1
-
-See [CHANGELOG.md](CHANGELOG.md) and [releases/v0.0.1/](releases/v0.0.1/) for full details.
-
-### Key Changes
-
-- New field `trace_context` in event schema
-- Cortex graph reconstruction conformance fixtures
-- Increased `max_event_size_bytes` to 65536
-
-### Migration
-
-See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) for path updates if using legacy locations.
-
-### Files
-
-- `loza-contract.json` - Authoritative contract
-- `cortex-contract.json` - Cortex contract
-- Full snapshot in `releases/v0.0.1/`
-```
-
-4. Mark as "Latest release" if applicable
-5. Publish
+The tag helper refuses to create a tag that already exists. It creates and
+pushes the component tag; it does not create a GitHub Release or modify frozen
+snapshots. The tag is the version identifier for the Go module declared in
+`spec/loza-spec.yaml` (`github.com/astraive/loza/spec`).
 
 ## Release Validation
 
-After release, verify:
+After pushing the tag, verify it and the Go module version from the repository
+root. These commands derive the expected version from the manifest:
 
 ```bash
-# Verify tag exists
-git tag -v v0.0.1
+version="$(awk '$1 == "version:" { print $2; exit }' spec/loza-spec.yaml)"
+tag="spec/v${version}"
 
-# Verify snapshot immutability
-ls -la releases/v0.0.1/
+git show --no-patch --decorate "$tag"
+git ls-remote --exit-code --tags origin "refs/tags/${tag}"
+go list -m "github.com/astraive/loza/spec@v${version}"
 
-# Verify contracts are valid JSON
-python -c "import json; json.load(open('releases/v0.0.1/loza-contract.json'))"
-python -c "import json; json.load(open('releases/v0.0.1/cortex-contract.json'))"
-
-# Verify checksums
-cd releases/v0.0.1/ && sha256sum -c manifest.sha256
+python -m json.tool spec/generated/contract/loza-contract.json >/dev/null
+python -m json.tool spec/generated/contract/cortex-contract.json >/dev/null
+python spec/scripts/check_releases.py
 ```
 
 ## After Release
 
-### Notify SDKs
+When a release changes a contract, update affected SDK or collector dependency
+versions and documentation as needed. Keep consumer-facing notes aligned with
+`spec/CHANGELOG.md`, and monitor compatibility reports and issues. Publish
+errata as a later product release rather than changing a released tag or
+frozen snapshot.
 
-Update each SDK to consume new release:
+## Compatible and Breaking Changes
 
-```bash
-# For Go SDK
-go get github.com/astraive/loza/sdks/go@v0.0.1
+For compatible product releases:
 
-# For Python SDK
-pip install loza-spec==0.0.2
+1. Make backward-compatible specification changes.
+2. Bump the product version in `spec/loza-spec.yaml` according to SemVer.
+3. Update `spec/CHANGELOG.md`, regenerate artifacts, and run the checks above.
+4. Leave the frozen wire-contract snapshot unchanged.
 
-# For Rust SDK
-cargo update loza-spec
-```
+For a breaking wire-contract change:
 
-### Update Documentation
+1. Define the next wire-contract major version and document its migration path
+   in `MIGRATION_GUIDE.md`.
+2. Update the relevant schemas, contract definitions, and conformance fixtures.
+3. Create a reviewed snapshot for the new contract major version; do not
+   overwrite the prior snapshot.
+4. Bump the product version, update `spec/CHANGELOG.md`, and run all checks
+   above before tagging the release.
 
-- Update SDK READMEs with new spec version
-- Update client library release notes
-- Announce breaking changes (if any)
+## Rollback
 
-### Monitor for Issues
-
-- Watch GitHub issues for compatibility problems
-- Be ready to patch with v0.0.1 if needed
-- Document any errata in CHANGELOG.md
-
-## Minor Release (e.g., 0.0.2)
-
-For patch releases with critical fixes only:
-
-1. Make minimal changes to `spec/`
-2. Update `codegen/model.py` with patch version
-3. Update CHANGELOG.md with "Fixed" section only
-4. Create `releases/v0.0.1/` snapshot
-5. Tag, release, notify SDKs
-
-**Note**: Patch releases should not add new fields or break compatibility.
-
-## Major Release (e.g., 0.0.2)
-
-Major releases allow breaking changes:
-
-1. Update `codegen/model.py` with major version bump
-2. Document breaking changes in CHANGELOG.md
-3. Add migration section in MIGRATION_GUIDE.md
-4. Create `releases/v0.0.1/` snapshot
-5. Remove deprecated paths and features
-6. Tag, release, notify SDKs with migration timeline
-
-**Minimum migration period**: 90 days overlap with v1.x still being accepted by collectors.
-
-## Rollback (Emergency Only)
-
-If a release has critical issues:
-
-```bash
-# Mark current release as deprecated in releases/
-echo "⚠️ DEPRECATED: Use v0.0.1 or later" > releases/v0.0.1/DEPRECATED
-
-# Fix the issue
-# ... make changes ...
-
-# Release patch version immediately
-git tag v0.0.1
-git push origin v0.0.1
-
-# Document rollback in CHANGELOG.md
-```
+Do not move or recreate a published tag, or edit a frozen snapshot, to roll
+back a release. If a release has a critical issue, document it in
+`spec/CHANGELOG.md`, make a forward-compatible fix, and publish a new patch
+product version with a new `spec/vX.Y.Z` tag.
 
 ## Release Protection in CI
 
-The CI pipeline (`.github/workflows/ci.yml`) protects releases:
-
-```yaml
-release-protection:
-  # Prevents accidental changes to releases/ folder
-  # Requires explicit PR description and maintainer approval
-```
-
-To modify releases (emergency only):
-
-1. Create PR with clear justification
-2. Update CHANGELOG.md in same PR
-3. Add `[release-override]` to commit message
-4. Request approval from maintainers
+The `release-protection` job in
+[`../.github/workflows/spec-ci.yml`](../.github/workflows/spec-ci.yml) checks
+the release directory structure, permits additions only under a new major
+snapshot directory, and rejects additions to or changes of snapshots already
+present on `main`. Ordinary product releases do not change snapshot files.
 
 ## Questions?
 
-- **Version bumping?** See [semantic versioning](https://semver.org/)
-- **Compatibility?** See [compatibility.md](compatibility.md)
-- **Contract format?** See `generated/contract/loza-contract.json`
-- **Issues?** File an issue with `[release]` tag
+- **Version bumping?** See [Semantic Versioning](https://semver.org/).
+- **Compatibility?** See [compatibility.md](compatibility.md).
+- **Contract format?** See `generated/contract/loza-contract.json`.
+- **Issues?** File an issue with the `[release]` tag.

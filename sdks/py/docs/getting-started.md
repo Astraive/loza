@@ -219,7 +219,7 @@ All four LOZA SDKs follow the same API pattern. The table below shows equivalent
 ## Next Steps
 
 - [Public API](public-api.md) -- Full API reference.
-- [Middleware](middleware.md) -- ASGI/WSGI framework integration.
-- [Security](security.md) -- Redaction and field controls.
-- [Testing](testing.md) -- Running tests and conformance.
-- [Integrations](integrations.md) -- Logging framework bridges.
+- [Middleware](MIDDLEWARE.md) -- ASGI/WSGI framework integration.
+- [Security](SECURITY.md) -- Redaction and field controls.
+- [Testing](TESTING.md) -- Running tests and conformance.
+- [Integrations](INTEGRATIONS.md) -- Logging framework bridges.
