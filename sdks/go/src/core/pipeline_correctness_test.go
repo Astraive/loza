@@ -477,10 +477,84 @@ func TestPipelineShutdownSerializesFinalFlushAndClose(t *testing.T) {
 	if got := sink.closeCalls.Load(); got != 1 {
 		t.Fatalf("sink Close calls = %d, want 1", got)
 	}
-	if err := p.Flush(ctx); err != nil {
-		t.Fatalf("Flush after shutdown: %v", err)
+	if err := p.Flush(ctx); !errors.Is(err, ErrPipelineClosed) {
+		t.Fatalf("Flush after shutdown error = %v, want ErrPipelineClosed", err)
 	}
 	if got := sink.flushes.Load(); got != 2 {
 		t.Fatalf("sink Flush calls after shutdown = %d, want 2", got)
+	}
+}
+
+func TestPipelineShutdownWaitingForFlushHonorsDeadline(t *testing.T) {
+	sink := &finalizationOrderingSink{
+		firstFlushEntered: make(chan struct{}),
+		releaseFirstFlush: make(chan struct{}),
+	}
+	p := NewPipeline(PipelineConfig{
+		Workers:       1,
+		FlushInterval: time.Hour,
+		Sinks:         []SinkWriter{sink},
+	})
+	var releaseOnce sync.Once
+	releaseFlush := func() { releaseOnce.Do(func() { close(sink.releaseFirstFlush) }) }
+	t.Cleanup(func() {
+		releaseFlush()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := p.Shutdown(ctx); err != nil {
+			t.Errorf("cleanup Shutdown: %v", err)
+		}
+	})
+
+	flushCtx, cancelFlush := context.WithTimeout(context.Background(), time.Second)
+	defer cancelFlush()
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- p.Flush(flushCtx) }()
+	select {
+	case <-sink.firstFlushEntered:
+	case <-time.After(time.Second):
+		t.Fatal("public Flush did not enter sink")
+	}
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelShutdown()
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- p.Shutdown(shutdownCtx) }()
+	select {
+	case err := <-shutdownDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Shutdown waiting for Flush = %v, want context deadline exceeded", err)
+		}
+	case <-time.After(time.Second):
+		releaseFlush()
+		t.Fatal("Shutdown did not honor its deadline waiting for Flush")
+	}
+	if got := sink.closeCalls.Load(); got != 0 {
+		t.Fatalf("sink Close calls during public Flush = %d, want 0", got)
+	}
+
+	releaseFlush()
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("public Flush: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("public Flush did not finish after release")
+	}
+	retryCtx, cancelRetry := context.WithTimeout(context.Background(), time.Second)
+	defer cancelRetry()
+	if err := p.Shutdown(retryCtx); err != nil {
+		t.Fatalf("Shutdown retry: %v", err)
+	}
+	if sink.closeCalls.Load() != 1 || sink.closeDuringFlush.Load() != 0 {
+		t.Fatalf("Close calls = %d, Close/Flush overlap = %d", sink.closeCalls.Load(), sink.closeDuringFlush.Load())
+	}
+	flushesBefore := sink.flushes.Load()
+	if err := p.Flush(context.Background()); !errors.Is(err, ErrPipelineClosed) {
+		t.Fatalf("Flush after shutdown = %v, want ErrPipelineClosed", err)
+	}
+	if sink.flushes.Load() != flushesBefore {
+		t.Fatal("Flush after Close called sink")
 	}
 }
