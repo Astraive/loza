@@ -24,4 +24,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD pytho
 
 USER loza
 
-CMD ["python", "-u", "services/schema_service.py", "--host", "0.0.0.0"]
+CMD ["python", "-u", "services/schema_service.py", "--host", "0.0.0.0", "--port", "8080"]

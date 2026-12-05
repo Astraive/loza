@@ -209,46 +209,35 @@ class TestSchemaServiceDockerHealthcheck(unittest.TestCase):
                 if line.startswith("CMD ")
             )
         )
+        command_port = int(command[command.index("--port") + 1])
+        healthcheck_command = next(
+            line for line in dockerfile_lines if line.startswith("HEALTHCHECK ")
+        )
+        self.assertIn("docker/schema-service/healthcheck.py", healthcheck_command)
         self.assertEqual(exposed_port, image_port)
-        self.assertNotIn("--port", command)
+        self.assertEqual(command_port, image_port)
 
         healthcheck_dir = spec_dir / "docker" / "schema-service"
         sys.path.insert(0, str(healthcheck_dir))
         try:
             import healthcheck
 
-            with patch.dict(
-                os.environ, {"SCHEMA_SERVICE_PORT": str(image_port)}, clear=True
-            ):
-                self.assertEqual(_env_int("SCHEMA_SERVICE_PORT", 9315), image_port)
-
-            server = ThreadingHTTPServer(("127.0.0.1", 0), SchemaServiceHandler)
+            server = ThreadingHTTPServer(("127.0.0.1", image_port), SchemaServiceHandler)
             server.start_time = time.time()
-            service_port = server.server_port
             thread = threading.Thread(target=server.serve_forever, daemon=True)
-            with patch.dict(
-                os.environ,
-                {
-                    "SCHEMA_SERVICE_PORT": str(service_port),
-                    "SCHEMA_SERVICE_HOST": "127.0.0.1",
-                },
-                clear=True,
-            ):
-                thread.start()
-                try:
-                    self.assertEqual(healthcheck.main(), 0)
-                finally:
-                    server.shutdown()
-                    server.server_close()
-                    thread.join(timeout=5)
+            thread.start()
+            try:
+                with http.client.HTTPConnection("127.0.0.1", image_port) as connection:
+                    connection.request("GET", "/health")
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
 
-            with patch.dict(os.environ, {}, clear=True):
-                with patch("healthcheck.urllib.request.urlopen") as urlopen:
-                    urlopen.return_value.__enter__.return_value.status = 200
+                with patch.dict(os.environ, {}, clear=True):
                     self.assertEqual(healthcheck.main(), 0)
-                    urlopen.assert_called_once_with(
-                        "http://127.0.0.1:9315/health", timeout=2
-                    )
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
         finally:
             sys.path.remove(str(healthcheck_dir))
 
