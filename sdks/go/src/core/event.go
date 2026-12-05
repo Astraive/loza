@@ -81,10 +81,12 @@ type Event struct {
 	// ── Internal timing state ────────────────────────────────────────────────
 	processStep int
 
-	// ── Internal state ───────────────────────────────────────────────────────
-	emitted atomic.Bool
-	state   EventState
-	logger  *Logger
+	// ── Internal state ─────────────────────────────────────────────────────
+	emitted            atomic.Bool
+	bufferSlotOwner    eventTerminalHandler
+	bufferSlotReleased atomic.Bool
+	state              EventState
+	logger             *Logger
 }
 
 // MuLock acquires the event mutex. Use sparingly; prefer the accessor methods.
@@ -130,11 +132,17 @@ func (e *Event) State() EventState {
 // burn the emitted state.
 func (e *Event) MarkEmitted() bool {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.state == EventStateEmitted || e.emitted.Load() {
+	if e.state == EventStateEmitted ||
+		e.state == EventStateEmitting ||
+		e.state == EventStateDeliveryFailed ||
+		e.state == EventStateFailedValidation ||
+		e.emitted.Load() {
+		e.mu.Unlock()
 		return false
 	}
 	e.setStateLocked(EventStateEmitted)
+	e.mu.Unlock()
+	notifyEventTerminated(nil, e)
 	return true
 }
 
@@ -189,26 +197,31 @@ func (e *Event) beginEmit() error {
 
 // markValidationFailed transitions the event to validation_failed state.
 // Requirements: 1.7
-func (e *Event) markValidationFailed() {
-	e.mu.Lock()
-	e.setStateLocked(EventStateFailedValidation)
-	e.mu.Unlock()
+func (e *Event) markValidationFailed() bool {
+	return e.markTerminalState(EventStateFailedValidation)
 }
 
 // markDeliveryFailed transitions the event to delivery_failed state.
 // Requirements: 1.8
-func (e *Event) markDeliveryFailed() {
-	e.mu.Lock()
-	e.setStateLocked(EventStateDeliveryFailed)
-	e.mu.Unlock()
+func (e *Event) markDeliveryFailed() bool {
+	return e.markTerminalState(EventStateDeliveryFailed)
 }
 
 // markEmitted transitions the event to emitted state.
 // Requirements: 1.6
-func (e *Event) markEmitted() {
+func (e *Event) markEmitted() bool {
+	return e.markTerminalState(EventStateEmitted)
+}
+
+func (e *Event) markTerminalState(state EventState) bool {
 	e.mu.Lock()
-	e.setStateLocked(EventStateEmitted)
-	e.mu.Unlock()
+	defer e.mu.Unlock()
+	switch e.state {
+	case EventStateEmitted, EventStateDeliveryFailed, EventStateFailedValidation:
+		return false
+	}
+	e.setStateLocked(state)
+	return true
 }
 
 // AddAttrs appends attrs to the event under the mutex.

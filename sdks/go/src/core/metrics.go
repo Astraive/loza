@@ -3,6 +3,7 @@ package core
 import (
 	"net/http"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -33,6 +34,7 @@ type MetricsCollector struct {
 
 	// Internal state for buffer tracking
 	currentBufferSize atomic.Int64
+	bufferSizeMu      sync.Mutex
 	maxBufferSize     int64
 }
 
@@ -166,25 +168,42 @@ func (mc *MetricsCollector) OnEventFinished() {
 	}
 }
 
-// OnEventEmitted increments the events_emitted_total counter with status label.
+// OnEventEmitted increments the events_emitted_total counter with status label
+// and releases one buffer slot. Logger events release through OnEventTerminated.
 // Requirement: 49.3
 func (mc *MetricsCollector) OnEventEmitted(success bool) {
-	if mc != nil && mc.eventsEmitted != nil {
-		status := "success"
-		if !success {
-			status = "failure"
-		}
-		mc.eventsEmitted.WithLabelValues(status).Inc()
-		mc.decrementBufferSize()
+	if mc == nil || mc.eventsEmitted == nil {
+		return
 	}
+	mc.recordEventEmitted(success)
+	mc.decrementBufferSize()
 }
 
-// OnEventDropped increments the events_dropped_total counter with reason label.
+func (mc *MetricsCollector) recordEventEmitted(success bool) {
+	if mc == nil || mc.eventsEmitted == nil {
+		return
+	}
+	status := "success"
+	if !success {
+		status = "failure"
+	}
+	mc.eventsEmitted.WithLabelValues(status).Inc()
+}
+
+// OnEventDropped increments the events_dropped_total counter with reason label
+// and releases one buffer slot.
 // Requirement: 49.4
 func (mc *MetricsCollector) OnEventDropped(reason string) {
+	if mc == nil || mc.eventsDropped == nil {
+		return
+	}
+	mc.recordEventDropped(reason)
+	mc.decrementBufferSize()
+}
+
+func (mc *MetricsCollector) recordEventDropped(reason string) {
 	if mc != nil && mc.eventsDropped != nil {
 		mc.eventsDropped.WithLabelValues(reason).Inc()
-		mc.decrementBufferSize()
 	}
 }
 
@@ -216,6 +235,8 @@ func (mc *MetricsCollector) OnBackpressure() {
 // Requirement: 49.6
 func (mc *MetricsCollector) incrementBufferSize() {
 	if mc != nil && mc.bufferSize != nil {
+		mc.bufferSizeMu.Lock()
+		defer mc.bufferSizeMu.Unlock()
 		newSize := mc.currentBufferSize.Add(1)
 		mc.bufferSize.Set(float64(newSize))
 	}
@@ -225,9 +246,8 @@ func (mc *MetricsCollector) incrementBufferSize() {
 // Requirement: 49.6
 func (mc *MetricsCollector) decrementBufferSize() {
 	if mc != nil && mc.bufferSize != nil {
-		// Decrement and clamp in a single compare-and-swap loop. A separate
-		// Add(-1) followed by Store(0) could overwrite a concurrent increment
-		// that landed between the two operations, losing buffer-size updates.
+		mc.bufferSizeMu.Lock()
+		defer mc.bufferSizeMu.Unlock()
 		var newSize int64
 		for {
 			old := mc.currentBufferSize.Load()
@@ -248,6 +268,8 @@ func (mc *MetricsCollector) decrementBufferSize() {
 // Requirement: 49.6
 func (mc *MetricsCollector) SetBufferSize(size int) {
 	if mc != nil && mc.bufferSize != nil {
+		mc.bufferSizeMu.Lock()
+		defer mc.bufferSizeMu.Unlock()
 		mc.currentBufferSize.Store(int64(size))
 		mc.bufferSize.Set(float64(size))
 	}
@@ -288,7 +310,7 @@ func NewPrometheusStatsHandler(namespace string, maxBufferSize int) *PrometheusS
 // Requirement: 34.3
 func (h *PrometheusStatsHandler) OnEmit(ev *Event) {
 	if h != nil && h.metrics != nil {
-		h.metrics.OnEventEmitted(true)
+		h.metrics.recordEventEmitted(true)
 	}
 }
 
@@ -296,29 +318,26 @@ func (h *PrometheusStatsHandler) OnEmit(ev *Event) {
 // Requirement: 34.4
 func (h *PrometheusStatsHandler) OnDrop(reason string) {
 	if h != nil && h.metrics != nil {
-		h.metrics.OnEventDropped(reason)
+		h.metrics.recordEventDropped(reason)
 	}
 }
 
-// OnError is called when an error occurs during asynchronous operations.
-// Requirement: 34.3, 34.4
+// OnError observes an error without affecting buffer accounting.
 func (h *PrometheusStatsHandler) OnError(err error) {
 	_ = err
+}
+
+// OnDeliveryFailed records an explicit delivery failure.
+func (h *PrometheusStatsHandler) OnDeliveryFailed(_ *Event, _ error) {
 	if h != nil && h.metrics != nil {
-		// Validation, duplicate-field and encoding failures terminate an
-		// event through OnError without a matching OnEmit/OnDrop callback.
-		// Release the buffer slot added by OnEventCreated so buffer_size does
-		// not drift upward forever. decrementBufferSize clamps at zero, which
-		// keeps paths that also report a drop/delivery failure from going
-		// negative.
-		h.metrics.decrementBufferSize()
+		h.metrics.recordEventEmitted(false)
 	}
 }
 
-// OnDeliveryFailed records an explicit delivery failure without counting it as a success emit.
-func (h *PrometheusStatsHandler) OnDeliveryFailed(_ *Event, _ error) {
+// OnEventTerminated releases the event's buffer slot after its terminal outcome.
+func (h *PrometheusStatsHandler) OnEventTerminated(_ *Event) {
 	if h != nil && h.metrics != nil {
-		h.metrics.OnEventEmitted(false)
+		h.metrics.decrementBufferSize()
 	}
 }
 
