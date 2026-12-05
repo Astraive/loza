@@ -375,7 +375,6 @@ func TestMiddlewareRecoveredPanicOnlyAttributesEndpointRoute(t *testing.T) {
 	}
 }
 
-
 func TestMiddlewareRecoversPanicAndAddsRoute(t *testing.T) {
 	store := configureFiber(t, true)
 	app := fiberpkg.New()

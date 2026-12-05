@@ -266,7 +266,6 @@ func hasEndpointRoute(routes map[endpointRouteKey][]fiberpkg.Route, key endpoint
 	return false
 }
 
-
 // isUnmatchedRoute reports whether Fiber's current route is not a registered
 // endpoint route. Ctx.Route can refer to an app.Use route when no endpoint
 // matched; App.GetRoutes(true) excludes those middleware routes. Checking the
