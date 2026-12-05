@@ -88,8 +88,11 @@ pub fn NewClient(config: Config) -> Logger {
     Logger::new(config)
 }
 
+/// Install a logger as the global default and return it.
 pub fn Configure(config: Config) -> Logger {
-    Logger::new(config)
+    let logger = Logger::new(config);
+    set_global_logger(logger.clone());
+    logger
 }
 
 /// Install a logger as the global default and return it.

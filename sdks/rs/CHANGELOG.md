@@ -5,6 +5,9 @@ All notable changes to the LOZA Rust SDK are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- `Configure(config)` now installs the global logger as documented, without
+  changing its existing `Logger` return type.
+
 
 - Event mutators no longer discard the `ensure_mutable` lifecycle check:
   `set_attr`, `append_attr`, `merge_group`, `delete_attr`,
