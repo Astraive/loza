@@ -73,6 +73,8 @@ class TestConformanceWrapperCLI(unittest.TestCase):
             with self.subTest(sdk=sdk):
                 result = self.run_sdk_wrapper("--sdk", sdk)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("=== SDK Conformance ===", result.stderr)
                 call = self.call_log.read_text().splitlines()[-1].split()
                 self.assertEqual(call[1:], ["--sdk", sdk, "--verbose", "--json"])
                 expected_prefix = (
@@ -111,6 +113,8 @@ class TestConformanceWrapperCLI(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("=== LOZA Conformance Suite ===", result.stderr)
         self.assertIn("runner progress", result.stderr)
         artifact = next(
             path
