@@ -484,7 +484,19 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			name:       "one quarantined ack cannot account for multiple errors",
 			statusCode: http.StatusOK,
 			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"duplicate-event","code":"validation_failed","message":"first invalid","retryable":false},{"index":1,"event_id":"duplicate-event","code":"validation_failed","message":"second invalid","retryable":false}],"acks":[{"index":0,"event_id":"duplicate-event","status":"quarantined","retryable":false}]}`,
-			wantErr:    "first invalid",
+			wantErr:    "second invalid",
+		},
+		{
+			name:       "quarantined error does not suppress rejected top-level status",
+			statusCode: http.StatusOK,
+			body:       `{"status":"rejected","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "quarantine detail",
+		},
+		{
+			name:       "quarantined error does not suppress invalid top-level status",
+			statusCode: http.StatusOK,
+			body:       `{"status":"invalid","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "quarantine detail",
 		},
 		{
 			name:       "accepted response",

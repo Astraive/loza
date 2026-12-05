@@ -577,12 +577,11 @@ func collectorResponseFailure(raw []byte) (bool, string, error) {
 		if matched[i] {
 			continue
 		}
-		errorMessage := ""
-		if permanentFailure {
-			errorMessage = message
-		}
+		errorMessage := firstNonEmpty(item.Message, item.Code)
 		if strings.TrimSpace(errorMessage) == "" || errorMessage == "schema_invalid" {
-			errorMessage = firstNonEmpty(item.Message, item.Code, errorMessage)
+			if permanentFailure {
+				errorMessage = message
+			}
 		}
 		if errorMessage == "" {
 			errorMessage = "permanent collector error"
@@ -595,7 +594,7 @@ func collectorResponseFailure(raw []byte) (bool, string, error) {
 			return true, "batch failure: " + ackMessage, nil
 		}
 	}
-	if allErrorsQuarantined || !permanentFailure {
+	if (allErrorsQuarantined && resp.Status != "rejected" && resp.Status != "invalid") || !permanentFailure {
 		return false, "", nil
 	}
 	if strings.TrimSpace(message) == "" || message == "schema_invalid" {
