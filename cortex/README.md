@@ -104,12 +104,12 @@ Get the service graph:
 curl http://localhost:9312/graph/service/payment-service
 ```
 
-Submit feedback:
+Record a remediation action:
 
 ```bash
 curl -X POST http://localhost:9312/feedback/remediation \
   -H "Content-Type: application/json" \
-  -d '{"incident_id": "inc-001", "action": "restart_pod", "outcome": "resolved", "confidence": 0.9}'
+  -d '{"remediation_id": "rem-001", "incident_id": "inc-001", "action": "restart_pod", "operator": "on-call", "attributes": {"source": "manual"}}'
 ```
 
 ## API Endpoints
@@ -126,7 +126,7 @@ curl -X POST http://localhost:9312/feedback/remediation \
 | `/incidents/{id}/reconstruct` | POST | Reconstruct by incident ID |
 | `/graph/service/{service}` | GET | Get service graph neighborhood |
 | `/graph/incident/{id}` | GET | Get incident graph |
-| `/feedback/remediation` | POST | Record remediation feedback |
+| `/feedback/remediation` | POST | Record a remediation action |
 | `/feedback/incident` | POST | Record incident feedback |
 | `/graphql` | POST | GraphQL query endpoint |
 | `/ws` | GET | WebSocket live event stream |
