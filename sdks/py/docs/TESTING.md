@@ -117,6 +117,17 @@ def test_enrich_sets_attributes():
     assert event["attrs"]["key"] == "value"
 ```
 
+## Prometheus text interoperability
+
+The Python metrics exposition round-trip is checked with the Prometheus text parser from the Go SDK's existing `prometheus/common` dependency. This command is Linux/Unix-only (requires `python3` on PATH; CI runs it on Ubuntu). Run the isolated integration test from the repository root (requires Go and Python 3.11 or newer):
+
+```bash
+cd sdks/go
+go test -tags=prometheus_interop ./src/core -run '^TestPythonPrometheusTextRoundTrip$' -count=1
+```
+
+The Go SDK CI runs this check on Ubuntu after setting up Python and installing the local Python SDK.
+
 ## CI Integration
 
 The test suite runs in CI with:
