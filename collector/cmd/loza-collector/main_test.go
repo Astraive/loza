@@ -1374,7 +1374,8 @@ func TestTailStreamsAcceptedEvents(t *testing.T) {
 		done <- strings.TrimSpace(line)
 	}()
 
-	postResp, err := http.Post(srv.URL+"/ingest", "application/json", strings.NewReader(`{"event":"tail.event"}`))
+	event := `{"event_id":"tail-event","schema_version":"v1","event_version":"v1","timestamp":"2026-12-05T00:00:00Z","service":"test","event":"tail.event","kind":"event","collector":"default"}`
+	postResp, err := http.Post(srv.URL+"/ingest", "application/json", strings.NewReader(event))
 	if err != nil {
 		t.Fatalf("post ingest: %v", err)
 	}
@@ -1383,7 +1384,7 @@ func TestTailStreamsAcceptedEvents(t *testing.T) {
 
 	select {
 	case line := <-done:
-		if line != `{"event":"tail.event"}` {
+		if line != event {
 			t.Fatalf("unexpected tail line: %q", line)
 		}
 	case <-time.After(2 * time.Second):
