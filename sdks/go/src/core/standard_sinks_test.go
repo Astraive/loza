@@ -443,7 +443,7 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 		{
 			name:       "quarantined ack matches indexed error without ack index",
 			statusCode: http.StatusOK,
-			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","retryable":false}],"acks":[{"status":"quarantined","retryable":false}]}`,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"event-zero","code":"validation_failed","retryable":false}],"acks":[{"event_id":"event-zero","status":"quarantined","retryable":false}]}`,
 		},
 		{
 			name:       "quarantined ack does not hide unmatched error",
@@ -500,7 +500,7 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 		{
 			name:       "unindexed quarantined ack covers multiple errors at its event index",
 			statusCode: http.StatusOK,
-			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"first issue","retryable":false},{"index":0,"code":"validation_failed","message":"second issue","retryable":false}],"acks":[{"status":"quarantined","retryable":false}]}`,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"event-zero","code":"validation_failed","message":"first issue","retryable":false},{"index":0,"event_id":"event-zero","code":"validation_failed","message":"second issue","retryable":false}],"acks":[{"event_id":"event-zero","status":"quarantined","retryable":false}]}`,
 		},
 		{
 			name:       "event id cannot override conflicting indexes",
@@ -513,6 +513,12 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			statusCode: http.StatusOK,
 			body:       `{"status":"partial","quarantined":1,"errors":[{"code":"validation_failed","message":"unidentified error","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
 			wantErr:    "unidentified error",
+		},
+		{
+			name:       "indexless ack order cannot match indexed error",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"indexed failure","retryable":false}],"acks":[{"status":"accepted"},{"status":"quarantined","retryable":false}]}`,
+			wantErr:    "indexed failure",
 		},
 		{
 			name:       "quarantined error does not suppress rejected top-level status",
