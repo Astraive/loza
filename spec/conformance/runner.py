@@ -773,8 +773,16 @@ def main() -> int:
     python_sdk_ok: bool | None = None
 
     for check in checks:
-        if check.sdk == "lql" and not (WORKSPACE_ROOT.parent / "lql").is_dir():
-            results.append(_skip_result(check, "standalone LQL repository unavailable"))
+        if check.sdk == "lql" and not check.cwd.is_dir():
+            standalone_lql_root = WORKSPACE_ROOT.parent / "lql"
+            if (
+                check.cwd.is_relative_to(standalone_lql_root)
+                and not standalone_lql_root.is_dir()
+            ):
+                reason = "standalone LQL repository unavailable"
+            else:
+                reason = f"LQL client directory unavailable: {check.cwd}"
+            results.append(_skip_result(check, reason))
             continue
         if check.group == "collector_integration":
             if collector_ok is None:
