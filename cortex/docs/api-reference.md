@@ -423,7 +423,7 @@ Record feedback on an incident reconstruction.
 | remediation_id | string | Yes | The remediation identifier |
 | incident_id | string | Yes | The incident identifier |
 | outcome_code | integer | Yes | HTTP-style outcome code from 100 to 599 |
-| outcome_category | string | Yes | Outcome category derived from the outcome code |
+| outcome_category | string | No | Derived from `outcome_code` and overwritten by the server; callers need not provide it |
 | time_to_resolve_seconds | integer | Yes | Time to resolve, in seconds |
 | timestamp | string (date-time) | No | Defaults to the current time if omitted |
 | notes | string | No | Additional operator notes |
