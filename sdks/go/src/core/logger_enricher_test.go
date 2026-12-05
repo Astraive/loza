@@ -139,10 +139,10 @@ func TestSetPreservesAttributeOrderOnWire(t *testing.T) {
 	}
 
 	ctx := l.StartEvent(context.Background(), Params{Event: "set.order"})
-	if err := l.Enrich(ctx, String("a.b", "dotted"), String("a", "scalar")); err != nil {
+	if err := l.Enrich(ctx, String("nested.path", "dotted"), String("a", "scalar")); err != nil {
 		t.Fatalf("enrich: %v", err)
 	}
-	if err := l.Set(ctx, String("a.b", "replacement")); err != nil {
+	if err := l.Set(ctx, String("nested.path", "replacement")); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	if err := l.Finish(ctx, "success"); err != nil {
@@ -160,7 +160,8 @@ func TestSetPreservesAttributeOrderOnWire(t *testing.T) {
 		t.Fatalf("unmarshal event: %v", err)
 	}
 	attrs, ok := payload["attrs"].(map[string]any)
-	if !ok || attrs["a"] != "scalar" || attrs["a.b"] != "replacement" {
-		t.Fatalf("wire attrs = %v; want a=scalar and a.b=replacement", payload["attrs"])
+	nested, nestedOK := attrs["nested"].(map[string]any)
+	if !ok || attrs["a"] != "scalar" || !nestedOK || nested["path"] != "replacement" {
+		t.Fatalf("wire attrs = %v; want a=scalar and nested.path=replacement", payload["attrs"])
 	}
 }
