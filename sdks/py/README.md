@@ -375,13 +375,14 @@ cfg = loza.production("checkout").with_schema(loza.OTelLogSchema())
 cfg = loza.production("checkout").with_schema(loza.ECSchema())
 
 # Custom schema
-def my_schema(ev):
+def my_schema(event):
+    event_dict = event.to_dict()
     return {
-        "ts": ev.timestamp(),
-        "service": ev.service(),
-        "requestId": ev.request_id(),
-        "took": ev.duration_ms(),
-        "fields": ev.attrs(),
+        "ts": event_dict["timestamp"],
+        "service": event.service(),
+        "requestId": event_dict["request_id"],
+        "took": event.duration_ms(),
+        "fields": event.attrs(),
     }
 
 cfg = loza.production("checkout").with_schema(loza.CustomSchema(my_schema))
