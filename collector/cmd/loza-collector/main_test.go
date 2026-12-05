@@ -1379,8 +1379,21 @@ func TestTailStreamsAcceptedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post ingest: %v", err)
 	}
-	_, _ = io.Copy(io.Discard, postResp.Body)
+	var ingestResp ingest.Response
+	if err := json.NewDecoder(postResp.Body).Decode(&ingestResp); err != nil {
+		postResp.Body.Close()
+		t.Fatalf("decode ingest response: %v", err)
+	}
 	postResp.Body.Close()
+	if postResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected ingest status %d, got %d: %+v", http.StatusAccepted, postResp.StatusCode, ingestResp)
+	}
+	if ingestResp.Accepted != 1 || ingestResp.Invalid != 0 {
+		t.Fatalf("expected one accepted event and no invalid events, got %+v", ingestResp)
+	}
+	if len(ingestResp.Acks) != 1 || ingestResp.Acks[0].EventID != "tail-event" {
+		t.Fatalf("expected acknowledgement for tail-event, got %+v", ingestResp.Acks)
+	}
 
 	select {
 	case line := <-done:
