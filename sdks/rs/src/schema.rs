@@ -278,9 +278,7 @@ fn ecs_value(value: Value) -> Value {
         .get("duration_ms")
         .and_then(Value::as_u64)
         .map(|duration_ms| {
-            let duration_ns = duration_ms
-                .saturating_mul(1_000_000)
-                .min(i64::MAX as u64);
+            let duration_ns = duration_ms.saturating_mul(1_000_000).min(i64::MAX as u64);
             Value::Number(duration_ns.into())
         })
         .unwrap_or(Value::Null);
