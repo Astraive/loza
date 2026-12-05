@@ -185,7 +185,7 @@ class TestSchemaServiceImageLayout(unittest.TestCase):
 
 
 class TestSchemaServiceDockerHealthcheck(unittest.TestCase):
-    def test_image_port_and_default_healthcheck_match_service(self):
+    def test_image_port_and_healthcheck_defaults_match_service(self):
         dockerfile = spec_dir / "docker" / "schema-service" / "Dockerfile"
         dockerfile_lines = dockerfile.read_text(encoding="utf-8").splitlines()
         image_port = int(
@@ -235,7 +235,16 @@ class TestSchemaServiceDockerHealthcheck(unittest.TestCase):
                 finally:
                     connection.close()
 
-                with patch.dict(os.environ, {}, clear=True):
+                with patch("healthcheck.urllib.request.urlopen") as urlopen:
+                    urlopen.return_value.__enter__.return_value.status = 200
+                    self.assertEqual(healthcheck.main(), 0)
+                    urlopen.assert_called_once_with(
+                        "http://127.0.0.1:9315/health", timeout=2
+                    )
+
+                with patch.dict(
+                    os.environ, {"SCHEMA_SERVICE_PORT": str(image_port)}, clear=True
+                ):
                     self.assertEqual(healthcheck.main(), 0)
             finally:
                 server.shutdown()
