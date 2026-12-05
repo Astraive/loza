@@ -542,8 +542,12 @@ func collectorResponseFailure(raw []byte) (bool, string, error) {
 	}
 	permanentFailure, message := resp.PermanentFailure()
 	matched := make([]bool, len(resp.Errors))
+	matchedQuarantinedAcks := 0
 	if quarantined > 0 && resp.Rejected == 0 && resp.Invalid == 0 {
 		for i, ack := range resp.Acks {
+			if matchedQuarantinedAcks >= quarantined {
+				break
+			}
 			if i >= len(ackIndexes) || ack.Status != "quarantined" || ack.Retryable {
 				continue
 			}
@@ -562,6 +566,7 @@ func collectorResponseFailure(raw []byte) (bool, string, error) {
 						(errorIndex != nil && ackIndex != nil && *errorIndex == *ackIndex) ||
 						samePosition) {
 					matched[j] = true
+					matchedQuarantinedAcks++
 					break
 				}
 			}
