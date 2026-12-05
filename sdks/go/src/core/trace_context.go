@@ -145,7 +145,7 @@ func IsValidTraceID(traceID string) bool {
 		if c != '0' {
 			allZeros = false
 		}
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
@@ -163,7 +163,7 @@ func IsValidSpanID(spanID string) bool {
 		if c != '0' {
 			allZeros = false
 		}
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 			return false
 		}
 	}
