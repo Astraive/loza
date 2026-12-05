@@ -1,4 +1,6 @@
 import http.client
+import json
+import os
 import shlex
 import shutil
 import sys
@@ -14,7 +16,7 @@ repo_root = Path(__file__).resolve().parents[2]
 spec_dir = repo_root / "spec"
 sys.path.insert(0, str(spec_dir))
 
-from services.schema_service import SchemaServiceHandler
+from services.schema_service import SchemaServiceHandler, _env_int
 
 
 class TestSchemaServicePathContainment(unittest.TestCase):
@@ -181,6 +183,75 @@ class TestSchemaServiceImageLayout(unittest.TestCase):
             (spec_dir / "generated" / "contract" / "loza-contract.json").read_bytes(),
         )
 
+
+class TestSchemaServiceDockerHealthcheck(unittest.TestCase):
+    def test_image_port_and_healthcheck_defaults_match_service(self):
+        dockerfile = spec_dir / "docker" / "schema-service" / "Dockerfile"
+        dockerfile_lines = dockerfile.read_text(encoding="utf-8").splitlines()
+        image_port = int(
+            next(
+                line.split("=", 1)[1]
+                for line in dockerfile_lines
+                if line.startswith("ENV SCHEMA_SERVICE_PORT=")
+            )
+        )
+        exposed_port = int(
+            next(
+                line.split()[1]
+                for line in dockerfile_lines
+                if line.startswith("EXPOSE ")
+            )
+        )
+        command = json.loads(
+            next(
+                line.removeprefix("CMD ").strip()
+                for line in dockerfile_lines
+                if line.startswith("CMD ")
+            )
+        )
+        command_port = int(command[command.index("--port") + 1])
+        healthcheck_command = next(
+            line for line in dockerfile_lines if line.startswith("HEALTHCHECK ")
+        )
+        self.assertIn("docker/schema-service/healthcheck.py", healthcheck_command)
+        self.assertEqual(exposed_port, image_port)
+        self.assertEqual(command_port, image_port)
+
+        healthcheck_dir = spec_dir / "docker" / "schema-service"
+        sys.path.insert(0, str(healthcheck_dir))
+        try:
+            import healthcheck
+
+            server = ThreadingHTTPServer(("127.0.0.1", image_port), SchemaServiceHandler)
+            server.start_time = time.time()
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", image_port)
+                try:
+                    connection.request("GET", "/health")
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                finally:
+                    connection.close()
+
+                with patch("healthcheck.urllib.request.urlopen") as urlopen:
+                    urlopen.return_value.__enter__.return_value.status = 200
+                    self.assertEqual(healthcheck.main(), 0)
+                    urlopen.assert_called_once_with(
+                        "http://127.0.0.1:9315/health", timeout=2
+                    )
+
+                with patch.dict(
+                    os.environ, {"SCHEMA_SERVICE_PORT": str(image_port)}, clear=True
+                ):
+                    self.assertEqual(healthcheck.main(), 0)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+        finally:
+            sys.path.remove(str(healthcheck_dir))
 
 if __name__ == "__main__":
     unittest.main()
