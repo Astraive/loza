@@ -50,6 +50,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
   raise instead. A synchronous sink write may fail after another sink accepted
   the payload. Retrieve the event ID from `ctx.event_id`.
 
+
+- CI benchmark and conformance wrappers now record outputs and preserve child exit statuses on failure.
 - Go SDK: `FinishGroupError` now records the supplied error status code on the
   group, so failed `Phase` calls emit a non-zero `status_code` like failed
   `Step` calls instead of `0`.
