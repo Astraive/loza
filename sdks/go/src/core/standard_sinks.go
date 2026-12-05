@@ -617,10 +617,7 @@ func collectorResponseFailure(raw []byte) (bool, string, error) {
 					sameEventID := item.EventID != "" && item.EventID == ack.EventID &&
 						len(eventIndexes[item.EventID]) <= 1 &&
 						(errorIndex == nil || ackIndex == nil || *errorIndex == *ackIndex)
-					samePosition := identifiersAgree &&
-						((ackIndex == nil && errorIndex != nil && *errorIndex == i) ||
-							(errorIndex == nil && ackIndex != nil && *ackIndex == j) ||
-							(errorIndex == nil && ackIndex == nil && i == j))
+					samePosition := identifiersAgree && ackIndex == nil && errorIndex != nil && *errorIndex == i
 					if identifiersAgree && (sameIndex || sameEventID || samePosition) {
 						matched[j] = true
 					}

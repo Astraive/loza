@@ -509,6 +509,12 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			wantErr:    "index zero error",
 		},
 		{
+			name:       "indexed quarantined ack cannot hide unidentified error by position",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"code":"validation_failed","message":"unidentified error","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
+			wantErr:    "unidentified error",
+		},
+		{
 			name:       "quarantined error does not suppress rejected top-level status",
 			statusCode: http.StatusOK,
 			body:       `{"status":"rejected","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"quarantine detail","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false}]}`,
