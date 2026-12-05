@@ -548,6 +548,7 @@ func TestConfigStructCompleteness(t *testing.T) {
 // TestFlushAndShutdownBehavior tests the Flush and Shutdown methods
 // as specified in requirements 2.8 and 2.9
 func TestFlushAndShutdownBehavior(t *testing.T) {
+	clearEnvConfig(t)
 	t.Run("Flush blocks until all pending events are emitted", func(t *testing.T) {
 		sink, store := MemorySink()
 		cfg := Config{
