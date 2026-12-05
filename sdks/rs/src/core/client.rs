@@ -937,7 +937,10 @@ mod tests {
 
         let mut acceptor = rustls::server::Acceptor::default();
         let accepted = loop {
-            acceptor.read_tls(&mut stream).ok()?;
+            let bytes_read = acceptor.read_tls(&mut stream).ok()?;
+            if bytes_read == 0 {
+                return None;
+            }
             if let Some(accepted) = acceptor.accept().ok()? {
                 break accepted;
             }
@@ -972,9 +975,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let port = listener.local_addr().expect("local address").port();
         let handle = thread::spawn(move || {
-            // First connection: verifying client (handshake must fail).
-            // Second connection: insecure client (handshake must succeed).
-            for _ in 0..2 {
+            // The verifying client may make multiple attempts before rejecting
+            // the certificate. Serve only a request that completed TLS setup.
+            for _ in 0..8 {
                 let Ok((stream, _)) = listener.accept() else {
                     break;
                 };
@@ -982,7 +985,12 @@ mod tests {
                     continue;
                 };
                 let mut buf = [0_u8; 4096];
-                let _ = tls.read(&mut buf);
+                let Ok(read) = tls.read(&mut buf) else {
+                    continue;
+                };
+                if read == 0 {
+                    continue;
+                }
                 let body = r#"{"status":"accepted"}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -991,6 +999,7 @@ mod tests {
                 );
                 let _ = tls.write_all(response.as_bytes());
                 let _ = tls.flush();
+                break;
             }
         });
         (port, handle)
