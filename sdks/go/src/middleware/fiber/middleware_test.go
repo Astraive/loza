@@ -304,6 +304,44 @@ func TestMiddlewareSkipsRouteForUnmatchedRequests(t *testing.T) {
 	}
 }
 
+func TestMiddlewareMatchesRoutesWithDistinctFunctionHandlers(t *testing.T) {
+	store := configureFiber(t, true)
+	app := fiberpkg.New()
+	app.Use(Middleware())
+	makeHandler := func(shouldPanic bool) fiberpkg.Handler {
+		return func(c *fiberpkg.Ctx) error {
+			if shouldPanic {
+				panic("boom")
+			}
+			return c.SendString("ok")
+		}
+	}
+	app.Get("/users/:id", makeHandler(false))
+	app.Get("/panic/:id", makeHandler(true))
+
+	for _, path := range []string{"/users/123", "/panic/123"} {
+		resp, err := app.Test(httptest.NewRequest(http.MethodGet, path, nil))
+		if err != nil {
+			t.Fatalf("app.Test %s: %v", path, err)
+		}
+		_ = resp.Body.Close()
+	}
+
+	if err := loza.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	events := store.Events()
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2", len(events))
+	}
+	if events[0].Route != "/users/:id" || events[0].Error != nil {
+		t.Errorf("matched endpoint event = %+v, want route template and no error", events[0])
+	}
+	if events[1].Route != "/panic/:id" || events[1].Error == nil {
+		t.Errorf("panic endpoint event = %+v, want route template and error", events[1])
+	}
+}
+
 func TestMiddlewareTracksRoutesRegisteredAfterCache(t *testing.T) {
 	store := configureFiber(t, false)
 	app := fiberpkg.New()

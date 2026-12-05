@@ -170,34 +170,17 @@ func (e panicErr) Error() string {
 	return fmt.Sprintf("panic recovered: %v", e.value)
 }
 
-// endpointRouteKey narrows route matches by public fields. Fiber v2 does not
-// expose whether a Route is a USE route, so candidates must also be compared
-// with the registered endpoint Route value, including its private route flags.
-type endpointRouteKey struct {
-	method       string
-	path         string
-	firstHandler *fiberpkg.Handler
-	handlerCount int
-}
-
-func endpointRouteKeyFor(route *fiberpkg.Route) (endpointRouteKey, bool) {
-	if route == nil || len(route.Handlers) == 0 {
-		return endpointRouteKey{}, false
-	}
-	return endpointRouteKey{
-		method:       route.Method,
-		path:         route.Path,
-		firstHandler: &route.Handlers[0],
-		handlerCount: len(route.Handlers),
-	}, true
-}
-
+// endpointRouteCache stores Fiber's registered endpoint Route pointers. Ctx.Route
+// returns the same pointer from the raw router stack, making pointer identity a
+// stable registration identity even when separate handlers share a code pointer.
+// Fiber does not expose Route.use, so inspect that private flag to exclude USE
+// routes from Stack; GetRoutes(true) copies Route values and loses identity.
 const maxCachedApps = 8
 
 type cachedEndpointRoutes struct {
 	app           *fiberpkg.App
 	handlersCount uint32
-	routes        map[endpointRouteKey][]fiberpkg.Route
+	routes        map[*fiberpkg.Route]struct{}
 }
 
 type endpointRouteCache struct {
@@ -206,8 +189,7 @@ type endpointRouteCache struct {
 }
 
 func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Route) bool {
-	key, ok := endpointRouteKeyFor(route)
-	if !ok {
+	if route == nil {
 		return false
 	}
 
@@ -224,7 +206,7 @@ func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Rou
 			cached.handlersCount = handlersCount
 			cached.routes = registeredEndpointRoutes(app)
 		}
-		found := hasEndpointRoute(cached.routes, key, route)
+		found := isRegisteredEndpoint(cached.routes, route)
 		if i != 0 {
 			entry := *cached
 			copy(cache.apps[1:i+1], cache.apps[0:i])
@@ -244,26 +226,26 @@ func (cache *endpointRouteCache) contains(app *fiberpkg.App, route *fiberpkg.Rou
 	cache.apps = append(cache.apps, cachedEndpointRoutes{})
 	copy(cache.apps[1:], cache.apps[:len(cache.apps)-1])
 	cache.apps[0] = entry
-	return hasEndpointRoute(entry.routes, key, route)
+	return isRegisteredEndpoint(entry.routes, route)
 }
 
-func registeredEndpointRoutes(app *fiberpkg.App) map[endpointRouteKey][]fiberpkg.Route {
-	routes := make(map[endpointRouteKey][]fiberpkg.Route)
-	for _, registered := range app.GetRoutes(true) {
-		if key, ok := endpointRouteKeyFor(&registered); ok {
-			routes[key] = append(routes[key], registered)
+func registeredEndpointRoutes(app *fiberpkg.App) map[*fiberpkg.Route]struct{} {
+	routes := make(map[*fiberpkg.Route]struct{})
+	for _, methodRoutes := range app.Stack() {
+		for _, route := range methodRoutes {
+			useField := reflect.ValueOf(route).Elem().FieldByName("use")
+			if useField.IsValid() && useField.Bool() {
+				continue
+			}
+			routes[route] = struct{}{}
 		}
 	}
 	return routes
 }
 
-func hasEndpointRoute(routes map[endpointRouteKey][]fiberpkg.Route, key endpointRouteKey, route *fiberpkg.Route) bool {
-	for _, registered := range routes[key] {
-		if reflect.DeepEqual(route, &registered) {
-			return true
-		}
-	}
-	return false
+func isRegisteredEndpoint(routes map[*fiberpkg.Route]struct{}, route *fiberpkg.Route) bool {
+	_, ok := routes[route]
+	return ok
 }
 
 // isUnmatchedRoute reports whether Fiber's current route is not a registered
