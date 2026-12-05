@@ -43,48 +43,38 @@ func TestRunSourceOfTruthSyncAgainstLiveCollector(t *testing.T) {
 	}
 
 	duckdbPath := filepath.Join(t.TempDir(), "collector-live.duckdb")
-	var cmd *exec.Cmd
-	var cmdDone <-chan error
 	var baseURL string
+	var stopCollector func()
 	// freePort releases the port before the collector binds it, so another
 	// process can claim it in between. Retry with a fresh port whenever the
 	// collector exits before becoming healthy instead of failing the test.
 	if err := retryOnPortConflict(collectorStartAttempts, func(attempt int) (bool, error) {
 		port := freePort(t)
 		candidateURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-		candidate := exec.Command(collectorBin, "run", "-c", "loza-collector.defaults.yaml", "--addr", fmt.Sprintf("127.0.0.1:%d", port), "--duckdb-path", duckdbPath)
-		candidate.Dir = collectorDir
-		candidate.Stdout = os.Stdout
-		candidate.Stderr = os.Stderr
-		if err := candidate.Start(); err != nil {
+		exited, stop, err := startManagedProcess(collectorBin,
+			[]string{"run", "-c", "loza-collector.defaults.yaml", "--addr", fmt.Sprintf("127.0.0.1:%d", port), "--duckdb-path", duckdbPath},
+			func(cmd *exec.Cmd) {
+				cmd.Dir = collectorDir
+				cmd.Stdout = os.Stdout
+				cmd.Stderr = os.Stderr
+			})
+		if err != nil {
 			return false, fmt.Errorf("start live collector: %w", err)
 		}
-		exited := make(chan error, 1)
-		go func() { exited <- candidate.Wait() }()
-		if !waitForCollectorOrExit(t, candidateURL+"/health", exited) {
-			_ = candidate.Process.Kill()
-			<-exited
+		healthy, err := waitForCollectorOrExit(t, candidateURL+"/health", exited)
+		if err != nil {
+			stop()
+			return false, err
+		}
+		if !healthy {
+			stop()
 			t.Logf("collector exited before binding port %d (attempt %d/%d); retrying with a new port", port, attempt, collectorStartAttempts)
 			return false, nil
 		}
-		cmd, cmdDone, baseURL = candidate, exited, candidateURL
+		stopCollector, baseURL = stop, candidateURL
 		return true, nil
 	}); err != nil {
 		t.Fatalf("live collector never bound a free port: %v", err)
-	}
-	defer func() {
-		_ = cmd.Process.Kill()
-		<-cmdDone
-	}()
-	_, stopCollector, err := startManagedProcess(collectorBin,
-		[]string{"run", "-c", "loza-collector.defaults.yaml", "--addr", fmt.Sprintf("127.0.0.1:%d", port), "--duckdb-path", duckdbPath},
-		func(cmd *exec.Cmd) {
-			cmd.Dir = collectorDir
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-		})
-	if err != nil {
-		t.Fatalf("start live collector: %v", err)
 	}
 	defer stopCollector()
 
@@ -160,15 +150,15 @@ func freePort(t *testing.T) int {
 // waitForCollectorOrExit polls healthURL and returns false as soon as the
 // collector process exits, which is the signal that it could not bind the
 // selected port (typically because another process claimed it). It returns
-// true once the collector reports healthy, and fails the test only when the
-// process stays alive but never becomes healthy before the deadline.
-func waitForCollectorOrExit(t *testing.T, healthURL string, exited <-chan error) bool {
+// true once the collector reports healthy, or an error if the process stays
+// alive but never becomes healthy before the deadline.
+func waitForCollectorOrExit(t *testing.T, healthURL string, exited <-chan struct{}) (bool, error) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case <-exited:
-			return false
+			return false, nil
 		default:
 		}
 		resp, err := http.Get(healthURL)
@@ -178,16 +168,15 @@ func waitForCollectorOrExit(t *testing.T, healthURL string, exited <-chan error)
 				// Guard against the process dying between bind and health check.
 				select {
 				case <-exited:
-					return false
+					return false, nil
 				default:
 				}
-				return true
+				return true, nil
 			}
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatalf("collector did not become healthy: %s", healthURL)
-	return false
+	return false, fmt.Errorf("collector did not become healthy: %s", healthURL)
 }
 
 func postCollectorEvent(t *testing.T, baseURL string, event map[string]any) {
