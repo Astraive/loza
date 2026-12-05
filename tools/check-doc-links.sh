@@ -19,11 +19,17 @@ while IFS= read -r md_file; do
 
         # Extract markdown links: [text](path) -- handle multiple per line
         # Skip URLs (http/https), anchors-only, and mailto links
-        grep_status=0
-        matches=$(printf '%s\n' "$line" | grep -oP '\[([^\]]*)\]\(([^)]+)\)') || grep_status=$?
-        if [ "$grep_status" -gt 1 ]; then
+        if matches=$(printf '%s\n' "$line" | grep -oP '\[([^\]]*)\]\(([^)]+)\)'); then
+            :
+        else
+            grep_status=$?
+            if [ "$grep_status" -eq 1 ]; then
+                continue
+            fi
             exit "$grep_status"
         fi
+
+        # Keep this loop in the current shell so link counters are preserved.
         while IFS= read -r match; do
             # Extract the path portion from inside parentheses
             link_path=$(echo "$match" | sed 's/\[[^]]*\](//' | sed 's/)$//' | sed 's/ .*//')
