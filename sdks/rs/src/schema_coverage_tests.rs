@@ -92,9 +92,14 @@ mod tests {
 
     #[test]
     fn ecs_duration_converts_milliseconds_to_bounded_nanoseconds() {
+        let missing = encode_schema_from_value(json!({}), &SchemaConfig::ECS);
+        assert!(missing["event"]["duration"].is_null());
+
+        let zero = encode_schema_from_value(json!({"duration_ms": 0}), &SchemaConfig::ECS);
+        assert_eq!(zero["event"]["duration"], json!(0));
+
         let encoded = encode_schema_from_value(json!({"duration_ms": 7}), &SchemaConfig::ECS);
         assert_eq!(encoded["event"]["duration"], json!(7_000_000));
-
         let overflow =
             encode_schema_from_value(json!({"duration_ms": u64::MAX}), &SchemaConfig::ECS);
         assert_eq!(overflow["event"]["duration"], json!(i64::MAX));
