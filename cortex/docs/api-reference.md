@@ -76,16 +76,32 @@ OK
 
 Readiness probe. Returns 200 OK if the server is ready to accept traffic, 503 if not.
 
-**Response**
+**Responses**
 
-```
-200 OK
-OK
+When ready, the endpoint returns HTTP 200:
+
+```json
+{
+  "status": "ready",
+  "checks": {
+    "correlation_analyzer": "not configured"
+  }
+}
 ```
 
-```
-503 Service Unavailable
-NOT READY
+When not ready, it returns HTTP 503. The `checks` object reports the checks that failed:
+
+```json
+{
+  "status": "not_ready",
+  "checks": {
+    "ready": "not_ready",
+    "graph": "not initialized",
+    "processor": "not initialized",
+    "correlation_analyzer": "not configured",
+    "storage": "not initialized"
+  }
+}
 ```
 
 ---
@@ -112,11 +128,11 @@ Ingest a single event.
 ```json
 {
   "id": "evt-001",
-  "event_type": "http_request",
+  "kind": "http",
   "service": "payment-service",
   "timestamp": "2026-05-20T10:00:00Z",
   "trace_id": "abc123",
-  "attributes": {
+  "attrs": {
     "status_code": 500,
     "path": "/api/charge",
     "latency_ms": 4500
@@ -152,13 +168,13 @@ Ingest a batch of events.
   "events": [
     {
       "id": "evt-001",
-      "event_type": "http_request",
+      "kind": "http",
       "service": "payment-service",
       "timestamp": "2026-05-20T10:00:00Z"
     },
     {
       "id": "evt-002",
-      "event_type": "http_request",
+      "kind": "http",
       "service": "auth-service",
       "timestamp": "2026-05-20T10:00:01Z"
     }
@@ -190,16 +206,15 @@ Ingest events in NDJSON format (one JSON object per line).
 **Request Body**
 
 ```
-{"id":"evt-001","event_type":"http_request","service":"payment-service","timestamp":"2026-05-20T10:00:00Z"}
-{"id":"evt-002","event_type":"http_request","service":"auth-service","timestamp":"2026-05-20T10:00:01Z"}
+{"id":"evt-001","kind":"http","service":"payment-service","timestamp":"2026-05-20T10:00:00Z"}
+{"id":"evt-002","kind":"http","service":"auth-service","timestamp":"2026-05-20T10:00:01Z"}
 ```
 
 **Response**
 
 ```json
 {
-  "status": "accepted",
-  "count": 2
+  "status": "accepted"
 }
 ```
 
@@ -352,19 +367,26 @@ Record operator feedback on a remediation suggestion.
 
 ```json
 {
+  "remediation_id": "rem-001",
   "incident_id": "inc-001",
   "action": "rollback_deploy",
-  "outcome": "resolved",
-  "confidence": 0.9
+  "timestamp": "2026-05-20T10:05:00Z",
+  "operator": "on-call@example.com",
+  "attributes": {
+    "deployment_id": "deploy-042"
+  }
 }
 ```
 
 | Field | Type | Required | Description |
 |---|---|---|---|
+| remediation_id | string | Yes | The remediation identifier |
 | incident_id | string | Yes | The incident identifier |
+| signature_id | string | No | The associated incident signature |
 | action | string | Yes | The remediation action taken |
-| outcome | string | Yes | One of: `resolved`, `partially_resolved`, `not_resolved`, `worsened` |
-| confidence | float | No | Operator confidence in the outcome (0.0 -- 1.0) |
+| timestamp | string (date-time) | No | Defaults to the current time if omitted |
+| operator | string | No | The operator who performed the remediation |
+| attributes | object | Yes | Additional remediation attributes |
 
 **Response**
 
@@ -384,11 +406,27 @@ Record feedback on an incident reconstruction.
 
 ```json
 {
+  "feedback_id": "fb-001",
+  "remediation_id": "rem-001",
   "incident_id": "inc-001",
-  "reconstruction_quality": "good",
-  "comments": "Root cause was correctly identified"
+  "outcome_code": 200,
+  "outcome_category": "success",
+  "time_to_resolve_seconds": 300,
+  "timestamp": "2026-05-20T10:10:00Z",
+  "notes": "Rollback resolved the incident"
 }
 ```
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| feedback_id | string | Yes | The feedback identifier |
+| remediation_id | string | Yes | The remediation identifier |
+| incident_id | string | Yes | The incident identifier |
+| outcome_code | integer | Yes | HTTP-style outcome code from 100 to 599 |
+| outcome_category | string | No | Derived from `outcome_code` and overwritten by the server; callers need not provide it |
+| time_to_resolve_seconds | integer | Yes | Time to resolve, in seconds |
+| timestamp | string (date-time) | No | Defaults to the current time if omitted |
+| notes | string | No | Additional operator notes |
 
 **Response**
 
@@ -410,15 +448,10 @@ GraphQL endpoint for flexible queries. Supports querying incidents, events, sign
 query {
   incident(id: "inc-001") {
     id
-    symptoms
-    similarIncidents {
-      id
-      similarity
-    }
-    suggestedRemediations {
-      action
-      confidence
-    }
+    status
+    severity
+    primary_service
+    affected_services
   }
 }
 ```
@@ -454,7 +487,7 @@ ws://localhost:9312/ws
   "type": "event",
   "data": {
     "id": "evt-001",
-    "event_type": "http_request",
+    "kind": "http",
     "service": "payment-service",
     "timestamp": "2026-05-20T10:00:00Z"
   }
