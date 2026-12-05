@@ -698,13 +698,22 @@ def run_shared_sdk_conformance() -> list[StepResult]:
             env["LOZA_COLLECTOR_API_KEY"] = collector.ingest_token
             env["LOZA_TEST_COLLECTOR_ADMIN_KEY"] = collector.admin_token
 
+            conformance_env = env.copy()
+            for key in (
+                "LOZA_TEST_COLLECTOR_URL",
+                "LOZA_API_KEY",
+                "LOZA_COLLECTOR_API_KEY",
+                "LOZA_TEST_COLLECTOR_ADMIN_KEY",
+            ):
+                conformance_env.pop(key, None)
+
             def conformance_step(sdk: str, step_id: str) -> StepResult:
                 return _run(
                     step_id,
                     "sdk_conformance",
                     [PYTHON, "conformance/runner.py", "--sdk", sdk, "--group", "all", "--json"],
                     SPEC_ROOT,
-                    env=env,
+                    env=conformance_env,
                     timeout_s=600,
                 )
 
@@ -718,7 +727,7 @@ def run_shared_sdk_conformance() -> list[StepResult]:
                         "sdk_conformance",
                         [PYTHON, "conformance/runner.py", "--sdk", "all", "--group", "all", "--json"],
                         SPEC_ROOT,
-                        env=env,
+                        env=conformance_env,
                         timeout_s=600,
                     )
                 )

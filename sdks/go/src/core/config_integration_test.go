@@ -131,6 +131,7 @@ func TestNewClientReturnsHomeDirectoryDiscoveryError(t *testing.T) {
 // TestSDKConfigurationIntegration tests the complete SDK configuration flow
 // as specified in task 2.5 and requirements 2.8-2.11, 32.1-32.11
 func TestSDKConfigurationIntegration(t *testing.T) {
+	clearEnvConfig(t)
 	t.Run("NewClient with all configuration options", func(t *testing.T) {
 		// Create a client with all configuration options set via code
 		cfg := Config{
