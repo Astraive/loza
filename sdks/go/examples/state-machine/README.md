@@ -73,11 +73,11 @@ created → active → finished → emitting → emitted
 - `StartEvent()`: Creates event in `created` state
 - `Enrich()`, `Set()`, `Add()`: Transition to `active` state
 - `Finish()`, `FinishError()`: Transition to `finished` state
-- `Emit()`: Transitions through `emitting` to `emitted` state
+- `Emit()`: Transitions through `emitting` to a terminal outcome (`emitted`, `validation_failed`, or `delivery_failed`)
 
 ### Error Types
 
-- `EventClosedError`: Returned when an emit sees `emitting`, `delivery_failed`, or `validation_failed`, or when modifying a terminal event
+- `EventClosedError`: Returned when an emit sees `emitting`, `delivery_failed`, or `validation_failed`, or when modifying a terminal event. Calling `Emit()` again after failure does not retry the same event; sink or pipeline retry behavior is separate.
 - `DuplicateEmitError`: The internal `beginEmit()` guard rejects an already-emitted event.
   Calls begun after the event reaches `emitted` return nil. Concurrent calls that
   both pass the initial state check can receive `EventClosedError` for `emitting`,

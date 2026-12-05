@@ -109,9 +109,13 @@ const (
 
 Public logger emit calls begun after the event reaches the `emitted` state return
 nil without sending it again. The logger can mark an event emitted after sync
-delivery accepts it (or when no sinks are configured), after accepting an async
-enqueue, or after sampling drops it; for async delivery, `emitted` does not mean
-the sink has completed delivery.
+delivery accepts it (or when no primary sinks are configured), after accepting an
+async enqueue, or after sampling drops it; for async delivery, `emitted` does not
+mean the sink has completed delivery.
+
+A later call is not a retry when an earlier call failed. Once the event is in
+`delivery_failed` or `validation_failed`, another public emit call returns
+`EventClosedError`; retry policy, if any, belongs to the sink or delivery pipeline.
 
 A call whose initial state check sees `emitting`, `delivery_failed`, or
 `validation_failed` returns `EventClosedError` for that state. If concurrent calls
