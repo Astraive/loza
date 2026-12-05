@@ -111,7 +111,9 @@ func TestTailMatchesAuthorizedCollectorScope(t *testing.T) {
 // Regression test for MASS-0131: the live event loop must enforce the same
 // authorized collector/environment scope that the historical path applies.
 func TestHandleTailWebSocketRestrictsLiveEventsToAuthorizedScope(t *testing.T) {
-	state := &collectorState{}
+	state := &collectorState{
+		cfg: collectorConfig{serverConfig: serverConfig{HTTP: serverruntime.HTTPConfig{AllowedOrigins: []string{"http://example.com"}}}},
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	// Simulate the route protector that attaches the authorized scope before
@@ -125,8 +127,9 @@ func TestHandleTailWebSocketRestrictsLiveEventsToAuthorizedScope(t *testing.T) {
 	defer srv.Close()
 	defer cancel()
 
+	headers := http.Header{"Origin": []string{"http://example.com"}}
 	conn, _, err := websocket.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/tail?service=checkout", nil)
+		"ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/tail?service=checkout", headers)
 	if err != nil {
 		t.Fatalf("dial tail websocket: %v", err)
 	}
@@ -415,7 +418,9 @@ func waitForTailSubscriberCount(t *testing.T, s *collectorState, want int) {
 // cancelled for hijacked connections) and the subscriber registered by the
 // handler leaks indefinitely.
 func TestHandleTailWebSocketRemovesSubscriberOnClientDisconnect(t *testing.T) {
-	state := &collectorState{}
+	state := &collectorState{
+		cfg: collectorConfig{serverConfig: serverConfig{HTTP: serverruntime.HTTPConfig{AllowedOrigins: []string{"http://example.com"}}}},
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -426,7 +431,8 @@ func TestHandleTailWebSocketRemovesSubscriberOnClientDisconnect(t *testing.T) {
 	}()
 	defer ln.Close()
 
-	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/tail", nil)
+	headers := http.Header{"Origin": []string{"http://example.com"}}
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/tail", headers)
 	if err != nil {
 		t.Fatalf("dial tail websocket: %v", err)
 	}
