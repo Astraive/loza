@@ -490,7 +490,23 @@ func TestHTTPBatchSink_SurfacesCollectorResponseFailures(t *testing.T) {
 			name:       "quarantine count limits matched quarantined acks",
 			statusCode: http.StatusOK,
 			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"first invalid","retryable":false},{"index":1,"code":"validation_failed","message":"second invalid","retryable":false}],"acks":[{"index":0,"status":"quarantined","retryable":false},{"index":1,"status":"quarantined","retryable":false}]}`,
-			wantErr:    "second invalid",
+			wantErr:    "first invalid",
+		},
+		{
+			name:       "one quarantined event accounts for multiple indexed errors",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"same-event","code":"validation_failed","message":"first issue","retryable":false},{"index":0,"event_id":"same-event","code":"validation_failed","message":"second issue","retryable":false}],"acks":[{"index":0,"event_id":"same-event","status":"quarantined","retryable":false},{"index":0,"event_id":"same-event","status":"quarantined","retryable":false}]}`,
+		},
+		{
+			name:       "unindexed quarantined ack covers multiple errors at its event index",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"code":"validation_failed","message":"first issue","retryable":false},{"index":0,"code":"validation_failed","message":"second issue","retryable":false}],"acks":[{"status":"quarantined","retryable":false}]}`,
+		},
+		{
+			name:       "event id cannot override conflicting indexes",
+			statusCode: http.StatusOK,
+			body:       `{"status":"partial","quarantined":1,"errors":[{"index":0,"event_id":"same-event","code":"validation_failed","message":"index zero error","retryable":false}],"acks":[{"index":1,"event_id":"same-event","status":"quarantined","retryable":false}]}`,
+			wantErr:    "index zero error",
 		},
 		{
 			name:       "quarantined error does not suppress rejected top-level status",

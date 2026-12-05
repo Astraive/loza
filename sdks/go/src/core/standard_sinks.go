@@ -542,32 +542,88 @@ func collectorResponseFailure(raw []byte) (bool, string, error) {
 	}
 	permanentFailure, message := resp.PermanentFailure()
 	matched := make([]bool, len(resp.Errors))
-	matchedQuarantinedAcks := 0
 	if quarantined > 0 && resp.Rejected == 0 && resp.Invalid == 0 {
-		for i, ack := range resp.Acks {
-			if matchedQuarantinedAcks >= quarantined {
-				break
+		eventIndexes := make(map[string]map[int]struct{})
+		addEventIndex := func(eventID string, index *int) {
+			if eventID == "" || index == nil {
+				return
 			}
-			if i >= len(ackIndexes) || ack.Status != "quarantined" || ack.Retryable {
+			if eventIndexes[eventID] == nil {
+				eventIndexes[eventID] = make(map[int]struct{})
+			}
+			eventIndexes[eventID][*index] = struct{}{}
+		}
+		for i, ack := range resp.Acks {
+			addEventIndex(ack.EventID, ackIndexes[i])
+		}
+		for i, item := range resp.Errors {
+			addEventIndex(item.EventID, errorIndexes[i])
+		}
+		quarantineKeys := make([]string, len(resp.Acks))
+		quarantineKeyIDs := make(map[string]string)
+		conflictingKeys := make(map[string]bool)
+		ambiguousQuarantineEvents := false
+		for i, ack := range resp.Acks {
+			if ack.Status != "quarantined" || ack.Retryable {
 				continue
 			}
-			for j, item := range resp.Errors {
-				if j >= len(errorIndexes) || item.Retryable || matched[j] {
+			index := ackIndexes[i]
+			key := ""
+			switch {
+			case index != nil:
+				key = fmt.Sprintf("index:%d", *index)
+			case ack.EventID != "":
+				switch indexes := eventIndexes[ack.EventID]; len(indexes) {
+				case 0:
+					key = "event:" + ack.EventID
+				case 1:
+					for eventIndex := range indexes {
+						key = fmt.Sprintf("index:%d", eventIndex)
+					}
+				default:
+					ambiguousQuarantineEvents = true
+					key = fmt.Sprintf("ambiguous-event:%d", i)
+				}
+			default:
+				key = fmt.Sprintf("position:%d", i)
+			}
+			quarantineKeys[i] = key
+			if previousID := quarantineKeyIDs[key]; previousID != "" && ack.EventID != "" && previousID != ack.EventID {
+				conflictingKeys[key] = true
+			} else if ack.EventID != "" {
+				quarantineKeyIDs[key] = ack.EventID
+			}
+		}
+		distinctQuarantineEvents := make(map[string]struct{})
+		for _, key := range quarantineKeys {
+			if key != "" {
+				distinctQuarantineEvents[key] = struct{}{}
+			}
+		}
+		if !ambiguousQuarantineEvents && len(distinctQuarantineEvents) == quarantined {
+			for i, ack := range resp.Acks {
+				key := quarantineKeys[i]
+				if key == "" || conflictingKeys[key] {
 					continue
 				}
-				errorIndex := errorIndexes[j]
-				ackIndex := ackIndexes[i]
-				identifiersAgree := item.EventID == "" || ack.EventID == "" || item.EventID == ack.EventID
-				samePosition := identifiersAgree && i == j &&
-					(errorIndex == nil || *errorIndex == i) &&
-					(ackIndex == nil || *ackIndex == i)
-				if identifiersAgree &&
-					((item.EventID != "" && item.EventID == ack.EventID) ||
-						(errorIndex != nil && ackIndex != nil && *errorIndex == *ackIndex) ||
-						samePosition) {
-					matched[j] = true
-					matchedQuarantinedAcks++
-					break
+				for j, item := range resp.Errors {
+					if item.Retryable {
+						continue
+					}
+					errorIndex := errorIndexes[j]
+					ackIndex := ackIndexes[i]
+					identifiersAgree := item.EventID == "" || ack.EventID == "" || item.EventID == ack.EventID
+					sameIndex := errorIndex != nil && ackIndex != nil && *errorIndex == *ackIndex
+					sameEventID := item.EventID != "" && item.EventID == ack.EventID &&
+						len(eventIndexes[item.EventID]) <= 1 &&
+						(errorIndex == nil || ackIndex == nil || *errorIndex == *ackIndex)
+					samePosition := identifiersAgree &&
+						((ackIndex == nil && errorIndex != nil && *errorIndex == i) ||
+							(errorIndex == nil && ackIndex != nil && *ackIndex == j) ||
+							(errorIndex == nil && ackIndex == nil && i == j))
+					if identifiersAgree && (sameIndex || sameEventID || samePosition) {
+						matched[j] = true
+					}
 				}
 			}
 		}
