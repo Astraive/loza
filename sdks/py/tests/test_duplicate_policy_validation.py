@@ -80,3 +80,11 @@ def test_both_logger_entry_points_reject_unknown_policy(logger_cls: type) -> Non
         logger_cls._apply_duplicate(target, "k", "replacement", UNKNOWN_POLICY)
 
     assert target == {"k": "original"}
+
+
+def test_documented_canonical_policy_configuration() -> None:
+    from loza import Config
+
+    config = Config.dev("api").with_duplicate_policy("canonical_wins")
+
+    assert config.duplicate_policy == "canonical_wins"
