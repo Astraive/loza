@@ -4,13 +4,14 @@ Validate the structure of the frozen release snapshots in releases/.
 
 This check verifies that each release directory uses a semantic version name
 and contains a README.md or manifest.json documenting its contents. It does
-*not* enforce release immutability: rejecting changes to releases/ in a pull
-request (and requiring a CHANGELOG update) is handled by the
-``release-protection`` job in .github/workflows/spec-ci.yml.
+not enforce release immutability. The ``release-protection`` job in
+``.github/workflows/spec-ci.yml`` protects snapshots already present on the
+base branch while allowing additions under a new major-version directory.
 """
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -29,8 +30,9 @@ def check_releases_structure(spec_root: Path | None = None) -> tuple[bool, list[
     - Releases are named semantically (v1, v0.0.1, v2.0.0, etc.)
 
     This is a structure check only. Immutability enforcement (rejecting
-    changes to releases/ in a PR and requiring a CHANGELOG update) lives in
-    the ``release-protection`` job of .github/workflows/spec-ci.yml.
+    changes to snapshots already present at the base ref while allowing a
+    new major-version snapshot) lives in the ``release-protection`` job in
+    .github/workflows/spec-ci.yml.
 
     ``spec_root`` may be overridden to check an alternate tree; it defaults
     to the spec/ directory containing this script.
@@ -42,13 +44,24 @@ def check_releases_structure(spec_root: Path | None = None) -> tuple[bool, list[
     messages = []
     issues = []
 
+    if releases_dir.is_symlink():
+        return False, ["✗ releases/ must not be a symlink"]
     if not releases_dir.exists():
         messages.append("⊘ releases/ folder does not exist (not yet created)")
         return True, messages
 
-    # Check each version folder
+    # lstat entries without traversing symlink directories.
+    for root, directories, files in os.walk(releases_dir, followlinks=False):
+        for name in [*directories, *files]:
+            entry = Path(root) / name
+            if entry.is_symlink():
+                issues.append(
+                    f"✗ symlink not allowed in release snapshots: {entry.relative_to(spec_root)}"
+                )
+
+    # Check each version folder; symlink directories were reported above.
     for version_dir in sorted(releases_dir.iterdir()):
-        if not version_dir.is_dir():
+        if version_dir.is_symlink() or not version_dir.is_dir():
             continue
 
         version_name = version_dir.name

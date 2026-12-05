@@ -162,7 +162,7 @@ loza::Config::dev("my-service")
     .with_api_key("lz_local_dev_mytoken")
 ```
 
-See [Security](../../docs/security.md) for key types and RBAC roles.
+See [Security](../../../docs/security.md) for key types and RBAC roles.
 
 ## Cross-Language Parity
 
@@ -191,6 +191,6 @@ start_event -> enrich -> finish -> emit
 
 ## Next Steps
 
-- [Authentication](../../docs/authentication.md) -- API keys, RBAC roles, and ABAC boundaries
-- [Business Instrumentation](../../docs/business-instrumentation.md) -- Checkout, payments, auth, jobs, queues, cron patterns
+- [Authentication](../../../docs/authentication.md) -- API keys, RBAC roles, and ABAC boundaries
+- [Business Instrumentation](../../../docs/business-instrumentation.md) -- Checkout, payments, auth, jobs, queues, cron patterns
 - [Benchmarking](benchmarking.md) -- Running Rust benchmarks

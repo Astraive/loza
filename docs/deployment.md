@@ -31,7 +31,7 @@ Current deployment assets are split by ownership:
 
 - Collector runtime assets live under [collector/deploy](collector/deploy)
 - `schema-service` and `stager` container and Helm assets live under [spec](spec), with the canonical chart at [spec/charts/loza](spec/charts/loza)
-- Root-level [docker-compose.yml](docker-compose.yml) is the local Kafka/Redis/schema-service/stager integration stack
+- The collector's local Docker Compose stack is [collector/deploy/docker-compose.yml](../collector/deploy/docker-compose.yml)
 
 Treat `spec/deploy/k8s` as thin example manifests that mirror the chart-managed deploy path.
 

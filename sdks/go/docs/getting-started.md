@@ -116,7 +116,7 @@ loza.Configure(
 )
 ```
 
-See [Security](../../docs/security.md) for key types, RBAC roles, and ABAC restrictions.
+See [Security](../../../docs/security.md) for key types, RBAC roles, and ABAC restrictions.
 
 ## Custom Instances
 

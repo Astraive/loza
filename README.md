@@ -597,11 +597,11 @@ git push origin feat/my-feature
 
 5. Open a pull request.
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for development setup, coding standards, and PR guidelines.
+See [`CONTRIBUTING.md`](docs/contributing.md) for development setup, coding standards, and PR guidelines.
 
 ## Security
 
-For security vulnerabilities, see [`SECURITY.md`](SECURITY.md).
+For security vulnerabilities, see [`SECURITY.md`](docs/security.md).
 
 Do not open a public issue for security reports.
 

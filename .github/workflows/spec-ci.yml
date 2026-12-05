@@ -104,17 +104,10 @@ jobs:
       - name: Verify release folder structure
         working-directory: spec
         run: python scripts/check_releases.py
-      - name: Check release folder changes (PR only)
+      - name: Test release snapshot change guard
+        working-directory: spec
+        run: python -m unittest discover -s tests -p 'test_check_release_changes.py'
+      - name: Check release snapshot changes (PR only)
         if: github.event_name == 'pull_request'
         working-directory: spec
-        run: |
-          echo "Checking for changes in releases/..."
-          if git diff origin/main...HEAD -- releases/ | grep -q .; then
-            echo "Changes detected in releases/"
-            echo "Release snapshots are immutable. To modify:"
-            echo "1. Update CHANGELOG.md with version notes"
-            echo "2. Explain changes in commit message"
-            echo "3. Request approval from maintainers"
-            exit 1
-          fi
-          echo "releases/ unchanged"
+        run: python scripts/check_release_changes.py origin/main HEAD
