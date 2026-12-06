@@ -122,7 +122,7 @@ jobs:
 
       - name: Install golangci-lint
         if: matrix.os == 'ubuntu-latest'
-        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 
       - name: Lint
         if: matrix.os == 'ubuntu-latest'

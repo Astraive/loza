@@ -83,7 +83,7 @@ func (r *hashRedactor) Redact(key string, value any) (any, bool) {
 		return noRedaction, true
 	}
 	mac := hmac.New(sha256.New, r.key)
-	_, _ = mac.Write([]byte(fmt.Sprintf("%v", value)))
+	_, _ = fmt.Fprintf(mac, "%v", value)
 	return fmt.Sprintf("%x", mac.Sum(nil)), true
 }
 
