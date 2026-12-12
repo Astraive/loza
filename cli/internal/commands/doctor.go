@@ -2,23 +2,62 @@ package commands
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/astraive/loza/cli/internal/client"
 	"github.com/astraive/loza/cli/internal/config"
 	"github.com/astraive/loza/cli/internal/version"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
-	_ "github.com/marcboeker/go-duckdb"
 )
+
+type doctorCheck struct {
+	name       string
+	skipReason string
+	fn         func() error
+}
+
+func buildDoctorEnvelope() ([]byte, error) {
+	event := map[string]any{
+		"schema_version": speccontract.LOZASpecVersion,
+		"event_version":  speccontract.LOZAEventVersion,
+		"event_id":       fmt.Sprintf("evt_doctor_%d", time.Now().UnixNano()),
+		"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
+		"service":        "loza-doctor",
+		"event":          "doctor.check",
+		"kind":           "cli",
+		"level":          "info",
+		"event_state":    "finished",
+	}
+	rawEvent, err := json.Marshal(event)
+	if err != nil {
+		return nil, err
+	}
+	return speccontract.MarshalIngestEnvelope("loza-cli", version.Version, "loza-doctor", []json.RawMessage{rawEvent})
+}
+
+func isCortexConfigured(cfg config.Config) bool {
+	if cfg.Cortex != nil && strings.TrimSpace(cfg.Cortex.URL) != "" {
+		return true
+	}
+	if strings.TrimSpace(cfg.CortexRepoPath) != "" {
+		return true
+	}
+	if strings.TrimSpace(os.Getenv("LOZA_CORTEX_URL")) != "" {
+		return true
+	}
+	return false
+}
 
 func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	checkMetrics := fs.Bool("metrics", true, "check metrics endpoint")
+	checkCortex := fs.Bool("cortex", false, "run Cortex checks even when Cortex is not configured")
+	probeIngest := fs.Bool("probe-ingest", false, "send a synthetic event to POST /events to probe live ingest")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -26,117 +65,126 @@ func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error 
 	fmt.Println("Running LOZA health checks...")
 	fmt.Println()
 
-	checks := []struct {
-		name string
-		fn   func() error
-	}{
-		{"collector repo", func() error {
-			_, err := os.Stat(cfg.CollectorRepoPath)
-			return err
-		}},
-		{"spec repo", func() error {
-			_, err := os.Stat(cfg.SpecRepoPath)
-			return err
-		}},
-		{"collector health", func() error {
-			return client.CheckHealthContext(ctx, cfg.CollectorURL)
-		}},
-		{"collector ready", func() error {
-			return client.CheckReadyContext(ctx, cfg.CollectorURL)
-		}},
-		{"collector status", func() error {
-			_, err := client.FetchStatusContext(ctx, cfg.CollectorURL)
-			return err
-		}},
-		{"test event accepted", func() error {
-			event := map[string]any{
-				"schema_version": speccontract.LOZASpecVersion,
-				"event_version":  speccontract.LOZAEventVersion,
-				"event_id":       fmt.Sprintf("evt_doctor_%d", time.Now().UnixNano()),
-				"timestamp":      time.Now().UTC().Format(time.RFC3339Nano),
-				"service":        "loza-doctor",
-				"event":          "doctor.check",
-				"kind":           "cli",
-				"level":          "info",
-				"event_state":    "finished",
-			}
-			rawEvent, err := json.Marshal(event)
-			if err != nil {
+	checks := []doctorCheck{
+		{
+			name: "collector repo",
+			fn: func() error {
+				_, err := os.Stat(cfg.CollectorRepoPath)
 				return err
-			}
-			raw, err := speccontract.MarshalIngestEnvelope("loza-cli", version.Version, "loza-doctor", []json.RawMessage{rawEvent})
-			if err != nil {
+			},
+		},
+		{
+			name: "spec repo",
+			fn: func() error {
+				_, err := os.Stat(cfg.SpecRepoPath)
 				return err
-			}
-			return client.PostIngestContext(ctx, cfg.CollectorURL, "application/json", raw)
-		}},
-		{"duckdb", func() error {
-			db, err := sql.Open("duckdb", cfg.DuckDBPath)
-			if err != nil {
+			},
+		},
+		{
+			name: "collector health",
+			fn: func() error {
+				return client.CheckHealthContext(ctx, cfg.CollectorURL)
+			},
+		},
+		{
+			name: "collector ready",
+			fn: func() error {
+				return client.CheckReadyContext(ctx, cfg.CollectorURL)
+			},
+		},
+		{
+			name: "collector status",
+			fn: func() error {
+				_, err := client.FetchStatusContext(ctx, cfg.CollectorURL)
 				return err
-			}
-			defer db.Close()
-			return db.Ping()
-		}},
+			},
+		},
+		{
+			name: "collector validate",
+			fn: func() error {
+				raw, err := buildDoctorEnvelope()
+				if err != nil {
+					return err
+				}
+				_, err = client.ValidateCollectorPayload(ctx, cfg.CollectorURL, raw)
+				return err
+			},
+		},
+		{
+			name: "collector query",
+			fn: func() error {
+				_, err := client.QueryContext(ctx, cfg.CollectorURL, "duckdb", "SELECT 1")
+				return err
+			},
+		},
 	}
 
-	if cfg.Cortex != nil || cfg.CortexRepoPath != "" {
-		checks = append(checks,
-			struct {
-				name string
-				fn   func() error
-			}{
+	if *probeIngest {
+		checks = append(checks, doctorCheck{
+			name: "collector ingest probe",
+			fn: func() error {
+				raw, err := buildDoctorEnvelope()
+				if err != nil {
+					return err
+				}
+				return client.PostIngestContext(ctx, cfg.CollectorURL, "application/json", raw)
+			},
+		})
+	}
+
+	runCortex := *checkCortex || isCortexConfigured(cfg)
+	if runCortex {
+		if strings.TrimSpace(cfg.CortexRepoPath) != "" {
+			checks = append(checks, doctorCheck{
 				name: "cortex repo",
 				fn: func() error {
-					if cfg.CortexRepoPath == "" {
-						return nil
-					}
 					_, err := os.Stat(cfg.CortexRepoPath)
 					return err
 				},
-			},
-			struct {
-				name string
-				fn   func() error
-			}{
+			})
+		}
+		checks = append(checks,
+			doctorCheck{
 				name: "cortex health",
 				fn: func() error {
 					return client.CheckCortexHealthContext(ctx, getCortexURL(cfg))
 				},
 			},
-			struct {
-				name string
-				fn   func() error
-			}{
+			doctorCheck{
 				name: "cortex ready",
 				fn: func() error {
 					return client.CheckCortexReadyContext(ctx, getCortexURL(cfg))
 				},
 			},
 		)
+	} else {
+		checks = append(checks,
+			doctorCheck{name: "cortex repo", skipReason: "not configured"},
+			doctorCheck{name: "cortex health", skipReason: "not configured"},
+			doctorCheck{name: "cortex ready", skipReason: "not configured"},
+		)
 	}
 
 	if *checkMetrics {
-		checks = append(checks, struct {
-			name string
-			fn   func() error
-		}{
+		checks = append(checks, doctorCheck{
 			name: "metrics",
 			fn: func() error {
 				_, err := client.FetchMetricsContext(ctx, cfg.CollectorURL)
 				return err
 			},
 		})
-		if cfg.Cortex != nil || cfg.CortexRepoPath != "" {
-			checks = append(checks, struct {
-				name string
-				fn   func() error
-			}{
+		if runCortex {
+			checks = append(checks, doctorCheck{
 				name: "cortex metrics",
 				fn: func() error {
 					_, err := client.FetchCortexMetricsContext(ctx, getCortexURL(cfg))
 					return err
 				},
+			})
+		} else {
+			checks = append(checks, doctorCheck{
+				name:       "cortex metrics",
+				skipReason: "not configured",
 			})
 		}
 	}
@@ -145,6 +193,10 @@ func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error 
 	for _, check := range checks {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("doctor canceled: %w", err)
+		}
+		if check.skipReason != "" {
+			fmt.Printf("  SKIP  %s (%s)\n", check.name, check.skipReason)
+			continue
 		}
 		if err := check.fn(); err != nil {
 			fmt.Printf("  FAIL  %s: %v\n", check.name, err)

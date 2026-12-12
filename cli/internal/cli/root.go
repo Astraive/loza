@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -113,35 +115,461 @@ func parseGlobalFlags(args []string) ([]string, bool, string, error) {
 	return filtered, verbose, outputFmt, err
 }
 
-var CommandMaturity = map[string]string{
-	"init":       "stable",
-	"cortex":     "beta",
-	"dev":        "stable",
-	"config":     "stable",
-	"schema":     "stable",
-	"collector":  "stable",
-	"worker":     "beta",
-	"emit":       "stable",
-	"query":      "stable",
-	"tail":       "stable",
-	"watch":      "experimental",
-	"status":     "stable",
-	"sinks":      "beta",
-	"dlq":        "beta",
-	"quarantine": "beta",
-	"keys":       "beta",
-	"export":     "experimental",
-	"replay":     "beta",
-	"delete":     "beta",
-	"audit":      "beta",
-	"doctor":     "experimental",
-	"bench":      "stable",
-	"deploy":     "beta",
-	"dashboard":  "experimental",
-	"incident":   "beta",
-	"graph":      "experimental",
-	"signatures": "experimental",
-	"debug":      "experimental",
+const (
+	categoryDataPlane    = "Data Plane (collector)"
+	categoryControlPlane = "Control Plane (cortex)"
+	categoryOperations   = "Operations"
+)
+
+var categoryOrder = []string{
+	categoryDataPlane,
+	categoryControlPlane,
+	categoryOperations,
+}
+
+type CommandHandler func(ctx context.Context, cfg config.Config, args []string) error
+
+type SubcommandSpec struct {
+	Name    string
+	Summary string
+	Usage   string
+}
+
+type CommandSpec struct {
+	Name        string
+	Category    string
+	Maturity    string
+	Summary     string
+	Usage       string
+	Flags       []string
+	Subcommands []SubcommandSpec
+	Notes       string
+	Hidden      bool
+	Handler     CommandHandler
+}
+
+var commandRegistry = []CommandSpec{
+	// Data Plane (collector)
+	{
+		Name:     "emit",
+		Category: categoryDataPlane,
+		Maturity: "stable",
+		Summary:  "Emit events to collector",
+		Usage:    "loza emit sample [flags]",
+		Subcommands: []SubcommandSpec{
+			{
+				Name:    "sample",
+				Summary: "Generate and send (or print/save) a sample event envelope",
+				Usage:   "loza emit sample [--service NAME] [--event NAME] [--kind KIND] [--outcome OUTCOME] [--level LEVEL] [--attrs JSON] [--print] [--output PATH]",
+			},
+		},
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.EmitCommand(cfg, args)
+		},
+	},
+	{
+		Name:     "query",
+		Category: categoryDataPlane,
+		Maturity: "stable",
+		Summary:  "Query events via LQL or SQL",
+		Usage:    "loza query -q <query> [flags]",
+		Flags: []string{
+			"-q QUERY          LQL query (or raw SQL with --raw-sql)",
+			"--raw-sql         Send -q as raw SQL to /query",
+			"--engine NAME     Query engine for --raw-sql (default: duckdb)",
+			"--format FORMAT   Output format: table, json, csv",
+			"--limit N         Limit rows (0 = collector default)",
+			"--param K=V       Typed LQL parameter (repeatable)",
+		},
+		Handler: commands.QueryCommand,
+	},
+	{
+		Name:     "tail",
+		Category: categoryDataPlane,
+		Maturity: "stable",
+		Summary:  "Stream events from collector",
+		Usage:    "loza tail [flags]",
+		Flags: []string{
+			"--kind KIND       Filter by event kind",
+			"--service NAME    Filter by service name",
+			"--level LEVEL     Filter by level (debug, info, warn, error)",
+		},
+		Handler: commands.TailCommand,
+	},
+	{
+		Name:     "watch",
+		Category: categoryDataPlane,
+		Maturity: "deprecated",
+		Summary:  "Deprecated alias for 'loza tail'",
+		Usage:    "loza watch [flags]",
+		Flags: []string{
+			"--kind KIND       Filter by event kind",
+			"--service NAME    Filter by service name",
+			"--level LEVEL     Filter by level (debug, info, warn, error)",
+		},
+		Notes:   "Deprecated: use 'loza tail' instead. 'loza watch' forwards all flags to 'loza tail'.",
+		Hidden:  true,
+		Handler: commands.WatchCommand,
+	},
+	{
+		Name:     "status",
+		Category: categoryDataPlane,
+		Maturity: "stable",
+		Summary:  "Show collector status",
+		Usage:    "loza status",
+		Handler:  commands.StatusCommand,
+	},
+	{
+		Name:     "sinks",
+		Category: categoryDataPlane,
+		Maturity: "beta",
+		Summary:  "Inspect sink health",
+		Usage:    "loza sinks [list|show|test] [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "list", Summary: "List configured sinks and their health (default)", Usage: "loza sinks [list]"},
+			{Name: "show", Summary: "Show health details for a specific sink", Usage: "loza sinks show <name>"},
+			{Name: "test", Summary: "Run a health check against a sink", Usage: "loza sinks test <name>"},
+		},
+		Handler: commands.SinksCommand,
+	},
+	{
+		Name:     "dlq",
+		Category: categoryDataPlane,
+		Maturity: "beta",
+		Summary:  "Dead letter queue management",
+		Usage:    "loza dlq <subcommand> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "list", Summary: "List events in the dead letter queue", Usage: "loza dlq list"},
+			{Name: "show", Summary: "Show details of a DLQ item", Usage: "loza dlq show <id>"},
+			{Name: "delete", Summary: "Delete a DLQ item", Usage: "loza dlq delete <id>"},
+			{Name: "replay", Summary: "Replay a single DLQ item", Usage: "loza dlq replay <id>"},
+			{Name: "replay-all", Summary: "Replay all DLQ items", Usage: "loza dlq replay-all"},
+		},
+		Handler: commands.DLQCommand,
+	},
+	{
+		Name:     "export",
+		Category: categoryDataPlane,
+		Maturity: "experimental",
+		Summary:  "Export events to file (ndjson)",
+		Usage:    "loza export [flags]",
+		Flags: []string{
+			"--output, -o PATH   Output file path (default: export.ndjson)",
+			"--format FORMAT     Output format: ndjson (default: ndjson)",
+			"--table NAME        Table name to query (default: events)",
+			"--engine NAME       Query engine (default: duckdb)",
+		},
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.ExportCommand(cfg, args)
+		},
+	},
+	{
+		Name:     "replay",
+		Category: categoryDataPlane,
+		Maturity: "beta",
+		Summary:  "Replay events from file or DLQ",
+		Usage:    "loza replay [flags]",
+		Flags: []string{
+			"--source PATH   NDJSON source file path (defaults to configured DLQ file)",
+		},
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.ReplayCommand(cfg, args)
+		},
+	},
+	{
+		Name:     "delete",
+		Category: categoryDataPlane,
+		Maturity: "beta",
+		Summary:  "GDPR event deletion",
+		Usage:    "loza delete <tenant|user|event> <id> [--reason TEXT]",
+		Subcommands: []SubcommandSpec{
+			{Name: "tenant", Summary: "Delete all events for a tenant ID", Usage: "loza delete tenant <tenant_id> [--reason TEXT]"},
+			{Name: "user", Summary: "Delete all events for a user ID", Usage: "loza delete user <user_id> [--reason TEXT]"},
+			{Name: "event", Summary: "Delete a single event by ID", Usage: "loza delete event <event_id> [--reason TEXT]"},
+		},
+		Flags: []string{
+			"--reason TEXT   Optional audit reason for the deletion",
+		},
+		Handler: commands.DeleteCommand,
+	},
+	{
+		Name:     "audit",
+		Category: categoryDataPlane,
+		Maturity: "beta",
+		Summary:  "PII audit scanning",
+		Usage:    "loza audit pii [--limit N]",
+		Subcommands: []SubcommandSpec{
+			{Name: "pii", Summary: "Scan stored events for PII findings", Usage: "loza audit pii [--limit N]"},
+		},
+		Flags: []string{
+			"--limit N   Maximum events to scan (1-5000, default: 500)",
+		},
+		Handler: commands.AuditCommand,
+	},
+	{
+		Name:     "schema",
+		Category: categoryDataPlane,
+		Maturity: "stable",
+		Summary:  "Schema validation and governance",
+		Usage:    "loza schema <subcommand> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "validate", Summary: "Validate spec assets or an event file", Usage: "loza schema validate [--strict] [file]"},
+			{Name: "fetch", Summary: "Verify local spec assets", Usage: "loza schema fetch"},
+			{Name: "list", Summary: "List registered schemas from collector", Usage: "loza schema list"},
+			{Name: "diff", Summary: "Diff a schema against collector registry", Usage: "loza schema diff <file>"},
+			{Name: "publish", Summary: "Publish a schema to collector registry", Usage: "loza schema publish <file>"},
+			{Name: "blueprint", Summary: "Manage schema blueprints (add, list)", Usage: "loza schema blueprint <add|list> [flags]"},
+		},
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.SchemaCommand(cfg, args)
+		},
+	},
+
+	// Control Plane (cortex)
+	{
+		Name:     "cortex",
+		Category: categoryControlPlane,
+		Maturity: "beta",
+		Summary:  "Cortex operational memory commands",
+		Usage:    "loza cortex <subcommand> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "run", Summary: "Start the Cortex server", Usage: "loza cortex run [--config PATH]"},
+			{Name: "ingest", Summary: "Ingest events into Cortex", Usage: "loza cortex ingest (--file PATH | --url URL)"},
+			{Name: "reconstruct", Summary: "Reconstruct an incident", Usage: "loza cortex reconstruct --incident ID [--mode fast|deep]"},
+			{Name: "similar", Summary: "Find similar incidents", Usage: "loza cortex similar --incident ID"},
+			{Name: "remediation", Summary: "Show remediation suggestions", Usage: "loza cortex remediation --incident ID"},
+			{Name: "feedback", Summary: "Submit remediation feedback", Usage: "loza cortex feedback [flags]"},
+			{Name: "graph", Summary: "Query Cortex dependency graph", Usage: "loza cortex graph (--service NAME | --incident ID)"},
+			{Name: "replay", Summary: "Replay events through Cortex", Usage: "loza cortex replay [flags]"},
+		},
+		Handler: commands.CortexCommand,
+	},
+	{
+		Name:     "incident",
+		Category: categoryControlPlane,
+		Maturity: "beta",
+		Summary:  "View incident details",
+		Usage:    "loza incident <id> [flags]",
+		Flags: []string{
+			"--mode MODE       Reconstruction mode: fast or deep (default: fast)",
+			"--depth N         Dependency graph depth (default: 3)",
+			"--format FORMAT   Output format: json or text",
+		},
+		Handler: commands.IncidentCommand,
+	},
+	{
+		Name:     "graph",
+		Category: categoryControlPlane,
+		Maturity: "experimental",
+		Summary:  "Service/incident dependency graphs",
+		Usage:    "loza graph <service|incident> <name|id> [flags]",
+		Flags: []string{
+			"--depth N         Graph traversal depth (default: 3)",
+			"--format FORMAT   Output format: ascii or json (default: ascii)",
+		},
+		Handler: commands.GraphCommand,
+	},
+	{
+		Name:     "signatures",
+		Category: categoryControlPlane,
+		Maturity: "experimental",
+		Summary:  "Incident signature catalog",
+		Usage:    "loza signatures [flags]",
+		Flags: []string{
+			"--limit N   Maximum signatures to list (default: 20)",
+		},
+		Handler: commands.SignaturesCommand,
+	},
+
+	// Operations
+	{
+		Name:     "init",
+		Category: categoryOperations,
+		Maturity: "stable",
+		Summary:  "Initialize LOZA CLI config",
+		Usage:    "loza init [path] [flags]",
+		Flags: []string{
+			"--validation-mode MODE   Validation mode: off, warn, enforce, quarantine",
+			"--force                  Overwrite target file if it already exists",
+		},
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.InitCommand(cfg, args)
+		},
+	},
+	{
+		Name:     "dev",
+		Category: categoryOperations,
+		Maturity: "stable",
+		Summary:  "Start development server",
+		Usage:    "loza dev",
+		Notes:    "Starts the local collector in the foreground (and Cortex if cortex_repo_path is configured). Press Ctrl+C to stop.",
+		Handler:  commands.DevCommand,
+	},
+	{
+		Name:     "config",
+		Category: categoryOperations,
+		Maturity: "stable",
+		Summary:  "Configuration management",
+		Usage:    "loza config [flags] <print|validate>",
+		Subcommands: []SubcommandSpec{
+			{Name: "print", Summary: "Print effective collector configuration", Usage: "loza config print"},
+			{Name: "validate", Summary: "Validate collector configuration", Usage: "loza config validate"},
+		},
+		Flags: []string{
+			"--validation-mode MODE   Override validation mode: off, warn, enforce, quarantine",
+		},
+		Handler: commands.ConfigCommand,
+	},
+	{
+		Name:     "collector",
+		Category: categoryOperations,
+		Maturity: "stable",
+		Summary:  "Manage collector binary",
+		Usage:    "loza collector <run|version|config> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "run", Summary: "Run the collector server", Usage: "loza collector run [args...]"},
+			{Name: "version", Summary: "Print collector version", Usage: "loza collector version"},
+			{Name: "config", Summary: "Inspect collector config (print, validate)", Usage: "loza collector config <print|validate>"},
+		},
+		Handler: commands.CollectorCommand,
+	},
+	{
+		Name:     "worker",
+		Category: categoryOperations,
+		Maturity: "beta",
+		Summary:  "Manage worker binary",
+		Usage:    "loza worker <run|version> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "run", Summary: "Run the worker process", Usage: "loza worker run [args...]"},
+			{Name: "version", Summary: "Print worker version", Usage: "loza worker version"},
+		},
+		Handler: commands.WorkerCommand,
+	},
+	{
+		Name:     "keys",
+		Category: categoryOperations,
+		Maturity: "beta",
+		Summary:  "API key management",
+		Usage:    "loza keys <create|revoke|rotate> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "create", Summary: "Create a new API key", Usage: "loza keys create [json_payload]"},
+			{Name: "revoke", Summary: "Revoke an existing API key", Usage: "loza keys revoke <id>"},
+			{Name: "rotate", Summary: "Rotate an existing API key", Usage: "loza keys rotate <id>"},
+		},
+		Handler: commands.KeysCommand,
+	},
+	{
+		Name:     "bench",
+		Category: categoryOperations,
+		Maturity: "stable",
+		Summary:  "Load generation benchmark",
+		Usage:    "loza bench [flags]",
+		Flags: []string{
+			"--url URL          Collector URL (defaults to configured collector_url)",
+			"--rate N           Events per second (default: 100)",
+			"--duration DUR     Benchmark duration (default: 10s)",
+			"--size BYTES       Payload size in bytes (default: 1024)",
+			"--batch-size N     Events per batch (default: 10)",
+		},
+		Handler: commands.BenchCommand,
+	},
+	{
+		Name:     "deploy",
+		Category: categoryOperations,
+		Maturity: "beta",
+		Summary:  "Deployment asset management",
+		Usage:    "loza deploy [up|status|docker|compose|k8s|helm] [flags]",
+		Subcommands: []SubcommandSpec{
+			{Name: "up", Summary: "Start the local collector in the foreground (default)", Usage: "loza deploy [up]"},
+			{Name: "status", Summary: "Check collector health endpoint", Usage: "loza deploy status"},
+			{Name: "docker", Summary: "Copy Docker deployment assets", Usage: "loza deploy docker [--out DIR]"},
+			{Name: "compose", Summary: "Copy Docker Compose deployment assets", Usage: "loza deploy compose [--out DIR]"},
+			{Name: "k8s", Summary: "Copy Kubernetes manifest assets", Usage: "loza deploy k8s [--out DIR]"},
+			{Name: "helm", Summary: "Copy Helm chart assets", Usage: "loza deploy helm [--out DIR]"},
+		},
+		Notes: "Local deployment ('loza deploy' / 'loza deploy up') runs the collector in the foreground. Press Ctrl+C to stop.",
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.DeployCommand(cfg, args)
+		},
+	},
+	{
+		Name:     "dashboard",
+		Category: categoryOperations,
+		Maturity: "experimental",
+		Summary:  "Grafana dashboard management",
+		Usage:    "loza dashboard install",
+		Subcommands: []SubcommandSpec{
+			{Name: "install", Summary: "Install Grafana dashboard templates into .loza-dashboard", Usage: "loza dashboard install"},
+		},
+		Handler: func(_ context.Context, cfg config.Config, args []string) error {
+			return commands.DashboardCommand(cfg, args)
+		},
+	},
+	{
+		Name:     "doctor",
+		Category: categoryOperations,
+		Maturity: "experimental",
+		Summary:  "Read-only health checks on components",
+		Usage:    "loza doctor [flags]",
+		Flags: []string{
+			"--metrics        Check metrics endpoint (default: true)",
+			"--cortex         Run Cortex checks even when Cortex is not configured (default: false)",
+			"--probe-ingest   Send a synthetic event to POST /events to probe live ingest (default: false)",
+		},
+		Notes:   "Runs read-only collector checks (/health, /ready, /status, /validate, /query SELECT 1) by default. Cortex checks are skipped unless Cortex is configured or --cortex is passed.",
+		Handler: commands.DoctorCommand,
+	},
+	{
+		Name:     "debug",
+		Category: categoryOperations,
+		Maturity: "experimental",
+		Summary:  "Debug and diagnostics",
+		Usage:    "loza debug <event|pipeline|cortex> [args...]",
+		Subcommands: []SubcommandSpec{
+			{Name: "event", Summary: "Inspect a single event by ID", Usage: "loza debug event <event_id>"},
+			{Name: "pipeline", Summary: "Show collector pipeline status and sinks", Usage: "loza debug pipeline"},
+			{Name: "cortex", Summary: "Show Cortex health and key metrics", Usage: "loza debug cortex"},
+		},
+		Handler: commands.DebugCommand,
+	},
+}
+
+var CommandMaturity = buildCommandMaturity()
+
+func buildCommandMaturity() map[string]string {
+	m := make(map[string]string, len(commandRegistry))
+	for _, cmd := range commandRegistry {
+		if cmd.Hidden {
+			continue
+		}
+		m[cmd.Name] = cmd.Maturity
+	}
+	return m
+}
+
+func lookupCommand(name string) *CommandSpec {
+	for i := range commandRegistry {
+		if commandRegistry[i].Name == name {
+			return &commandRegistry[i]
+		}
+	}
+	return nil
+}
+
+func isHelpFlag(arg string) bool {
+	return arg == "--help" || arg == "-h" || arg == "-help"
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if isHelpFlag(arg) {
+			return true
+		}
+	}
+	return false
 }
 
 // isGlobalOutputFormat reports whether value is one of the formats accepted by
@@ -201,20 +629,40 @@ func Run(args []string) error {
 
 	switch args[0] {
 	case "version", "-v", "--version":
+		if hasHelpFlag(args[1:]) {
+			printMetaHelp("version")
+			return nil
+		}
 		fmt.Println("loza version", version.Version)
 		return nil
-	case "help", "--help", "-h":
+	case "--help", "-h", "-help":
 		printHelp()
 		return nil
+	case "help":
+		return handleHelpCommand(args[1:])
 	case "maturity":
+		if hasHelpFlag(args[1:]) {
+			printMetaHelp("maturity")
+			return nil
+		}
 		printMaturity()
 		return nil
-	case "init":
-		cfg, err := config.Load()
-		if err != nil {
-			return fmt.Errorf("load cli config: %w", err)
+	}
+
+	cmd := lookupCommand(args[0])
+	if cmd == nil {
+		return fmt.Errorf("unknown command: %s\nRun 'loza help' for available commands", args[0])
+	}
+
+	// Intercept --help / -h before loading config or invoking handlers so help
+	// never fails on missing config, makes no HTTP calls, and starts no processes.
+	if hasHelpFlag(args[1:]) {
+		subName := ""
+		if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+			subName = args[1]
 		}
-		return commands.InitCommand(cfg, args[1:])
+		printCommandHelp(cmd, subName)
+		return nil
 	}
 
 	cfg, err := config.Load()
@@ -240,107 +688,124 @@ func Run(args []string) error {
 	}
 	client.SetAllowedOrigins(origins...)
 
+	if err := cmd.Handler(ctx, cfg, args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func handleHelpCommand(args []string) error {
+	if len(args) == 0 || isHelpFlag(args[0]) {
+		printHelp()
+		return nil
+	}
 	switch args[0] {
-	case "cortex":
-		return commands.CortexCommand(ctx, cfg, args[1:])
-	case "dev":
-		return commands.DevCommand(ctx, cfg, args[1:])
-	case "config":
-		return commands.ConfigCommand(ctx, cfg, args[1:])
-	case "schema":
-		return commands.SchemaCommand(cfg, args[1:])
-	case "collector":
-		return commands.CollectorCommand(ctx, cfg, args[1:])
-	case "worker":
-		return commands.WorkerCommand(ctx, cfg, args[1:])
-	case "emit":
-		return commands.EmitCommand(cfg, args[1:])
-	case "query":
-		return commands.QueryCommand(ctx, cfg, args[1:])
-	case "tail":
-		return commands.TailCommand(ctx, cfg, args[1:])
-	case "watch":
-		return commands.WatchCommand(ctx, cfg, args[1:])
-	case "status":
-		return commands.StatusCommand(ctx, cfg, args[1:])
-	case "sinks":
-		return commands.SinksCommand(ctx, cfg, args[1:])
-	case "dlq":
-		return commands.DLQCommand(ctx, cfg, args[1:])
-	case "export":
-		return commands.ExportCommand(cfg, args[1:])
-	case "replay":
-		return commands.ReplayCommand(cfg, args[1:])
-	case "delete":
-		return commands.DeleteCommand(ctx, cfg, args[1:])
-	case "audit":
-		return commands.AuditCommand(ctx, cfg, args[1:])
-	case "doctor":
-		return commands.DoctorCommand(ctx, cfg, args[1:])
-	case "bench":
-		return commands.BenchCommand(ctx, cfg, args[1:])
-	case "deploy":
-		return commands.DeployCommand(cfg, args[1:])
-	case "dashboard":
-		return commands.DashboardCommand(cfg, args[1:])
-	case "incident":
-		return commands.IncidentCommand(ctx, cfg, args[1:])
-	case "graph":
-		return commands.GraphCommand(ctx, cfg, args[1:])
-	case "signatures":
-		return commands.SignaturesCommand(ctx, cfg, args[1:])
-	case "quarantine":
-		return commands.QuarantineCommand(ctx, cfg, args[1:])
-	case "keys":
-		return commands.KeysCommand(ctx, cfg, args[1:])
-	case "debug":
-		return commands.DebugCommand(ctx, cfg, args[1:])
-	default:
+	case "help", "version", "maturity":
+		printMetaHelp(args[0])
+		return nil
+	}
+	cmd := lookupCommand(args[0])
+	if cmd == nil {
 		return fmt.Errorf("unknown command: %s\nRun 'loza help' for available commands", args[0])
 	}
+	subName := ""
+	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
+		subName = args[1]
+	}
+	printCommandHelp(cmd, subName)
+	return nil
+}
+
+func printMetaHelp(name string) {
+	switch name {
+	case "version":
+		output.PrintSection("loza version")
+		fmt.Println("Print the LOZA CLI version.")
+		fmt.Println("\nUsage:")
+		fmt.Println("  loza version")
+	case "maturity":
+		output.PrintSection("loza maturity")
+		fmt.Println("Print the maturity level of each LOZA CLI command.")
+		fmt.Println("\nUsage:")
+		fmt.Println("  loza maturity")
+	default:
+		printHelp()
+	}
+}
+
+func printCommandHelp(cmd *CommandSpec, subName string) {
+	if subName != "" {
+		for _, sub := range cmd.Subcommands {
+			if sub.Name == subName {
+				output.PrintSection(fmt.Sprintf("loza %s %s", cmd.Name, sub.Name))
+				fmt.Println(sub.Summary)
+				fmt.Println("\nUsage:")
+				fmt.Printf("  %s\n", sub.Usage)
+				if len(cmd.Flags) > 0 {
+					fmt.Println("\nFlags:")
+					for _, f := range cmd.Flags {
+						fmt.Printf("  %s\n", f)
+					}
+				}
+				if cmd.Notes != "" {
+					fmt.Printf("\nNotes:\n  %s\n", cmd.Notes)
+				}
+				return
+			}
+		}
+	}
+
+	output.PrintSection("loza " + cmd.Name)
+	fmt.Println(cmd.Summary)
+	fmt.Println("\nUsage:")
+	fmt.Printf("  %s\n", cmd.Usage)
+	if len(cmd.Subcommands) > 0 {
+		fmt.Println("\nSubcommands:")
+		for _, sub := range cmd.Subcommands {
+			fmt.Printf("  %-14s %s\n", sub.Name, sub.Summary)
+		}
+	}
+	if len(cmd.Flags) > 0 {
+		fmt.Println("\nFlags:")
+		for _, f := range cmd.Flags {
+			fmt.Printf("  %s\n", f)
+		}
+	}
+	if cmd.Notes != "" {
+		fmt.Printf("\nNotes:\n  %s\n", cmd.Notes)
+	}
+	fmt.Println("\nGlobal Flags:")
+	fmt.Println("  --verbose         Show detailed output")
+	fmt.Println("  --output FORMAT   Output format: json, table, text, yaml, csv")
 }
 
 func printHelp() {
 	output.PrintSection("LOZA CLI v" + version.Version)
-	fmt.Println("\nData Plane (collector):")
-	fmt.Println("  emit         Emit events to collector")
-	fmt.Println("  query        Query events via SQL")
-	fmt.Println("  tail         Stream events from collector")
-	fmt.Println("  watch        Live event viewer with filters")
-	fmt.Println("  status       Show collector status")
-	fmt.Println("  sinks        Inspect sink health")
-	fmt.Println("  dlq          Dead letter queue management")
-	fmt.Println("  export       Export events to file")
-	fmt.Println("  replay       Replay events from file")
-	fmt.Println("  delete       GDPR event deletion")
-	fmt.Println("  audit        PII audit scanning")
-	fmt.Println("  schema       Schema validation and governance")
-	fmt.Println("\nControl Plane (cortex):")
-	fmt.Println("  cortex       Cortex operational memory commands")
-	fmt.Println("  incident     View incident details")
-	fmt.Println("  graph        Service/incident dependency graphs")
-	fmt.Println("  signatures   Incident signature catalog")
-	fmt.Println("\nOperations:")
-	fmt.Println("  dev          Start development server")
-	fmt.Println("  config       Configuration management")
-	fmt.Println("  collector    Manage collector binary")
-	fmt.Println("  worker       Manage worker binary")
-	fmt.Println("  quarantine   Manage quarantined events")
-	fmt.Println("  keys         API key management")
-	fmt.Println("  bench        Load generation benchmark")
-	fmt.Println("  deploy       Deployment asset management")
-	fmt.Println("  dashboard    Grafana dashboard management")
-	fmt.Println("  doctor       Health checks on all components")
-	fmt.Println("  debug        Debug and diagnostics")
+	for _, category := range categoryOrder {
+		fmt.Printf("\n%s:\n", category)
+		for _, cmd := range commandRegistry {
+			if cmd.Hidden || cmd.Category != category {
+				continue
+			}
+			fmt.Printf("  %-12s %s\n", cmd.Name, cmd.Summary)
+		}
+	}
 	fmt.Println("\nGlobal Flags:")
 	fmt.Println("  --verbose         Show detailed output")
 	fmt.Println("  --output FORMAT   Output format: json, table, text")
-	fmt.Println("\nUse 'loza <command> --help' for details")
+	fmt.Println("\nUse 'loza <command> --help' or 'loza help <command>' for details")
 }
 
 func printMaturity() {
 	output.PrintSection("LOZA CLI Command Maturity")
-	for cmd, stability := range CommandMaturity {
+	for _, cmd := range commandRegistry {
+		if cmd.Hidden {
+			continue
+		}
+		stability := cmd.Maturity
 		label := stability
 		switch stability {
 		case "stable":
@@ -350,7 +815,7 @@ func printMaturity() {
 		case "experimental":
 			label = output.Error(stability)
 		}
-		fmt.Printf("  %-12s [%s]\n", cmd, label)
+		fmt.Printf("  %-12s [%s]\n", cmd.Name, label)
 	}
 	fmt.Println("\nMaturity Levels:")
 	fmt.Printf("  %-12s %s\n", "stable", "Production-ready, covered by release tests")

@@ -21,8 +21,6 @@ func DeployCommand(cfg config.Config, args []string) error {
 	case "up":
 		fmt.Println("Starting collector...")
 		return client.RunCollectorCommand(context.Background(), cfg.CollectorRepoPath, []string{"run"})
-	case "down":
-		return fmt.Errorf("deploy down is not implemented; stop the local collector process directly")
 	case "status":
 		fmt.Println("Checking collector health...")
 		return client.CheckHealth(cfg.CollectorURL)

@@ -161,8 +161,13 @@ func TestWatchAndTailCommandsUseSharedFormatter(t *testing.T) {
 
 	cfg := config.Config{CollectorURL: srv.URL}
 	args := []string{"--service", "payment-service", "--kind", "http_request", "--level", "error"}
+	var watchStderr string
 	watchOut, err := captureStdout(t, func() error {
-		return WatchCommand(context.Background(), cfg, args)
+		var stderrErr error
+		watchStderr, stderrErr = captureStderr(t, func() error {
+			return WatchCommand(context.Background(), cfg, args)
+		})
+		return stderrErr
 	})
 	if err != nil {
 		t.Fatalf("WatchCommand: %v", err)
@@ -174,10 +179,13 @@ func TestWatchAndTailCommandsUseSharedFormatter(t *testing.T) {
 		t.Fatalf("TailCommand: %v", err)
 	}
 
-	wantBase := "2026-01-02T03:04:05Z error payment-service payment.failed"
-	if !strings.HasSuffix(watchOut, wantBase+"\n") {
-		t.Fatalf("watch output = %q, want suffix %q", watchOut, wantBase+"\n")
+	if !strings.Contains(watchStderr, "deprecated") || !strings.Contains(watchStderr, "loza tail") {
+		t.Fatalf("watch stderr = %q, want deprecation notice pointing to loza tail", watchStderr)
 	}
+	if watchOut != tailOut {
+		t.Fatalf("watch output = %q, want identical output to tail %q", watchOut, tailOut)
+	}
+	wantBase := "2026-01-02T03:04:05Z error payment-service payment.failed"
 	if !strings.Contains(tailOut, wantBase+" ") || !strings.Contains(tailOut, "release=v1.2.3") {
 		t.Fatalf("tail output = %q, want shared columns plus extra fields", tailOut)
 	}
