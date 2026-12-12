@@ -217,4 +217,52 @@ describe('config conformance fixtures', () => {
       });
     }
   });
+
+  it('merges nested codeConfig async, security, collectorUrl, and LOZA_* env var overrides', () => {
+    withIsolatedEnv(() => {
+      process.env.LOZA_SERVICE_VERSION = '2.3.4';
+      process.env.LOZA_ENV = 'staging';
+      process.env.LOZA_RELEASE = 'rel-42';
+      process.env.LOZA_NAMESPACE = 'payments';
+      process.env.LOZA_COLLECTOR_ENDPOINT = 'https://endpoint.example.com';
+      process.env.LOZA_COLLECTOR_API_KEY = 'secret-fallback-key';
+      process.env.LOZA_LEVEL = 'debug';
+      process.env.LOZA_TIMEOUT = '7500';
+
+      const cfg = fromEnv({
+        service: 'code-svc',
+        collectorUrl: '',
+        version: undefined,
+        async: { enabled: true, queueSize: 1024, overflowPolicy: 'drop-oldest', workers: 2, maxBatchBytes: 65536, flushIntervalMs: 50 },
+        security: { redactByDefault: false, allowPII: true, maxFieldBytes: 2048, maxEventBytes: 131072, maxAttrCount: 256, dropOversizedEvents: false },
+      });
+
+      assert.equal(cfg.service, 'code-svc');
+      assert.equal(cfg.version, '2.3.4');
+      assert.equal(cfg.environment, 'staging');
+      assert.equal(cfg.release, 'rel-42');
+      assert.equal(cfg.namespace, 'payments');
+      assert.equal(cfg.collectorUrl, 'https://endpoint.example.com');
+      assert.equal(cfg.apiKey, 'secret-fallback-key');
+      assert.equal(cfg.level, 'debug');
+      assert.equal(cfg.timeoutMs, 7500);
+      assert.equal(cfg.async.enabled, true);
+      assert.equal(cfg.async.queueSize, 1024);
+      assert.equal(cfg.security.redactByDefault, false);
+      assert.equal(cfg.security.allowPII, true);
+    });
+
+    withIsolatedEnv(() => {
+      process.env.LOZA_VERSION = '1.0.1';
+      process.env.LOZA_TIMEOUT = 'not-a-number';
+      const cfg = fromEnv({
+        collectorUrl: 'loza://collector.example.com/my-app?env=prod&service=dsn-code-svc',
+      });
+      assert.equal(cfg.collectorUrl, 'https://collector.example.com:443');
+      assert.equal(cfg.service, 'dsn-code-svc');
+      assert.equal(cfg.environment, 'prod');
+      assert.equal(cfg.version, '1.0.1');
+      assert.equal(cfg.timeoutMs, 5000);
+    });
+  });
 });
