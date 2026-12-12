@@ -280,7 +280,7 @@ class CollectorClient:
             service: Filter events by service name.
             kind: Filter events by kind (event, log, http, etc.).
         """
-        url = self.endpoint.rstrip("/") + "/tail"
+        url = f"{self._base_url()}/tail"
         params = []
         if service:
             params.append(("service", service))

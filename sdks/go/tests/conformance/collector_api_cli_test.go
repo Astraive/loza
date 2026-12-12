@@ -26,17 +26,25 @@ func TestCollectorAndCortexClientFamilies(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"events":[]}`))
 		case "/tail":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"events":[]}`))
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"events":[]}`))
+			} else {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
 		case "/events":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"deleted":0}`))
 		case "/replay":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"replayed":0}`))
-		case "/dlq/list":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"entries":[]}`))
+		case "/dlq":
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"entries":[]}`))
+			} else {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
 		case "/dlq/item":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"entry":null}`))
