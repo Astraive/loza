@@ -79,7 +79,7 @@ var printableAllowlist = map[string]struct{}{
 	"RateLimitConfig.Enabled": {}, "RateLimitConfig.RPS": {}, "RateLimitConfig.Burst": {},
 	"RoutesConfig.Ingest": {}, "RoutesConfig.Health": {}, "RoutesConfig.Ready": {},
 	"RoutesConfig.Metrics":  {},
-	"StorageConfig.Primary": {}, "StorageConfig.Connection": {},
+	"StorageConfig.Primary": {}, "StorageConfig.Connection": {}, "StorageConfig.AllowEphemeralKey": {},
 
 	// Database connections (UsernameEnv / PasswordEnv are secrets).
 	"DatabaseConfig.Connections":    {},

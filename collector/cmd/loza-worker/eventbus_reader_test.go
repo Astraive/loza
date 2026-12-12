@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -508,5 +510,173 @@ func TestMemoryBusReaderCloseUnblocksFullBuffer(t *testing.T) {
 	case <-bus.finished:
 	case <-time.After(time.Second):
 		t.Fatal("reader Close did not unblock the memory-bus handler")
+	}
+}
+
+type flakySubscribeBus struct {
+	mu           sync.Mutex
+	attempts     int
+	failAttempts int
+	failErr      error
+	handler      eventbus.Handler
+}
+
+func (b *flakySubscribeBus) Publish(context.Context, string, []eventbus.Envelope) error { return nil }
+
+func (b *flakySubscribeBus) Subscribe(_ context.Context, _ string, _ string, h eventbus.Handler) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.attempts++
+	if b.attempts <= b.failAttempts {
+		return b.failErr
+	}
+	b.handler = h
+	return nil
+}
+
+func (b *flakySubscribeBus) Close(context.Context) error { return nil }
+
+func (b *flakySubscribeBus) Health(context.Context) eventbus.Health { return eventbus.Health{OK: true} }
+
+func TestEventbusReaderRetriesAfterSubscribeFailure(t *testing.T) {
+	subErr := errors.New("redis temporarily unreachable")
+	bus := &flakySubscribeBus{
+		failAttempts: 1,
+		failErr:      subErr,
+	}
+	r := newEventbusQueueReader(bus, "topic", "group")
+	defer func() {
+		if err := r.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+
+	if _, err := r.Poll(context.Background(), 10*time.Millisecond); !errors.Is(err, subErr) {
+		t.Fatalf("first Poll error = %v, want %v", err, subErr)
+	}
+
+	if _, err := r.Poll(context.Background(), 10*time.Millisecond); err != nil {
+		t.Fatalf("second Poll after transient subscribe failure: %v", err)
+	}
+
+	bus.mu.Lock()
+	attempts := bus.attempts
+	handler := bus.handler
+	bus.mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("subscribe attempts = %d, want 2", attempts)
+	}
+	if handler == nil {
+		t.Fatal("handler was not registered on retry")
+	}
+}
+
+type blockingSubscribeBus struct {
+	entered  chan struct{}
+	release  chan struct{}
+	mu       sync.Mutex
+	subCtx   context.Context
+	closeErr error
+}
+
+func (b *blockingSubscribeBus) Publish(context.Context, string, []eventbus.Envelope) error {
+	return nil
+}
+
+func (b *blockingSubscribeBus) Subscribe(ctx context.Context, _ string, _ string, _ eventbus.Handler) error {
+	b.mu.Lock()
+	b.subCtx = ctx
+	b.mu.Unlock()
+	close(b.entered)
+	<-b.release
+	return nil
+}
+
+func (b *blockingSubscribeBus) Close(context.Context) error { return b.closeErr }
+
+func (b *blockingSubscribeBus) Health(context.Context) eventbus.Health {
+	return eventbus.Health{OK: true}
+}
+
+func TestEventbusReaderCloseDuringSubscribeCancelsContext(t *testing.T) {
+	bus := &blockingSubscribeBus{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	r := newEventbusQueueReader(bus, "topic", "group")
+
+	pollErr := make(chan error, 1)
+	go func() {
+		_, err := r.Poll(context.Background(), time.Second)
+		pollErr <- err
+	}()
+
+	select {
+	case <-bus.entered:
+	case <-time.After(time.Second):
+		t.Fatal("Poll did not enter Subscribe")
+	}
+
+	if err := r.Close(); err != nil {
+		t.Fatalf("close reader during Subscribe: %v", err)
+	}
+	close(bus.release)
+
+	select {
+	case err := <-pollErr:
+		if err == nil {
+			t.Fatal("Poll error = nil, want closed error")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Poll did not return after Subscribe released")
+	}
+
+	bus.mu.Lock()
+	subCtx := bus.subCtx
+	bus.mu.Unlock()
+	if !errors.Is(subCtx.Err(), context.Canceled) {
+		t.Fatalf("subCtx.Err() = %v, want context.Canceled", subCtx.Err())
+	}
+}
+
+func TestEventbusReaderConcurrentPollAndClose(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		bus, err := memory.New(context.Background(), eventbus.Config{})
+		if err != nil {
+			t.Fatalf("new memory bus: %v", err)
+		}
+		r := newEventbusQueueReader(bus, "events", "worker")
+
+		var wg sync.WaitGroup
+		var closeErr atomic.Pointer[error]
+		start := make(chan struct{})
+
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = r.Poll(context.Background(), 5*time.Millisecond)
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := r.Close(); err != nil {
+				closeErr.Store(&err)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if errPtr := closeErr.Load(); errPtr != nil {
+			t.Fatalf("iteration %d: close reader: %v", i, *errPtr)
+		}
+		if _, err := r.Poll(context.Background(), time.Millisecond); err == nil {
+			t.Fatalf("iteration %d: Poll after Close returned nil error, want closed error", i)
+		}
 	}
 }
