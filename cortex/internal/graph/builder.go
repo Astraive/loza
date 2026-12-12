@@ -208,7 +208,7 @@ func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts mo
 	var queue []string
 	queue = append(queue, startNodeID)
 
-	var allNodes []*models.Node
+	allNodes := make([]*models.Node, 0)
 	// Candidate edges are collected during traversal and filtered against the
 	// final node set below, so an edge is never returned unless both of its
 	// endpoints are part of the view.
@@ -281,7 +281,7 @@ func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts mo
 	for _, node := range allNodes {
 		nodeIDs[node.ID] = struct{}{}
 	}
-	var allEdges []*models.Edge
+	allEdges := make([]*models.Edge, 0)
 	for _, edge := range candidateEdges {
 		if _, ok := nodeIDs[edge.FromNodeID]; !ok {
 			continue

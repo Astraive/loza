@@ -52,10 +52,9 @@ func TestConcurrentIngestPersistsAllEvents(t *testing.T) {
 	}
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Inf, 0),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
