@@ -1,7 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { lozaMiddleware } from '../src/middleware/express.ts';
 import { lozaFastifyPlugin } from '../src/middleware/fastify.ts';
 import { lozaNextMiddleware } from '../src/middleware/next.ts';
@@ -17,6 +17,7 @@ import {
   formatTraceParent,
   extractTraceContext,
   injectTraceContext,
+  getHeaderValue,
   isValidTraceId,
   isValidSpanId,
 } from '../src/core/trace-context.ts';
@@ -26,6 +27,7 @@ import {
   spanIdFromContext,
   parentIdFromContext,
   traceStateFromContext,
+  traceFlagsFromContext,
 } from '../src/core/context.ts';
 
 const VALID_TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
@@ -151,7 +153,7 @@ const ALL_MIDDLEWARES: MiddlewareRunner[] = [
 
 describe('W3C Trace Context parser and helpers', () => {
   it('uses zero Node-only modules in trace-context.ts for Edge compatibility', () => {
-    const src = readFileSync(resolve(import.meta.dir, '../src/core/trace-context.ts'), 'utf8');
+    const src = readFileSync(fileURLToPath(new URL('../src/core/trace-context.ts', import.meta.url)), 'utf8');
     assert.ok(!src.includes('node:'), 'trace-context.ts must not import any node:* modules');
     assert.ok(!/\brequire\(/.test(src), 'trace-context.ts must not call require()');
   });
@@ -246,6 +248,54 @@ describe('W3C Trace Context parser and helpers', () => {
     assert.equal(outHeaders.get('tracestate'), VALID_TRACESTATE);
   });
 
+  it('handles edge cases for parseTraceParent, formatTraceParent, getHeaderValue, injectTraceContext, and empty context', () => {
+    // Non-string / empty segment traceparent inputs
+    assert.equal(parseTraceParent(null), null);
+    assert.equal(parseTraceParent(undefined), null);
+    assert.equal(parseTraceParent(`00--${VALID_PARENT_ID}-01`), null);
+
+    // formatTraceParent edge cases
+    assert.equal(formatTraceParent('not-hex', VALID_PARENT_ID), '');
+    assert.equal(formatTraceParent(VALID_TRACE_ID, 'not-hex'), '');
+    assert.equal(formatTraceParent(VALID_TRACE_ID, VALID_PARENT_ID, 'invalid'), `00-${VALID_TRACE_ID}-${VALID_PARENT_ID}-01`);
+
+    // getHeaderValue edge cases: nullish, primitive, throwing getter/Headers, arrays, non-string values
+    assert.equal(getHeaderValue(null, 'traceparent'), '');
+    assert.equal(getHeaderValue(42, 'traceparent'), '');
+    assert.equal(getHeaderValue(() => { throw new Error('boom'); }, 'traceparent'), '');
+    assert.equal(getHeaderValue({ get: () => { throw new Error('boom'); } }, 'traceparent'), '');
+    assert.equal(getHeaderValue({ 'x-test': [] }, 'x-test'), '');
+    assert.equal(getHeaderValue({ 'x-test': [123, '  '] }, 'x-test'), '');
+    assert.equal(getHeaderValue({ 'x-test': ['first', 'second'] }, 'x-test', false), 'first');
+    assert.equal(getHeaderValue({ 'x-test': { nested: true } }, 'x-test'), '');
+
+    // injectTraceContext edge cases: null source, non-W3C traceId, omitted traceFlags/traceState
+    const untouched = injectTraceContext({ existing: '1' } as Record<string, string>, null);
+    assert.deepEqual(untouched, { existing: '1' });
+
+    const nonW3C = injectTraceContext({} as Record<string, string>, {
+      traceId: 'legacy-non-hex',
+      spanId: VALID_PARENT_ID,
+    });
+    assert.equal(nonW3C['x-trace-id'], 'legacy-non-hex');
+    assert.equal(nonW3C['traceparent'], undefined);
+
+    const noState = injectTraceContext({} as Record<string, string>, {
+      traceId: VALID_TRACE_ID,
+      spanId: VALID_PARENT_ID,
+    });
+    assert.equal(noState['traceparent'], `00-${VALID_TRACE_ID}-${VALID_PARENT_ID}-01`);
+    assert.equal(noState['tracestate'], undefined);
+
+    // Context getters outside any active event context
+    assert.equal(traceIdFromContext(), '');
+    assert.equal(spanIdFromContext(), '');
+    assert.equal(parentIdFromContext(), '');
+    assert.equal(traceStateFromContext(), '');
+    assert.equal(traceFlagsFromContext(), '');
+    assert.deepEqual(injectTraceHeaders({}), {});
+  });
+
   it('fromRequest parses W3C traceparent and tracestate and falls back on invalid headers', () => {
     const sink = new MemorySink();
     const logger = new Logger({ service: 'svc', sink });
@@ -337,6 +387,7 @@ describe('JS HTTP middlewares logger binding and W3C Trace Context', () => {
       let ctxSpanId = '';
       let ctxParentId = '';
       let ctxTraceState = '';
+      let ctxTraceFlags = '';
 
       await spec.invoke(
         mw,
@@ -351,6 +402,7 @@ describe('JS HTTP middlewares logger binding and W3C Trace Context', () => {
             ctxSpanId = spanIdFromContext();
             ctxParentId = parentIdFromContext();
             ctxTraceState = traceStateFromContext();
+            ctxTraceFlags = traceFlagsFromContext();
             outboundHeaders = injectTraceHeaders({});
           }
         },
@@ -369,6 +421,7 @@ describe('JS HTTP middlewares logger binding and W3C Trace Context', () => {
         assert.equal(ctxParentId, VALID_PARENT_ID);
         assert.equal(ctxSpanId, payload.span_id);
         assert.equal(ctxTraceState, VALID_TRACESTATE);
+        assert.equal(ctxTraceFlags, '01');
         assert.equal(outboundHeaders['traceparent'], `00-${VALID_TRACE_ID}-${payload.span_id}-01`);
         assert.equal(outboundHeaders['tracestate'], VALID_TRACESTATE);
       }
