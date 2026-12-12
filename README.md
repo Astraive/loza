@@ -92,18 +92,19 @@ go get github.com/astraive/loza/sdks/go
 
 ```txt
 .
-├── collector/   # Ingest runtime, query surface, durability layer, and sink fanout
-├── cortex/      # Incident intelligence, graph reconstruction, and analysis
+├── collector/          # Ingest runtime, query surface, durability layer, and sink fanout
+│   └── deploy/         # Collector Docker, Compose, Kubernetes, and Helm deployment assets
+├── cortex/             # Incident intelligence, graph reconstruction, and analysis
 ├── sdks/
-│   ├── go/      # Reference SDK for emitting canonical events
-│   ├── py/      # Lightweight Python SDK using HTTPBatchSink
-│   ├── rs/      # Lightweight Rust SDK using HttpBatch
-│   └── js/      # Lightweight JavaScript/TypeScript SDK using HTTPBatchSink
-├── cli/         # Local operator CLI
-│   └── install/ # CLI-only install scripts
-├── spec/        # Shared wire and schema contract
-├── docs/        # Architecture, configuration, deployment, and security docs
-└── deploy/      # Docker, Kubernetes, and Helm deployment assets
+│   ├── go/             # Reference SDK for emitting canonical events
+│   ├── py/             # Lightweight Python SDK using HTTPBatchSink
+│   ├── rs/             # Lightweight Rust SDK using HttpBatch
+│   └── js/             # Lightweight JavaScript/TypeScript SDK using HTTPBatchSink
+├── cli/                # Local operator CLI
+│   └── install/        # CLI-only install scripts
+├── spec/               # Shared wire and schema contract
+│   └── charts/loza/    # Canonical Helm chart for schema-service and stager
+└── docs/               # Architecture, configuration, deployment, and security docs
 ```
 
 For the current release contract, treat [`spec/docs/MVP_CUT.md`](spec/docs/MVP_CUT.md) plus the package READMEs as authoritative.
@@ -399,18 +400,19 @@ docker run --rm \
 
 ```bash
 cd collector/deploy
-docker compose up -d
+GF_ADMIN_PASSWORD=change-me docker compose up -d
 ```
 
-Typical local services:
+Services started by `collector/deploy/docker-compose.yml`:
 
 | Service    |   Port | Purpose                                    |
 | ---------- | -----: | ------------------------------------------ |
 | Collector  | `9308` | Ingest, query, tail, DLQ, replay, deletion |
-| Cortex     | `9312` | Incident intelligence and graph analysis   |
-| Prometheus | `9090` | Metrics                                    |
+| Prometheus | `9091` | Metrics                                    |
 | Loki       | `3100` | Logs                                       |
 | Grafana    | `3000` | Dashboards                                 |
+
+Cortex (`9312`) is not part of the collector Compose stack; run it separately using the `docker run` command in [Cortex](#cortex) above.
 
 ## Deployment Flow
 
