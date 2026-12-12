@@ -247,18 +247,53 @@ jobs:
         run: |
           set -euo pipefail
           BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection"
+          BIN_DIR="/tmp/bench-bins"
+          rm -rf "$BIN_DIR" /tmp/bench-head.txt /tmp/bench-base.txt
+          mkdir -p "$BIN_DIR/head" "$BIN_DIR/base"
 
-          echo "=== Running head benchmarks (${HEAD_SHA}) ==="
-          (cd collector && go test -run='^$' -bench=. -benchmem -count=5 -benchtime=100ms $BENCH_PKGS | tee /tmp/bench-head.txt)
+          echo "=== Compiling head benchmark binaries (${HEAD_SHA}) ==="
+          for pkg in $BENCH_PKGS; do
+            name="${pkg#./}"
+            bin_name="${name//\//_}.test"
+            (cd collector && go test -c -o "$BIN_DIR/head/$bin_name" "$pkg")
+          done
 
           echo "=== Checking out base commit (${BASE_SHA}) ==="
           git checkout --detach "$BASE_SHA"
 
-          echo "=== Running base benchmarks (${BASE_SHA}) ==="
-          (cd collector && go test -run='^$' -bench=. -benchmem -count=5 -benchtime=100ms $BENCH_PKGS || echo "WARN: base benchmark run exited nonzero; comparing available results") | tee /tmp/bench-base.txt
+          echo "=== Compiling base benchmark binaries (${BASE_SHA}) ==="
+          for pkg in $BENCH_PKGS; do
+            name="${pkg#./}"
+            bin_name="${name//\//_}.test"
+            (cd collector && go test -c -o "$BIN_DIR/base/$bin_name" "$pkg") || echo "WARN: base package $pkg did not compile; skipping"
+          done
 
           echo "=== Restoring head commit (${HEAD_SHA}) ==="
           git checkout --detach "$HEAD_SHA"
+
+          echo "=== Running 6 interleaved base vs head benchmark rounds ==="
+          for round in 1 2 3 4 5 6; do
+            echo "--- Round ${round}/6 ---"
+            for pkg in $BENCH_PKGS; do
+              name="${pkg#./}"
+              bin_name="${name//\//_}.test"
+              import_path="github.com/astraive/loza/collector/${name}"
+
+              if [ -x "$BIN_DIR/head/$bin_name" ]; then
+                {
+                  echo "pkg: ${import_path}"
+                  (cd "collector/${name}" && "$BIN_DIR/head/$bin_name" -test.run='^$' -test.bench=. -test.benchmem -test.count=1 -test.benchtime=100ms)
+                } >> /tmp/bench-head.txt
+              fi
+
+              if [ -x "$BIN_DIR/base/$bin_name" ]; then
+                {
+                  echo "pkg: ${import_path}"
+                  (cd "collector/${name}" && "$BIN_DIR/base/$bin_name" -test.run='^$' -test.bench=. -test.benchmem -test.count=1 -test.benchtime=100ms) || true
+                } >> /tmp/bench-base.txt
+              fi
+            done
+          done
 
       - name: Compare with benchstat and publish summary
         run: |

@@ -33,7 +33,7 @@
       "max_ns_per_op": 50000,
       "max_allocs_per_op": 50
     },
-    "BenchmarkIngestParseSingleSmall": {
+    "BenchmarkIngestParseEventsSingleSmall": {
       "max_ns_per_op": 500000,
       "max_allocs_per_op": 250
     },

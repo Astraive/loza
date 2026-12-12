@@ -90,8 +90,8 @@ func newIngestRequest(body []byte, contentType, contentEncoding string) *http.Re
 	return req
 }
 
-// BenchmarkIngestParseJSON measures single-event JSON parsing through ingest.ParseEvents.
-func BenchmarkIngestParseJSON(b *testing.B) {
+// BenchmarkIngestParseEventsJSON measures single-event JSON parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEventsJSON(b *testing.B) {
 	data := sampleEventJSON()
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
@@ -108,8 +108,8 @@ func BenchmarkIngestParseJSON(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseJSONArray measures batch JSON array parsing through ingest.ParseEvents.
-func BenchmarkIngestParseJSONArray(b *testing.B) {
+// BenchmarkIngestParseEventsJSONArray measures batch JSON array parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEventsJSONArray(b *testing.B) {
 	data := sampleEventBatchJSON(100)
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
@@ -126,8 +126,8 @@ func BenchmarkIngestParseJSONArray(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseEnvelope measures ingest envelope parsing through ingest.ParseEvents.
-func BenchmarkIngestParseEnvelope(b *testing.B) {
+// BenchmarkIngestParseEventsEnvelope measures ingest envelope parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEventsEnvelope(b *testing.B) {
 	data := sampleEnvelopeJSON(100)
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
@@ -144,8 +144,8 @@ func BenchmarkIngestParseEnvelope(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseNDJSON measures NDJSON (newline-delimited) parsing through ingest.ParseEvents.
-func BenchmarkIngestParseNDJSON(b *testing.B) {
+// BenchmarkIngestParseEventsNDJSON measures NDJSON (newline-delimited) parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEventsNDJSON(b *testing.B) {
 	ev := sampleEventJSON()
 	var buf bytes.Buffer
 	for i := 0; i < 100; i++ {
@@ -168,8 +168,8 @@ func BenchmarkIngestParseNDJSON(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseGzip measures gzip decompression + JSON parsing through ingest.ParseEvents.
-func BenchmarkIngestParseGzip(b *testing.B) {
+// BenchmarkIngestParseEventsGzip measures gzip decompression + JSON parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEventsGzip(b *testing.B) {
 	jsonData := sampleEventBatchJSON(100)
 
 	var gzipBuf bytes.Buffer
@@ -197,8 +197,8 @@ func BenchmarkIngestParseGzip(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseZstd measures zstd decompression + JSON parsing through ingest.ParseEvents.
-func BenchmarkIngestParseZstd(b *testing.B) {
+// BenchmarkIngestParseEventsZstd measures zstd decompression + JSON parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEventsZstd(b *testing.B) {
 	jsonData := sampleEventBatchJSON(100)
 
 	enc, err := zstd.NewWriter(nil)
@@ -225,8 +225,8 @@ func BenchmarkIngestParseZstd(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseSingleSmall measures parsing a minimal event through ingest.ParseEvents.
-func BenchmarkIngestParseSingleSmall(b *testing.B) {
+// BenchmarkIngestParseEventsSingleSmall measures parsing a minimal event through ingest.ParseEvents.
+func BenchmarkIngestParseEventsSingleSmall(b *testing.B) {
 	data := []byte(`{"event_name":"heartbeat","service":"test","timestamp":"2026-01-01T00:00:00Z"}`)
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
@@ -243,8 +243,8 @@ func BenchmarkIngestParseSingleSmall(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestParseLarge measures parsing a large event with many attributes through ingest.ParseEvents.
-func BenchmarkIngestParseLarge(b *testing.B) {
+// BenchmarkIngestParseEventsLarge measures parsing a large event with many attributes through ingest.ParseEvents.
+func BenchmarkIngestParseEventsLarge(b *testing.B) {
 	evt := sampleEvent()
 	for j := 0; j < 50; j++ {
 		evt[fmt.Sprintf("attr_%d", j)] = fmt.Sprintf("value_%d", j)
