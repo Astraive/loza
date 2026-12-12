@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/database"
 	publichttp "github.com/astraive/loza/collector/server/http"
+	"github.com/rs/zerolog/log"
 )
 
 type fakeDatabaseConnection struct {
@@ -279,6 +282,122 @@ func TestDatabaseConnectionTestGivesProbeFreshTimeoutBudget(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), `"healthy":true`) {
 		t.Fatalf("expected healthy response, got: %s", recorder.Body.String())
+	}
+}
+
+func TestDatabaseQueryCompileErrorMapping(t *testing.T) {
+	t.Run("diagnostics return 400", func(t *testing.T) {
+		connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "postgres"}}
+		compiler := &recordingLQLCompiler{
+			err: NewLQLCompileError(LQLDiagnostic{
+				Code:     "E_UNKNOWN_FIELD",
+				Severity: "error",
+				Message:  "unknown field foo",
+			}),
+		}
+		state := &collectorState{
+			cfg: collectorConfig{
+				authEnabled:         false,
+				databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
+			},
+			databaseConnections: map[string]database.Connection{"analytics": connection},
+			lqlCompiler:         compiler,
+		}
+
+		request := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/query", strings.NewReader(`{"connection":"analytics","query":"from events | where foo == 1","limit":10}`))
+		request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+		recorder := httptest.NewRecorder()
+
+		state.HandleDatabaseQuery(recorder, request)
+
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+		}
+		var payload struct {
+			Error       string          `json:"error"`
+			Diagnostics []LQLDiagnostic `json:"diagnostics"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode response JSON: %v (body=%s)", err, recorder.Body.String())
+		}
+		if payload.Error != "lql_compile_failed" {
+			t.Fatalf("error = %q, want lql_compile_failed", payload.Error)
+		}
+		if len(payload.Diagnostics) != 1 || payload.Diagnostics[0].Code != "E_UNKNOWN_FIELD" || payload.Diagnostics[0].Message != "unknown field foo" {
+			t.Fatalf("unexpected diagnostics: %+v", payload.Diagnostics)
+		}
+	})
+
+	outageCases := []struct {
+		name     string
+		compiler LQLCompiler
+		secret   string
+		wantLog  bool
+	}{
+		{
+			name:     "nil compiler returns 503",
+			compiler: nil,
+			wantLog:  false,
+		},
+		{
+			name:     "unavailable compile error returns 503",
+			compiler: &recordingLQLCompiler{err: NewLQLCompilerUnavailable(errors.New("compiler daemon crashed at /internal/lql-bin"))},
+			secret:   "/internal/lql-bin",
+			wantLog:  true,
+		},
+		{
+			name:     "non-LQLCompileError returns 503",
+			compiler: &recordingLQLCompiler{err: errors.New("unexpected broken pipe: secret-dbq-detail")},
+			secret:   "secret-dbq-detail",
+			wantLog:  true,
+		},
+	}
+
+	for _, tc := range outageCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			prevLogger := log.Logger
+			log.Logger = log.Output(&logBuf)
+			t.Cleanup(func() { log.Logger = prevLogger })
+
+			connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "postgres"}}
+			state := &collectorState{
+				cfg: collectorConfig{
+					authEnabled:         false,
+					databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
+				},
+				databaseConnections: map[string]database.Connection{"analytics": connection},
+				lqlCompiler:         tc.compiler,
+			}
+
+			request := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/query", strings.NewReader(`{"connection":"analytics","query":"from events","limit":10}`))
+			request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+			recorder := httptest.NewRecorder()
+
+			state.HandleDatabaseQuery(recorder, request)
+
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503; body=%s", recorder.Code, recorder.Body.String())
+			}
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode response JSON: %v (body=%s)", err, recorder.Body.String())
+			}
+			if payload.Error != "lql_compiler_unavailable" {
+				t.Fatalf("error = %q, want lql_compiler_unavailable", payload.Error)
+			}
+			if tc.secret != "" && strings.Contains(recorder.Body.String(), tc.secret) {
+				t.Fatalf("response body leaked internal error text: %s", recorder.Body.String())
+			}
+			if tc.wantLog {
+				logged := logBuf.String()
+				if !strings.Contains(logged, `"request_id":"dbq_`) || !strings.Contains(logged, "lql compiler unavailable") {
+					t.Fatalf("expected outage log with request_id, got: %s", logged)
+				}
+			}
+		})
 	}
 }
 
