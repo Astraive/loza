@@ -180,24 +180,6 @@ func TestKeyAndQuarantinePathIDsAreEscaped(t *testing.T) {
 			},
 		},
 		{
-			name:     "replay quarantine item with malicious id",
-			id:       maliciousID,
-			wantPath: "/quarantine/x%2F..%2F..%2Fkeys%3Fforce=true/replay",
-			call: func(baseURL, id string) error {
-				_, err := ReplayQuarantineItem(context.Background(), baseURL, id)
-				return err
-			},
-		},
-		{
-			name:     "delete quarantine item with malicious id",
-			id:       maliciousID,
-			wantPath: "/quarantine/x%2F..%2F..%2Fkeys%3Fforce=true",
-			call: func(baseURL, id string) error {
-				_, err := DeleteQuarantineItem(context.Background(), baseURL, id)
-				return err
-			},
-		},
-		{
 			name:     "ordinary id is unchanged",
 			id:       "evt_1",
 			wantPath: "/keys/evt_1/revoke",
@@ -444,8 +426,6 @@ func TestClientEscapesPathSegments(t *testing.T) {
 		{"TestSink", "/sinks/" + escaped + "/test", func(base string) error { _, err := TestSink(context.Background(), base, id); return err }},
 		{"RevokeAPIKey", "/keys/" + escaped + "/revoke", func(base string) error { _, err := RevokeAPIKey(context.Background(), base, id); return err }},
 		{"RotateAPIKey", "/keys/" + escaped + "/rotate", func(base string) error { _, err := RotateAPIKey(context.Background(), base, id); return err }},
-		{"ReplayQuarantineItem", "/quarantine/" + escaped + "/replay", func(base string) error { _, err := ReplayQuarantineItem(context.Background(), base, id); return err }},
-		{"DeleteQuarantineItem", "/quarantine/" + escaped, func(base string) error { _, err := DeleteQuarantineItem(context.Background(), base, id); return err }},
 	}
 
 	for _, tc := range tests {

@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -375,5 +378,167 @@ func TestRunRejectsInvalidOutputFlag(t *testing.T) {
 		if err := Run(args); err == nil {
 			t.Fatalf("Run(%q) returned nil, want an error", args)
 		}
+	}
+}
+
+func captureCLIOutput(t *testing.T, fn func() error) (stdout string, stderr string, err error) {
+	t.Helper()
+	outFile, err := os.CreateTemp(t.TempDir(), "cli-stdout-")
+	if err != nil {
+		t.Fatalf("create stdout capture: %v", err)
+	}
+	errFile, err := os.CreateTemp(t.TempDir(), "cli-stderr-")
+	if err != nil {
+		t.Fatalf("create stderr capture: %v", err)
+	}
+	origStdout, origStderr := os.Stdout, os.Stderr
+	os.Stdout = outFile
+	os.Stderr = errFile
+	defer func() {
+		os.Stdout = origStdout
+		os.Stderr = origStderr
+		_ = outFile.Close()
+		_ = errFile.Close()
+	}()
+
+	runErr := fn()
+
+	os.Stdout = origStdout
+	os.Stderr = origStderr
+	_, _ = outFile.Seek(0, io.SeekStart)
+	_, _ = errFile.Seek(0, io.SeekStart)
+	outBytes, _ := io.ReadAll(outFile)
+	errBytes, _ := io.ReadAll(errFile)
+	return string(outBytes), string(errBytes), runErr
+}
+
+func TestEveryRegisteredCommandHandlesHelpWithoutConfig(t *testing.T) {
+	// Point defaults to a non-existent file so any command that calls
+	// config.Load() before handling --help/-h/help <cmd> will fail.
+	t.Setenv("LOZA_CLI_DEFAULTS", filepath.Join(t.TempDir(), "missing-defaults.yaml"))
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(t.TempDir(), "missing-config.yaml"))
+
+	for _, cmd := range commandRegistry {
+		for _, args := range [][]string{
+			{cmd.Name, "--help"},
+			{cmd.Name, "-h"},
+			{"help", cmd.Name},
+		} {
+			t.Run(strings.Join(args, "_"), func(t *testing.T) {
+				out, _, err := captureCLIOutput(t, func() error {
+					return Run(args)
+				})
+				if err != nil {
+					t.Fatalf("Run(%v) returned error %v, want nil", args, err)
+				}
+				if !strings.Contains(out, "Usage:") || !strings.Contains(out, "loza "+cmd.Name) {
+					t.Fatalf("Run(%v) output missing usage for %q:\n%s", args, cmd.Name, out)
+				}
+			})
+		}
+	}
+
+	// Verify subcommand help also works without config.
+	for _, args := range [][]string{
+		{"emit", "sample", "--help"},
+		{"deploy", "compose", "-h"},
+		{"help", "dlq", "replay"},
+		{"version", "--help"},
+		{"maturity", "-h"},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			out, _, err := captureCLIOutput(t, func() error {
+				return Run(args)
+			})
+			if err != nil {
+				t.Fatalf("Run(%v) returned error %v, want nil", args, err)
+			}
+			if !strings.Contains(out, "Usage:") {
+				t.Fatalf("Run(%v) output missing Usage section:\n%s", args, out)
+			}
+		})
+	}
+}
+
+func TestTopLevelHelpOmitsQuarantineAndWatch(t *testing.T) {
+	for _, args := range [][]string{nil, {"--help"}, {"-h"}, {"help"}} {
+		out, _, err := captureCLIOutput(t, func() error {
+			return Run(args)
+		})
+		if err != nil {
+			t.Fatalf("Run(%v) = %v, want nil", args, err)
+		}
+		for _, forbidden := range []string{"quarantine", "  watch ", "deploy down", "parquet"} {
+			if strings.Contains(out, forbidden) {
+				t.Fatalf("top-level help for %v must not contain %q:\n%s", args, forbidden, out)
+			}
+		}
+		for _, required := range []string{"tail", "dlq", "deploy", "export", "init", "doctor"} {
+			if !strings.Contains(out, "  "+required) {
+				t.Fatalf("top-level help for %v missing command %q:\n%s", args, required, out)
+			}
+		}
+	}
+}
+
+func TestQuarantineCommandRemoved(t *testing.T) {
+	err := Run([]string{"quarantine", "list"})
+	if err == nil {
+		t.Fatal("expected unknown command error for 'loza quarantine', got nil")
+	}
+	if !strings.Contains(err.Error(), "unknown command: quarantine") {
+		t.Fatalf("unexpected error for 'loza quarantine': %v", err)
+	}
+}
+
+func TestWatchAliasDeprecatesAndMatchesTail(t *testing.T) {
+	const line = `{"level":"info","timestamp":"2026-01-02T03:04:05Z","service":"api","event":"http.request"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tail" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if got := r.URL.Query().Get("service"); got != "api" {
+			t.Errorf("service filter = %q, want %q", got, "api")
+		}
+		_, _ = w.Write([]byte(line + "\n"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	defaultsPath := filepath.Join(dir, "loza-cli.defaults.yaml")
+	if err := os.WriteFile(defaultsPath, []byte(""+
+		"collector_repo_path: ./collector\n"+
+		"spec_repo_path: ./spec\n"+
+		"collector_url: "+srv.URL+"\n"+
+		"duckdb_path: loza.db\n"+
+		"spool_dir: loza-spool\n"+
+		"spool_file: spool.ndjson\n"+
+		"dlq_path: loza-dlq.ndjson\n"), 0o600); err != nil {
+		t.Fatalf("write defaults: %v", err)
+	}
+	t.Setenv("LOZA_CLI_DEFAULTS", defaultsPath)
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(dir, "no-user-config.yaml"))
+
+	watchOut, watchErr, err := captureCLIOutput(t, func() error {
+		return Run([]string{"watch", "--service", "api"})
+	})
+	if err != nil {
+		t.Fatalf("Run(watch): %v", err)
+	}
+	tailOut, tailErr, err := captureCLIOutput(t, func() error {
+		return Run([]string{"tail", "--service", "api"})
+	})
+	if err != nil {
+		t.Fatalf("Run(tail): %v", err)
+	}
+
+	if !strings.Contains(watchErr, "deprecated") || !strings.Contains(watchErr, "loza tail") {
+		t.Fatalf("watch stderr = %q, want deprecation warning referencing 'loza tail'", watchErr)
+	}
+	if tailErr != "" {
+		t.Fatalf("unexpected tail stderr: %q", tailErr)
+	}
+	if watchOut != tailOut {
+		t.Fatalf("watch stdout = %q, want identical output to tail %q", watchOut, tailOut)
 	}
 }
