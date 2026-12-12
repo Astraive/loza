@@ -115,10 +115,25 @@ jobs:
               print(f"{name}_matrix=" + json.dumps({"include": entries}, separators=(",", ":")))
           PY
 
+  dry-run-docker:
+    name: Verify Docker component (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_docker == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.docker_matrix) }}
+    uses: ./.github/workflows/publish-docker.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-docker:
     name: Publish Docker component
     needs: plan
-    if: needs.plan.outputs.has_docker == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_docker == 'true'
     permissions:
       contents: write
       packages: write
@@ -137,10 +152,25 @@ jobs:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
+  dry-run-github-release:
+    name: Verify umbrella GitHub Release (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_github_release == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.github_release_matrix) }}
+    uses: ./.github/workflows/publish-github-release.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-github-release:
     name: Publish umbrella GitHub Release
     needs: plan
-    if: needs.plan.outputs.has_github_release == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_github_release == 'true'
     permissions:
       contents: write
     strategy:
@@ -152,10 +182,25 @@ jobs:
       version: ${{ matrix.new_version }}
       dry_run: ${{ inputs.dry_run }}
 
+  dry-run-go-modules:
+    name: Verify Go module tags (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_spec == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.spec_matrix) }}
+    uses: ./.github/workflows/verify-go-modules.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   verify-go-modules:
     name: Verify Go module tags
     needs: plan
-    if: needs.plan.outputs.has_spec == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_spec == 'true'
     permissions:
       contents: write
     strategy:
@@ -167,6 +212,21 @@ jobs:
       version: ${{ matrix.new_version }}
       dry_run: ${{ inputs.dry_run }}
 
+  dry-run-cli:
+    name: Verify CLI (dry run)
+    needs: [plan, dry-run-go-modules]
+    permissions:
+      contents: read
+    if: ${{ always() && inputs.dry_run == true && needs.plan.outputs.has_cli == 'true' && (needs.dry-run-go-modules.result == 'success' || needs.dry-run-go-modules.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.cli_matrix) }}
+    uses: ./.github/workflows/publish-cli.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-cli:
     name: Publish CLI
     needs: [plan, verify-go-modules]
@@ -175,7 +235,7 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    if: ${{ always() && needs.plan.outputs.has_cli == 'true' && (needs.verify-go-modules.result == 'success' || needs.verify-go-modules.result == 'skipped') }}
+    if: ${{ always() && inputs.dry_run != true && needs.plan.outputs.has_cli == 'true' && (needs.verify-go-modules.result == 'success' || needs.verify-go-modules.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.cli_matrix) }}
@@ -185,13 +245,29 @@ jobs:
       version: ${{ matrix.new_version }}
       dry_run: ${{ inputs.dry_run }}
 
+  dry-run-js:
+    name: Verify JS SDK (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_js == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.js_matrix) }}
+    uses: ./.github/workflows/npm-publish.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-js:
     name: Publish JS SDK
     needs: plan
-    if: needs.plan.outputs.has_js == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_js == 'true'
     permissions:
       contents: write
       id-token: write
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.js_matrix) }}
@@ -203,13 +279,29 @@ jobs:
     secrets:
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
+  dry-run-py:
+    name: Verify Python SDK (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_py == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.py_matrix) }}
+    uses: ./.github/workflows/pypip-publish.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-py:
     name: Publish Python SDK
     needs: plan
-    if: needs.plan.outputs.has_py == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_py == 'true'
     permissions:
       contents: write
       id-token: write
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.py_matrix) }}
@@ -221,10 +313,25 @@ jobs:
     secrets:
       PYPIP_TOKEN: ${{ secrets.PYPIP_TOKEN }}
 
+  dry-run-rs:
+    name: Verify Rust crate (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_rs == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.rs_matrix) }}
+    uses: ./.github/workflows/cargo-publish.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-rs:
     name: Publish Rust crate
     needs: plan
-    if: needs.plan.outputs.has_rs == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_rs == 'true'
     permissions:
       contents: write
       id-token: write
@@ -237,10 +344,25 @@ jobs:
       version: ${{ matrix.new_version }}
       dry_run: ${{ inputs.dry_run }}
 
+  dry-run-go:
+    name: Verify Go SDK (dry run)
+    needs: plan
+    if: inputs.dry_run == true && needs.plan.outputs.has_go == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.go_matrix) }}
+    uses: ./.github/workflows/publish-go.yml
+    with:
+      component: ${{ matrix.component }}
+      version: ${{ matrix.new_version }}
+      dry_run: true
+
   publish-go:
     name: Publish Go SDK
     needs: plan
-    if: needs.plan.outputs.has_go == 'true'
+    if: inputs.dry_run != true && needs.plan.outputs.has_go == 'true'
     permissions:
       contents: write
     strategy:

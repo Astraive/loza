@@ -21,6 +21,10 @@ jobs:
   validate:
     if: inputs.component == 'cli'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,15 +73,16 @@ jobs:
           GOWORK: off
         run: go test ./...
         working-directory: cli
-      - name: Check component tag is available
-        run: python scripts/release/tag-component.py cli --dry-run
+      - id: tag
+        name: Check component tag is available
+        run: |
+          tag="$(python scripts/release/tag-component.py cli --dry-run)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -187,9 +192,6 @@ jobs:
               encoding="utf-8",
           )
           PY
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/loza_*
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: loza-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -202,11 +204,13 @@ jobs:
 
   publish:
     if: inputs.dry_run != true
-    needs: build
+    needs: [validate, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       actions: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,8 +221,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - run: python -m pip install pyyaml
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       - name: Validate workflow inputs
         env:
           RELEASE_VERSION: ${{ inputs.version }}
@@ -228,6 +230,9 @@ jobs:
           pattern: loza-*
           merge-multiple: true
           path: artifacts
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/loza_*
       - name: Publish CLI release assets
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -239,9 +244,9 @@ jobs:
       - name: Create component tag
         env:
           GH_TOKEN: ${{ github.token }}
+          COMPONENT_TAG: ${{ needs.validate.outputs.tag }}
         run: |
-          tag="$(python scripts/release/tag-component.py cli --dry-run)"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${GITHUB_SHA}"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${COMPONENT_TAG}" -f "sha=${GITHUB_SHA}"
       - name: Verify go install target
         shell: bash
         env:

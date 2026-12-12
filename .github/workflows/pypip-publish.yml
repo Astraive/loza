@@ -17,17 +17,17 @@ on:
       PYPIP_TOKEN:
         required: false
 
-
 permissions:
   contents: read
 
 jobs:
-  publish:
+  verify:
     if: inputs.component == 'sdk-py'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     defaults:
       run:
         working-directory: sdks/py
@@ -61,12 +61,36 @@ jobs:
       - name: Validate distribution
         run: twine check dist/*
 
-      - name: Check component tag is available
-        run: python scripts/release/tag-component.py sdk-py --dry-run
+      - id: tag
+        name: Check component tag is available
         working-directory: .
+        run: |
+          tag="$(python scripts/release/tag-component.py sdk-py --dry-run)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload built distribution artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sdk-py-${{ inputs.version }}-dist
+          path: sdks/py/dist
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+    steps:
+      - name: Download built distribution artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-py-${{ inputs.version }}-dist
+          path: sdks/py/dist
 
       - name: Publish package
-        if: inputs.dry_run != true
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: sdks/py/dist
@@ -75,10 +99,8 @@ jobs:
           attestations: false
 
       - name: Create component tag
-        if: inputs.dry_run != true
         env:
           GH_TOKEN: ${{ github.token }}
+          COMPONENT_TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          tag="$(python scripts/release/tag-component.py sdk-py --dry-run)"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${GITHUB_SHA}"
-        working-directory: .
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${COMPONENT_TAG}" -f "sha=${GITHUB_SHA}"
