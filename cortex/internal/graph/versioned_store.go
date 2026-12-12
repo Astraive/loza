@@ -2,38 +2,54 @@ package graph
 
 import (
 	"context"
+	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/storage"
 )
 
+const defaultInvalidationHistoryLimit = 4096
+
+type edgeInvalidation struct {
+	revision   uint64
+	fromNodeID string
+	toNodeID   string
+}
+
 // VersionedGraphStore tracks successful graph mutations so readers with cached
-// adjacency can detect writes made through any holder of this shared store.
+// adjacency can detect writes made through any holder of this shared store
+// without holding locks across storage I/O.
 type VersionedGraphStore struct {
-	store    storage.GraphStore
-	mu       sync.RWMutex
-	revision uint64
+	store             storage.GraphStore
+	revision          atomic.Uint64
+	mu                sync.Mutex
+	invalidations     []edgeInvalidation
+	minTrackedRev     uint64
+	maxHistoryEntries int
 }
 
 func NewVersionedGraphStore(store storage.GraphStore) *VersionedGraphStore {
-	return &VersionedGraphStore{store: store}
+	return &VersionedGraphStore{
+		store:             store,
+		maxHistoryEntries: defaultInvalidationHistoryLimit,
+	}
 }
 
 // Version returns the number of successful mutations observed through this store.
 func (s *VersionedGraphStore) Version() uint64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.revision
+	return s.revision.Load()
 }
 
 func (s *VersionedGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.store.SaveNode(ctx, node); err != nil {
 		return err
 	}
-	s.revision++
+	s.mu.Lock()
+	nextRev := s.revision.Load() + 1
+	s.revision.Store(nextRev)
+	s.mu.Unlock()
 	return nil
 }
 
@@ -46,24 +62,75 @@ func (s *VersionedGraphStore) ListNodes(ctx context.Context, nodeType string, li
 }
 
 func (s *VersionedGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if err := s.store.SaveEdge(ctx, edge); err != nil {
 		return err
 	}
-	s.revision++
+	s.mu.Lock()
+	nextRev := s.revision.Load() + 1
+	if edge != nil {
+		s.recordInvalidationLocked(nextRev, edge.FromNodeID, edge.ToNodeID)
+	}
+	s.revision.Store(nextRev)
+	s.mu.Unlock()
 	return nil
+}
+
+func (s *VersionedGraphStore) recordInvalidationLocked(revision uint64, fromNodeID, toNodeID string) {
+	limit := s.maxHistoryEntries
+	if limit <= 0 {
+		limit = defaultInvalidationHistoryLimit
+	}
+	if len(s.invalidations) >= limit {
+		drop := len(s.invalidations) / 2
+		if drop == 0 {
+			drop = 1
+		}
+		s.minTrackedRev = s.invalidations[drop-1].revision
+		remaining := copy(s.invalidations, s.invalidations[drop:])
+		clear(s.invalidations[remaining:])
+		s.invalidations = s.invalidations[:remaining]
+	}
+	s.invalidations = append(s.invalidations, edgeInvalidation{
+		revision:   revision,
+		fromNodeID: fromNodeID,
+		toNodeID:   toNodeID,
+	})
+}
+
+// invalidationsSince returns the current store revision and the node IDs whose
+// adjacency was invalidated after sinceRev. If sinceRev predates the retained
+// invalidation history, fullReset is true and callers must clear their cache.
+func (s *VersionedGraphStore) invalidationsSince(sinceRev uint64) (currentRev uint64, nodeIDs []string, fullReset bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	currentRev = s.revision.Load()
+	if sinceRev == currentRev {
+		return currentRev, nil, false
+	}
+	if sinceRev < s.minTrackedRev || sinceRev > currentRev {
+		return currentRev, nil, true
+	}
+
+	idx := sort.Search(len(s.invalidations), func(i int) bool {
+		return s.invalidations[i].revision > sinceRev
+	})
+	if idx >= len(s.invalidations) {
+		return currentRev, nil, false
+	}
+
+	nodeIDs = make([]string, 0, (len(s.invalidations)-idx)*2)
+	for _, inv := range s.invalidations[idx:] {
+		nodeIDs = append(nodeIDs, inv.fromNodeID)
+		if inv.toNodeID != inv.fromNodeID {
+			nodeIDs = append(nodeIDs, inv.toNodeID)
+		}
+	}
+	return currentRev, nodeIDs, false
 }
 
 func (s *VersionedGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
 	return s.store.GetEdges(ctx, nodeID, edgeType)
-}
-
-// WithReadLock holds the graph revision stable for the duration of fn.
-func (s *VersionedGraphStore) WithReadLock(fn func(storage.GraphStore, uint64) error) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return fn(s.store, s.revision)
 }
 
 func (s *VersionedGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
