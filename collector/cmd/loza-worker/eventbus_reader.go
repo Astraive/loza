@@ -30,18 +30,25 @@ func newEventbusQueueReader(bus eventbus.Bus, topic, group string) *eventbusQueu
 }
 
 func (r *eventbusQueueReader) Poll(ctx context.Context, timeout time.Duration) ([]queueRecord, error) {
+	var (
+		subCtx        context.Context
+		cancel        context.CancelFunc
+		needSubscribe bool
+	)
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("reader closed")
 	}
-	r.mu.Unlock()
-
 	// Subscribe on first poll
 	if r.cancel == nil {
-		subCtx, cancel := context.WithCancel(ctx)
+		subCtx, cancel = context.WithCancel(ctx)
 		r.cancel = cancel
+		needSubscribe = true
+	}
+	r.mu.Unlock()
 
+	if needSubscribe {
 		handler := func(hCtx context.Context, msg eventbus.Message) error {
 			env := msg.Envelope()
 			committed := make(chan error, 1)
@@ -73,8 +80,23 @@ func (r *eventbusQueueReader) Poll(ctx context.Context, timeout time.Duration) (
 		}
 
 		if err := r.bus.Subscribe(subCtx, r.topic, r.group, handler); err != nil {
+			r.mu.Lock()
+			closed := r.closed
+			r.cancel = nil
+			r.mu.Unlock()
 			cancel()
+			if closed {
+				return nil, fmt.Errorf("reader closed")
+			}
 			return nil, fmt.Errorf("eventbus subscribe: %w", err)
+		}
+
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if closed {
+			cancel()
+			return nil, fmt.Errorf("reader closed")
 		}
 	}
 
@@ -103,15 +125,20 @@ func (r *eventbusQueueReader) Poll(ctx context.Context, timeout time.Duration) (
 
 func (r *eventbusQueueReader) Close() error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.closed {
+		r.mu.Unlock()
 		return nil
 	}
 	r.closed = true
-	if r.cancel != nil {
-		r.cancel()
-	}
+	subCancel := r.cancel
+	r.cancel = nil
+	r.mu.Unlock()
+
 	closeCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
 	defer cancel()
-	return r.bus.Close(closeCtx)
+	err := r.bus.Close(closeCtx)
+	if subCancel != nil {
+		subCancel()
+	}
+	return err
 }
