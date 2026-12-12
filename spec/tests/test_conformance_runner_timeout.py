@@ -243,6 +243,28 @@ class TestRunCheckTimeout(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
             runner._run_check(check, verbose=False, timeout=1.0)
 
+        passed_env = run.call_args.kwargs["env"]
+        self.assertIsNotNone(passed_env)
+        self.assertEqual(passed_env["LOZA_API_KEY"], "ambient-token")
+        self.assertEqual(
+            passed_env["PYTHONPATH"],
+            str(runner.WORKSPACE_ROOT / "sdks" / "py" / "src"),
+        )
+
+        rust_check = runner.Check(
+            sdk="rust",
+            group="timeout_probe",
+            command=(sys.executable, "-c", "pass"),
+            cwd=Path(__file__).resolve().parent,
+            description="non-python non-lql regression probe",
+        )
+        with (
+            mock.patch.dict(runner.os.environ, {"LOZA_API_KEY": "ambient-token"}, clear=True),
+            mock.patch.object(runner.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
+            runner._run_check(rust_check, verbose=False, timeout=1.0)
+
         self.assertIsNone(run.call_args.kwargs["env"])
 
     def test_json_timeout_with_partial_bytes_emits_parseable_report(self):
