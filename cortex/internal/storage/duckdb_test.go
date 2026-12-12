@@ -257,3 +257,28 @@ func TestDuckDBFindSimilarSQLRetainsSubthresholdCandidate(t *testing.T) {
 		t.Errorf("below-cutoff similarity = %v, want between 0.2 and 0.3", matches[1].Similarity)
 	}
 }
+
+func TestDuckDBSingleRowLookupsMapErrNoRowsToErrNotFound(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "notfound.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	if _, err := stor.Graph().GetNode(ctx, "missing-node"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Graph().GetNode() error = %v, want ErrNotFound", err)
+	}
+	if _, err := stor.Incidents().Get(ctx, "missing-incident"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Incidents().Get() error = %v, want ErrNotFound", err)
+	}
+	if _, err := stor.Incidents().GetBySignature(ctx, "missing-signature"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Incidents().GetBySignature() error = %v, want ErrNotFound", err)
+	}
+	if _, err := stor.Signatures().Get(ctx, "missing-signature"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Signatures().Get() error = %v, want ErrNotFound", err)
+	}
+}
