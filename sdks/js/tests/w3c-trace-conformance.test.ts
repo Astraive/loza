@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 import { Logger } from '../src/core/logger.ts';
 import {
@@ -12,6 +13,7 @@ import {
   parseTraceparent,
   formatTraceparent,
   isSampledTraceFlags,
+  generateTraceId,
   generateSpanId,
   extractHeaders,
   injectHeaders,
@@ -19,7 +21,8 @@ import {
 import { lozaHttpMiddleware } from '../src/middleware/http.ts';
 import { lozaMiddleware } from '../src/middleware/express.ts';
 
-const FIXTURE_PATH = resolve(import.meta.dir, '../../../spec/conformance/w3c_trace_context.json');
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const FIXTURE_PATH = resolve(TEST_DIR, '../../../spec/conformance/w3c_trace_context.json');
 const vectors = JSON.parse(readFileSync(FIXTURE_PATH, 'utf-8'));
 
 describe('W3C Trace Context Conformance (JS)', () => {
@@ -183,5 +186,70 @@ describe('W3C Trace Context Conformance (JS)', () => {
     expect(ev.traceFlags).toBe('01');
     expect(ev.tracestate).toBe('vendor=1');
     expect(ev.requestId).toBe('req-js-1');
+  });
+
+  it('covers trace-context edge cases for validation, formatting, header extraction, and injection', () => {
+    expect(isSampledTraceFlags('zz')).toBe(false);
+    expect(isSampledTraceFlags(null)).toBe(false);
+    expect(parseTraceparent(null)).toBeNull();
+    expect(parseTraceparent(123)).toBeNull();
+
+    const traceId = generateTraceId();
+    const spanId = generateSpanId();
+    expect(traceId.length).toBe(32);
+    expect(spanId.length).toBe(16);
+    expect(formatTraceparent(traceId, spanId)).toBe(`00-${traceId}-${spanId}-01`);
+    expect(formatTraceparent(traceId, spanId, '', '')).toBe(`00-${traceId}-${spanId}-01`);
+    expect(formatTraceparent('invalid', spanId)).toBeNull();
+    expect(formatTraceparent(traceId, spanId, '01', 'ff')).toBeNull();
+
+    // Non-object headers
+    expect(extractHeaders(null)).toEqual({
+      requestId: '',
+      traceId: '',
+      spanId: '',
+      traceFlags: '',
+      traceVersion: '',
+      tracestate: '',
+      hasTraceparent: false,
+    });
+
+    // Fetch Headers API
+    const fetchHeaders = new Headers({
+      traceparent: `00-${traceId}-${spanId}-01`,
+      tracestate: 'vendor=abc',
+      'x-request-id': 'req-fetch-1',
+    });
+    const fromFetch = extractHeaders(fetchHeaders);
+    expect(fromFetch.hasTraceparent).toBe(true);
+    expect(fromFetch.traceId).toBe(traceId);
+    expect(fromFetch.tracestate).toBe('vendor=abc');
+    expect(fromFetch.requestId).toBe('req-fetch-1');
+    expect(extractHeaders(new Headers()).hasTraceparent).toBe(false);
+
+    // Array and non-string header values
+    const fromArray = extractHeaders({
+      TraceParent: [`00-${traceId}-${spanId}-00`],
+      'X-Request-ID': ['req-arr-1'],
+      TraceState: [123 as unknown as string],
+    });
+    expect(fromArray.hasTraceparent).toBe(true);
+    expect(fromArray.requestId).toBe('req-arr-1');
+    expect(fromArray.tracestate).toBe('');
+
+    // injectHeaders edge cases: null ctx, requestId, auto-generated spanId, legacy traceId fallback
+    const untouched: Record<string, string> = {};
+    expect(injectHeaders(untouched, null)).toBe(untouched);
+    expect(Object.keys(untouched)).toEqual([]);
+
+    const autoSpanOut: Record<string, string> = {};
+    injectHeaders(autoSpanOut, { requestId: 'req-out-1', traceId });
+    expect(autoSpanOut['x-request-id']).toBe('req-out-1');
+    expect(autoSpanOut['traceparent']).toMatch(new RegExp(`^00-${traceId}-[0-9a-f]{16}-01$`));
+
+    const legacyOut: Record<string, string> = {};
+    injectHeaders(legacyOut, { traceId: 'legacy-trace-id' });
+    expect(legacyOut['traceparent']).toBeUndefined();
+    expect(legacyOut['x-trace-id']).toBe('legacy-trace-id');
   });
 });

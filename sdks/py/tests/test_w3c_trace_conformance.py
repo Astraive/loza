@@ -85,8 +85,7 @@ def test_w3c_tracestate_preservation_and_injection() -> None:
             tracestate=extracted["tracestate"],
         )
         assert (
-            outbound["traceparent"]
-            == f"00-{expected['trace_id']}-{expected['span_id']}-{expected['trace_flags']}"
+            outbound["traceparent"] == f"00-{expected['trace_id']}-{expected['span_id']}-{expected['trace_flags']}"
         ), case["name"]
         assert outbound["tracestate"] == expected["tracestate"], case["name"]
 
