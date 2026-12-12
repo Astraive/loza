@@ -354,6 +354,8 @@ type collectorState struct {
 	processor           *processing.Processor
 	processorClosed     bool
 	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
+	schemaFieldsCacheMu sync.Mutex
+	schemaFieldsCache   map[schemaFieldsCacheKey]schemaFieldsCacheEntry
 	cortexBridge        *cortexBridgeClient
 	queryDB             *sql.DB
 	queryConnection     database.Connection
