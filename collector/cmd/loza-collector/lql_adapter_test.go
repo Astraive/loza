@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -602,5 +603,76 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 		if want := "SELECT '" + query + "'"; body.Plan.SQL != want {
 			t.Fatalf("request %q got SQL %q, want %q (protocol desync)", query, body.Plan.SQL, want)
 		}
+	}
+}
+
+func TestLQLStdioCompilerForwardsMaxComplexityPolicy(t *testing.T) {
+	compiler, written := newFramedTestCompiler(t, []string{
+		`{"id":1,"result":{"plan":{"sql":"SELECT 1","parameters":[],"output_schema":[]}}}`,
+	}, 0)
+	compiler.sem = make(chan struct{}, 1)
+	compiler.protocol = 1
+	compiler.language = "0.1"
+	compiler.timeout = time.Second
+	// Mark process as running so ensureStartedLocked skips launching a subprocess.
+	compiler.cmd = &exec.Cmd{}
+
+	_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | limit 5",
+		Target: "duckdb",
+		Limit:  5,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	var sent struct {
+		Method string `json:"method"`
+		Params struct {
+			Policy struct {
+				AllowedSources []string `json:"allowed_sources"`
+				MaxResultRows  int      `json:"max_result_rows"`
+				MaxComplexity  int      `json:"max_complexity"`
+			} `json:"policy"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(written.Bytes(), &sent); err != nil {
+		t.Fatalf("unmarshal compile request: %v", err)
+	}
+	if sent.Method != "compile" {
+		t.Fatalf("method = %q, want %q", sent.Method, "compile")
+	}
+	if sent.Params.Policy.MaxComplexity != defaultLQLMaxComplexity {
+		t.Fatalf("policy.max_complexity = %d, want %d", sent.Params.Policy.MaxComplexity, defaultLQLMaxComplexity)
+	}
+	if sent.Params.Policy.MaxResultRows != 5 {
+		t.Fatalf("policy.max_result_rows = %d, want 5", sent.Params.Policy.MaxResultRows)
+	}
+}
+
+func TestLQLStdioCompilerSurfacesPolicyDiagnosticAsCompileError(t *testing.T) {
+	compiler, _ := newFramedTestCompiler(t, []string{
+		`{"id":1,"error":{"code":"compile_failed","message":"LQL compilation failed","diagnostics":[{"code":"LQL103","severity":"error","message":"query complexity exceeds policy limit"}]}}`,
+	}, 0)
+	compiler.sem = make(chan struct{}, 1)
+	compiler.protocol = 1
+	compiler.language = "0.1"
+	compiler.timeout = time.Second
+	compiler.cmd = &exec.Cmd{}
+
+	_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | limit 5",
+		Target: "duckdb",
+		Limit:  5,
+	})
+	var compileErr *LQLCompileError
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+	}
+	if compileErr.Unavailable {
+		t.Fatalf("expected non-unavailable compile error so HTTP handler returns 400, got %#v", compileErr)
+	}
+	if len(compileErr.Diagnostics) != 1 || compileErr.Diagnostics[0].Code != "LQL103" {
+		t.Fatalf("unexpected diagnostics: %#v", compileErr.Diagnostics)
 	}
 }

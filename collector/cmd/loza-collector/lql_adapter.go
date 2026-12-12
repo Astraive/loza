@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+const defaultLQLMaxComplexity = 64
+
 type lqlStdioCompiler struct {
 	mu               sync.Mutex
 	cmd              *exec.Cmd
@@ -162,6 +164,7 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
+			"max_complexity":  defaultLQLMaxComplexity,
 		},
 		"scope": req.Scope,
 	})
