@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +47,32 @@ type KeyRecord struct {
 	AllowAttachments     bool
 	RevokedAt            *time.Time
 	ExpiresAt            *time.Time
+}
+
+// Clone returns a deep copy of the KeyRecord so callers can derive rotated or
+// modified records without dropping fields or sharing mutable slices, maps, or
+// timestamp pointers with the original record.
+func (r *KeyRecord) Clone() *KeyRecord {
+	if r == nil {
+		return nil
+	}
+	cloned := *r
+	cloned.SecretHash = slices.Clone(r.SecretHash)
+	cloned.Roles = slices.Clone(r.Roles)
+	cloned.CollectorGrants = cloneCollectorGrants(r.CollectorGrants)
+	cloned.AllowedEnvs = slices.Clone(r.AllowedEnvs)
+	cloned.AllowedServices = slices.Clone(r.AllowedServices)
+	cloned.AllowedOrigins = slices.Clone(r.AllowedOrigins)
+	cloned.AllowedIPs = slices.Clone(r.AllowedIPs)
+	if r.RevokedAt != nil {
+		revokedAt := *r.RevokedAt
+		cloned.RevokedAt = &revokedAt
+	}
+	if r.ExpiresAt != nil {
+		expiresAt := *r.ExpiresAt
+		cloned.ExpiresAt = &expiresAt
+	}
+	return &cloned
 }
 
 // KeyStore is the interface for key storage backends.

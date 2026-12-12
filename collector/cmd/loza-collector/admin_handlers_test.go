@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
 )
@@ -562,5 +565,283 @@ func TestScopedKeyCreateRejectsEnvironmentOutsideRouteScope(t *testing.T) {
 
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("got %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleKeyRotate_PreservesAllPolicyAndMetadataFields(t *testing.T) {
+	state := newTestCollectorState()
+	store := state.keyStore.(*memoryKeyStore)
+
+	expiresAt := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	oldKeyID := "krestr01"
+	oldSecret := "old-secret-token-value"
+	oldRecord := &auth.KeyRecord{
+		ID:         oldKeyID,
+		OrgID:      "org_tenant_42",
+		ProjectID:  "proj_billing_7",
+		KeyID:      oldKeyID,
+		SecretHash: auth.HashSecret(oldSecret, state.serverSecret),
+		Kind:       auth.KeyKindSecret,
+		Mode:       auth.ModePrivate,
+		Roles:      []auth.Role{auth.RoleIngestServer},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"live"},
+			Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+		}},
+		AllowedEnvs:          []string{"live"},
+		AllowedServices:      []string{"billing-api"},
+		AllowedOrigins:       []string{"https://allowed.example"},
+		AllowedIPs:           []string{"203.0.113.10/32"},
+		MaxPayloadBytes:      32,
+		MaxRequestsPerMinute: 2,
+		MaxEventsPerMinute:   50,
+		SamplingRate:         0.5,
+		AllowPII:             true,
+		AllowAttachments:     true,
+		ExpiresAt:            &expiresAt,
+	}
+	if err := store.CreateKey(oldRecord); err != nil {
+		t.Fatalf("create restricted key: %v", err)
+	}
+
+	rotateReq := httptest.NewRequest(http.MethodPost, "/keys/"+oldKeyID+"/rotate", nil)
+	rotateReq.SetPathValue("id", oldKeyID)
+	rotateRec := httptest.NewRecorder()
+	state.handleKeyRotate(rotateRec, rotateReq)
+
+	if rotateRec.Code != http.StatusOK {
+		t.Fatalf("rotate: expected 200, got %d: %s", rotateRec.Code, rotateRec.Body.String())
+	}
+
+	var rotateResp map[string]any
+	if err := json.Unmarshal(rotateRec.Body.Bytes(), &rotateResp); err != nil {
+		t.Fatalf("decode rotate response: %v", err)
+	}
+	newKeyID, _ := rotateResp["key_id"].(string)
+	newFullKey, _ := rotateResp["key"].(string)
+	if newKeyID == "" || newKeyID == oldKeyID || newFullKey == "" {
+		t.Fatalf("unexpected rotate response: %#v", rotateResp)
+	}
+
+	newRec, err := store.FindByKeyID(context.Background(), newKeyID)
+	if err != nil || newRec == nil {
+		t.Fatalf("find rotated key: rec=%v err=%v", newRec, err)
+	}
+
+	// Verify every policy and metadata field is preserved on the rotated record.
+	if newRec.ID != newKeyID || newRec.KeyID != newKeyID {
+		t.Errorf("identity = (%q, %q), want (%q, %q)", newRec.ID, newRec.KeyID, newKeyID, newKeyID)
+	}
+	if newRec.OrgID != oldRecord.OrgID {
+		t.Errorf("OrgID = %q, want %q", newRec.OrgID, oldRecord.OrgID)
+	}
+	if newRec.ProjectID != oldRecord.ProjectID {
+		t.Errorf("ProjectID = %q, want %q", newRec.ProjectID, oldRecord.ProjectID)
+	}
+	if newRec.Kind != oldRecord.Kind {
+		t.Errorf("Kind = %q, want %q", newRec.Kind, oldRecord.Kind)
+	}
+	if newRec.Mode != oldRecord.Mode {
+		t.Errorf("Mode = %q, want %q", newRec.Mode, oldRecord.Mode)
+	}
+	if !reflect.DeepEqual(newRec.Roles, oldRecord.Roles) {
+		t.Errorf("Roles = %#v, want %#v", newRec.Roles, oldRecord.Roles)
+	}
+	if !reflect.DeepEqual(newRec.CollectorGrants, oldRecord.CollectorGrants) {
+		t.Errorf("CollectorGrants = %#v, want %#v", newRec.CollectorGrants, oldRecord.CollectorGrants)
+	}
+	if !reflect.DeepEqual(newRec.AllowedEnvs, oldRecord.AllowedEnvs) {
+		t.Errorf("AllowedEnvs = %#v, want %#v", newRec.AllowedEnvs, oldRecord.AllowedEnvs)
+	}
+	if !reflect.DeepEqual(newRec.AllowedServices, oldRecord.AllowedServices) {
+		t.Errorf("AllowedServices = %#v, want %#v", newRec.AllowedServices, oldRecord.AllowedServices)
+	}
+	if !reflect.DeepEqual(newRec.AllowedOrigins, oldRecord.AllowedOrigins) {
+		t.Errorf("AllowedOrigins = %#v, want %#v", newRec.AllowedOrigins, oldRecord.AllowedOrigins)
+	}
+	if !reflect.DeepEqual(newRec.AllowedIPs, oldRecord.AllowedIPs) {
+		t.Errorf("AllowedIPs = %#v, want %#v", newRec.AllowedIPs, oldRecord.AllowedIPs)
+	}
+	if newRec.MaxPayloadBytes != oldRecord.MaxPayloadBytes {
+		t.Errorf("MaxPayloadBytes = %d, want %d", newRec.MaxPayloadBytes, oldRecord.MaxPayloadBytes)
+	}
+	if newRec.MaxRequestsPerMinute != oldRecord.MaxRequestsPerMinute {
+		t.Errorf("MaxRequestsPerMinute = %d, want %d", newRec.MaxRequestsPerMinute, oldRecord.MaxRequestsPerMinute)
+	}
+	if newRec.MaxEventsPerMinute != oldRecord.MaxEventsPerMinute {
+		t.Errorf("MaxEventsPerMinute = %d, want %d", newRec.MaxEventsPerMinute, oldRecord.MaxEventsPerMinute)
+	}
+	if newRec.SamplingRate != oldRecord.SamplingRate {
+		t.Errorf("SamplingRate = %v, want %v", newRec.SamplingRate, oldRecord.SamplingRate)
+	}
+	if newRec.AllowPII != oldRecord.AllowPII {
+		t.Errorf("AllowPII = %v, want %v", newRec.AllowPII, oldRecord.AllowPII)
+	}
+	if newRec.AllowAttachments != oldRecord.AllowAttachments {
+		t.Errorf("AllowAttachments = %v, want %v", newRec.AllowAttachments, oldRecord.AllowAttachments)
+	}
+	if newRec.RevokedAt != nil {
+		t.Errorf("RevokedAt = %v, want nil", newRec.RevokedAt)
+	}
+	if newRec.ExpiresAt == nil || !newRec.ExpiresAt.Equal(expiresAt) {
+		t.Errorf("ExpiresAt = %v, want %v", newRec.ExpiresAt, expiresAt)
+	}
+	if newRec.ExpiresAt == oldRecord.ExpiresAt {
+		t.Error("ExpiresAt pointer must not be shared between old and new records")
+	}
+
+	// Verify auth.Middleware enforces all preserved policies on the rotated key.
+	var lastAuthCtx *auth.AuthContext
+	var bodyReadErr error
+	rl := auth.NewKeyRateLimiter()
+	defer rl.Close()
+	nextHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuthCtx = auth.GetAuthContext(r.Context())
+		_, bodyReadErr = io.ReadAll(r.Body)
+		if bodyReadErr != nil {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := auth.Middleware(store, nil, state.serverSecret, auth.WithRateLimiter(rl))(nextHandler)
+
+	makeReq := func(h http.Handler, key, service, origin, remoteAddr, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(body))
+		req.Header.Set("X-API-Key", key)
+		req.Header.Set("X-Loza-Env", "live")
+		req.Header.Set("X-Loza-Service", service)
+		req.Header.Set("Origin", origin)
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Old key must be rejected because it was revoked.
+	oldFullKey := "lz_sec_live_" + oldKeyID + "_" + oldSecret
+	if rec := makeReq(handler, oldFullKey, "billing-api", "https://allowed.example", "203.0.113.10:1234", `{"ok":1}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old revoked key: got %d, want 401", rec.Code)
+	}
+
+	// Disallowed service must be rejected.
+	if rec := makeReq(handler, newFullKey, "unauthorized-service", "https://allowed.example", "203.0.113.10:1234", `{"ok":1}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disallowed service: got %d, want 401", rec.Code)
+	}
+
+	// Disallowed origin must be rejected.
+	if rec := makeReq(handler, newFullKey, "billing-api", "https://disallowed.example", "203.0.113.10:1234", `{"ok":1}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disallowed origin: got %d, want 401", rec.Code)
+	}
+
+	// Disallowed IP must be rejected.
+	if rec := makeReq(handler, newFullKey, "billing-api", "https://allowed.example", "198.51.100.99:1234", `{"ok":1}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("disallowed IP: got %d, want 401", rec.Code)
+	}
+
+	// Valid request 1 succeeds and carries tenant metadata and policy fields in AuthContext.
+	if rec := makeReq(handler, newFullKey, "billing-api", "https://allowed.example", "203.0.113.10:1234", `{"ok":1}`); rec.Code != http.StatusOK {
+		t.Fatalf("allowed request 1: got %d, want 200", rec.Code)
+	}
+	if lastAuthCtx == nil {
+		t.Fatal("expected AuthContext on allowed request")
+	}
+	if lastAuthCtx.OrgID != "org_tenant_42" || lastAuthCtx.ProjectID != "proj_billing_7" {
+		t.Errorf("AuthContext tenant = (%q, %q), want (org_tenant_42, proj_billing_7)", lastAuthCtx.OrgID, lastAuthCtx.ProjectID)
+	}
+	if lastAuthCtx.MaxEventsPerMinute != 50 || lastAuthCtx.SamplingRate != 0.5 || !lastAuthCtx.AllowPII || !lastAuthCtx.AllowAttachments {
+		t.Errorf("AuthContext policy mismatch: %#v", lastAuthCtx)
+	}
+
+	// Immediate follow-up request exceeds MaxRequestsPerMinute (2 rpm -> burst 1) and must be rejected.
+	if rec := makeReq(handler, newFullKey, "billing-api", "https://allowed.example", "203.0.113.10:1234", `{"ok":1}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("rate-limited request 2: got %d, want 401", rec.Code)
+	}
+
+	// With a fresh rate limiter, an oversized payload hits MaxPayloadBytes (32 bytes).
+	payloadRL := auth.NewKeyRateLimiter()
+	defer payloadRL.Close()
+	payloadHandler := auth.Middleware(store, nil, state.serverSecret, auth.WithRateLimiter(payloadRL))(nextHandler)
+	if rec := makeReq(payloadHandler, newFullKey, "billing-api", "https://allowed.example", "203.0.113.10:1234", strings.Repeat("a", 64)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized payload: got %d, want 413", rec.Code)
+	}
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(bodyReadErr, &maxBytesErr) {
+		t.Fatalf("expected *http.MaxBytesError, got %v", bodyReadErr)
+	}
+}
+
+func TestHandleKeyRotate_RejectsRevokedKey(t *testing.T) {
+	state := newTestCollectorState()
+	store := state.keyStore.(*memoryKeyStore)
+
+	revokedAt := time.Now().Add(-5 * time.Minute)
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          "krevoked1",
+		KeyID:       "krevoked1",
+		SecretHash:  auth.HashSecret("secret", state.serverSecret),
+		Kind:        auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleIngestServer},
+		AllowedEnvs: []string{"live"},
+		RevokedAt:   &revokedAt,
+	}); err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/keys/krevoked1/rotate", nil)
+	req.SetPathValue("id", "krevoked1")
+	rec := httptest.NewRecorder()
+	state.handleKeyRotate(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("rotate revoked key: got %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["error"] != "key_revoked" {
+		t.Errorf("error = %v, want key_revoked", resp["error"])
+	}
+	if len(store.keys) != 1 {
+		t.Errorf("store key count = %d, want 1 (no new key created)", len(store.keys))
+	}
+}
+
+func TestHandleKeyRotate_RejectsExpiredKey(t *testing.T) {
+	state := newTestCollectorState()
+	store := state.keyStore.(*memoryKeyStore)
+
+	expiredAt := time.Now().Add(-5 * time.Minute)
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          "kexpired1",
+		KeyID:       "kexpired1",
+		SecretHash:  auth.HashSecret("secret", state.serverSecret),
+		Kind:        auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleIngestServer},
+		AllowedEnvs: []string{"live"},
+		ExpiresAt:   &expiredAt,
+	}); err != nil {
+		t.Fatalf("create key: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/keys/kexpired1/rotate", nil)
+	req.SetPathValue("id", "kexpired1")
+	rec := httptest.NewRecorder()
+	state.handleKeyRotate(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("rotate expired key: got %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["error"] != "key_expired" {
+		t.Errorf("error = %v, want key_expired", resp["error"])
+	}
+	if len(store.keys) != 1 {
+		t.Errorf("store key count = %d, want 1 (no new key created)", len(store.keys))
 	}
 }
