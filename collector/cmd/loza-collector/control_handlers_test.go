@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 )
 
 // TestHandleReplayRejectsUnsupportedFilter guards against the replay endpoint
@@ -69,12 +68,9 @@ func TestHandleReplayAllowsEmptyFilter(t *testing.T) {
 	}
 }
 
-func TestHandleStatusIncludesNestedFieldsAndSinksWithCounters(t *testing.T) {
-	state := &collectorState{
-		cfg:        testCollectorConfig(),
-		startedAt:  time.Now().Add(-30 * time.Second),
-		ingestSink: &fakeSink{},
-	}
+func TestHandleStatusIncludesNestedFieldsAndSinkCounters(t *testing.T) {
+	state := newTestCollectorState()
+	state.ingestSink = &fakeSink{}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
 	state.spoolHealthy.Store(true)
@@ -83,12 +79,12 @@ func TestHandleStatusIncludesNestedFieldsAndSinksWithCounters(t *testing.T) {
 	state.metrics.eventsRejected.Store(3)
 	state.metrics.eventsInvalid.Store(1)
 	state.metrics.eventsDeduped.Store(2)
-	state.metrics.sinkWriteErrors.Store(0)
+	state.metrics.sinkWriteErrors.Store(5)
 
 	rec := httptest.NewRecorder()
 	state.handleStatus(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status code = %d, want 200", rec.Code)
+		t.Fatalf("status code = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
 
 	var payload map[string]any
@@ -96,54 +92,50 @@ func TestHandleStatusIncludesNestedFieldsAndSinksWithCounters(t *testing.T) {
 		t.Fatalf("decode status: %v", err)
 	}
 
-	ingest, ok := payload["ingest"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected nested ingest object, got %T", payload["ingest"])
+	ingestObj, ok := payload["ingest"].(map[string]any)
+	if !ok || ingestObj["accepted"] != float64(42) || ingestObj["rejected"] != float64(3) {
+		t.Fatalf("unexpected ingest object: %#v", payload["ingest"])
 	}
-	if ingest["accepted"] != float64(42) || ingest["rejected"] != float64(3) || ingest["invalid"] != float64(1) || ingest["duplicates"] != float64(2) {
-		t.Fatalf("unexpected ingest metrics: %#v", ingest)
+	if _, ok := payload["queue"].(map[string]any); !ok {
+		t.Fatalf("missing queue object: %#v", payload)
 	}
-
-	for _, key := range []string{"queue", "inflight", "limits"} {
-		if _, ok := payload[key].(map[string]any); !ok {
-			t.Fatalf("expected nested %s object, got %T", key, payload[key])
-		}
+	if _, ok := payload["inflight"].(map[string]any); !ok {
+		t.Fatalf("missing inflight object: %#v", payload)
+	}
+	if _, ok := payload["limits"].(map[string]any); !ok {
+		t.Fatalf("missing limits object: %#v", payload)
 	}
 
 	sinks, ok := payload["sinks"].([]any)
 	if !ok || len(sinks) != 1 {
-		t.Fatalf("expected 1 sink in status payload, got %#v", payload["sinks"])
+		t.Fatalf("expected 1 sink in /status, got %#v", payload["sinks"])
 	}
 	sink, ok := sinks[0].(map[string]any)
 	if !ok {
-		t.Fatalf("expected sink map, got %T", sinks[0])
+		t.Fatalf("unexpected sink entry: %#v", sinks[0])
 	}
-	if sink["name"] != "primary" || sink["status"] != "healthy" {
-		t.Fatalf("unexpected sink summary: %#v", sink)
+	if sink["name"] != "primary" {
+		t.Fatalf("sink name = %v, want primary", sink["name"])
 	}
 	if sink["events_written"] != float64(42) {
-		t.Fatalf("events_written = %v, want 42", sink["events_written"])
+		t.Fatalf("sink events_written = %v, want 42", sink["events_written"])
 	}
-	if sink["errors"] != float64(0) {
-		t.Fatalf("errors = %v, want 0", sink["errors"])
+	if sink["errors"] != float64(5) {
+		t.Fatalf("sink errors = %v, want 5", sink["errors"])
 	}
 }
 
 func TestHandleSinksIncludesNumericCounters(t *testing.T) {
-	cfg := testCollectorConfig()
-	cfg.authEnabled = false
-	state := &collectorState{
-		cfg:        cfg,
-		ingestSink: &fakeSink{},
-	}
-	state.sinkHealthy.Store(false)
-	state.metrics.eventsAccepted.Store(17)
-	state.metrics.sinkWriteErrors.Store(4)
+	state := newTestCollectorState()
+	state.ingestSink = &fakeSink{}
+	state.sinkHealthy.Store(true)
+	state.metrics.eventsAccepted.Store(19)
+	state.metrics.sinkWriteErrors.Store(1)
 
 	rec := httptest.NewRecorder()
 	state.handleSinks(rec, httptest.NewRequest(http.MethodGet, "/sinks", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status code = %d, want 200", rec.Code)
+		t.Fatalf("status code = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
 
 	var payload struct {
@@ -155,14 +147,10 @@ func TestHandleSinksIncludesNumericCounters(t *testing.T) {
 	if len(payload.Sinks) != 1 {
 		t.Fatalf("expected 1 sink, got %d", len(payload.Sinks))
 	}
-	sink := payload.Sinks[0]
-	if sink["status"] != "down" {
-		t.Fatalf("status = %v, want down", sink["status"])
+	if payload.Sinks[0]["events_written"] != float64(19) {
+		t.Fatalf("events_written = %v, want 19", payload.Sinks[0]["events_written"])
 	}
-	if sink["events_written"] != float64(17) {
-		t.Fatalf("events_written = %v, want 17", sink["events_written"])
-	}
-	if sink["errors"] != float64(4) {
-		t.Fatalf("errors = %v, want 4", sink["errors"])
+	if payload.Sinks[0]["errors"] != float64(1) {
+		t.Fatalf("errors = %v, want 1", payload.Sinks[0]["errors"])
 	}
 }

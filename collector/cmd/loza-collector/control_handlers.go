@@ -59,7 +59,7 @@ func (s *collectorState) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"max_inflight_events":   s.config().maxInflightEvents,
 			"max_queue_bytes":       s.config().maxQueueBytes,
 		},
-		"sinks": s.currentSinkStatuses(),
+		"sinks": s.collectSinkStatuses(),
 	})
 }
 
@@ -68,7 +68,7 @@ func (s *collectorState) handleSinks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sinks": s.currentSinkStatuses()})
+	writeJSON(w, http.StatusOK, map[string]any{"sinks": s.collectSinkStatuses()})
 }
 
 func (s *collectorState) handleSink(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +78,7 @@ func (s *collectorState) handleSink(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	if sink, ok := s.findSinkByName(name); ok {
-		writeJSON(w, http.StatusOK, s.sinkStatusWithMetrics(sink.Name, s.effectiveSinkHealthy(), ""))
+		writeJSON(w, http.StatusOK, s.sinkStatusFor(sink.Name, s.effectiveSinkHealthy(), ""))
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "sink_not_found"})
@@ -110,18 +110,18 @@ func (s *collectorState) handleSinkTest(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		s.sinkHealthy.Store(false)
 		s.metrics.sinkWriteErrors.Add(1)
-	} else {
-		s.sinkHealthy.Store(true)
-	}
-	result := s.sinkStatusWithMetrics(sink.Name, err == nil, "")
-	result["latency_ms"] = time.Since(start).Milliseconds()
-	result["tested_at"] = time.Now().UTC().Format(time.RFC3339Nano)
-	result["check"] = "writeability"
-	if err != nil {
-		result["last_error"] = err.Error()
+		result := s.sinkStatusFor(sink.Name, false, err.Error())
+		result["latency_ms"] = time.Since(start).Milliseconds()
+		result["tested_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		result["check"] = "writeability"
 		writeJSON(w, http.StatusServiceUnavailable, result)
 		return
 	}
+	s.sinkHealthy.Store(true)
+	result := s.sinkStatusFor(sink.Name, true, "")
+	result["latency_ms"] = time.Since(start).Milliseconds()
+	result["tested_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	result["check"] = "writeability"
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -141,21 +141,21 @@ func (s *collectorState) uptimeSeconds(now time.Time) int64 {
 	return int64(now.Sub(s.startedAt) / time.Second)
 }
 
-func (s *collectorState) sinkStatusWithMetrics(name string, healthy bool, lastErr string) map[string]any {
+func (s *collectorState) sinkStatusFor(name string, healthy bool, lastErr string) map[string]any {
 	result := sinkStatus(name, healthy, lastErr)
 	result["events_written"] = s.metrics.eventsAccepted.Load()
 	result["errors"] = s.metrics.sinkWriteErrors.Load()
 	return result
 }
 
-func (s *collectorState) currentSinkStatuses() []map[string]any {
+func (s *collectorState) collectSinkStatuses() []map[string]any {
 	sinks := s.sinksForShutdown()
 	out := make([]map[string]any, 0, len(sinks))
 	for _, sink := range sinks {
-		out = append(out, s.sinkStatusWithMetrics(sink.Name, s.effectiveSinkHealthy(), ""))
+		out = append(out, s.sinkStatusFor(sink.Name, s.effectiveSinkHealthy(), ""))
 	}
 	if len(out) == 0 && s.ingestSink != nil {
-		out = append(out, s.sinkStatusWithMetrics(s.ingestSink.Name(), s.effectiveSinkHealthy(), ""))
+		out = append(out, s.sinkStatusFor(s.ingestSink.Name(), s.effectiveSinkHealthy(), ""))
 	}
 	return out
 }
@@ -191,16 +191,20 @@ func (s *collectorState) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// isAuthorized only proves authentication; require the read permission here
-	// as defense in depth for direct handler calls. Router authorization differs
-	// by route family: legacy routes use RequirePermission (role-based), while
-	// canonical routes use AuthorizesCollector, which intentionally supports
-	// roleless collector grants. Accept either form so neither is broken.
+	// as defense in depth for direct handler calls. Collector-scoped credentials
+	// must satisfy AuthorizesCollector for the resolved scope rather than
+	// short-circuiting on role permissions, while unscoped legacy role
+	// credentials continue to use HasPermission.
 	if s.config().authEnabled {
 		ac := auth.GetAuthContext(r.Context())
 		scope, hasScope := publichttp.AuthorizedCollectorFromContext(r.Context())
-		allowed := ac != nil && ac.HasPermission(auth.PermEventsRead)
-		if !allowed && ac != nil && hasScope {
-			allowed = ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsRead)
+		var allowed bool
+		if ac != nil {
+			if len(ac.CollectorGrants) > 0 {
+				allowed = hasScope && ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsRead)
+			} else {
+				allowed = ac.HasPermission(auth.PermEventsRead)
+			}
 		}
 		if !allowed {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "query_permission_required"})
