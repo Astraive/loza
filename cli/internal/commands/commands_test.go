@@ -846,17 +846,30 @@ func TestGraphServiceHitsCortexAPI(t *testing.T) {
 }
 
 func TestDebugEventQueriesCollector(t *testing.T) {
+	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"columns":["event_id","event"],"rows":[["evt_1","test.event"]]}`))
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"columns":["event_id","event"],"rows":[{"event_id":"evt_1","event":"test.event"}],"row_count":1}`))
 	}))
 	defer srv.Close()
 
 	cfg := config.Config{CollectorURL: srv.URL}
 	if err := DebugCommand(context.Background(), cfg, []string{"event", "evt_1"}); err != nil {
 		t.Fatalf("debug event: %v", err)
+	}
+	if _, hasQuery := gotBody["query"]; hasQuery {
+		t.Fatalf("debug event must not send raw query field: %#v", gotBody)
+	}
+	if _, hasSQL := gotBody["sql"]; hasSQL {
+		t.Fatalf("debug event must not send raw sql field: %#v", gotBody)
+	}
+	if gotBody["event_id"] != "evt_1" || gotBody["limit"] != float64(1) {
+		t.Fatalf("unexpected debug event request body: %#v", gotBody)
 	}
 }
 
@@ -880,21 +893,48 @@ func TestDebugPipelineShowsStatus(t *testing.T) {
 }
 
 func TestExportAcceptsOutputFlag(t *testing.T) {
+	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[["evt_1"]]}`))
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"},{"event_id":"evt_2"}],"row_count":2}`))
 	}))
 	defer srv.Close()
 
-	path := filepath.Join(t.TempDir(), "events.json")
+	path := filepath.Join(t.TempDir(), "events.ndjson")
 	cfg := config.Config{CollectorURL: srv.URL}
-	if err := ExportCommand(cfg, []string{"--output", path}); err != nil {
+	if err := ExportCommand(cfg, []string{"--output", path, "--limit", "50"}); err != nil {
 		t.Fatalf("export: %v", err)
 	}
-	if _, err := os.Stat(path); err != nil {
+	if _, hasQuery := gotBody["query"]; hasQuery {
+		t.Fatalf("export must not send raw query field: %#v", gotBody)
+	}
+	if _, hasSQL := gotBody["sql"]; hasSQL {
+		t.Fatalf("export must not send raw sql field: %#v", gotBody)
+	}
+	if gotBody["limit"] != float64(50) {
+		t.Fatalf("unexpected export request body: %#v", gotBody)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatalf("expected export output file at %s: %v", path, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 NDJSON lines, got %d: %q", len(lines), string(raw))
+	}
+	for i, wantID := range []string{"evt_1", "evt_2"} {
+		var row map[string]any
+		if err := json.Unmarshal([]byte(lines[i]), &row); err != nil {
+			t.Fatalf("line %d is not valid JSON %q: %v", i, lines[i], err)
+		}
+		if row["event_id"] != wantID {
+			t.Fatalf("line %d event_id = %#v, want %q", i, row["event_id"], wantID)
+		}
 	}
 }
 

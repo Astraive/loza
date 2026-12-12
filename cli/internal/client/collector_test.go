@@ -53,6 +53,46 @@ func TestQueryReturnsErrorOnOversizedResponse(t *testing.T) {
 	}
 }
 
+func TestQueryScopedSendsStructuredPayloadWithoutRawSQL(t *testing.T) {
+	var gotPath, gotMethod, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"a-1"}],"row_count":1}`))
+	}))
+	defer srv.Close()
+
+	body, err := QueryScoped(srv.URL, ScopedQueryRequest{Limit: 1, EventID: "a-1"})
+	if err != nil {
+		t.Fatalf("QueryScoped: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/query" {
+		t.Fatalf("got %s %s, want POST /query", gotMethod, gotPath)
+	}
+	if strings.Contains(gotBody, `"query"`) || strings.Contains(gotBody, `"sql"`) {
+		t.Fatalf("QueryScoped must not send raw SQL fields: %s", gotBody)
+	}
+	if gotBody != `{"limit":1,"event_id":"a-1"}` {
+		t.Fatalf("body = %s, want {\"limit\":1,\"event_id\":\"a-1\"}", gotBody)
+	}
+	if !strings.Contains(string(body), `"a-1"`) {
+		t.Fatalf("unexpected response body: %s", string(body))
+	}
+}
+
+func TestQueryScopedReturnsErrorOnOversizedResponse(t *testing.T) {
+	srv := readResponseBodyOversizedServer(t)
+	body, err := QueryScoped(srv.URL, ScopedQueryRequest{Limit: 10})
+	if err == nil {
+		t.Fatalf("expected an error for an oversized response, got %d bytes", len(body))
+	}
+	if !strings.Contains(err.Error(), "response too large") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestFetchSchemaReturnsErrorOnOversizedResponse(t *testing.T) {
 	srv := readResponseBodyOversizedServer(t)
 	body, err := FetchSchema(srv.URL)

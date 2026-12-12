@@ -33,13 +33,15 @@ func debugEvent(ctx context.Context, cfg config.Config, args []string) error {
 		return fmt.Errorf("usage: loza debug event <event_id>")
 	}
 	eventID := args[0]
-	// Validate event_id is a safe identifier to prevent SQL injection
+	// Validate event_id is a safe identifier
 	// Allow alphanumerics, underscores, hyphens, and colons (for UUID-style IDs)
 	if !isValidEventID(eventID) {
 		return fmt.Errorf("invalid event_id: must match [a-zA-Z0-9_:-]+")
 	}
-	sql := fmt.Sprintf("SELECT * FROM events WHERE event_id = %s LIMIT 1", quoteSQLString(eventID))
-	body, err := client.Query(cfg.CollectorURL, "duckdb", sql)
+	body, err := client.QueryScoped(cfg.CollectorURL, client.ScopedQueryRequest{
+		EventID: eventID,
+		Limit:   1,
+	})
 	if err != nil {
 		return fmt.Errorf("query event: %w", err)
 	}
@@ -68,10 +70,6 @@ func debugEvent(ctx context.Context, cfg config.Config, args []string) error {
 		fmt.Println("Event not found")
 	}
 	return nil
-}
-
-func quoteSQLString(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
 
 func debugPipeline(ctx context.Context, cfg config.Config) error {
