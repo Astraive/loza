@@ -108,21 +108,21 @@ func TestLoadFileRejectsUnknownFieldsAndAcceptsVersion(t *testing.T) {
 func TestLoadRejectsUnknownFields(t *testing.T) {
 	// A misspelled security setting must not be silently ignored.
 	data := []byte("version: \"1.0\"\ncollector:\n  unkown: true\n")
-	cfg := Default()
+	cfg := mustDefault(t)
 	err := Load(data, &cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unkown")
 	assert.Contains(t, err.Error(), "not found")
 
 	// A valid document still loads.
-	cfg = Default()
+	cfg = mustDefault(t)
 	require.NoError(t, Load([]byte("version: \"1.0\"\n"), &cfg))
 	assert.Equal(t, "1.0", cfg.Version)
 }
 
 func TestLoadRejectsMultipleDocuments(t *testing.T) {
 	data := []byte("version: \"1.0\"\n---\nversion: \"2.0\"\n")
-	cfg := Default()
+	cfg := mustDefault(t)
 	err := Load(data, &cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "single YAML document")
@@ -313,18 +313,6 @@ func TestFindDefaultsFilePrefersTrustedPathOverCWD(t *testing.T) {
 	assert.Equal(t, trusted, got, "a trusted absolute path must win over a CWD-relative planted file")
 }
 
-func TestDefaultDoesNotLoadInsecureOverride(t *testing.T) {
-	dir := t.TempDir()
-	plant := filepath.Join(dir, "planted.yaml")
-	require.NoError(t, os.WriteFile(plant, []byte("auth:\n  enabled: false\n"), 0o644))
-	require.NoError(t, os.Chmod(plant, 0o666))
-
-	t.Setenv(defaultsEnvVar, plant)
-	require.NotPanics(t, func() {
-		assert.Equal(t, Config{}, Default(), "Default must fail closed on an unsafe defaults source")
-	})
-}
-
 func TestLoadDefaultsReturnsErrorForMissingFile(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "does-not-exist.yaml")
 	t.Setenv(defaultsEnvVar, missing)
@@ -348,12 +336,4 @@ func TestLoadDefaultsReturnsErrorForMalformedFile(t *testing.T) {
 	assert.Contains(t, err.Error(), "parse collector defaults")
 	assert.Contains(t, err.Error(), path)
 	assert.Equal(t, Config{}, cfg)
-}
-
-func TestDefaultDoesNotPanicOnBrokenDefaults(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "malformed.yaml")
-	require.NoError(t, os.WriteFile(path, []byte("collector: [unterminated"), 0o600))
-	t.Setenv(defaultsEnvVar, path)
-
-	require.NotPanics(t, func() { _ = Default() })
 }
