@@ -209,10 +209,11 @@ type RoutesConfig struct {
 }
 
 type StorageConfig struct {
-	Primary          string `yaml:"primary"`
-	Connection       string `yaml:"connection"`
-	EncryptionKeyEnv string `yaml:"encryption_key_env"`
-	EncryptionKey    string `yaml:"-"`
+	Primary           string `yaml:"primary"`
+	Connection        string `yaml:"connection"`
+	EncryptionKeyEnv  string `yaml:"encryption_key_env"`
+	EncryptionKey     string `yaml:"-"`
+	AllowEphemeralKey bool   `yaml:"allow_ephemeral_key"`
 }
 
 // DatabaseConfig contains named, Collector-owned query connections.

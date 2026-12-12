@@ -1,11 +1,42 @@
 package commands
 
 import (
+	"context"
 	"os/exec"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/cli/internal/config"
 )
+
+func TestCollectorDevCmdUsesRelativePackageAndConfigPaths(t *testing.T) {
+	cfg := config.Config{CollectorRepoPath: "./collector"}
+	cmd := collectorDevCmd(context.Background(), cfg)
+
+	if cmd.Dir != "./collector" {
+		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, "./collector")
+	}
+	wantArgs := []string{"go", "run", "./cmd/loza-collector", "run", "-c", filepath.Join("configs", "loza.local.yaml")}
+	if !reflect.DeepEqual(cmd.Args, wantArgs) {
+		t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
+	}
+}
+
+func TestCortexDevCmdUsesRelativePackageAndConfigPaths(t *testing.T) {
+	cfg := config.Config{CortexRepoPath: "./cortex"}
+	cmd := cortexDevCmd(context.Background(), cfg)
+
+	if cmd.Dir != "./cortex" {
+		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, "./cortex")
+	}
+	wantArgs := []string{"go", "run", "./cmd/server", "--config", filepath.Join("configs", "loza-cortex.defaults.yaml")}
+	if !reflect.DeepEqual(cmd.Args, wantArgs) {
+		t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
+	}
+}
 
 // startLongRunningCollector starts a stand-in for the collector server: a
 // single process that never exits on its own and ignores SIGTERM/INT, so only
