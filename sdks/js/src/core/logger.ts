@@ -11,6 +11,12 @@ import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
 import type { StatsHandler } from '../sinks/standard-sinks.ts';
 import { encodeJSON } from '../jsonenc/encoder.ts';
 import { getEvent, runWithEvent } from './context.ts';
+import {
+  extractHeaders,
+  generateSpanId,
+  isSampledTraceFlags,
+  isValidTraceFlags,
+} from './trace-context.ts';
 import { LevelDebug, LevelInfo, LevelNotice, LevelWarn, LevelError, LevelFatal, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
 import { sanitizeEvent } from './sanitize.ts';
@@ -180,8 +186,18 @@ export class Logger {
 
     if (!ctx.markEmitted()) return null;
 
-    // Apply sampler
-    if (this.cfg.sampler && !this.cfg.sampler(ctx)) {
+    // Apply W3C sampled bit when a valid parent traceparent flag is present;
+    // otherwise evaluate the configured SDK sampler and record its decision
+    // into traceFlags so outbound injection propagates it downstream.
+    let sampled: boolean;
+    if (ctx.traceFlags && isValidTraceFlags(ctx.traceFlags)) {
+      sampled = isSampledTraceFlags(ctx.traceFlags);
+    } else {
+      sampled = !this.cfg.sampler || this.cfg.sampler(ctx);
+      ctx.traceFlags = sampled ? '01' : '00';
+    }
+    if (!sampled) {
+      (this.cfg.statsHandler as { onDrop?: (reason: string) => void } | undefined)?.onDrop?.('sampled');
       ctx.markEmittedDone();
       return null;
     }
@@ -482,10 +498,13 @@ export function fromRequest(req: any, logger?: Logger): Event {
   const method = req?.method ?? req?.httpMethod ?? 'GET';
   const path = req?.path ?? req?.url ?? req?.originalUrl ?? req?.pathname ?? '/';
   const route = req?.route?.path ?? req?.route ?? req?.urlPattern ?? path;
-  const requestId = req?.headers?.['x-request-id'] ?? req?.requestId ?? '';
-  const traceId = req?.headers?.['traceparent'] ?? req?.headers?.['x-trace-id'] ?? req?.traceId ?? '';
-  const userAgent = req?.headers?.['user-agent'] ?? req?.userAgent ?? '';
-  const referer = req?.headers?.['referer'] ?? req?.headers?.['referrer'] ?? '';
+  const extracted = extractHeaders(req?.headers);
+  const requestId = extracted.requestId || req?.requestId || '';
+  const traceId = extracted.traceId || req?.traceId || '';
+  const parentId = extracted.hasTraceparent ? extracted.spanId : '';
+  const spanId = extracted.hasTraceparent ? generateSpanId() : (extracted.spanId || '');
+  const userAgent = req?.headers?.['user-agent'] ?? req?.headers?.['User-Agent'] ?? req?.userAgent ?? '';
+  const referer = req?.headers?.['referer'] ?? req?.headers?.['referrer'] ?? req?.headers?.['Referer'] ?? '';
   const ev = l.startEvent({
     event: 'http.request',
     kind: 'http',
@@ -493,6 +512,13 @@ export function fromRequest(req: any, logger?: Logger): Event {
     path: path,
     route: route,
     level: 'info',
+    requestId: requestId || undefined,
+    traceId: traceId || undefined,
+    spanId: spanId || undefined,
+    parentId: parentId || undefined,
+    traceFlags: extracted.traceFlags || undefined,
+    tracestate: extracted.tracestate || undefined,
+    traceVersion: extracted.traceVersion || undefined,
   });
   if (requestId) ev.enrich(StringAttr('request.id', requestId));
   if (traceId) ev.enrich(StringAttr('trace.id', traceId));

@@ -149,6 +149,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "js",
             "API parity",
         ),
+        Check(
+            "javascript",
+            "w3c_trace_context",
+            ("bun", "test", "tests/w3c-trace-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "W3C Trace Context parsing, propagation, middleware, and sampling",
+        ),
     ],
     "go": [
         Check(
@@ -252,6 +259,20 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ),
             WORKSPACE_ROOT / "sdks" / "go",
             "stable-v1 manifest and dependency boundary",
+        ),
+        Check(
+            "go",
+            "w3c_trace_context",
+            ("go", "test", "./src/core", "-run", "TestW3CTraceContext"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "W3C Trace Context parsing, propagation, and sampling",
+        ),
+        Check(
+            "go",
+            "w3c_trace_context",
+            ("go", "test", "./nethttp", "-run", "TestNetHTTPMiddlewareW3CTraceExtraction"),
+            WORKSPACE_ROOT / "sdks" / "go" / "src" / "middleware",
+            "W3C Trace Context net/http middleware extraction",
         ),
     ],
     "python": [
@@ -375,6 +396,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "py",
             "stable-v1 API parity vs superset manifest",
         ),
+        Check(
+            "python",
+            "w3c_trace_context",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_w3c_trace_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "W3C Trace Context parsing, propagation, middleware, and sampling",
+        ),
     ],
     "rust": [
         Check(
@@ -486,6 +514,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--test", "parity"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "stable-v1 API parity vs superset manifest",
+        ),
+        Check(
+            "rust",
+            "w3c_trace_context",
+            ("cargo", "test", "-q", "--all-features", "--test", "w3c_trace_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "W3C Trace Context parsing, propagation, middleware, and sampling",
         ),
     ],
     "lql": [

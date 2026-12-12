@@ -86,3 +86,25 @@ func IncidentIDFromContext(ctx context.Context) string {
 	defer ev.MuUnlock()
 	return ev.IncidentID
 }
+
+// TraceFlagsFromContext returns the W3C trace_flags from ctx when present.
+func TraceFlagsFromContext(ctx context.Context) string {
+	ev := loadEvent(ctx)
+	if ev == nil {
+		return ""
+	}
+	ev.MuLock()
+	defer ev.MuUnlock()
+	return ev.TraceFlags
+}
+
+// TraceStateFromContext returns the W3C tracestate from ctx when present.
+func TraceStateFromContext(ctx context.Context) string {
+	ev := loadEvent(ctx)
+	if ev == nil {
+		return ""
+	}
+	ev.MuLock()
+	defer ev.MuUnlock()
+	return ev.TraceState
+}

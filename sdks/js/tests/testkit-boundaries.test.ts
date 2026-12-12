@@ -27,7 +27,7 @@ function runGoldenFileChecks(filePath: string): void {
 // Canonical snapshot for the deterministic checkpoint event below. Ids and
 // timestamps are pinned via setIdGenerator/setClock, so this literal is stable.
 const EXPECTED_CHECKPOINT_EVENT =
-  '{"schema_version":"v1","event_version":"v1","event_id":"00000000-0000-7000-8000-000000000002","request_id":"00000000-0000-7000-8000-000000000002","timestamp":"2023-11-14T22:13:20.000Z","service":"test","event":"checkpoint","kind":"event","level":"info","event_state":"finished","outcome":"success","environment":"test","runtime":"node","finished_at":"2023-11-14T22:13:20.000Z","attrs":{"secret":"[REDACTED]"},"checkpoints":[{"name":"started","at_ms":0}]}';
+  '{"schema_version":"v1","event_version":"v1","event_id":"00000000-0000-7000-8000-000000000002","request_id":"00000000-0000-7000-8000-000000000002","timestamp":"2023-11-14T22:13:20.000Z","service":"test","event":"checkpoint","kind":"event","level":"info","event_state":"finished","outcome":"success","environment":"test","runtime":"node","trace_flags":"01","finished_at":"2023-11-14T22:13:20.000Z","attrs":{"secret":"[REDACTED]"},"checkpoints":[{"name":"started","at_ms":0}]}';
 
 describe('Testkit boundaries', () => {
   it('creates test loggers and captures emitted events', async () => {

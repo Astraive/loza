@@ -41,6 +41,9 @@ type Event struct {
 	TraceID       string
 	SpanID        string
 	ParentID      string
+	TraceFlags    string
+	TraceState    string
+	TraceVersion  string
 	IncidentID    string
 
 	// ── Classification ───────────────────────────────────────────────────────
@@ -562,6 +565,8 @@ func (e *Event) Get(key string) (any, bool) {
 		return e.TraceID, e.TraceID != ""
 	case "span_id":
 		return e.SpanID, e.SpanID != ""
+	case "trace_flags":
+		return e.TraceFlags, e.TraceFlags != ""
 	case "incident_id":
 		return e.IncidentID, e.IncidentID != ""
 	case "service":
@@ -742,6 +747,17 @@ func (e *Event) Trace() string {
 	return e.TraceID
 }
 
+// Traceparent formats the event's trace context as a W3C traceparent header value.
+func (e *Event) Traceparent() (string, bool) {
+	e.mu.Lock()
+	tid := e.TraceID
+	sid := e.SpanID
+	flags := e.TraceFlags
+	version := e.TraceVersion
+	e.mu.Unlock()
+	return FormatTraceparent(tid, sid, flags, version)
+}
+
 // StartTime returns start time.
 func (e *Event) StartTime() time.Time {
 	e.mu.Lock()
@@ -805,6 +821,9 @@ func (e *Event) Clone() *Event {
 		TraceID:       e.TraceID,
 		SpanID:        e.SpanID,
 		ParentID:      e.ParentID,
+		TraceFlags:    e.TraceFlags,
+		TraceState:    e.TraceState,
+		TraceVersion:  e.TraceVersion,
 		IncidentID:    e.IncidentID,
 		Level:         e.Level,
 		Event:         e.Event,

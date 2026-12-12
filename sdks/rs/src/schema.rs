@@ -52,6 +52,12 @@ impl<'a> EventView<'a> {
     pub fn span_id(&self) -> Option<&str> {
         self.inner.span_id.as_deref()
     }
+    pub fn trace_flags(&self) -> Option<String> {
+        self.inner.effective_trace_flags()
+    }
+    pub fn tracestate(&self) -> Option<&str> {
+        self.inner.tracestate.as_deref()
+    }
     pub fn request_id(&self) -> &str {
         &self.inner.request_id
     }
@@ -144,7 +150,15 @@ pub(crate) fn event_value_for_schema(event: &EventContext, schema: &SchemaConfig
     } else {
         serde_json::to_value(event)
     };
-    value.unwrap_or_else(|_| Value::Object(Map::new()))
+    let mut value = value.unwrap_or_else(|_| Value::Object(Map::new()));
+    if let Value::Object(ref mut obj) = value {
+        if !obj.contains_key("trace_flags") {
+            if let Some(flags) = event.effective_trace_flags() {
+                obj.insert("trace_flags".to_string(), Value::String(flags));
+            }
+        }
+    }
+    value
 }
 
 pub fn encode_schema(event: &EventContext, schema: &SchemaConfig) -> Value {

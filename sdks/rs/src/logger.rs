@@ -288,7 +288,19 @@ impl Logger {
             self.notify_drop("validation");
             return Err(err);
         }
-        if !sampling::should_sample(ctx, &self.config.sampler) {
+        let sampled = match ctx
+            .effective_trace_flags()
+            .as_deref()
+            .and_then(crate::core::span::is_sampled_trace_flags)
+        {
+            Some(decision) => decision,
+            None => {
+                let decision = sampling::should_sample(ctx, &self.config.sampler);
+                ctx.set_local_trace_flags(if decision { "01" } else { "00" });
+                decision
+            }
+        };
+        if !sampled {
             ctx.mark_delivery_accepted(Some(""));
             self.metrics.record_event_dropped("sampled");
             self.notify_drop("sampled");
