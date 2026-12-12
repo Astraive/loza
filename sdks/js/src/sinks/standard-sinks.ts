@@ -418,9 +418,17 @@ export class HTTPBatchSink implements Sink {
           const retryAfterMs = result.response.retry_after_ms
             ?? this.parseRetryAfter(result.retryAfterHeader);
 
+          const ackDetail = result.response.acks?.find(
+            (a) => a.status === 'invalid' || a.status === 'rejected',
+          );
+          const detail =
+            ackDetail?.reason ||
+            ackDetail?.message ||
+            result.response.error ||
+            result.response.reason ||
+            `accepted=${result.response.accepted} rejected=${result.response.rejected}`;
           lastError = new Error(
-            `collector reported ${outcome === 'retryable' ? 'retryable errors' : 'batch failure'}: ` +
-            `${result.response.error || result.response.reason || `accepted=${result.response.accepted} rejected=${result.response.rejected}`}`
+            `collector reported ${outcome === 'retryable' ? 'retryable errors' : 'batch failure'}: ${detail}`
           );
 
           if (outcome === 'retryable' && attempt < this.retries) {
@@ -507,8 +515,24 @@ export class HTTPBatchSink implements Sink {
     if (statusCode >= 300) return 'permanent';
 
     // Response status-based
+    if (
+      response.status === 'quarantined' &&
+      (response.rejected ?? 0) <= 0 &&
+      (response.invalid ?? 0) <= 0 &&
+      !response.acks?.some((a) => a.status === 'rejected' || a.status === 'invalid')
+    ) {
+      return 'success';
+    }
     if (response.status === 'rejected' || response.status === 'invalid') {
       return response.accepted > 0 ? 'retryable' : 'permanent';
+    }
+    if (
+      response.status === 'partial' ||
+      (response.rejected ?? 0) > 0 ||
+      (response.invalid ?? 0) > 0 ||
+      response.acks?.some((a) => a.status === 'rejected' || a.status === 'invalid')
+    ) {
+      return 'permanent';
     }
 
     return 'success';

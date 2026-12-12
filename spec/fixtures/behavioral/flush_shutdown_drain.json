@@ -1,0 +1,48 @@
+{
+  "schema_version": "v1",
+  "name": "flush_shutdown_drain",
+  "domain": "flush_shutdown",
+  "description": "Flush and shutdown drain all emitted events cleanly without dropping payloads.",
+  "config": {
+    "service": "checkout"
+  },
+  "events": [
+    {
+      "params": {
+        "service": "checkout",
+        "event": "session.started",
+        "kind": "event"
+      },
+      "attrs": {
+        "session.id": "sess_1"
+      },
+      "finish": {
+        "outcome": "success"
+      }
+    },
+    {
+      "params": {
+        "service": "checkout",
+        "event": "session.ended",
+        "kind": "event"
+      },
+      "attrs": {
+        "session.id": "sess_1"
+      },
+      "finish": {
+        "outcome": "success"
+      }
+    }
+  ],
+  "actions": [
+    "flush",
+    "shutdown"
+  ],
+  "expected": {
+    "emitted_count": 2,
+    "event_names": [
+      "session.started",
+      "session.ended"
+    ]
+  }
+}

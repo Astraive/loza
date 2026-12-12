@@ -1,0 +1,32 @@
+{
+  "schema_version": "v1",
+  "name": "config_precedence_override",
+  "domain": "config_precedence",
+  "description": "Explicit programmatic configuration overrides environment variables for service and environment fields.",
+  "env": {
+    "LOZA_SERVICE": "env-service",
+    "LOZA_ENVIRONMENT": "staging"
+  },
+  "config": {
+    "service": "code-service",
+    "environment": "production"
+  },
+  "params": {
+    "event": "config.precedence",
+    "kind": "event"
+  },
+  "attrs": {
+    "check": "precedence"
+  },
+  "finish": {
+    "outcome": "success"
+  },
+  "expected": {
+    "equals": {
+      "service": "code-service",
+      "environment": "production",
+      "event": "config.precedence",
+      "outcome": "success"
+    }
+  }
+}

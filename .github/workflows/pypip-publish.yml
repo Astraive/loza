@@ -47,7 +47,7 @@ jobs:
         working-directory: .
 
       - name: Install build tooling
-        run: python -m pip install build twine pytest
+        run: python -m pip install build twine pytest jsonschema
 
       - name: Install package
         run: python -m pip install -e .

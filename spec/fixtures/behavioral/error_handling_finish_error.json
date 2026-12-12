@@ -1,0 +1,33 @@
+{
+  "schema_version": "v1",
+  "name": "error_handling_finish_error",
+  "domain": "error_handling",
+  "description": "Finishing an event with an error records outcome=error, finished state, and the error message in the emitted payload.",
+  "params": {
+    "service": "checkout",
+    "event": "payment.charge",
+    "kind": "event"
+  },
+  "attrs": {
+    "order.id": "ord_err_1"
+  },
+  "finish": {
+    "outcome": "error",
+    "error_message": "card declined"
+  },
+  "expected": {
+    "present": [
+      "event_id",
+      "timestamp",
+      "outcome",
+      "event_state"
+    ],
+    "equals": {
+      "service": "checkout",
+      "event": "payment.charge",
+      "outcome": "error",
+      "event_state": "finished"
+    },
+    "error_message_contains": "card declined"
+  }
+}
