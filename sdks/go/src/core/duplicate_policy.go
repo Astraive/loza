@@ -47,7 +47,7 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 	switch policy {
 	case ErrorOnDuplicate:
 		return applyStrictModeCollisionPolicy(ev, StrictModeEnforce)
-	case CanonicalWins, AttrWins, KeepBothUnderAttrs, DropDuplicateAttr:
+	case CanonicalWins, UserWins, KeepBoth, DropDuplicateAttr: //nolint:staticcheck // preserve legacy numeric value 3
 		return applyStrictModeCollisionPolicy(ev, StrictModeWarn)
 	default:
 		return fmt.Errorf("loza: unknown duplicate field policy %d", policy)
