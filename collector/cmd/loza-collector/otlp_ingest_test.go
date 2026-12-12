@@ -25,8 +25,11 @@ func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 // the kind of internal detail that must never be reflected to an OTLP client.
 type errorDedupeStore struct{ err error }
 
-func (s errorDedupeStore) SeenBefore(context.Context, string, time.Duration) (bool, error) {
+func (s errorDedupeStore) IsDuplicate(context.Context, string) (bool, error) {
 	return false, s.err
+}
+func (s errorDedupeStore) Record(context.Context, string, time.Duration) error {
+	return s.err
 }
 func (s errorDedupeStore) Close() error { return nil }
 

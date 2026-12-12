@@ -212,22 +212,26 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
-			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
+			// For spool/hybrid mode, check duplicates before writes and record
+			// keys only after durable spool (and hybrid queue) writes succeed.
+			var dedupeKey string
 			if s.dedupeEnabled() {
-				dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
-				if ok {
-					duplicate, err := s.isDuplicate(dedupeValue)
-					if err != nil {
-						s.metrics.eventsRejected.Add(1)
-						resp.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
-						logJSON("error", "collector_dedupe_failed", map[string]any{"error": err.Error()})
-						continue
-					}
-					if duplicate {
-						s.metrics.eventsDeduped.Add(1)
-						s.metrics.eventsAccepted.Add(1)
-						resp.AddDuplicate(i, eventID)
-						continue
+				if dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey); ok {
+					dedupeKey = processing.BuildScopedDedupeKey(raw, dedupeValue)
+					if dedupeKey != "" {
+						duplicate, err := s.isDuplicate(r.Context(), dedupeKey)
+						if err != nil {
+							s.metrics.eventsRejected.Add(1)
+							resp.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
+							logJSON("error", "collector_dedupe_failed", map[string]any{"error": err.Error()})
+							continue
+						}
+						if duplicate {
+							s.metrics.eventsDeduped.Add(1)
+							s.metrics.eventsAccepted.Add(1)
+							resp.AddDuplicate(i, eventID)
+							continue
+						}
 					}
 				}
 			}
@@ -246,6 +250,11 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 					s.metrics.eventsRejected.Add(1)
 					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
 					continue
+				}
+			}
+			if dedupeKey != "" {
+				if err := s.recordDuplicate(r.Context(), dedupeKey); err != nil {
+					logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
 				}
 			}
 		} else {
@@ -517,18 +526,21 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			raw = prepared
 		}
 
+		var dedupeKey string
 		if s.dedupeEnabled() {
-			eventID, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
-			if ok {
-				duplicate, err := s.isDuplicate(eventID)
-				if err != nil {
-					return accepted, fmt.Errorf("dedupe unavailable: %w", err)
-				}
-				if duplicate {
-					accepted++
-					s.metrics.eventsAccepted.Add(1)
-					s.metrics.eventsDeduped.Add(1)
-					continue
+			if eventID, ok := validation.ExtractStringPath(raw, s.config().dedupeKey); ok {
+				dedupeKey = processing.BuildScopedDedupeKey(raw, eventID)
+				if dedupeKey != "" {
+					duplicate, err := s.isDuplicate(ctx, dedupeKey)
+					if err != nil {
+						return accepted, fmt.Errorf("dedupe unavailable: %w", err)
+					}
+					if duplicate {
+						accepted++
+						s.metrics.eventsAccepted.Add(1)
+						s.metrics.eventsDeduped.Add(1)
+						continue
+					}
 				}
 			}
 		}
@@ -580,6 +592,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				continue
 			}
 			s.sinkHealthy.Store(true)
+		}
+
+		if dedupeKey != "" {
+			if err := s.recordDuplicate(ctx, dedupeKey); err != nil {
+				logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
+			}
 		}
 
 		accepted++

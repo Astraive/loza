@@ -57,20 +57,8 @@ func (s *collectorState) effectiveDiskHealthy() bool {
 	return s.diskHealthy.Load()
 }
 
-func (s *collectorState) ensureProcessor() error {
-	s.processorMu.Lock()
-	defer s.processorMu.Unlock()
-	if s.processorClosed {
-		return errProcessorClosed
-	}
-	if s.processor != nil {
-		return nil
-	}
-	if s.rng == nil {
-		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
-	}
-	cfg := s.config()
-	processor, err := processing.New(processing.Config{
+func (s *collectorState) processorConfig(cfg collectorConfig) processing.Config {
+	return processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
 		RetryEnabled:            cfg.retryEnabled,
 		RetryMaxAttempts:        cfg.retryMaxAttempts,
@@ -90,8 +78,19 @@ func (s *collectorState) ensureProcessor() error {
 		DedupeEnabled:           s.dedupeEnabled(),
 		DedupeKey:               cfg.dedupeKey,
 		DedupeWindow:            cfg.dedupeWindow,
+		DedupeBackend:           cfg.dedupeBackend,
+		DedupeRedisAddr:         cfg.dedupeRedisAddr,
+		DedupeRedisPassword:     cfg.dedupeRedisPassword,
+		DedupeRedisDB:           cfg.dedupeRedisDB,
+		DedupeRedisPrefix:       cfg.dedupeRedisPrefix,
 		OnDiskFull: func() {
 			s.diskHealthy.Store(false)
+		},
+		OnDLQWriteFail: func(n int64) {
+			s.metrics.sinkWriteErrors.Add(n)
+		},
+		OnSchemaWarn: func(err error) {
+			logJSON("warn", "schema_validation_warning", map[string]any{"error": err.Error()})
 		},
 		Schema: processing.SchemaConfig{
 			Mode:           schemaModeForProcessor(s),
@@ -109,7 +108,23 @@ func (s *collectorState) ensureProcessor() error {
 		LogFunc: func(level string, message string, fields map[string]any) {
 			logJSON(level, message, fields)
 		},
-	}, s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+	}
+}
+
+func (s *collectorState) ensureProcessor() error {
+	s.processorMu.Lock()
+	defer s.processorMu.Unlock()
+	if s.processorClosed {
+		return errProcessorClosed
+	}
+	if s.processor != nil {
+		return nil
+	}
+	if s.rng == nil {
+		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	cfg := s.config()
+	processor, err := processing.New(s.processorConfig(cfg), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
 	if err != nil {
 		return err
 	}
@@ -143,12 +158,15 @@ func (s *collectorState) convertSchemaRegistry() []processing.SchemaRegistryEntr
 	return out
 }
 
-func (s *collectorState) isDuplicate(value string) (bool, error) {
+func (s *collectorState) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
 	if s.dedupeStore != nil {
-		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, s.config().dedupeWindow)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		seen, err := s.dedupeStore.IsDuplicate(ctx, value)
 		if err != nil {
 			return false, err
 		}
@@ -157,14 +175,40 @@ func (s *collectorState) isDuplicate(value string) (bool, error) {
 	s.dedupeMu.Lock()
 	defer s.dedupeMu.Unlock()
 	now := time.Now()
+	window := s.config().dedupeWindow
 	for k, ts := range s.dedupeSeenAt {
-		if now.Sub(ts) > s.config().dedupeWindow {
+		if now.Sub(ts) > window {
 			delete(s.dedupeSeenAt, k)
 		}
 	}
-	if ts, ok := s.dedupeSeenAt[value]; ok && now.Sub(ts) <= s.config().dedupeWindow {
+	if ts, ok := s.dedupeSeenAt[value]; ok && now.Sub(ts) <= window {
 		return true, nil
 	}
-	s.dedupeSeenAt[value] = now
 	return false, nil
+}
+
+func (s *collectorState) recordDuplicate(ctx context.Context, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	if s.dedupeStore != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return s.dedupeStore.Record(ctx, value, s.config().dedupeWindow)
+	}
+	s.dedupeMu.Lock()
+	defer s.dedupeMu.Unlock()
+	if s.dedupeSeenAt == nil {
+		s.dedupeSeenAt = make(map[string]time.Time)
+	}
+	now := time.Now()
+	window := s.config().dedupeWindow
+	for k, ts := range s.dedupeSeenAt {
+		if now.Sub(ts) > window {
+			delete(s.dedupeSeenAt, k)
+		}
+	}
+	s.dedupeSeenAt[value] = now
+	return nil
 }

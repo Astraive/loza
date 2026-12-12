@@ -376,15 +376,18 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 		raw = redacted
 	}
 
+	var dedupeKey string
 	if p.cfg.DedupeEnabled {
-		eventID, ok := validation.ExtractStringPath(raw, p.cfg.DedupeKey)
-		if ok {
-			duplicate, dedupeErr := p.isDuplicate(ctx, eventID)
-			if dedupeErr != nil {
-				return Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}
-			}
-			if duplicate {
-				return Result{Accepted: true, Deduped: true}
+		if rawKey, ok := validation.ExtractStringPath(raw, p.cfg.DedupeKey); ok {
+			dedupeKey = BuildScopedDedupeKey(raw, rawKey)
+			if dedupeKey != "" {
+				duplicate, dedupeErr := p.isDuplicate(ctx, dedupeKey)
+				if dedupeErr != nil {
+					return Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}
+				}
+				if duplicate {
+					return Result{Accepted: true, Deduped: true}
+				}
 			}
 		}
 	}
@@ -395,6 +398,11 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	}
 	if err != nil {
 		return Result{Outcome: outcome, Err: err}
+	}
+	if dedupeKey != "" {
+		if recordErr := p.recordDuplicate(ctx, dedupeKey); recordErr != nil && p.cfg.LogFunc != nil {
+			p.cfg.LogFunc("warn", "dedupe_record_failed", map[string]any{"error": recordErr.Error()})
+		}
 	}
 	return Result{Accepted: true, Outcome: outcome}
 }
@@ -732,22 +740,46 @@ const maxDedupeEntries = 100_000
 // context so cancellation and earlier deadlines still take precedence.
 const redisDedupeTimeout = 3 * time.Second
 
+// BuildScopedDedupeKey constructs a collision-free deduplication key scoped by
+// any available ownership attributes (tenant_id, collector, and environment).
+// When none of the ownership attributes are present on the payload, it returns
+// value directly.
+func BuildScopedDedupeKey(raw []byte, value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	tenant, _ := ExtractTenantID(raw)
+	collector, _ := validation.ExtractStringPath(raw, "collector")
+	env, _ := validation.ExtractStringPath(raw, "environment")
+	tenant = strings.TrimSpace(tenant)
+	collector = strings.TrimSpace(collector)
+	env = strings.TrimSpace(env)
+	if tenant == "" && collector == "" && env == "" {
+		return value
+	}
+	return fmt.Sprintf("scope:t=%d:%s,c=%d:%s,e=%d:%s,v=%s", len(tenant), tenant, len(collector), collector, len(env), env, value)
+}
+
+func (p *Processor) redisDedupeKey(value string) string {
+	if strings.TrimSpace(p.dedupePrefix) != "" {
+		return p.dedupePrefix + value
+	}
+	return value
+}
+
 func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
 	if p.redisClient != nil {
-		key := value
-		if strings.TrimSpace(p.dedupePrefix) != "" {
-			key = p.dedupePrefix + value
-		}
+		key := p.redisDedupeKey(value)
 		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
 		defer cancel()
-		ok, err := p.redisClient.SetNX(dedupeCtx, key, "1", p.cfg.DedupeWindow).Result()
+		exists, err := p.redisClient.Exists(dedupeCtx, key).Result()
 		if err != nil {
 			return false, err
 		}
-		return !ok, nil
+		return exists > 0, nil
 	}
 	p.dedupeMu.Lock()
 	defer p.dedupeMu.Unlock()
@@ -759,6 +791,27 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 	}
 	if ts, ok := p.dedupeSeenAt[value]; ok && now.Sub(ts) <= p.cfg.DedupeWindow {
 		return true, nil
+	}
+	return false, nil
+}
+
+func (p *Processor) recordDuplicate(ctx context.Context, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	if p.redisClient != nil {
+		key := p.redisDedupeKey(value)
+		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
+		defer cancel()
+		return p.redisClient.Set(dedupeCtx, key, "1", p.cfg.DedupeWindow).Err()
+	}
+	p.dedupeMu.Lock()
+	defer p.dedupeMu.Unlock()
+	now := time.Now()
+	for k, ts := range p.dedupeSeenAt {
+		if now.Sub(ts) > p.cfg.DedupeWindow {
+			delete(p.dedupeSeenAt, k)
+		}
 	}
 	// Evict oldest half if the map exceeds the cap.
 	if len(p.dedupeSeenAt) >= maxDedupeEntries {
@@ -772,7 +825,7 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 		}
 	}
 	p.dedupeSeenAt[value] = now
-	return false, nil
+	return nil
 }
 
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled.
