@@ -8,10 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 )
 
-const maxCollectorClientResponseBytes = 10 << 20
+const (
+	maxCollectorClientResponseBytes = 10 << 20
+	defaultCollectorClientTimeout   = 30 * time.Second
+)
 
 // CollectorClient communicates with the LOZA collector REST API.
 type CollectorClient struct {
@@ -50,7 +55,7 @@ func NewCollectorClient(cfg CollectorClientConfig) *CollectorClient {
 		cfg.Insecure,
 	)
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{}
+		cfg.Client = &http.Client{Timeout: defaultCollectorClientTimeout}
 	}
 	return &CollectorClient{
 		endpoint:      strings.TrimRight(endpoint, "/"),
@@ -143,7 +148,11 @@ func (c *CollectorClient) Query(ctx context.Context, query json.RawMessage) ([]b
 
 // Tail tails events from the collector (server-sent events).
 func (c *CollectorClient) Tail(ctx context.Context, filter json.RawMessage) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, c.collectorPath("/tail"), filter)
+	path, err := appendFilterQuery(c.collectorPath("/tail"), filter)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, http.MethodGet, path, nil)
 }
 
 // Delete deletes events from the collector.
@@ -158,7 +167,63 @@ func (c *CollectorClient) Replay(ctx context.Context, request json.RawMessage) (
 
 // DLQList lists dead-letter queue entries.
 func (c *CollectorClient) DLQList(ctx context.Context, filter json.RawMessage) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, "/dlq/list", filter)
+	path, err := appendFilterQuery("/dlq", filter)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, http.MethodGet, path, nil)
+}
+
+func appendFilterQuery(path string, filter json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(filter)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return path, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var fields map[string]any
+	if err := dec.Decode(&fields); err != nil {
+		return "", fmt.Errorf("collector: encode query filter: %w", err)
+	}
+	if len(fields) == 0 {
+		return path, nil
+	}
+	values := url.Values{}
+	for key, val := range fields {
+		if val == nil {
+			continue
+		}
+		switch v := val.(type) {
+		case string:
+			if v != "" {
+				values.Set(key, v)
+			}
+		case json.Number:
+			values.Set(key, v.String())
+		case bool:
+			values.Set(key, strconv.FormatBool(v))
+		case []any:
+			for _, item := range v {
+				if item == nil {
+					continue
+				}
+				if s, ok := item.(string); ok {
+					if s != "" {
+						values.Add(key, s)
+					}
+					continue
+				}
+				values.Add(key, fmt.Sprint(item))
+			}
+		default:
+			values.Set(key, fmt.Sprint(v))
+		}
+	}
+	encoded := values.Encode()
+	if encoded == "" {
+		return path, nil
+	}
+	return path + "?" + encoded, nil
 }
 
 // DLQRead reads a dead-letter queue entry by ID.
