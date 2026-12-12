@@ -19,12 +19,16 @@ import { Event } from '../src/core/event.ts';
 
 function withoutAmbientApiKey<T>(operation: () => T): T {
   const apiKey = process.env.LOZA_API_KEY;
+  const collectorApiKey = process.env.LOZA_COLLECTOR_API_KEY;
   delete process.env.LOZA_API_KEY;
+  delete process.env.LOZA_COLLECTOR_API_KEY;
   try {
     return operation();
   } finally {
     if (apiKey === undefined) delete process.env.LOZA_API_KEY;
     else process.env.LOZA_API_KEY = apiKey;
+    if (collectorApiKey === undefined) delete process.env.LOZA_COLLECTOR_API_KEY;
+    else process.env.LOZA_COLLECTOR_API_KEY = collectorApiKey;
   }
 }
 
