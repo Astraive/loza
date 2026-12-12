@@ -23,6 +23,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   version-drift:
     name: Check doc version drift and historical banners
@@ -32,6 +36,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+      - name: Cache pip packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-docs-ci-${{ hashFiles('.github/workflows/docs-ci.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-docs-ci-
       - name: Check version claims and historical banners
         run: python scripts/check_docs_versions.py
       - name: Install test dependencies
