@@ -107,6 +107,8 @@ type Queue struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	wal *wal
 }
 
 func NewQueue(cfg QueueConfig) (*Queue, error) {
@@ -145,16 +147,35 @@ func NewQueue(cfg QueueConfig) (*Queue, error) {
 		return nil, fmt.Errorf("mkdir queue dir: %w", err)
 	}
 
+	w, replayed, err := openWAL(cfg.Directory)
+	if err != nil {
+		return nil, fmt.Errorf("open queue wal: %w", err)
+	}
+
 	q := &Queue{
 		cfg:       cfg,
-		events:    make([]Event, 0, cfg.BatchSize),
-		inflight:  make(map[string]Event),
+		events:    make([]Event, 0, max(cfg.BatchSize, len(replayed))),
+		inflight:  make(map[string]Event, len(replayed)),
 		wakeCh:    make(chan struct{}, 1),
 		stopCh:    make(chan struct{}),
 		flushDone: make(chan struct{}, 1),
 		rng:       rand.New(rand.NewSource(time.Now().UnixNano())),
+		wal:       w,
 	}
 	q.cond = sync.NewCond(&q.mu)
+
+	if len(replayed) > 0 {
+		q.oldestEventAt = time.Now()
+		for _, evt := range replayed {
+			q.events = append(q.events, evt)
+			q.queueBytes += int64(len(evt.Payload))
+			q.inflight[evt.ID] = evt
+		}
+		q.state.InFlight = int64(len(q.inflight))
+		if len(q.events) >= q.cfg.BatchSize {
+			q.notifyFlush()
+		}
+	}
 
 	q.wg.Add(1)
 	go q.flushLoop()
@@ -213,6 +234,13 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 		return ErrQueueFull
 	}
 
+	if q.wal != nil {
+		if err := q.wal.AppendEnqueue(event); err != nil {
+			q.releaseHalfOpenTrial()
+			return fmt.Errorf("wal enqueue: %w", err)
+		}
+	}
+
 	if len(q.events) == 0 {
 		q.oldestEventAt = time.Now()
 	}
@@ -257,6 +285,11 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 		return errors
 	}
 
+	accepted := make([]Event, 0, len(events))
+	acceptedIdx := make([]int, 0, len(events))
+	tentativeCount := len(q.events)
+	tentativeBytes := q.queueBytes
+
 	for i, event := range events {
 		if event.ID == "" {
 			event.ID = q.generateEventID()
@@ -265,7 +298,7 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 			event.Timestamp = time.Now()
 		}
 
-		if q.cfg.MaxEvents > 0 && len(q.events) >= q.cfg.MaxEvents {
+		if q.cfg.MaxEvents > 0 && tentativeCount >= q.cfg.MaxEvents {
 			errors[i] = ErrQueueFull
 			q.stateMu.Lock()
 			q.state.Backpressured++
@@ -274,7 +307,7 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 		}
 
 		payloadBytes := int64(len(event.Payload))
-		if q.exceedsSizeLimit(payloadBytes) {
+		if q.cfg.MaxSizeBytes > 0 && payloadBytes > q.cfg.MaxSizeBytes-tentativeBytes {
 			errors[i] = ErrQueueFull
 			q.stateMu.Lock()
 			q.state.Backpressured++
@@ -282,25 +315,36 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 			continue
 		}
 
+		accepted = append(accepted, event)
+		acceptedIdx = append(acceptedIdx, i)
+		tentativeCount++
+		tentativeBytes += payloadBytes
+	}
+
+	if len(accepted) > 0 && q.wal != nil {
+		if err := q.wal.AppendEnqueueBatch(accepted); err != nil {
+			walErr := fmt.Errorf("wal enqueue batch: %w", err)
+			for _, idx := range acceptedIdx {
+				errors[idx] = walErr
+			}
+			q.releaseHalfOpenTrial()
+			return errors
+		}
+	}
+
+	for _, event := range accepted {
 		if len(q.events) == 0 {
 			q.oldestEventAt = time.Now()
 		}
 		q.events = append(q.events, event)
-		q.queueBytes += payloadBytes
-		errors[i] = nil
+		q.queueBytes += int64(len(event.Payload))
 
 		q.inflightMu.Lock()
 		q.inflight[event.ID] = event
 		q.inflightMu.Unlock()
 	}
 
-	enqueued := 0
-	for _, err := range errors {
-		if err == nil {
-			enqueued++
-		}
-	}
-
+	enqueued := len(accepted)
 	q.stateMu.Lock()
 	q.state.Enqueued += int64(enqueued)
 	q.state.InFlight += int64(enqueued)
@@ -459,25 +503,30 @@ func (q *Queue) doFlush() error {
 	defer cancel()
 
 	var flushErr error
-	err := q.cfg.Sink.WriteBatch(ctx, batch)
-	if err != nil {
+	if err := q.cfg.Sink.WriteBatch(ctx, batch); err != nil {
 		flushErr = fmt.Errorf("write batch failed: %w", err)
-		q.recordFailure()
+	} else if err := q.cfg.Sink.Flush(ctx); err != nil {
+		flushErr = fmt.Errorf("flush failed: %w", err)
 	}
 
-	if flushErr == nil {
+	if flushErr != nil {
+		q.recordFailure()
+	} else {
 		q.recordSuccess()
 	}
 
-	// Collect retry events and release the in-flight/state bookkeeping.
+	// Collect retry events, completed WAL event IDs, and update in-flight/state bookkeeping.
 	var retryEvents []Event
+	var completedIDs []string
 
 	q.inflightMu.Lock()
 	q.stateMu.Lock()
 
 	if flushErr == nil {
+		completedIDs = make([]string, 0, len(events))
 		for _, e := range events {
 			delete(q.inflight, e.ID)
+			completedIDs = append(completedIDs, e.ID)
 		}
 		q.state.Flushed += int64(len(events))
 		q.state.InFlight -= int64(len(events))
@@ -491,16 +540,22 @@ func (q *Queue) doFlush() error {
 					// event is eligible for another delivery attempt.
 					e.nextAttempt = time.Now().Add(q.retryBackoff(e.Attempts))
 					retryEvents = append(retryEvents, e)
-					// Don't decrement InFlight — retried events stay in flight.
-					delete(q.inflight, e.ID)
+					// Keep retried events tracked in inflight until final delivery or drop.
+					q.inflight[e.ID] = e
 					q.state.Retried++
 				} else {
 					delete(q.inflight, e.ID)
+					completedIDs = append(completedIDs, e.ID)
 					q.state.InFlight--
 					q.state.Failed++
 				}
 			}
 		} else {
+			completedIDs = make([]string, 0, len(events))
+			for _, e := range events {
+				delete(q.inflight, e.ID)
+				completedIDs = append(completedIDs, e.ID)
+			}
 			q.state.InFlight -= int64(len(events))
 			q.state.Failed += int64(len(events))
 		}
@@ -508,6 +563,12 @@ func (q *Queue) doFlush() error {
 
 	q.stateMu.Unlock()
 	q.inflightMu.Unlock()
+
+	if q.wal != nil && len(completedIDs) > 0 {
+		if err := q.wal.AppendComplete(completedIDs); err != nil {
+			log.Printf("queue wal complete error: %v", err)
+		}
+	}
 
 	// Release bytes for delivered or permanently failed events, and requeue
 	// retry events without changing their existing reservation.
@@ -535,12 +596,6 @@ func (q *Queue) doFlush() error {
 		q.notifyFlush()
 	}
 
-	// Only flush if WriteBatch succeeded — don't mask the original error.
-	if flushErr == nil {
-		if err := q.cfg.Sink.Flush(ctx); err != nil {
-			return fmt.Errorf("flush failed: %w", err)
-		}
-	}
 	return flushErr
 }
 
@@ -721,6 +776,11 @@ func (q *Queue) Close() error {
 		defer cancel()
 		flushErr := q.doFlush()
 
+		var walCloseErr error
+		if q.wal != nil {
+			walCloseErr = q.wal.Close()
+		}
+
 		q.mu.Lock()
 		pendingEvents, pendingBytes := len(q.events), q.queueBytes
 		q.mu.Unlock()
@@ -730,13 +790,16 @@ func (q *Queue) Close() error {
 			} else {
 				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
 			}
+			if walCloseErr != nil {
+				q.closeErr = errors.Join(q.closeErr, walCloseErr)
+			}
 			return
 		}
 		if flushErr != nil {
-			q.closeErr = flushErr
+			q.closeErr = errors.Join(flushErr, walCloseErr)
 			return
 		}
-		q.closeErr = q.cfg.Sink.Close(ctx)
+		q.closeErr = errors.Join(q.cfg.Sink.Close(ctx), walCloseErr)
 	})
 	return q.closeErr
 }
@@ -769,6 +832,11 @@ type DiskSink struct {
 	file *os.File
 	mu   sync.Mutex
 	pos  int64
+
+	// Unexported test hooks; default to standard os.File / os operations when nil.
+	writeFn  func([]byte) (int, error)
+	renameFn func(string, string) error
+	openFn   func(string, int, os.FileMode) (*os.File, error)
 }
 
 func NewDiskSink(cfg DiskSinkConfig) (*DiskSink, error) {
@@ -791,6 +859,10 @@ func NewDiskSink(cfg DiskSinkConfig) (*DiskSink, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := syncDir(dir); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
 
 	s := &DiskSink{cfg: cfg, file: f}
 	if st, err := f.Stat(); err == nil {
@@ -800,6 +872,50 @@ func NewDiskSink(cfg DiskSinkConfig) (*DiskSink, error) {
 	return s, nil
 }
 
+func (s *DiskSink) openFile(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if s.openFn != nil {
+		return s.openFn(name, flag, perm)
+	}
+	return os.OpenFile(name, flag, perm)
+}
+
+func (s *DiskSink) renameFile(oldpath, newpath string) error {
+	if s.renameFn != nil {
+		return s.renameFn(oldpath, newpath)
+	}
+	return os.Rename(oldpath, newpath)
+}
+
+func (s *DiskSink) writePayload(p []byte) (int, error) {
+	if s.writeFn != nil {
+		return s.writeFn(p)
+	}
+	return s.file.Write(p)
+}
+
+// ensureOpenLocked lazily reopens cfg.Path when s.file is nil (e.g. after a
+// transient rotation failure) and restores s.pos from the file size.
+func (s *DiskSink) ensureOpenLocked() error {
+	if s.file != nil {
+		return nil
+	}
+	f, err := s.openFile(s.cfg.Path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(s.cfg.Path)); err != nil {
+		_ = f.Close()
+		return err
+	}
+	s.file = f
+	if st, err := f.Stat(); err == nil {
+		s.pos = st.Size()
+	} else {
+		s.pos = 0
+	}
+	return nil
+}
+
 func (s *DiskSink) WriteEvent(ctx context.Context, data []byte, key []byte) error {
 	return s.WriteBatch(ctx, [][]byte{data})
 }
@@ -807,6 +923,10 @@ func (s *DiskSink) WriteEvent(ctx context.Context, data []byte, key []byte) erro
 func (s *DiskSink) WriteBatch(ctx context.Context, events [][]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	if err := s.ensureOpenLocked(); err != nil {
+		return err
+	}
 
 	if s.pos >= s.cfg.MaxFileSize {
 		if err := s.rotateFile(); err != nil {
@@ -841,11 +961,16 @@ func (s *DiskSink) WriteBatch(ctx context.Context, events [][]byte) error {
 		return errors.Join(marshalErrs...)
 	}
 
-	n, err := s.file.Write(payload)
-	if err != nil {
-		return err
+	startPos := s.pos
+	n, err := s.writePayload(payload)
+	if err != nil || n != len(payload) {
+		truncErr := s.file.Truncate(startPos)
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return errors.Join(err, truncErr)
 	}
-	s.pos += int64(n)
+	s.pos = startPos + int64(n)
 
 	return nil
 }
@@ -865,31 +990,44 @@ func (s *DiskSink) rotateFile() error {
 	for i := s.cfg.MaxFiles - 2; i >= 0; i-- {
 		oldPath := filepath.Join(dir, fmt.Sprintf("%s.%d%s", name, i, ext))
 		newPath := filepath.Join(dir, fmt.Sprintf("%s.%d%s", name, i+1, ext))
-		if err := os.Rename(oldPath, newPath); err != nil && !os.IsNotExist(err) {
+		if err := s.renameFile(oldPath, newPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
 
 	currentPath := filepath.Join(dir, fmt.Sprintf("%s.0%s", name, ext))
-	if err := s.file.Close(); err != nil {
-		return err
+	if s.file != nil {
+		if err := s.file.Sync(); err != nil {
+			return err
+		}
+		closeErr := s.file.Close()
+		s.file = nil
+		if closeErr != nil {
+			return closeErr
+		}
 	}
-	if err := os.Rename(s.cfg.Path, currentPath); err != nil {
-		f, openErr := os.OpenFile(s.cfg.Path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
+	if err := s.renameFile(s.cfg.Path, currentPath); err != nil {
+		f, openErr := s.openFile(s.cfg.Path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 		if openErr != nil {
 			return err
 		}
 		s.file = f
-		s.pos = 0
+		if st, statErr := f.Stat(); statErr == nil {
+			s.pos = st.Size()
+		}
 		return err
 	}
 
-	f, err := os.OpenFile(s.cfg.Path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := s.openFile(s.cfg.Path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		_ = syncDir(dir)
 		return err
 	}
 	s.file = f
 	s.pos = 0
+	if err := syncDir(dir); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -897,16 +1035,23 @@ func (s *DiskSink) rotateFile() error {
 func (s *DiskSink) Flush(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.ensureOpenLocked(); err != nil {
+		return err
+	}
 	return s.file.Sync()
 }
 
 func (s *DiskSink) Close(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.file != nil {
-		return s.file.Close()
+	if s.file == nil {
+		return nil
 	}
-	return nil
+	syncErr := s.file.Sync()
+	closeErr := s.file.Close()
+	s.file = nil
+	dirErr := syncDir(filepath.Dir(s.cfg.Path))
+	return errors.Join(syncErr, closeErr, dirErr)
 }
 
 func encryptPayload(payload []byte, key string) ([]byte, error) {

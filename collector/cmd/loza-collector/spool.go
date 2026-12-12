@@ -350,7 +350,7 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	result, err := s.processEvent(ctx, raw)
+	result, err := s.processWithProcessor(ctx, raw)
 	if err != nil {
 		s.metrics.sinkWriteErrors.Add(1)
 		s.sinkHealthy.Store(false)

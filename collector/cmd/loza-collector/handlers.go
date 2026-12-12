@@ -250,7 +250,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// Direct mode - processor handles delivery with deduplication
-			result, err := s.processEvent(r.Context(), raw)
+			result, err := s.processWithProcessor(r.Context(), raw)
 			if err != nil {
 				s.metrics.eventsRejected.Add(1)
 				s.sinkHealthy.Store(false)
@@ -545,7 +545,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				}
 			}
 		} else {
-			result, err := s.processEvent(ctx, raw)
+			result, err := s.processWithProcessor(ctx, raw)
 			if err != nil {
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
