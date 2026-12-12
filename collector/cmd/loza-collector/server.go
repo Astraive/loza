@@ -21,7 +21,6 @@ import (
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
-	processing "github.com/astraive/loza/collector/internal/processing"
 	serverruntime "github.com/astraive/loza/collector/internal/server"
 	"github.com/astraive/loza/collector/internal/sinks/duckdb"
 	kafkasink "github.com/astraive/loza/collector/internal/sinks/kafka"
@@ -242,10 +241,13 @@ func runCollector(cfg collectorConfig) error {
 	state.spoolHealthy.Store(true)
 	state.diskHealthy.Store(true)
 
-	if err := state.initReliability(); err != nil {
+	if err := state.ensureProcessor(); err != nil {
 		return err
 	}
 	defer state.closeReliability()
+	if err := state.initReliability(); err != nil {
+		return err
+	}
 	if state.cortexBridge, err = newCortexBridgeClient(cfg, &state.metrics); err != nil {
 		return fmt.Errorf("failed to initialize cortex bridge: %w", err)
 	}
@@ -256,52 +258,6 @@ func runCollector(cfg collectorConfig) error {
 	}()
 
 	state.initRetention()
-
-	state.processor, err = processing.New(processing.Config{
-		DeliveryPolicy:          cfg.deliveryPolicy,
-		RetryEnabled:            cfg.retryEnabled,
-		RetryMaxAttempts:        cfg.retryMaxAttempts,
-		RetryInitialBackoff:     cfg.retryInitialBackoff,
-		RetryMaxBackoff:         cfg.retryMaxBackoff,
-		RetryJitter:             cfg.retryJitter,
-		FallbackEnabled:         cfg.fallbackEnabled,
-		FallbackOnPrimaryFail:   cfg.fallbackOnPrimaryFail,
-		FallbackOnSecondaryFail: cfg.fallbackOnSecondaryFail,
-		FallbackOnPolicyFail:    cfg.fallbackOnPolicyFail,
-		DLQEnabled:              cfg.dlqEnabled,
-		DLQPath:                 cfg.dlqPath,
-		DLQOnPrimaryFail:        cfg.dlqOnPrimaryFail,
-		DLQOnSecondaryFail:      cfg.dlqOnSecondaryFail,
-		DLQOnFallbackFail:       state.config().dlqOnFallbackFail,
-		DLQOnPolicyFail:         state.config().dlqOnPolicyFail,
-		DedupeEnabled:           state.dedupeEnabled(),
-		DedupeKey:               cfg.dedupeKey,
-		DedupeWindow:            cfg.dedupeWindow,
-		DedupeBackend:           cfg.dedupeBackend,
-		DedupeRedisAddr:         cfg.dedupeRedisAddr,
-		DedupeRedisPassword:     cfg.dedupeRedisPassword,
-		DedupeRedisDB:           cfg.dedupeRedisDB,
-		DedupeRedisPrefix:       cfg.dedupeRedisPrefix,
-		OnDiskFull: func() {
-			state.diskHealthy.Store(false)
-		},
-		OnDLQWriteFail: func(n int64) {
-			state.metrics.sinkWriteErrors.Add(n)
-		},
-		OnSchemaWarn: func(err error) {
-			logJSON("warn", "schema_validation_warning", map[string]any{"error": err.Error()})
-		},
-		Schema: processing.SchemaConfig{
-			Mode:           schemaModeForProcessor(state),
-			SchemaVersion:  state.config().schemaSchemaVersion,
-			EventVersion:   state.config().schemaEventVersion,
-			QuarantinePath: state.config().schemaQuarantinePath,
-			Registry:       state.convertSchemaRegistry(),
-		},
-	}, sink, secondarySinks, fallbackSink, state.rng)
-	if err != nil {
-		return err
-	}
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)

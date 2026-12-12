@@ -250,16 +250,14 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// Direct mode - processor handles delivery with deduplication
-			if err := s.ensureProcessor(); err != nil {
+			result, err := s.processEvent(r.Context(), raw)
+			if err != nil {
 				s.metrics.eventsRejected.Add(1)
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				resp.AddRejected(i, eventID, "pipeline_not_initialized", err.Error(), true)
 				continue
 			}
-			s.processorMu.RLock()
-			result := s.processor.Process(r.Context(), raw)
-			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
@@ -547,14 +545,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				}
 			}
 		} else {
-			if err := s.ensureProcessor(); err != nil {
+			result, err := s.processEvent(ctx, raw)
+			if err != nil {
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				continue
 			}
-			s.processorMu.RLock()
-			result := s.processor.Process(ctx, raw)
-			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
@@ -607,25 +603,22 @@ func (s *collectorState) removeTailSubscriber(ch chan []byte) {
 	if s.tailSubscribers == nil {
 		return
 	}
+	if _, ok := s.tailSubscribers[ch]; !ok {
+		return
+	}
 	delete(s.tailSubscribers, ch)
 	close(ch)
 }
 
 func (s *collectorState) broadcastTail(raw []byte) {
-	s.tailMu.Lock()
+	s.tailMu.RLock()
+	defer s.tailMu.RUnlock()
 	if len(s.tailSubscribers) == 0 {
-		s.tailMu.Unlock()
 		return
 	}
-	// Copy subscriber list under lock, then release before fanning out.
-	subs := make([]chan []byte, 0, len(s.tailSubscribers))
-	for ch := range s.tailSubscribers {
-		subs = append(subs, ch)
-	}
-	s.tailMu.Unlock()
 
 	cp := append([]byte(nil), raw...)
-	for _, ch := range subs {
+	for ch := range s.tailSubscribers {
 		select {
 		case ch <- cp:
 		default:
