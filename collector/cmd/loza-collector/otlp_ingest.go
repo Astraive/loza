@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/astraive/loza/collector/internal/ingest"
 	"github.com/astraive/loza/collector/internal/otlpconv"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -69,13 +70,55 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "otlp_conversion_failed", "message": "failed to convert OTLP payload"})
 		return
 	}
-	accepted, err := s.handleIngestBatch(r.Context(), events)
-	if err != nil {
-		logJSON("error", "collector_otlp_ingest_failed", map[string]any{"error": err.Error()})
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "otlp_ingest_failed", "message": "OTLP ingestion temporarily unavailable"})
+	res, err := s.handleIngestBatch(r.Context(), events)
+	if ingest.IsThrottledError(err) {
+		logJSON("warn", "collector_otlp_ingest_throttled", map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":   "otlp_rate_limited",
+			"message": "OTLP ingestion rate limit exceeded",
+		})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"partialSuccess": map[string]any{}, "accepted": accepted})
+	if err != nil || res.Rejected > 0 {
+		fields := map[string]any{
+			"accepted": res.Accepted,
+			"rejected": res.Rejected,
+		}
+		if err != nil {
+			fields["error"] = err.Error()
+		} else if len(res.Errors) > 0 {
+			fields["error"] = res.Errors[0].Message
+		}
+		logJSON("error", "collector_otlp_ingest_failed", fields)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   "otlp_ingest_failed",
+			"message": "OTLP ingestion temporarily unavailable",
+		})
+		return
+	}
+	nonRetryable := res.Invalid + res.Quarantined
+	if res.Accepted == 0 && nonRetryable > 0 {
+		logJSON("warn", "collector_otlp_ingest_invalid", map[string]any{
+			"invalid":     res.Invalid,
+			"quarantined": res.Quarantined,
+		})
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":   "otlp_invalid_records",
+			"message": "all OTLP log records failed validation",
+		})
+		return
+	}
+	if res.Accepted > 0 && nonRetryable > 0 {
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"partialSuccess": map[string]any{
+				"rejectedLogRecords": nonRetryable,
+				"errorMessage":       "some log records failed validation",
+			},
+			"accepted": res.Accepted,
+		})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"partialSuccess": map[string]any{}, "accepted": res.Accepted})
 }
 
 // rejectUnknownEnumNames preserves known-field validation when protojson's

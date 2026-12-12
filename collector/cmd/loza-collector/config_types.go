@@ -16,6 +16,7 @@ import (
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/ingest"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"golang.org/x/time/rate"
@@ -435,6 +436,10 @@ func (s *collectorState) IsReady() bool {
 }
 
 func (s *collectorState) Ingest(ctx context.Context, events [][]byte) (int, error) {
-	// Delegate to the existing handler logic via handleIngestBatch
+	res, err := s.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+
+func (s *collectorState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
 	return s.handleIngestBatch(ctx, events)
 }
