@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"strings"
 
-	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -74,21 +73,21 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 		// document falling through and being treated as a single event.
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(payload, &fields); err == nil {
-			_, hasEvents := fields["events"]
+			rawEvents, hasEvents := fields["events"]
 			_, hasAPIVersion := fields["api_version"]
 			if hasEvents || hasAPIVersion {
-				var envelope speccontract.IngestEnvelope
-				if err := json.Unmarshal(payload, &envelope); err == nil {
-					out := make([][]byte, 0, len(envelope.Events))
-					for _, item := range envelope.Events {
+				if !hasEvents {
+					return [][]byte{}, nil
+				}
+				var events []json.RawMessage
+				if err := json.Unmarshal(rawEvents, &events); err == nil {
+					out := make([][]byte, 0, len(events))
+					for _, item := range events {
 						out = append(out, bytes.TrimSpace([]byte(item)))
 					}
 					return out, nil
 				}
 			}
-		}
-		var single json.RawMessage
-		if err := json.Unmarshal(payload, &single); err == nil {
 			return [][]byte{payload}, nil
 		}
 		// If object parsing failed, fall back to NDJSON handling.
