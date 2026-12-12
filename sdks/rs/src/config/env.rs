@@ -18,6 +18,7 @@ pub(crate) fn load_env_config() -> FileConfig {
         region: env_string("LOZA_REGION"),
         level: env_string("LOZA_LOG_LEVEL"),
         strict: env_bool("LOZA_STRICT"),
+        strict_mode: env_string("LOZA_STRICT_MODE"),
         async_enabled: env_bool("LOZA_ASYNC_ENABLED"),
         collector_endpoint: env_string("LOZA_COLLECTOR_URL")
             .or_else(|| env_string("LOZA_COLLECTOR_ENDPOINT"))

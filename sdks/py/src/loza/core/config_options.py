@@ -54,6 +54,10 @@ def WithDuplicatePolicy(value: str) -> ConfigOption:
     return lambda cfg: cfg.with_duplicate_policy(value)
 
 
+def WithStrictMode(value: str) -> ConfigOption:
+    return lambda cfg: cfg.with_strict_mode(value)
+
+
 def WithStatsHandler(value: Any) -> ConfigOption:
     return lambda cfg: setattr(cfg, "stats_handler", value) or cfg
 
@@ -137,6 +141,7 @@ with_event_schema = WithEventSchema
 with_async = WithAsync
 with_collector_endpoint = WithCollectorEndpoint
 with_duplicate_policy = WithDuplicatePolicy
+with_strict_mode = WithStrictMode
 with_stats_handler = WithStatsHandler
 with_deployment_id = WithDeploymentID
 with_include_host = WithIncludeHost

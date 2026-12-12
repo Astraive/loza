@@ -270,6 +270,8 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
   applyString(raw, cfg, 'namespace', 'namespace');
   applyString(raw, cfg, 'api_key', 'apiKey');
   applyString(raw, cfg, 'level', 'level');
+  applyString(raw, cfg, 'strict_mode', 'strictMode');
+  applyString(raw, cfg, 'strictMode', 'strictMode');
   applyString(raw, cfg, 'duplicate_policy', 'duplicatePolicy');
 
   applyNumber(raw, cfg, 'batch_size', 'batchSize');

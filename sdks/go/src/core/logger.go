@@ -33,6 +33,13 @@ func New(cfg Config) (*Logger, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.StrictMode == "" {
+		if cfg.codeSetDuplicatePolicy || cfg.DuplicateFieldPolicy != CanonicalWins {
+			fmt.Fprintf(os.Stderr, "loza: deprecation warning: DuplicateFieldPolicy is deprecated; mapped to strictMode=%q. Use StrictMode / WithStrictMode instead.\n", cfg.EffectiveStrictMode())
+		} else if cfg.codeSetStrict || cfg.Strict {
+			fmt.Fprintf(os.Stderr, "loza: deprecation warning: boolean Strict is deprecated for duplicate collision control; mapped to strictMode=%q. Use StrictMode / WithStrictMode instead.\n", cfg.EffectiveStrictMode())
+		}
+	}
 	applyConfigDefaults(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -594,7 +601,7 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 			return err
 		}
 	}
-	if err := applyDuplicateFieldPolicy(ev, cfg.DuplicateFieldPolicy); err != nil {
+	if err := applyStrictModeCollisionPolicy(ev, cfg.EffectiveStrictMode()); err != nil {
 		notifyError(err)
 		if ev.markValidationFailed() {
 			releaseEventSlot()

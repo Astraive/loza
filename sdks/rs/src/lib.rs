@@ -57,6 +57,10 @@ pub const LevelError: &str = "error";
 pub const LevelNotice: &str = "notice";
 pub const LevelFatal: &str = "fatal";
 
+pub const StrictModeWarn: &str = "warn";
+pub const StrictModeEnforce: &str = "enforce";
+pub const StrictModeOff: &str = "off";
+
 pub const CanonicalWins: &str = "canonical_wins";
 pub const UserWins: &str = "user_wins";
 pub const FirstWins: &str = "first_wins";

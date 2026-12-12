@@ -1,16 +1,27 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import quote
 
+from .duplicate_policy import (
+    StrictModeEnforce,
+    StrictModeOff,
+    StrictModeWarn,
+    map_legacy_duplicate_policy,
+    parse_strict_mode,
+)
 from ..sinks.stdout import StdoutSink
 from ..generated.spec_contract import LOZA_EVENT_VERSION, LOZA_INGEST_API_VERSION, LOZA_SPEC_VERSION
 from ..config.env import get_env, get_env_bool, get_env_int
 
 __all__ = [
+    "StrictModeWarn",
+    "StrictModeEnforce",
+    "StrictModeOff",
     "CanonicalWins",
     "UserWins",
     "FirstWins",
@@ -86,7 +97,9 @@ class _Unset:
 
 
 _UNSET_FALSE = _Unset(False)
+_PRESET_TRUE = _Unset(True)
 _UNSET_CANONICAL = _Unset(CanonicalWins)
+_UNSET_WARN = _Unset(StrictModeWarn)
 
 
 @runtime_checkable
@@ -144,6 +157,7 @@ class Config:
     region: str = ""
     level: str = "info"
     strict: bool = _UNSET_FALSE  # type: ignore[assignment]
+    strict_mode: str = _UNSET_WARN  # type: ignore[assignment]
     sinks: list[Any] = field(default_factory=list)
     collector_endpoint: str = ""
     collector_name: str = ""
@@ -171,6 +185,7 @@ class Config:
     retry: bool = False
     timeout: float = 0.0
     logger: Any = None
+    _deprecation_warning: str = field(default="", init=False, repr=False, compare=False)
 
     @classmethod
     def dev(cls, service: str = "") -> "Config":
@@ -178,11 +193,11 @@ class Config:
 
     @classmethod
     def production(cls, service: str = "") -> "Config":
-        return cls(service=service, environment="production", level="info", strict=True, sinks=[StdoutSink()])
+        return cls(service=service, environment="production", level="info", strict=_PRESET_TRUE, sinks=[StdoutSink()])
 
     @classmethod
     def test(cls, service: str = "") -> "Config":
-        return cls(service=service, environment="test", level="debug", strict=True, sinks=[])
+        return cls(service=service, environment="test", level="debug", strict=_PRESET_TRUE, sinks=[])
 
     def with_service(self, service: str) -> "Config":
         return replace(self, service=service)
@@ -235,6 +250,33 @@ class Config:
     def with_duplicate_policy(self, policy: str) -> "Config":
         return replace(self, duplicate_policy=policy)
 
+    def with_strict_mode(self, mode: str) -> "Config":
+        return replace(self, strict_mode=mode)
+
+    def effective_strict_mode(self, *, warn: bool = False) -> str:
+        if self.strict_mode is not _UNSET_WARN:
+            if warn and self._deprecation_warning:
+                print(self._deprecation_warning, file=sys.stderr)
+            return parse_strict_mode(self.strict_mode)
+        if self.duplicate_policy is not _UNSET_CANONICAL and self.duplicate_policy is not None:
+            mapped = map_legacy_duplicate_policy(self.duplicate_policy)
+            if warn:
+                print(
+                    f"[loza] DEPRECATED: duplicate_policy={self.duplicate_policy!r} is deprecated; "
+                    f"mapping to strict_mode={mapped!r}. Use with_strict_mode({mapped!r}) or LOZA_STRICT_MODE instead.",
+                    file=sys.stderr,
+                )
+            return mapped
+        if self.strict is not _UNSET_FALSE and self.strict is not _PRESET_TRUE and bool(self.strict):
+            if warn:
+                print(
+                    "[loza] DEPRECATED: strict=True is deprecated; "
+                    "mapping to strict_mode='enforce'. Use with_strict_mode('enforce') or LOZA_STRICT_MODE=enforce instead.",
+                    file=sys.stderr,
+                )
+            return StrictModeEnforce
+        return StrictModeWarn
+
     def with_exit_on_fatal(self, enabled: bool = True) -> "Config":
         return replace(self, exit_on_fatal=enabled)
 
@@ -283,6 +325,10 @@ class Config:
             raise ValueError("max_event_bytes must be positive")
         if self.strict and not self.service:
             raise ValueError("strict mode requires service")
+        if self.strict_mode is not _UNSET_WARN:
+            parse_strict_mode(self.strict_mode)
+        if self.duplicate_policy is not _UNSET_CANONICAL and self.duplicate_policy is not None:
+            map_legacy_duplicate_policy(self.duplicate_policy)
         from .dsn import is_public_dsn_username
 
         if not self.username and self.password:
@@ -316,8 +362,28 @@ def load_layered_config() -> Config:
 
 def _resolve_unset(cfg: Config) -> Config:
     """Replace any still-unset sentinels with their concrete default values."""
+    if cfg.strict_mode is _UNSET_WARN:
+        if cfg.duplicate_policy is not _UNSET_CANONICAL and cfg.duplicate_policy is not None:
+            mapped = map_legacy_duplicate_policy(cfg.duplicate_policy)
+            cfg.strict_mode = mapped
+            cfg._deprecation_warning = (
+                f"[loza] DEPRECATED: duplicate_policy={cfg.duplicate_policy!r} is deprecated; "
+                f"mapping to strict_mode={mapped!r}. Use with_strict_mode({mapped!r}) or LOZA_STRICT_MODE instead."
+            )
+        elif cfg.strict is not _UNSET_FALSE and cfg.strict is not _PRESET_TRUE and bool(cfg.strict):
+            cfg.strict_mode = StrictModeEnforce
+            cfg._deprecation_warning = (
+                "[loza] DEPRECATED: strict=True is deprecated; "
+                "mapping to strict_mode='enforce'. Use with_strict_mode('enforce') or LOZA_STRICT_MODE=enforce instead."
+            )
+        else:
+            cfg.strict_mode = StrictModeWarn
+    else:
+        cfg.strict_mode = parse_strict_mode(cfg.strict_mode)
     if cfg.strict is _UNSET_FALSE:
         cfg.strict = False
+    elif cfg.strict is _PRESET_TRUE:
+        cfg.strict = True
     if cfg.duplicate_policy is _UNSET_CANONICAL:
         cfg.duplicate_policy = CanonicalWins
     if cfg.checkpoint_emit_immediately is _UNSET_FALSE:
@@ -337,6 +403,10 @@ def new_client(code_config: Config):  # -> Logger
     defaults_path = _find_defaults_path()
     if defaults_path.exists():
         defaults_raw = _parse_simple_yaml(defaults_path.read_text(encoding="utf-8"))
+        if defaults_raw.get("duplicate_policy") == CanonicalWins:
+            defaults_raw.pop("duplicate_policy", None)
+        if defaults_raw.get("strict") is False:
+            defaults_raw.pop("strict", None)
     user_path = _find_user_config_path()
     if user_path is not None and user_path.exists():
         defaults_raw = _merge_dicts(defaults_raw, _parse_simple_yaml(user_path.read_text(encoding="utf-8")))
@@ -421,6 +491,7 @@ def _apply_env_vars(cfg: Config) -> Config:
         "LOZA_LOG_LEVEL": "level",
         "LOZA_API_KEY": "api_key",
         "LOZA_DUPLICATE_POLICY": "duplicate_policy",
+        "LOZA_STRICT_MODE": "strict_mode",
     }
     for env_key, cfg_field in env_map.items():
         val = get_env(env_key)
@@ -514,7 +585,9 @@ def _merge_file_config(base: Config, file_cfg: Config) -> Config:
     if file_cfg.level and file_cfg.level != "info":
         base.level = file_cfg.level
     if file_cfg.strict is not _UNSET_FALSE:
-        base.strict = bool(file_cfg.strict)
+        base.strict = file_cfg.strict
+    if file_cfg.strict_mode is not _UNSET_WARN:
+        base.strict_mode = file_cfg.strict_mode
     if file_cfg.collector_endpoint and not base.collector_endpoint:
         _resolve_endpoint_source(base, file_cfg.collector_endpoint, include_credentials=True)
     if file_cfg.collector_name and not base.collector_name:
@@ -554,7 +627,9 @@ def _merge_code_config(base: Config, code: Config) -> Config:
     if code.level and code.level != "info":
         base.level = code.level
     if code.strict is not _UNSET_FALSE:
-        base.strict = bool(code.strict)
+        base.strict = code.strict
+    if code.strict_mode is not _UNSET_WARN:
+        base.strict_mode = code.strict_mode
     if code.collector_endpoint:
         _resolve_endpoint_source(base, code.collector_endpoint, include_credentials=not bool(code.api_key))
     if code.api_key:
@@ -670,6 +745,11 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
     async_map = data.get("async_config") if isinstance(data.get("async_config"), dict) else {}
     security_map = data.get("security") if isinstance(data.get("security"), dict) else {}
     field_map = data.get("field_naming") if isinstance(data.get("field_naming"), dict) else {}
+    raw_strict_mode = data.get("strict_mode", data.get("strictMode", _UNSET_WARN))
+    if raw_strict_mode is False:
+        raw_strict_mode = StrictModeOff
+    elif raw_strict_mode is not _UNSET_WARN:
+        raw_strict_mode = str(raw_strict_mode)
     return Config(
         service=str(data.get("service", "")),
         version=str(data.get("version", "")),
@@ -677,6 +757,7 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
         region=str(data.get("region", "")),
         level=str(data.get("level", "info")),
         strict=_UNSET_FALSE if "strict" not in data else bool(data["strict"]),
+        strict_mode=raw_strict_mode,
         collector_endpoint=str(data.get("collector_endpoint", "")),
         collector_name=str(data.get("collector_name", "")),
         api_key=str(data.get("api_key", "")),

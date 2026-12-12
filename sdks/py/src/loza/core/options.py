@@ -52,3 +52,7 @@ def WithCollectorEndpoint(value: str) -> ConfigOption:
 
 def WithDuplicatePolicy(value: str) -> ConfigOption:
     return lambda cfg: cfg.with_duplicate_policy(value)
+
+
+def WithStrictMode(value: str) -> ConfigOption:
+    return lambda cfg: cfg.with_strict_mode(value)

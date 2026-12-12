@@ -35,8 +35,9 @@ mod tests {
 
         assert_eq!(ctx.status_code, None);
         assert_eq!(
-            ctx.attrs.get("status_code").and_then(|v| v.as_u64()),
-            Some(503)
+            ctx.attrs.get("status_code"),
+            None,
+            "reserved canonical field status_code must be dropped from generic attrs"
         );
         let sampler = SamplerConfig::StatusCodes(vec![503]);
         assert!(

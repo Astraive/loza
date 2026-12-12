@@ -51,6 +51,8 @@ type (
 	SecurityConfig = core.SecurityConfig
 	// BackpressurePolicy determines what happens when the async queue is full.
 	BackpressurePolicy = core.BackpressurePolicy
+	// StrictMode controls canonical field collision handling ("warn", "enforce", "off").
+	StrictMode = core.StrictMode
 	// DuplicateFieldPolicy controls custom attr collisions with canonical fields.
 	DuplicateFieldPolicy = core.DuplicateFieldPolicy
 	// DuplicateFieldError is returned for ErrorOnDuplicate policy violations.
@@ -166,6 +168,10 @@ const (
 	LOZA_SPEC_VERSION       = core.LOZA_SPEC_VERSION
 	LOZA_INGEST_API_VERSION = core.LOZA_INGEST_API_VERSION
 	LOZA_EVENT_VERSION      = core.LOZA_EVENT_VERSION
+
+	StrictModeWarn    = core.StrictModeWarn
+	StrictModeEnforce = core.StrictModeEnforce
+	StrictModeOff     = core.StrictModeOff
 
 	LevelDebug  = core.LevelDebug
 	LevelInfo   = core.LevelInfo
@@ -1194,6 +1200,7 @@ func WithBackpressure(policy BackpressurePolicy) ConfigOption {
 func WithDuplicatePolicy(policy DuplicateFieldPolicy) ConfigOption {
 	return core.WithDuplicatePolicy(policy)
 }
+func WithStrictMode(mode StrictMode) ConfigOption        { return core.WithStrictMode(mode) }
 func WithStrict(strict bool) ConfigOption                { return core.WithStrict(strict) }
 func WithValidateEncoded(validate bool) ConfigOption     { return core.WithValidateEncoded(validate) }
 func WithEnricher(enricher ContextEnricher) ConfigOption { return core.WithEnricher(enricher) }
