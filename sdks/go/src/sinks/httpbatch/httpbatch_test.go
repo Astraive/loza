@@ -525,3 +525,98 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 		})
 	}
 }
+
+func TestNewRejectsRemotePlaintextCredentialsAndEmbeddedUserinfo(t *testing.T) {
+	cases := []struct {
+		name    string
+		url     string
+		headers map[string]string
+		wantErr string
+	}{
+		{
+			name:    "remote bearer http",
+			url:     "http://collector.example.com/events",
+			headers: map[string]string{"Authorization": "Bearer lz_sec_live_secret"},
+			wantErr: "require TLS",
+		},
+		{
+			name:    "remote bearer uppercase HTTP",
+			url:     "HTTP://collector.example.com/events",
+			headers: map[string]string{"authorization": "bearer lz_sec_live_secret"},
+			wantErr: "require TLS",
+		},
+		{
+			name:    "remote basic http",
+			url:     "http://collector.example.com/events",
+			headers: map[string]string{"Authorization": "Basic dXNlcjpwYXNz"},
+			wantErr: "require TLS",
+		},
+		{
+			name:    "remote basic uppercase HTTP",
+			url:     "HTTP://collector.example.com/events",
+			headers: map[string]string{"authorization": "basic dXNlcjpwYXNz"},
+			wantErr: "require TLS",
+		},
+		{
+			name:    "embedded userinfo on remote http",
+			url:     "http://user:pass@collector.example.com/events",
+			wantErr: "must not be embedded",
+		},
+		{
+			name:    "embedded userinfo on remote https",
+			url:     "https://user:pass@collector.example.com/events",
+			wantErr: "must not be embedded",
+		},
+		{
+			name:    "embedded userinfo on loopback http",
+			url:     "http://user:pass@localhost:9308/events",
+			wantErr: "must not be embedded",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := New(Config{
+				URL:           tc.url,
+				Headers:       tc.headers,
+				FlushInterval: time.Hour,
+			})
+			if got != nil {
+				_ = got.Close(context.Background())
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("New(%q) error = %v, want substring %q", tc.url, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestNewAllowsCredentialedLoopbackAndHTTPS(t *testing.T) {
+	endpoints := []string{
+		"http://localhost:9308/events",
+		"HTTP://LOCALHOST:9308/events",
+		"http://127.0.0.1:9308/events",
+		"http://[::1]:9308/events",
+		"https://collector.example.com/events",
+	}
+	headersList := []map[string]string{
+		{"Authorization": "Bearer lz_sec_local_secret"},
+		{"Authorization": "Basic dXNlcjpwYXNz"},
+	}
+
+	for _, endpoint := range endpoints {
+		for _, headers := range headersList {
+			got, err := New(Config{
+				URL:           endpoint,
+				Headers:       headers,
+				FlushInterval: time.Hour,
+			})
+			if err != nil {
+				t.Fatalf("New(%q, %v) error = %v, want allowed", endpoint, headers, err)
+			}
+			if err := got.Close(context.Background()); err != nil {
+				t.Fatalf("Close(%q): %v", endpoint, err)
+			}
+		}
+	}
+}

@@ -563,20 +563,22 @@ impl Config {
         // Loopback traffic never leaves the host, so plaintext HTTP is safe
         // there without requiring an explicit `insecure` opt-in. Only reject
         // credentialed plaintext HTTP when the collector is not loopback.
+        let trimmed_endpoint = self.collector_endpoint.trim();
+        let endpoint_scheme = trimmed_endpoint.split_once("://").map(|(scheme, _)| scheme);
         if has_credentials
-            && self.collector_endpoint.starts_with("http://")
-            && !is_local_endpoint(&self.collector_endpoint)
+            && endpoint_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("http"))
+            && !is_local_endpoint(trimmed_endpoint)
         {
             return Err(crate::errors::LozaError::Validation(
                 crate::errors::ValidationError::new(
                     Some("collector_endpoint"),
                     "insecure_credentials",
-                    "credentialed HTTP requires an explicit local/insecure configuration"
+                    "credentialed HTTP requires TLS (HTTP is allowed only for loopback hosts)"
                         .to_string(),
                 ),
             ));
         }
-        if self.collector_endpoint.starts_with("loza://") {
+        if endpoint_scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case("loza")) {
             return Err(crate::errors::LozaError::Validation(
                 crate::errors::ValidationError::new(
                     Some("collector_endpoint"),
@@ -594,14 +596,13 @@ impl Config {
                 api_key,
                 basic_username,
                 basic_password,
-                insecure,
                 ..
             } = sink
             {
                 let has_credentials = api_key.as_deref().is_some_and(|key| !key.is_empty())
                     || basic_username.is_some()
                     || basic_password.is_some();
-                validate_credentialed_sink(endpoint, has_credentials, *insecure)?;
+                validate_credentialed_sink(endpoint, has_credentials)?;
             }
         }
         Ok(())
@@ -866,15 +867,15 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
 }
 
 /// Credentials (API key or Basic auth) must never be sent over an endpoint
-/// whose transport is not provably safe. Require HTTPS, or an explicitly
-/// insecure local endpoint for development. Scheme-less endpoints are rejected
-/// because their scheme cannot be proven safe.
+/// whose transport is not provably safe. Require HTTPS, or a loopback HTTP
+/// endpoint for local development. Scheme-less endpoints are rejected because
+/// their scheme cannot be proven safe.
 fn validate_credentialed_sink(
     endpoint: &str,
     has_credentials: bool,
-    insecure: bool,
 ) -> Result<(), crate::errors::LozaError> {
-    if !has_credentials || endpoint.trim().is_empty() {
+    let endpoint = endpoint.trim();
+    if !has_credentials || endpoint.is_empty() {
         return Ok(());
     }
     let error = |code: &str, message: &str| {
@@ -884,49 +885,51 @@ fn validate_credentialed_sink(
             message.to_string(),
         ))
     };
-    let Some((scheme, _rest)) = endpoint.split_once("://") else {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
         return Err(error(
             "insecure_basic_auth",
             "credentialed endpoints must use an explicit http:// or https:// scheme",
         ));
     };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err(error(
+            "insecure_basic_auth",
+            "collector credentials must not be embedded in the endpoint URL",
+        ));
+    }
     if scheme.eq_ignore_ascii_case("https") {
         return Ok(());
     }
-    if scheme.eq_ignore_ascii_case("http") && insecure && is_local_endpoint(endpoint) {
+    if scheme.eq_ignore_ascii_case("http") && is_local_endpoint(endpoint) {
         return Ok(());
     }
     Err(error(
         "insecure_basic_auth",
-        "credentialed HTTP requires an explicit local/insecure configuration",
+        "credentialed HTTP requires TLS (HTTP is allowed only for loopback hosts)",
     ))
 }
 
 fn is_local_endpoint(endpoint: &str) -> bool {
-    let authority = endpoint
-        .strip_prefix("http://")
-        .or_else(|| endpoint.strip_prefix("https://"))
-        .unwrap_or(endpoint)
-        .split('/')
+    let trimmed = endpoint.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
         .next()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let host_port = authority
         .rsplit_once('@')
         .map(|(_, host)| host)
-        .unwrap_or_else(|| {
-            endpoint
-                .strip_prefix("http://")
-                .or_else(|| endpoint.strip_prefix("https://"))
-                .unwrap_or(endpoint)
-                .split('/')
-                .next()
-                .unwrap_or_default()
-        });
-    let host = if let Some(ipv6) = authority.strip_prefix('[') {
+        .unwrap_or(authority);
+    let host = if let Some(ipv6) = host_port.strip_prefix('[') {
         ipv6.split(']').next().unwrap_or_default()
     } else {
-        authority.split(':').next().unwrap_or_default()
+        host_port.split(':').next().unwrap_or_default()
     };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1")
 }
 
 /// Percent-encode `value` so it forms exactly one URI path segment.
