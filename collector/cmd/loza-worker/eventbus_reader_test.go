@@ -510,3 +510,36 @@ func TestMemoryBusReaderCloseUnblocksFullBuffer(t *testing.T) {
 		t.Fatal("reader Close did not unblock the memory-bus handler")
 	}
 }
+
+func TestEventbusHandlerUnblocksOnNack(t *testing.T) {
+	bus := &capturingBus{}
+	r := newEventbusQueueReader(bus, "topic", "group")
+	handler := registerHandler(t, r, bus)
+
+	msg := &fakeMessage{env: eventbus.Envelope{ID: "m-nack", Body: []byte(`{"event":"fail"}`)}}
+	done := make(chan error, 1)
+	go func() {
+		done <- handler(context.Background(), msg)
+	}()
+
+	select {
+	case rec := <-r.ch:
+		wantErr := errors.New("flush failed")
+		if rec.nack == nil {
+			t.Fatal("expected non-nil nack callback on eventbus record")
+		}
+		if err := rec.nack(context.Background(), wantErr); err != nil {
+			t.Fatalf("nack: %v", err)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("handler error = %v, want %v", err, wantErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("handler did not unblock after nack")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handler did not enqueue a record")
+	}
+}
