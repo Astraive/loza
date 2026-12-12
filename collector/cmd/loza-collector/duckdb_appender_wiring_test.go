@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/collector/internal/fanout"
 )
 
 func TestPrimaryDuckDBConfigPassesUseAppender(t *testing.T) {
@@ -37,12 +39,12 @@ func TestCollectorFanoutDuckDBSinkPassesUseAppender(t *testing.T) {
 	}
 
 	outPath := filepath.Join(t.TempDir(), "fanout.duckdb")
-	sink, db, err := newDuckDBFanoutSink(cfg, collectorFanoutOutput{
-		name:       "duckdb-secondary",
-		duckDBPath: outPath,
+	sink, db, err := fanout.NewDuckDBSink(collectorFanoutRuntimeConfig(cfg), fanout.Output{
+		Name:       "duckdb-secondary",
+		DuckDBPath: outPath,
 	})
 	if err != nil {
-		t.Fatalf("newDuckDBFanoutSink: %v", err)
+		t.Fatalf("fanout.NewDuckDBSink: %v", err)
 	}
 	defer db.Close()
 
