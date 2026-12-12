@@ -348,7 +348,7 @@ type collectorState struct {
 	dedupeSeenAt        map[string]time.Time
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
-	tailMu              sync.Mutex
+	tailMu              sync.RWMutex
 	tailSubscribers     map[chan []byte]struct{}
 	processorMu         sync.RWMutex
 	processor           *processing.Processor
