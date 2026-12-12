@@ -12,11 +12,22 @@ from pathlib import Path
 BENCH_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = BENCH_DIR.parent
 COPIED_FILES = (
+    "bench/budgets.json",
     "bench/run-sdk.sh",
     "bench/run-collector.sh",
     "bench/lib/json-reporter.sh",
     "bench/lib/parse-go-json.py",
     "bench/lib/parse-vitest.py",
+)
+
+COLLECTOR_SUITES = (
+    "collector-bench",
+    "collector-ingest",
+    "collector-processing",
+    "collector-eventbus",
+    "collector-duckdb",
+    "collector-projection",
+    "collector-load",
 )
 
 
@@ -47,11 +58,11 @@ if [ "$AUDIT_MODE" = failure ]; then
     exit 7
 fi
 case "$*" in
-    *-bench=BenchmarkLoad*)
-        printf '%s\n' '{"Action":"pass"}'
+    *BenchmarkLoad*)
+        printf '%s\n' '{"Action":"output","Output":"BenchmarkLoad-1 10 1000000 ns/op 1000.0 events/sec 1024 B/op 10 allocs/op\n"}' '{"Action":"pass"}'
         ;;
     *)
-        printf '%s\n' '{"Action":"output","Output":"BenchmarkTiny-1 1 123 ns/op\n"}' '{"Action":"pass"}'
+        printf '%s\n' '{"Action":"output","Output":"BenchmarkTiny-1 1 123 ns/op 64 B/op 2 allocs/op\n"}' '{"Action":"pass"}'
         ;;
 esac
 ''',
@@ -118,10 +129,10 @@ esac
             proc = self.run_wrapper(root, env, "bench/run-collector.sh")
 
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
-            for suite in ("collector-duckdb", "collector-projection", "collector-load"):
+            for suite in COLLECTOR_SUITES:
                 self.assertIn(f"FAIL: {suite}", proc.stdout)
 
-    def test_successful_go_run_and_missing_optional_load_remain_successful(self):
+    def test_successful_go_run_and_all_collector_suites_pass(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             env, _ = self.make_fixture(root, "success")
@@ -132,9 +143,8 @@ esac
             self.assertEqual(sdk.returncode, 0, sdk.stderr)
             self.assertIn("PASS: sdk-go", sdk.stdout)
             self.assertEqual(collector.returncode, 0, collector.stderr)
-            self.assertIn("PASS: collector-duckdb", collector.stdout)
-            self.assertIn("PASS: collector-projection", collector.stdout)
-            self.assertIn("SKIP: collector-load (no load benchmark found)", collector.stdout)
+            for suite in COLLECTOR_SUITES:
+                self.assertIn(f"PASS: {suite}", collector.stdout)
 
 
 if __name__ == "__main__":

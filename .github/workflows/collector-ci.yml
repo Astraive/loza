@@ -17,6 +17,7 @@ on:
     paths:
       - ".github/workflows/collector-ci.yml"
       - "collector/**"
+      - "bench/**"
       - "cortex/**"
       - "spec/**"
       - "proto/**"
@@ -219,3 +220,106 @@ jobs:
           LOZA_TEST_CLICKHOUSE_HOSTS: 127.0.0.1:9000
           LOZA_TEST_CLICKHOUSE_DATABASE: loza
         run: go test -tags=integration -run 'TestCollectorIntegration_|TestNamedDatabaseConnectionsRoundTrip' ./cmd/loza-collector
+
+  benchmark-regression:
+    name: Collector benchmark regression gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Run paired base vs head benchmarks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection"
+          BIN_DIR="/tmp/bench-bins"
+          rm -rf "$BIN_DIR" /tmp/bench-head.txt /tmp/bench-base.txt
+          mkdir -p "$BIN_DIR/head" "$BIN_DIR/base"
+
+          echo "=== Compiling head benchmark binaries (${HEAD_SHA}) ==="
+          for pkg in $BENCH_PKGS; do
+            name="${pkg#./}"
+            bin_name="${name//\//_}.test"
+            (cd collector && go test -c -o "$BIN_DIR/head/$bin_name" "$pkg")
+          done
+
+          echo "=== Checking out base commit (${BASE_SHA}) ==="
+          git checkout --detach "$BASE_SHA"
+
+          echo "=== Compiling base benchmark binaries (${BASE_SHA}) ==="
+          for pkg in $BENCH_PKGS; do
+            name="${pkg#./}"
+            bin_name="${name//\//_}.test"
+            (cd collector && go test -c -o "$BIN_DIR/base/$bin_name" "$pkg") || echo "WARN: base package $pkg did not compile; skipping"
+          done
+
+          echo "=== Restoring head commit (${HEAD_SHA}) ==="
+          git checkout --detach "$HEAD_SHA"
+
+          echo "=== Running 6 interleaved base vs head benchmark rounds ==="
+          for round in 1 2 3 4 5 6; do
+            echo "--- Round ${round}/6 ---"
+            for pkg in $BENCH_PKGS; do
+              name="${pkg#./}"
+              bin_name="${name//\//_}.test"
+              import_path="github.com/astraive/loza/collector/${name}"
+
+              if [ -x "$BIN_DIR/head/$bin_name" ]; then
+                {
+                  echo "pkg: ${import_path}"
+                  (cd "collector/${name}" && "$BIN_DIR/head/$bin_name" -test.run='^$' -test.bench=. -test.benchmem -test.count=1 -test.benchtime=100ms)
+                } >> /tmp/bench-head.txt
+              fi
+
+              if [ -x "$BIN_DIR/base/$bin_name" ]; then
+                {
+                  echo "pkg: ${import_path}"
+                  (cd "collector/${name}" && "$BIN_DIR/base/$bin_name" -test.run='^$' -test.bench=. -test.benchmem -test.count=1 -test.benchtime=100ms) || true
+                } >> /tmp/bench-base.txt
+              fi
+            done
+          done
+
+      - name: Compare with benchstat and publish summary
+        run: |
+          set -euo pipefail
+          benchstat /tmp/bench-base.txt /tmp/bench-head.txt | tee /tmp/benchstat.txt
+          {
+            echo "## Collector Benchmark Comparison (base vs head)"
+            echo ""
+            echo '```text'
+            cat /tmp/benchstat.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchstat artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: collector-benchstat-pr
+          path: |
+            /tmp/bench-base.txt
+            /tmp/bench-head.txt
+            /tmp/benchstat.txt
+
+      - name: Gate on statistically significant regressions
+        run: |
+          python3 bench/lib/check-benchstat.py /tmp/benchstat.txt \
+            --max-time-regression 15 \
+            --max-allocs-regression 5 \
+            --alpha 0.05

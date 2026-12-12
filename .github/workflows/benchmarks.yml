@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  duckdb-bench:
+  collector-bench:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -18,24 +18,32 @@ jobs:
           go-version: "1.26.11"
       - name: Check Go formatting
         run: bash scripts/fmt-check.sh
-      - name: Install protoc
-        run: |
-          PROTOC_VERSION=34.1
-          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip" -o /tmp/protoc.zip
-          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
-          rm /tmp/protoc.zip
-      - name: Install Go protoc plugins
-        run: |
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-      - name: Generate protobuf code
-        run: make proto
-      - name: Run Go benchmarks
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+      - name: Run Go benchmarks (multi-sample)
         run: |
           cd collector
-          go test ./... -bench=. -benchmem | tee ../bench-results.txt
-      - name: Upload bench results
+          go test -run='^$' -bench=. -benchmem -count=5 -benchtime=100ms \
+            ./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection \
+            | tee ../bench-results.txt
+      - name: Summarize with benchstat
+        run: |
+          benchstat bench-results.txt | tee benchstat-summary.txt
+          {
+            echo "## Weekly Collector Benchmarks"
+            echo ""
+            echo '```text'
+            cat benchstat-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Run full collector benchmark suite with budget checks
+        run: bash bench/run-collector.sh
+      - name: Upload benchmark and benchstat artifacts
+        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bench-results
-          path: bench-results.txt
+          path: |
+            bench-results.txt
+            benchstat-summary.txt
+            bench/results/
