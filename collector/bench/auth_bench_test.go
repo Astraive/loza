@@ -144,7 +144,7 @@ func BenchmarkAuthLocalKey(b *testing.B) {
 	store := &benchKeyStore{}
 	cache := auth.NewMemoryKeyCache(60*time.Second, 10*time.Second)
 
-	middleware := auth.Middleware(store, cache, benchServerSecret)
+	middleware := auth.Middleware(store, cache, benchServerSecret, auth.WithAllowLocalDevKeys(true))
 	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"status":"accepted"}`))

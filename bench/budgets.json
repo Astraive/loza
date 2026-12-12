@@ -1,0 +1,52 @@
+{
+  "suites": {
+    "collector-bench": {
+      "max_ns_per_op": 50000000,
+      "max_allocs_per_op": 5000
+    },
+    "collector-ingest": {
+      "max_ns_per_op": 50000000,
+      "max_allocs_per_op": 5000
+    },
+    "collector-processing": {
+      "max_ns_per_op": 5000000,
+      "max_allocs_per_op": 2000
+    },
+    "collector-eventbus": {
+      "max_ns_per_op": 5000000,
+      "max_allocs_per_op": 5000
+    },
+    "collector-duckdb": {
+      "max_ns_per_op": 10000000000,
+      "max_allocs_per_op": 500000
+    },
+    "collector-projection": {
+      "max_ns_per_op": 500000,
+      "max_allocs_per_op": 1000
+    },
+    "collector-load": {
+      "min_events_per_sec": 500
+    }
+  },
+  "benchmarks": {
+    "BenchmarkAuthParseKey": {
+      "max_ns_per_op": 50000,
+      "max_allocs_per_op": 50
+    },
+    "BenchmarkIngestParseSingleSmall": {
+      "max_ns_per_op": 500000,
+      "max_allocs_per_op": 250
+    },
+    "BenchmarkProcessorSinkRouting": {
+      "max_ns_per_op": 50000,
+      "max_allocs_per_op": 50
+    },
+    "BenchmarkExtractPath": {
+      "max_ns_per_op": 50000,
+      "max_allocs_per_op": 50
+    },
+    "BenchmarkLoad": {
+      "min_events_per_sec": 500
+    }
+  }
+}

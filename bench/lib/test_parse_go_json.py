@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for go test -json benchmark parsing."""
+"""Regression tests for go test -json benchmark parsing and budget evaluation."""
 import json
 import os
 import subprocess
@@ -24,10 +24,13 @@ class FakeGoProducer:
 
 
 class ParseGoJsonTests(unittest.TestCase):
-    def parse(self, output):
+    def parse(self, output, extra_args=None):
         producer = FakeGoProducer(output)
+        cmd = [sys.executable, str(PARSER), "test-suite", "component", "timestamp"]
+        if extra_args:
+            cmd.extend(extra_args)
         return subprocess.run(
-            [sys.executable, str(PARSER), "test-suite", "component", "timestamp"],
+            cmd,
             input=producer.output(), capture_output=True, text=True, check=False,
         )
 
@@ -40,6 +43,20 @@ class ParseGoJsonTests(unittest.TestCase):
             "ns_per_op": 42.0, "pass": True,
         })
 
+    def test_bare_benchmark_header_lines_are_skipped(self):
+        stream = (
+            json.dumps({"Action": "output", "Output": "BenchmarkShort\n"}) + "\n"
+            + json.dumps({"Action": "output", "Output": "BenchmarkShort-8    1    42 ns/op\n"}) + "\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, str(PARSER), "test-suite", "component", "timestamp"],
+            input=stream, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = json.loads(proc.stdout)["results"]
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["name"], "BenchmarkShort-8")
+
     def test_benchmark_with_memory_statistics(self):
         proc = self.parse("BenchmarkMemory-8 200 123.4 ns/op 2048 B/op 7 allocs/op\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -47,6 +64,17 @@ class ParseGoJsonTests(unittest.TestCase):
         self.assertEqual(row["ns_per_op"], 123.4)
         self.assertEqual(row["bytes_per_op"], 2048)
         self.assertEqual(row["allocs_per_op"], 7)
+
+    def test_benchmark_with_throughput_and_events_per_sec(self):
+        proc = self.parse(
+            "BenchmarkLoad-4 10 120000000 ns/op 0.12 MB/s 830.3 events/sec 1641819 B/op 39509 allocs/op\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        row = json.loads(proc.stdout)["results"][0]
+        self.assertEqual(row["mb_per_s"], 0.12)
+        self.assertEqual(row["events_per_sec"], 830.3)
+        self.assertEqual(row["bytes_per_op"], 1641819)
+        self.assertEqual(row["allocs_per_op"], 39509)
 
     def test_unexpected_benchmark_format_is_reported(self):
         proc = self.parse("BenchmarkBroken-8 1 42 ns/op 2048 bytes 7 allocs/op\n")
@@ -62,8 +90,51 @@ class ParseGoJsonTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("no benchmark result rows", proc.stderr)
 
+    def test_budget_violation_sets_pass_false_and_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            budget_path = Path(temp_dir) / "budgets.json"
+            budget_path.write_text(json.dumps({
+                "suites": {
+                    "test-suite": {
+                        "max_ns_per_op": 100.0,
+                        "max_allocs_per_op": 5,
+                    }
+                }
+            }), encoding="utf-8")
 
-    def test_collector_load_without_matching_benchmark_is_skipped(self):
+            proc = self.parse(
+                "BenchmarkSlow-8 100 250.0 ns/op 2048 B/op 12 allocs/op\n",
+                extra_args=["--budget", str(budget_path)],
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["summary"], {"total": 1, "passed": 0, "failed": 1})
+            self.assertFalse(payload["results"][0]["pass"])
+            self.assertEqual(len(payload["results"][0]["violations"]), 2)
+            self.assertIn("Budget violation", proc.stderr)
+
+    def test_budget_within_limits_passes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            budget_path = Path(temp_dir) / "budgets.json"
+            budget_path.write_text(json.dumps({
+                "benchmarks": {
+                    "BenchmarkFast": {
+                        "max_ns_per_op": 500.0,
+                        "max_allocs_per_op": 10,
+                    }
+                }
+            }), encoding="utf-8")
+
+            proc = self.parse(
+                "BenchmarkFast-8 100 120.0 ns/op 64 B/op 2 allocs/op\n",
+                extra_args=["--budget", str(budget_path)],
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["summary"], {"total": 1, "passed": 1, "failed": 0})
+            self.assertTrue(payload["results"][0]["pass"])
+
+    def test_collector_load_missing_benchmark_fails_without_allow_empty(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             bench_dir = root / "bench"
@@ -72,6 +143,10 @@ class ParseGoJsonTests(unittest.TestCase):
             (root / "collector").mkdir()
             (bench_dir / "run-collector.sh").write_text(
                 (BENCH_DIR / "run-collector.sh").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (bench_dir / "budgets.json").write_text(
+                (BENCH_DIR / "budgets.json").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
             (lib_dir / "parse-go-json.py").write_text(
@@ -88,7 +163,7 @@ class ParseGoJsonTests(unittest.TestCase):
             fake_go.write_text(
                 r"""#!/usr/bin/env bash
 case "$*" in
-    *-bench=BenchmarkLoad*)
+    *BenchmarkLoad*)
         printf '%s\n' '{"Action":"pass"}'
         ;;
     *)
@@ -110,13 +185,15 @@ esac
                 timeout=10,
             )
 
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("PASS: collector-bench", proc.stdout)
+            self.assertIn("PASS: collector-ingest", proc.stdout)
+            self.assertIn("PASS: collector-processing", proc.stdout)
+            self.assertIn("PASS: collector-eventbus", proc.stdout)
             self.assertIn("PASS: collector-duckdb", proc.stdout)
             self.assertIn("PASS: collector-projection", proc.stdout)
-            self.assertIn("SKIP: collector-load (no load benchmark found)", proc.stdout)
-            load_reports = list((bench_dir / "results").glob("collector-load-*.json"))
-            self.assertEqual(len(load_reports), 1)
-            self.assertEqual(json.loads(load_reports[0].read_text())["results"], [])
+            self.assertIn("FAIL: collector-load", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

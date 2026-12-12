@@ -5,9 +5,13 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
-	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/collector/internal/ingest"
+	"github.com/klauspost/compress/zstd"
 )
 
 // sampleEvent returns a realistic JSON event payload.
@@ -46,7 +50,47 @@ func sampleEventJSON() []byte {
 	return b
 }
 
-// BenchmarkIngestParseJSON measures single-event JSON parsing throughput.
+func sampleEventBatchJSON(n int) []byte {
+	events := make([]map[string]any, n)
+	for i := range events {
+		events[i] = sampleEvent()
+	}
+	data, _ := json.Marshal(events)
+	return data
+}
+
+func sampleEnvelopeJSON(n int) []byte {
+	events := make([]json.RawMessage, n)
+	ev := sampleEventJSON()
+	for i := range events {
+		events[i] = json.RawMessage(ev)
+	}
+	envelope := map[string]any{
+		"api_version": "v1",
+		"source": map[string]any{
+			"service": "checkout-api",
+			"env":     "production",
+		},
+		"events": events,
+	}
+	data, _ := json.Marshal(envelope)
+	return data
+}
+
+const benchMaxBodyBytes = 10 << 20 // 10 MiB
+
+func newIngestRequest(body []byte, contentType, contentEncoding string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(body))
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	if contentEncoding != "" {
+		req.Header.Set("Content-Encoding", contentEncoding)
+	}
+	return req
+}
+
+// BenchmarkIngestParseJSON measures single-event JSON parsing through ingest.ParseEvents.
 func BenchmarkIngestParseJSON(b *testing.B) {
 	data := sampleEventJSON()
 	b.SetBytes(int64(len(data)))
@@ -54,33 +98,53 @@ func BenchmarkIngestParseJSON(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		var evt map[string]any
-		if err := json.Unmarshal(data, &evt); err != nil {
+		events, err := ingest.ParseEvents(newIngestRequest(data, "application/json", ""), benchMaxBodyBytes)
+		if err != nil {
 			b.Fatal(err)
+		}
+		if len(events) != 1 {
+			b.Fatalf("expected 1 event, got %d", len(events))
 		}
 	}
 }
 
-// BenchmarkIngestParseJSONArray measures batch JSON array parsing.
+// BenchmarkIngestParseJSONArray measures batch JSON array parsing through ingest.ParseEvents.
 func BenchmarkIngestParseJSONArray(b *testing.B) {
-	events := make([]map[string]any, 100)
-	for i := range events {
-		events[i] = sampleEvent()
-	}
-	data, _ := json.Marshal(events)
+	data := sampleEventBatchJSON(100)
 	b.SetBytes(int64(len(data)))
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		var batch []map[string]any
-		if err := json.Unmarshal(data, &batch); err != nil {
+		events, err := ingest.ParseEvents(newIngestRequest(data, "application/json", ""), benchMaxBodyBytes)
+		if err != nil {
 			b.Fatal(err)
+		}
+		if len(events) != 100 {
+			b.Fatalf("expected 100 events, got %d", len(events))
 		}
 	}
 }
 
-// BenchmarkIngestParseNDJSON measures NDJSON (newline-delimited) parsing.
+// BenchmarkIngestParseEnvelope measures ingest envelope parsing through ingest.ParseEvents.
+func BenchmarkIngestParseEnvelope(b *testing.B) {
+	data := sampleEnvelopeJSON(100)
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		events, err := ingest.ParseEvents(newIngestRequest(data, "application/json", ""), benchMaxBodyBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(events) != 100 {
+			b.Fatalf("expected 100 events, got %d", len(events))
+		}
+	}
+}
+
+// BenchmarkIngestParseNDJSON measures NDJSON (newline-delimited) parsing through ingest.ParseEvents.
 func BenchmarkIngestParseNDJSON(b *testing.B) {
 	ev := sampleEventJSON()
 	var buf bytes.Buffer
@@ -94,33 +158,28 @@ func BenchmarkIngestParseNDJSON(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		dec := json.NewDecoder(bytes.NewReader(data))
-		count := 0
-		for {
-			var evt map[string]any
-			if err := dec.Decode(&evt); err != nil {
-				if err == io.EOF {
-					break
-				}
-				b.Fatal(err)
-			}
-			count++
+		events, err := ingest.ParseEvents(newIngestRequest(data, "application/x-ndjson", ""), benchMaxBodyBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(events) != 100 {
+			b.Fatalf("expected 100 events, got %d", len(events))
 		}
 	}
 }
 
-// BenchmarkIngestParseGzip measures gzip decompression + JSON parsing.
+// BenchmarkIngestParseGzip measures gzip decompression + JSON parsing through ingest.ParseEvents.
 func BenchmarkIngestParseGzip(b *testing.B) {
-	events := make([]map[string]any, 100)
-	for i := range events {
-		events[i] = sampleEvent()
-	}
-	jsonData, _ := json.Marshal(events)
+	jsonData := sampleEventBatchJSON(100)
 
 	var gzipBuf bytes.Buffer
 	gz := gzip.NewWriter(&gzipBuf)
-	_, _ = gz.Write(jsonData)
-	gz.Close()
+	if _, err := gz.Write(jsonData); err != nil {
+		b.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		b.Fatal(err)
+	}
 	compressed := gzipBuf.Bytes()
 
 	b.SetBytes(int64(len(jsonData)))
@@ -128,23 +187,45 @@ func BenchmarkIngestParseGzip(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		gr, err := gzip.NewReader(bytes.NewReader(compressed))
+		events, err := ingest.ParseEvents(newIngestRequest(compressed, "application/json", "gzip"), benchMaxBodyBytes)
 		if err != nil {
 			b.Fatal(err)
 		}
-		decompressed, err := io.ReadAll(gr)
-		gr.Close()
-		if err != nil {
-			b.Fatal(err)
-		}
-		var batch []map[string]any
-		if err := json.Unmarshal(decompressed, &batch); err != nil {
-			b.Fatal(err)
+		if len(events) != 100 {
+			b.Fatalf("expected 100 events, got %d", len(events))
 		}
 	}
 }
 
-// BenchmarkIngestParseSingleSmall measures parsing a minimal event.
+// BenchmarkIngestParseZstd measures zstd decompression + JSON parsing through ingest.ParseEvents.
+func BenchmarkIngestParseZstd(b *testing.B) {
+	jsonData := sampleEventBatchJSON(100)
+
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	compressed := enc.EncodeAll(jsonData, nil)
+	if err := enc.Close(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(int64(len(jsonData)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		events, err := ingest.ParseEvents(newIngestRequest(compressed, "application/json", "zstd"), benchMaxBodyBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(events) != 100 {
+			b.Fatalf("expected 100 events, got %d", len(events))
+		}
+	}
+}
+
+// BenchmarkIngestParseSingleSmall measures parsing a minimal event through ingest.ParseEvents.
 func BenchmarkIngestParseSingleSmall(b *testing.B) {
 	data := []byte(`{"event_name":"heartbeat","service":"test","timestamp":"2026-01-01T00:00:00Z"}`)
 	b.SetBytes(int64(len(data)))
@@ -152,12 +233,17 @@ func BenchmarkIngestParseSingleSmall(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		var evt map[string]any
-		_ = json.Unmarshal(data, &evt)
+		events, err := ingest.ParseEvents(newIngestRequest(data, "application/json", ""), benchMaxBodyBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(events) != 1 {
+			b.Fatalf("expected 1 event, got %d", len(events))
+		}
 	}
 }
 
-// BenchmarkIngestParseLarge measures parsing a large event with many attributes.
+// BenchmarkIngestParseLarge measures parsing a large event with many attributes through ingest.ParseEvents.
 func BenchmarkIngestParseLarge(b *testing.B) {
 	evt := sampleEvent()
 	for j := 0; j < 50; j++ {
@@ -169,7 +255,12 @@ func BenchmarkIngestParseLarge(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		var parsed map[string]any
-		_ = json.Unmarshal(data, &parsed)
+		events, err := ingest.ParseEvents(newIngestRequest(data, "application/json", ""), benchMaxBodyBytes)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(events) != 1 {
+			b.Fatalf("expected 1 event, got %d", len(events))
+		}
 	}
 }

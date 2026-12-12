@@ -17,6 +17,7 @@ on:
     paths:
       - ".github/workflows/collector-ci.yml"
       - "collector/**"
+      - "bench/**"
       - "cortex/**"
       - "spec/**"
       - "proto/**"
@@ -219,3 +220,71 @@ jobs:
           LOZA_TEST_CLICKHOUSE_HOSTS: 127.0.0.1:9000
           LOZA_TEST_CLICKHOUSE_DATABASE: loza
         run: go test -tags=integration -run 'TestCollectorIntegration_|TestNamedDatabaseConnectionsRoundTrip' ./cmd/loza-collector
+
+  benchmark-regression:
+    name: Collector benchmark regression gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Run paired base vs head benchmarks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection"
+
+          echo "=== Running head benchmarks (${HEAD_SHA}) ==="
+          (cd collector && go test -run='^$' -bench=. -benchmem -count=5 -benchtime=100ms $BENCH_PKGS | tee /tmp/bench-head.txt)
+
+          echo "=== Checking out base commit (${BASE_SHA}) ==="
+          git checkout --detach "$BASE_SHA"
+
+          echo "=== Running base benchmarks (${BASE_SHA}) ==="
+          (cd collector && go test -run='^$' -bench=. -benchmem -count=5 -benchtime=100ms $BENCH_PKGS || echo "WARN: base benchmark run exited nonzero; comparing available results") | tee /tmp/bench-base.txt
+
+          echo "=== Restoring head commit (${HEAD_SHA}) ==="
+          git checkout --detach "$HEAD_SHA"
+
+      - name: Compare with benchstat and publish summary
+        run: |
+          set -euo pipefail
+          benchstat /tmp/bench-base.txt /tmp/bench-head.txt | tee /tmp/benchstat.txt
+          {
+            echo "## Collector Benchmark Comparison (base vs head)"
+            echo ""
+            echo '```text'
+            cat /tmp/benchstat.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchstat artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: collector-benchstat-pr
+          path: |
+            /tmp/bench-base.txt
+            /tmp/bench-head.txt
+            /tmp/benchstat.txt
+
+      - name: Gate on statistically significant regressions
+        run: |
+          python3 bench/lib/check-benchstat.py /tmp/benchstat.txt \
+            --max-time-regression 15 \
+            --max-allocs-regression 5 \
+            --alpha 0.05
