@@ -5,16 +5,47 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  StdoutSink, StderrSink, FileSink, RotatingFileSink, NoopSink, MemorySink,
-  HTTPBatchSink, CollectorSink, MultiSink, OtlpSink,
-  stdoutSink, stderrSink, noopSink, memorySink, fileSink, rotatingFileSink,
-  collectorSink, httpBatchSink, multiSink, otlpSink, drain, pause, resume,
-  queueSize, health, kafkaSink, httpSink,
+  StdoutSink,
+  StderrSink,
+  FileSink,
+  RotatingFileSink,
+  NoopSink,
+  MemorySink,
+  HTTPBatchSink,
+  CollectorSink,
+  MultiSink,
+  OtlpSink,
+  stdoutSink,
+  stderrSink,
+  noopSink,
+  memorySink,
+  fileSink,
+  rotatingFileSink,
+  collectorSink,
+  httpBatchSink,
+  multiSink,
+  otlpSink,
+  drain,
+  pause,
+  resume,
+  queueSize,
+  health,
+  kafkaSink,
+  httpSink,
 } from '../src/sinks/standard-sinks.ts';
 
-const acceptedResponse = JSON.stringify({ request_id: 'req-1', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] });
+const acceptedResponse = JSON.stringify({
+  request_id: 'req-1',
+  status: 'accepted',
+  accepted: 1,
+  rejected: 0,
+  invalid: 0,
+  acks: [],
+});
 
-async function listenServer(handler: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<{ server: http.Server; endpoint: string }> {
+async function listenServer(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+): Promise<{ server: http.Server; endpoint: string }> {
   const server = http.createServer(handler);
   const gate = Promise.withResolvers<void>();
   server.once('error', gate.reject);
@@ -27,7 +58,7 @@ async function listenServer(handler: (req: http.IncomingMessage, res: http.Serve
 
 async function closeServer(server: http.Server): Promise<void> {
   const gate = Promise.withResolvers<void>();
-  server.close(error => error ? gate.reject(error) : gate.resolve());
+  server.close((error) => (error ? gate.reject(error) : gate.resolve()));
   await gate.promise;
 }
 
@@ -85,7 +116,9 @@ describe('Sink boundaries', () => {
     let bodyBytes = 0;
     const received = Promise.withResolvers<void>();
     const { server, endpoint } = await listenServer((req, res) => {
-      req.on('data', chunk => { bodyBytes += chunk.length; });
+      req.on('data', (chunk) => {
+        bodyBytes += chunk.length;
+      });
       req.on('end', () => {
         res.statusCode = 201;
         res.setHeader('content-type', 'application/json');
@@ -95,9 +128,17 @@ describe('Sink boundaries', () => {
     });
     try {
       const acks: string[] = [];
-      const sink = new HTTPBatchSink({ endpoint, apiKey: 'key', batchSize: 2, flushIntervalMs: 1000, statsHandler: {
-        onCollectorAck(data) { acks.push(data.requestId); },
-      } });
+      const sink = new HTTPBatchSink({
+        endpoint,
+        apiKey: 'key',
+        batchSize: 2,
+        flushIntervalMs: 1000,
+        statsHandler: {
+          onCollectorAck(data) {
+            acks.push(data.requestId);
+          },
+        },
+      });
       assert.equal(sink.name(), 'httpbatch');
       await sink.write('{"event":"one"}');
       assert.equal(sink.queueSize(), 1);
@@ -134,10 +175,7 @@ describe('Sink boundaries', () => {
         batchSize: 1,
       });
       await sink.write('{"event":"query"}');
-      assert.equal(
-        await received.promise,
-        '/events?access_token=secret123&route=tenant-a'
-      );
+      assert.equal(await received.promise, '/events?access_token=secret123&route=tenant-a');
     } finally {
       await closeServer(server);
     }
@@ -168,7 +206,9 @@ describe('Sink boundaries', () => {
     let request = 0;
     const { server, endpoint } = await listenServer((req, res) => {
       let body = '';
-      req.on('data', chunk => { body += chunk.toString(); });
+      req.on('data', (chunk) => {
+        body += chunk.toString();
+      });
       req.on('end', () => {
         request++;
         bodies.push(body);
@@ -215,16 +255,27 @@ describe('Sink boundaries', () => {
       if (requests === 1) {
         res.statusCode = 503;
         res.setHeader('retry-after', '0');
-        res.end(JSON.stringify({ request_id: 'retry', status: 'accepted', accepted: 0, rejected: 0, invalid: 0, acks: [] }));
+        res.end(
+          JSON.stringify({ request_id: 'retry', status: 'accepted', accepted: 0, rejected: 0, invalid: 0, acks: [] }),
+        );
       } else {
         res.statusCode = 200;
         res.end(acceptedResponse);
       }
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, statsHandler: {
-        onCollectorAck() { throw new Error('stats failure'); },
-      } });
+      const sink = new HTTPBatchSink({
+        endpoint,
+        retries: 1,
+        baseDelay: 0,
+        maxDelay: 0,
+        batchSize: 1,
+        statsHandler: {
+          onCollectorAck() {
+            throw new Error('stats failure');
+          },
+        },
+      });
       await sink.write('{"event":"retry"}');
       assert.equal(requests, 2);
       assert.equal(sink.queueSize(), 0);
@@ -234,11 +285,25 @@ describe('Sink boundaries', () => {
   });
 
   it('maps transport failures and response-level retryable errors', async () => {
-    const unreachable = new HTTPBatchSink({ endpoint: 'http://127.0.0.1:1/events', retries: 0, batchSize: 1, timeout: 10 });
+    const unreachable = new HTTPBatchSink({
+      endpoint: 'http://127.0.0.1:1/events',
+      retries: 0,
+      batchSize: 1,
+      timeout: 10,
+    });
     await assert.rejects(() => unreachable.write('{"event":"transport"}'), /collector send failed/);
     const { server, endpoint } = await listenServer((_req, res) => {
       res.statusCode = 200;
-      res.end(JSON.stringify({ request_id: 'retryable', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [{ event_id: 'id', status: 'retry', retryable: true }] }));
+      res.end(
+        JSON.stringify({
+          request_id: 'retryable',
+          status: 'accepted',
+          accepted: 1,
+          rejected: 0,
+          invalid: 0,
+          acks: [{ event_id: 'id', status: 'retry', retryable: true }],
+        }),
+      );
     });
     try {
       const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1 });
@@ -255,9 +320,15 @@ describe('Sink boundaries', () => {
       res.end(acceptedResponse);
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, username: 'user', password: 'secret', batchSize: 10, flushIntervalMs: 1 });
+      const sink = new HTTPBatchSink({
+        endpoint,
+        username: 'user',
+        password: 'secret',
+        batchSize: 10,
+        flushIntervalMs: 1,
+      });
       await sink.write('{"event":"timer"}');
-      await new Promise(resolve => setTimeout(resolve, 5));
+      await new Promise((resolve) => setTimeout(resolve, 5));
       sink.pause();
       sink.resume();
       await sink.flush();
@@ -275,9 +346,13 @@ describe('Sink boundaries', () => {
     const { server, endpoint } = await listenServer((_req, res) => {
       request++;
       res.statusCode = 200;
-      res.end(JSON.stringify(request === 1
-        ? { request_id: 'partial', status: 'rejected', accepted: 1, rejected: 1, invalid: 0, acks: [] }
-        : { request_id: 'invalid', status: 'invalid', accepted: 0, rejected: 1, invalid: 1, acks: [] }));
+      res.end(
+        JSON.stringify(
+          request === 1
+            ? { request_id: 'partial', status: 'rejected', accepted: 1, rejected: 1, invalid: 0, acks: [] }
+            : { request_id: 'invalid', status: 'invalid', accepted: 0, rejected: 1, invalid: 1, acks: [] },
+        ),
+      );
     });
     try {
       const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1, enableCompression: false });
@@ -311,7 +386,14 @@ describe('Sink boundaries', () => {
       }
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, enableCompression: false });
+      const sink = new HTTPBatchSink({
+        endpoint,
+        retries: 1,
+        baseDelay: 0,
+        maxDelay: 0,
+        batchSize: 1,
+        enableCompression: false,
+      });
       await sink.write('{"event":"retry-no-header"}');
       await sink.write('{"event":"malformed-success"}');
       const pending = new HTTPBatchSink({ endpoint, batchSize: 10, flushIntervalMs: 10000, enableCompression: false });
@@ -327,18 +409,47 @@ describe('Sink boundaries', () => {
 
   it('validates HTTP options and exposes wrappers and helper branches', () => {
     assert.throws(() => new HTTPBatchSink({ endpoint: 'https://user:pass@example.com/events' }), /credentials/);
-    assert.throws(() => new HTTPBatchSink({ endpoint: 'https://example.com/events', password: 'secret' }), /password requires/);
-    assert.throws(() => new HTTPBatchSink({ endpoint: 'https://example.com/events', username: 'private' }), /require a password/);
-    assert.throws(() => new HTTPBatchSink({ endpoint: 'http://example.com/events', username: 'user', password: 'secret' }), /require HTTPS/);
+    assert.throws(
+      () => new HTTPBatchSink({ endpoint: 'https://example.com/events', password: 'secret' }),
+      /password requires/,
+    );
+    assert.throws(
+      () => new HTTPBatchSink({ endpoint: 'https://example.com/events', username: 'private' }),
+      /require a password/,
+    );
+    assert.throws(
+      () => new HTTPBatchSink({ endpoint: 'http://example.com/events', username: 'user', password: 'secret' }),
+      /require HTTPS/,
+    );
     // Regression: Bearer/custom-header API keys must not be sent over cleartext HTTP to non-local hosts.
-    assert.throws(() => new HTTPBatchSink({ endpoint: 'http://example.com/events', apiKey: 'secret-key' }), /require HTTPS/);
-    assert.throws(() => new HTTPBatchSink({ endpoint: 'http://example.com/events', apiKey: 'secret-key', authHeader: 'X-Loza-Api-Key' }), /require HTTPS/);
+    assert.throws(
+      () => new HTTPBatchSink({ endpoint: 'http://example.com/events', apiKey: 'secret-key' }),
+      /require HTTPS/,
+    );
+    assert.throws(
+      () =>
+        new HTTPBatchSink({
+          endpoint: 'http://example.com/events',
+          apiKey: 'secret-key',
+          authHeader: 'X-Loza-Api-Key',
+        }),
+      /require HTTPS/,
+    );
     assert.doesNotThrow(() => new HTTPBatchSink({ endpoint: 'http://localhost/events', apiKey: 'secret-key' }));
     assert.doesNotThrow(() => new HTTPBatchSink({ endpoint: 'https://example.com/events', apiKey: 'secret-key' }));
-    assert.doesNotThrow(() => new HTTPBatchSink({ endpoint: 'http://localhost/events', username: 'user', password: 'secret' }));
-    assert.doesNotThrow(() => new HTTPBatchSink({ endpoint: 'http://[::1]:3000/events', username: 'user', password: 'secret' }));
-    assert.throws(() => new HTTPBatchSink({ endpoint: 'http://[::2]:3000/events', username: 'user', password: 'secret' }), /require HTTPS/);
-    assert.doesNotThrow(() => new HTTPBatchSink({ endpoint: 'https://example.com/events', username: 'lz_pub_capability' }));
+    assert.doesNotThrow(
+      () => new HTTPBatchSink({ endpoint: 'http://localhost/events', username: 'user', password: 'secret' }),
+    );
+    assert.doesNotThrow(
+      () => new HTTPBatchSink({ endpoint: 'http://[::1]:3000/events', username: 'user', password: 'secret' }),
+    );
+    assert.throws(
+      () => new HTTPBatchSink({ endpoint: 'http://[::2]:3000/events', username: 'user', password: 'secret' }),
+      /require HTTPS/,
+    );
+    assert.doesNotThrow(
+      () => new HTTPBatchSink({ endpoint: 'https://example.com/events', username: 'lz_pub_capability' }),
+    );
     assert.ok(collectorSink({ endpoint: 'http://localhost/events' }) instanceof CollectorSink);
     assert.ok(httpBatchSink({ endpoint: 'http://localhost/events' }) instanceof HTTPBatchSink);
     assert.ok(httpSink({ endpoint: 'http://localhost/events' }) instanceof HTTPBatchSink);
@@ -356,20 +467,21 @@ describe('Sink boundaries', () => {
     let closes = 0;
     const sink = {
       name: () => 'custom',
-      write: () => { writes++; },
-      flush: () => { flushes++; },
-      close: () => { closes++; },
+      write: () => {
+        writes++;
+      },
+      flush: () => {
+        flushes++;
+      },
+      close: () => {
+        closes++;
+      },
       queueSize: () => 2,
     };
     const other = new MemorySink();
     const multi = multiSink(sink, other);
     assert.equal(multi.name(), 'multi');
-    return Promise.all([
-      multi.write('event'),
-      multi.flush(),
-      multi.close(),
-      drain(sink),
-    ]).then(async () => {
+    return Promise.all([multi.write('event'), multi.flush(), multi.close(), drain(sink)]).then(async () => {
       assert.equal(writes, 1);
       assert.equal(flushes, 2);
       assert.equal(closes, 1);
@@ -387,13 +499,13 @@ describe('Sink boundaries', () => {
     // With only `endpoint` forwarded (the old behavior) this would not throw.
     assert.throws(
       () => kafkaSink({ endpoint: 'http://example.com/events', username: 'user', password: 'secret' }),
-      /require HTTPS/
+      /require HTTPS/,
     );
 
     // Unsupported keys must be rejected, not silently ignored.
     assert.throws(
       () => kafkaSink({ endpoint: 'http://localhost/events', mystery: true }),
-      /unsupported key\(s\): mystery/
+      /unsupported key\(s\): mystery/,
     );
 
     // `topic` must be mapped to the collector's `service` routing metadata,
@@ -404,12 +516,18 @@ describe('Sink boundaries', () => {
     }>();
     const { server, endpoint } = await listenServer((req, res) => {
       let data = '';
-      req.on('data', chunk => { data += chunk.toString(); });
+      req.on('data', (chunk) => {
+        data += chunk.toString();
+      });
       req.on('end', () => {
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(acceptedResponse);
-        try { received.resolve(JSON.parse(data)); } catch (error) { received.reject(error); }
+        try {
+          received.resolve(JSON.parse(data));
+        } catch (error) {
+          received.reject(error);
+        }
       });
     });
     try {
@@ -439,8 +557,14 @@ describe('Sink boundaries', () => {
     });
 
     assert.deepEqual(await health(sinkWithHealth('healthy', () => true)), { name: 'healthy', status: 'healthy' });
-    assert.deepEqual(await health(sinkWithHealth('unhealthy', () => false)), { name: 'unhealthy', status: 'unhealthy' });
-    assert.deepEqual(await health(sinkWithHealth('async-unhealthy', async () => false)), { name: 'async-unhealthy', status: 'unhealthy' });
+    assert.deepEqual(await health(sinkWithHealth('unhealthy', () => false)), {
+      name: 'unhealthy',
+      status: 'unhealthy',
+    });
+    assert.deepEqual(await health(sinkWithHealth('async-unhealthy', async () => false)), {
+      name: 'async-unhealthy',
+      status: 'unhealthy',
+    });
     assert.deepEqual(await health(sinkWithHealth('no-health')), { name: 'no-health', status: 'healthy' });
   });
 });

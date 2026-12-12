@@ -12,24 +12,24 @@
 
 /** Parsed and resolved values from a loza:// connection URI. */
 export interface LozaDSN {
-  scheme: string;         // always "loza"
-  username?: string;      // decoded private key ID or public bearer capability
-  password?: string;      // decoded private key secret; empty for public capabilities
-  host: string;           // hostname (no port)
-  port: number;           // resolved port number
-  collectorName: string;  // canonical collector slug from the required path
-  project: string;        // compatibility alias for collectorName
-  env: string;            // environment name (default: "default")
-  service: string;        // optional service name
-  tls: boolean;           // whether to use HTTPS
-  transport: string;      // "http", "otlp", or "grpc" (default: "http")
-  baseURL: string;        // resolved http(s)://host:port (never includes userinfo)
-  eventsURL: string;      // base + /collectors/{collector}/events
-  batchURL: string;       // base + /collectors/{collector}/events/batch
-  otlpURL: string;        // base + /collectors/{collector}/otlp/logs
-  tailWSURL: string;      // ws(s)://host:port/collectors/{collector}/tail
-  lqlURL: string;         // base + /collectors/{collector}/lql/query
-  lqlQueryURL: string;    // compatibility alias for lqlURL
+  scheme: string; // always "loza"
+  username?: string; // decoded private key ID or public bearer capability
+  password?: string; // decoded private key secret; empty for public capabilities
+  host: string; // hostname (no port)
+  port: number; // resolved port number
+  collectorName: string; // canonical collector slug from the required path
+  project: string; // compatibility alias for collectorName
+  env: string; // environment name (default: "default")
+  service: string; // optional service name
+  tls: boolean; // whether to use HTTPS
+  transport: string; // "http", "otlp", or "grpc" (default: "http")
+  baseURL: string; // resolved http(s)://host:port (never includes userinfo)
+  eventsURL: string; // base + /collectors/{collector}/events
+  batchURL: string; // base + /collectors/{collector}/events/batch
+  otlpURL: string; // base + /collectors/{collector}/otlp/logs
+  tailWSURL: string; // ws(s)://host:port/collectors/{collector}/tail
+  lqlURL: string; // base + /collectors/{collector}/lql/query
+  lqlQueryURL: string; // compatibility alias for lqlURL
   toString(): string;
   toJSON(): Omit<LozaDSN, 'username' | 'password' | 'toString' | 'toJSON'>;
 }

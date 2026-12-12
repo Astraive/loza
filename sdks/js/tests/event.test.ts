@@ -2,12 +2,36 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
 import {
-  Event, String, Int, Bool, Group, Null, Any,
-  SensitiveString, HashString, MarkSensitive,
-  UserID, TenantID, FeatureFlag,
-  RequestID, TraceID, SpanID, Plan, Currency, Amount, Country, Device, Platform, Retryable,
-  userId, requestId, traceId,
-  EventStateCreated, EventStateActive, EventStateFinished,
+  Event,
+  // biome-ignore lint/suspicious/noShadowRestrictedNames: LOZA String Attr constructor API
+  String,
+  Int,
+  Bool,
+  Group,
+  Null,
+  Any,
+  SensitiveString,
+  HashString,
+  MarkSensitive,
+  UserID,
+  TenantID,
+  FeatureFlag,
+  RequestID,
+  TraceID,
+  SpanID,
+  Plan,
+  Currency,
+  Amount,
+  Country,
+  Device,
+  Platform,
+  Retryable,
+  userId,
+  requestId,
+  traceId,
+  EventStateCreated,
+  EventStateActive,
+  EventStateFinished,
 } from '../src/core/event.ts';
 
 describe('Event', () => {
@@ -68,17 +92,21 @@ describe('Event', () => {
   });
 
   it('sets params from constructor', () => {
-    const ev = new Event({
-      event: 'payment.completed',
-      service: 'checkout',
-      kind: 'http',
-      method: 'POST',
-      path: '/checkout',
-      statusCode: 200,
-      userId: 'u_123',
-      tenantId: 't_456',
-      custom: [String('custom.key', 'value')],
-    }, 'checkout', 'development');
+    const ev = new Event(
+      {
+        event: 'payment.completed',
+        service: 'checkout',
+        kind: 'http',
+        method: 'POST',
+        path: '/checkout',
+        statusCode: 200,
+        userId: 'u_123',
+        tenantId: 't_456',
+        custom: [String('custom.key', 'value')],
+      },
+      'checkout',
+      'development',
+    );
 
     assert.equal(ev.event, 'payment.completed');
     assert.equal(ev.kind, 'http');
@@ -334,7 +362,6 @@ describe('Event.clone deep copy', () => {
     assert.equal(clone.attrs.profile.name, 'clone changed');
     assert.deepEqual(clone.attrs.profile.preferences, ['a', 'b']);
   });
-
 
   it('deep-clones nested error extension payloads', () => {
     const error = {

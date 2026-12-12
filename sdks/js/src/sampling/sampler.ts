@@ -83,12 +83,12 @@ export function sampleFeatureFlag(name: string, value: any): Sampler {
 
 /** Logical OR combinator. */
 export function anySampler(...samplers: Sampler[]): Sampler {
-  return (ev) => samplers.some(s => s(ev));
+  return (ev) => samplers.some((s) => s(ev));
 }
 
 /** Logical AND combinator. */
 export function allSampler(...samplers: Sampler[]): Sampler {
-  return (ev) => samplers.every(s => s(ev));
+  return (ev) => samplers.every((s) => s(ev));
 }
 
 /** Logical NOT combinator. */
@@ -119,9 +119,7 @@ export function sampleRateLimited(rate: number, windowMs: number = 1000): Sample
 export function sampleByHeader(header: string, value?: string): Sampler {
   const lower = header.toLowerCase().replace(/_/g, '-');
   return (ev) => {
-    const v = ev.attrs[`http.header.${lower}`]
-      ?? ev.attrs[`http.headers.${lower}`]
-      ?? ev.attrs[lower];
+    const v = ev.attrs[`http.header.${lower}`] ?? ev.attrs[`http.headers.${lower}`] ?? ev.attrs[lower];
     if (value === undefined || value === '') return v != null && v !== '';
     return String(v) === value;
   };
@@ -144,12 +142,12 @@ export type ShouldSample = (event: Event) => boolean;
 
 /** Allow list field sampler — only keeps events that contain ALL allowed fields. */
 export function allowFields(...keys: string[]): Sampler {
-  return (ev) => keys.every(k => k in ev.attrs || (ev as any)[k] !== undefined);
+  return (ev) => keys.every((k) => k in ev.attrs || (ev as any)[k] !== undefined);
 }
 
 /** Block list field sampler — drops events that contain ANY of the blocked fields. */
 export function blockFields(...keys: string[]): Sampler {
-  return (ev) => !keys.some(k => k in ev.attrs || (ev as any)[k] !== undefined);
+  return (ev) => !keys.some((k) => k in ev.attrs || (ev as any)[k] !== undefined);
 }
 
 export function maxAttrLength(length: number): { maxAttrLength: number } {

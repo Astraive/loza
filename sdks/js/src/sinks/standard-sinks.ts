@@ -44,7 +44,9 @@ export interface DeliveryFailureHandler extends StatsHandler {
 
 /** Stdout sink — writes NDJSON to process.stdout. */
 export class StdoutSink implements Sink {
-  name() { return 'stdout'; }
+  name() {
+    return 'stdout';
+  }
   write(encoded: string): void {
     process.stdout.write(encoded + '\n');
   }
@@ -54,7 +56,9 @@ export class StdoutSink implements Sink {
 
 /** Stderr sink — writes NDJSON to process.stderr. */
 export class StderrSink implements Sink {
-  name() { return 'stderr'; }
+  name() {
+    return 'stderr';
+  }
   write(encoded: string): void {
     process.stderr.write(encoded + '\n');
   }
@@ -67,8 +71,12 @@ export class FileSink implements Sink {
   constructor(path: string) {
     this.path = path;
   }
-  name() { return 'file'; }
-  write(encoded: string): void { fs.appendFileSync(this.path, encoded + '\n'); }
+  name() {
+    return 'file';
+  }
+  write(encoded: string): void {
+    fs.appendFileSync(this.path, encoded + '\n');
+  }
   flush() {}
   close() {}
 }
@@ -88,7 +96,9 @@ export class RotatingFileSink implements Sink {
     this.writeCount = 0;
   }
 
-  name() { return 'rotating_file'; }
+  name() {
+    return 'rotating_file';
+  }
 
   write(encoded: string): void {
     const line = encoded + '\n';
@@ -138,9 +148,10 @@ export class RotatingFileSink implements Sink {
     const dir = this.path.substring(0, this.path.lastIndexOf('/') + 1) || '.';
     const base = this.path.substring(this.path.lastIndexOf('/') + 1);
     try {
-      const files = fs.readdirSync(dir)
-        .filter(f => f.startsWith(base + '.') && f !== base)
-        .map(f => ({
+      const files = fs
+        .readdirSync(dir)
+        .filter((f) => f.startsWith(base + '.') && f !== base)
+        .map((f) => ({
           name: f,
           mtime: fs.statSync(`${dir}/${f}`).mtimeMs,
         }))
@@ -157,7 +168,9 @@ export class RotatingFileSink implements Sink {
 
 /** Noop sink — discards all events. */
 export class NoopSink implements Sink {
-  name() { return 'noop'; }
+  name() {
+    return 'noop';
+  }
   write(_encoded: string): void {}
   flush() {}
   close() {}
@@ -167,16 +180,24 @@ export class NoopSink implements Sink {
 export class MemorySink implements Sink {
   private events: string[] = [];
 
-  name() { return 'memory'; }
+  name() {
+    return 'memory';
+  }
   write(encoded: string): void {
     this.events.push(encoded);
   }
   flush() {}
   close() {}
 
-  getEvents(): string[] { return [...this.events]; }
-  getLength(): number { return this.events.length; }
-  clear(): void { this.events = []; }
+  getEvents(): string[] {
+    return [...this.events];
+  }
+  getLength(): number {
+    return this.events.length;
+  }
+  clear(): void {
+    this.events = [];
+  }
 }
 
 /** HTTP batch sink — sends events to loza-collector via HTTP. */
@@ -250,11 +271,11 @@ export class HTTPBatchSink implements Sink {
       throw new Error('invalid HTTP sink options: Basic password requires a username');
     }
     if (this.username && !this.password && !isPublicDSNUsername(this.username)) {
-      throw new Error('invalid HTTP sink options: Basic credentials require a password unless username is an lz_pub_ capability');
+      throw new Error(
+        'invalid HTTP sink options: Basic credentials require a password unless username is an lz_pub_ capability',
+      );
     }
-    if ((this.apiKey || this.username) &&
-      endpoint.protocol === 'http:' &&
-      !isLocalhost(endpoint.hostname)) {
+    if ((this.apiKey || this.username) && endpoint.protocol === 'http:' && !isLocalhost(endpoint.hostname)) {
       throw new Error('invalid HTTP sink options: credentials require HTTPS (HTTP is allowed only for localhost)');
     }
     this.authHeader = opts.authHeader || 'Authorization';
@@ -276,10 +297,14 @@ export class HTTPBatchSink implements Sink {
     this.statsHandler = opts.statsHandler || null;
   }
 
-  name() { return 'httpbatch'; }
+  name() {
+    return 'httpbatch';
+  }
 
   /** Get the last parsed collector response. */
-  get lastCollectorResponse(): CollectorResponse | null { return this._lastResponse; }
+  get lastCollectorResponse(): CollectorResponse | null {
+    return this._lastResponse;
+  }
 
   async write(encoded: string): Promise<void> {
     if (this.closed) throw new Error('httpbatch sink is closed');
@@ -324,7 +349,7 @@ export class HTTPBatchSink implements Sink {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          this.spaceWaiters = this.spaceWaiters.filter(w => w !== waiter);
+          this.spaceWaiters = this.spaceWaiters.filter((w) => w !== waiter);
           resolve(ok);
         };
         const waiter = () => finish(true);
@@ -354,7 +379,9 @@ export class HTTPBatchSink implements Sink {
         dropped: count,
         policy: this.overflowPolicy,
       });
-    } catch { /* stats callbacks cannot break delivery */ }
+    } catch {
+      /* stats callbacks cannot break delivery */
+    }
   }
 
   /** Re-queue a failed batch without ever growing past the configured capacity. */
@@ -398,7 +425,7 @@ export class HTTPBatchSink implements Sink {
         : JSON.stringify({
             api_version: 'v1',
             source: { sdk: this.sdkName, version: this.sdkVersion, service: this.service },
-            events: events.map(e => JSON.parse(e)),
+            events: events.map((e) => JSON.parse(e)),
           });
 
       const body = this.enableCompression
@@ -415,17 +442,15 @@ export class HTTPBatchSink implements Sink {
           const outcome = this.classifyOutcome(result.statusCode, result.response);
           if (outcome === 'success') return;
 
-          const retryAfterMs = result.response.retry_after_ms
-            ?? this.parseRetryAfter(result.retryAfterHeader);
+          const retryAfterMs = result.response.retry_after_ms ?? this.parseRetryAfter(result.retryAfterHeader);
 
           lastError = new Error(
             `collector reported ${outcome === 'retryable' ? 'retryable errors' : 'batch failure'}: ` +
-            `${result.response.error || result.response.reason || `accepted=${result.response.accepted} rejected=${result.response.rejected}`}`
+              `${result.response.error || result.response.reason || `accepted=${result.response.accepted} rejected=${result.response.rejected}`}`,
           );
 
           if (outcome === 'retryable' && attempt < this.retries) {
-            const delay = retryAfterMs
-              ?? Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
+            const delay = retryAfterMs ?? Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
             await sleep(delay);
             continue;
           }
@@ -479,7 +504,9 @@ export class HTTPBatchSink implements Sink {
   }
 
   /** Total events shed to keep the buffer bounded. */
-  get droppedEvents(): number { return this._droppedEvents; }
+  get droppedEvents(): number {
+    return this._droppedEvents;
+  }
 
   async close(): Promise<void> {
     await this.drain();
@@ -489,18 +516,20 @@ export class HTTPBatchSink implements Sink {
     if (this.closed || this.buffer.length === 0 || this.flushTimer) return;
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
-      void this.flush().catch(error => {
+      void this.flush().catch((error) => {
         try {
           (this.statsHandler as DeliveryFailureHandler | null)?.onDeliveryFailed?.(undefined, error);
-        } catch { /* stats callbacks cannot break delivery */ }
+        } catch {
+          /* stats callbacks cannot break delivery */
+        }
       });
     }, this.flushIntervalMs);
   }
 
   private classifyOutcome(statusCode: number, response: CollectorResponse): 'success' | 'retryable' | 'permanent' {
     // Check response-level retryable errors
-    if (response.acks?.some(a => a.retryable)) return 'retryable';
-    if (response.errors?.some(e => e.retryable)) return 'retryable';
+    if (response.acks?.some((a) => a.retryable)) return 'retryable';
+    if (response.errors?.some((e) => e.retryable)) return 'retryable';
 
     // HTTP status-based classification
     if (statusCode === 429 || statusCode === 503) return 'retryable';
@@ -530,7 +559,9 @@ export class HTTPBatchSink implements Sink {
         const ms = date.getTime() - Date.now();
         return ms > 0 ? ms : 0;
       }
-    } catch { /* ignore */ }
+    } catch {
+      /* ignore */
+    }
 
     return null;
   }
@@ -544,10 +575,14 @@ export class HTTPBatchSink implements Sink {
         requestId: response.request_id || '',
         deduped: response.deduped || 0,
       });
-    } catch { /* swallow */ }
+    } catch {
+      /* swallow */
+    }
   }
 
-  private post(body: Buffer): Promise<{ statusCode: number; retryAfterHeader: string | null; response: CollectorResponse }> {
+  private post(
+    body: Buffer,
+  ): Promise<{ statusCode: number; retryAfterHeader: string | null; response: CollectorResponse }> {
     return new Promise((resolve, reject) => {
       const url = new URL(this.endpoint);
       const isHttps = url.protocol === 'https:';
@@ -559,48 +594,55 @@ export class HTTPBatchSink implements Sink {
         ...(this.enableCompression ? { 'Content-Encoding': 'gzip' } : {}),
       };
       if (this.apiKey) {
-        headers[this.authHeader] = this.authHeader.toLowerCase() === 'authorization'
-          ? `Bearer ${this.apiKey}`
-          : this.apiKey;
+        headers[this.authHeader] =
+          this.authHeader.toLowerCase() === 'authorization' ? `Bearer ${this.apiKey}` : this.apiKey;
       } else if (this.username && (this.password || isPublicDSNUsername(this.username))) {
         headers.Authorization = `Basic ${Buffer.from(`${this.username}:${this.password}`, 'utf8').toString('base64')}`;
       }
 
-      const req = mod.request({
-        hostname: url.hostname,
-        port: url.port || (isHttps ? 443 : 80),
-        path: url.pathname + url.search,
-        method: 'POST',
-        headers,
-        timeout: this.timeout,
-      }, (res) => {
-        let data = '';
-        res.on('data', (chunk: Buffer) => { data += chunk.toString(); });
-        res.on('end', () => {
-          const statusCode = res.statusCode || 0;
-          const retryAfterHeader = res.headers['retry-after'] || null;
+      const req = mod.request(
+        {
+          hostname: url.hostname,
+          port: url.port || (isHttps ? 443 : 80),
+          path: url.pathname + url.search,
+          method: 'POST',
+          headers,
+          timeout: this.timeout,
+        },
+        (res) => {
+          let data = '';
+          res.on('data', (chunk: Buffer) => {
+            data += chunk.toString();
+          });
+          res.on('end', () => {
+            const statusCode = res.statusCode || 0;
+            const retryAfterHeader = res.headers['retry-after'] || null;
 
-          let response: CollectorResponse;
-          try {
-            response = parseCollectorResponse(data);
-          } catch {
-            // If response isn't valid JSON, create a minimal response
-            response = {
-              request_id: '',
-              status: statusCode >= 200 && statusCode < 300 ? 'accepted' : 'rejected',
-              accepted: statusCode >= 200 && statusCode < 300 ? 1 : 0,
-              rejected: statusCode >= 200 && statusCode < 300 ? 0 : 1,
-              invalid: 0,
-              acks: [],
-            };
-          }
+            let response: CollectorResponse;
+            try {
+              response = parseCollectorResponse(data);
+            } catch {
+              // If response isn't valid JSON, create a minimal response
+              response = {
+                request_id: '',
+                status: statusCode >= 200 && statusCode < 300 ? 'accepted' : 'rejected',
+                accepted: statusCode >= 200 && statusCode < 300 ? 1 : 0,
+                rejected: statusCode >= 200 && statusCode < 300 ? 0 : 1,
+                invalid: 0,
+                acks: [],
+              };
+            }
 
-          resolve({ statusCode, retryAfterHeader, response });
-        });
-      });
+            resolve({ statusCode, retryAfterHeader, response });
+          });
+        },
+      );
 
       req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('timeout'));
+      });
       req.write(body);
       req.end();
     });
@@ -610,7 +652,7 @@ export class HTTPBatchSink implements Sink {
 export class CollectorSink extends HTTPBatchSink {}
 
 function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Options for HTTPBatchSink constructor. */
@@ -645,16 +687,20 @@ export interface HTTPBatchSinkOptions {
 
 export class MultiSink implements Sink {
   private sinks: Sink[];
-  constructor(sinks: Sink[]) { this.sinks = sinks; }
-  name() { return 'multi'; }
+  constructor(sinks: Sink[]) {
+    this.sinks = sinks;
+  }
+  name() {
+    return 'multi';
+  }
   async write(encoded: string): Promise<void> {
-    await Promise.all(this.sinks.map(s => Promise.resolve(s.write(encoded))));
+    await Promise.all(this.sinks.map((s) => Promise.resolve(s.write(encoded))));
   }
   async flush(): Promise<void> {
-    await Promise.all(this.sinks.map(s => Promise.resolve(s.flush())));
+    await Promise.all(this.sinks.map((s) => Promise.resolve(s.flush())));
   }
   async close(): Promise<void> {
-    await Promise.all(this.sinks.map(s => Promise.resolve(s.close())));
+    await Promise.all(this.sinks.map((s) => Promise.resolve(s.close())));
   }
 }
 
@@ -667,24 +713,52 @@ export class OtlpSink implements Sink {
       endpoint: endpoint || 'http://127.0.0.1:9308/events',
     });
   }
-  name() { return 'otlp'; }
-  async write(encoded: string): Promise<void> { await this.delegate.write(encoded); }
-  async flush(): Promise<void> { await this.delegate.flush(); }
-  async close(): Promise<void> { await this.delegate.close(); }
+  name() {
+    return 'otlp';
+  }
+  async write(encoded: string): Promise<void> {
+    await this.delegate.write(encoded);
+  }
+  async flush(): Promise<void> {
+    await this.delegate.flush();
+  }
+  async close(): Promise<void> {
+    await this.delegate.close();
+  }
 }
 
 // --- Lowercase factory functions ---
 
-export function stdoutSink(): StdoutSink { return new StdoutSink(); }
-export function stderrSink(): StderrSink { return new StderrSink(); }
-export function noopSink(): NoopSink { return new NoopSink(); }
-export function memorySink(): MemorySink { return new MemorySink(); }
-export function fileSink(path: string): FileSink { return new FileSink(path); }
-export function rotatingFileSink(path: string, maxBytes?: number, maxBackups?: number): RotatingFileSink { return new RotatingFileSink(path, maxBytes, maxBackups); }
-export function collectorSink(opts: HTTPBatchSinkOptions): CollectorSink { return new CollectorSink(opts); }
-export function httpBatchSink(opts: HTTPBatchSinkOptions): HTTPBatchSink { return new HTTPBatchSink(opts); }
-export function multiSink(...sinks: Sink[]): MultiSink { return new MultiSink(sinks); }
-export function otlpSink(endpoint?: string): OtlpSink { return new OtlpSink(endpoint); }
+export function stdoutSink(): StdoutSink {
+  return new StdoutSink();
+}
+export function stderrSink(): StderrSink {
+  return new StderrSink();
+}
+export function noopSink(): NoopSink {
+  return new NoopSink();
+}
+export function memorySink(): MemorySink {
+  return new MemorySink();
+}
+export function fileSink(path: string): FileSink {
+  return new FileSink(path);
+}
+export function rotatingFileSink(path: string, maxBytes?: number, maxBackups?: number): RotatingFileSink {
+  return new RotatingFileSink(path, maxBytes, maxBackups);
+}
+export function collectorSink(opts: HTTPBatchSinkOptions): CollectorSink {
+  return new CollectorSink(opts);
+}
+export function httpBatchSink(opts: HTTPBatchSinkOptions): HTTPBatchSink {
+  return new HTTPBatchSink(opts);
+}
+export function multiSink(...sinks: Sink[]): MultiSink {
+  return new MultiSink(sinks);
+}
+export function otlpSink(endpoint?: string): OtlpSink {
+  return new OtlpSink(endpoint);
+}
 
 export async function drain(sink: Sink & { drain?: () => void | Promise<void> }): Promise<void> {
   if (typeof sink.drain === 'function') return sink.drain();
@@ -733,9 +807,23 @@ export interface KafkaSinkOptions {
 }
 
 const KAFKA_SINK_OPTION_KEYS = new Set<keyof KafkaSinkOptions>([
-  'endpoint', 'apiKey', 'username', 'password', 'authHeader', 'sdkName',
-  'sdkVersion', 'service', 'topic', 'timeout', 'retries', 'baseDelay',
-  'maxDelay', 'enableCompression', 'ndjson', 'batchSize', 'flushIntervalMs',
+  'endpoint',
+  'apiKey',
+  'username',
+  'password',
+  'authHeader',
+  'sdkName',
+  'sdkVersion',
+  'service',
+  'topic',
+  'timeout',
+  'retries',
+  'baseDelay',
+  'maxDelay',
+  'enableCompression',
+  'ndjson',
+  'batchSize',
+  'flushIntervalMs',
   'statsHandler',
 ]);
 
@@ -752,12 +840,12 @@ const KAFKA_SINK_OPTION_KEYS = new Set<keyof KafkaSinkOptions>([
 export function kafkaSink(config?: Record<string, unknown>): Sink {
   const raw = config ?? {};
   const unsupported = Object.keys(raw)
-    .filter(key => !KAFKA_SINK_OPTION_KEYS.has(key as keyof KafkaSinkOptions))
+    .filter((key) => !KAFKA_SINK_OPTION_KEYS.has(key as keyof KafkaSinkOptions))
     .sort();
   if (unsupported.length > 0) {
     throw new Error(
       `invalid kafka sink options: unsupported key(s): ${unsupported.join(', ')}. ` +
-      `Supported keys: ${[...KAFKA_SINK_OPTION_KEYS].sort().join(', ')}`
+        `Supported keys: ${[...KAFKA_SINK_OPTION_KEYS].sort().join(', ')}`,
     );
   }
 

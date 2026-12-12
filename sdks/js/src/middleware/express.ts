@@ -23,7 +23,8 @@ export function lozaMiddleware(opts: ExpressMiddlewareOptions = {}) {
       service: opts.service,
     });
 
-    loza.enrich(ctx,
+    loza.enrich(
+      ctx,
       AttrString('http.user_agent', req.headers?.['user-agent'] || ''),
       AttrString('http.remote_ip', req.ip || req.socket?.remoteAddress || ''),
     );
@@ -47,14 +48,13 @@ export function lozaMiddleware(opts: ExpressMiddlewareOptions = {}) {
       const durationMs = Date.now() - startedAt;
       const outcome = res.statusCode >= 500 ? 'error' : 'success';
       try {
-        settle(() => loza.finish(ctx, outcome,
-          AttrInt('status_code', res.statusCode),
-          AttrInt('duration_ms', durationMs),
-        ));
-      } finally {
+        settle(() =>
+          loza.finish(ctx, outcome, AttrInt('status_code', res.statusCode), AttrInt('duration_ms', durationMs)),
+        );
+      } catch {
         // Telemetry must never prevent the HTTP response from ending.
-        return originalEnd.apply(res, args);
       }
+      return originalEnd.apply(res, args);
     };
 
     res.on('error', (err: Error) => {

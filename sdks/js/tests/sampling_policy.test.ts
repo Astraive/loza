@@ -9,13 +9,18 @@ afterEach(async () => {
 it('covers sampling and policy helpers', async () => {
   const sink = new loza.MemorySink();
   loza.configure(
-    loza.test('catalog')
+    loza
+      .test('catalog')
       .withSink(sink)
       .withSampler(loza.sampleByEvent('verification.sampled'))
       .withRedactor(loza.redactKeys('password')),
   );
   const logger = loza.createLoza({
-    ...loza.test('catalog').withSink(sink).withSampler(loza.sampleByEvent('verification.sampled')).withRedactor(loza.redactKeys('password')),
+    ...loza
+      .test('catalog')
+      .withSink(sink)
+      .withSampler(loza.sampleByEvent('verification.sampled'))
+      .withRedactor(loza.redactKeys('password')),
   });
   const ctx = logger.startEvent({ event: 'verification.sampled' });
   logger.append(ctx, loza.string('password', 'secret123'));

@@ -1,13 +1,41 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  collectorRouteURL, defaultConfig, disabled, validateConfig, withOptions,
-  development, dev, production, test as testPreset, ConfigBuilder,
-  WithService, WithAlias, WithVersion, WithEnvironment, WithSink, WithSampler,
-  WithRedactor, WithSchema, WithEventSchema, WithAsync, WithCollectorEndpoint,
-  WithDuplicatePolicy, WithBasicAuth, WithStatsHandler, WithDeploymentID,
-  WithIncludeHost, WithPanicRecovery, WithApiKey, WithRelease, WithNamespace,
-  WithOtelBridge, WithRetry, WithTimeout, WithQueueSize, WithLogger,
+  collectorRouteURL,
+  defaultConfig,
+  disabled,
+  validateConfig,
+  withOptions,
+  development,
+  dev,
+  production,
+  test as testPreset,
+  ConfigBuilder,
+  WithService,
+  WithAlias,
+  WithVersion,
+  WithEnvironment,
+  WithSink,
+  WithSampler,
+  WithRedactor,
+  WithSchema,
+  WithEventSchema,
+  WithAsync,
+  WithCollectorEndpoint,
+  WithDuplicatePolicy,
+  WithBasicAuth,
+  WithStatsHandler,
+  WithDeploymentID,
+  WithIncludeHost,
+  WithPanicRecovery,
+  WithApiKey,
+  WithRelease,
+  WithNamespace,
+  WithOtelBridge,
+  WithRetry,
+  WithTimeout,
+  WithQueueSize,
+  WithLogger,
 } from '../src/config/config.ts';
 import { memorySink } from '../src/sinks/standard-sinks.ts';
 import { sampleNone } from '../src/sampling/sampler.ts';
@@ -15,7 +43,6 @@ import { redact } from '../src/redaction/redactor.ts';
 import { OTelSchema } from '../src/core/schema.ts';
 import { Logger } from '../src/core/logger.ts';
 import { Event } from '../src/core/event.ts';
-
 
 function withoutAmbientApiKey<T>(operation: () => T): T {
   const apiKey = process.env.LOZA_API_KEY;
@@ -31,7 +58,10 @@ function withoutAmbientApiKey<T>(operation: () => T): T {
 const noopLogger = new Logger({ service: '' });
 describe('Config boundaries', () => {
   it('builds presets and applies every fluent option', () => {
-    assert.equal(collectorRouteURL('http://collector///', 'tenant one', '/events'), 'http://collector/collectors/tenant%20one/events');
+    assert.equal(
+      collectorRouteURL('http://collector///', 'tenant one', '/events'),
+      'http://collector/collectors/tenant%20one/events',
+    );
     assert.equal(collectorRouteURL('http://collector/', '', '/events'), 'http://collector/events');
     assert.equal(disabled().sink, null);
     assert.equal(development('dev').environment, 'development');
@@ -43,15 +73,37 @@ describe('Config boundaries', () => {
     const sink = memorySink();
     const builder = new ConfigBuilder(defaultConfig());
     const configured = builder
-      .withService('svc').withAlias('alias').withVersion('1').withEnvironment('test')
-      .withCollectorUrl('http://localhost:9308/events').withCollectorName('collector')
-      .withApiKey(' key ').withBasicAuth('', '').withSink(sink).withSinks(sink)
-      .withSampler(sampleNone()).withRedactor(redact('secret')).withSchema(new OTelSchema())
-      .withLevel('debug').withStrict(true).withDuplicatePolicy('merge').withAsync(true)
-      .withCollectorEndpoint('http://localhost:9308/events').withStatsHandler({})
-      .withDeploymentID('dep').withIncludeHost(false).withPanicRecovery(true)
-      .withBatchSize(2).withFlushInterval(20).withEnableCompression(false).withRelease('r')
-      .withNamespace('ns').withOtelBridge(true).withRetry(1).withTimeout(20).withQueueSize(3)
+      .withService('svc')
+      .withAlias('alias')
+      .withVersion('1')
+      .withEnvironment('test')
+      .withCollectorUrl('http://localhost:9308/events')
+      .withCollectorName('collector')
+      .withApiKey(' key ')
+      .withBasicAuth('', '')
+      .withSink(sink)
+      .withSinks(sink)
+      .withSampler(sampleNone())
+      .withRedactor(redact('secret'))
+      .withSchema(new OTelSchema())
+      .withLevel('debug')
+      .withStrict(true)
+      .withDuplicatePolicy('merge')
+      .withAsync(true)
+      .withCollectorEndpoint('http://localhost:9308/events')
+      .withStatsHandler({})
+      .withDeploymentID('dep')
+      .withIncludeHost(false)
+      .withPanicRecovery(true)
+      .withBatchSize(2)
+      .withFlushInterval(20)
+      .withEnableCompression(false)
+      .withRelease('r')
+      .withNamespace('ns')
+      .withOtelBridge(true)
+      .withRetry(1)
+      .withTimeout(20)
+      .withQueueSize(3)
       .withLogger(noopLogger);
     assert.equal(configured, builder);
     const disabledConfig = builder.disabled();
@@ -64,13 +116,31 @@ describe('Config boundaries', () => {
     const schema = new OTelSchema();
     let cfg = defaultConfig();
     const options = [
-      WithService('svc'), WithAlias('alias'), WithVersion('1'), WithEnvironment('prod'),
-      WithSink(sink), WithSampler(sampleNone()), WithRedactor(redact('token')), WithSchema(schema),
-      WithEventSchema(schema), WithAsync(true), WithCollectorEndpoint('http://localhost:9308'),
-      WithDuplicatePolicy('drop'), WithBasicAuth('lz_pub_capability', ''), WithStatsHandler({}),
-      WithDeploymentID('dep'), WithIncludeHost(false), WithPanicRecovery(true), WithApiKey(' key '),
-      WithRelease('release'), WithNamespace('ns'), WithOtelBridge(true), WithRetry(2),
-      WithTimeout(100), WithQueueSize(4), WithLogger(noopLogger),
+      WithService('svc'),
+      WithAlias('alias'),
+      WithVersion('1'),
+      WithEnvironment('prod'),
+      WithSink(sink),
+      WithSampler(sampleNone()),
+      WithRedactor(redact('token')),
+      WithSchema(schema),
+      WithEventSchema(schema),
+      WithAsync(true),
+      WithCollectorEndpoint('http://localhost:9308'),
+      WithDuplicatePolicy('drop'),
+      WithBasicAuth('lz_pub_capability', ''),
+      WithStatsHandler({}),
+      WithDeploymentID('dep'),
+      WithIncludeHost(false),
+      WithPanicRecovery(true),
+      WithApiKey(' key '),
+      WithRelease('release'),
+      WithNamespace('ns'),
+      WithOtelBridge(true),
+      WithRetry(2),
+      WithTimeout(100),
+      WithQueueSize(4),
+      WithLogger(noopLogger),
     ];
     for (const option of options) cfg = option(cfg);
     assert.equal(cfg.service, 'svc');
@@ -208,13 +278,32 @@ describe('Config boundaries', () => {
   });
 
   it('rejects API-key auth over plaintext HTTP on non-local endpoints', () => {
-    const remote = withOptions(withoutAmbientApiKey(() => defaultConfig()), { collectorUrl: 'http://collector.example/events' });
+    const remote = withOptions(
+      withoutAmbientApiKey(() => defaultConfig()),
+      { collectorUrl: 'http://collector.example/events' },
+    );
     assert.throws(() => validateConfig({ ...remote, apiKey: 'lz_sec_live_key' }), /require HTTPS/);
-    assert.throws(() => withOptions(withoutAmbientApiKey(() => defaultConfig()), { apiKey: 'lz_sec_live_key', collectorUrl: 'http://collector.example/events' }), /require HTTPS/);
-    const plaintextDSN = withOptions(withoutAmbientApiKey(() => defaultConfig()), { collectorUrl: 'loza://collector.example/events?tls=false' });
+    assert.throws(
+      () =>
+        withOptions(
+          withoutAmbientApiKey(() => defaultConfig()),
+          { apiKey: 'lz_sec_live_key', collectorUrl: 'http://collector.example/events' },
+        ),
+      /require HTTPS/,
+    );
+    const plaintextDSN = withOptions(
+      withoutAmbientApiKey(() => defaultConfig()),
+      { collectorUrl: 'loza://collector.example/events?tls=false' },
+    );
     assert.throws(() => validateConfig({ ...plaintextDSN, apiKey: 'lz_sec_live_key' }), /require HTTPS/);
     // Loopback remains allowed for local development.
-    assert.doesNotThrow(() => validateConfig({ ...withoutAmbientApiKey(() => defaultConfig()), collectorUrl: 'http://localhost:9308', apiKey: 'local-key' }));
+    assert.doesNotThrow(() =>
+      validateConfig({
+        ...withoutAmbientApiKey(() => defaultConfig()),
+        collectorUrl: 'http://localhost:9308',
+        apiKey: 'local-key',
+      }),
+    );
   });
 
   it('handles collector DSNs with public capabilities', () => {
@@ -231,11 +320,29 @@ describe('Config boundaries', () => {
   it('applies every direct option and both OTEL bridge branches', () => {
     const base = defaultConfig();
     const cfg = withOptions(base, {
-      service: 'svc', alias: 'alias', version: '1', environment: 'test', release: 'r', namespace: 'ns',
-      collectorUrl: 'http://localhost:9308', collectorName: 'collector', apiKey: 'key',
-      username: 'user', password: 'pass', sampler: sampleNone(), redactor: redact('secret'),
-      schema: new OTelSchema(), level: 'debug', strict: true, async: true, asyncQueueSize: 4,
-      workers: 2, batchSize: 3, flushIntervalMs: 4, enableCompression: false, duplicatePolicy: 'drop',
+      service: 'svc',
+      alias: 'alias',
+      version: '1',
+      environment: 'test',
+      release: 'r',
+      namespace: 'ns',
+      collectorUrl: 'http://localhost:9308',
+      collectorName: 'collector',
+      apiKey: 'key',
+      username: 'user',
+      password: 'pass',
+      sampler: sampleNone(),
+      redactor: redact('secret'),
+      schema: new OTelSchema(),
+      level: 'debug',
+      strict: true,
+      async: true,
+      asyncQueueSize: 4,
+      workers: 2,
+      batchSize: 3,
+      flushIntervalMs: 4,
+      enableCompression: false,
+      duplicatePolicy: 'drop',
       includeHost: false,
     });
     assert.equal(cfg.service, 'svc');

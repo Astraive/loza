@@ -12,7 +12,9 @@ function loadFixture() {
   for (const p of paths) {
     try {
       return JSON.parse(readFileSync(p, 'utf-8'));
-    } catch { /* try next */ }
+    } catch {
+      /* try next */
+    }
   }
   throw new Error('fixture not found');
 }
@@ -69,10 +71,7 @@ describe('Emitted shape matches cortex contract', () => {
       const got = lookupPath(payload, path);
       assert.notStrictEqual(got, undefined, `expected ${path} to be present`);
       if (typeof want === 'number') {
-        assert.ok(
-          Number(got) === want || String(got) === String(want),
-          `expected ${path}=${want}, got ${got}`
-        );
+        assert.ok(Number(got) === want || String(got) === String(want), `expected ${path}=${want}, got ${got}`);
       } else {
         assert.deepStrictEqual(got, want, `expected ${path}=${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
       }

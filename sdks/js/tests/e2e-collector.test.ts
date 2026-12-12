@@ -1,6 +1,13 @@
 import { describe, it, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLoza, HTTPBatchSink, MemorySink, CollectorClient, String as AttrString, Int as AttrInt } from '../src/index.ts';
+import {
+  createLoza,
+  HTTPBatchSink,
+  MemorySink,
+  CollectorClient,
+  String as AttrString,
+  Int as AttrInt,
+} from '../src/index.ts';
 import net from 'node:net';
 
 const COLLECTOR_URL = process.env.LOZA_TEST_COLLECTOR_URL ?? 'http://127.0.0.1:9308';
@@ -12,9 +19,18 @@ async function isCollectorReachable(): Promise<boolean> {
   const host = url.hostname;
   return new Promise((resolve) => {
     const sock = net.createConnection({ host, port, timeout: 2000 });
-    sock.on('connect', () => { sock.destroy(); resolve(true); });
-    sock.on('error', () => { sock.destroy(); resolve(false); });
-    sock.on('timeout', () => { sock.destroy(); resolve(false); });
+    sock.on('connect', () => {
+      sock.destroy();
+      resolve(true);
+    });
+    sock.on('error', () => {
+      sock.destroy();
+      resolve(false);
+    });
+    sock.on('timeout', () => {
+      sock.destroy();
+      resolve(false);
+    });
   });
 }
 
@@ -44,17 +60,19 @@ describeE2E('E2E: loza-js → loza-collector', () => {
   it('CollectorClient.sendBatch sends events to collector', async () => {
     const client = new CollectorClient({ url: COLLECTOR_URL, apiKey: COLLECTOR_API_KEY, authHeader: 'Authorization' });
 
-    const events = [{
-      schema_version: 'v1',
-      event_version: 'v1',
-      event_id: `e2e-batch-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      service: 'loza-js-e2e',
-      event: 'test.batch_send',
-      kind: 'event',
-      level: 'info',
-      outcome: 'success',
-    }];
+    const events = [
+      {
+        schema_version: 'v1',
+        event_version: 'v1',
+        event_id: `e2e-batch-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        service: 'loza-js-e2e',
+        event: 'test.batch_send',
+        kind: 'event',
+        level: 'info',
+        outcome: 'success',
+      },
+    ];
 
     const response = await client.sendBatch(events);
     console.log('  collector response:', JSON.stringify(response));
@@ -67,7 +85,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
-      batchSize: 1,        // flush immediately
+      batchSize: 1, // flush immediately
       flushIntervalMs: 100,
       retries: 2,
       statsHandler: {
@@ -87,10 +105,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
       event: 'e2e.http_batch',
       kind: 'event',
     });
-    loza.enrich(ctx,
-      AttrString('test.id', `e2e-${Date.now()}`),
-      AttrInt('test.run', 1),
-    );
+    loza.enrich(ctx, AttrString('test.id', `e2e-${Date.now()}`), AttrInt('test.run', 1));
     loza.finish(ctx, 'success');
     const encoded = await loza.emit(ctx);
 
@@ -98,7 +113,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     console.log('  emitted event:', encoded!.substring(0, 120) + '...');
 
     // Wait for async flush
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 500));
 
     // Verify ack was received
     assert.ok(acks.length > 0, 'should have received collector ack');
@@ -126,7 +141,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     loza.finish(ctx, 'success');
     await loza.emit(ctx);
 
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 500));
 
     const lastResp = sink.lastCollectorResponse;
     assert.ok(lastResp, 'should have response');
@@ -148,7 +163,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     loza.finish(ctx, 'success');
     await loza.emit(ctx);
 
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 500));
 
     const lastResp = sink.lastCollectorResponse;
     assert.ok(lastResp, 'should have response');
@@ -160,11 +175,13 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const acks: any[] = [];
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
-      batchSize: 10,       // batch up to 10
+      batchSize: 10, // batch up to 10
       apiKey: COLLECTOR_API_KEY,
       flushIntervalMs: 500,
       statsHandler: {
-        onCollectorAck(data) { acks.push(data); },
+        onCollectorAck(data) {
+          acks.push(data);
+        },
       },
     });
 
@@ -179,13 +196,13 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     }
 
     // Wait for flush
-    await new Promise(resolve => setTimeout(resolve, 1000));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     await sink.flush();
 
     // All 5 should be in one batch
     let lastResp = sink.lastCollectorResponse;
     if (!lastResp) {
-      await new Promise(resolve => setTimeout(resolve, 300));
+      await new Promise((resolve) => setTimeout(resolve, 300));
       lastResp = sink.lastCollectorResponse;
     }
     assert.ok(lastResp, 'should have response');

@@ -80,7 +80,8 @@ export function lozaNextMiddleware(opts: NextMiddlewareOptions = {}) {
       service: opts.service,
     });
 
-    loza.enrich(ev,
+    loza.enrich(
+      ev,
       AttrString('http.user_agent', request.headers?.get('user-agent') || ''),
       AttrString('http.remote_ip', remoteIpFromForwardedFor(request.headers?.get('x-forwarded-for'))),
     );
@@ -90,10 +91,7 @@ export function lozaNextMiddleware(opts: NextMiddlewareOptions = {}) {
       const response = await runWithEvent(ev, () => event());
       const durationMs = Date.now() - startedAt;
       const outcome = response.status >= 500 ? 'error' : 'success';
-      loza.finish(ev, outcome,
-        AttrInt('status_code', response.status),
-        AttrInt('duration_ms', durationMs),
-      );
+      loza.finish(ev, outcome, AttrInt('status_code', response.status), AttrInt('duration_ms', durationMs));
       await loza.emit(ev).catch(() => {});
       return response;
     } catch (err: any) {

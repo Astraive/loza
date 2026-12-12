@@ -5,13 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { EventView } from '../src/core/event-view.ts';
-import {
-  DefaultSchema,
-  OTelLogSchema,
-  ECSchema,
-  DatadogSchema,
-  FlatSchema,
-} from '../src/core/schema.ts';
+import { DefaultSchema, OTelLogSchema, ECSchema, DatadogSchema, FlatSchema } from '../src/core/schema.ts';
 import { HTTPBatchSink, MemorySink, RotatingFileSink } from '../src/sinks/standard-sinks.ts';
 import { Logger, fromRequest } from '../src/core/logger.ts';
 import { run } from '../src/core/logger.ts';
@@ -45,7 +39,12 @@ type RotatingInternals = { pruneBackups(): void };
 
 function response(overrides: Partial<CollectorResponse> = {}): CollectorResponse {
   return {
-    request_id: '', status: 'accepted', accepted: 0, rejected: 0, invalid: 0, acks: [],
+    request_id: '',
+    status: 'accepted',
+    accepted: 0,
+    rejected: 0,
+    invalid: 0,
+    acks: [],
     ...overrides,
   };
 }
@@ -53,19 +52,46 @@ function response(overrides: Partial<CollectorResponse> = {}): CollectorResponse
 describe('Coverage boundaries', () => {
   it('encodes every optional schema field and nested attribute shape', () => {
     const view = {
-      state: 'emitting', outcome: 'success', schemaVersion: '1', eventVersion: '1',
-      eventId: 'event-id', requestId: 'request-id', timestamp: '2025-01-01T00:00:00.000Z',
-      service: 'service', event: 'event', kind: 'http', level: 'info', message: 'message',
-      version: 'version', environment: 'production', deploymentId: 'deployment', region: 'region',
-      host: 'host', runtime: 'node', durationMs: 10, traceId: 'trace', spanId: 'span',
-      incidentId: 'incident', parentId: 'parent', finishedAt: 1735689600000,
-      method: 'GET', path: '/', route: '/', statusCode: 200,
+      state: 'emitting',
+      outcome: 'success',
+      schemaVersion: '1',
+      eventVersion: '1',
+      eventId: 'event-id',
+      requestId: 'request-id',
+      timestamp: '2025-01-01T00:00:00.000Z',
+      service: 'service',
+      event: 'event',
+      kind: 'http',
+      level: 'info',
+      message: 'message',
+      version: 'version',
+      environment: 'production',
+      deploymentId: 'deployment',
+      region: 'region',
+      host: 'host',
+      runtime: 'node',
+      durationMs: 10,
+      traceId: 'trace',
+      spanId: 'span',
+      incidentId: 'incident',
+      parentId: 'parent',
+      finishedAt: 1735689600000,
+      method: 'GET',
+      path: '/',
+      route: '/',
+      statusCode: 200,
       attrs: {
-        'user.id': 'user', 'tenant.id': 'tenant', 'http.agent': 'agent',
-        'resource.name': 'resource', 'nested.value': 1, plain: true,
+        'user.id': 'user',
+        'tenant.id': 'tenant',
+        'http.agent': 'agent',
+        'resource.name': 'resource',
+        'nested.value': 1,
+        plain: true,
       },
-      checkpoints: [{ name: 'checkpoint' }], processes: [{ name: 'process' }],
-      groups: [{ name: 'group' }], timers: [{ name: 'timer' }],
+      checkpoints: [{ name: 'checkpoint' }],
+      processes: [{ name: 'process' }],
+      groups: [{ name: 'group' }],
+      timers: [{ name: 'timer' }],
       error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retryable: true },
     } as unknown as EventView;
 
@@ -75,7 +101,12 @@ describe('Coverage boundaries', () => {
     assert.deepEqual(encoded.user, { id: 'user' });
     assert.deepEqual(encoded.tenant, { id: 'tenant' });
     assert.deepEqual(encoded.resource, { name: 'resource' });
-    assert.deepEqual(new OTelLogSchema().encode(view).error, { type: 'Error', message: 'failed', code: 'E_FAIL', retryable: true });
+    assert.deepEqual(new OTelLogSchema().encode(view).error, {
+      type: 'Error',
+      message: 'failed',
+      code: 'E_FAIL',
+      retryable: true,
+    });
     assert.deepEqual(new ECSchema().encode(view).error?.code, 'E_FAIL');
     assert.deepEqual(new DatadogSchema().encode(view).error?.code, 'E_FAIL');
     assert.equal(new FlatSchema().encode(view)['nested.value'], 1);
@@ -83,19 +114,54 @@ describe('Coverage boundaries', () => {
     const nestedCollision = {
       ...view,
       attrs: { a: 'scalar', 'a.b': 1, 'http.x': 'x' },
-      method: '', path: '', route: '', statusCode: 0,
-      checkpoints: [], processes: [], groups: [], timers: [], error: undefined,
+      method: '',
+      path: '',
+      route: '',
+      statusCode: 0,
+      checkpoints: [],
+      processes: [],
+      groups: [],
+      timers: [],
+      error: undefined,
     } as unknown as EventView;
     const collision = new DefaultSchema().encode(nestedCollision);
     assert.deepEqual(collision.attrs, { a: { b: 1 } });
 
     const sparse = {
-      state: 'created', outcome: '', schemaVersion: '1', eventVersion: '1', eventId: 'id',
-      requestId: '', timestamp: '2025-01-01T00:00:00.000Z', service: '', event: 'event', kind: '',
-      level: 'info', message: '', version: '', environment: '', deploymentId: '', region: '',
-      host: '', runtime: '', durationMs: 0, traceId: '', spanId: '', incidentId: '', parentId: '',
-      finishedAt: 0, method: '', path: '', route: '', statusCode: 0, attrs: {},
-      checkpoints: [], processes: [], groups: [], timers: [], error: undefined,
+      state: 'created',
+      outcome: '',
+      schemaVersion: '1',
+      eventVersion: '1',
+      eventId: 'id',
+      requestId: '',
+      timestamp: '2025-01-01T00:00:00.000Z',
+      service: '',
+      event: 'event',
+      kind: '',
+      level: 'info',
+      message: '',
+      version: '',
+      environment: '',
+      deploymentId: '',
+      region: '',
+      host: '',
+      runtime: '',
+      durationMs: 0,
+      traceId: '',
+      spanId: '',
+      incidentId: '',
+      parentId: '',
+      finishedAt: 0,
+      method: '',
+      path: '',
+      route: '',
+      statusCode: 0,
+      attrs: {},
+      checkpoints: [],
+      processes: [],
+      groups: [],
+      timers: [],
+      error: undefined,
     } as unknown as EventView;
     assert.equal('http' in new DefaultSchema().encode(sparse), false);
     assert.equal('error' in new OTelLogSchema().encode(sparse), false);
@@ -104,11 +170,23 @@ describe('Coverage boundaries', () => {
   });
 
   it('covers sink classification, retry parsing, acknowledgements, rotation, and retries', async () => {
-    const sink = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 1, baseDelay: 0, maxDelay: 0, enableCompression: false });
+    const sink = new HTTPBatchSink({
+      endpoint: 'http://localhost/events',
+      retries: 1,
+      baseDelay: 0,
+      maxDelay: 0,
+      enableCompression: false,
+    });
     const internals = sink as unknown as SinkInternals;
     const classify = (statusCode: number, value: CollectorResponse) => internals.classifyOutcome(statusCode, value);
-    assert.equal(classify(200, response({ acks: [{ index: 0, event_id: '', status: 'retryable', retryable: true }] })), 'retryable');
-    assert.equal(classify(200, response({ errors: [{ index: 0, event_id: '', code: '', message: '', retryable: true }] })), 'retryable');
+    assert.equal(
+      classify(200, response({ acks: [{ index: 0, event_id: '', status: 'retryable', retryable: true }] })),
+      'retryable',
+    );
+    assert.equal(
+      classify(200, response({ errors: [{ index: 0, event_id: '', code: '', message: '', retryable: true }] })),
+      'retryable',
+    );
     assert.equal(classify(429, response()), 'retryable');
     assert.equal(classify(503, response()), 'retryable');
     assert.equal(classify(500, response()), 'permanent');
@@ -126,16 +204,26 @@ describe('Coverage boundaries', () => {
 
     let callbackCalls = 0;
     const acknowledged = new HTTPBatchSink({
-      endpoint: 'http://localhost/events', enableCompression: false,
-      statsHandler: { onCollectorAck() { callbackCalls++; } },
+      endpoint: 'http://localhost/events',
+      enableCompression: false,
+      statsHandler: {
+        onCollectorAck() {
+          callbackCalls++;
+        },
+      },
     });
     const ackInternals = acknowledged as unknown as SinkInternals;
     ackInternals.notifyCollectorAck(response({ request_id: 'request', deduped: 1, acks: [], errors: [] }));
     ackInternals.notifyCollectorAck({ ...response(), acks: undefined } as unknown as CollectorResponse);
     assert.equal(callbackCalls, 2);
     const throwingAck = new HTTPBatchSink({
-      endpoint: 'http://localhost/events', enableCompression: false,
-      statsHandler: { onCollectorAck() { throw new Error('ignored'); } },
+      endpoint: 'http://localhost/events',
+      enableCompression: false,
+      statsHandler: {
+        onCollectorAck() {
+          throw new Error('ignored');
+        },
+      },
     });
     assert.doesNotThrow(() => (throwingAck as unknown as SinkInternals).notifyCollectorAck(response()));
 
@@ -153,7 +241,14 @@ describe('Coverage boundaries', () => {
     }
 
     let attempts = 0;
-    const retrying = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 1, baseDelay: 0, maxDelay: 0, enableCompression: false, batchSize: 1 });
+    const retrying = new HTTPBatchSink({
+      endpoint: 'http://localhost/events',
+      retries: 1,
+      baseDelay: 0,
+      maxDelay: 0,
+      enableCompression: false,
+      batchSize: 1,
+    });
     const retryInternals = retrying as unknown as SinkInternals;
     retryInternals.post = async () => {
       attempts++;
@@ -162,27 +257,42 @@ describe('Coverage boundaries', () => {
     };
     await retrying.write('{"event":"retry"}');
     assert.equal(attempts, 2);
-    const primitiveFailure = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 0, enableCompression: false, batchSize: 1 });
+    const primitiveFailure = new HTTPBatchSink({
+      endpoint: 'http://localhost/events',
+      retries: 0,
+      enableCompression: false,
+      batchSize: 1,
+    });
     const primitiveInternals = primitiveFailure as unknown as SinkInternals;
-    primitiveInternals.post = async () => { throw 'primitive failure'; };
+    primitiveInternals.post = async () => {
+      throw 'primitive failure';
+    };
     const server = http.createServer((_request, res) => {
       res.statusCode = 200;
       res.end(JSON.stringify({ status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }));
     });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('missing test server address');
     const customAuth = new HTTPBatchSink({
       endpoint: `http://127.0.0.1:${address.port}/events`,
-      apiKey: 'key', authHeader: 'X-Custom-Key', enableCompression: false, batchSize: 1,
+      apiKey: 'key',
+      authHeader: 'X-Custom-Key',
+      enableCompression: false,
+      batchSize: 1,
     });
     await customAuth.write('{"event":"custom-auth"}');
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     await assert.rejects(() => primitiveFailure.write('{"event":"primitive"}'), /primitive failure/);
   });
 
   it('covers logger fallback fields, idempotent emission, and empty requests', async () => {
-    const logger = new Logger({ service: 'service', version: 'version', environment: 'production', sink: new MemorySink() });
+    const logger = new Logger({
+      service: 'service',
+      version: 'version',
+      environment: 'production',
+      sink: new MemorySink(),
+    });
     const event = logger.startEvent({ event: 'event' });
     assert.equal(event.service, 'service');
     assert.equal(event.version, 'version');
@@ -197,7 +307,9 @@ describe('Coverage boundaries', () => {
     assert.equal(fallback.environment, 'production');
     logger.linkEvent(fallback, 'linked');
     await run(logger.startEvent({ event: 'run' }), () => {});
-    await run(logger.startEvent({ event: 'run-error' }), () => { throw new Error('run'); });
+    await run(logger.startEvent({ event: 'run-error' }), () => {
+      throw new Error('run');
+    });
     assert.equal(fromRequest({}).path, '/');
     const alreadyFinished = logger.startEvent({ event: 'already-finished' });
     alreadyFinished.finish('success');
@@ -208,17 +320,23 @@ describe('Coverage boundaries', () => {
     let endCalls = 0;
     const response = {
       statusCode: 200,
-      end(..._args: unknown[]) { endCalls++; },
+      end(..._args: unknown[]) {
+        endCalls++;
+      },
       on(_event: string, _handler: (error: Error) => void) {},
     };
     const express = lozaMiddleware({ routeExtractor: () => '' });
-    express({ method: 'GET', path: '/express', headers: {}, socket: {} }, response, () => { nextCalls++; });
+    express({ method: 'GET', path: '/express', headers: {}, socket: {} }, response, () => {
+      nextCalls++;
+    });
     response.end();
     let errorHandler: ((error: Error) => void) | undefined;
     const errorResponse = {
       statusCode: 500,
       end(..._args: unknown[]) {},
-      on(_event: string, handler: (error: Error) => void) { errorHandler = handler; },
+      on(_event: string, handler: (error: Error) => void) {
+        errorHandler = handler;
+      },
     };
     express({ method: 'GET', path: '/express-error', headers: {}, socket: {} }, errorResponse, () => {});
     errorHandler?.(new Error('express'));
@@ -226,11 +344,17 @@ describe('Coverage boundaries', () => {
     const fastify = lozaFastifyPlugin();
     await fastify(
       { method: 'GET', url: '/fastify', headers: {}, socket: {} },
+      // biome-ignore lint/suspicious/noThenProperty: intentionally mocks Fastify thenable reply
       { statusCode: 200, then: (ok: () => void) => Promise.resolve().then(ok) },
     );
     await fastify(
       { method: 'GET', url: '/fastify-error', headers: {}, socket: {} },
-      { statusCode: 500, then: (_ok: () => void, error: (reason: Error) => void) => Promise.resolve().then(() => error(new Error('fastify'))) },
+      {
+        statusCode: 500,
+        // biome-ignore lint/suspicious/noThenProperty: intentionally mocks Fastify thenable reply
+        then: (_ok: () => void, error: (reason: Error) => void) =>
+          Promise.resolve().then(() => error(new Error('fastify'))),
+      },
     );
 
     const hono = lozaHonoMiddleware();
@@ -239,21 +363,26 @@ describe('Coverage boundaries', () => {
       res: { status: 200 },
     };
     await hono(honoContext, async () => {});
-    await hono({ ...honoContext, res: { status: 500 } }, async () => { throw new Error('hono'); });
+    await hono({ ...honoContext, res: { status: 500 } }, async () => {
+      throw new Error('hono');
+    });
 
     const koa = lozaKoaMiddleware();
     await koa({ method: 'GET', path: '/koa', headers: {}, status: 200 }, async () => {});
     await assert.rejects(
-      () => koa(
-        { method: 'GET', path: '/koa-error', headers: {}, status: 0 },
-        async () => { throw new Error('koa'); },
-      ),
+      () =>
+        koa({ method: 'GET', path: '/koa-error', headers: {}, status: 0 }, async () => {
+          throw new Error('koa');
+        }),
       /koa/,
     );
     const next = lozaNextMiddleware();
     await next({ url: '/next', headers: { get: (_name: string) => undefined } }, async () => ({ status: 200 }));
     await assert.rejects(
-      () => next({ url: '/next-error', headers: { get: (_name: string) => undefined } }, async () => { throw new Error('next'); }),
+      () =>
+        next({ url: '/next-error', headers: { get: (_name: string) => undefined } }, async () => {
+          throw new Error('next');
+        }),
       /next/,
     );
     assert.equal(nextCalls, 1);
@@ -321,7 +450,9 @@ describe('Coverage boundaries', () => {
   it('covers sparse Cortex normalization and graph edge aliases', () => {
     normalizeIncidentContext(null);
     const incident: { incident_id: string; timestamp: string; related_services: string[] } = {
-      incident_id: ' id ', timestamp: '', related_services: ['', ' api '],
+      incident_id: ' id ',
+      timestamp: '',
+      related_services: ['', ' api '],
     };
     normalizeIncidentContext(incident);
     assert.deepEqual(incident.related_services, ['', 'api']);

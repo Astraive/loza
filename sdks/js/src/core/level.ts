@@ -6,7 +6,13 @@ export const LevelWarn = 3;
 export const LevelError = 4;
 export const LevelFatal = 5;
 
-export type Level = typeof LevelDebug | typeof LevelInfo | typeof LevelNotice | typeof LevelWarn | typeof LevelError | typeof LevelFatal;
+export type Level =
+  | typeof LevelDebug
+  | typeof LevelInfo
+  | typeof LevelNotice
+  | typeof LevelWarn
+  | typeof LevelError
+  | typeof LevelFatal;
 
 const LEVEL_NAMES: Record<number, string> = {
   [LevelDebug]: 'debug',

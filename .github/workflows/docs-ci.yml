@@ -9,6 +9,8 @@ on:
       - "CHANGELOG.md"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
+      - "scripts/lint-docs.sh"
+      - "tools/check-*.sh"
       - ".github/workflows/docs-ci.yml"
   pull_request:
     branches: [main]
@@ -18,6 +20,8 @@ on:
       - "CHANGELOG.md"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
+      - "scripts/lint-docs.sh"
+      - "tools/check-*.sh"
       - ".github/workflows/docs-ci.yml"
 
 permissions:
@@ -34,6 +38,8 @@ jobs:
           python-version: "3.11"
       - name: Check version claims and historical banners
         run: python scripts/check_docs_versions.py
+      - name: Run documentation lint
+        run: bash scripts/lint-docs.sh
       - name: Install test dependencies
         run: python -m pip install --quiet pytest
       - name: Test the docs check

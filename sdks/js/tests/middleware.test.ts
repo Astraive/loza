@@ -42,13 +42,19 @@ describe('framework middleware', () => {
     let errorHandler: ((err: Error) => void) | undefined;
     const errorResponse: HttpResponse = {
       statusCode: 200,
-      end() { return 'ignored'; },
-      on(name, handler) { if (name === 'error') errorHandler = handler; },
+      end() {
+        return 'ignored';
+      },
+      on(name, handler) {
+        if (name === 'error') errorHandler = handler;
+      },
     };
     const req = { method: 'GET', url: '/health', headers: {}, socket: {} };
     let nextCalls = 0;
     const middleware = lozaHttpMiddleware({ service: 'edge' });
-    middleware(req, errorResponse, () => { nextCalls++; });
+    middleware(req, errorResponse, () => {
+      nextCalls++;
+    });
     assert.equal(nextCalls, 1);
     assert.ok(errorHandler);
     errorHandler(new Error('socket failed'));
@@ -57,7 +63,10 @@ describe('framework middleware', () => {
     let ended = false;
     const successResponse: HttpResponse = {
       statusCode: 200,
-      end() { ended = true; return 'ended'; },
+      end() {
+        ended = true;
+        return 'ended';
+      },
       on() {},
     };
     lozaHttpMiddleware({ service: 'edge' })(req, successResponse, () => {});
@@ -93,7 +102,10 @@ describe('framework middleware', () => {
       const res: HttpResponse = { statusCode: 200, end() {}, on() {} };
 
       assert.throws(
-        () => lozaHttpMiddleware({ service: 'edge' })(req, res, () => { throw boom; }),
+        () =>
+          lozaHttpMiddleware({ service: 'edge' })(req, res, () => {
+            throw boom;
+          }),
         /sync middleware failure/,
       );
 
@@ -126,7 +138,9 @@ describe('framework middleware', () => {
         const res: HttpResponse = {
           statusCode: 200,
           end() {},
-          on(evt, handler) { if (evt === 'error') errorHandler = handler; },
+          on(evt, handler) {
+            if (evt === 'error') errorHandler = handler;
+          },
         };
         create({ service: 'regression' })(req, res, () => {});
         res.end();
@@ -139,7 +153,9 @@ describe('framework middleware', () => {
         const res: HttpResponse = {
           statusCode: 200,
           end() {},
-          on(evt, handler) { if (evt === 'error') errorHandler = handler; },
+          on(evt, handler) {
+            if (evt === 'error') errorHandler = handler;
+          },
         };
         create({ service: 'regression' })(req, res, () => {});
         assert.doesNotThrow(() => errorHandler?.(new Error('abort')), `${name}: error handler must not throw`);
@@ -152,7 +168,9 @@ describe('framework middleware', () => {
     const responses: number[] = [];
     const makeRes = (statusCode: number): HttpResponse => ({
       statusCode,
-      end() { responses.push(statusCode); },
+      end() {
+        responses.push(statusCode);
+      },
       on() {},
     });
     let nextCalls = 0;
@@ -161,22 +179,20 @@ describe('framework middleware', () => {
     extractor(
       { method: 'POST', path: '/ignored', route: { path: '/route' }, headers: { 'user-agent': 'ua' }, ip: '1.2.3.4' },
       first,
-      () => { nextCalls++; },
+      () => {
+        nextCalls++;
+      },
     );
     first.end();
     const routeResponse = makeRes(404);
-    lozaMiddleware()(
-      { method: 'GET', path: '/path', route: { path: '' } },
-      routeResponse,
-      () => { nextCalls++; },
-    );
+    lozaMiddleware()({ method: 'GET', path: '/path', route: { path: '' } }, routeResponse, () => {
+      nextCalls++;
+    });
     routeResponse.end();
     const fallbackResponse = makeRes(500);
-    lozaMiddleware()(
-      { method: 'GET', path: '/path', headers: {}, socket: {} },
-      fallbackResponse,
-      () => { nextCalls++; },
-    );
+    lozaMiddleware()({ method: 'GET', path: '/path', headers: {}, socket: {} }, fallbackResponse, () => {
+      nextCalls++;
+    });
     fallbackResponse.end();
     assert.equal(nextCalls, 3);
     assert.deepEqual(responses, [200, 404, 500]);
@@ -187,8 +203,13 @@ describe('framework middleware', () => {
     let ended = false;
     const res: HttpResponse = {
       statusCode: 200,
-      end() { ended = true; return 'ended'; },
-      on(name, handler) { if (name === 'error') errorHandler = handler; },
+      end() {
+        ended = true;
+        return 'ended';
+      },
+      on(name, handler) {
+        if (name === 'error') errorHandler = handler;
+      },
     };
     const req = { method: 'GET', path: '/broken', headers: {}, socket: {} };
     lozaMiddleware({ service: 'api' })(req, res, () => {});
@@ -211,16 +232,18 @@ describe('framework middleware', () => {
     let successRan = false;
     await lozaKoaMiddleware({ service: 'koa' })(
       { method: 'GET', path: '/ok', route: { path: '/ok' }, headers: {}, socket: {}, status: 201 },
-      async () => { successRan = true; },
+      async () => {
+        successRan = true;
+      },
     );
     assert.equal(successRan, true);
 
     const original = new Error('boom');
     await assert.rejects(
-      () => lozaKoaMiddleware()(
-        { method: 'GET', path: '/bad', headers: {}, socket: {}, status: 500 },
-        async () => { throw original; },
-      ),
+      () =>
+        lozaKoaMiddleware()({ method: 'GET', path: '/bad', headers: {}, socket: {}, status: 500 }, async () => {
+          throw original;
+        }),
       (error) => error === original,
     );
   });
@@ -239,23 +262,19 @@ describe('framework middleware', () => {
       }
     });
     app.use(lozaKoaMiddleware({ service: 'koa-error' }));
-    app.use(async () => { throw original; });
+    app.use(async () => {
+      throw original;
+    });
 
     const originalFinishError = Logger.prototype.finishError;
     const originalEmit = Logger.prototype.emit;
     let finishErrorCalls = 0;
     let emitCalls = 0;
-    Logger.prototype.finishError = function (
-      this: Logger,
-      ...args: Parameters<Logger['finishError']>
-    ) {
+    Logger.prototype.finishError = function (this: Logger, ...args: Parameters<Logger['finishError']>) {
       finishErrorCalls += 1;
       return originalFinishError.apply(this, args);
     };
-    Logger.prototype.emit = async function (
-      this: Logger,
-      _ctx: Parameters<Logger['emit']>[0],
-    ) {
+    Logger.prototype.emit = async function (this: Logger, _ctx: Parameters<Logger['emit']>[0]) {
       emitCalls += 1;
       throw new Error('telemetry delivery failed');
     };
@@ -297,7 +316,9 @@ describe('framework middleware', () => {
           socket: {},
           status: 200,
         },
-        async () => { koaNextRan = true; },
+        async () => {
+          koaNextRan = true;
+        },
       );
       assert.equal(koaNextRan, true);
       assert.equal(koaSink.getLength(), 1);
@@ -317,7 +338,9 @@ describe('framework middleware', () => {
           },
           res: { status: 200 },
         },
-        async () => { honoNextRan = true; },
+        async () => {
+          honoNextRan = true;
+        },
       );
       assert.equal(honoNextRan, true);
       assert.equal(honoSink.getLength(), 1);
@@ -331,7 +354,12 @@ describe('framework middleware', () => {
   it('finishes Fastify reply promises on fulfillment and rejection', async () => {
     const success = lozaFastifyPlugin({ service: 'fastify' });
     let fulfilled = false;
-    const reply = Object.assign(Promise.resolve().then(() => { fulfilled = true; }), { statusCode: 200 });
+    const reply = Object.assign(
+      Promise.resolve().then(() => {
+        fulfilled = true;
+      }),
+      { statusCode: 200 },
+    );
     await success(
       { method: 'GET', url: '/ok', routeOptions: { url: '/users/:id' }, headers: {}, socket: {}, ip: '' },
       reply,
@@ -357,14 +385,17 @@ describe('framework middleware', () => {
 
       // Fastify exposes a stable route pattern: the query string still must not leak.
       await plugin(
-        { method: 'GET', url: '/login?token=super-secret&user=alice', routeOptions: { url: '/login' }, headers: {}, ip: '1.2.3.4' },
+        {
+          method: 'GET',
+          url: '/login?token=super-secret&user=alice',
+          routeOptions: { url: '/login' },
+          headers: {},
+          ip: '1.2.3.4',
+        },
         makeReply(),
       );
       // With no route pattern, the fallback route must be the query-stripped pathname.
-      await plugin(
-        { method: 'POST', url: '/search?q=private-value', headers: {}, ip: '1.2.3.4' },
-        makeReply(),
-      );
+      await plugin({ method: 'POST', url: '/search?q=private-value', headers: {}, ip: '1.2.3.4' }, makeReply());
 
       assert.equal(captured.length, 2);
       assert.equal(captured[0].path, '/login');
@@ -389,17 +420,25 @@ describe('framework middleware', () => {
   it('finishes Hono events on success and thrown errors', async () => {
     const successContext = {
       req: {
-        method: 'GET', path: '/ok', routePath: '/route',
-        header(name: string) { return name === 'user-agent' ? 'ua' : '10.0.0.1'; },
+        method: 'GET',
+        path: '/ok',
+        routePath: '/route',
+        header(name: string) {
+          return name === 'user-agent' ? 'ua' : '10.0.0.1';
+        },
       },
       res: { status: 200 },
     };
     let called = false;
-    await lozaHonoMiddleware({ service: 'hono' })(successContext, async () => { called = true; });
+    await lozaHonoMiddleware({ service: 'hono' })(successContext, async () => {
+      called = true;
+    });
     assert.equal(called, true);
     await lozaHonoMiddleware()(
       { req: { method: 'POST', path: '/bad', header: () => '' }, res: { status: 500 } },
-      async () => { throw new Error('bad'); },
+      async () => {
+        throw new Error('bad');
+      },
     );
   });
 
@@ -408,7 +447,9 @@ describe('framework middleware', () => {
     const trustedIP = '198.51.100.10';
     const ctx = {
       req: {
-        method: 'GET', path: '/me', routePath: '/me',
+        method: 'GET',
+        path: '/me',
+        routePath: '/me',
         ip: trustedIP, // framework-resolved remote address (trusted)
         header(name: string) {
           if (name === 'x-forwarded-for') return spoofed;
@@ -434,15 +475,22 @@ describe('framework middleware', () => {
     const request = {
       method: '',
       url: '/fallback',
-      headers: { get: (name: string) => name === 'user-agent' ? 'ua' : '' },
+      headers: { get: (name: string) => (name === 'user-agent' ? 'ua' : '') },
     };
     const response = { status: 200 };
     assert.equal(await middleware(request, async () => response), response);
     const nextRequest = {
-      method: 'POST', nextUrl: { pathname: '/users' },
+      method: 'POST',
+      nextUrl: { pathname: '/users' },
       headers: { get: () => '10.0.0.2' },
     };
-    await assert.rejects(() => middleware(nextRequest, async () => { throw new Error('request failed'); }), /request failed/);
+    await assert.rejects(
+      () =>
+        middleware(nextRequest, async () => {
+          throw new Error('request failed');
+        }),
+      /request failed/,
+    );
   });
 
   it('does not record a spoofed X-Forwarded-For chain verbatim as http.remote_ip', async () => {
@@ -459,8 +507,7 @@ describe('framework middleware', () => {
       method: 'GET',
       url: '/inspect',
       headers: {
-        get: (name: string) =>
-          name === 'user-agent' ? 'ua' : name === 'x-forwarded-for' ? xff : '',
+        get: (name: string) => (name === 'user-agent' ? 'ua' : name === 'x-forwarded-for' ? xff : ''),
       },
     });
 
@@ -513,12 +560,15 @@ describe('framework middleware', () => {
       const middleware = lozaNextMiddleware();
       const run = async (xff: string, status = 200) => {
         const response = { status };
-        await middleware({
-          method: '',
-          nextUrl: { pathname: '' },
-          url: '',
-          headers: { get: (name: string) => name === 'x-forwarded-for' ? xff : null },
-        }, async () => response);
+        await middleware(
+          {
+            method: '',
+            nextUrl: { pathname: '' },
+            url: '',
+            headers: { get: (name: string) => (name === 'x-forwarded-for' ? xff : null) },
+          },
+          async () => response,
+        );
         const event = captured;
         assert.ok(event);
         return event.get('http.remote_ip');
@@ -553,5 +603,4 @@ describe('framework middleware', () => {
       Logger.prototype.finish = originalFinish;
     }
   });
-
 });

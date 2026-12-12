@@ -1,0 +1,92 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-added-large-files
+
+  - repo: local
+    hooks:
+      - id: gofmt-check
+        name: Go formatting (gofmt)
+        entry: bash scripts/fmt-check.sh
+        language: system
+        files: \.go$
+        pass_filenames: false
+
+      - id: golangci-lint
+        name: Go lint (golangci-lint)
+        entry: bash -c 'export PATH="$(go env GOPATH)/bin:$PATH"; cd sdks/go && golangci-lint run'
+        language: system
+        files: ^(sdks/go/.*\.go|\.golangci\.yml)$
+        pass_filenames: false
+
+      - id: ruff-check
+        name: Python lint (ruff check)
+        entry: bash -c 'cd sdks/py && ruff check src/loza/ tests/'
+        language: system
+        files: ^sdks/py/((src/loza|tests)/.*\.py|pyproject\.toml)$
+        pass_filenames: false
+
+      - id: ruff-format-check
+        name: Python format check (ruff format)
+        entry: bash -c 'cd sdks/py && ruff format --check src/loza/ tests/'
+        language: system
+        files: ^sdks/py/((src/loza|tests)/.*\.py|pyproject\.toml)$
+        pass_filenames: false
+
+      - id: cargo-fmt-check
+        name: Rust format check (cargo fmt)
+        entry: bash -c 'cd sdks/rs && cargo fmt --check'
+        language: system
+        files: ^sdks/rs/.*\.rs$
+        pass_filenames: false
+
+      - id: cargo-clippy
+        name: Rust lint (cargo clippy)
+        entry: bash -c 'cd sdks/rs && cargo clippy --all-targets --all-features -- -D warnings'
+        language: system
+        files: ^sdks/rs/.*\.(rs|toml)$
+        pass_filenames: false
+
+      - id: buf-lint
+        name: Protobuf lint (buf lint)
+        entry: bash -c 'export PATH="$(go env GOPATH)/bin:$PATH"; (cd proto && buf lint) && (cd spec && buf lint)'
+        language: system
+        files: ^(proto|spec)/.*\.(proto|ya?ml)$
+        pass_filenames: false
+
+      - id: biome-lint-js
+        name: TypeScript/JavaScript lint (Biome)
+        entry: bash -c '(cd sdks/js && bun run lint) && (cd clients/javascript && bun run lint)'
+        language: system
+        files: ^(sdks/js|clients/javascript)/.*\.(ts|tsx|js|jsx|json)$
+        pass_filenames: false
+
+      - id: biome-format-check-js
+        name: TypeScript/JavaScript format check (Biome)
+        entry: bash -c '(cd sdks/js && bun run format:check) && (cd clients/javascript && bun run format:check)'
+        language: system
+        files: ^(sdks/js|clients/javascript)/.*\.(ts|tsx|js|jsx|json)$
+        pass_filenames: false
+
+      - id: docs-lint
+        name: Documentation lint (scripts/lint-docs.sh)
+        entry: bash scripts/lint-docs.sh
+        language: system
+        files: (\.md$|^scripts/lint-docs\.sh$|^tools/check-.*\.sh$)
+        pass_filenames: false
+
+      - id: docs-versions-check
+        name: Documentation version check (scripts/check_docs_versions.py)
+        entry: python3 scripts/check_docs_versions.py
+        language: system
+        files: (\.md$|^scripts/check_docs_versions\.py$)
+        pass_filenames: false
+
+      - id: workflow-security-check
+        name: GitHub workflow security check (scripts/check-workflow-security.py)
+        entry: python3 scripts/check-workflow-security.py
+        language: system
+        files: ^(\.github/workflows/.*\.ya?ml|scripts/check-workflow-security\.py)$
+        pass_filenames: false

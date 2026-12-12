@@ -4,11 +4,28 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  testLogger, capture, testkit, events, lastEvent, clearEvents,
-  assertEvent, assertAttr, expectEvent, expectAttr, assertRedacted,
-  assertHasCheckpoint, snapshotEvent, MockSink, FakeClock,
-  setClock, setIdGenerator, resetForTest, goldenTest, conformanceSuite,
+  testLogger,
+  capture,
+  testkit,
+  events,
+  lastEvent,
+  clearEvents,
+  assertEvent,
+  assertAttr,
+  expectEvent,
+  expectAttr,
+  assertRedacted,
+  assertHasCheckpoint,
+  snapshotEvent,
+  MockSink,
+  FakeClock,
+  setClock,
+  setIdGenerator,
+  resetForTest,
+  goldenTest,
+  conformanceSuite,
 } from '../src/testkit/helpers.ts';
+// biome-ignore lint/suspicious/noShadowRestrictedNames: LOZA String Attr constructor API
 import { String, SensitiveString, _now, resetClock } from '../src/core/event.ts';
 
 // Each golden-file check must use a fresh, unique directory. A path derived
@@ -34,7 +51,9 @@ describe('Testkit boundaries', () => {
     const result = testLogger({ service: 'test-service' });
     await result.logger.info('hello', String('key', 'value'));
     assert.equal(result.sink.getLength(), 1);
-    const captured = await capture(async logger => { await logger.info('captured'); });
+    const captured = await capture(async (logger) => {
+      await logger.info('captured');
+    });
     assert.equal(captured.length, 1);
   });
 
@@ -199,13 +218,13 @@ describe('Testkit boundaries', () => {
   });
 
   it('imports only the type actually used from core/event', () => {
-    const source = fs.readFileSync(
-      path.resolve(import.meta.dirname, '../src/testkit/helpers.ts'),
-      'utf-8',
-    );
+    const source = fs.readFileSync(path.resolve(import.meta.dirname, '../src/testkit/helpers.ts'), 'utf-8');
     const typeImport = source.match(/^import type \{([^}]*)\} from '\.\.\/core\/event\.ts';$/m);
     assert.ok(typeImport, 'expected a single-line type-only import from ../core/event.ts');
-    const importedNames = typeImport![1].split(',').map(name => name.trim()).filter(Boolean);
+    const importedNames = typeImport![1]
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean);
     assert.deepEqual(importedNames, ['Params']);
     assert.ok(!importedNames.includes('Event'));
     assert.ok(!importedNames.includes('Attr'));
