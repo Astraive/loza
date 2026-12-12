@@ -6,12 +6,16 @@ on:
     paths:
       - "sdks/py/**"
       - "clients/python/**"
+      - "examples/quickstart/py/**"
+      - "scripts/smoke_test_py_examples.py"
       - "spec/**"
       - ".github/workflows/sdks-py.yml"
   pull_request:
     paths:
       - "clients/python/**"
       - "sdks/py/**"
+      - "examples/quickstart/py/**"
+      - "scripts/smoke_test_py_examples.py"
       - "spec/**"
       - ".github/workflows/sdks-py.yml"
   workflow_dispatch:
@@ -65,6 +69,9 @@ jobs:
 
       - name: Coverage
         run: python run_coverage.py
+
+      - name: Smoke test Python examples
+        run: python ../../scripts/smoke_test_py_examples.py
 
 
       # --- Conformance runner ---

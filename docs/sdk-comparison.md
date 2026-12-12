@@ -7,14 +7,14 @@ v0.2.0 standardizes the same product shape in every SDK: default `loza` client, 
 | Feature | Go | Python | Rust | JavaScript |
 |---------|-----|--------|------|------------|
 | Lifecycle API (StartEvent, Enrich, Finish, Emit) | Yes | Yes | Yes | Yes |
-| HTTP Middleware | gin, echo, chi, fiber, net/http | Flask, Django, FastAPI | axum, actix, warp | Express |
+| HTTP Middleware | gin, echo, chi, fiber, net/http | Flask, Django, FastAPI | actix, axum, hyper, tower | express, fastify, hono, http, koa, next |
 | gRPC Middleware | Yes | -- | -- | -- |
 | Integrations | stdlib, popular frameworks | stdlib, popular frameworks | tokio ecosystem | Node.js ecosystem |
 | Sinks | HTTPBatchSink | HTTPBatchSink | HTTPBatchSink | HTTPBatchSink |
 | Sampling | Full suite | Full suite | Full suite | Full suite |
 | Redaction | 14-key safety net + custom rules | 14-key safety net + custom rules | 14-key safety net + custom rules | 14-key safety net + custom rules |
 | Schema Encoders | 8 (Default, Flat, Nested, EC, OTel, OTelLog, Datadog, Custom) | 8 | 8 | 8 |
-| Metrics | Internal counters | -- | Internal counters | -- |
+| Metrics | Internal counters | Internal counters | Internal counters | Internal counters |
 | Async Emit | Goroutine-based | Thread-based | Tokio async | Promise-based |
 | CortexClient | Yes (11 methods) | Yes (13 methods) | Yes | Yes |
 | Default API (`loza.*` facade) | Yes | Yes | Yes | Yes |
@@ -32,10 +32,10 @@ v0.2.0 standardizes the same product shape in every SDK: default `loza` client, 
 
 Each SDK maintains a parity manifest tracking feature implementation status:
 
-- Go: `sdks/go/docs/parity.md`
-- Python: `sdks/py/docs/parity.md`
-- Rust: `sdks/rs/docs/parity.md`
-- JavaScript: `sdks/js/docs/parity.md`
+- Go: [sdks/go/docs/sdk-parity-manifest.json](../sdks/go/docs/sdk-parity-manifest.json)
+- Python: [sdks/py/docs/sdk-parity-manifest.json](../sdks/py/docs/sdk-parity-manifest.json)
+- Rust: [sdks/rs/docs/sdk-parity-manifest.json](../sdks/rs/docs/sdk-parity-manifest.json)
+- JavaScript: [sdks/js/docs/sdk-parity-manifest.json](../sdks/js/docs/sdk-parity-manifest.json)
 
 v0.2.0 updates the parity target from stable-v1 parity to the full product-parity method family.
 
