@@ -338,9 +338,12 @@ type collectorState struct {
 	spoolPosFile        string
 	spoolBadFile        string
 	spoolProcessedPos   int64
+	enqueueMu           sync.Mutex
 	spoolMu             sync.Mutex
 	deliveryQueue       chan spoolDelivery
+	deliverySlots       chan struct{}
 	deliverySpace       chan struct{}
+	ingestClosed        bool
 	deliveryWG          sync.WaitGroup
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
@@ -360,8 +363,10 @@ type collectorState struct {
 	databaseConnections map[string]database.Connection
 	databaseMetadata    map[string]database.Metadata
 	lqlCompiler         LQLCompiler
-	reliabilityCtx      context.Context
-	reliabilityCancel   context.CancelFunc
+	ingestCtx           context.Context
+	ingestCancel        context.CancelFunc
+	deliveryCtx         context.Context
+	deliveryCancel      context.CancelFunc
 	retentionStop       chan struct{}
 	closeOnce           sync.Once
 	eventBus            eventbus.Bus
