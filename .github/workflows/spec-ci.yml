@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   generation-check:
     name: Verify generated artifacts are up-to-date
@@ -26,12 +30,14 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            spec/go.sum
+            sdks/go/go.sum
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: sdks/go/go.mod
       - name: Check generated artifacts
         working-directory: spec
         run: python codegen/generate.py --check
@@ -60,6 +66,20 @@ jobs:
         working-directory: spec
         run: python scripts/check_spec_contract.py
 
+  spec-unit-tests:
+    name: Run spec Python unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest jsonschema
+      - name: Run spec unit tests
+        working-directory: spec
+        run: python -m pytest -q tests
+
   conformance-check:
     name: Verify grouped SDK conformance
     runs-on: ubuntu-latest
@@ -68,34 +88,39 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: sdks/py/pyproject.toml
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            spec/go.sum
+            sdks/go/go.sum
       - name: Check Go formatting
         run: bash scripts/fmt-check.sh
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: sdks/rs
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.3.14
+      - name: Cache Bun dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-sdks-js-${{ hashFiles('sdks/js/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-sdks-js-
       - name: Install JavaScript SDK dependencies
         run: bun install --frozen-lockfile
         working-directory: sdks/js
       - name: Install conformance dependencies
         run: python -m pip install --upgrade pip jsonschema pytest
-      - name: Test conformance runner workspace gating
-        run: python -m unittest spec.tests.test_conformance_runner_skips
       - name: Install Python SDK
         run: pip install -e sdks/py
-
-      - name: Test conformance category selection
-        working-directory: spec
-        run: python -m pytest -q tests/test_verify.py
-
-      - name: Test JavaScript ingest-schema compatibility
-        working-directory: spec
-        run: python -m pytest -q tests/test_ingest_sdk_schema.py
       - name: Check fixture conformance
         working-directory: spec
         run: python scripts/check_conformance.py
