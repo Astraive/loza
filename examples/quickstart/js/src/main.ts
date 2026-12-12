@@ -1,4 +1,4 @@
-import { configure, production, startEvent, enrich, finish, emit, info, createLoza, alias } from "@astraive/loza";
+import { configure, production, startEvent, enrich, finish, emit, info, createLoza, alias, string, plan } from "@astraive/loza";
 
 // Default API — configure once, use everywhere
 configure(production("quickstart-demo").withCollectorEndpoint("http://localhost:9308"));
@@ -6,7 +6,7 @@ configure(production("quickstart-demo").withCollectorEndpoint("http://localhost:
 info("server started");
 
 const ctx = startEvent({ event: "user.signup", kind: "http" });
-enrich(ctx, { "user.email": "demo@example.com", "user.plan": "pro" });
+enrich(ctx, string("user.email", "demo@example.com"), plan("pro"));
 finish(ctx, "success");
 const result = await emit(ctx);
 console.log(`Event emitted: ${result}`);
