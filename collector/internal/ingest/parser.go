@@ -11,10 +11,69 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 	"github.com/klauspost/compress/zstd"
 )
+
+const (
+	ndjsonScannerInitialBufSize = 64 * 1024
+	ndjsonScannerMaxPooledCap   = 1024 * 1024
+)
+
+var (
+	gzipReaderPool    sync.Pool
+	zstdDecoderPool   sync.Pool
+	ndjsonScannerPool sync.Pool
+)
+
+func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		gz := pooled.(*gzip.Reader)
+		if err := gz.Reset(r); err != nil {
+			// Discard on Reset error so corrupted state never returns to pool.
+			return nil, err
+		}
+		return gz, nil
+	}
+	return gzip.NewReader(r)
+}
+
+func releaseGzipReader(gz *gzip.Reader, reusable bool) {
+	if gz == nil {
+		return
+	}
+	err := gz.Close()
+	if reusable && err == nil {
+		gzipReaderPool.Put(gz)
+	}
+}
+
+func acquireZstdDecoder(r io.Reader) (*zstd.Decoder, error) {
+	if pooled := zstdDecoderPool.Get(); pooled != nil {
+		dec := pooled.(*zstd.Decoder)
+		if err := dec.Reset(r); err != nil {
+			dec.Close()
+			return nil, err
+		}
+		return dec, nil
+	}
+	return zstd.NewReader(r)
+}
+
+func releaseZstdDecoder(dec *zstd.Decoder, reusable bool) {
+	if dec == nil {
+		return
+	}
+	if reusable {
+		if err := dec.Reset(nil); err == nil {
+			zstdDecoderPool.Put(dec)
+			return
+		}
+	}
+	dec.Close()
+}
 
 // ErrPayloadTooLarge is returned by ParseEvents when the request body exceeds
 // the configured maximum. Callers should detect it with errors.Is rather than
@@ -27,21 +86,28 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 
 	reader := io.Reader(r.Body)
 	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	var (
+		gz       *gzip.Reader
+		zstdDec  *zstd.Decoder
+		reusable bool
+	)
 	switch {
 	case strings.Contains(encoding, "gzip"):
-		gz, err := gzip.NewReader(r.Body)
+		var err error
+		gz, err = acquireGzipReader(r.Body)
 		if err != nil {
 			return nil, err
 		}
-		defer gz.Close()
+		defer func() { releaseGzipReader(gz, reusable) }()
 		reader = gz
 	case strings.Contains(encoding, "zstd"):
-		decoder, err := zstd.NewReader(r.Body)
+		var err error
+		zstdDec, err = acquireZstdDecoder(r.Body)
 		if err != nil {
 			return nil, err
 		}
-		defer decoder.Close()
-		reader = decoder
+		defer func() { releaseZstdDecoder(zstdDec, reusable) }()
+		reader = zstdDec
 	}
 
 	payload, err := io.ReadAll(io.LimitReader(reader, maxBodyBytes+1))
@@ -51,6 +117,7 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 	if int64(len(payload)) > maxBodyBytes {
 		return nil, ErrPayloadTooLarge
 	}
+	reusable = true
 	payload = bytes.TrimSpace(payload)
 	if len(payload) == 0 {
 		return nil, nil
@@ -113,13 +180,46 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 // complete parse from a truncated one. Beware: this signature changed from
 // [][]byte to ([][]byte, error); update any direct callers accordingly.
 func ParseNDJSON(payload []byte) ([][]byte, error) {
-	return parseNDJSONReader(bytes.NewReader(payload))
+	if len(payload) == 0 {
+		return nil, nil
+	}
+	out := make([][]byte, 0, bytes.Count(payload, []byte{'\n'})+1)
+	remaining := payload
+	for len(remaining) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(remaining, '\n'); idx >= 0 {
+			line = remaining[:idx]
+			remaining = remaining[idx+1:]
+		} else {
+			line = remaining
+			remaining = nil
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out, nil
 }
 
 func parseNDJSONReader(r io.Reader) ([][]byte, error) {
+	var bufPtr *[]byte
+	if pooled := ndjsonScannerPool.Get(); pooled != nil {
+		bufPtr = pooled.(*[]byte)
+	} else {
+		b := make([]byte, 0, ndjsonScannerInitialBufSize)
+		bufPtr = &b
+	}
+	defer func() {
+		if cap(*bufPtr) <= ndjsonScannerMaxPooledCap {
+			*bufPtr = (*bufPtr)[:0]
+			ndjsonScannerPool.Put(bufPtr)
+		}
+	}()
+
 	scanner := bufio.NewScanner(r)
-	buffer := make([]byte, 0, 1024*1024)
-	scanner.Buffer(buffer, math.MaxInt32)
+	scanner.Buffer(*bufPtr, math.MaxInt32)
 
 	out := make([][]byte, 0, 64)
 	for scanner.Scan() {

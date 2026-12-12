@@ -226,6 +226,7 @@ func runCollector(cfg collectorConfig) error {
 		eventBus:            bus,
 		trustedCIDRs:        trustedCIDRs,
 	}
+	state.setConfig(cfg)
 	if err := initializeAuthState(state); err != nil {
 		return err
 	}
@@ -553,7 +554,7 @@ func reloadCollectorState(state *collectorState) error {
 	// reads the config snapshot while the authentication middleware is already
 	// wired into the mux. Leave the live config untouched so the running policy
 	// stays consistent.
-	if !reflect.DeepEqual(startupAuthPolicy(next), startupAuthPolicy(current)) {
+	if !reflect.DeepEqual(startupAuthPolicy(next), startupAuthPolicy(*current)) {
 		return errors.New("collector reload cannot change authentication or authorization settings; restart the collector to apply auth changes")
 	}
 

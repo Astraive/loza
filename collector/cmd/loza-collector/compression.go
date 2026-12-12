@@ -6,16 +6,96 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/websocket"
 	"github.com/klauspost/compress/zstd"
 )
 
+var (
+	gzipResponseWriterPool sync.Pool
+	zstdResponseWriterPool sync.Pool
+)
+
+type pooledGzipWriter struct {
+	w *gzip.Writer
+}
+
+func (p *pooledGzipWriter) Write(b []byte) (int, error) {
+	return p.w.Write(b)
+}
+
+func (p *pooledGzipWriter) Flush() error {
+	return p.w.Flush()
+}
+
+func (p *pooledGzipWriter) Close() error {
+	if p.w == nil {
+		return nil
+	}
+	gw := p.w
+	p.w = nil
+	err := gw.Close()
+	if err == nil {
+		gw.Reset(io.Discard)
+		gzipResponseWriterPool.Put(gw)
+	}
+	return err
+}
+
+type pooledZstdWriter struct {
+	w *zstd.Encoder
+}
+
+func (p *pooledZstdWriter) Write(b []byte) (int, error) {
+	return p.w.Write(b)
+}
+
+func (p *pooledZstdWriter) Flush() error {
+	return p.w.Flush()
+}
+
+func (p *pooledZstdWriter) Close() error {
+	if p.w == nil {
+		return nil
+	}
+	zw := p.w
+	p.w = nil
+	err := zw.Close()
+	if err == nil {
+		zw.Reset(io.Discard)
+		zstdResponseWriterPool.Put(zw)
+	}
+	return err
+}
+
+func newPooledGzipResponseWriter(w io.Writer) io.WriteCloser {
+	if pooled := gzipResponseWriterPool.Get(); pooled != nil {
+		gw := pooled.(*gzip.Writer)
+		gw.Reset(w)
+		return &pooledGzipWriter{w: gw}
+	}
+	return &pooledGzipWriter{w: gzip.NewWriter(w)}
+}
+
+func newPooledZstdResponseWriter(w io.Writer) (io.WriteCloser, error) {
+	if pooled := zstdResponseWriterPool.Get(); pooled != nil {
+		zw := pooled.(*zstd.Encoder)
+		zw.Reset(w)
+		return &pooledZstdWriter{w: zw}, nil
+	}
+	zw, err := zstd.NewWriter(w)
+	if err != nil {
+		return nil, err
+	}
+	return &pooledZstdWriter{w: zw}, nil
+}
+
 // Compression writer factories are variables so tests can inject a writer
 // whose Close fails, reproducing a footer-write failure deterministically.
 var (
-	newGzipResponseWriter = func(w io.Writer) io.WriteCloser { return gzip.NewWriter(w) }
-	newZstdResponseWriter = func(w io.Writer) (io.WriteCloser, error) { return zstd.NewWriter(w) }
+	newGzipResponseWriter = newPooledGzipResponseWriter
+	newZstdResponseWriter = newPooledZstdResponseWriter
 )
 
 func preferredResponseEncoding(values []string) string {

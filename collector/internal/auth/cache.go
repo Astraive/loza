@@ -1,8 +1,8 @@
 package auth
 
 import (
-	"container/list"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,10 +19,10 @@ const (
 )
 
 type cacheEntry struct {
-	record   *KeyRecord
-	expires  time.Time
-	negative bool          // cache miss entry (short TTL)
-	elem     *list.Element // position in the LRU list (front = most recent)
+	record     *KeyRecord
+	expires    time.Time
+	negative   bool          // cache miss entry (short TTL)
+	lastAccess atomic.Uint64 // monotonic recency sequence updated atomically on read/write
 }
 
 // MemoryKeyCache is a bounded, TTL-based in-memory cache for API key lookups.
@@ -30,7 +30,7 @@ type cacheEntry struct {
 // insert, so the cache cannot grow without limit from a flood of unknown keys.
 type MemoryKeyCache struct {
 	entries         map[string]*cacheEntry
-	lru             *list.List
+	seq             atomic.Uint64
 	mu              sync.RWMutex
 	defaultTTL      time.Duration
 	negativeTTL     time.Duration
@@ -66,7 +66,6 @@ func NewMemoryKeyCacheWithMaxEntries(defaultTTL, negativeTTL time.Duration, maxE
 
 	c := &MemoryKeyCache{
 		entries:         make(map[string]*cacheEntry),
-		lru:             list.New(),
 		defaultTTL:      defaultTTL,
 		negativeTTL:     negativeTTL,
 		cleanupInterval: defaultTTL,
@@ -81,18 +80,20 @@ func NewMemoryKeyCacheWithMaxEntries(defaultTTL, negativeTTL time.Duration, maxE
 // Get retrieves a key record from the cache.
 // Returns (record, true) on positive hit, (nil, false) on miss or negative cache hit.
 func (c *MemoryKeyCache) Get(keyID string) (*KeyRecord, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	c.mu.RLock()
 	entry, ok := c.entries[keyID]
 	if !ok || time.Now().After(entry.expires) {
+		c.mu.RUnlock()
 		return nil, false
 	}
-	c.lru.MoveToFront(entry.elem)
+	entry.lastAccess.Store(c.seq.Add(1))
 	if entry.negative {
+		c.mu.RUnlock()
 		return nil, false // negative cache hit
 	}
-	return entry.record, true
+	record := entry.record
+	c.mu.RUnlock()
+	return record, true
 }
 
 // Set stores a key record in the cache.
@@ -123,25 +124,36 @@ func (c *MemoryKeyCache) SetNegative(keyID string) {
 // store inserts or replaces an entry and enforces the entry cap. It must be
 // called with c.mu held.
 func (c *MemoryKeyCache) store(keyID string, entry *cacheEntry) {
+	seq := c.seq.Add(1)
 	if existing, ok := c.entries[keyID]; ok {
-		// Preserve the existing LRU element, just refresh the value.
 		existing.record = entry.record
 		existing.expires = entry.expires
 		existing.negative = entry.negative
-		c.lru.MoveToFront(existing.elem)
+		existing.lastAccess.Store(seq)
 		return
 	}
 
-	entry.elem = c.lru.PushFront(keyID)
+	entry.lastAccess.Store(seq)
 	c.entries[keyID] = entry
 
-	for c.lru.Len() > c.maxEntries {
-		oldest := c.lru.Back()
-		if oldest == nil {
+	for len(c.entries) > c.maxEntries {
+		var (
+			oldestKey string
+			oldestSeq uint64
+			found     bool
+		)
+		for k, e := range c.entries {
+			accessSeq := e.lastAccess.Load()
+			if !found || accessSeq < oldestSeq {
+				oldestKey = k
+				oldestSeq = accessSeq
+				found = true
+			}
+		}
+		if !found {
 			break
 		}
-		delete(c.entries, oldest.Value.(string))
-		c.lru.Remove(oldest)
+		delete(c.entries, oldestKey)
 	}
 }
 
@@ -150,10 +162,7 @@ func (c *MemoryKeyCache) Invalidate(keyID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if entry, ok := c.entries[keyID]; ok {
-		c.lru.Remove(entry.elem)
-		delete(c.entries, keyID)
-	}
+	delete(c.entries, keyID)
 }
 
 // Close stops the background cleanup goroutine and waits for it to exit.
@@ -186,7 +195,6 @@ func (c *MemoryKeyCache) evictExpired() {
 
 	for k, v := range c.entries {
 		if now.After(v.expires) {
-			c.lru.Remove(v.elem)
 			delete(c.entries, k)
 		}
 	}

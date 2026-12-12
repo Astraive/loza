@@ -4,12 +4,12 @@ import (
 	"strings"
 )
 
-func (s *collectorState) processorEnabled(name string) bool {
+func (c *collectorConfig) processorEnabled(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
 		return false
 	}
-	for _, candidate := range s.config().processorRegistry {
+	for _, candidate := range c.processorRegistry {
 		if strings.EqualFold(strings.TrimSpace(candidate), name) {
 			return true
 		}
@@ -17,27 +17,55 @@ func (s *collectorState) processorEnabled(name string) bool {
 	return false
 }
 
+func (c *collectorConfig) schemaValidationEnabled() bool {
+	return c.processorEnabled("validate")
+}
+
+func (c *collectorConfig) redactionEnabled() bool {
+	return c.processorEnabled("redact")
+}
+
+func (c *collectorConfig) identityEnabled() bool {
+	return c.processorEnabled("identity") || c.processorEnabled("tenant_resolve") || c.processorEnabled("enrich")
+}
+
+func (c *collectorConfig) isDedupeEnabled() bool {
+	return c.dedupeEnabled && c.processorEnabled("dedupe")
+}
+
+func (c *collectorConfig) limitsEnabled() bool {
+	return c.processorEnabled("size_limit") || c.processorEnabled("cardinality_limit")
+}
+
+func (s *collectorState) processorEnabled(name string) bool {
+	return s.config().processorEnabled(name)
+}
+
 func (s *collectorState) schemaValidationEnabled() bool {
-	return s.processorEnabled("validate")
+	return s.config().schemaValidationEnabled()
 }
 
 func (s *collectorState) redactionEnabled() bool {
-	return s.processorEnabled("redact")
+	return s.config().redactionEnabled()
 }
 
 func (s *collectorState) identityEnabled() bool {
-	return s.processorEnabled("identity") || s.processorEnabled("tenant_resolve") || s.processorEnabled("enrich")
+	return s.config().identityEnabled()
 }
 
 func (s *collectorState) dedupeEnabled() bool {
-	return s.config().dedupeEnabled && s.processorEnabled("dedupe")
+	return s.config().isDedupeEnabled()
 }
 
 func (s *collectorState) limitsEnabled() bool {
-	return s.processorEnabled("size_limit") || s.processorEnabled("cardinality_limit")
+	return s.config().limitsEnabled()
 }
 
 func (s *collectorState) acquireIngestCapacity(eventCount int, totalBytes int64) (*governanceError, func()) {
+	return s.acquireIngestCapacityWithConfig(s.config(), eventCount, totalBytes)
+}
+
+func (s *collectorState) acquireIngestCapacityWithConfig(cfg *collectorConfig, eventCount int, totalBytes int64) (*governanceError, func()) {
 	// The limits.* values are independent, explicitly configured settings. Enforce
 	// them whenever they are configured (> 0), regardless of whether the
 	// memory_limiter processor is listed in components.processors.
@@ -47,21 +75,21 @@ func (s *collectorState) acquireIngestCapacity(eventCount int, totalBytes int64)
 	s.inflightMu.Lock()
 	defer s.inflightMu.Unlock()
 
-	if s.config().maxInflightRequests > 0 && s.metrics.inflightRequests.Load() >= int64(s.config().maxInflightRequests) {
+	if cfg.maxInflightRequests > 0 && s.metrics.inflightRequests.Load() >= int64(cfg.maxInflightRequests) {
 		return &governanceError{
 			Code:      "backpressure",
 			Message:   "collector max_inflight_requests exceeded",
 			Retryable: true,
 		}, nil
 	}
-	if s.config().maxInflightEvents > 0 && s.metrics.inflightEvents.Load()+int64(eventCount) > int64(s.config().maxInflightEvents) {
+	if cfg.maxInflightEvents > 0 && s.metrics.inflightEvents.Load()+int64(eventCount) > int64(cfg.maxInflightEvents) {
 		return &governanceError{
 			Code:      "backpressure",
 			Message:   "collector max_inflight_events exceeded",
 			Retryable: true,
 		}, nil
 	}
-	if s.config().maxQueueBytes > 0 && s.metrics.queueBytes.Load()+totalBytes > s.config().maxQueueBytes {
+	if cfg.maxQueueBytes > 0 && s.metrics.queueBytes.Load()+totalBytes > cfg.maxQueueBytes {
 		return &governanceError{
 			Code:      "queue_full",
 			Message:   "collector max_queue_bytes exceeded",

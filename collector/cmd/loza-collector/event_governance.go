@@ -20,10 +20,15 @@ type governanceError struct {
 func (e governanceError) Error() string { return e.Message }
 
 func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
-	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(raw)) > s.config().maxEventBytes {
+	return s.prepareEventWithConfig(raw, s.config())
+}
+
+func (s *collectorState) prepareEventWithConfig(raw []byte, cfg *collectorConfig) ([]byte, *governanceError) {
+	limitsOn := cfg.limitsEnabled()
+	if limitsOn && cfg.maxEventBytes > 0 && int64(len(raw)) > cfg.maxEventBytes {
 		return raw, &governanceError{
 			Code:    "event_too_large",
-			Message: fmt.Sprintf("event exceeds max_event_bytes (%d > %d)", len(raw), s.config().maxEventBytes),
+			Message: fmt.Sprintf("event exceeds max_event_bytes (%d > %d)", len(raw), cfg.maxEventBytes),
 		}
 	}
 
@@ -37,7 +42,7 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 		payload = map[string]any{}
 	}
 
-	if err := s.enforcePayloadLimits(payload); err != nil {
+	if err := enforcePayloadLimitsWithConfig(payload, cfg, limitsOn); err != nil {
 		return raw, err
 	}
 
@@ -45,10 +50,10 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 	if normalizeCanonicalAliases(payload) {
 		modified = true
 	}
-	if s.applyIdentity(payload) {
+	if applyIdentityWithConfig(payload, cfg) {
 		modified = true
 	}
-	if s.applyCollectorRedaction(payload) {
+	if applyCollectorRedactionWithConfig(payload, cfg) {
 		modified = true
 	}
 	if !modified {
@@ -58,10 +63,10 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 	if err != nil {
 		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
 	}
-	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(next)) > s.config().maxEventBytes {
+	if limitsOn && cfg.maxEventBytes > 0 && int64(len(next)) > cfg.maxEventBytes {
 		return raw, &governanceError{
 			Code:    "event_too_large_after_governance",
-			Message: fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(next), s.config().maxEventBytes),
+			Message: fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(next), cfg.maxEventBytes),
 		}
 	}
 	return next, nil
@@ -72,30 +77,35 @@ func normalizeCanonicalAliases(payload map[string]any) bool {
 }
 
 func (s *collectorState) enforcePayloadLimits(payload map[string]any) *governanceError {
-	if !s.limitsEnabled() {
+	cfg := s.config()
+	return enforcePayloadLimitsWithConfig(payload, cfg, cfg.limitsEnabled())
+}
+
+func enforcePayloadLimitsWithConfig(payload map[string]any, cfg *collectorConfig, limitsOn bool) *governanceError {
+	if !limitsOn {
 		return nil
 	}
-	if s.config().maxAttrCount > 0 {
-		if count := countFields(payload); count > s.config().maxAttrCount {
+	if cfg.maxAttrCount > 0 {
+		if count := countFields(payload); count > cfg.maxAttrCount {
 			return &governanceError{
 				Code:    "attr_count_exceeded",
-				Message: fmt.Sprintf("event field count exceeds max_attr_count (%d > %d)", count, s.config().maxAttrCount),
+				Message: fmt.Sprintf("event field count exceeds max_attr_count (%d > %d)", count, cfg.maxAttrCount),
 			}
 		}
 	}
-	if s.config().maxAttrDepth > 0 {
-		if depth := maxDepth(payload); depth > s.config().maxAttrDepth {
+	if cfg.maxAttrDepth > 0 {
+		if depth := maxDepth(payload); depth > cfg.maxAttrDepth {
 			return &governanceError{
 				Code:    "attr_depth_exceeded",
-				Message: fmt.Sprintf("event depth exceeds max_attr_depth (%d > %d)", depth, s.config().maxAttrDepth),
+				Message: fmt.Sprintf("event depth exceeds max_attr_depth (%d > %d)", depth, cfg.maxAttrDepth),
 			}
 		}
 	}
-	if s.config().maxStringLength > 0 {
-		if path, length, ok := firstStringLongerThan(payload, s.config().maxStringLength, ""); ok {
+	if cfg.maxStringLength > 0 {
+		if path, length, ok := firstStringLongerThan(payload, cfg.maxStringLength, ""); ok {
 			return &governanceError{
 				Code:    "string_too_long",
-				Message: fmt.Sprintf("field %s exceeds max_string_length (%d > %d)", path, length, s.config().maxStringLength),
+				Message: fmt.Sprintf("field %s exceeds max_string_length (%d > %d)", path, length, cfg.maxStringLength),
 			}
 		}
 	}
@@ -103,64 +113,72 @@ func (s *collectorState) enforcePayloadLimits(payload map[string]any) *governanc
 }
 
 func (s *collectorState) applyIdentity(payload map[string]any) bool {
-	if !s.identityEnabled() {
+	return applyIdentityWithConfig(payload, s.config())
+}
+
+func applyIdentityWithConfig(payload map[string]any, cfg *collectorConfig) bool {
+	if !cfg.identityEnabled() {
 		return false
 	}
-	if !s.config().authIdentityWins || s.config().allowPayloadIdentity {
+	if !cfg.authIdentityWins || cfg.allowPayloadIdentity {
 		return false
 	}
 
 	modified := false
-	if s.config().boundServiceName != "" {
-		payload["service"] = s.config().boundServiceName
+	if cfg.boundServiceName != "" {
+		payload["service"] = cfg.boundServiceName
 		serviceObj := objectAt(payload, "service_identity")
-		serviceObj["name"] = s.config().boundServiceName
+		serviceObj["name"] = cfg.boundServiceName
 		modified = true
-		if s.config().boundServiceVersion != "" {
-			serviceObj["version"] = s.config().boundServiceVersion
+		if cfg.boundServiceVersion != "" {
+			serviceObj["version"] = cfg.boundServiceVersion
 		}
 	}
-	if s.config().boundEnvironment != "" || s.config().boundRegion != "" {
+	if cfg.boundEnvironment != "" || cfg.boundRegion != "" {
 		deployment := objectAt(payload, "deployment")
-		if s.config().boundEnvironment != "" {
-			deployment["environment"] = s.config().boundEnvironment
+		if cfg.boundEnvironment != "" {
+			deployment["environment"] = cfg.boundEnvironment
 		}
-		if s.config().boundRegion != "" {
-			deployment["region"] = s.config().boundRegion
+		if cfg.boundRegion != "" {
+			deployment["region"] = cfg.boundRegion
 		}
 		modified = true
 	}
-	if s.config().boundTenantID != "" {
-		objectAt(payload, "tenant")["id"] = s.config().boundTenantID
+	if cfg.boundTenantID != "" {
+		objectAt(payload, "tenant")["id"] = cfg.boundTenantID
 		modified = true
 	}
-	if s.config().boundWorkspaceID != "" {
-		payload["workspace"] = map[string]any{"id": s.config().boundWorkspaceID}
+	if cfg.boundWorkspaceID != "" {
+		payload["workspace"] = map[string]any{"id": cfg.boundWorkspaceID}
 		modified = true
 	}
-	if s.config().boundOrganizationID != "" {
-		payload["organization"] = map[string]any{"id": s.config().boundOrganizationID}
+	if cfg.boundOrganizationID != "" {
+		payload["organization"] = map[string]any{"id": cfg.boundOrganizationID}
 		modified = true
 	}
 	return modified
 }
 
 func (s *collectorState) applyCollectorRedaction(payload map[string]any) bool {
-	if !s.redactionEnabled() {
+	return applyCollectorRedactionWithConfig(payload, s.config())
+}
+
+func applyCollectorRedactionWithConfig(payload map[string]any, cfg *collectorConfig) bool {
+	if !cfg.redactionEnabled() {
 		return false
 	}
-	mode := strings.ToLower(strings.TrimSpace(s.config().privacyMode))
-	if mode == "off" || (!s.config().collectorRedaction && !s.config().emergencyRedaction) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.privacyMode))
+	if mode == "off" || (!cfg.collectorRedaction && !cfg.emergencyRedaction) {
 		return false
 	}
-	blocked := make(map[string]struct{}, len(s.config().privacyBlocklist))
-	for _, key := range s.config().privacyBlocklist {
+	blocked := make(map[string]struct{}, len(cfg.privacyBlocklist))
+	for _, key := range cfg.privacyBlocklist {
 		blocked[normalizeSensitiveKey(key)] = struct{}{}
 	}
-	if len(blocked) == 0 && !s.config().secretScan {
+	if len(blocked) == 0 && !cfg.secretScan {
 		return false
 	}
-	return redactObject(payload, blocked, s.config().secretScan)
+	return redactObject(payload, blocked, cfg.secretScan)
 }
 
 func redactObject(value any, blocked map[string]struct{}, scanSecrets bool) bool {
