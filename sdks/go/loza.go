@@ -54,7 +54,9 @@ type (
 	// StrictMode controls canonical field collision handling ("warn", "enforce", "off").
 	StrictMode = core.StrictMode
 	// DuplicateFieldPolicy controls custom attr collisions with canonical fields.
-	DuplicateFieldPolicy = core.DuplicateFieldPolicy
+	//
+	// Deprecated: Use StrictMode ("warn", "enforce", "off") instead.
+	DuplicateFieldPolicy = core.DuplicateFieldPolicy //nolint:staticcheck // Backward-compatible deprecated re-export.
 	// DuplicateFieldError is returned for ErrorOnDuplicate policy violations.
 	DuplicateFieldError = core.DuplicateFieldError
 	// DuplicateEmitError reports an already-emitted event rejected by the internal
@@ -1197,11 +1199,19 @@ func WithAsyncMaxBatchBytes(maxBytes int) ConfigOption { return core.WithAsyncMa
 func WithBackpressure(policy BackpressurePolicy) ConfigOption {
 	return core.WithBackpressure(policy)
 }
+
+// WithDuplicatePolicy sets the legacy duplicate field policy.
+//
+// Deprecated: Use WithStrictMode instead.
 func WithDuplicatePolicy(policy DuplicateFieldPolicy) ConfigOption {
-	return core.WithDuplicatePolicy(policy)
+	return core.WithDuplicatePolicy(policy) //nolint:staticcheck // Backward-compatible deprecated wrapper.
 }
-func WithStrictMode(mode StrictMode) ConfigOption        { return core.WithStrictMode(mode) }
-func WithStrict(strict bool) ConfigOption                { return core.WithStrict(strict) }
+func WithStrictMode(mode StrictMode) ConfigOption { return core.WithStrictMode(mode) }
+
+// WithStrict enables legacy strict mode validation.
+//
+// Deprecated: Use WithStrictMode instead.
+func WithStrict(strict bool) ConfigOption                { return core.WithStrict(strict) } //nolint:staticcheck // Backward-compatible deprecated wrapper.
 func WithValidateEncoded(validate bool) ConfigOption     { return core.WithValidateEncoded(validate) }
 func WithEnricher(enricher ContextEnricher) ConfigOption { return core.WithEnricher(enricher) }
 func WithFallbackSink(sink Sink) ConfigOption            { return core.WithFallbackSink(sink) }

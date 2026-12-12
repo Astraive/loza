@@ -49,7 +49,9 @@ func WithDSN(raw string) ConfigOption { return core.WithDSN(raw) }
 func WithBatchSize(size int) ConfigOption { return core.WithBatchSize(size) }
 
 // WithStrict enables strict mode validation.
-func WithStrict(enabled bool) ConfigOption { return core.WithStrict(enabled) }
+//
+// Deprecated: Use WithStrictMode instead.
+func WithStrict(enabled bool) ConfigOption { return core.WithStrict(enabled) } //nolint:staticcheck // Backward-compatible deprecated wrapper.
 
 // WithEnricher sets a context enricher function.
 func WithEnricher(fn func(ctx context.Context) []core.Attr) ConfigOption {

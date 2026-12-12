@@ -221,7 +221,7 @@ func TestStrictModeEnvAndLegacyAdaptersAndValidation(t *testing.T) {
 
 	t.Run("legacy strict=true maps to enforce", func(t *testing.T) {
 		sink, store := loza.MemorySink()
-		logger, err := loza.New(loza.Test().WithService("payments").WithSink(sink).WithStrict(true))
+		logger, err := loza.New(loza.Test().WithService("payments").WithSink(sink).WithStrict(true)) //nolint:staticcheck // Intentionally testing deprecated legacy adapter.
 		if err != nil {
 			t.Fatalf("new logger: %v", err)
 		}
@@ -238,7 +238,7 @@ func TestStrictModeEnvAndLegacyAdaptersAndValidation(t *testing.T) {
 
 	t.Run("legacy duplicate_policy=error_on_duplicate maps to enforce", func(t *testing.T) {
 		sink, store := loza.MemorySink()
-		logger, err := loza.New(loza.Test().WithService("payments").WithSink(sink).WithDuplicatePolicy(loza.ErrorOnDuplicate))
+		logger, err := loza.New(loza.Test().WithService("payments").WithSink(sink).WithDuplicatePolicy(loza.ErrorOnDuplicate)) //nolint:staticcheck // Intentionally testing deprecated legacy adapter.
 		if err != nil {
 			t.Fatalf("new logger: %v", err)
 		}
