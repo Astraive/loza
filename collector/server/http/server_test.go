@@ -1,6 +1,7 @@
 package httpserver
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -313,5 +314,53 @@ func TestBuildMuxRegistersNonCollidingIngestPath(t *testing.T) {
 	}
 	if !handlers.seen {
 		t.Fatal("custom legacy ingest route did not reach the ingest handler")
+	}
+}
+
+func TestBuildMuxRejectsCanonicalSchemaAndBlueprintPublish(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		canonicalPath string
+		legacyPath    string
+	}{
+		{name: "schema_publish", canonicalPath: "/collectors/orders/schema/publish", legacyPath: "/schema/publish"},
+		{name: "blueprint_publish", canonicalPath: "/collectors/orders/schema/blueprint", legacyPath: "/schema/blueprint"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			collectorProtect := func(next http.Handler, _ string, resolve CollectorResolver, _ CollectorRouteMode) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					collector, ok := resolve(r)
+					if !ok {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					next.ServeHTTP(w, r.WithContext(WithAuthorizedCollector(r.Context(), collector, "dev")))
+				})
+			}
+			handlers := &routeTestHandlers{}
+			mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, nil, collectorProtect, "default")
+
+			canonicalRec := httptest.NewRecorder()
+			mux.ServeHTTP(canonicalRec, httptest.NewRequest(http.MethodPost, tc.canonicalPath, nil))
+			if canonicalRec.Code != http.StatusBadRequest {
+				t.Fatalf("canonical %s status = %d, want %d: %s", tc.canonicalPath, canonicalRec.Code, http.StatusBadRequest, canonicalRec.Body.String())
+			}
+			var body map[string]string
+			if err := json.Unmarshal(canonicalRec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode canonical error body: %v", err)
+			}
+			if body["error"] != "scoped_operation_unsupported" {
+				t.Fatalf("canonical %s error = %q, want scoped_operation_unsupported", tc.canonicalPath, body["error"])
+			}
+			if handlers.seen {
+				t.Fatalf("canonical %s unexpectedly invoked underlying handler", tc.canonicalPath)
+			}
+
+			legacyRec := httptest.NewRecorder()
+			mux.ServeHTTP(legacyRec, httptest.NewRequest(http.MethodPost, tc.legacyPath, nil))
+			if legacyRec.Code != http.StatusOK || !handlers.seen {
+				t.Fatalf("legacy %s status = %d (seen=%t), want 200 and seen=true", tc.legacyPath, legacyRec.Code, handlers.seen)
+			}
+		})
 	}
 }

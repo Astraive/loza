@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
 	publichttp "github.com/astraive/loza/collector/server/http"
@@ -139,7 +140,6 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 			KeyID:       keyID,
 			SecretHash:  secretHash,
 			Kind:        keyKind,
-			Roles:       []auth.Role{auth.RoleIngestServer},
 			AllowedEnvs: []string{env},
 		}
 		if scoped {
@@ -148,6 +148,8 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 				Environments: []string{scope.Environment},
 				Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
 			}}
+		} else {
+			newKey.Roles = []auth.Role{auth.RoleIngestServer}
 		}
 		if err := s.keyStore.CreateKey(newKey); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "key_store_error"})
@@ -236,15 +238,7 @@ func (s *collectorState) handleKeyRotate(w http.ResponseWriter, r *http.Request)
 	}
 	// Store the NEW key FIRST, then revoke old (order matters: never leave zero keys)
 	secretHash := auth.HashSecret(newSecret, s.serverSecret)
-	newKey := &auth.KeyRecord{
-		ID:              newKeyID,
-		KeyID:           newKeyID,
-		SecretHash:      secretHash,
-		Kind:            oldRecord.Kind,
-		Roles:           append([]auth.Role(nil), oldRecord.Roles...),
-		CollectorGrants: cloneKeyCollectorGrants(oldRecord.CollectorGrants),
-		AllowedEnvs:     append([]string(nil), oldRecord.AllowedEnvs...),
-	}
+	newKey := cloneKeyRecordForRotation(oldRecord, newKeyID, secretHash)
 	if err := s.keyStore.CreateKey(newKey); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "key_store_error"})
 		return
@@ -303,7 +297,41 @@ func keyBelongsExclusivelyToScope(record *auth.KeyRecord, scope publichttp.Autho
 	return true
 }
 
+func cloneKeyRecordForRotation(oldRecord *auth.KeyRecord, newKeyID string, secretHash []byte) *auth.KeyRecord {
+	var expiresAt *time.Time
+	if oldRecord.ExpiresAt != nil {
+		t := *oldRecord.ExpiresAt
+		expiresAt = &t
+	}
+	return &auth.KeyRecord{
+		ID:                   newKeyID,
+		OrgID:                oldRecord.OrgID,
+		ProjectID:            oldRecord.ProjectID,
+		KeyID:                newKeyID,
+		SecretHash:           append([]byte(nil), secretHash...),
+		Kind:                 oldRecord.Kind,
+		Mode:                 oldRecord.Mode,
+		Roles:                append([]auth.Role(nil), oldRecord.Roles...),
+		CollectorGrants:      cloneKeyCollectorGrants(oldRecord.CollectorGrants),
+		AllowedEnvs:          append([]string(nil), oldRecord.AllowedEnvs...),
+		AllowedServices:      append([]string(nil), oldRecord.AllowedServices...),
+		AllowedOrigins:       append([]string(nil), oldRecord.AllowedOrigins...),
+		AllowedIPs:           append([]string(nil), oldRecord.AllowedIPs...),
+		MaxPayloadBytes:      oldRecord.MaxPayloadBytes,
+		MaxRequestsPerMinute: oldRecord.MaxRequestsPerMinute,
+		MaxEventsPerMinute:   oldRecord.MaxEventsPerMinute,
+		SamplingRate:         oldRecord.SamplingRate,
+		AllowPII:             oldRecord.AllowPII,
+		AllowAttachments:     oldRecord.AllowAttachments,
+		RevokedAt:            nil,
+		ExpiresAt:            expiresAt,
+	}
+}
+
 func cloneKeyCollectorGrants(grants []auth.CollectorGrant) []auth.CollectorGrant {
+	if grants == nil {
+		return nil
+	}
 	cloned := make([]auth.CollectorGrant, len(grants))
 	for i, grant := range grants {
 		permissions := make(map[auth.Permission]bool, len(grant.Permissions))
