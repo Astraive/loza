@@ -10,9 +10,8 @@
 | 9309 | Collector gRPC | gRPC | `grpc.port` | `COLLECTOR_GRPC_PORT` |
 | 9310 | Collector GraphQL | HTTP | `graphql.port` | `COLLECTOR_GRAPHQL_PORT` |
 | 9311 | Collector Metrics | HTTP | `metrics.port` | `COLLECTOR_METRICS_PORT` |
-| 9312 | Cortex HTTP | HTTP | `server.port` | `CORTEX_SERVER_PORT` |
-| 9313 | Cortex gRPC | gRPC | `grpc.port` | `CORTEX_GRPC_PORT` |
-| 9314 | Cortex WebSocket | WS | `websocket.port` | `CORTEX_WS_PORT` |
+| 9312 | Cortex HTTP & WebSocket (`/ws`) | HTTP / WS | `server.port` | `CORTEX_SERVER_PORT` |
+| 9313 | Cortex gRPC (disabled by default, `grpc.enabled: false`) | gRPC | `grpc.port` | — (YAML only) |
 | 9315 | Schema Service | HTTP | — | `SCHEMA_SERVICE_PORT` |
 | 9316 | Dev Tools | HTTP | — | Reserved |
 | 9317 | Worker Admin | HTTP | — | Reserved |

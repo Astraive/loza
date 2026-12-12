@@ -10,7 +10,7 @@ All API endpoints require authentication when `authentication.enabled` is true i
 Authorization: Bearer <api-key>
 ```
 
-The `/healthz`, `/readyz`, and `/metrics` endpoints do not require authentication.
+The `/healthz`, `/readyz`, `/version`, and `/metrics` endpoints do not require authentication.
 
 ## Rate Limiting
 
@@ -18,7 +18,7 @@ When `rate_limit.enabled` is true, requests are throttled per API key and per IP
 
 ## gRPC Authentication
 
-The gRPC API (port 9313 by default) is protected by unary and stream interceptors installed when the server is constructed. Both interceptors use the same `Auth` component, API keys, and rate limiter as the HTTP API, so a single configuration covers both transports.
+The optional gRPC API (port 9313, disabled by default with `grpc.enabled: false`) is protected by unary and stream interceptors installed when the server is constructed. Both interceptors use the same `Auth` component, API keys, and rate limiter as the HTTP API, so a single configuration covers both transports.
 
 When `authentication.enabled` is true, **every** gRPC RPC — including `StreamEvents` and `Healthz` — rejects calls with missing or invalid credentials. Unlike the HTTP `/healthz` probe, gRPC health checks are authenticated by design (deny by default). Kubernetes probes use the HTTP endpoint, so this does not affect liveness/readiness checks.
 
@@ -52,10 +52,12 @@ A caller's role is checked with the same `reader < writer < admin` hierarchy as 
 | `/incidents/{incident_id}/reconstruct` | POST | Reconstruct by incident ID |
 | `/graph/service/{service}` | GET | Get service graph neighborhood |
 | `/graph/incident/{incident_id}` | GET | Get incident graph |
-| `/feedback/remediation` | POST | Record remediation feedback |
-| `/feedback/incident` | POST | Record incident feedback |
+| `/feedback/remediation` | POST | Record a remediation action |
+| `/feedback/incident` | POST | Record incident remediation feedback |
 | `/graphql` | POST | GraphQL query endpoint |
-| `/ws` | GET | WebSocket live event stream |
+| `/ws` | GET | WebSocket action-based RPC endpoint (shared HTTP port 9312) |
+
+Runnable HTTP and WebSocket examples are available under [examples/](examples/README.md).
 
 ---
 
@@ -240,42 +242,99 @@ Reconstruct an incident context from stored events.
 
 **Response**
 
+Returns an `IncidentContext` JSON object:
+
 ```json
 {
   "incident_id": "inc-001",
-  "mode": "fast",
+  "timestamp": "2026-05-20T10:00:00Z",
   "causal_chain": [
     {
       "event_id": "evt-001",
-      "event_type": "deploy",
-      "service": "payment-service",
       "timestamp": "2026-05-20T09:55:00Z",
-      "edges": [
-        {"to": "evt-002", "type": "triggered", "confidence": 0.9}
-      ]
+      "kind": "deploy",
+      "service": "payment-service",
+      "description": "Deployment v2.1.0 rolled out",
+      "attributes": {
+        "deployment_id": "deploy-042"
+      },
+      "causal_edge": "deployed_before",
+      "signal_density": 0.6
     }
   ],
-  "symptoms": ["5xx_spike", "timeout", "connection_pool_exhausted"],
+  "related_services": ["payment-service", "auth-service"],
   "similar_incidents": [
     {
       "incident_id": "inc-087",
+      "timestamp": "2026-05-12T14:20:00Z",
       "similarity": 0.85,
-      "matched_symptoms": ["5xx_spike", "timeout"],
-      "matched_services": ["payment-service"]
+      "shape": "cascading_failure",
+      "resolution": "rollback_deploy",
+      "resolution_time_seconds": 300,
+      "success_rate": 0.85
     }
   ],
-  "suggested_remediations": [
+  "symptoms": [
+    {
+      "type": "error_rate",
+      "service": "payment-service",
+      "metric": "http_5xx_rate",
+      "threshold": 0.05,
+      "observed": 0.24,
+      "description": "HTTP 5xx rate spiked above 5%"
+    },
+    {
+      "type": "timeout",
+      "service": "payment-service",
+      "description": "Upstream database connection timeouts"
+    }
+  ],
+  "suggested_actions": [
     {
       "action": "rollback_deploy",
-      "confidence": 0.9,
+      "description": "Roll back payment-service to previous healthy release",
       "success_rate": 0.85,
-      "historical_count": 12
+      "avg_time_to_resolve_seconds": 300,
+      "priority": 1
     }
   ],
+  "partial": false,
+  "warnings": [],
   "confidence": 0.82,
-  "elapsed_ms": 45
+  "explain": "Deployment deploy-042 on payment-service preceded error_rate and timeout symptoms; matches historical incident inc-087 (similarity 0.85).",
+  "explain_report": {
+    "narrative": "Deployment deploy-042 on payment-service preceded elevated 5xx errors and timeouts.",
+    "confidence_breakdown": {
+      "causal_chain_strength": 0.85,
+      "symptom_coverage": 0.8,
+      "historical_match": 0.85,
+      "remediation_confidence": 0.85
+    },
+    "key_findings": [
+      "deploy-042 occurred 5 minutes before error_rate spike"
+    ],
+    "data_gaps": [],
+    "alternative_hypotheses": [
+      "Upstream auth-service latency regression"
+    ]
+  }
 }
 ```
+
+| Field | Type | Description |
+|---|---|---|
+| `incident_id` | string | The incident identifier |
+| `timestamp` | string (date-time) | Incident timestamp |
+| `causal_chain` | array of `CausalEvent` | Ordered causal events with `event_id`, `timestamp`, `kind`, `service`, `description`, `attributes`, `causal_edge`, and `signal_density` |
+| `related_services` | array of string | Services involved in the incident graph |
+| `similar_incidents` | array of `SimilarIncident` | Matched historical incidents with `incident_id`, `timestamp`, `similarity`, `shape`, `resolution`, `resolution_time_seconds`, and `success_rate` |
+| `symptoms` | array of `Symptom` | Structured symptoms with `type` (`latency_spike`, `error_rate`, `timeout`, `memory_leak`, `cpu_spike`, `deployment_fail`), `service`, optional `metric`/`threshold`/`observed`, and `description` |
+| `suggested_actions` | array of `RemediationAction` | Ranked remediations with `action`, `description`, `success_rate`, `avg_time_to_resolve_seconds`, and `priority` |
+| `partial` | boolean | Omitted when `false`; `true` when one or more enrichment subsystems failed |
+| `warnings` | array of string | Omitted when empty; human-readable diagnostics for any failed enrichment subsystem |
+| `confidence` | number | Overall reconstruction confidence clamped to `[0.0, 1.0]` |
+| `explain` | string | Concise human-readable explanation of the reconstruction |
+| `explain_report` | object | Optional structured explanation containing `narrative`, `confidence_breakdown`, `key_findings`, `data_gaps`, and `alternative_hypotheses` |
 
 ---
 
@@ -460,7 +519,7 @@ query {
 
 ### GET /ws
 
-WebSocket endpoint for live event streaming. Connect and send a subscription message to receive events in real time.
+WebSocket endpoint for action-based RPC. `/ws` is served on the same HTTP listener port (`9312` by default, configured via `server.port` / `CORTEX_SERVER_PORT`).
 
 **Connection**
 
@@ -468,28 +527,123 @@ WebSocket endpoint for live event streaming. Connect and send a subscription mes
 ws://localhost:9312/ws
 ```
 
-**Subscribe Message**
+When `authentication.enabled` is true, pass `Authorization: Bearer <api-key>` on the HTTP upgrade request. The upgrade requires at least the `reader` role; calling the `ingest_event` action additionally requires the `writer` role (defense-in-depth check inside the WebSocket dispatcher). Maximum incoming frame size is 1 MiB. Browser origins must match `server.allowed_origins` or a plain `http://` loopback origin (`localhost`, `127.0.0.1`, `[::1]`).
+
+**Request Frame (`WebSocketRequest`)**
+
+Every client message is a JSON object with an `action` field and action-specific parameters:
+
+| Field | Type | Used by actions | Description |
+|---|---|---|---|
+| `action` | string | All (required) | One of `healthz`, `ingest_event`, `reconstruct`, `service_graph`, `incident_graph`, `graphql` |
+| `event` | object | `ingest_event` | Event map converted via `eventconv.FromRawMap` |
+| `incident_id` | string | `reconstruct`, `incident_graph` | Target incident identifier |
+| `mode` | string | `reconstruct` | Reconstruction mode: `fast` (default) or `deep` |
+| `service` | string | `service_graph` | Target service name |
+| `depth` | integer | `service_graph`, `incident_graph` | Graph traversal depth (clamped to server limits) |
+| `query` | string | `graphql` | GraphQL query document (can also be supplied in `variables.query`) |
+| `variables` | object | `graphql` | Optional GraphQL variables map |
+| `operationName` | string | `graphql` | Optional GraphQL operation name |
+
+**Supported Actions**
+
+| Action | Required Role | Description |
+|---|---|---|
+| `healthz` | `reader` | Returns server health and readiness (`{"status": "OK", "ready": true}`) |
+| `ingest_event` | `writer` | Ingests a single event; returns `{"status": "accepted", "id": "<event_id>"}`. Batch ingestion is HTTP-only (`POST /events/batch`). |
+| `reconstruct` | `reader` | Reconstructs an incident in `fast` (default) or `deep` mode; returns `IncidentContext` |
+| `service_graph` | `reader` | Returns the service neighborhood graph for `service` up to `depth` |
+| `incident_graph` | `reader` | Returns the incident graph for `incident_id` up to `depth` |
+| `graphql` | `reader` | Executes a GraphQL `query` with optional `variables` and `operationName` |
+
+**Example Requests**
+
+Health check:
 
 ```json
 {
-  "type": "subscribe",
-  "filter": {
-    "services": ["payment-service"],
-    "event_types": ["http_request"]
-  }
+  "action": "healthz"
 }
 ```
 
-**Event Message**
+Ingest an event (requires `writer` role when authentication is enabled):
 
 ```json
 {
-  "type": "event",
-  "data": {
-    "id": "evt-001",
+  "action": "ingest_event",
+  "event": {
+    "id": "evt-ws-001",
     "kind": "http",
     "service": "payment-service",
-    "timestamp": "2026-05-20T10:00:00Z"
+    "timestamp": "2026-05-20T10:00:00Z",
+    "incident_id": "inc-001",
+    "attrs": {
+      "status_code": 500
+    }
   }
 }
 ```
+
+Reconstruct an incident:
+
+```json
+{
+  "action": "reconstruct",
+  "incident_id": "inc-001",
+  "mode": "fast"
+}
+```
+
+Query service graph, incident graph, or GraphQL:
+
+```json
+{
+  "action": "service_graph",
+  "service": "payment-service",
+  "depth": 3
+}
+```
+
+```json
+{
+  "action": "incident_graph",
+  "incident_id": "inc-001",
+  "depth": 3
+}
+```
+
+```json
+{
+  "action": "graphql",
+  "query": "query GetIncident($id: ID!) { incident(id: $id) { id status severity } }",
+  "variables": {
+    "id": "inc-001"
+  },
+  "operationName": "GetIncident"
+}
+```
+
+**Response Frames (`WebSocketResponse`)**
+
+Successful actions return a `result` frame:
+
+```json
+{
+  "type": "result",
+  "data": {
+    "status": "OK",
+    "ready": true
+  }
+}
+```
+
+Failed or unauthorized actions return an `error` frame (the connection stays open for subsequent requests):
+
+```json
+{
+  "type": "error",
+  "error": "writer role required for ingest operations"
+}
+```
+
+Sending an unrecognized `action` returns `{"type": "error", "error": "unknown websocket action \"<action>\""}`.

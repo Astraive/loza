@@ -1,12 +1,12 @@
 # Cortex
 
-**Status: v0.2.3 STABLE**
+**Status: v0.4.1 STABLE**
 
 Cortex is the control plane for the LOZA observability platform. It provides the Persistent Context Engine (PCE), incident intelligence, causal chain reconstruction, similar incident matching, and remediation learning. Cortex consumes events from the collector, builds service topology graphs, and surfaces actionable incident context to operators.
 
 ## What is Cortex
 
-Cortex sits between the collector (data plane) and the SDKs (client plane). It receives events pushed by the collector over gRPC and exposes query APIs for incident reconstruction, service graph traversal, signature matching, and remediation feedback. The core engine is the Persistent Context Engine, which maintains a living model of your system's incident history and uses that model to accelerate future incident response.
+Cortex sits between the collector (data plane) and the SDKs (client plane). By default it pulls events from the collector (`collector.mode: "pull"`), stores incident memory in PostgreSQL (`storage.backend: "postgres"`, with optional DuckDB support), and exposes HTTP, WebSocket RPC, GraphQL, and optional gRPC (`grpc.enabled: false` by default) APIs for incident reconstruction, service graph traversal, signature matching, and remediation feedback. The core engine is the Persistent Context Engine, which maintains a living model of your system's incident history and uses that model to accelerate future incident response.
 
 Key capabilities:
 
@@ -25,17 +25,17 @@ flowchart LR
     end
 
     subgraph Control Plane
-        Collector -->|gRPC push| Cortex[Cortex]
-        Cortex -->|shared storage| DuckDB[(DuckDB)]
+        Collector -->|pull (default) / optional gRPC| Cortex[Cortex]
+        Cortex -->|default storage| Postgres[(PostgreSQL / optional DuckDB)]
         Cortex -->|pattern matching| RustFFI[cortex-match FFI]
     end
 
     subgraph Query Plane
-        Operators[Operators / CLI] -->|HTTP / gRPC / WS / GraphQL| Cortex
+        Operators[Operators / CLI] -->|HTTP / WS RPC / GraphQL / optional gRPC| Cortex
     end
 
     style Cortex fill:#1a1a2e,stroke:#e94560,color:#fff
-    style DuckDB fill:#16213e,stroke:#0f3460,color:#fff
+    style Postgres fill:#16213e,stroke:#0f3460,color:#fff
     style RustFFI fill:#533483,stroke:#e94560,color:#fff
 ```
 
@@ -55,8 +55,8 @@ flowchart LR
     style Suggest fill:#e94560,stroke:#fff,color:#fff
 ```
 
-1. **Ingest** -- receives events from the collector via gRPC push or HTTP batch
-2. **Store** -- persists events, topology aliases, and graph edges in DuckDB
+1. **Ingest** -- pulls events from the collector by default (`collector.mode: "pull"`) or receives events via HTTP (`/events`, `/events/batch`, `/events/jsonl`), WebSocket RPC (`ingest_event`), or optional gRPC (`grpc.enabled: false` by default)
+2. **Store** -- persists events, topology aliases, and graph edges in PostgreSQL by default (`storage.backend: "postgres"`, with optional DuckDB support)
 3. **Reconstruct** -- builds causal chains from events linked by trace ID, service, and time window
 4. **Correlate** -- matches incident signatures against historical patterns using symptom vectors and behavioral hashes
 5. **Suggest** -- ranks remediations by historical effectiveness and presents them with confidence scores
@@ -129,13 +129,14 @@ curl -X POST http://localhost:9312/feedback/remediation \
 | `/feedback/remediation` | POST | Record a remediation action |
 | `/feedback/incident` | POST | Record incident feedback |
 | `/graphql` | POST | GraphQL query endpoint |
-| `/ws` | GET | WebSocket live event stream |
+| `/ws` | GET | WebSocket action-based RPC endpoint (shared HTTP port 9312) |
 
 ## Documentation
 
 - [Architecture](docs/architecture.md) -- component overview and data flow
 - [PCE Overview](docs/pce-overview.md) -- Persistent Context Engine concepts
 - [API Reference](docs/api-reference.md) -- full endpoint specification
+- [Runnable Examples](docs/examples/README.md) -- runnable HTTP and WebSocket RPC examples
 - [Conformance](conformance/README.md) -- conformance test suite
 
 ## License
