@@ -26,8 +26,9 @@ type Config struct {
 type Mode string
 
 const (
-	ModeEnforce Mode = "enforce"
-	ModeLog     Mode = "log"
+	ModeEnforce  Mode = "enforce"
+	ModeLog      Mode = "log"
+	ModeDisabled Mode = "disabled"
 )
 
 // normalizeMode maps a configured mode to an effective one. Empty and
@@ -35,7 +36,7 @@ const (
 // can never turn redaction into a silent pass-through.
 func normalizeMode(mode Mode) Mode {
 	switch mode {
-	case ModeEnforce, ModeLog:
+	case ModeEnforce, ModeLog, ModeDisabled:
 		return mode
 	default:
 		log.Warn().Str("mode", string(mode)).Msg("unknown redaction mode, defaulting to enforce")
@@ -51,11 +52,11 @@ type Redactor struct {
 	allowlist map[string]bool
 }
 
-// enforcing reports whether detected PII must be rewritten. Only the explicit
-// ModeLog mode is observe-only; every other value (including the zero value of
-// a manually constructed Redactor) redacts.
+// enforcing reports whether detected PII must be rewritten. ModeLog is
+// observe-only and ModeDisabled is a no-op; every other value (including the
+// zero value of a manually constructed Redactor) redacts.
 func (r *Redactor) enforcing() bool {
-	return r.mode != ModeLog
+	return r.mode != ModeLog && r.mode != ModeDisabled
 }
 
 // New creates a PII redactor with the given mode.
@@ -112,13 +113,24 @@ func NewWithConfig(cfg Config) *Redactor {
 
 // RedactMap walks a map and redacts PII in string values.
 func (r *Redactor) RedactMap(data map[string]interface{}) map[string]interface{} {
-	if r == nil {
+	if r == nil || r.mode == ModeDisabled || data == nil {
 		return data
 	}
 	return r.walkMap(data)
 }
 
+// RedactString redacts PII from a single string value using the given key context.
+func (r *Redactor) RedactString(key, value string) string {
+	if r == nil || r.mode == ModeDisabled {
+		return value
+	}
+	return r.redactString(key, value)
+}
+
 func (r *Redactor) walkMap(data map[string]interface{}) map[string]interface{} {
+	if data == nil {
+		return nil
+	}
 	result := make(map[string]interface{}, len(data))
 	for k, v := range data {
 		switch val := v.(type) {
@@ -136,6 +148,9 @@ func (r *Redactor) walkMap(data map[string]interface{}) map[string]interface{} {
 }
 
 func (r *Redactor) walkSlice(data []interface{}) []interface{} {
+	if data == nil {
+		return nil
+	}
 	result := make([]interface{}, len(data))
 	for i, v := range data {
 		switch val := v.(type) {
@@ -177,9 +192,10 @@ func (r *Redactor) redactString(key, value string) string {
 	for _, pattern := range r.patterns {
 		if pattern.MatchString(value) {
 			if r.enforcing() {
-				return pattern.ReplaceAllString(value, "[REDACTED]")
+				value = pattern.ReplaceAllString(value, "[REDACTED]")
+			} else {
+				log.Warn().Str("key", key).Str("pattern", pattern.String()).Msg("PII pattern detected")
 			}
-			log.Warn().Str("key", key).Str("pattern", pattern.String()).Msg("PII pattern detected")
 		}
 	}
 
