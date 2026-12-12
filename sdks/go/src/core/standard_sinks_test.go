@@ -383,10 +383,12 @@ func TestHTTPBatchSinkRetainsFailedBatchAheadOfNewEvents(t *testing.T) {
 	defer server.Close()
 
 	got, err := HTTPBatchSink(HTTPBatchSinkConfig{
-		Endpoint:      server.URL,
-		Insecure:      true,
-		BatchSize:     1,
-		FlushInterval: time.Hour,
+		Endpoint:           server.URL,
+		Insecure:           true,
+		BatchSize:          1,
+		FlushInterval:      time.Hour,
+		DisableCompression: true,
+		NDJSON:             true,
 	})
 	if err != nil {
 		t.Fatalf("HTTPBatchSink: %v", err)

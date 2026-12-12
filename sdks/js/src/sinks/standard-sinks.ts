@@ -4,7 +4,11 @@ import http from 'node:http';
 import https from 'node:https';
 import { gzip as zlibGzip } from 'node:zlib';
 import { promisify } from 'node:util';
-import { parseCollectorResponse } from '../generated/spec-contract.ts';
+import {
+  clampRetryDelayMs,
+  classifyCollectorResponse,
+  parseCollectorResponse,
+} from '../generated/spec-contract.ts';
 import type { CollectorResponse } from '../generated/spec-contract.ts';
 import { isLocalhost, isPublicDSNUsername } from '../config/dsn.ts';
 import { SDK_VERSION } from '../config/version.ts';
@@ -412,26 +416,32 @@ export class HTTPBatchSink implements Sink {
           this._lastResponse = result.response;
           this.notifyCollectorAck(result.response);
 
-          const outcome = this.classifyOutcome(result.statusCode, result.response);
-          if (outcome === 'success') return;
+          const classification = classifyCollectorResponse(result.statusCode, result.response);
+          if (classification.outcome === 'success') return;
 
-          const retryAfterMs = result.response.retry_after_ms
-            ?? this.parseRetryAfter(result.retryAfterHeader);
+          const rawRetryAfterMs =
+            typeof result.response.retry_after_ms === 'number' && Number.isFinite(result.response.retry_after_ms)
+              ? result.response.retry_after_ms
+              : this.parseRetryAfter(result.retryAfterHeader);
 
           lastError = new Error(
-            `collector reported ${outcome === 'retryable' ? 'retryable errors' : 'batch failure'}: ` +
-            `${result.response.error || result.response.reason || `accepted=${result.response.accepted} rejected=${result.response.rejected}`}`
+            `collector reported ${classification.outcome === 'retryable' ? 'retryable errors' : 'batch failure'}: ` +
+            classification.reason
           );
 
-          if (outcome === 'retryable' && attempt < this.retries) {
-            const delay = retryAfterMs
-              ?? Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
+          if (classification.outcome === 'retryable' && attempt < this.retries) {
+            const delay = rawRetryAfterMs !== null
+              ? clampRetryDelayMs(rawRetryAfterMs, this.maxDelay)
+              : Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
             await sleep(delay);
             continue;
           }
           throw lastError;
         } catch (err) {
-          if (err instanceof Error && err.message.startsWith('collector reported')) throw err;
+          if (err instanceof Error && (
+            err.message.startsWith('collector reported') ||
+            err.message.startsWith('collector response decode failed')
+          )) throw err;
           lastError = err instanceof Error ? err : new Error(String(err));
           if (attempt < this.retries) {
             await sleep(Math.min(this.baseDelay * 2 ** attempt, this.maxDelay));
@@ -498,20 +508,7 @@ export class HTTPBatchSink implements Sink {
   }
 
   private classifyOutcome(statusCode: number, response: CollectorResponse): 'success' | 'retryable' | 'permanent' {
-    // Check response-level retryable errors
-    if (response.acks?.some(a => a.retryable)) return 'retryable';
-    if (response.errors?.some(e => e.retryable)) return 'retryable';
-
-    // HTTP status-based classification
-    if (statusCode === 429 || statusCode === 503) return 'retryable';
-    if (statusCode >= 300) return 'permanent';
-
-    // Response status-based
-    if (response.status === 'rejected' || response.status === 'invalid') {
-      return response.accepted > 0 ? 'retryable' : 'permanent';
-    }
-
-    return 'success';
+    return classifyCollectorResponse(statusCode, response).outcome;
   }
 
   private parseRetryAfter(header: string | null | undefined): number | null {
@@ -521,7 +518,7 @@ export class HTTPBatchSink implements Sink {
 
     // Try numeric seconds
     const num = Number(trimmed);
-    if (!isNaN(num)) return num * 1000;
+    if (Number.isFinite(num)) return Math.max(0, num * 1000);
 
     // Try HTTP-date
     try {
@@ -580,19 +577,40 @@ export class HTTPBatchSink implements Sink {
           const statusCode = res.statusCode || 0;
           const retryAfterHeader = res.headers['retry-after'] || null;
 
+          const trimmed = data.trim();
           let response: CollectorResponse;
-          try {
-            response = parseCollectorResponse(data);
-          } catch {
-            // If response isn't valid JSON, create a minimal response
+          if (!trimmed) {
+            const is2xx = statusCode >= 200 && statusCode < 300;
             response = {
               request_id: '',
-              status: statusCode >= 200 && statusCode < 300 ? 'accepted' : 'rejected',
-              accepted: statusCode >= 200 && statusCode < 300 ? 1 : 0,
-              rejected: statusCode >= 200 && statusCode < 300 ? 0 : 1,
+              status: is2xx ? 'accepted' : 'rejected',
+              accepted: is2xx ? 1 : 0,
+              rejected: is2xx ? 0 : 1,
               invalid: 0,
+              quarantined: 0,
               acks: [],
+              errors: [],
             };
+          } else {
+            try {
+              response = parseCollectorResponse(trimmed);
+            } catch (parseErr) {
+              if (statusCode >= 200 && statusCode < 300) {
+                reject(new Error(`collector response decode failed: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`));
+                return;
+              }
+              response = {
+                request_id: '',
+                status: 'rejected',
+                accepted: 0,
+                rejected: 1,
+                invalid: 0,
+                quarantined: 0,
+                error: trimmed.slice(0, 512),
+                acks: [],
+                errors: [],
+              };
+            }
           }
 
           resolve({ statusCode, retryAfterHeader, response });

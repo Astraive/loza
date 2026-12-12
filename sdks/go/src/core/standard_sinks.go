@@ -752,8 +752,18 @@ type HTTPBatchSinkConfig struct {
 	// full, the oldest events are dropped so a failing collector cannot make
 	// the buffer grow without bound. Default: 10000.
 	MaxBufferSize int
-	Gzip          bool
-	Client        *http.Client
+	// Gzip enables gzip compression. Compression is enabled by default unless
+	// DisableCompression is true or EnableCompression is explicitly false.
+	Gzip               bool
+	EnableCompression  *bool
+	DisableCompression bool
+	// NDJSON switches wire format from the canonical JSON ingest envelope to
+	// newline-delimited JSON (application/x-ndjson). Default: false.
+	NDJSON     bool
+	SDKName    string
+	SDKVersion string
+	Service    string
+	Client     *http.Client
 	// Transport, when set, is used for delivery and supplies retry/backoff
 	// behavior in addition to the timeout/connection settings on Client.
 	Transport *HTTPTransport
@@ -798,13 +808,26 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		}
 	}
 	if cfg.BatchSize <= 0 {
-		cfg.BatchSize = 100
+		cfg.BatchSize = speccontract.DefaultBatchSize
 	}
 	if cfg.FlushInterval <= 0 {
-		cfg.FlushInterval = time.Second
+		cfg.FlushInterval = time.Duration(speccontract.DefaultFlushIntervalMS) * time.Millisecond
 	}
 	if cfg.MaxBufferSize <= 0 {
 		cfg.MaxBufferSize = 10000
+	}
+	if cfg.SDKName == "" {
+		cfg.SDKName = "loza-go"
+	}
+	if cfg.SDKVersion == "" {
+		cfg.SDKVersion = SDKVersion()
+	}
+	if cfg.DisableCompression {
+		cfg.Gzip = false
+	} else if cfg.EnableCompression != nil {
+		cfg.Gzip = *cfg.EnableCompression
+	} else {
+		cfg.Gzip = speccontract.DefaultCompression
 	}
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 5 * time.Second}
@@ -924,7 +947,11 @@ func (s *httpBatchSink) Flush(ctx context.Context) error {
 	s.buf = make([][]byte, 0, s.cfg.BatchSize)
 	s.mu.Unlock()
 
-	if err := s.send(ctx, bytes.Join(batch, nil)); err != nil {
+	payload, contentType, err := s.encodeBatch(batch)
+	if err != nil {
+		return err
+	}
+	if err := s.send(ctx, payload, contentType); err != nil {
 		s.mu.Lock()
 		// Requeue the failed batch ahead of newer events, but keep the total
 		// bounded so repeated collector failures cannot grow the buffer forever.
@@ -940,7 +967,49 @@ func (s *httpBatchSink) Flush(ctx context.Context) error {
 	return nil
 }
 
-func (s *httpBatchSink) send(ctx context.Context, payload []byte) error {
+func (s *httpBatchSink) encodeBatch(batch [][]byte) ([]byte, string, error) {
+	if s.cfg.NDJSON {
+		var buf bytes.Buffer
+		for i, item := range batch {
+			if i > 0 && buf.Len() > 0 && buf.Bytes()[buf.Len()-1] != '\n' {
+				buf.WriteByte('\n')
+			}
+			buf.Write(item)
+		}
+		return buf.Bytes(), "application/x-ndjson", nil
+	}
+
+	rawEvents := make([]json.RawMessage, 0, len(batch))
+	service := strings.TrimSpace(s.cfg.Service)
+	for _, item := range batch {
+		trimmed := bytes.TrimSpace(item)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if !json.Valid(trimmed) {
+			return bytes.Join(batch, nil), "application/x-ndjson", nil
+		}
+		if service == "" {
+			var probe struct {
+				Service string `json:"service"`
+			}
+			if json.Unmarshal(trimmed, &probe) == nil && strings.TrimSpace(probe.Service) != "" {
+				service = strings.TrimSpace(probe.Service)
+			}
+		}
+		rawEvents = append(rawEvents, json.RawMessage(trimmed))
+	}
+	if len(rawEvents) == 0 {
+		return nil, "application/json", nil
+	}
+	encoded, err := speccontract.MarshalIngestEnvelope(s.cfg.SDKName, s.cfg.SDKVersion, service, rawEvents)
+	if err != nil {
+		return nil, "", err
+	}
+	return encoded, "application/json", nil
+}
+
+func (s *httpBatchSink) send(ctx context.Context, payload []byte, contentType string) error {
 	body := payload
 	if s.cfg.Gzip {
 		var b bytes.Buffer
@@ -958,7 +1027,7 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/x-ndjson")
+	req.Header.Set("Content-Type", contentType)
 	if s.cfg.Gzip {
 		req.Header.Set("Content-Encoding", "gzip")
 	}

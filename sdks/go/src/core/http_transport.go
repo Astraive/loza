@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,10 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"syscall"
 	"time"
+
+	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
 const maxHTTPTransportResponseBytes = 10 << 20
@@ -139,6 +143,21 @@ func (t *HTTPTransport) Do(ctx context.Context, req *http.Request) (*HTTPRespons
 
 		// Check if response indicates success
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if retryable, reason, retryAfterMS := retryableCollectorBody(respBody); retryable && attempt < t.maxRetries {
+				retryAfter := t.retryAfterDuration(resp.Header, retryAfterMS)
+				backoff := t.calculateBackoff(attempt, retryAfter)
+				if t.metrics != nil {
+					t.metrics.OnBackpressure()
+					t.metrics.OnRetry(attempt + 1)
+				}
+				lastErr = fmt.Errorf("retryable collector ack %d (%s) (attempt %d/%d)", resp.StatusCode, reason, attempt+1, t.maxRetries+1)
+				select {
+				case <-time.After(backoff):
+					continue
+				case <-ctx.Done():
+					return nil, fmt.Errorf("context cancelled during retry backoff: %w", ctx.Err())
+				}
+			}
 			return &HTTPResponse{
 				StatusCode: resp.StatusCode,
 				Body:       respBody,
@@ -146,9 +165,10 @@ func (t *HTTPTransport) Do(ctx context.Context, req *http.Request) (*HTTPRespons
 			}, nil
 		}
 
-		// Handle retryable status codes (429, 503)
-		if t.isRetryableStatus(resp.StatusCode) && attempt < t.maxRetries {
-			retryAfter := t.parseRetryAfter(resp.Header)
+		// Handle retryable status codes (429, 503) or retryable collector body
+		retryableBody, _, retryAfterMS := retryableCollectorBody(respBody)
+		if (t.isRetryableStatus(resp.StatusCode) || retryableBody) && attempt < t.maxRetries {
+			retryAfter := t.retryAfterDuration(resp.Header, retryAfterMS)
 			backoff := t.calculateBackoff(attempt, retryAfter)
 			if t.metrics != nil {
 				t.metrics.OnBackpressure()
@@ -193,6 +213,36 @@ func readHTTPTransportResponse(body io.Reader) ([]byte, error) {
 
 // isRetryableError determines if an error is retryable.
 func (t *HTTPTransport) isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	if errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &certInvalid) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
 	// Inspect each wrapper independently: net/http's url.Error implements
 	// net.Error, but its Timeout result may not reflect a deeper wrapped
 	// timeout error.
@@ -212,6 +262,27 @@ func (t *HTTPTransport) isRetryableError(err error) bool {
 		err = errors.Unwrap(err)
 	}
 	return false
+}
+
+func retryableCollectorBody(raw []byte) (bool, string, *int) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false, "", nil
+	}
+	parsed, err := speccontract.ParseCollectorResponse(trimmed)
+	if err != nil {
+		return false, "", nil
+	}
+	retryable, msg := parsed.RetryableError()
+	return retryable, msg, parsed.RetryAfterMS
+}
+
+func (t *HTTPTransport) retryAfterDuration(headers http.Header, bodyRetryAfterMS *int) time.Duration {
+	if bodyRetryAfterMS != nil {
+		clampedMS := speccontract.ClampRetryDelayMS(*bodyRetryAfterMS, int(t.maxBackoff/time.Millisecond))
+		return time.Duration(clampedMS) * time.Millisecond
+	}
+	return t.parseRetryAfter(headers)
 }
 
 // isRetryableStatus determines if an HTTP status code is retryable.

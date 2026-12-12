@@ -14,7 +14,20 @@ const (
 	LOZAEventVersion     = "v1"
 	LOZAIngestAPIVersion = "v1"
 	MaxEventBytes        = 65536
+	MaxBatchEvents       = 1000
 	MaxBatchBytes        = 1048576
+
+	DefaultContentType     = "application/json"
+	DefaultEncoding        = "gzip"
+	DefaultCompression     = true
+	DefaultNDJSON          = false
+	DefaultBatchSize       = 100
+	DefaultFlushIntervalMS = 5000
+	DefaultMaxRetries      = 3
+	DefaultTotalAttempts   = 4
+	DefaultBaseDelayMS     = 100
+	DefaultMaxDelayMS      = 30000
+	DefaultTimeoutMS       = 5000
 )
 
 var rfc3339Pattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))$`)
@@ -32,14 +45,18 @@ type IngestEnvelope struct {
 }
 
 type EventAck struct {
+	Index     *int   `json:"index,omitempty"`
 	EventID   string `json:"event_id,omitempty"`
 	Status    string `json:"status,omitempty"`
 	Retryable bool   `json:"retryable,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	Code      string `json:"code,omitempty"`
 	Message   string `json:"message,omitempty"`
+	Duplicate bool   `json:"duplicate,omitempty"`
 }
 
 type EventError struct {
+	Index     *int   `json:"index,omitempty"`
 	Code      string `json:"code,omitempty"`
 	Message   string `json:"message,omitempty"`
 	Retryable bool   `json:"retryable,omitempty"`
@@ -48,16 +65,19 @@ type EventError struct {
 }
 
 type CollectorResponse struct {
-	RequestID string       `json:"request_id,omitempty"`
-	Status    string       `json:"status,omitempty"`
-	Accepted  int          `json:"accepted,omitempty"`
-	Rejected  int          `json:"rejected,omitempty"`
-	Invalid   int          `json:"invalid,omitempty"`
-	Deduped   int          `json:"deduped,omitempty"`
-	Reason    string       `json:"reason,omitempty"`
-	Error     string       `json:"error,omitempty"`
-	Acks      []EventAck   `json:"acks,omitempty"`
-	Errors    []EventError `json:"errors,omitempty"`
+	RequestID    string       `json:"request_id,omitempty"`
+	Status       string       `json:"status,omitempty"`
+	Accepted     int          `json:"accepted,omitempty"`
+	Rejected     int          `json:"rejected,omitempty"`
+	Invalid      int          `json:"invalid,omitempty"`
+	Quarantined  int          `json:"quarantined,omitempty"`
+	Duplicates   int          `json:"duplicates,omitempty"`
+	Deduped      int          `json:"deduped,omitempty"`
+	RetryAfterMS *int         `json:"retry_after_ms,omitempty"`
+	Reason       string       `json:"reason,omitempty"`
+	Error        string       `json:"error,omitempty"`
+	Acks         []EventAck   `json:"acks,omitempty"`
+	Errors       []EventError `json:"errors,omitempty"`
 }
 
 type ValidationError struct {
@@ -159,39 +179,159 @@ func ParseCollectorResponse(raw []byte) (CollectorResponse, error) {
 	return payload, err
 }
 
+func ClampRetryDelayMS(delayMS, maxDelayMS int) int {
+	if maxDelayMS <= 0 || delayMS <= 0 {
+		return 0
+	}
+	if delayMS > maxDelayMS {
+		return maxDelayMS
+	}
+	return delayMS
+}
+
 func (r CollectorResponse) RetryableError() (bool, string) {
 	for _, item := range r.Errors {
 		if item.Retryable {
-			return true, firstNonEmpty(item.Message, item.Code)
+			return true, firstNonEmpty(item.Message, item.Code, "retryable_error")
 		}
 	}
 	for _, ack := range r.Acks {
 		if ack.Retryable {
-			return true, firstNonEmpty(ack.Message, ack.Reason, ack.Status)
+			return true, firstNonEmpty(ack.Message, ack.Reason, ack.Status, "retryable_ack")
 		}
 	}
 	return false, ""
 }
 
-func (r CollectorResponse) PermanentFailure() (bool, string) {
-	if r.Rejected <= 0 && r.Invalid <= 0 && r.Status != "partial" && r.Status != "rejected" && r.Status != "invalid" {
-		return false, ""
+func (r CollectorResponse) matchedQuarantinedErrors() []bool {
+	matched := make([]bool, len(r.Errors))
+	if r.Quarantined <= 0 || r.Rejected > 0 || r.Invalid > 0 || r.Status == "rejected" || r.Status == "invalid" {
+		return matched
+	}
+	eventIndexes := make(map[string]map[int]struct{})
+	addEventIndex := func(eventID string, index *int) {
+		if eventID == "" || index == nil {
+			return
+		}
+		if eventIndexes[eventID] == nil {
+			eventIndexes[eventID] = make(map[int]struct{})
+		}
+		eventIndexes[eventID][*index] = struct{}{}
 	}
 	for _, ack := range r.Acks {
-		if ack.Retryable {
+		addEventIndex(ack.EventID, ack.Index)
+	}
+	for _, item := range r.Errors {
+		addEventIndex(item.EventID, item.Index)
+	}
+	quarantineKeys := make([]string, len(r.Acks))
+	quarantineKeyIDs := make(map[string]string)
+	conflictingKeys := make(map[string]bool)
+	ambiguous := false
+	for i, ack := range r.Acks {
+		if ack.Status != "quarantined" || ack.Retryable {
 			continue
 		}
-		if ack.Status == "rejected" || ack.Status == "invalid" {
+		key := ""
+		switch {
+		case ack.Index != nil:
+			key = fmt.Sprintf("index:%d", *ack.Index)
+		case ack.EventID != "":
+			switch indexes := eventIndexes[ack.EventID]; len(indexes) {
+			case 0:
+				key = "event:" + ack.EventID
+			case 1:
+				for idx := range indexes {
+					key = fmt.Sprintf("index:%d", idx)
+				}
+			default:
+				ambiguous = true
+				key = fmt.Sprintf("ambiguous-event:%d", i)
+			}
+		default:
+			key = fmt.Sprintf("position:%d", i)
+		}
+		quarantineKeys[i] = key
+		if prevID := quarantineKeyIDs[key]; prevID != "" && ack.EventID != "" && prevID != ack.EventID {
+			conflictingKeys[key] = true
+		} else if ack.EventID != "" {
+			quarantineKeyIDs[key] = ack.EventID
+		}
+	}
+	distinct := make(map[string]struct{})
+	for _, key := range quarantineKeys {
+		if key != "" {
+			distinct[key] = struct{}{}
+		}
+	}
+	if !ambiguous && len(distinct) == r.Quarantined {
+		for i, ack := range r.Acks {
+			key := quarantineKeys[i]
+			if key == "" || conflictingKeys[key] {
+				continue
+			}
+			for j, item := range r.Errors {
+				if item.Retryable {
+					continue
+				}
+				identifiersAgree := item.EventID == "" || ack.EventID == "" || item.EventID == ack.EventID
+				sameIndex := item.Index != nil && ack.Index != nil && *item.Index == *ack.Index
+				sameEventID := item.EventID != "" && item.EventID == ack.EventID &&
+					len(eventIndexes[item.EventID]) <= 1 &&
+					(item.Index == nil || ack.Index == nil || *item.Index == *ack.Index)
+				if identifiersAgree && (sameIndex || sameEventID) {
+					matched[j] = true
+				}
+			}
+		}
+	}
+	return matched
+}
+
+func (r CollectorResponse) SummaryMessage() string {
+	return firstNonEmpty(r.Error, r.Reason, fmt.Sprintf("accepted=%d rejected=%d invalid=%d", r.Accepted, r.Rejected, r.Invalid))
+}
+
+func (r CollectorResponse) PermanentFailure() (bool, string) {
+	matched := r.matchedQuarantinedErrors()
+	for i, item := range r.Errors {
+		if item.Retryable || matched[i] {
+			continue
+		}
+		return true, firstNonEmpty(item.Message, item.Code, "permanent collector error")
+	}
+	for _, ack := range r.Acks {
+		if !ack.Retryable && (ack.Status == "rejected" || ack.Status == "invalid") {
 			return true, firstNonEmpty(ack.Message, ack.Reason, ack.Status)
 		}
 	}
-	for _, item := range r.Errors {
-		if item.Retryable {
-			continue
-		}
-		return true, firstNonEmpty(item.Message, item.Code)
+	if r.Status == "rejected" || r.Status == "invalid" || r.Rejected > 0 || r.Invalid > 0 {
+		return true, r.SummaryMessage()
 	}
-	return true, firstNonEmpty(r.Error, r.Reason, fmt.Sprintf("accepted=%d rejected=%d invalid=%d", r.Accepted, r.Rejected, r.Invalid))
+	if r.Status == "partial" || r.Status == "quarantined" {
+		if r.Quarantined > 0 && r.Rejected == 0 && r.Invalid == 0 {
+			return false, ""
+		}
+		return true, r.SummaryMessage()
+	}
+	return false, ""
+}
+
+func ClassifyCollectorResponse(statusCode int, r CollectorResponse) (string, string) {
+	if retryable, msg := r.RetryableError(); retryable {
+		return "retryable", firstNonEmpty(msg, r.SummaryMessage())
+	}
+	if statusCode == 429 || statusCode == 503 {
+		return "retryable", r.SummaryMessage()
+	}
+	failed, permMsg := r.PermanentFailure()
+	if statusCode >= 300 {
+		return "permanent", firstNonEmpty(permMsg, r.SummaryMessage())
+	}
+	if failed {
+		return "permanent", firstNonEmpty(permMsg, r.SummaryMessage())
+	}
+	return "success", ""
 }
 
 func ValidateFlexibleJSONBytes(raw []byte, strict bool) error {
