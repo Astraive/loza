@@ -17,9 +17,19 @@ go build -o loza.exe ./cmd/loza
 go install github.com/astraive/loza/cli/cmd/loza@latest
 ```
 
+The `loza` binary embeds default configuration (`loza-cli.defaults.yaml`) at build time, so standalone installs work from any directory without a local repository checkout.
+
 ## Configure
 
-The CLI loads built-in defaults from `loza-cli.defaults.yaml` (or the path set in `LOZA_CLI_DEFAULTS`), then overlays overrides from `.loza-cli.yaml` in the current directory (or the path set in `LOZA_CLI_CONFIG`). Top-level keys such as `collector_url` are flat YAML keys:
+By default, the CLI uses its embedded `loza-cli.defaults.yaml` (or a `loza-cli.defaults.yaml` file in the current/parent directory when running inside a checkout) and overlays `.loza-cli.yaml` (or `LOZA_CLI_CONFIG`) when present. Set `LOZA_CLI_DEFAULTS` to point to an explicit defaults file override.
+
+To start the local Collector (and Cortex, if present) from the repository root:
+
+```bash
+loza dev
+```
+
+For remote collectors, configure top-level flat YAML keys such as `collector_url` in `.loza-cli.yaml` (or a custom file pointed to by `LOZA_CLI_CONFIG`):
 
 ```yaml
 collector_url: https://collector.loza.dev
