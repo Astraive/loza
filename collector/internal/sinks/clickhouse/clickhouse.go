@@ -188,7 +188,7 @@ func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 	}
 	// Raw-only mode
 	if len(s.columns) == 0 {
-		stmt := buildBatchInsertStmt(s.table, nil, false, s.rawColumn)
+		stmt := buildBatchInsertStmt(s.table, nil, true, s.rawColumn)
 		batch, err := s.conn.PrepareBatch(ctx, stmt)
 		if err != nil {
 			return err
