@@ -219,3 +219,73 @@ jobs:
           LOZA_TEST_CLICKHOUSE_HOSTS: 127.0.0.1:9000
           LOZA_TEST_CLICKHOUSE_DATABASE: loza
         run: go test -tags=integration -run 'TestCollectorIntegration_|TestNamedDatabaseConnectionsRoundTrip' ./cmd/loza-collector
+
+  lozana-e2e:
+    name: Lozana live Playwright E2E (proxy + prod Nginx)
+    runs-on: ubuntu-latest
+    needs: [bootstrap-path]
+    steps:
+      - name: Checkout collector PR branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+
+      - name: Build loza-collector from PR branch (DuckDB / CGO)
+        run: |
+          (cd collector && CGO_ENABLED=1 go build -o /tmp/loza-collector ./cmd/loza-collector)
+          cp collector/loza-collector.defaults.yaml /tmp/loza-collector.defaults.yaml
+
+      - name: Install pinned LQL compiler (v0.5.1)
+        run: |
+          curl -fsSL "https://github.com/Astraive/lql/releases/download/v0.5.1/lql-linux-x86_64.tar.gz" -o /tmp/lql.tar.gz
+          echo "3e8eb6d42ea3cf864ca9af50dab37834ba8363e4a89253898e214746d047bd89  /tmp/lql.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/lql.tar.gz -C /tmp lql
+          chmod +x /tmp/lql
+          rm -f /tmp/lql.tar.gz
+
+      - name: Checkout Astraive/lozana
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Astraive/lozana
+          path: lozana-ui
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install Lozana dependencies and Playwright Chromium
+        working-directory: lozana-ui
+        run: |
+          bun install --frozen-lockfile
+          bunx playwright install --with-deps chromium
+
+      - name: Run Lozana live Playwright E2E (Vite dev proxy mode)
+        working-directory: lozana-ui
+        env:
+          LOZA_COLLECTOR_BIN: /tmp/loza-collector
+          LOZA_COLLECTOR_DEFAULTS: /tmp/loza-collector.defaults.yaml
+          LQL_BIN: /tmp/lql
+        run: bun run test:e2e:proxy
+
+      - name: Run Lozana live Playwright E2E (Production Nginx Docker mode)
+        working-directory: lozana-ui
+        env:
+          LOZA_COLLECTOR_BIN: /tmp/loza-collector
+          LOZA_COLLECTOR_DEFAULTS: /tmp/loza-collector.defaults.yaml
+          LQL_BIN: /tmp/lql
+        run: bun run test:e2e:prod
+
+      - name: Upload Playwright report and traces on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: lozana-e2e-artifacts
+          path: |
+            lozana-ui/playwright-report/
+            lozana-ui/test-results/
+          if-no-files-found: ignore
+          retention-days: 14

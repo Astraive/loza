@@ -305,7 +305,8 @@ func runCollector(cfg collectorConfig) error {
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)
-	muxWithSecurity := withSecurityHeaders(muxWithCompression)
+	muxWithCORS := withCORS(cfg.serverConfig.HTTP, muxWithCompression)
+	muxWithSecurity := withSecurityHeaders(muxWithCORS)
 
 	server := &http.Server{
 		Addr:              cfg.addr,

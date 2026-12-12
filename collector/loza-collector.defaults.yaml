@@ -118,6 +118,8 @@ duckdb:
     http_method: method
     http_path: path
     http_status: http.status_code
+    error_type: error.type
+    error_stack: error.stack
     incident_id: incident_id
     region: deployment.region
     host: http.host

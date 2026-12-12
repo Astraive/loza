@@ -174,9 +174,32 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 	}
 	if response.Error != nil {
 		if len(response.Error.Diagnostics) > 0 {
-			return ParameterizedPlan{}, &LQLCompileError{Diagnostics: response.Error.Diagnostics}
+			if isPostStageScopeDiagnostic(response.Error.Diagnostics) && strings.TrimSpace(req.Scope.Collector) != "" {
+				if scopedSource, scopedParams, ok := injectInitialStageScope(source, req.Parameters, req.Scope); ok {
+					retryResp, retryErr := c.requestLocked(compileCtx, "compile", map[string]any{
+						"query":      scopedSource,
+						"target":     req.Target,
+						"parameters": scopedParams,
+						"schema":     nil,
+						"policy": map[string]any{
+							"allowed_sources": []string{"events"},
+							"max_result_rows": req.Limit,
+						},
+						"scope": nil,
+					})
+					if retryErr == nil && retryResp.Error == nil {
+						response = retryResp
+					} else if retryErr == nil && len(retryResp.Error.Diagnostics) > 0 {
+						return ParameterizedPlan{}, &LQLCompileError{Diagnostics: retryResp.Error.Diagnostics}
+					}
+				}
+			}
+			if response.Error != nil {
+				return ParameterizedPlan{}, &LQLCompileError{Diagnostics: response.Error.Diagnostics}
+			}
+		} else {
+			return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
 		}
-		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
 	}
 	var body struct {
 		Plan struct {
@@ -202,9 +225,171 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
 	for _, parameter := range body.Plan.Parameters {
-		args = append(args, parameter.Value)
+		val := parameter.Value
+		if f, ok := val.(float64); ok && (parameter.LogicalType == "int" || parameter.LogicalType == "duration") && f == float64(int64(f)) {
+			val = int64(f)
+		}
+		args = append(args, val)
 	}
-	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+	sql := body.Plan.SQL
+	if strings.EqualFold(req.Target, "duckdb") {
+		sql, args = normalizeDuckDBLQLPlan(sql, args)
+	}
+	return ParameterizedPlan{SQL: sql, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+}
+
+func isPostStageScopeDiagnostic(diags []LQLDiagnostic) bool {
+	for _, d := range diags {
+		if d.Code == "LQL102" && (strings.Contains(d.Message, "'collector'") || strings.Contains(d.Message, "'environment'")) {
+			return true
+		}
+	}
+	return false
+}
+
+// injectInitialStageScope rewrites `from events | ...` into
+// `from events | where collector = $__loza_scope_collector ... | ...` using
+// bound parameters so aggregate stages (summarize, distinct) still enforce
+// server-owned collector/environment isolation before dropping columns.
+func injectInitialStageScope(source string, params map[string]QueryValue, scope LQLScope) (string, map[string]QueryValue, bool) {
+	trimmed := strings.TrimSpace(source)
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "from events") {
+		return "", nil, false
+	}
+	rest := trimmed[len("from events"):]
+	if rest != "" && rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\n' && rest[0] != '\r' && rest[0] != '|' {
+		return "", nil, false
+	}
+	merged := make(map[string]QueryValue, len(params)+2)
+	for k, v := range params {
+		merged[k] = v
+	}
+	filter := " | where collector = $__loza_scope_collector"
+	merged["__loza_scope_collector"] = QueryValue{Type: "string", Value: scope.Collector}
+	if env := strings.TrimSpace(scope.Environment); env != "" {
+		filter += " and environment = $__loza_scope_environment"
+		merged["__loza_scope_environment"] = QueryValue{Type: "string", Value: env}
+	}
+	return trimmed[:len("from events")] + filter + rest, merged, true
+}
+
+// normalizeDuckDBLQLPlan adapts known lql v0.5.1 DuckDB codegen quirks to the
+// collector's DuckDB events table schema:
+//  1. `summarize ... by bin(timestamp, ...) | sort bin asc` emits
+//     `SELECT time_bucket((? * INTERVAL '...'), q."timestamp"), ... GROUP BY time_bucket((? * INTERVAL '...'), q."timestamp") ... ORDER BY q."bin"`.
+//     DuckDB requires the SELECT expression to be aliased `AS "bin"` and rejects
+//     two distinct `?` placeholders for the SELECT vs GROUP BY expressions, so we
+//     alias it `AS "bin"`, rewrite the duplicate GROUP BY expression to `"bin"`,
+//     and drop the corresponding duplicate bound argument.
+//  2. Canonical dotted fields such as `error.type` and `error.stack` are mapped
+//     to their projected `error_type` and `error_stack` columns in duckdb.schema.
+//  3. DuckDB's `NOW()` returns `TIMESTAMPTZ`, which rejects `NOW() - (? * INTERVAL ...)`
+//     binder arithmetic; cast to `TIMESTAMP` so relative time windows execute cleanly.
+func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
+	out := strings.ReplaceAll(sql, "NOW()", "CAST(NOW() AS TIMESTAMP)")
+	outArgs := args
+	if tbStart := strings.Index(out, "time_bucket("); tbStart >= 0 && !strings.Contains(out, `AS "bin"`) {
+		gbCheck := strings.Index(out, "GROUP BY ")
+		if gbCheck < 0 || tbStart < gbCheck {
+			sub := out[tbStart:]
+			depth := 0
+			end := -1
+			for i := 0; i < len(sub); i++ {
+				switch sub[i] {
+				case '(':
+					depth++
+				case ')':
+					depth--
+					if depth == 0 {
+						end = i + 1
+					}
+				}
+				if end > 0 {
+					break
+				}
+			}
+			if end > 0 {
+				bucketExpr := sub[:end]
+				insertAt := tbStart + end
+				out = out[:insertAt] + ` AS "bin"` + out[insertAt:]
+				// Replace duplicate GROUP BY time_bucket(...) with GROUP BY "bin" and drop its ? arg.
+				if gbIdx := strings.Index(out, "GROUP BY "); gbIdx >= 0 {
+					afterGB := out[gbIdx:]
+					if exprPos := strings.Index(afterGB, bucketExpr); exprPos >= 0 {
+						absPos := gbIdx + exprPos
+						placeholderCount := strings.Count(bucketExpr, "?")
+						argIndex := strings.Count(out[:absPos], "?")
+						out = out[:absPos] + `"bin"` + out[absPos+len(bucketExpr):]
+						if placeholderCount > 0 && argIndex+placeholderCount <= len(outArgs) {
+							nextArgs := make([]any, 0, len(outArgs)-placeholderCount)
+							nextArgs = append(nextArgs, outArgs[:argIndex]...)
+							nextArgs = append(nextArgs, outArgs[argIndex+placeholderCount:]...)
+							outArgs = nextArgs
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, dotted := range []struct {
+		ident string
+		col   string
+	}{
+		{ident: `q."error.type"`, col: `q."error_type"`},
+		{ident: `q."error.stack"`, col: `q."error_stack"`},
+	} {
+		if !strings.Contains(out, dotted.ident) {
+			continue
+		}
+		colName := strings.TrimPrefix(dotted.ident, "q.")
+		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
+		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
+	}
+	// 4. lql v0.5.1 emits `quantile_cont(?, q."col")` with reversed arguments and
+	//    a non-constant placeholder; DuckDB requires `quantile_cont(q."col", <const>)`.
+	for {
+		idx := strings.Index(out, "quantile_cont(?, ")
+		if idx < 0 {
+			break
+		}
+		argStart := idx + len("quantile_cont(?, ")
+		depth := 1
+		end := -1
+		for i := argStart; i < len(out); i++ {
+			switch out[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			break
+		}
+		expr := out[argStart:end]
+		argIdx := strings.Count(out[:idx+len("quantile_cont(")], "?")
+		if argIdx >= len(outArgs) {
+			break
+		}
+		qVal, ok := outArgs[argIdx].(float64)
+		if !ok || qVal < 0 || qVal > 1 {
+			break
+		}
+		replacement := fmt.Sprintf("quantile_cont(%s, %g)", expr, qVal)
+		out = out[:idx] + replacement + out[end+1:]
+		nextArgs := make([]any, 0, len(outArgs)-1)
+		nextArgs = append(nextArgs, outArgs[:argIdx]...)
+		nextArgs = append(nextArgs, outArgs[argIdx+1:]...)
+		outArgs = nextArgs
+	}
+	return out, outArgs
 }
 
 func (c *lqlStdioCompiler) Close(context.Context) error {
