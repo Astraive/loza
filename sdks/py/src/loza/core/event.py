@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     from .timing import ProcessHandle, TimerHandle, GroupHandle
 from .config import LOZA_EVENT_VERSION, LOZA_SPEC_VERSION
-from .hashing import hash_sensitive_value
 from .uuidv7 import uuidv7_like
 from .errors import EventAlreadyFinishedError, EventClosedError
 from .hashing import secure_hash

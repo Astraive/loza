@@ -54,20 +54,25 @@ def WithDuplicatePolicy(value: str) -> ConfigOption:
     return lambda cfg: cfg.with_duplicate_policy(value)
 
 
+def _set_attr(target: Any, attr: str, value: Any, result: Config) -> Config:
+    setattr(target, attr, value)
+    return result
+
+
 def WithStatsHandler(value: Any) -> ConfigOption:
-    return lambda cfg: setattr(cfg, "stats_handler", value) or cfg
+    return lambda cfg: _set_attr(cfg, "stats_handler", value, cfg)
 
 
 def WithDeploymentID(value: str) -> ConfigOption:
-    return lambda cfg: setattr(cfg, "deployment_id", value) or cfg
+    return lambda cfg: _set_attr(cfg, "deployment_id", value, cfg)
 
 
 def WithIncludeHost(value: bool) -> ConfigOption:
-    return lambda cfg: setattr(cfg, "include_host", value) or cfg
+    return lambda cfg: _set_attr(cfg, "include_host", value, cfg)
 
 
 def WithPanicRecovery(value: bool) -> ConfigOption:
-    return lambda cfg: setattr(cfg, "panic_recovery", value) or cfg
+    return lambda cfg: _set_attr(cfg, "panic_recovery", value, cfg)
 
 
 def WithExitOnFatal(enabled: bool = True) -> ConfigOption:
@@ -99,15 +104,15 @@ def WithTimeout(value: float) -> ConfigOption:
 
 
 def WithQueueSize(value: int) -> ConfigOption:
-    return lambda cfg: setattr(cfg.async_config, "queue_size", value) or cfg
+    return lambda cfg: _set_attr(cfg.async_config, "queue_size", value, cfg)
 
 
 def WithFlushInterval(value: int) -> ConfigOption:
-    return lambda cfg: setattr(cfg.async_config, "flush_interval_ms", value) or cfg
+    return lambda cfg: _set_attr(cfg.async_config, "flush_interval_ms", value, cfg)
 
 
 def WithBatchSize(value: int) -> ConfigOption:
-    return lambda cfg: setattr(cfg.async_config, "batch_size", value) or cfg
+    return lambda cfg: _set_attr(cfg.async_config, "batch_size", value, cfg)
 
 
 def WithLogger(value: Any) -> ConfigOption:

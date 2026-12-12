@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import builtins
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Optional
+from typing import Any as _Any, Optional
 
 from .core import (  # noqa: F403
     String,
@@ -399,7 +400,7 @@ def new_client(config: Config) -> Logger:
     return _new_client_core(config)
 
 
-def create_loza(service: str = "", **kwargs: Any) -> Logger:
+def create_loza(service: str = "", **kwargs: _Any) -> Logger:
     """Create a new Logger instance. Alias for new()."""
     cfg = load_layered_config()
     if service:
@@ -474,19 +475,19 @@ def start_event_from(parent: EventContext | None, params: Params) -> EventContex
     return _default.start_event(params)
 
 
-def append(ctx: EventContext, *attrs: Attr, **fields: Any) -> None:
+def append(ctx: EventContext, *attrs: Attr, **fields: _Any) -> None:
     _default.append(ctx, *attrs, **fields)
 
 
-def enrich(ctx: EventContext, *attrs: Attr, **fields: Any) -> None:
+def enrich(ctx: EventContext, *attrs: Attr, **fields: _Any) -> None:
     _default.enrich(ctx, *attrs, **fields)
 
 
-def set(ctx: EventContext, *attrs: Attr, **fields: Any) -> None:
+def set(ctx: EventContext, *attrs: Attr, **fields: _Any) -> None:
     _default.set(ctx, *attrs, **fields)
 
 
-def merge(ctx: EventContext, group: str, *attrs: Attr, **fields: Any) -> None:
+def merge(ctx: EventContext, group: str, *attrs: Attr, **fields: _Any) -> None:
     _default.merge(ctx, group, *attrs, **fields)
 
 
@@ -494,51 +495,51 @@ def delete(ctx: EventContext, *keys: str) -> None:
     _default.delete(ctx, *keys)
 
 
-def get(ctx: EventContext, key: str) -> Any:
+def get(ctx: EventContext, key: str) -> _Any:
     return _default.get(ctx, key)
 
 
-def get_group(ctx: EventContext, name: str) -> dict[str, Any] | None:
+def get_group(ctx: EventContext, name: str) -> dict[str, _Any] | None:
     return _default.get_group(ctx, name)
 
 
-def checkpoint(ctx: EventContext, name: str, *attrs: Attr, **fields: Any) -> None:
+def checkpoint(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> None:
     _default.checkpoint(ctx, name, *attrs, **fields)
 
 
-def process(ctx: EventContext, name: str, *attrs: Attr, **fields: Any) -> "ProcessHandle":
+def process(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "ProcessHandle":
     return with_process(ctx, name, *attrs, **fields)
 
 
-def start_process(ctx: EventContext, name: str, *attrs: Attr, **fields: Any) -> "ProcessHandle":
+def start_process(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "ProcessHandle":
     return with_process(ctx, name, *attrs, **fields)
 
 
-def finish_process(handle: "ProcessHandle", **attrs: Any) -> None:
+def finish_process(handle: "ProcessHandle", **attrs: _Any) -> None:
     handle.finish(**attrs)
 
 
-def finish_process_error(handle: "ProcessHandle", error: BaseException, **attrs: Any) -> None:
+def finish_process_error(handle: "ProcessHandle", error: BaseException, **attrs: _Any) -> None:
     handle.finish_error(error, **attrs)
 
 
-def finish_group(handle: "GroupHandle", **attrs: Any) -> None:
+def finish_group(handle: "GroupHandle", **attrs: _Any) -> None:
     handle.finish(**attrs)
 
 
-def timer(ctx: EventContext, name: str, *attrs: Attr, **fields: Any) -> "TimerHandle":
+def timer(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "TimerHandle":
     return with_timer(ctx, name, *attrs, **fields)
 
 
-def start_timer(ctx: EventContext, name: str, *attrs: Attr, **fields: Any) -> "TimerHandle":
+def start_timer(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "TimerHandle":
     return with_timer(ctx, name, *attrs, **fields)
 
 
-def stop_timer(handle: "TimerHandle", **attrs: Any) -> None:
+def stop_timer(handle: "TimerHandle", **attrs: _Any) -> None:
     handle.stop(**attrs)
 
 
-def start_group(ctx: EventContext, name: str, *attrs: Attr, **fields: Any) -> "GroupHandle":
+def start_group(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "GroupHandle":
     return with_group(ctx, name, *attrs, **fields)
 
 
@@ -548,11 +549,11 @@ def stopwatch() -> "StopwatchHandle":
     return StopwatchHandle()
 
 
-def finish(ctx: EventContext, outcome: str, *attrs: Attr, **fields: Any) -> None:
+def finish(ctx: EventContext, outcome: str, *attrs: Attr, **fields: _Any) -> None:
     _default.finish(ctx, outcome, *attrs, **fields)
 
 
-def finish_error(ctx: EventContext, error: Exception, *attrs: Attr, **fields: Any) -> None:
+def finish_error(ctx: EventContext, error: BaseException, *attrs: Attr, **fields: _Any) -> None:
     _default.finish_error(ctx, error, *attrs, **fields)
 
 
@@ -564,21 +565,21 @@ def emit_event(event: EventContext) -> str:
     return _default.emit(event)
 
 
-def flush(timeout: float | None = None) -> None:
+def flush(timeout: builtins.float | None = None) -> None:
     if timeout is None:
         _default.flush()
     else:
         _default.flush(timeout)
 
 
-def shutdown(timeout: float | None = None) -> None:
+def shutdown(timeout: builtins.float | None = None) -> None:
     if timeout is None:
         _default.shutdown()
     else:
         _default.shutdown(timeout)
 
 
-def drain(target: Any | None = None, timeout: float | None = None) -> list:
+def drain(target: _Any | None = None, timeout: builtins.float | None = None) -> builtins.list:
     """Drain either the global logger pipeline or a specific sink."""
     if target is not None:
         sink_drain = getattr(target, "flush", None)
@@ -588,7 +589,7 @@ def drain(target: Any | None = None, timeout: float | None = None) -> list:
     return _default.drain()
 
 
-def pause(target: Any | None = None) -> None:
+def pause(target: _Any | None = None) -> None:
     """Pause global logger emission or a specific sink if provided."""
     if target is not None:
         sink_pause = getattr(target, "pause", None)
@@ -598,7 +599,7 @@ def pause(target: Any | None = None) -> None:
     _default.pause()
 
 
-def resume(target: Any | None = None) -> None:
+def resume(target: _Any | None = None) -> None:
     """Resume global logger emission or a specific sink if provided."""
     if target is not None:
         sink_resume = getattr(target, "resume", None)
@@ -608,7 +609,7 @@ def resume(target: Any | None = None) -> None:
     _default.resume()
 
 
-def queue_size(target: Any | None = None) -> int:
+def queue_size(target: _Any | None = None) -> int:
     """Return queue size for the global logger or an explicit sink."""
     if target is not None:
         sink_queue_size = getattr(target, "queue_size", None)
@@ -620,7 +621,7 @@ def queue_size(target: Any | None = None) -> int:
     return _default.queue_size()
 
 
-def health(target: Any | None = None) -> bool:
+def health(target: _Any | None = None) -> bool:
     """Return health for the global logger or an explicit sink."""
     if target is not None:
         sink_health = getattr(target, "health", None)
@@ -630,94 +631,94 @@ def health(target: Any | None = None) -> bool:
     return _default.health()
 
 
-def debug(message: str, **attrs: Any) -> str:
+def debug(message: str, **attrs: _Any) -> str:
     return _default.debug(message, **attrs)
 
 
-def info(message: str, **attrs: Any) -> str:
+def info(message: str, **attrs: _Any) -> str:
     return _default.info(message, **attrs)
 
 
-def warn(message: str, **attrs: Any) -> str:
+def warn(message: str, **attrs: _Any) -> str:
     return _default.warn(message, **attrs)
 
 
-def error(message: str, **attrs: Any) -> str:
+def error(message: str, **attrs: _Any) -> str:
     return _default.error(message, **attrs)
 
 
-def fatal(message: str, **attrs: Any) -> str:
+def fatal(message: str, **attrs: _Any) -> str:
     return _default.fatal(message, **attrs)
 
 
-def notice(message: str, **attrs: Any) -> str:
+def notice(message: str, **attrs: _Any) -> str:
     return _default.notice(message, **attrs)
 
 
-def event(name: str, **attrs: Any) -> str:
+def event(name: str, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def track(name: str, **attrs: Any) -> str:
+def track(name: str, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def audit(name: str, **attrs: Any) -> str:
+def audit(name: str, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def security(name: str, **attrs: Any) -> str:
+def security(name: str, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="warn", message=name))
     _default.enrich(ctx, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def metric(name: str, value: Any, **attrs: Any) -> str:
+def metric(name: str, value: _Any, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, metric_value=value, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def count(name: str, value: int = 1, **attrs: Any) -> str:
+def count(name: str, value: int = 1, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, metric_kind="count", count=value, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def gauge(name: str, value: float, **attrs: Any) -> str:
+def gauge(name: str, value: builtins.float, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, metric_kind="gauge", gauge=value, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def histogram(name: str, value: float, **attrs: Any) -> str:
+def histogram(name: str, value: builtins.float, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="event", level="info", message=name))
     _default.enrich(ctx, metric_kind="histogram", histogram_value=value, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def breadcrumb(name: str, **attrs: Any) -> str:
+def breadcrumb(name: str, **attrs: _Any) -> str:
     ctx = _default.start_event(Params(event=name, kind="checkpoint", level="debug", message=name))
     _default.enrich(ctx, **attrs)
     _default.finish(ctx, "success")
     return _default.emit(ctx)
 
 
-def float(key: str, value: float) -> Attr:
+def float(key: str, value: builtins.float) -> Attr:
     return Float64(key, value)
 
 
@@ -742,13 +743,13 @@ httpUserAgent = HTTPUserAgent
 httpReferer = HTTPReferer
 
 
-def http_request(req: Any) -> Attr:
+def http_request(req: _Any) -> Attr:
     method = getattr(req, "method", "")
     path = getattr(req, "path", "") or getattr(getattr(req, "url", None), "path", "")
     return Map("http.request", {"method": method, "path": path})
 
 
-def http_response(res: Any) -> Attr:
+def http_response(res: _Any) -> Attr:
     status = getattr(res, "status_code", None) or getattr(res, "status", None)
     return Map("http.response", {"status_code": status})
 
@@ -781,7 +782,7 @@ CardinalityPolicy = cardinality_policy
 
 
 # --- Validate / Normalize / Sanitize event (top-level) ---
-def validate_event(event: dict[str, object]) -> tuple[bool, list[str]]:
+def validate_event(event: dict[str, object]) -> tuple[bool, builtins.list[str]]:
     """Validate an event map against the Loza spec contract."""
     from .core.spec_contract import validate_event_map
 
@@ -802,23 +803,23 @@ NormalizeEvent = normalize_event
 # ---------------------------------------------------------------------------
 # Lifecycle extras
 # ---------------------------------------------------------------------------
-def drop(ctx: EventContext, reason: str = "dropped", *attrs: Attr, **named: Any) -> None:
+def drop(ctx: EventContext, reason: str = "dropped", *attrs: Attr, **named: _Any) -> None:
     _default.drop(ctx, reason, *attrs, **named)
 
 
-def cancel(ctx: EventContext, reason: str = "cancelled", *attrs: Attr, **named: Any) -> None:
+def cancel(ctx: EventContext, reason: str = "cancelled", *attrs: Attr, **named: _Any) -> None:
     _default.cancel(ctx, reason, *attrs, **named)
 
 
-def abandon(ctx: EventContext, reason: str = "abandoned", *attrs: Attr, **named: Any) -> None:
+def abandon(ctx: EventContext, reason: str = "abandoned", *attrs: Attr, **named: _Any) -> None:
     _default.abandon(ctx, reason, *attrs, **named)
 
 
-def retry(ctx: EventContext, *attrs: Attr, **named: Any) -> None:
+def retry(ctx: EventContext, *attrs: Attr, **named: _Any) -> None:
     _default.retry(ctx, *attrs, **named)
 
 
-def partial(ctx: EventContext, reason: str = "partial", *attrs: Attr, **named: Any) -> None:
+def partial(ctx: EventContext, reason: str = "partial", *attrs: Attr, **named: _Any) -> None:
     _default.partial(ctx, reason, *attrs, **named)
 
 
@@ -842,11 +843,11 @@ def unbind_event() -> EventContext | None:
     return _default.unbind_event()
 
 
-def wrap(ctx: EventContext, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+def wrap(ctx: EventContext, fn: Callable[..., _Any], *args: _Any, **kwargs: _Any) -> _Any:
     return _default.wrap(ctx, fn, *args, **kwargs)
 
 
-def run_event(params: Params, fn: Callable[[EventContext], Any], *attrs: Attr, **named: Any) -> str:
+def run_event(params: Params, fn: Callable[[EventContext], _Any], *attrs: Attr, **named: _Any) -> str:
     """Start, run, finish, and emit an event automatically."""
     ctx = _default.start_event(replace(params))
     try:
@@ -866,7 +867,7 @@ def run_event(params: Params, fn: Callable[[EventContext], Any], *attrs: Attr, *
         return emitted
 
 
-def run(ctx: EventContext, fn: Callable[[EventContext], Any], *attrs: Attr, **named: Any) -> str:
+def run(ctx: EventContext, fn: Callable[[EventContext], _Any], *attrs: Attr, **named: _Any) -> str:
     """Run fn with existing event, auto finish/emit."""
     try:
         fn(ctx)
@@ -880,30 +881,31 @@ def run(ctx: EventContext, fn: Callable[[EventContext], Any], *attrs: Attr, **na
         return emitted
 
 
-def from_request(req: Any, logger: Optional[Logger] = None) -> EventContext:
+def from_request(req: _Any, logger: Optional[Logger] = None) -> EventContext:
     """Create an event from a framework HTTP request object.
 
     Extracts method, path, route, headers, and creates an HTTP event.
     Cross-SDK parity with Go's StartHTTPEventFromRequest.
     """
     log = logger or _default
-    method = getattr(req, "method", None) or (req.get("method", "GET") if isinstance(req, dict) else "GET")
+    req_dict = req if isinstance(req, dict) else None
+    method = getattr(req, "method", None) or (req_dict.get("method", "GET") if req_dict is not None else "GET")
     path = (
         getattr(req, "path", None)
         or getattr(req, "url", None)
-        or (req.get("path", req.get("url", "/")) if isinstance(req, dict) else "/")
+        or (req_dict.get("path", req_dict.get("url", "/")) if req_dict is not None else "/")
     )
-    route = getattr(req, "route", None) or path or (req.get("route", path) if isinstance(req, dict) else path)
+    route = getattr(req, "route", None) or path or (req_dict.get("route", path) if req_dict is not None else path)
     request_id = ""
     trace_id = ""
     user_agent = ""
     referer = ""
-    headers = getattr(req, "headers", None) or (req.get("headers", {}) if isinstance(req, dict) else {})
+    headers = getattr(req, "headers", None) or (req_dict.get("headers", {}) if req_dict is not None else {})
     if isinstance(headers, dict):
-        request_id = headers.get("x-request-id", headers.get("X-Request-Id", ""))
-        trace_id = headers.get("traceparent", headers.get("x-trace-id", headers.get("X-Trace-Id", "")))
-        user_agent = headers.get("user-agent", headers.get("User-Agent", ""))
-        referer = headers.get("referer", headers.get("referrer", ""))
+        request_id = str(headers.get("x-request-id", headers.get("X-Request-Id", "")) or "")
+        trace_id = str(headers.get("traceparent", headers.get("x-trace-id", headers.get("X-Trace-Id", ""))) or "")
+        user_agent = str(headers.get("user-agent", headers.get("User-Agent", "")) or "")
+        referer = str(headers.get("referer", headers.get("referrer", "")) or "")
     ctx = log.start_event(
         Params(
             event="http.request",
@@ -1065,7 +1067,7 @@ def SpanID(value: str) -> Attr:
     return String("span_id", value)
 
 
-def FeatureFlag(name: str, value: Any) -> Attr:
+def FeatureFlag(name: str, value: _Any) -> Attr:
     return Any(f"feature.{name}", value)
 
 
@@ -1101,7 +1103,7 @@ def Currency(value: str) -> Attr:
     return String("payment.currency", value)
 
 
-def Amount(value: Any) -> Attr:
+def Amount(value: _Any) -> Attr:
     return Any("payment.amount", value)
 
 
@@ -1160,11 +1162,11 @@ def SampleNone():
     return sample_none()
 
 
-def SampleRandom(rate: float):
+def SampleRandom(rate: builtins.float):
     return sample_random(rate)
 
 
-def SampleRate(rate: float):
+def SampleRate(rate: builtins.float):
     return sample_rate(rate)
 
 
@@ -1216,7 +1218,7 @@ def NotSampler(sampler):
     return not_sampler(sampler)
 
 
-def SampleRateLimited(rate: float, window: float = 1.0):
+def SampleRateLimited(rate: builtins.float, window: builtins.float = 1.0):
     return sample_rate_limited(rate, window)
 
 

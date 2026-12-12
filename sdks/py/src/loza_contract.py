@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-CONTRACT = {
+CONTRACT: dict[str, Any] = {
   "product_version": "0.4.1",
   "spec_version": "v1",
   "api_version": "v1",
@@ -398,11 +398,11 @@ CONTRACT = {
   "manifest": "conformance/manifest.json"
 }
 }
-LOZA_SPEC_VERSION = CONTRACT['spec_version']
-LOZA_INGEST_API_VERSION = CONTRACT['api_version']
-LOZA_EVENT_VERSION = CONTRACT['event_version']
-MAX_EVENT_BYTES = CONTRACT['limits']['max_event_size_bytes']
-MAX_BATCH_BYTES = CONTRACT['limits']['max_batch_size_bytes']
+LOZA_SPEC_VERSION: str = CONTRACT['spec_version']
+LOZA_INGEST_API_VERSION: str = CONTRACT['api_version']
+LOZA_EVENT_VERSION: str = CONTRACT['event_version']
+MAX_EVENT_BYTES: int = CONTRACT['limits']['max_event_size_bytes']
+MAX_BATCH_BYTES: int = CONTRACT['limits']['max_batch_size_bytes']
 ALLOWED_TOP_LEVEL_FIELDS = set(CONTRACT['allowed_top_level_fields'])
 CANONICAL_FIELDS = set(CONTRACT['canonical_fields'])
 ALLOWED_KINDS = set(CONTRACT['enums']['kinds'])

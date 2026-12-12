@@ -299,6 +299,60 @@ class CollectorClient:
                     except json.JSONDecodeError:
                         yield line
 
+    def validate(self, payload: Any) -> dict:
+        return _collector_validate(self, payload)
+
+    def ingest(self, encoded_events: Any) -> Any:
+        return _collector_ingest(self, encoded_events)
+
+    def query(self, **params: Any) -> dict:
+        return _collector_query(self, **params)
+
+    def tail(self, **params: Any) -> dict:
+        return _collector_tail(self, **params)
+
+    def delete(self, **params: Any) -> dict:
+        return _collector_delete(self, **params)
+
+    def replay(self, **params: Any) -> dict:
+        return _collector_replay(self, **params)
+
+    def dlq_list(self, **params: Any) -> dict:
+        return _collector_dlq_list(self, **params)
+
+    def dlq_read(self, dlq_id: Any) -> dict:
+        return _collector_dlq_read(self, dlq_id)
+
+    def dlq_replay(self, dlq_id: Any) -> dict:
+        return _collector_dlq_replay(self, dlq_id)
+
+    def keys_create(self, **params: Any) -> dict:
+        return _collector_keys_create(self, **params)
+
+    def keys_revoke(self, key_id: Any) -> dict:
+        return _collector_keys_revoke(self, key_id)
+
+    def keys_rotate(self, key_id: Any) -> dict:
+        return _collector_keys_rotate(self, key_id)
+
+    def sinks_list(self) -> dict:
+        return _collector_sinks_list(self)
+
+    def sinks_test(self, name: Any) -> dict:
+        return _collector_sinks_test(self, name)
+
+    def policy_validate(self, policy: Any) -> dict:
+        return _collector_policy_validate(self, policy)
+
+    def schema_check(self, event: Any) -> dict:
+        return _collector_schema_check(self, event)
+
+    def schema_publish(self, schema: Any) -> dict:
+        return _collector_schema_publish(self, schema)
+
+    def retention_apply(self, policy: Any = None) -> dict:
+        return _collector_retention_apply(self, policy=policy)
+
 
 def _validate_collector_endpoint(endpoint: str) -> None:
     try:
@@ -425,7 +479,7 @@ def _is_non_public_address(raw: str) -> bool:
 
 
 def _resolve_collector_addresses(host: str, port: int) -> list[str]:
-    return list({info[4][0] for info in socket.getaddrinfo(host, port)})
+    return list({str(info[4][0]) for info in socket.getaddrinfo(host, port)})
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -436,9 +490,10 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         self._pinned_ip = pinned_ip
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
-        if self._tunnel_host:
-            self._tunnel()
+        source_address = getattr(self, "source_address", None)
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, source_address)
+        if getattr(self, "_tunnel_host", None):
+            getattr(self, "_tunnel")()
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -449,17 +504,19 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._pinned_ip = pinned_ip
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
-        if self._tunnel_host:
-            self._tunnel()
-        server_hostname = self.host
+        source_address = getattr(self, "source_address", None)
+        self.sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, source_address)
+        if getattr(self, "_tunnel_host", None):
+            getattr(self, "_tunnel")()
+        server_hostname: str | None = self.host
         try:
             ip_address((server_hostname or "").strip("[]"))
         except ValueError:
             pass
         else:
             server_hostname = None
-        self.sock = self._context.wrap_socket(self.sock, server_hostname=server_hostname)
+        context = getattr(self, "_context")
+        self.sock = context.wrap_socket(self.sock, server_hostname=server_hostname)
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
@@ -493,7 +550,7 @@ def _pinned_urlopen(request: Request, pinned_ip: str, timeout: float, endpoint: 
         if urlparse(request.full_url).scheme == "https"
         else _PinnedHTTPHandler(pinned_ip)
     )
-    handlers = [handler]
+    handlers: list[urllib.request.BaseHandler] = [handler]
     if endpoint:
         handlers.append(_SameOriginRedirectHandler(endpoint))
     opener = urllib.request.build_opener(*handlers)
@@ -672,23 +729,3 @@ def _collector_schema_publish(self, schema):
 
 def _collector_retention_apply(self, policy=None):
     return _collector_request(self, "POST", "/retention/apply", body=policy or {})
-
-
-CollectorClient.validate = _collector_validate
-CollectorClient.ingest = _collector_ingest
-CollectorClient.query = _collector_query
-CollectorClient.tail = _collector_tail
-CollectorClient.delete = _collector_delete
-CollectorClient.replay = _collector_replay
-CollectorClient.dlq_list = _collector_dlq_list
-CollectorClient.dlq_read = _collector_dlq_read
-CollectorClient.dlq_replay = _collector_dlq_replay
-CollectorClient.keys_create = _collector_keys_create
-CollectorClient.keys_revoke = _collector_keys_revoke
-CollectorClient.keys_rotate = _collector_keys_rotate
-CollectorClient.sinks_list = _collector_sinks_list
-CollectorClient.sinks_test = _collector_sinks_test
-CollectorClient.policy_validate = _collector_policy_validate
-CollectorClient.schema_check = _collector_schema_check
-CollectorClient.schema_publish = _collector_schema_publish
-CollectorClient.retention_apply = _collector_retention_apply

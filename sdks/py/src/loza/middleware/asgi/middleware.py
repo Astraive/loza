@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any, Awaitable, Callable
 
-from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
 from .response import ResponseCapture
 
 
@@ -17,7 +17,7 @@ class Middleware:
         self.service = service
         self.route_resolver = route_resolver
 
-    def _event_context(self, scope: dict[str, Any], route: str) -> object:
+    def _event_context(self, scope: dict[str, Any], route: str) -> EventContext:
         return StartHTTPEvent(
             None,
             Params(
@@ -30,7 +30,7 @@ class Middleware:
             ),
         )
 
-    def wrap_scope(self, scope: dict[str, Any]) -> object:
+    def wrap_scope(self, scope: dict[str, Any]) -> EventContext:
         route = self.route_resolver(scope) if self.route_resolver else scope.get("path", "")
         return self._event_context(scope, route)
 
@@ -48,7 +48,7 @@ class Middleware:
 
         capture = ResponseCapture()
         started = time.perf_counter()
-        ctx: object | None = None
+        ctx: EventContext | None = None
 
         async def capture_send(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
