@@ -242,21 +242,6 @@ func runCollector(cfg collectorConfig) error {
 	state.spoolHealthy.Store(true)
 	state.diskHealthy.Store(true)
 
-	if err := state.initReliability(); err != nil {
-		return err
-	}
-	defer state.closeReliability()
-	if state.cortexBridge, err = newCortexBridgeClient(cfg, &state.metrics); err != nil {
-		return fmt.Errorf("failed to initialize cortex bridge: %w", err)
-	}
-	defer func() {
-		if state.cortexBridge != nil {
-			_ = state.cortexBridge.Close()
-		}
-	}()
-
-	state.initRetention()
-
 	state.processor, err = processing.New(processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
 		RetryEnabled:            cfg.retryEnabled,
@@ -302,6 +287,21 @@ func runCollector(cfg collectorConfig) error {
 	if err != nil {
 		return err
 	}
+	defer state.closeReliability()
+
+	if err := state.initReliability(); err != nil {
+		return err
+	}
+	if state.cortexBridge, err = newCortexBridgeClient(cfg, &state.metrics); err != nil {
+		return fmt.Errorf("failed to initialize cortex bridge: %w", err)
+	}
+	defer func() {
+		if state.cortexBridge != nil {
+			_ = state.cortexBridge.Close()
+		}
+	}()
+
+	state.initRetention()
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)
