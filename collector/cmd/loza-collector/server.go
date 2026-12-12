@@ -881,6 +881,39 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 		return err
 	}
 
+	// Idempotent migration: backfill NULL collector/environment ownership on
+	// existing rows when legacy default-collector routes are active.
+	if err := backfillLegacyOwnershipContext(ctx, db, cfg); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func backfillLegacyOwnershipContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {
+	defaultCollector := strings.TrimSpace(cfg.authDefaultCollector)
+	if defaultCollector == "" {
+		return nil
+	}
+	tableIdent, err := quoteSQLIdent(cfg.duckDBTable)
+	if err != nil {
+		return err
+	}
+	collectorIdent, err := quoteSQLIdent(collectorOwnershipColumn)
+	if err != nil {
+		return err
+	}
+	envIdent, err := quoteSQLIdent(environmentOwnershipColumn)
+	if err != nil {
+		return err
+	}
+	query := fmt.Sprintf(
+		"UPDATE %s SET %s = COALESCE(%s, ?), %s = COALESCE(%s, ?) WHERE %s IS NULL OR %s IS NULL",
+		tableIdent, collectorIdent, collectorIdent, envIdent, envIdent, collectorIdent, envIdent,
+	)
+	if _, err := db.ExecContext(ctx, query, defaultCollector, ""); err != nil {
+		return err
+	}
 	return nil
 }
 

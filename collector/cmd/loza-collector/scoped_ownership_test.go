@@ -174,6 +174,101 @@ func TestEnsureSchemaMigratesOwnershipProjectionColumns(t *testing.T) {
 	}
 }
 
+func TestLegacyIngestStampsAuthorizedOwnershipAndRejectsForgery(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.rateLimitEnabled = false
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:        cfg,
+		ingestSink: sink,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"legacy_accepted","service":"api"}`))
+	req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), "default", ""))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	state.handleIngest(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected legacy event to be accepted, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("expected 1 stored event, got %d", len(sink.events))
+	}
+	var stored map[string]any
+	if err := json.Unmarshal(sink.events[0], &stored); err != nil {
+		t.Fatalf("decode stored event: %v", err)
+	}
+	if stored[collectorOwnershipColumn] != "default" || stored[environmentOwnershipColumn] != "" {
+		t.Fatalf("legacy event ownership = %#v, want default/''", stored)
+	}
+
+	forged := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"forged","collector":"other"}`))
+	forged = forged.WithContext(publichttp.WithAuthorizedCollector(forged.Context(), "default", ""))
+	forged.Header.Set("Content-Type", "application/json")
+	forgedRec := httptest.NewRecorder()
+	state.handleIngest(forgedRec, forged)
+	if forgedRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected forged legacy event to be rejected, got %d: %s", forgedRec.Code, forgedRec.Body.String())
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("forged legacy event was stored; got %d stored events", len(sink.events))
+	}
+}
+
+func TestEnsureSchemaBackfillsNullOwnershipIdempotently(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, collector VARCHAR, environment VARCHAR, raw VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO events VALUES
+		('legacy-null', NULL, NULL, '{}'),
+		('legacy-env-null', 'collector-a', NULL, '{}'),
+		('explicit-owned', 'collector-b', 'staging', '{}')`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	// When legacy default-collector routes are disabled, existing NULL rows are untouched.
+	cfgDisabled := testCollectorConfig()
+	cfgDisabled.authDefaultCollector = ""
+	if err := ensureSchema(db, cfgDisabled); err != nil {
+		t.Fatalf("ensureSchema disabled: %v", err)
+	}
+	var nullCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE collector IS NULL`).Scan(&nullCount); err != nil {
+		t.Fatalf("count null rows: %v", err)
+	}
+	if nullCount != 1 {
+		t.Fatalf("expected 1 NULL row when default collector is disabled, got %d", nullCount)
+	}
+
+	// When legacy default-collector routes are active, backfill runs idempotently.
+	cfgActive := testCollectorConfig()
+	cfgActive.authDefaultCollector = "default"
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ensureSchema(db, cfgActive); err != nil {
+			t.Fatalf("ensureSchema attempt %d: %v", attempt, err)
+		}
+	}
+
+	checkRow := func(eventID, wantCollector, wantEnv string) {
+		t.Helper()
+		var gotCollector, gotEnv string
+		if err := db.QueryRow(`SELECT collector, environment FROM events WHERE event_id = ?`, eventID).Scan(&gotCollector, &gotEnv); err != nil {
+			t.Fatalf("query %s: %v", eventID, err)
+		}
+		if gotCollector != wantCollector || gotEnv != wantEnv {
+			t.Fatalf("%s ownership = (%q, %q), want (%q, %q)", eventID, gotCollector, gotEnv, wantCollector, wantEnv)
+		}
+	}
+	checkRow("legacy-null", "default", "")
+	checkRow("legacy-env-null", "collector-a", "")
+	checkRow("explicit-owned", "collector-b", "staging")
+}
+
 func TestScopedTailAndReplayAreRejected(t *testing.T) {
 	state := &collectorState{cfg: testCollectorConfig()}
 	for _, tc := range []struct {

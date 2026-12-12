@@ -129,6 +129,73 @@ func TestLQLStdioCompilerRejectsConcurrentRequests(t *testing.T) {
 	}
 }
 
+func TestBuildLQLSchemaDocumentFromDefaults(t *testing.T) {
+	defaults := shippedCollectorDefaults(t)
+	cfg := collectorConfig{
+		duckDBTable:       defaults.DuckDB.Table,
+		duckDBRawColumn:   defaults.DuckDB.RawColumn,
+		duckDBStoreRaw:    defaults.DuckDB.StoreRaw,
+		duckDBSchema:      defaults.DuckDB.Schema,
+		duckDBColumnTypes: defaults.DuckDB.ColumnTypes,
+	}
+	doc := buildLQLSchemaDocument(cfg)
+	if doc["schema_version"] != "v1" {
+		t.Fatalf("schema_version = %#v, want v1", doc["schema_version"])
+	}
+	sources := doc["sources"].(map[string]any)
+	events := sources["events"].(map[string]any)
+	if events["physical"] != "events" {
+		t.Fatalf("physical = %#v, want events", events["physical"])
+	}
+	if events["ts_column"] != "timestamp" {
+		t.Fatalf("ts_column = %#v, want timestamp", events["ts_column"])
+	}
+
+	fieldsByName := make(map[string]map[string]any)
+	for _, field := range events["fields"].([]map[string]any) {
+		fieldsByName[field["name"].(string)] = field
+	}
+
+	projectedExpectations := map[string]struct {
+		column    string
+		fieldType string
+	}{
+		"timestamp":         {column: "timestamp", fieldType: "timestamp"},
+		"collector":         {column: "collector", fieldType: "string"},
+		"environment":       {column: "environment", fieldType: "string"},
+		"event":             {column: "event_name", fieldType: "string"},
+		"duration_ms":       {column: "duration_ms", fieldType: "float"},
+		"status_code":       {column: "status_code", fieldType: "int"},
+		"http.status_code":  {column: "http_status", fieldType: "int"},
+		"deployment.region": {column: "region", fieldType: "string"},
+		"http.host":         {column: "host", fieldType: "string"},
+	}
+	for name, want := range projectedExpectations {
+		field, ok := fieldsByName[name]
+		if !ok {
+			t.Fatalf("missing projected field %q", name)
+		}
+		physical := field["physical"].(map[string]any)
+		if physical["storage"] != "projection" || physical["column"] != want.column {
+			t.Fatalf("field %q physical = %#v, want projection/%s", name, physical, want.column)
+		}
+		if field["field_type"] != want.fieldType {
+			t.Fatalf("field %q type = %#v, want %s", name, field["field_type"], want.fieldType)
+		}
+	}
+
+	for _, rawField := range []string{"error.type", "error.stack", "route", "message"} {
+		field, ok := fieldsByName[rawField]
+		if !ok {
+			t.Fatalf("missing raw field %q", rawField)
+		}
+		physical := field["physical"].(map[string]any)
+		if physical["storage"] != "raw" || physical["column"] != "raw" {
+			t.Fatalf("field %q physical = %#v, want raw/raw", rawField, physical)
+		}
+	}
+}
+
 // TestNoDeadEscapeLQLStringHelper guards issue #481 (MASS-0109): escapeLQLString
 // was declared in lql_adapter.go but never referenced anywhere in the collector
 // tree. Assert the unused helper stays removed so it cannot silently reappear.

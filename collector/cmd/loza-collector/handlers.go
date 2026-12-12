@@ -46,15 +46,19 @@ func isCanonicalCollectorRoute(r *http.Request) bool {
 	return r.PathValue("collector") != ""
 }
 
-func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
-	if !isCanonicalCollectorRoute(r) {
-		return publichttp.AuthorizedCollector{}, false
-	}
+func authorizedCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
 	scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context())
 	if !ok || strings.TrimSpace(scope.Name) == "" {
 		return publichttp.AuthorizedCollector{}, false
 	}
 	return scope, true
+}
+
+func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
+	if !isCanonicalCollectorRoute(r) {
+		return publichttp.AuthorizedCollector{}, false
+	}
+	return authorizedCollectorScope(r)
 }
 
 func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bool {
@@ -112,7 +116,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// Auth is handled by middleware (auth.Middleware + auth.RequirePermission).
 	// When auth is disabled, middleware is not applied and requests pass through.
 
-	scope, scoped := canonicalCollectorScope(r)
+	scope, scoped := authorizedCollectorScope(r)
 	if isCanonicalCollectorRoute(r) && !scoped {
 		s.metrics.eventsRejected.Add(1)
 		writeJSON(w, http.StatusForbidden, ingestRejectResponse(requestID, "collector_scope_missing", "authorized collector scope is required", false))

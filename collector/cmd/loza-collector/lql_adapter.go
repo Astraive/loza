@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ type lqlStdioCompiler struct {
 	language         string
 	timeout          time.Duration
 	startupTimeout   time.Duration
+	schemaDoc        map[string]any
 	sem              chan struct{}
 	nextID           int64
 	restartFailures  uint
@@ -63,7 +66,9 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 	compiler := &lqlStdioCompiler{
 		binary: cfg.lqlBinary, protocol: cfg.lqlExpectedProtocol,
 		compiler: cfg.lqlExpectedCompiler, language: cfg.lqlExpectedLanguage,
-		timeout: compileTimeout, startupTimeout: startup, sem: make(chan struct{}, maxConcurrent),
+		timeout: compileTimeout, startupTimeout: startup,
+		schemaDoc: buildLQLSchemaDocument(cfg),
+		sem:       make(chan struct{}, maxConcurrent),
 	}
 	if compiler.protocol == 0 {
 		compiler.protocol = 1
@@ -158,7 +163,7 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     nil,
+		"schema":     c.schemaDoc,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
@@ -202,9 +207,22 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
 	for _, parameter := range body.Plan.Parameters {
-		args = append(args, parameter.Value)
+		args = append(args, coerceLQLBoundValue(parameter.LogicalType, parameter.Value))
 	}
 	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+}
+
+func coerceLQLBoundValue(logicalType string, value any) any {
+	if value == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(logicalType)) {
+	case "int", "integer", "duration":
+		if num, ok := value.(float64); ok && num == math.Trunc(num) {
+			return int64(num)
+		}
+	}
+	return value
 }
 
 func (c *lqlStdioCompiler) Close(context.Context) error {
@@ -380,5 +398,227 @@ func (c *lqlStdioCompiler) requestLocked(ctx context.Context, method string, par
 		return lqlRPCResponse{}, errors.New("lql stdio reader stopped")
 	case res := <-resultCh:
 		return res.response, res.err
+	}
+}
+
+type lqlCanonicalField struct {
+	name       string
+	fieldType  string
+	nullable   bool
+	structured bool
+}
+
+var canonicalLozaEventFields = []lqlCanonicalField{
+	{name: "attrs", fieldType: "object", nullable: true, structured: true},
+	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true},
+	{name: "collector", fieldType: "string", nullable: true},
+	{name: "delivery_attempts", fieldType: "int", nullable: true},
+	{name: "deployment", fieldType: "object", nullable: true, structured: true},
+	{name: "deployment.environment", fieldType: "string", nullable: true},
+	{name: "deployment.region", fieldType: "string", nullable: true},
+	{name: "duration_ms", fieldType: "float", nullable: true},
+	{name: "environment", fieldType: "string", nullable: true},
+	{name: "error", fieldType: "object", nullable: true, structured: true},
+	{name: "error.cause", fieldType: "string", nullable: true},
+	{name: "error.code", fieldType: "string", nullable: true},
+	{name: "error.message", fieldType: "string", nullable: true},
+	{name: "error.retriable", fieldType: "bool", nullable: true},
+	{name: "error.stack", fieldType: "string", nullable: true},
+	{name: "error.type", fieldType: "string", nullable: true},
+	{name: "errors", fieldType: "array<dynamic>", nullable: true},
+	{name: "event", fieldType: "string", nullable: false},
+	{name: "event_id", fieldType: "string", nullable: false},
+	{name: "event_state", fieldType: "string", nullable: true},
+	{name: "event_version", fieldType: "string", nullable: false},
+	{name: "finished_at", fieldType: "string", nullable: true},
+	{name: "groups", fieldType: "array<dynamic>", nullable: true},
+	{name: "http", fieldType: "object", nullable: true, structured: true},
+	{name: "http.client_ip", fieldType: "string", nullable: true},
+	{name: "http.host", fieldType: "string", nullable: true},
+	{name: "http.method", fieldType: "string", nullable: true},
+	{name: "http.path", fieldType: "string", nullable: true},
+	{name: "http.route", fieldType: "string", nullable: true},
+	{name: "http.status_code", fieldType: "int", nullable: true},
+	{name: "http.url", fieldType: "string", nullable: true},
+	{name: "http.user_agent", fieldType: "string", nullable: true},
+	{name: "incident_id", fieldType: "string", nullable: true},
+	{name: "kind", fieldType: "string", nullable: false},
+	{name: "level", fieldType: "string", nullable: true},
+	{name: "links", fieldType: "array<dynamic>", nullable: true},
+	{name: "message", fieldType: "string", nullable: true},
+	{name: "method", fieldType: "string", nullable: true},
+	{name: "organization", fieldType: "object", nullable: true, structured: true},
+	{name: "organization.id", fieldType: "string", nullable: true},
+	{name: "outcome", fieldType: "string", nullable: true},
+	{name: "partial", fieldType: "bool", nullable: true},
+	{name: "partial_reason", fieldType: "string", nullable: true},
+	{name: "path", fieldType: "string", nullable: true},
+	{name: "pii", fieldType: "object", nullable: true, structured: true},
+	{name: "pii.classification", fieldType: "string", nullable: true},
+	{name: "pii.redacted", fieldType: "bool", nullable: true},
+	{name: "pii.redaction_policy", fieldType: "string", nullable: true},
+	{name: "processes", fieldType: "array<dynamic>", nullable: true},
+	{name: "redaction", fieldType: "object", nullable: true, structured: true},
+	{name: "release", fieldType: "string", nullable: true},
+	{name: "request_id", fieldType: "string", nullable: true},
+	{name: "resource", fieldType: "object", nullable: true, structured: true},
+	{name: "route", fieldType: "string", nullable: true},
+	{name: "sampling", fieldType: "object", nullable: true, structured: true},
+	{name: "schema_version", fieldType: "string", nullable: false},
+	{name: "sdk", fieldType: "object", nullable: true, structured: true},
+	{name: "sdk.language", fieldType: "string", nullable: true},
+	{name: "sdk.name", fieldType: "string", nullable: true},
+	{name: "sdk.version", fieldType: "string", nullable: true},
+	{name: "service", fieldType: "string", nullable: false},
+	{name: "source", fieldType: "object", nullable: true, structured: true},
+	{name: "source.instance_id", fieldType: "string", nullable: true},
+	{name: "source.sdk", fieldType: "dynamic", nullable: true},
+	{name: "span_id", fieldType: "string", nullable: true},
+	{name: "started_at", fieldType: "string", nullable: true},
+	{name: "status_code", fieldType: "int", nullable: true},
+	{name: "tenant", fieldType: "object", nullable: true, structured: true},
+	{name: "tenant.id", fieldType: "string", nullable: true},
+	{name: "timers", fieldType: "array<dynamic>", nullable: true},
+	{name: "timestamp", fieldType: "timestamp", nullable: false},
+	{name: "trace_flags", fieldType: "string", nullable: true},
+	{name: "trace_id", fieldType: "string", nullable: true},
+	{name: "user", fieldType: "object", nullable: true, structured: true},
+	{name: "user.email", fieldType: "string", nullable: true},
+	{name: "user.id", fieldType: "string", nullable: true},
+	{name: "user.plan", fieldType: "string", nullable: true},
+	{name: "version", fieldType: "string", nullable: true},
+	{name: "workspace", fieldType: "object", nullable: true, structured: true},
+	{name: "workspace.id", fieldType: "string", nullable: true},
+}
+
+func lqlFieldTypeFromSQL(sqlType, fallback string) string {
+	upper := strings.ToUpper(strings.TrimSpace(sqlType))
+	switch {
+	case strings.Contains(upper, "TIMESTAMP") || strings.Contains(upper, "DATETIME"):
+		return "timestamp"
+	case strings.Contains(upper, "INT"):
+		return "int"
+	case strings.Contains(upper, "DOUBLE") || strings.Contains(upper, "FLOAT") || strings.Contains(upper, "REAL"):
+		return "float"
+	case strings.Contains(upper, "DECIMAL") || strings.Contains(upper, "NUMERIC"):
+		return "decimal"
+	case strings.Contains(upper, "BOOL"):
+		return "bool"
+	case upper != "":
+		return "string"
+	case fallback != "":
+		return fallback
+	default:
+		return "string"
+	}
+}
+
+// buildLQLSchemaDocument constructs a v1 LQL schema document from the
+// collector's active DuckDB schema configuration, mapping projected columns
+// (including timestamp, collector, and environment) to storage "projection"
+// and unprojected canonical fields to storage "raw".
+func buildLQLSchemaDocument(cfg collectorConfig) map[string]any {
+	effective := withOwnershipProjections(cfg)
+	table := strings.TrimSpace(effective.duckDBTable)
+	if table == "" {
+		table = "events"
+	}
+	rawColumn := strings.TrimSpace(effective.duckDBRawColumn)
+	if rawColumn == "" {
+		rawColumn = "raw"
+	}
+	storeRaw := effective.duckDBStoreRaw || strings.TrimSpace(cfg.duckDBRawColumn) != ""
+	bareConfig := len(cfg.duckDBSchema) == 0 && !storeRaw
+
+	fieldMap := make(map[string]map[string]any, len(canonicalLozaEventFields)+len(effective.duckDBSchema))
+	canonicalTypes := make(map[string]string, len(canonicalLozaEventFields))
+	for _, field := range canonicalLozaEventFields {
+		canonicalTypes[field.name] = field.fieldType
+		if storeRaw {
+			fieldMap[field.name] = map[string]any{
+				"name":        field.name,
+				"field_type":  field.fieldType,
+				"nullable":    field.nullable,
+				"sensitivity": "public",
+				"structured":  field.structured,
+				"description": "",
+				"physical": map[string]any{
+					"source":  table,
+					"column":  rawColumn,
+					"storage": "raw",
+				},
+			}
+		} else if bareConfig && !strings.Contains(field.name, ".") {
+			fieldMap[field.name] = map[string]any{
+				"name":        field.name,
+				"field_type":  field.fieldType,
+				"nullable":    field.nullable,
+				"sensitivity": "public",
+				"structured":  field.structured,
+				"description": "",
+				"physical": map[string]any{
+					"source":  table,
+					"column":  field.name,
+					"storage": "projection",
+				},
+			}
+		}
+	}
+
+	projectedCols := make([]string, 0, len(effective.duckDBSchema))
+	for col := range effective.duckDBSchema {
+		projectedCols = append(projectedCols, col)
+	}
+	sort.Strings(projectedCols)
+	for _, physCol := range projectedCols {
+		logicalPath := strings.TrimSpace(effective.duckDBSchema[physCol])
+		physCol = strings.TrimSpace(physCol)
+		if logicalPath == "" || physCol == "" {
+			continue
+		}
+		fieldType := lqlFieldTypeFromSQL(effective.duckDBColumnTypes[logicalPath], canonicalTypes[logicalPath])
+		nullable := true
+		if existing, ok := fieldMap[logicalPath]; ok {
+			if existingNullable, ok := existing["nullable"].(bool); ok {
+				nullable = existingNullable
+			}
+		}
+		fieldMap[logicalPath] = map[string]any{
+			"name":        logicalPath,
+			"field_type":  fieldType,
+			"nullable":    nullable,
+			"sensitivity": "public",
+			"structured":  false,
+			"description": "",
+			"physical": map[string]any{
+				"source":  table,
+				"column":  physCol,
+				"storage": "projection",
+			},
+		}
+	}
+
+	names := make([]string, 0, len(fieldMap))
+	for name := range fieldMap {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	fields := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		fields = append(fields, fieldMap[name])
+	}
+
+	sourceDef := map[string]any{
+		"physical": table,
+		"fields":   fields,
+	}
+	if _, hasTimestamp := fieldMap["timestamp"]; hasTimestamp {
+		sourceDef["ts_column"] = "timestamp"
+	}
+	return map[string]any{
+		"schema_version": "v1",
+		"sources": map[string]any{
+			"events": sourceDef,
+		},
 	}
 }
