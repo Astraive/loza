@@ -36,6 +36,7 @@ type GraphQLServer struct {
 	server            *http.Server
 	authEnabled       bool
 	allowLocalDevKeys bool
+	trustedProxies    []*net.IPNet
 	keyStore          auth.KeyStore
 	keyCache          *auth.MemoryKeyCache
 	serverSecret      []byte
@@ -73,6 +74,12 @@ func (s *GraphQLServer) WithAuth(store auth.KeyStore, cache *auth.MemoryKeyCache
 // WithAllowLocalDevKeys enables lz_local_dev_* key acceptance on this server.
 func (s *GraphQLServer) WithAllowLocalDevKeys(v bool) *GraphQLServer {
 	s.allowLocalDevKeys = v
+	return s
+}
+
+// WithTrustedProxies sets the trusted proxy CIDRs for IP-based ABAC checks.
+func (s *GraphQLServer) WithTrustedProxies(proxies []*net.IPNet) *GraphQLServer {
+	s.trustedProxies = proxies
 	return s
 }
 
@@ -208,8 +215,14 @@ func (s *GraphQLServer) newHandler(schema graphql.Schema) http.Handler {
 
 	var handler http.Handler = mux
 	if s.authEnabled {
-		authMW := auth.Middleware(s.keyStore, s.keyCache, s.serverSecret, auth.WithAllowLocalDevKeys(s.allowLocalDevKeys))
-		handler = authMW(handler)
+		authMW := auth.Middleware(
+			s.keyStore,
+			s.keyCache,
+			s.serverSecret,
+			auth.WithAllowLocalDevKeys(s.allowLocalDevKeys),
+			auth.WithTrustedProxies(s.trustedProxies),
+		)
+		handler = authMW(auth.RequirePermission(mux, auth.PermStatusRead))
 	}
 	return handler
 }
@@ -245,8 +258,14 @@ func (s *GraphQLServer) handler(schema graphql.Schema) http.Handler {
 
 	var handler http.Handler = mux
 	if s.authEnabled {
-		authMW := auth.Middleware(s.keyStore, s.keyCache, s.serverSecret, auth.WithAllowLocalDevKeys(s.allowLocalDevKeys))
-		handler = authMW(handler)
+		authMW := auth.Middleware(
+			s.keyStore,
+			s.keyCache,
+			s.serverSecret,
+			auth.WithAllowLocalDevKeys(s.allowLocalDevKeys),
+			auth.WithTrustedProxies(s.trustedProxies),
+		)
+		handler = authMW(auth.RequirePermission(mux, auth.PermStatusRead))
 	}
 	return handler
 }

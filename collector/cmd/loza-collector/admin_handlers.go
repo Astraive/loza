@@ -219,6 +219,14 @@ func (s *collectorState) handleKeyRotate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "key_not_found", "id": oldKeyID})
 		return
 	}
+	if oldRecord.RevokedAt != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "key_revoked", "id": oldKeyID})
+		return
+	}
+	if oldRecord.ExpiresAt != nil && time.Now().After(*oldRecord.ExpiresAt) {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "key_expired", "id": oldKeyID})
+		return
+	}
 	kind := string(oldRecord.Kind)
 	env := "live"
 	if len(oldRecord.AllowedEnvs) > 0 {
@@ -238,7 +246,11 @@ func (s *collectorState) handleKeyRotate(w http.ResponseWriter, r *http.Request)
 	}
 	// Store the NEW key FIRST, then revoke old (order matters: never leave zero keys)
 	secretHash := auth.HashSecret(newSecret, s.serverSecret)
-	newKey := cloneKeyRecordForRotation(oldRecord, newKeyID, secretHash)
+	newKey := oldRecord.Clone()
+	newKey.ID = newKeyID
+	newKey.KeyID = newKeyID
+	newKey.SecretHash = secretHash
+	newKey.RevokedAt = nil
 	if err := s.keyStore.CreateKey(newKey); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "key_store_error"})
 		return
@@ -295,56 +307,6 @@ func keyBelongsExclusivelyToScope(record *auth.KeyRecord, scope publichttp.Autho
 		}
 	}
 	return true
-}
-
-func cloneKeyRecordForRotation(oldRecord *auth.KeyRecord, newKeyID string, secretHash []byte) *auth.KeyRecord {
-	var expiresAt *time.Time
-	if oldRecord.ExpiresAt != nil {
-		t := *oldRecord.ExpiresAt
-		expiresAt = &t
-	}
-	return &auth.KeyRecord{
-		ID:                   newKeyID,
-		OrgID:                oldRecord.OrgID,
-		ProjectID:            oldRecord.ProjectID,
-		KeyID:                newKeyID,
-		SecretHash:           append([]byte(nil), secretHash...),
-		Kind:                 oldRecord.Kind,
-		Mode:                 oldRecord.Mode,
-		Roles:                append([]auth.Role(nil), oldRecord.Roles...),
-		CollectorGrants:      cloneKeyCollectorGrants(oldRecord.CollectorGrants),
-		AllowedEnvs:          append([]string(nil), oldRecord.AllowedEnvs...),
-		AllowedServices:      append([]string(nil), oldRecord.AllowedServices...),
-		AllowedOrigins:       append([]string(nil), oldRecord.AllowedOrigins...),
-		AllowedIPs:           append([]string(nil), oldRecord.AllowedIPs...),
-		MaxPayloadBytes:      oldRecord.MaxPayloadBytes,
-		MaxRequestsPerMinute: oldRecord.MaxRequestsPerMinute,
-		MaxEventsPerMinute:   oldRecord.MaxEventsPerMinute,
-		SamplingRate:         oldRecord.SamplingRate,
-		AllowPII:             oldRecord.AllowPII,
-		AllowAttachments:     oldRecord.AllowAttachments,
-		RevokedAt:            nil,
-		ExpiresAt:            expiresAt,
-	}
-}
-
-func cloneKeyCollectorGrants(grants []auth.CollectorGrant) []auth.CollectorGrant {
-	if grants == nil {
-		return nil
-	}
-	cloned := make([]auth.CollectorGrant, len(grants))
-	for i, grant := range grants {
-		permissions := make(map[auth.Permission]bool, len(grant.Permissions))
-		for permission, allowed := range grant.Permissions {
-			permissions[permission] = allowed
-		}
-		cloned[i] = auth.CollectorGrant{
-			Collector:    grant.Collector,
-			Environments: append([]string(nil), grant.Environments...),
-			Permissions:  permissions,
-		}
-	}
-	return cloned
 }
 
 func decodeJSONMap(w http.ResponseWriter, r *http.Request, code string) (map[string]any, bool) {

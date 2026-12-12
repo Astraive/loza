@@ -217,7 +217,7 @@ func runCollector(cfg collectorConfig) error {
 		fallbackSink:        fallbackSink,
 		rateLimiter:         rateLimiter,
 		rng:                 rand.New(rand.NewSource(time.Now().UnixNano())),
-		dedupeSeenAt:        make(map[string]time.Time),
+		dedupeCache:         processing.NewDedupeCache(processing.DefaultMaxDedupeEntries),
 		dedupeStore:         dedupeStore,
 		queryDB:             db,
 		queryConnection:     queryConnection,
@@ -305,7 +305,8 @@ func runCollector(cfg collectorConfig) error {
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)
-	muxWithSecurity := withSecurityHeaders(muxWithCompression)
+	muxWithCORS := withCORS(cfg.serverConfig.HTTP, muxWithCompression)
+	muxWithSecurity := withSecurityHeaders(muxWithCORS)
 
 	server := &http.Server{
 		Addr:              cfg.addr,
@@ -337,6 +338,7 @@ func runCollector(cfg collectorConfig) error {
 		if cfg.authEnabled {
 			graphqlSrv.WithAuth(state.keyStore, state.keyCache, state.serverSecret)
 			graphqlSrv.WithAllowLocalDevKeys(cfg.authAllowLocalDevKeys)
+			graphqlSrv.WithTrustedProxies(trustedCIDRs)
 		}
 		auxServers = append(auxServers, graphqlSrv)
 	}
@@ -598,11 +600,9 @@ func buildMux(state *collectorState) *http.ServeMux {
 						http.Error(w, "Forbidden", http.StatusForbidden)
 						return
 					}
-				} else if ac != nil && len(ac.CollectorGrants) > 0 {
-					if !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
-						http.Error(w, "Forbidden", http.StatusForbidden)
-						return
-					}
+				} else if ac != nil && len(ac.CollectorGrants) > 0 && !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
 				}
 			}
 			ctx := publichttp.WithAuthorizedCollector(r.Context(), collector, environment)

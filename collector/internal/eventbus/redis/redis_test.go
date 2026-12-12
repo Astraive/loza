@@ -554,3 +554,78 @@ func TestRedisClaimRenewalFailureCancelsHandlerAndLeavesMessagePending(t *testin
 	}
 	releaseSecond <- struct{}{}
 }
+
+func TestRedisClosingGuardsPublishAndFailMessage(t *testing.T) {
+	const (
+		stream = "loza.test.closing-guard"
+		group  = "loza-test-closing-guard-group"
+		dlq    = "loza.test.closing-guard.dlq"
+	)
+	bus, cancel := newTestBus(t, stream, group, dlq)
+	defer cancel()
+	defer bus.Close(context.Background())
+
+	ctx, timeout := context.WithTimeout(context.Background(), 5*time.Second)
+	defer timeout()
+
+	env := eventbus.Envelope{
+		ID:        "closing-guard-1",
+		Event:     "test.closing",
+		Timestamp: time.Now().UTC(),
+		Body:      []byte(`{"x":1}`),
+	}
+	if err := bus.Publish(ctx, stream, []eventbus.Envelope{env}); err != nil {
+		t.Fatalf("publish initial message: %v", err)
+	}
+
+	streams, err := bus.client.XReadGroup(ctx, &goredis.XReadGroupArgs{
+		Group:    group,
+		Consumer: "consumer-1",
+		Streams:  []string{stream, ">"},
+		Count:    1,
+	}).Result()
+	if err != nil {
+		t.Fatalf("read initial message: %v", err)
+	}
+	if len(streams) != 1 || len(streams[0].Messages) != 1 {
+		t.Fatalf("expected 1 message from XReadGroup, got %#v", streams)
+	}
+	streamID := streams[0].Messages[0].ID
+
+	// Simulate an in-flight Close where closing is set before closed.
+	bus.closing.Store(true)
+
+	if err := bus.publish(ctx, stream, []eventbus.Envelope{env}); !errors.Is(err, eventbus.ErrBusClosed) {
+		t.Fatalf("publish while closing = %v, want %v", err, eventbus.ErrBusClosed)
+	}
+	if err := bus.failMessage(ctx, stream, group, streamID, env, errors.New("handler interrupted")); !errors.Is(err, eventbus.ErrBusClosed) {
+		t.Fatalf("failMessage (requeue) while closing = %v, want %v", err, eventbus.ErrBusClosed)
+	}
+	dlqEnv := env
+	dlqEnv.Attempts = maxRedisDeliveryAttempts
+	if err := bus.failMessage(ctx, stream, group, streamID, dlqEnv, errors.New("handler interrupted")); !errors.Is(err, eventbus.ErrBusClosed) {
+		t.Fatalf("failMessage (DLQ) while closing = %v, want %v", err, eventbus.ErrBusClosed)
+	}
+
+	streamLen, err := bus.client.XLen(ctx, stream).Result()
+	if err != nil {
+		t.Fatalf("stream length: %v", err)
+	}
+	if streamLen != 1 {
+		t.Fatalf("stream length = %d, want 1 (no XAdd while closing)", streamLen)
+	}
+	dlqLen, err := bus.client.XLen(ctx, dlq).Result()
+	if err != nil {
+		t.Fatalf("dlq length: %v", err)
+	}
+	if dlqLen != 0 {
+		t.Fatalf("dlq length = %d, want 0 (no DLQ XAdd while closing)", dlqLen)
+	}
+	pending, err := bus.client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("xpending: %v", err)
+	}
+	if pending.Count != 1 {
+		t.Fatalf("pending count = %d, want 1 (no XAck while closing)", pending.Count)
+	}
+}
