@@ -2,10 +2,12 @@ package kafka
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -280,5 +282,857 @@ func TestIsTopicAlreadyExists(t *testing.T) {
 				t.Errorf("isTopicAlreadyExists(%v) = %v, want %v", tt.err, got, tt.want)
 			}
 		})
+	}
+}
+
+type fakeKafkaConsumer struct {
+	mu           sync.Mutex
+	onAssigned   func()
+	polls        []kgo.Fetches
+	pollIdx      int
+	pollDone     chan struct{}
+	commitErr    func(rec *kgo.Record) error
+	committed    []*kgo.Record
+	setOffsets   []map[string]map[int32]kgo.EpochOffset
+	closed       atomic.Bool
+	closeCount   atomic.Int32
+	onSetOffsets func()
+}
+
+func (f *fakeKafkaConsumer) PollFetches(ctx context.Context) kgo.Fetches {
+	f.mu.Lock()
+	if f.onAssigned != nil {
+		f.onAssigned()
+	}
+	if f.pollIdx < len(f.polls) {
+		fetches := f.polls[f.pollIdx]
+		f.pollIdx++
+		f.mu.Unlock()
+		return fetches
+	}
+	done := f.pollDone
+	f.mu.Unlock()
+
+	if done != nil {
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+	}
+	<-ctx.Done()
+	return kgo.NewErrFetch(ctx.Err())
+}
+
+func (f *fakeKafkaConsumer) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, r := range rs {
+		if f.commitErr != nil {
+			if err := f.commitErr(r); err != nil {
+				return err
+			}
+		}
+		f.committed = append(f.committed, r)
+	}
+	return nil
+}
+
+func (f *fakeKafkaConsumer) SetOffsets(setOffsets map[string]map[int32]kgo.EpochOffset) {
+	f.mu.Lock()
+	copied := make(map[string]map[int32]kgo.EpochOffset, len(setOffsets))
+	for topic, parts := range setOffsets {
+		copied[topic] = make(map[int32]kgo.EpochOffset, len(parts))
+		for part, eo := range parts {
+			copied[topic][part] = eo
+		}
+	}
+	f.setOffsets = append(f.setOffsets, copied)
+	cb := f.onSetOffsets
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func (f *fakeKafkaConsumer) Close() {
+	f.closed.Store(true)
+	f.closeCount.Add(1)
+}
+
+func (f *fakeKafkaConsumer) committedOffsets() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]int64, len(f.committed))
+	for i, r := range f.committed {
+		out[i] = r.Offset
+	}
+	return out
+}
+
+func (f *fakeKafkaConsumer) recordedSetOffsets() []map[string]map[int32]kgo.EpochOffset {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]map[string]map[int32]kgo.EpochOffset, len(f.setOffsets))
+	copy(out, f.setOffsets)
+	return out
+}
+
+func makeEnvelopeRecord(t *testing.T, topic string, partition int32, offset int64, id string) *kgo.Record {
+	t.Helper()
+	data, err := json.Marshal(eventbus.Envelope{
+		ID:        id,
+		Event:     "test.event",
+		Timestamp: time.Now().UTC(),
+		Body:      []byte(`{"ok":true}`),
+	})
+	if err != nil {
+		t.Fatalf("marshal envelope: %v", err)
+	}
+	return &kgo.Record{
+		Topic:     topic,
+		Partition: partition,
+		Offset:    offset,
+		Key:       []byte(id),
+		Value:     data,
+	}
+}
+
+func makeFetches(topic string, partitions ...kgo.FetchPartition) kgo.Fetches {
+	return kgo.Fetches{
+		{
+			Topics: []kgo.FetchTopic{
+				{
+					Topic:      topic,
+					Partitions: partitions,
+				},
+			},
+		},
+	}
+}
+
+func TestConsumeHaltsAndRewindsOnUnmarshalFailureWithFailingDLQ(t *testing.T) {
+	const topic = "loza.events.raw"
+	rec1 := &kgo.Record{
+		Topic:     topic,
+		Partition: 0,
+		Offset:    10,
+		Key:       []byte("bad-1"),
+		Value:     []byte("{not-json"),
+	}
+	rec2 := makeEnvelopeRecord(t, topic, 0, 11, "good-2")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(topic, kgo.FetchPartition{
+				Partition: 0,
+				Records:   []*kgo.Record{rec1, rec2},
+			}),
+		},
+		pollDone: pollDone,
+	}
+
+	var sleepMu sync.Mutex
+	var sleeps []time.Duration
+	var dlqCalls atomic.Int32
+	var handlerCalls atomic.Int32
+
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, _ string, _ []eventbus.Envelope) error {
+			dlqCalls.Add(1)
+			return errors.New("dlq unavailable")
+		},
+		sleepFn: func(_ context.Context, d time.Duration) bool {
+			sleepMu.Lock()
+			sleeps = append(sleeps, d)
+			sleepMu.Unlock()
+			return true
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	err := bus.Subscribe(ctx, topic, "g1", func(_ context.Context, _ eventbus.Message) error {
+		handlerCalls.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if got := dlqCalls.Load(); got != 1 {
+		t.Fatalf("dlqCalls = %d, want 1", got)
+	}
+	if got := handlerCalls.Load(); got != 0 {
+		t.Fatalf("handlerCalls = %d, want 0 (record 2 must not be processed)", got)
+	}
+	if got := fc.committedOffsets(); len(got) != 0 {
+		t.Fatalf("committed offsets = %v, want none", got)
+	}
+	rewinds := fc.recordedSetOffsets()
+	if len(rewinds) != 1 {
+		t.Fatalf("SetOffsets calls = %d, want 1", len(rewinds))
+	}
+	wantEO := kgo.NewOffset().At(10).EpochOffset()
+	if gotEO := rewinds[0][topic][0]; gotEO != wantEO {
+		t.Fatalf("rewind offset = %+v, want %+v", gotEO, wantEO)
+	}
+	sleepMu.Lock()
+	defer sleepMu.Unlock()
+	if len(sleeps) != 1 || sleeps[0] != consumeErrorInitialBackoff {
+		t.Fatalf("sleeps = %v, want [%v]", sleeps, consumeErrorInitialBackoff)
+	}
+}
+
+func TestConsumeRoutesUnmarshalFailureToDLQAndContinues(t *testing.T) {
+	const topic = "loza.events.raw"
+	rec1 := &kgo.Record{
+		Topic:     topic,
+		Partition: 0,
+		Offset:    10,
+		Key:       []byte("bad-1"),
+		Value:     []byte("{not-json"),
+	}
+	rec2 := makeEnvelopeRecord(t, topic, 0, 11, "good-2")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(topic, kgo.FetchPartition{
+				Partition: 0,
+				Records:   []*kgo.Record{rec1, rec2},
+			}),
+		},
+		pollDone: pollDone,
+	}
+
+	var dlqMu sync.Mutex
+	var dlqEnvs []eventbus.Envelope
+	var handled []string
+
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, produceTopic string, events []eventbus.Envelope) error {
+			if produceTopic != "loza.events.dlq" {
+				t.Errorf("dlq topic = %q, want loza.events.dlq", produceTopic)
+			}
+			dlqMu.Lock()
+			dlqEnvs = append(dlqEnvs, events...)
+			dlqMu.Unlock()
+			return nil
+		},
+		sleepFn: func(_ context.Context, _ time.Duration) bool { return true },
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(_ context.Context, msg eventbus.Message) error {
+		handled = append(handled, msg.ID())
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	dlqMu.Lock()
+	if len(dlqEnvs) != 1 || string(dlqEnvs[0].Body) != "{not-json" {
+		dlqMu.Unlock()
+		t.Fatalf("dlqEnvs = %+v, want 1 raw poison-pill envelope", dlqEnvs)
+	}
+	dlqMu.Unlock()
+
+	if len(handled) != 1 || handled[0] != "good-2" {
+		t.Fatalf("handled = %v, want [good-2]", handled)
+	}
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{10, 11}) {
+		t.Fatalf("committed offsets = %v, want [10 11]", got)
+	}
+	if got := fc.recordedSetOffsets(); len(got) != 0 {
+		t.Fatalf("SetOffsets calls = %d, want 0", len(got))
+	}
+}
+
+func TestConsumeHaltsAndRewindsOnHandlerErrorWithFailingDLQ(t *testing.T) {
+	const topic = "loza.events.raw"
+	p0Rec1 := makeEnvelopeRecord(t, topic, 0, 20, "p0-1")
+	p0Rec2 := makeEnvelopeRecord(t, topic, 0, 21, "p0-2")
+	p1Rec1 := makeEnvelopeRecord(t, topic, 1, 5, "p1-1")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(
+				topic,
+				kgo.FetchPartition{Partition: 0, Records: []*kgo.Record{p0Rec1, p0Rec2}},
+				kgo.FetchPartition{Partition: 1, Records: []*kgo.Record{p1Rec1}},
+			),
+		},
+		pollDone: pollDone,
+	}
+
+	var mu sync.Mutex
+	var handled []string
+
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, _ string, _ []eventbus.Envelope) error {
+			return errors.New("dlq down")
+		},
+		sleepFn: func(_ context.Context, _ time.Duration) bool { return true },
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(_ context.Context, msg eventbus.Message) error {
+		mu.Lock()
+		handled = append(handled, msg.ID())
+		mu.Unlock()
+		if msg.ID() == "p0-1" {
+			return errors.New("handler boom")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	mu.Lock()
+	if !reflect.DeepEqual(handled, []string{"p0-1", "p1-1"}) {
+		mu.Unlock()
+		t.Fatalf("handled = %v, want [p0-1 p1-1] (p0-2 must be skipped)", handled)
+	}
+	mu.Unlock()
+
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{5}) {
+		t.Fatalf("committed offsets = %v, want [5] (only partition 1)", got)
+	}
+	rewinds := fc.recordedSetOffsets()
+	if len(rewinds) != 1 {
+		t.Fatalf("SetOffsets calls = %d, want 1", len(rewinds))
+	}
+	wantEO := kgo.NewOffset().At(20).EpochOffset()
+	if gotEO := rewinds[0][topic][0]; gotEO != wantEO {
+		t.Fatalf("partition 0 rewind = %+v, want %+v", gotEO, wantEO)
+	}
+	if _, ok := rewinds[0][topic][1]; ok {
+		t.Fatalf("partition 1 should not be rewound: %+v", rewinds[0][topic])
+	}
+}
+
+func TestConsumeHaltsAndRewindsOnNackWithFailingDLQ(t *testing.T) {
+	const topic = "loza.events.raw"
+	rec1 := makeEnvelopeRecord(t, topic, 0, 30, "nack-1")
+	rec2 := makeEnvelopeRecord(t, topic, 0, 31, "next-2")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(topic, kgo.FetchPartition{
+				Partition: 0,
+				Records:   []*kgo.Record{rec1, rec2},
+			}),
+		},
+		pollDone: pollDone,
+	}
+
+	var dlqReasons []string
+	var handled []string
+
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, _ string, events []eventbus.Envelope) error {
+			for _, e := range events {
+				dlqReasons = append(dlqReasons, e.Headers["dlq_reason"])
+			}
+			return errors.New("dlq unavailable")
+		},
+		sleepFn: func(_ context.Context, _ time.Duration) bool { return true },
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(ctx context.Context, msg eventbus.Message) error {
+		handled = append(handled, msg.ID())
+		if err := msg.Nack(ctx, errors.New("poison event")); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if !reflect.DeepEqual(handled, []string{"nack-1"}) {
+		t.Fatalf("handled = %v, want [nack-1]", handled)
+	}
+	if !reflect.DeepEqual(dlqReasons, []string{"poison event"}) {
+		t.Fatalf("dlqReasons = %v, want [poison event]", dlqReasons)
+	}
+	if got := fc.committedOffsets(); len(got) != 0 {
+		t.Fatalf("committed offsets = %v, want none", got)
+	}
+	rewinds := fc.recordedSetOffsets()
+	if len(rewinds) != 1 || rewinds[0][topic][0] != kgo.NewOffset().At(30).EpochOffset() {
+		t.Fatalf("rewinds = %+v, want single rewind to offset 30", rewinds)
+	}
+}
+
+func TestConsumeNackRoutesToDLQAndCommitsOnSuccess(t *testing.T) {
+	const topic = "loza.events.raw"
+	rec1 := makeEnvelopeRecord(t, topic, 0, 40, "nack-1")
+	rec2 := makeEnvelopeRecord(t, topic, 0, 41, "ok-2")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(topic, kgo.FetchPartition{
+				Partition: 0,
+				Records:   []*kgo.Record{rec1, rec2},
+			}),
+		},
+		pollDone: pollDone,
+	}
+
+	var dlqMu sync.Mutex
+	var dlqEnvs []eventbus.Envelope
+	var handled []string
+
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, _ string, events []eventbus.Envelope) error {
+			dlqMu.Lock()
+			dlqEnvs = append(dlqEnvs, events...)
+			dlqMu.Unlock()
+			return nil
+		},
+		sleepFn: func(_ context.Context, _ time.Duration) bool { return true },
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(ctx context.Context, msg eventbus.Message) error {
+		handled = append(handled, msg.ID())
+		if msg.ID() == "nack-1" {
+			return msg.Nack(ctx, errors.New("schema mismatch"))
+		}
+		return msg.Ack(ctx)
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if !reflect.DeepEqual(handled, []string{"nack-1", "ok-2"}) {
+		t.Fatalf("handled = %v, want [nack-1 ok-2]", handled)
+	}
+	dlqMu.Lock()
+	if len(dlqEnvs) != 1 || dlqEnvs[0].ID != "nack-1" || dlqEnvs[0].Headers["dlq_reason"] != "schema mismatch" {
+		dlqMu.Unlock()
+		t.Fatalf("dlqEnvs = %+v, want nack-1 with schema mismatch", dlqEnvs)
+	}
+	dlqMu.Unlock()
+
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{40, 41}) {
+		t.Fatalf("committed offsets = %v, want [40 41]", got)
+	}
+}
+
+func TestConsumeExplicitAckCommitsOnce(t *testing.T) {
+	const topic = "loza.events.raw"
+	rec1 := makeEnvelopeRecord(t, topic, 0, 50, "ack-1")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(topic, kgo.FetchPartition{
+				Partition: 0,
+				Records:   []*kgo.Record{rec1},
+			}),
+		},
+		pollDone: pollDone,
+	}
+
+	bus := &kafkaBus{
+		cfg: eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(ctx context.Context, msg eventbus.Message) error {
+		if err := msg.Ack(ctx); err != nil {
+			return err
+		}
+		// Calling Ack a second time must be a no-op.
+		return msg.Ack(ctx)
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{50}) {
+		t.Fatalf("committed offsets = %v, want exactly one commit [50]", got)
+	}
+}
+
+func TestConsumeCommitFailureHaltsAndRewinds(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		explicitAck bool
+	}{
+		{name: "explicit_ack_commit_error", explicitAck: true},
+		{name: "auto_commit_error", explicitAck: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const topic = "loza.events.raw"
+			rec1 := makeEnvelopeRecord(t, topic, 0, 60, "m1")
+			rec2 := makeEnvelopeRecord(t, topic, 0, 61, "m2")
+
+			pollDone := make(chan struct{})
+			fc := &fakeKafkaConsumer{
+				polls: []kgo.Fetches{
+					makeFetches(topic, kgo.FetchPartition{
+						Partition: 0,
+						Records:   []*kgo.Record{rec1, rec2},
+					}),
+				},
+				pollDone: pollDone,
+				commitErr: func(rec *kgo.Record) error {
+					if rec.Offset == 60 {
+						return errors.New("broker commit failed")
+					}
+					return nil
+				},
+			}
+
+			var dlqCalls atomic.Int32
+			var handled []string
+			var sleeps []time.Duration
+
+			bus := &kafkaBus{
+				cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+				dlqCfg: "loza.events.dlq",
+				newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+					fc.onAssigned = onAssigned
+					return fc, nil
+				},
+				publishFn: func(_ context.Context, _ string, _ []eventbus.Envelope) error {
+					dlqCalls.Add(1)
+					return nil
+				},
+				sleepFn: func(_ context.Context, d time.Duration) bool {
+					sleeps = append(sleeps, d)
+					return true
+				},
+			}
+
+			err := bus.Subscribe(context.Background(), topic, "g1", func(ctx context.Context, msg eventbus.Message) error {
+				handled = append(handled, msg.ID())
+				if tc.explicitAck {
+					return msg.Ack(ctx)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+
+			<-pollDone
+			if err := bus.Close(context.Background()); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			if !reflect.DeepEqual(handled, []string{"m1"}) {
+				t.Fatalf("handled = %v, want [m1]", handled)
+			}
+			if got := dlqCalls.Load(); got != 0 {
+				t.Fatalf("dlqCalls = %d, want 0 (commit error must not DLQ)", got)
+			}
+			if got := fc.committedOffsets(); len(got) != 0 {
+				t.Fatalf("committed offsets = %v, want none", got)
+			}
+			rewinds := fc.recordedSetOffsets()
+			if len(rewinds) != 1 || rewinds[0][topic][0] != kgo.NewOffset().At(60).EpochOffset() {
+				t.Fatalf("rewinds = %+v, want single rewind to offset 60", rewinds)
+			}
+			if len(sleeps) != 1 || sleeps[0] != consumeErrorInitialBackoff {
+				t.Fatalf("sleeps = %v, want [%v]", sleeps, consumeErrorInitialBackoff)
+			}
+		})
+	}
+}
+
+func TestConsumeFetchErrorsApplyBoundedBackoff(t *testing.T) {
+	const topic = "loza.events.raw"
+	errFetch := makeFetches(topic, kgo.FetchPartition{
+		Partition: 0,
+		Err:       errors.New("broker restarting"),
+	})
+	cleanFetch := makeFetches(topic, kgo.FetchPartition{
+		Partition: 0,
+		Records:   []*kgo.Record{makeEnvelopeRecord(t, topic, 0, 70, "ok-1")},
+	})
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			errFetch, // 50ms
+			errFetch, // 100ms
+			errFetch, // 200ms
+			errFetch, // 400ms
+			errFetch, // 800ms
+			errFetch, // 1600ms
+			errFetch, // 2000ms (capped)
+			errFetch, // 2000ms (stays capped)
+			cleanFetch,
+			errFetch, // 50ms (reset after clean fetch)
+		},
+		pollDone: pollDone,
+	}
+
+	var sleepMu sync.Mutex
+	var sleeps []time.Duration
+
+	bus := &kafkaBus{
+		cfg: eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		sleepFn: func(_ context.Context, d time.Duration) bool {
+			sleepMu.Lock()
+			sleeps = append(sleeps, d)
+			sleepMu.Unlock()
+			return true
+		},
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(_ context.Context, _ eventbus.Message) error {
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	wantSleeps := []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		200 * time.Millisecond,
+		400 * time.Millisecond,
+		800 * time.Millisecond,
+		1600 * time.Millisecond,
+		2000 * time.Millisecond,
+		2000 * time.Millisecond,
+		50 * time.Millisecond,
+	}
+	sleepMu.Lock()
+	defer sleepMu.Unlock()
+	if !reflect.DeepEqual(sleeps, wantSleeps) {
+		t.Fatalf("sleeps = %v, want %v", sleeps, wantSleeps)
+	}
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{70}) {
+		t.Fatalf("committed offsets = %v, want [70]", got)
+	}
+}
+
+func TestCloseWaitsForInFlightHandlerAndDLQBeforeClosingClient(t *testing.T) {
+	const topic = "loza.events.raw"
+	rec1 := makeEnvelopeRecord(t, topic, 0, 80, "in-flight-1")
+
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(topic, kgo.FetchPartition{
+				Partition: 0,
+				Records:   []*kgo.Record{rec1},
+			}),
+		},
+	}
+
+	inHandler := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var clientClosed atomic.Bool
+	var dlqSawClientOpen atomic.Bool
+
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, _ string, _ []eventbus.Envelope) error {
+			dlqSawClientOpen.Store(!clientClosed.Load())
+			return nil
+		},
+		closeClientFn: func() {
+			clientClosed.Store(true)
+		},
+	}
+
+	err := bus.Subscribe(context.Background(), topic, "g1", func(_ context.Context, _ eventbus.Message) error {
+		close(inHandler)
+		<-releaseHandler
+		return errors.New("processing failed")
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-inHandler
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- bus.Close(context.Background())
+	}()
+
+	// Wait until Close sets closing state, then verify new Subscribe/Publish fail
+	// and producer client is still open while handler is in-flight.
+	deadline := time.Now().Add(2 * time.Second)
+	for !bus.closing.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for bus.closing")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := bus.Subscribe(context.Background(), topic, "g1", func(_ context.Context, _ eventbus.Message) error {
+		return nil
+	}); !errors.Is(err, eventbus.ErrBusClosed) {
+		t.Fatalf("Subscribe during Close = %v, want ErrBusClosed", err)
+	}
+	if err := bus.Publish(context.Background(), topic, nil); !errors.Is(err, eventbus.ErrBusClosed) {
+		t.Fatalf("Publish during Close = %v, want ErrBusClosed", err)
+	}
+	if clientClosed.Load() {
+		t.Fatal("producer client closed before in-flight consumer exited")
+	}
+
+	close(releaseHandler)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close")
+	}
+
+	if !dlqSawClientOpen.Load() {
+		t.Fatal("in-flight DLQ publish did not observe producer client still open")
+	}
+	if !clientClosed.Load() {
+		t.Fatal("producer client was not closed after consumers exited")
+	}
+	if !fc.closed.Load() {
+		t.Fatal("consumer client was not closed")
+	}
+}
+
+func TestSubscribeCloseConcurrencyNoLeaks(t *testing.T) {
+	const workers = 16
+	var mu sync.Mutex
+	var created []*fakeKafkaConsumer
+
+	bus := &kafkaBus{
+		cfg: eventbus.KafkaConfig{Topic: "loza.events.raw", ConsumerGroup: "g1"},
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc := &fakeKafkaConsumer{onAssigned: onAssigned}
+			mu.Lock()
+			created = append(created, fc)
+			mu.Unlock()
+			return fc, nil
+		},
+		closeClientFn: func() {},
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = bus.Subscribe(context.Background(), "loza.events.raw", "g1", func(_ context.Context, _ eventbus.Message) error {
+				return nil
+			})
+		}()
+	}
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		_ = bus.Close(context.Background())
+	}()
+
+	close(start)
+	wg.Wait()
+
+	// Ensure Close completed even if it raced with Subscribe.
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("final Close: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for i, fc := range created {
+		if !fc.closed.Load() {
+			t.Errorf("consumer %d was leaked (Close never called)", i)
+		}
 	}
 }
