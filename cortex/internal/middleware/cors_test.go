@@ -1,0 +1,85 @@
+package middleware
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func TestCORSAllowedAndLoopbackOrigins(t *testing.T) {
+	handler := CORS([]string{"https://lozana.example.com", "*"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+
+	allowed := []string{
+		"https://lozana.example.com",
+		"http://localhost:5173",
+		"http://127.0.0.1:4173",
+		"http://[::1]:3000",
+	}
+	for _, origin := range allowed {
+		t.Run("preflight "+origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+			req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, X-Request-Id")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("preflight status = %d, want 200", rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != origin {
+				t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, origin)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Methods"); got != corsAllowedMethods {
+				t.Fatalf("Access-Control-Allow-Methods = %q, want %q", got, corsAllowedMethods)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Headers"); got != corsAllowedHeaders {
+				t.Fatalf("Access-Control-Allow-Headers = %q, want %q", got, corsAllowedHeaders)
+			}
+		})
+	}
+
+	untrusted := []string{
+		"https://evil.example.com",
+		"http://localhost:80@evil.com",
+		"http://localhost:evil.com",
+		"https://localhost:5173",
+	}
+	for _, origin := range untrusted {
+		t.Run("reject "+origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
+			req.Header.Set("Origin", origin)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("untrusted origin status = %d, want 403", rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("expected no Access-Control-Allow-Origin header, got %q", got)
+			}
+		})
+	}
+}
+
+func TestCORSNoOriginPassesThrough(t *testing.T) {
+	called := false
+	handler := CORS(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if !called || rec.Code != http.StatusOK {
+		t.Fatalf("expected non-browser request to pass through, called=%v status=%d", called, rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected no Access-Control-Allow-Origin header, got %q", got)
+	}
+}
