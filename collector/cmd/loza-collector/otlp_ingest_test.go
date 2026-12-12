@@ -141,11 +141,10 @@ func TestHandleOTLPLogsIngestFailureDoesNotReflectInternalDetails(t *testing.T) 
 	cfg.processorRegistry = []string{"dedupe"}
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   &fakeSink{},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
-		dedupeStore:  errorDedupeStore{err: errors.New(internalErr)},
+		cfg:         cfg,
+		ingestSink:  &fakeSink{},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		dedupeStore: errorDedupeStore{err: errors.New(internalErr)},
 	}
 	state.ready.Store(true)
 

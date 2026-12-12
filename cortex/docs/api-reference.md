@@ -16,6 +16,10 @@ The `/healthz`, `/readyz`, and `/metrics` endpoints do not require authenticatio
 
 When `rate_limit.enabled` is true, requests are throttled per API key and per IP address. Limits are configured via `rate_limit.per_api_key_rpm` and `rate_limit.per_ip_rpm`.
 
+## CORS
+
+Browser cross-origin requests are validated against `server.allowed_origins` plus validated development loopback origins (`http://localhost`, `http://127.0.0.1`, `http://[::1]` with optional numeric port). Preflight `OPTIONS` requests are handled before authentication and rate limiting, returning HTTP 200 for allowed origins with `Access-Control-Allow-Origin` echoed to the matched origin (never `*`), `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type, X-Request-Id`. Untrusted cross-origin requests receive HTTP 403.
+
 ## gRPC Authentication
 
 The gRPC API (port 9313 by default) is protected by unary and stream interceptors installed when the server is constructed. Both interceptors use the same `Auth` component, API keys, and rate limiter as the HTTP API, so a single configuration covers both transports.
@@ -48,6 +52,7 @@ A caller's role is checked with the same `reader < writer < admin` hierarchy as 
 | `/events` | POST | Ingest a single event |
 | `/events/batch` | POST | Ingest a batch of events |
 | `/events/jsonl` | POST | Ingest NDJSON stream |
+| `/incidents` | GET | List recent incidents |
 | `/reconstruct` | POST | Reconstruct incident context |
 | `/incidents/{incident_id}/reconstruct` | POST | Reconstruct by incident ID |
 | `/graph/service/{service}` | GET | Get service graph neighborhood |
@@ -220,6 +225,39 @@ Ingest events in NDJSON format (one JSON object per line).
 
 ---
 
+### GET /incidents
+
+List recent stored incidents ordered by timestamp descending. Requires the `reader` role when authentication is enabled.
+
+**Query Parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| limit | int | 20 | Maximum number of incidents to return (clamped to 1..100) |
+| offset | int | 0 | Pagination offset (clamped to >= 0) |
+
+**Response**
+
+```json
+{
+  "incidents": [
+    {
+      "id": "inc-001",
+      "timestamp": "2026-05-20T10:00:00Z",
+      "status": "active",
+      "severity": "high",
+      "primary_service": "payment-service",
+      "affected_services": ["payment-service", "auth-service"],
+      "created_at": "2026-05-20T10:00:00Z"
+    }
+  ]
+}
+```
+
+When no incidents exist, `incidents` is returned as an empty array `[]`.
+
+---
+
 ### POST /reconstruct
 
 Reconstruct an incident context from stored events.
@@ -361,9 +399,9 @@ Get the incident graph showing events and their relationships.
 
 ### POST /feedback/remediation
 
-Record operator feedback on a remediation suggestion.
+Record a remediation action or operator helpfulness vote on a remediation suggestion.
 
-**Request Body**
+**Request Body (Canonical Remediation)**
 
 ```json
 {
@@ -378,21 +416,25 @@ Record operator feedback on a remediation suggestion.
 }
 ```
 
-| Field | Type | Required | Description |
-|---|---|---|---|
-| remediation_id | string | Yes | The remediation identifier |
-| incident_id | string | Yes | The incident identifier |
-| signature_id | string | No | The associated incident signature |
-| action | string | Yes | The remediation action taken |
-| timestamp | string (date-time) | No | Defaults to the current time if omitted |
-| operator | string | No | The operator who performed the remediation |
-| attributes | object | Yes | Additional remediation attributes |
+**Request Body (Operator Vote)**
+
+```json
+{
+  "remediation_id": "inc-001-action-0",
+  "incident_id": "inc-001",
+  "vote": "helpful",
+  "comment": "Rollback restored service latency"
+}
+```
+
+When `vote` is provided, `"helpful"` maps to outcome code `200` (`success`) and `"unhelpful"` maps to `500` (`failed`). Invalid payloads return HTTP 400.
 
 **Response**
 
 ```json
 {
-  "status": "recorded"
+  "status": "recorded",
+  "success": true
 }
 ```
 
@@ -400,9 +442,9 @@ Record operator feedback on a remediation suggestion.
 
 ### POST /feedback/incident
 
-Record feedback on an incident reconstruction.
+Record feedback on an incident reconstruction or remediation outcome.
 
-**Request Body**
+**Request Body (Canonical Outcome)**
 
 ```json
 {
@@ -417,22 +459,25 @@ Record feedback on an incident reconstruction.
 }
 ```
 
-| Field | Type | Required | Description |
-|---|---|---|---|
-| feedback_id | string | Yes | The feedback identifier |
-| remediation_id | string | Yes | The remediation identifier |
-| incident_id | string | Yes | The incident identifier |
-| outcome_code | integer | Yes | HTTP-style outcome code from 100 to 599 |
-| outcome_category | string | No | Derived from `outcome_code` and overwritten by the server; callers need not provide it |
-| time_to_resolve_seconds | integer | Yes | Time to resolve, in seconds |
-| timestamp | string (date-time) | No | Defaults to the current time if omitted |
-| notes | string | No | Additional operator notes |
+**Request Body (Incident Accuracy)**
+
+```json
+{
+  "incident_id": "inc-001",
+  "accurate": true,
+  "actual_root_cause": "connection pool exhaustion",
+  "notes": "Root cause analysis matched the postmortem"
+}
+```
+
+When `accurate` is provided, `remediation_id` is not required; `true` maps to outcome code `200` (`success`) and `false` maps to `500` (`failed`). Invalid payloads return HTTP 400.
 
 **Response**
 
 ```json
 {
-  "status": "recorded"
+  "status": "recorded",
+  "success": true
 }
 ```
 

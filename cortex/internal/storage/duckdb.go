@@ -169,14 +169,13 @@ func (s *DuckDBStorage) Init(ctx context.Context) error {
 
 	CREATE TABLE IF NOT EXISTS remediation_feedback (
 		feedback_id TEXT PRIMARY KEY,
-		remediation_id TEXT NOT NULL,
+		remediation_id TEXT,
 		incident_id TEXT NOT NULL,
 		outcome_code INTEGER NOT NULL,
 		outcome_category TEXT NOT NULL,
 		time_to_resolve_seconds BIGINT,
 		timestamp TIMESTAMP NOT NULL,
-		notes TEXT,
-		FOREIGN KEY (remediation_id) REFERENCES remediations(remediation_id)
+		notes TEXT
 	);
 	`
 
@@ -820,6 +819,9 @@ func (s *DuckDBIncidentStore) Get(ctx context.Context, id string) (*models.Incid
 	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE id = ?", id).
 		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: incident %q", ErrNotFound, id)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
@@ -834,6 +836,9 @@ func (s *DuckDBIncidentStore) GetBySignature(ctx context.Context, signatureID st
 	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE signature_id = ? LIMIT 1", signatureID).
 		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: incident for signature %q", ErrNotFound, signatureID)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
@@ -898,6 +903,9 @@ func (s *DuckDBSignatureStore) Get(ctx context.Context, id string) (*models.Inci
 		"SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures WHERE signature_id = ?",
 		id).Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: signature %q", ErrNotFound, id)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
