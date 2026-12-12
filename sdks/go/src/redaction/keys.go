@@ -39,3 +39,23 @@ func DropKeys(keys ...string) core.Redactor {
 func ComposeRedactors(redactors ...core.Redactor) core.Redactor {
 	return core.ComposeRedactors(redactors...)
 }
+
+// RedactKeyPatterns returns a Redactor that redacts values for keys matching case-insensitive regex patterns.
+func RedactKeyPatterns(patterns ...string) core.Redactor {
+	return core.RedactKeyPatterns(patterns...)
+}
+
+// TryRedactKeyPatterns is like RedactKeyPatterns but returns an error on invalid regex syntax.
+func TryRedactKeyPatterns(patterns ...string) (core.Redactor, error) {
+	return core.TryRedactKeyPatterns(patterns...)
+}
+
+// RedactValuePatterns returns a Redactor that redacts string values matching case-sensitive regex patterns.
+func RedactValuePatterns(patterns ...string) core.Redactor {
+	return core.RedactValuePatterns(patterns...)
+}
+
+// TryRedactValuePatterns is like RedactValuePatterns but returns an error on invalid regex syntax.
+func TryRedactValuePatterns(patterns ...string) (core.Redactor, error) {
+	return core.TryRedactValuePatterns(patterns...)
+}

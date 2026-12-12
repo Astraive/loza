@@ -95,6 +95,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "redaction",
+            ("bun", "test", "tests/redaction-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "redaction contract conformance",
+        ),
+        Check(
+            "javascript",
             "delivery_semantics",
             ("bun", "test", "tests/sink.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
@@ -184,6 +191,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("go", "test", "./src/core"),
             WORKSPACE_ROOT / "sdks" / "go",
             "sampler and emission behavior",
+        ),
+        Check(
+            "go",
+            "redaction",
+            ("go", "test", "./tests/conformance", "-run", "TestRedactionConformanceFixtures"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "redaction contract conformance",
         ),
         Check(
             "go",
@@ -289,6 +303,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             (sys.executable, "-m", "pytest", "-q", "tests/test_behavior.py"),
             WORKSPACE_ROOT / "sdks" / "py",
             "sampling and lifecycle behavior",
+        ),
+        Check(
+            "python",
+            "redaction",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_redaction_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "redaction contract conformance",
         ),
         Check(
             "python",
@@ -404,6 +425,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--test", "behavior"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "sampling and lifecycle behavior",
+        ),
+        Check(
+            "rust",
+            "redaction",
+            ("cargo", "test", "-q", "--test", "redaction_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "redaction contract conformance",
         ),
         Check(
             "rust",

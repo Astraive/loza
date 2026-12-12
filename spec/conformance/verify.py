@@ -625,8 +625,9 @@ def check_redaction() -> MainCheck:
     def c06(sc):
         r = loza.HashKeys("secret")
         result = r({"secret": "value"})
-        # HashKeys uses sha256 prefix
-        assert "sha256:" in result["secret"] or len(result["secret"]) == 64, f"expected hash, got {result['secret']}"
+        assert len(result["secret"]) == 64 and not result["secret"].startswith("sha256:"), (
+            f"expected 64-char raw hex HMAC-SHA256, got {result['secret']}"
+        )
         assert result["secret"] != "value", "should be hashed, not original"
 
     def c07(sc):
@@ -642,15 +643,104 @@ def check_redaction() -> MainCheck:
         assert result["b"] == "[REDACTED]", "b should be redacted"
         assert result["c"] == "z", "c should be preserved"
 
+    fixture_path = LOZA_SPEC_ROOT / "fixtures" / "redaction" / "redaction-contract.json"
+
+    def _load_redaction_fixture():
+        return json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    def c09(sc):
+        if not fixture_path.exists():
+            sc.skip(f"missing fixture {fixture_path}")
+            return
+        fixture = _load_redaction_fixture()
+        redacted_val = fixture["redacted_value"]
+        r = loza.DefaultRedactor()
+        for key in fixture["key_matching"]["default_redactor_positive"]:
+            out = r({key: "sensitive"})
+            assert out[key] == redacted_val, f"expected {key!r} to be redacted, got {out[key]!r}"
+        for key in fixture["key_matching"]["default_redactor_negative"]:
+            out = r({key: "public"})
+            assert out[key] == "public", f"expected {key!r} to remain unredacted, got {out[key]!r}"
+        for case in fixture["key_matching"]["custom_key_cases"]:
+            custom = loza.RedactKeys(*case["wanted"])
+            for key in case["match"]:
+                out = custom({key: "sensitive"})
+                assert out[key] == redacted_val, f"custom key {key!r} should match {case['wanted']}"
+            for key in case["no_match"]:
+                out = custom({key: "public"})
+                assert out[key] == "public", f"custom key {key!r} should not match {case['wanted']}"
+
+    def c10(sc):
+        import re
+
+        if not fixture_path.exists():
+            sc.skip(f"missing fixture {fixture_path}")
+            return
+        fixture = _load_redaction_fixture()["key_patterns"]
+        r = loza.RedactKeyPatterns(*fixture["patterns"])
+        out = r(dict(fixture["input"]))
+        assert out == fixture["expected"], f"expected {fixture['expected']}, got {out}"
+        for bad in fixture["invalid_patterns"]:
+            raised = False
+            try:
+                loza.RedactKeyPatterns(bad)
+            except re.error:
+                raised = True
+            assert raised, f"expected re.error for invalid key pattern {bad!r}"
+
+    def c11(sc):
+        import re
+
+        if not fixture_path.exists():
+            sc.skip(f"missing fixture {fixture_path}")
+            return
+        fixture = _load_redaction_fixture()["value_patterns"]
+        r = loza.RedactValuePatterns(*fixture["patterns"])
+        out = r(dict(fixture["input"]))
+        assert out == fixture["expected"], f"expected {fixture['expected']}, got {out}"
+        for bad in fixture["invalid_patterns"]:
+            raised = False
+            try:
+                loza.RedactValuePatterns(bad)
+            except re.error:
+                raised = True
+            assert raised, f"expected re.error for invalid value pattern {bad!r}"
+
+    def c12(sc):
+        if not fixture_path.exists():
+            sc.skip(f"missing fixture {fixture_path}")
+            return
+        fixture = _load_redaction_fixture()["hashing"]
+        env_var = fixture["env_var"]
+        prev = os.environ.get(env_var)
+        os.environ[env_var] = fixture["secret"]
+        try:
+            r = loza.HashKeys(fixture["key"])
+            out = r({fixture["key"]: fixture["value"]})
+            actual = out[fixture["key"]]
+            assert actual == fixture["expected_hmac_sha256"], (
+                f"expected HMAC-SHA256 {fixture['expected_hmac_sha256']}, got {actual}"
+            )
+            assert actual != fixture["bare_sha256"], "must not use unkeyed SHA-256"
+        finally:
+            if prev is None:
+                os.environ.pop(env_var, None)
+            else:
+                os.environ[env_var] = prev
+
     mc.subchecks = [
         _check("REDACTION", 1, "DefaultRedactor redacts password", c01),
         _check("REDACTION", 2, "DefaultRedactor redacts token", c02),
         _check("REDACTION", 3, "DefaultRedactor redacts api_key", c03),
         _check("REDACTION", 4, "DefaultRedactor preserves normal keys", c04),
         _check("REDACTION", 5, "RedactKeys redacts custom keys", c05),
-        _check("REDACTION", 6, "HashKeys produces stable hash", c06),
+        _check("REDACTION", 6, "HashKeys produces 64-char raw hex HMAC-SHA256", c06),
         _check("REDACTION", 7, "DropKeys removes key entirely", c07),
         _check("REDACTION", 8, "ComposeRedactors applies in order", c08),
+        _check("REDACTION", 9, "Canonical fixture key matching (segment-window)", c09),
+        _check("REDACTION", 10, "RedactKeyPatterns case-insensitive key regex + validation", c10),
+        _check("REDACTION", 11, "RedactValuePatterns case-sensitive value regex + validation", c11),
+        _check("REDACTION", 12, "HashKeys keyed HMAC-SHA256 matches canonical vector", c12),
     ]
     return mc
 

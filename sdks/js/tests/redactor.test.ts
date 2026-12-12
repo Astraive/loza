@@ -85,7 +85,7 @@ describe('Redactor', () => {
       hashKeys('secret'),
     );
     const hashed = redactThenHash(payload);
-    assert.match(hashed.attrs.secret, /^sha256:[a-f0-9]{64}$/);
+    assert.match(hashed.attrs.secret, /^[a-f0-9]{64}$/);
     assert.equal(hashed.attrs.name, 'test');
 
     // Reversing the order changes the result, proving application is sequential
@@ -110,23 +110,28 @@ describe('Redactor', () => {
     }
   });
 
-  it('defaultRedactor redacts delimiter-free compound keys', () => {
+  it('defaultRedactor redacts compound keys across _, ., and - delimiters without substring false positives', () => {
     const r = defaultRedactor();
     const compoundKeys = [
-      'accesstoken', 'refreshtoken', 'privatekey', 'clientsecret',
-      'accessToken', 'refreshToken', 'privateKey', 'clientSecret',
+      'user_api_key', 'x-api-key', 'user.password', 'db.password.reset',
+      'auth-token', 'my_private_key_backup', 'client_secret_ciphertext',
     ];
     for (const key of compoundKeys) {
       const result = r({ attrs: { [key]: 'value' } });
       assert.equal(result.attrs[key], '[REDACTED]', `expected ${key} to be redacted`);
     }
+    const safeKeys = ['tokenizer_mode', 'username', 'oauth_provider'];
+    for (const key of safeKeys) {
+      const result = r({ attrs: { [key]: 'value' } });
+      assert.equal(result.attrs[key], 'value', `expected ${key} to remain untouched`);
+    }
   });
 
-  it('redactKeys also matches delimiter-free forms of custom keys', () => {
+  it('redactKeys matches contiguous segment runs for custom compound keys', () => {
     const r = redactKeys('access_token', 'client_secret');
-    const result = r({ attrs: { accesstoken: 'a', clientsecret: 'b', name: 'c' } });
-    assert.equal(result.attrs.accesstoken, '[REDACTED]');
-    assert.equal(result.attrs.clientsecret, '[REDACTED]');
+    const result = r({ attrs: { user_access_token: 'a', 'x-client-secret': 'b', name: 'c' } });
+    assert.equal(result.attrs.user_access_token, '[REDACTED]');
+    assert.equal(result.attrs['x-client-secret'], '[REDACTED]');
     assert.equal(result.attrs.name, 'c');
   });
 });

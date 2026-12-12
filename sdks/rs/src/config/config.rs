@@ -253,9 +253,87 @@ pub enum RedactorConfig {
     DropKeys(Vec<String>),
     MaskKeys(Vec<String>),
     AllowKeys(Vec<String>),
+    /// Precompiled case-insensitive regex patterns matched against field keys.
+    KeyPatterns(Vec<regex::Regex>),
+    /// Precompiled case-sensitive regex patterns matched against string values.
+    ValuePatterns(Vec<regex::Regex>),
+    /// Legacy raw pattern strings (deprecated; compiled into ValuePatterns at logger init).
     Patterns(Vec<String>),
+    /// Deferred syntax error from infallible pattern constructors, surfaced during config validation.
+    InvalidPattern(String),
     Compose(Vec<RedactorConfig>),
     None,
+}
+
+impl RedactorConfig {
+    pub fn validate(&self) -> Result<(), crate::errors::LozaError> {
+        match self {
+            Self::InvalidPattern(msg) => Err(crate::errors::LozaError::Validation(
+                crate::errors::ValidationError::new(
+                    Some("redactor"),
+                    "invalid_redaction_pattern",
+                    msg.clone(),
+                ),
+            )),
+            Self::Patterns(patterns) => {
+                for pattern in patterns {
+                    if let Err(err) = regex::Regex::new(pattern) {
+                        return Err(crate::errors::LozaError::Validation(
+                            crate::errors::ValidationError::new(
+                                Some("redactor"),
+                                "invalid_redaction_pattern",
+                                format!("invalid redaction pattern {pattern:?}: {err}"),
+                            ),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Self::Compose(redactors) => {
+                for r in redactors {
+                    r.validate()?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Precompile any legacy `Patterns(Vec<String>)` into `ValuePatterns(Vec<Regex>)`
+    /// so the hot emit path performs zero regex compilations and never panics.
+    pub(crate) fn compile_patterns(self) -> Result<Self, crate::errors::LozaError> {
+        match self {
+            Self::InvalidPattern(msg) => Err(crate::errors::LozaError::Validation(
+                crate::errors::ValidationError::new(
+                    Some("redactor"),
+                    "invalid_redaction_pattern",
+                    msg,
+                ),
+            )),
+            Self::Patterns(patterns) => {
+                let mut compiled = Vec::with_capacity(patterns.len());
+                for pattern in patterns {
+                    let re = regex::Regex::new(&pattern).map_err(|err| {
+                        crate::errors::LozaError::Validation(crate::errors::ValidationError::new(
+                            Some("redactor"),
+                            "invalid_redaction_pattern",
+                            format!("invalid redaction pattern {pattern:?}: {err}"),
+                        ))
+                    })?;
+                    compiled.push(re);
+                }
+                Ok(Self::ValuePatterns(compiled))
+            }
+            Self::Compose(redactors) => {
+                let mut compiled = Vec::with_capacity(redactors.len());
+                for r in redactors {
+                    compiled.push(r.compile_patterns()?);
+                }
+                Ok(Self::Compose(compiled))
+            }
+            other => Ok(other),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -604,6 +682,7 @@ impl Config {
                 validate_credentialed_sink(endpoint, has_credentials, *insecure)?;
             }
         }
+        self.redactor.validate()?;
         Ok(())
     }
 }

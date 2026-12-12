@@ -32,12 +32,60 @@ var defaultSensitiveKeys = []string{
 	"credential", "private_key", "client_secret",
 }
 
+func splitKeySegments(key string) []string {
+	lower := strings.ToLower(key)
+	return strings.FieldsFunc(lower, func(r rune) bool {
+		return r == '_' || r == '.' || r == '-'
+	})
+}
+
+func containsSegmentRun(haystack, needle []string) bool {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return false
+	}
+	for i := 0; i <= len(haystack)-len(needle); i++ {
+		matched := true
+		for j := range needle {
+			if haystack[i+j] != needle[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func compileWantedSegments(keys []string) [][]string {
+	wanted := make([][]string, 0, len(keys))
+	for _, k := range keys {
+		if segs := splitKeySegments(k); len(segs) > 0 {
+			wanted = append(wanted, segs)
+		}
+	}
+	return wanted
+}
+
+func matchesKey(key string, wanted [][]string) bool {
+	keySegments := splitKeySegments(key)
+	if len(keySegments) == 0 {
+		return false
+	}
+	for _, term := range wanted {
+		if containsSegmentRun(keySegments, term) {
+			return true
+		}
+	}
+	return false
+}
+
 // keyRedactor replaces the value of matching keys with [REDACTED].
-type keyRedactor struct{ keys map[string]struct{} }
+type keyRedactor struct{ wanted [][]string }
 
 func (r *keyRedactor) Redact(key string, _ any) (any, bool) {
-	lower := strings.ToLower(key)
-	if _, ok := r.keys[lower]; ok {
+	if matchesKey(key, r.wanted) {
 		return redactedValue, true
 	}
 	return noRedaction, true
@@ -50,17 +98,16 @@ func DefaultRedactor() Redactor {
 
 // RedactKeys returns a Redactor that replaces values for the given keys.
 func RedactKeys(keys ...string) Redactor {
-	m := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		m[strings.ToLower(k)] = struct{}{}
-	}
-	return &keyRedactor{keys: m}
+	return &keyRedactor{wanted: compileWantedSegments(keys)}
 }
 
+const hashSecretEnv = "LOZA_HASH_SECRET"
+
 // ephemeralHashKey is the process-wide secret used by HashKeys when no explicit
-// secret is supplied. A keyed MAC is required here: a bare SHA-256 digest of a
-// low-entropy value (email, SSN, user ID) can be reversed with a dictionary or
-// rainbow table, exposing the original PII to anyone holding the logs.
+// secret or LOZA_HASH_SECRET is supplied. A keyed MAC is required here: a bare
+// SHA-256 digest of a low-entropy value (email, SSN, user ID) can be reversed
+// with a dictionary or rainbow table, exposing the original PII to anyone
+// holding the logs.
 var ephemeralHashKey = newEphemeralHashKey()
 
 func newEphemeralHashKey() []byte {
@@ -71,53 +118,56 @@ func newEphemeralHashKey() []byte {
 	return key
 }
 
+func resolveHashKey(explicit []byte) []byte {
+	if len(explicit) > 0 {
+		return explicit
+	}
+	if configured := os.Getenv(hashSecretEnv); configured != "" {
+		return []byte(configured)
+	}
+	return ephemeralHashKey
+}
+
 // hashRedactor replaces values of matching keys with a keyed HMAC-SHA256 digest.
 type hashRedactor struct {
-	keys map[string]struct{}
-	key  []byte
+	wanted [][]string
+	key    []byte
 }
 
 func (r *hashRedactor) Redact(key string, value any) (any, bool) {
-	lower := strings.ToLower(key)
-	if _, ok := r.keys[lower]; !ok {
+	if !matchesKey(key, r.wanted) {
 		return noRedaction, true
 	}
-	mac := hmac.New(sha256.New, r.key)
+	mac := hmac.New(sha256.New, resolveHashKey(r.key))
 	_, _ = fmt.Fprintf(mac, "%v", value)
 	return fmt.Sprintf("%x", mac.Sum(nil)), true
 }
 
 // HashKeys returns a Redactor that replaces values for the given keys with a
-// keyed HMAC-SHA256 digest. The MAC key is random per process, so digests are
-// stable within a running process but are not comparable across restarts or
-// replicas. Use HashKeysWithSecret when a stable cross-process pseudonym is
-// required.
+// keyed HMAC-SHA256 raw lowercase hex digest. When LOZA_HASH_SECRET is set, its
+// value is used as the MAC key; otherwise a 32-byte random per-process key is
+// used. Use HashKeysWithSecret to supply an explicit secret in code.
 func HashKeys(keys ...string) Redactor {
-	return HashKeysWithSecret(ephemeralHashKey, keys...)
+	return HashKeysWithSecret(nil, keys...)
 }
 
 // HashKeysWithSecret returns a Redactor like HashKeys that uses secret as the
 // MAC key. Reusing the same secret produces the same digest for a given value,
 // while an attacker without the secret cannot dictionary-attack the output.
-// An empty secret falls back to the per-process ephemeral key.
+// An empty secret falls back to LOZA_HASH_SECRET or the per-process ephemeral key.
 func HashKeysWithSecret(secret []byte, keys ...string) Redactor {
-	m := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		m[strings.ToLower(k)] = struct{}{}
-	}
-	key := ephemeralHashKey
+	var key []byte
 	if len(secret) > 0 {
 		key = append([]byte(nil), secret...)
 	}
-	return &hashRedactor{keys: m, key: key}
+	return &hashRedactor{wanted: compileWantedSegments(keys), key: key}
 }
 
 // maskRedactor partially masks values for configured keys.
-type maskRedactor struct{ keys map[string]struct{} }
+type maskRedactor struct{ wanted [][]string }
 
 func (r *maskRedactor) Redact(key string, value any) (any, bool) {
-	lower := strings.ToLower(key)
-	if _, ok := r.keys[lower]; !ok {
+	if !matchesKey(key, r.wanted) {
 		return noRedaction, true
 	}
 	runes := []rune(fmt.Sprintf("%v", value))
@@ -129,19 +179,14 @@ func (r *maskRedactor) Redact(key string, value any) (any, bool) {
 
 // MaskKeys returns a Redactor that partially masks values for given keys.
 func MaskKeys(keys ...string) Redactor {
-	m := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		m[strings.ToLower(k)] = struct{}{}
-	}
-	return &maskRedactor{keys: m}
+	return &maskRedactor{wanted: compileWantedSegments(keys)}
 }
 
 // dropRedactor drops fields with matching keys entirely.
-type dropRedactor struct{ keys map[string]struct{} }
+type dropRedactor struct{ wanted [][]string }
 
 func (r *dropRedactor) Redact(key string, _ any) (any, bool) {
-	lower := strings.ToLower(key)
-	if _, ok := r.keys[lower]; ok {
+	if matchesKey(key, r.wanted) {
 		return nil, false // keep=false drops the field
 	}
 	return noRedaction, true
@@ -149,11 +194,7 @@ func (r *dropRedactor) Redact(key string, _ any) (any, bool) {
 
 // DropKeys returns a Redactor that removes fields with the given keys.
 func DropKeys(keys ...string) Redactor {
-	m := make(map[string]struct{}, len(keys))
-	for _, k := range keys {
-		m[strings.ToLower(k)] = struct{}{}
-	}
-	return &dropRedactor{keys: m}
+	return &dropRedactor{wanted: compileWantedSegments(keys)}
 }
 
 // compositeRedactor applies multiple Redactors in order, stopping at first match.
@@ -221,23 +262,41 @@ type patternRedactor struct {
 
 func (r *patternRedactor) Redact(key string, _ any) (any, bool) {
 	for _, p := range r.patterns {
-		if p.MatchString(strings.ToLower(key)) {
+		if p.MatchString(key) {
 			return redactedValue, true
 		}
 	}
 	return noRedaction, true
 }
 
-// compilePatterns compiles the given key patterns case-insensitively. Invalid
+// valuePatternRedactor matches string values against regex patterns and replaces them.
+type valuePatternRedactor struct {
+	patterns []*regexp.Regexp
+}
+
+func (r *valuePatternRedactor) Redact(_ string, value any) (any, bool) {
+	s, ok := value.(string)
+	if !ok {
+		return noRedaction, true
+	}
+	for _, p := range r.patterns {
+		if p.MatchString(s) {
+			return redactedValue, true
+		}
+	}
+	return noRedaction, true
+}
+
+// compileKeyPatterns compiles the given key patterns case-insensitively. Invalid
 // patterns are skipped and reported in the returned error so that callers can
 // surface bad configuration instead of panicking at setup time.
-func compilePatterns(patterns []string) ([]*regexp.Regexp, error) {
+func compileKeyPatterns(patterns []string) ([]*regexp.Regexp, error) {
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	var errs []error
 	for _, p := range patterns {
 		re, err := regexp.Compile(`(?i)` + p)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("loza: invalid redaction pattern %q: %w", p, err))
+			errs = append(errs, fmt.Errorf("loza: invalid redaction key pattern %q: %w", p, err))
 			continue
 		}
 		compiled = append(compiled, re)
@@ -245,24 +304,79 @@ func compilePatterns(patterns []string) ([]*regexp.Regexp, error) {
 	return compiled, errors.Join(errs...)
 }
 
-// TryRedactPatterns is like RedactPatterns but returns an error when any
-// pattern is invalid instead of warning and skipping it.
-func TryRedactPatterns(patterns ...string) (Redactor, error) {
-	compiled, err := compilePatterns(patterns)
+// compileValuePatterns compiles the given string value patterns case-sensitively.
+func compileValuePatterns(patterns []string) ([]*regexp.Regexp, error) {
+	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	var errs []error
+	for _, p := range patterns {
+		re, err := regexp.Compile(p)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("loza: invalid redaction value pattern %q: %w", p, err))
+			continue
+		}
+		compiled = append(compiled, re)
+	}
+	return compiled, errors.Join(errs...)
+}
+
+// TryRedactKeyPatterns returns a Redactor that replaces values for keys matching
+// any of the given case-insensitive regex patterns, returning an error if any
+// pattern fails to compile.
+func TryRedactKeyPatterns(patterns ...string) (Redactor, error) {
+	compiled, err := compileKeyPatterns(patterns)
 	if err != nil {
 		return nil, err
 	}
 	return &patternRedactor{patterns: compiled}, nil
 }
 
+// RedactKeyPatterns returns a Redactor that replaces values for keys matching
+// any of the given case-insensitive regex patterns. Invalid patterns are
+// reported to stderr and skipped. Use TryRedactKeyPatterns to receive the error.
+func RedactKeyPatterns(patterns ...string) Redactor {
+	compiled, err := compileKeyPatterns(patterns)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[loza] %v; skipping invalid redaction key pattern(s)\n", err)
+	}
+	return &patternRedactor{patterns: compiled}
+}
+
+// TryRedactValuePatterns returns a Redactor that replaces string values matching
+// any of the given case-sensitive regex patterns, returning an error if any
+// pattern fails to compile.
+func TryRedactValuePatterns(patterns ...string) (Redactor, error) {
+	compiled, err := compileValuePatterns(patterns)
+	if err != nil {
+		return nil, err
+	}
+	return &valuePatternRedactor{patterns: compiled}, nil
+}
+
+// RedactValuePatterns returns a Redactor that replaces string values matching
+// any of the given case-sensitive regex patterns. Invalid patterns are reported
+// to stderr and skipped. Use TryRedactValuePatterns to receive the error.
+func RedactValuePatterns(patterns ...string) Redactor {
+	compiled, err := compileValuePatterns(patterns)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[loza] %v; skipping invalid redaction value pattern(s)\n", err)
+	}
+	return &valuePatternRedactor{patterns: compiled}
+}
+
+// TryRedactPatterns is like RedactPatterns but returns an error when any
+// pattern is invalid instead of warning and skipping it.
+//
+// Deprecated: Use TryRedactKeyPatterns or TryRedactValuePatterns instead.
+func TryRedactPatterns(patterns ...string) (Redactor, error) {
+	return TryRedactKeyPatterns(patterns...)
+}
+
 // RedactPatterns returns a Redactor that replaces values for keys matching
 // any of the given regex patterns (case-insensitive). Invalid patterns are
 // reported to stderr and skipped so bad configuration cannot crash the
-// process. Use TryRedactPatterns to receive the error instead.
+// process.
+//
+// Deprecated: Use RedactKeyPatterns or RedactValuePatterns instead.
 func RedactPatterns(patterns ...string) Redactor {
-	compiled, err := compilePatterns(patterns)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[loza] %v; skipping invalid redaction pattern(s)\n", err)
-	}
-	return &patternRedactor{patterns: compiled}
+	return RedactKeyPatterns(patterns...)
 }
