@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os/exec"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
 )
 
 type lqlStdioCompiler struct {
@@ -158,7 +161,7 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     nil,
+		"schema":     req.Schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
@@ -201,10 +204,29 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		}
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
-	for _, parameter := range body.Plan.Parameters {
-		args = append(args, parameter.Value)
+	isClickHouse := strings.EqualFold(strings.TrimSpace(req.Target), "clickhouse")
+	for index, parameter := range body.Plan.Parameters {
+		value := normalizeCompiledParameterValue(parameter.LogicalType, parameter.Value)
+		if isClickHouse {
+			args = append(args, clickhouse.Named(fmt.Sprintf("p%d", index), value))
+		} else {
+			args = append(args, value)
+		}
 	}
 	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+}
+
+// normalizeCompiledParameterValue converts JSON-decoded whole numbers into
+// int64 when the LQL compiler declares an integer or duration binding, so
+// strict typed drivers (such as ClickHouse Int64 placeholders) bind natively.
+func normalizeCompiledParameterValue(logicalType string, value any) any {
+	switch strings.ToLower(strings.TrimSpace(logicalType)) {
+	case "int", "duration":
+		if num, ok := value.(float64); ok && !math.IsNaN(num) && !math.IsInf(num, 0) && math.Trunc(num) == num {
+			return int64(num)
+		}
+	}
+	return value
 }
 
 func (c *lqlStdioCompiler) Close(context.Context) error {

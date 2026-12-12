@@ -179,7 +179,8 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	defer cancel()
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
-		Target: connection.Backend(), Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
+		Target: connection.Backend(), Schema: s.lqlSchemaForConnection(connection),
+		Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lql_compile_failed"})

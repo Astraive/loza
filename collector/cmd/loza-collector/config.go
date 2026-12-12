@@ -1652,7 +1652,7 @@ func databaseConnectionsFromFile(connections []collectorconfig.DatabaseConnectio
 		}
 		table := strings.TrimSpace(conn.Table)
 		if table == "" {
-			table = "events"
+			table = defaultTableForBackend(backend)
 		}
 		rawColumn := strings.TrimSpace(conn.RawColumn)
 		if rawColumn == "" {
