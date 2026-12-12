@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -153,5 +154,370 @@ func TestGRPCAuthenticate_RejectedLocalDevKeyNotLogged(t *testing.T) {
 		if strings.Contains(output, leaked) {
 			t.Errorf("log output contains key material %q: %q", leaked, output)
 		}
+	}
+}
+
+type stubServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *stubServerStream) Context() context.Context {
+	return s.ctx
+}
+
+func TestGRPCAuthInterceptors_RBAC(t *testing.T) {
+	serverSecret := []byte("test-server-secret")
+	const secret = "testsecret"
+	secretHash := HashSecret(secret, serverSecret)
+
+	store := &testKeyStore{
+		keys: map[string]*KeyRecord{
+			"kro": {
+				ID: "id_ro", KeyID: "kro", SecretHash: secretHash, Kind: KeyKindSecret,
+				Roles: []Role{RoleProjectReadonly},
+			},
+			"kusr": {
+				ID: "id_usr", KeyID: "kusr", SecretHash: secretHash, Kind: KeyKindSecret,
+				Roles: []Role{RoleUser},
+			},
+			"kadm": {
+				ID: "id_adm", KeyID: "kadm", SecretHash: secretHash, Kind: KeyKindSecret,
+				Roles: []Role{RoleProjectAdmin},
+			},
+			"ksrv": {
+				ID: "id_srv", KeyID: "ksrv", SecretHash: secretHash, Kind: KeyKindSecret,
+				Roles: []Role{RoleIngestServer},
+			},
+			"kpub": {
+				ID: "id_pub", KeyID: "kpub", SecretHash: secretHash, Kind: KeyKindPublic,
+				Roles: []Role{RoleIngestPublic},
+			},
+			"kent": {
+				ID: "id_ent", KeyID: "kent", SecretHash: secretHash, Kind: KeyKindSecret,
+				Roles: []Role{RoleIngestEnterprise},
+			},
+		},
+	}
+
+	unary := UnaryAuthInterceptor(store, nil, serverSecret)
+	stream := StreamAuthInterceptor(store, nil, serverSecret)
+
+	unaryIngestMethods := []string{
+		"/loza.core.LogIngest/Push",
+		"/loza.core.LozaIngest/Ingest",
+		"/loza.core.CollectorIngest/Ingest",
+		"/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+	}
+	streamIngestMethods := []string{
+		"/loza.core.LozaIngest/IngestStream",
+		"/loza.core.CollectorIngest/IngestStream",
+	}
+	healthMethods := []string{
+		"/loza.core.CollectorService/Health",
+		"/loza.core.CollectorService/Ready",
+		"/loza.core.CollectorIngest/Ping",
+	}
+
+	deniedKeys := []struct {
+		name  string
+		token string
+	}{
+		{"project_readonly", "lz_sec_live_kro_" + secret},
+		{"user", "lz_sec_live_kusr_" + secret},
+		{"project_admin", "lz_sec_live_kadm_" + secret},
+	}
+
+	for _, dk := range deniedKeys {
+		for _, method := range unaryIngestMethods {
+			t.Run("unary_denied/"+dk.name+method, func(t *testing.T) {
+				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+dk.token))
+				called := false
+				_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+					called = true
+					return "ok", nil
+				})
+				if status.Code(err) != codes.PermissionDenied {
+					t.Fatalf("got code %v (err=%v), want PermissionDenied", status.Code(err), err)
+				}
+				if called {
+					t.Fatal("handler must not be invoked when authorization fails")
+				}
+			})
+		}
+
+		for _, method := range streamIngestMethods {
+			t.Run("stream_denied/"+dk.name+method, func(t *testing.T) {
+				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+dk.token))
+				called := false
+				err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(srv interface{}, ss grpc.ServerStream) error {
+					called = true
+					return nil
+				})
+				if status.Code(err) != codes.PermissionDenied {
+					t.Fatalf("got code %v (err=%v), want PermissionDenied", status.Code(err), err)
+				}
+				if called {
+					t.Fatal("stream handler must not be invoked when authorization fails")
+				}
+			})
+		}
+	}
+
+	for _, method := range healthMethods {
+		t.Run("health_allowed/project_readonly"+method, func(t *testing.T) {
+			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer lz_sec_live_kro_"+secret))
+			called := false
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+				called = true
+				return "ok", nil
+			})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !called {
+				t.Fatal("expected handler to be called for health/ready/ping")
+			}
+		})
+	}
+
+	allowedKeys := []struct {
+		name  string
+		token string
+	}{
+		{"collector_ingest_server", "lz_sec_live_ksrv_" + secret},
+		{"collector_ingest_public", "lz_pub_live_kpub_" + secret},
+		{"collector_ingest_enterprise", "lz_sec_live_kent_" + secret},
+	}
+
+	for _, ak := range allowedKeys {
+		for _, method := range unaryIngestMethods {
+			t.Run("unary_allowed/"+ak.name+method, func(t *testing.T) {
+				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+ak.token))
+				called := false
+				_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+					called = true
+					if GetAuthContext(ctx) == nil {
+						t.Error("expected AuthContext in handler context")
+					}
+					return "ok", nil
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !called {
+					t.Fatal("expected handler to be called")
+				}
+			})
+		}
+		for _, method := range streamIngestMethods {
+			t.Run("stream_allowed/"+ak.name+method, func(t *testing.T) {
+				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+ak.token))
+				called := false
+				err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(srv interface{}, ss grpc.ServerStream) error {
+					called = true
+					if GetAuthContext(ss.Context()) == nil {
+						t.Error("expected AuthContext in stream context")
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if !called {
+					t.Fatal("expected stream handler to be called")
+				}
+			})
+		}
+	}
+}
+
+func TestGRPCAuthInterceptors_DefaultDenyUnmappedMethod(t *testing.T) {
+	serverSecret := []byte("test-server-secret")
+	const secret = "testsecret"
+	store := &testKeyStore{
+		keys: map[string]*KeyRecord{
+			"ksrv": {
+				ID:         "id_srv",
+				KeyID:      "ksrv",
+				SecretHash: HashSecret(secret, serverSecret),
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleIngestServer},
+			},
+		},
+	}
+
+	unary := UnaryAuthInterceptor(store, nil, serverSecret)
+	stream := StreamAuthInterceptor(store, nil, serverSecret)
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer lz_sec_live_ksrv_"+secret))
+
+	t.Run("unary unmapped method denied", func(t *testing.T) {
+		called := false
+		_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/loza.core.UnknownService/Unmapped"}, func(ctx context.Context, req interface{}) (interface{}, error) {
+			called = true
+			return nil, nil
+		})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("got code %v (err=%v), want PermissionDenied", status.Code(err), err)
+		}
+		if called {
+			t.Fatal("handler must not be invoked for unmapped method")
+		}
+	})
+
+	t.Run("stream unmapped method denied", func(t *testing.T) {
+		called := false
+		err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: "/loza.core.UnknownService/UnmappedStream"}, func(srv interface{}, ss grpc.ServerStream) error {
+			called = true
+			return nil
+		})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("got code %v (err=%v), want PermissionDenied", status.Code(err), err)
+		}
+		if called {
+			t.Fatal("stream handler must not be invoked for unmapped method")
+		}
+	})
+}
+
+func TestGRPCAuthInterceptors_CollectorGrants(t *testing.T) {
+	serverSecret := []byte("test-server-secret")
+	const secret = "testsecret"
+	secretHash := HashSecret(secret, serverSecret)
+
+	store := &testKeyStore{
+		keys: map[string]*KeyRecord{
+			"kpay": {
+				ID:         "id_pay",
+				KeyID:      "kpay",
+				SecretHash: secretHash,
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleIngestServer},
+				CollectorGrants: []CollectorGrant{{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions:  map[Permission]bool{PermEventsWrite: true},
+				}},
+			},
+			"klogs": {
+				ID:         "id_logs",
+				KeyID:      "klogs",
+				SecretHash: secretHash,
+				Kind:       KeyKindSecret,
+				CollectorGrants: []CollectorGrant{{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions:  map[Permission]bool{PermLogsWrite: true},
+				}},
+			},
+			"kroleonly": {
+				ID:         "id_roleonly",
+				KeyID:      "kroleonly",
+				SecretHash: secretHash,
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleIngestServer},
+			},
+		},
+	}
+
+	unary := UnaryAuthInterceptor(
+		store,
+		nil,
+		serverSecret,
+		GRPCWithDefaultCollector("payments"),
+		GRPCWithCollectors([]string{"payments", "analytics"}),
+	)
+
+	tests := []struct {
+		name     string
+		token    string
+		method   string
+		md       []string
+		wantCode codes.Code
+	}{
+		{
+			name:     "matching collector and env allowed",
+			token:    "lz_sec_live_kpay_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "payments", "x-loza-env", "prod"},
+			wantCode: codes.OK,
+		},
+		{
+			name:     "default collector fallback allowed",
+			token:    "lz_sec_live_kpay_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-env", "prod"},
+			wantCode: codes.OK,
+		},
+		{
+			name:     "other collector denied",
+			token:    "lz_sec_live_kpay_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "analytics", "x-loza-env", "prod"},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "unconfigured collector denied",
+			token:    "lz_sec_live_kpay_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "unknown", "x-loza-env", "prod"},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "wrong environment denied",
+			token:    "lz_sec_live_kpay_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "payments", "x-loza-env", "staging"},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "missing environment denied",
+			token:    "lz_sec_live_kpay_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "payments"},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "logs:write grant allowed on OTLP Export",
+			token:    "lz_sec_live_klogs_" + secret,
+			method:   "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+			md:       []string{"x-loza-collector", "payments", "x-loza-env", "prod"},
+			wantCode: codes.OK,
+		},
+		{
+			name:     "logs:write grant denied on LozaIngest.Ingest",
+			token:    "lz_sec_live_klogs_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "payments", "x-loza-env", "prod"},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "role-only key denied when collectors are configured",
+			token:    "lz_sec_live_kroleonly_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "payments", "x-loza-env", "prod"},
+			wantCode: codes.PermissionDenied,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pairs := append([]string{"authorization", "Bearer " + tc.token}, tc.md...)
+			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(pairs...))
+			called := false
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: tc.method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+				called = true
+				return "ok", nil
+			})
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("got code %v (err=%v), want %v", status.Code(err), err, tc.wantCode)
+			}
+			if tc.wantCode == codes.OK && !called {
+				t.Fatal("expected handler to be called")
+			}
+			if tc.wantCode != codes.OK && called {
+				t.Fatal("handler must not be invoked on denied call")
+			}
+		})
 	}
 }
