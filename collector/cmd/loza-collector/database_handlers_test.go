@@ -294,3 +294,71 @@ func stringContains(body, needle string) bool {
 	}
 	return false
 }
+
+type capturingLQLCompiler struct {
+	lastReq LQLCompileRequest
+}
+
+func (c *capturingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+	c.lastReq = req
+	return ParameterizedPlan{SQL: "SELECT value", Args: []any{}, Limit: req.Limit}, nil
+}
+
+func (*capturingLQLCompiler) Close(context.Context) error { return nil }
+
+func TestHandlersPassConnectionAwareSchemaToLQLCompiler(t *testing.T) {
+	connection := &fakeDatabaseConnection{info: database.Metadata{
+		Name: "ch_custom", Backend: "clickhouse", Table: "custom_loza_events",
+	}}
+	compiler := &capturingLQLCompiler{}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "ch_custom",
+				backend:      "clickhouse",
+				table:        "custom_loza_events",
+				rawColumn:    "payload",
+				schema:       map[string]string{"svc": "service"},
+				queryTimeout: time.Second,
+			}},
+		},
+		databaseConnections: map[string]database.Connection{"ch_custom": connection},
+		lqlCompiler:         compiler,
+	}
+
+	t.Run("HandleDatabaseQuery", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/query", strings.NewReader(`{"connection":"ch_custom","query":"from events | take 5","limit":5}`))
+		request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+		recorder := httptest.NewRecorder()
+		state.HandleDatabaseQuery(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+		}
+		if compiler.lastReq.Schema == nil {
+			t.Fatal("HandleDatabaseQuery passed nil Schema")
+		}
+		events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
+		if events["physical"] != "custom_loza_events" {
+			t.Fatalf("physical table = %v, want custom_loza_events", events["physical"])
+		}
+	})
+
+	t.Run("HandleLQLQuery", func(t *testing.T) {
+		compiler.lastReq = LQLCompileRequest{}
+		request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(`{"connection":"ch_custom","query":"from events | take 5","limit":5}`))
+		request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+		recorder := httptest.NewRecorder()
+		state.HandleLQLQuery(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+		}
+		if compiler.lastReq.Schema == nil {
+			t.Fatal("HandleLQLQuery passed nil Schema")
+		}
+		events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
+		if events["physical"] != "custom_loza_events" {
+			t.Fatalf("physical table = %v, want custom_loza_events", events["physical"])
+		}
+	})
+}
