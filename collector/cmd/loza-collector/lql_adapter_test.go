@@ -32,7 +32,7 @@ func requireLQLBinary() bool {
 	}
 }
 
-func resolveLQLBinary() (string, bool) {
+func findTestLQLBinary() (string, bool) {
 	if binary := strings.TrimSpace(os.Getenv("LOZA_LQL_BINARY")); binary != "" {
 		if info, err := os.Stat(binary); err == nil && !info.IsDir() {
 			return binary, true
@@ -65,7 +65,7 @@ func resolveLQLBinary() (string, bool) {
 
 func testLQLBinary(t *testing.T) string {
 	t.Helper()
-	if binary, ok := resolveLQLBinary(); ok {
+	if binary, ok := findTestLQLBinary(); ok {
 		return binary
 	}
 	if binary := strings.TrimSpace(os.Getenv("LOZA_LQL_BINARY")); binary != "" {
@@ -655,5 +655,44 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 		if want := "SELECT '" + query + "'"; body.Plan.SQL != want {
 			t.Fatalf("request %q got SQL %q, want %q (protocol desync)", query, body.Plan.SQL, want)
 		}
+	}
+}
+
+func TestResolveLQLBinaryFallsBackToPATH(t *testing.T) {
+	binDir := t.TempDir()
+	binName := "lql-test-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(binDir, binName)
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake lql binary: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	// Missing absolute path should fall back to PATH lookup by base name.
+	missingAbs := filepath.Join(t.TempDir(), "nonexistent", binName)
+	resolved, err := resolveLQLBinary(missingAbs)
+	if err != nil {
+		t.Fatalf("resolveLQLBinary(%q) failed: %v", missingAbs, err)
+	}
+	if resolved != binPath {
+		t.Fatalf("resolved = %q, want %q", resolved, binPath)
+	}
+}
+
+func TestResolveLQLBinaryReturnsActionableErrorWhenAbsent(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	missingPath := filepath.Join(t.TempDir(), "missing-lql-binary")
+
+	_, err := resolveLQLBinary(missingPath)
+	if err == nil {
+		t.Fatal("expected error for missing LQL binary, got nil")
+	}
+	if !strings.Contains(err.Error(), missingPath) {
+		t.Fatalf("expected error to name binary path %q, got: %v", missingPath, err)
+	}
+	if !strings.Contains(err.Error(), "lql.enabled: false") {
+		t.Fatalf("expected error to mention lql.enabled: false, got: %v", err)
 	}
 }

@@ -3,13 +3,20 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/astraive/loza/collector/internal/auth"
+	collectorconfig "github.com/astraive/loza/collector/internal/config"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	_ "github.com/marcboeker/go-duckdb"
+	"golang.org/x/time/rate"
 )
 
 func scopedRequest(method, path, collector, environment, body string) *http.Request {
@@ -200,5 +207,277 @@ func TestScopedTailAndReplayAreRejected(t *testing.T) {
 				t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
 			}
 		})
+	}
+}
+
+func TestScopedSchemaAndBlueprintHandlersAreRejectedDirectly(t *testing.T) {
+	db, err := sql.Open("duckdb", filepath.Join(t.TempDir(), "scoped_blueprint.db"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE TABLE events (id INTEGER)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+
+	originalRegistry := []collectorconfig.SchemaRegistryEntry{
+		{
+			SchemaVersion:  "v1",
+			EventVersion:   "v1",
+			RequiredFields: []string{"schema_version", "event_version", "event_id", "event", "timestamp"},
+		},
+	}
+	cfg := testCollectorConfig()
+	cfg.duckDBDriver = "duckdb"
+	cfg.duckDBTable = "events"
+	cfg.schemaRegistryFile = filepath.Join(t.TempDir(), "registry.json")
+	cfg.schemaRegistry = cloneRegistryForTest(originalRegistry)
+
+	state := &collectorState{
+		cfg:     cfg,
+		queryDB: db,
+	}
+
+	schemaReq := scopedRequest(
+		http.MethodPost,
+		"/collectors/collector-a/schema/publish",
+		"collector-a",
+		"prod",
+		`{"schema_version":"v1","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp","only_collector_a_field"]}`,
+	)
+	schemaRec := httptest.NewRecorder()
+	state.handleSchemaPublish(schemaRec, schemaReq)
+	if schemaRec.Code != http.StatusBadRequest {
+		t.Fatalf("direct scoped handleSchemaPublish status = %d, want %d (body=%s)", schemaRec.Code, http.StatusBadRequest, schemaRec.Body.String())
+	}
+	var schemaResp map[string]any
+	if err := json.Unmarshal(schemaRec.Body.Bytes(), &schemaResp); err != nil {
+		t.Fatalf("decode schema publish response: %v", err)
+	}
+	if schemaResp["error"] != "scoped_operation_unsupported" {
+		t.Fatalf("schema publish error = %#v, want scoped_operation_unsupported", schemaResp["error"])
+	}
+	if !reflect.DeepEqual(state.config().schemaRegistry, originalRegistry) {
+		t.Fatalf("schemaRegistry was mutated: got %#v, want %#v", state.config().schemaRegistry, originalRegistry)
+	}
+
+	bpReq := scopedRequest(
+		http.MethodPost,
+		"/collectors/collector-a/schema/blueprint",
+		"collector-a",
+		"prod",
+		`{"name":"a-bp","columns":{"collector_a_marker_col":{"json_path":"marker","duckdb_type":"TEXT"}}}`,
+	)
+	bpRec := httptest.NewRecorder()
+	state.handleBlueprintPublish(bpRec, bpReq)
+	if bpRec.Code != http.StatusBadRequest {
+		t.Fatalf("direct scoped handleBlueprintPublish status = %d, want %d (body=%s)", bpRec.Code, http.StatusBadRequest, bpRec.Body.String())
+	}
+	var bpResp map[string]any
+	if err := json.Unmarshal(bpRec.Body.Bytes(), &bpResp); err != nil {
+		t.Fatalf("decode blueprint publish response: %v", err)
+	}
+	if bpResp["error"] != "scoped_operation_unsupported" {
+		t.Fatalf("blueprint publish error = %#v, want scoped_operation_unsupported", bpResp["error"])
+	}
+	if columnExists(t, db, "collector_a_marker_col") {
+		t.Fatal("collector_a_marker_col was added to events table despite canonical scoped rejection")
+	}
+}
+
+func TestScopedSchemaAndBlueprintHTTPIntegration(t *testing.T) {
+	db, err := sql.Open("duckdb", filepath.Join(t.TempDir(), "integration.db"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE TABLE events (id INTEGER, collector VARCHAR, environment VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+
+	originalRegistry := []collectorconfig.SchemaRegistryEntry{
+		{
+			SchemaVersion:  "v1",
+			EventVersion:   "v1",
+			RequiredFields: []string{"schema_version", "event_version", "event_id", "event", "timestamp"},
+		},
+	}
+
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authServerSecret = "test-auth-server-secret"
+	cfg.authCacheTTL = time.Minute
+	cfg.authNegativeCacheTTL = time.Second
+	cfg.authDefaultCollector = "default"
+	cfg.authCollectors = []string{"collector-a", "collector-b", "default"}
+	cfg.authKeys = []collectorAuthKey{
+		{
+			name:        "admin-a",
+			keyID:       "kadmina",
+			secret:      "adminasecret",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin},
+			allowedEnvs: []string{"prod"},
+		},
+		{
+			name:        "ingest-b",
+			keyID:       "kingestb",
+			secret:      "ingestbsecret",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-b",
+			permissions: []auth.Permission{auth.PermEventsWrite, auth.PermEventsRead},
+			allowedEnvs: []string{"prod"},
+		},
+		{
+			name:   "legacy-schema-writer",
+			keyID:  "kschemaw",
+			secret: "schemawsecret",
+			kind:   auth.KeyKindSecret,
+			roles:  []auth.Role{auth.RoleProjectAdmin},
+		},
+	}
+	cfg.duckDBDriver = "duckdb"
+	cfg.duckDBTable = "events"
+	cfg.schemaMode = "enforce"
+	cfg.schemaSchemaVersion = "v1"
+	cfg.schemaEventVersion = "v1"
+	cfg.schemaRegistryFile = filepath.Join(t.TempDir(), "registry.json")
+	cfg.schemaRegistry = cloneRegistryForTest(originalRegistry)
+
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		queryDB:     db,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+
+	srv := httptest.NewServer(buildMux(state))
+	defer srv.Close()
+
+	keyAdminA := "lz_sec_live_kadmina_adminasecret"
+	keyIngestB := "lz_sec_live_kingestb_ingestbsecret"
+	keySchemaWrite := "lz_sec_live_kschemaw_schemawsecret"
+
+	doReq := func(method, path, apiKey, env, body string) (int, string) {
+		t.Helper()
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req, err := http.NewRequest(method, srv.URL+path, reader)
+		if err != nil {
+			t.Fatalf("new request %s %s: %v", method, path, err)
+		}
+		req.Header.Set("X-API-Key", apiKey)
+		if env != "" {
+			req.Header.Set("X-Loza-Env", env)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do request %s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response %s %s: %v", method, path, err)
+		}
+		return resp.StatusCode, string(raw)
+	}
+
+	// 1. Canonical scoped schema publish must be rejected with 400 scoped_operation_unsupported.
+	status, body := doReq(
+		http.MethodPost,
+		"/collectors/collector-a/schema/publish",
+		keyAdminA,
+		"prod",
+		`{"schema_version":"v1","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp","only_collector_a_field"]}`,
+	)
+	if status != http.StatusBadRequest {
+		t.Fatalf("scoped schema publish status = %d, want %d (body=%s)", status, http.StatusBadRequest, body)
+	}
+	if !strings.Contains(body, `"scoped_operation_unsupported"`) {
+		t.Fatalf("scoped schema publish body = %s, want scoped_operation_unsupported", body)
+	}
+	if !reflect.DeepEqual(state.config().schemaRegistry, originalRegistry) {
+		t.Fatalf("schemaRegistry was mutated: got %#v, want %#v", state.config().schemaRegistry, originalRegistry)
+	}
+
+	// 2. Canonical scoped blueprint publish must be rejected with 400 scoped_operation_unsupported.
+	status, body = doReq(
+		http.MethodPost,
+		"/collectors/collector-a/schema/blueprint",
+		keyAdminA,
+		"prod",
+		`{"name":"a-bp","columns":{"collector_a_marker_col":{"json_path":"marker","duckdb_type":"TEXT"}}}`,
+	)
+	if status != http.StatusBadRequest {
+		t.Fatalf("scoped blueprint publish status = %d, want %d (body=%s)", status, http.StatusBadRequest, body)
+	}
+	if !strings.Contains(body, `"scoped_operation_unsupported"`) {
+		t.Fatalf("scoped blueprint publish body = %s, want scoped_operation_unsupported", body)
+	}
+	if columnExists(t, db, "collector_a_marker_col") {
+		t.Fatal("collector_a_marker_col was added to events table despite canonical scoped rejection")
+	}
+
+	// 3. collector-b schema and blueprint reads must not show rejected fields/columns.
+	status, body = doReq(http.MethodGet, "/collectors/collector-b/schema", keyIngestB, "prod", "")
+	if status != http.StatusOK {
+		t.Fatalf("collector-b GET schema status = %d, want %d (body=%s)", status, http.StatusOK, body)
+	}
+	if strings.Contains(body, "only_collector_a_field") {
+		t.Fatalf("collector-b schema unexpectedly contains rejected field: %s", body)
+	}
+
+	status, body = doReq(http.MethodGet, "/collectors/collector-b/schema/blueprint", keyIngestB, "prod", "")
+	if status != http.StatusOK {
+		t.Fatalf("collector-b GET blueprint status = %d, want %d (body=%s)", status, http.StatusOK, body)
+	}
+	if strings.Contains(body, "collector_a_marker_col") {
+		t.Fatalf("collector-b blueprint unexpectedly contains rejected column: %s", body)
+	}
+
+	// 4. collector-b ingest must continue to accept valid v1 events.
+	status, body = doReq(
+		http.MethodPost,
+		"/collectors/collector-b/events",
+		keyIngestB,
+		"prod",
+		`{"schema_version":"v1","event_version":"v1","event_id":"evt-b-2","event":"order.created","service":"checkout","kind":"event","timestamp":"2026-12-11T00:00:01Z","level":"info","outcome":"success"}`,
+	)
+	if status != http.StatusAccepted {
+		t.Fatalf("collector-b ingest status = %d, want %d (body=%s)", status, http.StatusAccepted, body)
+	}
+
+	// 5. Legacy root routes must continue to work when auth.default_collector is configured.
+	status, body = doReq(
+		http.MethodPost,
+		"/schema/publish",
+		keySchemaWrite,
+		"",
+		`{"schema_version":"v2","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp"]}`,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("legacy schema publish status = %d, want %d (body=%s)", status, http.StatusOK, body)
+	}
+
+	status, body = doReq(
+		http.MethodPost,
+		"/schema/blueprint",
+		keySchemaWrite,
+		"",
+		`{"name":"legacy-bp","columns":{"legacy_marker_col":{"json_path":"marker","duckdb_type":"TEXT"}}}`,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("legacy blueprint publish status = %d, want %d (body=%s)", status, http.StatusOK, body)
+	}
+	if !columnExists(t, db, "legacy_marker_col") {
+		t.Fatal("legacy_marker_col was not added by legacy blueprint publish")
 	}
 }
