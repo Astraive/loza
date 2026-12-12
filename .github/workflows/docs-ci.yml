@@ -5,6 +5,15 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "skills/**"
+      - "examples/collector-docker/README.md"
+      - "collector/docs/**"
+      - "collector/internal/config/schema.go"
+      - "collector/internal/config/collector_docs_validation_test.go"
+      - "collector/internal/config/sink_reference_docs_test.go"
+      - "collector/cmd/loza-collector/config.go"
+      - "collector/internal/metrics/names.go"
+      - "collector/deploy/docker/docker-entrypoint.sh"
       - "README.md"
       - "CHANGELOG.md"
       - "scripts/check_docs_versions.py"
@@ -14,6 +23,15 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "skills/**"
+      - "examples/collector-docker/README.md"
+      - "collector/docs/**"
+      - "collector/internal/config/schema.go"
+      - "collector/internal/config/collector_docs_validation_test.go"
+      - "collector/internal/config/sink_reference_docs_test.go"
+      - "collector/cmd/loza-collector/config.go"
+      - "collector/internal/metrics/names.go"
+      - "collector/deploy/docker/docker-entrypoint.sh"
       - "README.md"
       - "CHANGELOG.md"
       - "scripts/check_docs_versions.py"
@@ -38,3 +56,15 @@ jobs:
         run: python -m pip install --quiet pytest
       - name: Test the docs check
         run: python -m pytest -q scripts/tests/test_check_docs_versions.py
+
+  collector-docs-validation:
+    name: Validate collector docs against runtime schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+      - name: Validate collector YAML examples, env vars, metrics, and paths
+        working-directory: collector
+        run: go test -v ./internal/config -run 'TestCollectorDocs|TestSinkReferenceExamplesLoadThroughStrictConfigLoader'

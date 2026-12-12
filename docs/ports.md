@@ -6,10 +6,9 @@
 
 | Port | Service | Protocol | Config Key | Env Var |
 |------|---------|----------|------------|---------|
-| 9308 | Collector HTTP | HTTP | `server.port` | `COLLECTOR_SERVER_PORT` |
-| 9309 | Collector gRPC | gRPC | `grpc.port` | `COLLECTOR_GRPC_PORT` |
-| 9310 | Collector GraphQL | HTTP | `graphql.port` | `COLLECTOR_GRAPHQL_PORT` |
-| 9311 | Collector Metrics | HTTP | `metrics.port` | `COLLECTOR_METRICS_PORT` |
+| 9308 | Collector HTTP (including `/metrics`) | HTTP | `collector.addr` / `collector.server.http.addr` | `COLLECTOR_ADDR` |
+| 9309 | Collector gRPC | gRPC | `collector.server.grpc.port` | — (YAML only) |
+| 9310 | Collector GraphQL | HTTP | `collector.server.graphql.port` | — (YAML only) |
 | 9312 | Cortex HTTP | HTTP | `server.port` | `CORTEX_SERVER_PORT` |
 | 9313 | Cortex gRPC | gRPC | `grpc.port` | `CORTEX_GRPC_PORT` |
 | 9314 | Cortex WebSocket | WS | `websocket.port` | `CORTEX_WS_PORT` |
@@ -18,6 +17,8 @@
 | 9317 | Worker Admin | HTTP | — | Reserved |
 | 9318 | Internal Gateway | HTTP | — | Reserved |
 | 9319 | Reserved | — | — | Reserved |
+
+> Prometheus metrics are served on the Collector HTTP listener (port `9308`) at `/metrics` (`routes.metrics`, enabled via `metrics.prometheus: true` in `collector/loza-collector.defaults.yaml`).
 
 ## UI
 
@@ -86,19 +87,21 @@ LOZA_RS_CONFIG=/etc/loza/prod.yaml cargo run
 
 **Docker:**
 
+Pass a mounted config file via `LOZA_CONFIG_FILE` (or inline YAML via `LOZA_CONFIG`), which the container entrypoint writes to `/app/config.yaml`:
+
 ```bash
 docker run -v /host/config.yaml:/etc/loza/config.yaml \
-  -e LOZA_COLLECTOR_CONFIG=/etc/loza/config.yaml \
+  -e LOZA_CONFIG_FILE=/etc/loza/config.yaml \
   ghcr.io/astraive/loza:latest
 ```
 
 ### 3. Environment variables
 
-All config values can be overridden via env vars. Keep API keys and DSN credentials in environment variables or a secret manager.
+Supported settings can be overridden via env vars. Keep API keys and DSN credentials in environment variables or a secret manager.
 
 ```bash
 # Non-secret overrides
-COLLECTOR_SERVER_PORT=9308
+COLLECTOR_ADDR=:9308
 CORTEX_SERVER_PORT=9312
 LOZA_ENVIRONMENT=production
 
