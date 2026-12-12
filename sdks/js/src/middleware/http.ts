@@ -1,16 +1,20 @@
-import { Logger } from '../core/logger.ts';
+import type { Logger } from '../core/logger.ts';
+import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
 import { runWithEvent } from '../core/context.ts';
+import { extractTraceContext } from '../core/trace-context.ts';
 
 export interface HttpMiddlewareOptions {
   service?: string;
+  logger?: Logger;
 }
 
 export function lozaHttpMiddleware(opts: HttpMiddlewareOptions = {}) {
-  const loza = new Logger({ service: opts.service });
+  const loza = opts.logger ?? defaultLogger();
 
   return (req: any, res: any, next: any) => {
     const startedAt = Date.now();
+    const traceCtx = extractTraceContext(req.headers);
 
     const ev = loza.startHTTPEvent({
       event: `${req.method} ${req.url}`,
@@ -18,6 +22,12 @@ export function lozaHttpMiddleware(opts: HttpMiddlewareOptions = {}) {
       method: req.method,
       path: req.url,
       service: opts.service,
+      requestId: traceCtx.requestId || undefined,
+      traceId: traceCtx.traceId,
+      spanId: traceCtx.spanId,
+      parentId: traceCtx.parentId || undefined,
+      traceFlags: traceCtx.traceFlags,
+      traceState: traceCtx.traceState || undefined,
     });
 
     loza.enrich(ev,

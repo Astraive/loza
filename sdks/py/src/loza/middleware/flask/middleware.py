@@ -4,6 +4,8 @@ import time
 from typing import Callable, Iterable
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.http_context import extract_wsgi_headers
+from ...core.logger import _current_event
 
 
 class Middleware:
@@ -15,6 +17,7 @@ class Middleware:
         self.config = config
 
     def wrap_scope(self, environ: dict) -> object:
+        trace_ctx = extract_wsgi_headers(environ)
         return StartHTTPEvent(
             None,
             Params(
@@ -24,6 +27,12 @@ class Middleware:
                 path=environ.get("PATH_INFO", ""),
                 route=environ.get("PATH_INFO", ""),
                 service=self.service,
+                request_id=trace_ctx["request_id"],
+                trace_id=trace_ctx["trace_id"],
+                span_id=trace_ctx["span_id"],
+                parent_id=trace_ctx["parent_id"],
+                tracestate=trace_ctx["tracestate"],
+                trace_flags=trace_ctx["trace_flags"],
             ),
         )
 
@@ -64,6 +73,7 @@ class Middleware:
             ctx.params.status_code = accepted_status_code
             return response_writer
 
+        token = _current_event.set(ctx)
         try:
             Enrich(
                 ctx,
@@ -76,6 +86,8 @@ class Middleware:
             _finish_error_best_effort(ctx, exc, Bool("panic", True))
             _emit_best_effort(ctx)
             raise
+        finally:
+            _current_event.reset(token)
 
         def stream_response() -> Iterable[bytes]:
             nonlocal response_bytes

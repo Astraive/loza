@@ -22,8 +22,16 @@ def RequestIDFromContext(ctx: EventContext) -> str:
 
 
 def TraceIDFromContext(ctx: EventContext) -> str:
-    return ctx.trace_id or ""
+    return ctx.trace_id or ctx.params.trace_id or ""
 
 
 def SpanIDFromContext(ctx: EventContext) -> str:
-    return ctx.span_id or ""
+    return ctx.span_id or ctx.params.span_id or ""
+
+
+def ParentIDFromContext(ctx: EventContext) -> str:
+    return ctx.parent_id or ctx.params.parent_id or ""
+
+
+def TraceStateFromContext(ctx: EventContext) -> str:
+    return ctx.tracestate or ctx.params.tracestate or ""

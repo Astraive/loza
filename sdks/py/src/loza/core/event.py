@@ -53,6 +53,9 @@ class Params:
     request_id: str = ""
     trace_id: str = ""
     span_id: str = ""
+    parent_id: str = ""
+    tracestate: str = ""
+    trace_flags: str = ""
     incident_id: str = ""
     user_id: str = ""
     tenant_id: str = ""
@@ -71,6 +74,9 @@ class EventContext:
     request_id: str = field(default_factory=lambda: uuidv7_like("req"))
     trace_id: str = ""
     span_id: str = ""
+    parent_id: str = ""
+    tracestate: str = ""
+    trace_flags: str = ""
     incident_id: str = ""
     started_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     finished_at: datetime | None = None
@@ -250,8 +256,12 @@ class EventContext:
             payload["tenant"] = dict(self.tenant)
         if self.resource:
             payload["resource"] = dict(self.resource)
-        if self.attrs:
-            payload["attrs"] = dict(self.attrs)
+        attrs_payload = dict(self.attrs)
+        parent_id = self.params.parent_id or self.parent_id
+        if parent_id and "parent_id" not in attrs_payload:
+            attrs_payload["parent_id"] = parent_id
+        if attrs_payload:
+            payload["attrs"] = attrs_payload
         if self.error:
             payload["error"] = dict(self.error)
         if self.pii:

@@ -1,12 +1,15 @@
-import { Logger } from '../core/logger.ts';
+import type { Logger } from '../core/logger.ts';
+import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
+import { extractTraceContext } from '../core/trace-context.ts';
 
 export interface FastifyPluginOptions {
   service?: string;
+  logger?: Logger;
 }
 
 export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
-  const loza = new Logger({ service: opts.service });
+  const loza = opts.logger ?? defaultLogger();
 
   return async (request: any, reply: any) => {
     const startedAt = Date.now();
@@ -16,6 +19,7 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
     // Prefer Fastify's stable route pattern (e.g. /users/:id) over the raw URL;
     // when it is unavailable, fall back to the query-stripped pathname.
     const route = request.routeOptions?.url || path;
+    const traceCtx = extractTraceContext(request.headers);
 
     // The event is passed explicitly to finish/emit below. Fastify runs
     // downstream handlers after this hook returns, so there is no callback to
@@ -29,6 +33,12 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
       path,
       route,
       service: opts.service,
+      requestId: traceCtx.requestId || undefined,
+      traceId: traceCtx.traceId,
+      spanId: traceCtx.spanId,
+      parentId: traceCtx.parentId || undefined,
+      traceFlags: traceCtx.traceFlags,
+      traceState: traceCtx.traceState || undefined,
     });
 
     loza.enrich(ev,

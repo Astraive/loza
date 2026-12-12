@@ -4,6 +4,8 @@ import time
 from typing import Any, Awaitable, Callable
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.http_context import extract_asgi_headers
+from ...core.logger import _current_event
 from .response import ResponseCapture
 
 
@@ -18,6 +20,7 @@ class Middleware:
         self.route_resolver = route_resolver
 
     def _event_context(self, scope: dict[str, Any], route: str) -> object:
+        trace_ctx = extract_asgi_headers(scope)
         return StartHTTPEvent(
             None,
             Params(
@@ -27,6 +30,12 @@ class Middleware:
                 path=scope.get("path", ""),
                 route=route,
                 service=self.service,
+                request_id=trace_ctx["request_id"],
+                trace_id=trace_ctx["trace_id"],
+                span_id=trace_ctx["span_id"],
+                parent_id=trace_ctx["parent_id"],
+                tracestate=trace_ctx["tracestate"],
+                trace_flags=trace_ctx["trace_flags"],
             ),
         )
 
@@ -57,8 +66,10 @@ class Middleware:
                 capture.record(body_bytes=len(message.get("body", b"")))
             await send(message)
 
+        token = None
         try:
             ctx = self.wrap_scope(scope)
+            token = _current_event.set(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", _header(scope, b"user-agent")),
@@ -89,6 +100,8 @@ class Middleware:
                 pass
             raise
         finally:
+            if token is not None:
+                _current_event.reset(token)
             if ctx is not None:
                 try:
                     Emit(ctx)

@@ -1,9 +1,12 @@
-import { Logger } from '../core/logger.ts';
+import type { Logger } from '../core/logger.ts';
+import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
 import { runWithEvent } from '../core/context.ts';
+import { extractTraceContext } from '../core/trace-context.ts';
 
 export interface NextMiddlewareOptions {
   service?: string;
+  logger?: Logger;
 }
 
 /** Validate an IPv4 literal without relying on Node's `node:net` (unavailable in Edge). */
@@ -65,11 +68,12 @@ function remoteIpFromForwardedFor(value: string | null | undefined): string {
 }
 
 export function lozaNextMiddleware(opts: NextMiddlewareOptions = {}) {
-  const loza = new Logger({ service: opts.service });
+  const loza = opts.logger ?? defaultLogger();
 
   return async (request: any, event: any) => {
     const startedAt = Date.now();
     const route = request.nextUrl?.pathname || request.url || '';
+    const traceCtx = extractTraceContext(request.headers);
 
     const ev = loza.startHTTPEvent({
       event: `${request.method || 'GET'} ${route}`,
@@ -78,6 +82,12 @@ export function lozaNextMiddleware(opts: NextMiddlewareOptions = {}) {
       path: route,
       route,
       service: opts.service,
+      requestId: traceCtx.requestId || undefined,
+      traceId: traceCtx.traceId,
+      spanId: traceCtx.spanId,
+      parentId: traceCtx.parentId || undefined,
+      traceFlags: traceCtx.traceFlags,
+      traceState: traceCtx.traceState || undefined,
     });
 
     loza.enrich(ev,
