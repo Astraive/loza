@@ -2,7 +2,11 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,46 +14,135 @@ import (
 
 	"github.com/astraive/loza/collector/internal/otlpconv"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+const defaultOTLPMaxBodyBytes int64 = 10 * 1024 * 1024
 
 // handleOTLPLogs converts an OTLP/HTTP logs request into collector events.
 // Detailed errors are logged server-side; clients only receive stable error
 // codes and messages so internal implementation and infrastructure details
 // (for example "dedupe unavailable: ...") are never reflected back to them.
 func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) {
+	req := &collectorlogsv1.ExportLogsServiceRequest{}
+	s.handleOTLPRequest(
+		w, r, req,
+		func(cfg otlpconv.Config) ([][]byte, error) {
+			return otlpconv.ConvertExportLogsRequest(req, cfg)
+		},
+		func(rejected int64) proto.Message {
+			resp := &collectorlogsv1.ExportLogsServiceResponse{}
+			if rejected > 0 {
+				resp.PartialSuccess = &collectorlogsv1.ExportLogsPartialSuccess{
+					RejectedLogRecords: rejected,
+				}
+			}
+			return resp
+		},
+	)
+}
+
+// handleOTLPTraces converts an OTLP/HTTP trace request into collector events.
+func (s *collectorState) handleOTLPTraces(w http.ResponseWriter, r *http.Request) {
+	req := &collectortracev1.ExportTraceServiceRequest{}
+	s.handleOTLPRequest(
+		w, r, req,
+		func(cfg otlpconv.Config) ([][]byte, error) {
+			return otlpconv.ConvertExportTraceRequest(req, cfg)
+		},
+		func(rejected int64) proto.Message {
+			resp := &collectortracev1.ExportTraceServiceResponse{}
+			if rejected > 0 {
+				resp.PartialSuccess = &collectortracev1.ExportTracePartialSuccess{
+					RejectedSpans: rejected,
+				}
+			}
+			return resp
+		},
+	)
+}
+
+// handleOTLPMetrics converts an OTLP/HTTP metrics request into collector events.
+func (s *collectorState) handleOTLPMetrics(w http.ResponseWriter, r *http.Request) {
+	req := &collectormetricsv1.ExportMetricsServiceRequest{}
+	s.handleOTLPRequest(
+		w, r, req,
+		func(cfg otlpconv.Config) ([][]byte, error) {
+			return otlpconv.ConvertExportMetricsRequest(req, cfg)
+		},
+		func(rejected int64) proto.Message {
+			resp := &collectormetricsv1.ExportMetricsServiceResponse{}
+			if rejected > 0 {
+				resp.PartialSuccess = &collectormetricsv1.ExportMetricsPartialSuccess{
+					RejectedDataPoints: rejected,
+				}
+			}
+			return resp
+		},
+	)
+}
+
+func (s *collectorState) handleOTLPRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	req proto.Message,
+	convert func(otlpconv.Config) ([][]byte, error),
+	buildResponse func(rejected int64) proto.Message,
+) {
 	s.metrics.requestsTotal.Add(1)
+	cfg := s.config()
+
+	if cfg.rateLimitEnabled && s.rateLimiter != nil && !s.rateLimiter.Allow() {
+		s.metrics.requestsLimited.Add(1)
+		s.metrics.eventsRejected.Add(1)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited", "message": "collector rate limit exceeded"})
+		return
+	}
+
 	if !s.isAuthorized(r) {
 		s.metrics.requestsAuthErr.Add(1)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	cfg := s.config()
-	body, err := io.ReadAll(io.LimitReader(r.Body, cfg.maxBodyBytes))
-	if err != nil {
-		logJSON("warn", "collector_otlp_body_read_failed", map[string]any{"error": err.Error()})
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_otlp_request", "message": "failed to read OTLP request body"})
+
+	scope, scoped := canonicalCollectorScope(r)
+	if isCanonicalCollectorRoute(r) && !scoped {
+		s.metrics.eventsRejected.Add(1)
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_missing", "message": "authorized collector scope is required"})
 		return
 	}
 
-	req := &collectorlogsv1.ExportLogsServiceRequest{}
+	maxBodyBytes := cfg.maxBodyBytes
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = defaultOTLPMaxBodyBytes
+	}
+
+	body, statusCode, errCode, errMsg := readOTLPBody(r, maxBodyBytes)
+	if errCode != "" {
+		writeJSON(w, statusCode, map[string]any{"error": errCode, "message": errMsg})
+		return
+	}
+
 	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	switch {
-	case strings.Contains(contentType, "application/x-protobuf"), strings.Contains(contentType, "application/protobuf"):
+	isProtobuf := strings.Contains(contentType, "application/x-protobuf") || strings.Contains(contentType, "application/protobuf")
+	if isProtobuf {
 		if err := proto.Unmarshal(body, req); err != nil {
 			logJSON("warn", "collector_otlp_protobuf_decode_failed", map[string]any{"error": err.Error()})
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_otlp_protobuf", "message": "invalid OTLP protobuf payload"})
 			return
 		}
-	default:
-		if err := protojson.Unmarshal(body, req); err != nil {
-			if enumErr := rejectUnknownEnumNames(body, req.ProtoReflect().Descriptor()); enumErr != nil {
+	} else {
+		jsonBody := normalizeOTLPJSONHexIDs(body)
+		if err := protojson.Unmarshal(jsonBody, req); err != nil {
+			if enumErr := rejectUnknownEnumNames(jsonBody, req.ProtoReflect().Descriptor()); enumErr != nil {
 				err = enumErr
 			} else {
 				proto.Reset(req)
-				err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(body, req)
+				err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(jsonBody, req)
 			}
 			if err != nil {
 				logJSON("warn", "collector_otlp_json_decode_failed", map[string]any{"error": err.Error()})
@@ -59,7 +152,7 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	events, err := otlpconv.ConvertExportLogsRequest(req, otlpconv.Config{
+	events, err := convert(otlpconv.Config{
 		SchemaVersion:  cfg.schemaSchemaVersion,
 		EventVersion:   cfg.schemaEventVersion,
 		DefaultService: cfg.boundServiceName,
@@ -69,13 +162,161 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "otlp_conversion_failed", "message": "failed to convert OTLP payload"})
 		return
 	}
-	accepted, err := s.handleIngestBatch(r.Context(), events)
-	if err != nil {
-		logJSON("error", "collector_otlp_ingest_failed", map[string]any{"error": err.Error()})
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "otlp_ingest_failed", "message": "OTLP ingestion temporarily unavailable"})
+
+	if cfg.maxEventsPerRequest > 0 && len(events) > cfg.maxEventsPerRequest {
+		s.metrics.eventsRejected.Add(int64(len(events)))
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "max_events_exceeded", "message": "max events per request exceeded"})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"partialSuccess": map[string]any{}, "accepted": accepted})
+
+	if scoped {
+		stampedEvents := make([][]byte, 0, len(events))
+		for _, raw := range events {
+			stamped, gerr := stampAuthorizedOwnership(raw, scope)
+			if gerr != nil {
+				s.metrics.eventsInvalid.Add(1)
+				logJSON("warn", "collector_otlp_ownership_failed", map[string]any{"code": gerr.Code, "error": gerr.Message})
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": "failed to stamp collector ownership"})
+				return
+			}
+			stampedEvents = append(stampedEvents, stamped)
+		}
+		events = stampedEvents
+	}
+
+	accepted := 0
+	if len(events) > 0 {
+		accepted, err = s.handleIngestBatch(r.Context(), events)
+		if err != nil {
+			logJSON("error", "collector_otlp_ingest_failed", map[string]any{"error": err.Error()})
+			var gerr *governanceError
+			if strings.HasPrefix(err.Error(), "rate_limited:") {
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited", "message": "key event rate limit exceeded"})
+				return
+			}
+			if errors.As(err, &gerr) {
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": gerr.Code, "message": "OTLP ingestion temporarily throttled"})
+				return
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "otlp_ingest_failed", "message": "OTLP ingestion temporarily unavailable"})
+			return
+		}
+	}
+
+	rejected := int64(len(events) - accepted)
+	if rejected < 0 {
+		rejected = 0
+	}
+	writeOTLPResponse(w, isProtobuf, buildResponse(rejected))
+}
+
+func readOTLPBody(r *http.Request, maxBodyBytes int64) ([]byte, int, string, string) {
+	reader := io.Reader(r.Body)
+	encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+	switch encoding {
+	case "", "identity":
+	case "gzip":
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			logJSON("warn", "collector_otlp_gzip_init_failed", map[string]any{"error": err.Error()})
+			return nil, http.StatusBadRequest, "invalid_otlp_request", "invalid gzip OTLP request body"
+		}
+		defer gz.Close()
+		reader = gz
+	default:
+		return nil, http.StatusUnsupportedMediaType, "unsupported_content_encoding", "unsupported Content-Encoding"
+	}
+
+	body, err := io.ReadAll(io.LimitReader(reader, maxBodyBytes+1))
+	if err != nil {
+		logJSON("warn", "collector_otlp_body_read_failed", map[string]any{"error": err.Error()})
+		return nil, http.StatusBadRequest, "invalid_otlp_request", "failed to read OTLP request body"
+	}
+	if int64(len(body)) > maxBodyBytes {
+		return nil, http.StatusRequestEntityTooLarge, "payload_too_large", "OTLP request body exceeds maximum size"
+	}
+	return body, 0, "", ""
+}
+
+func writeOTLPResponse(w http.ResponseWriter, isProtobuf bool, resp proto.Message) {
+	if isProtobuf {
+		raw, err := proto.Marshal(resp)
+		if err != nil {
+			logJSON("error", "collector_otlp_response_marshal_failed", map[string]any{"error": err.Error()})
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "otlp_response_failed", "message": "failed to encode OTLP response"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+		return
+	}
+	raw, err := protojson.Marshal(resp)
+	if err != nil {
+		logJSON("error", "collector_otlp_response_marshal_failed", map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "otlp_response_failed", "message": "failed to encode OTLP response"})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+// normalizeOTLPJSONHexIDs converts OTLP/JSON hex-encoded traceId (32 hex chars)
+// and spanId/parentSpanId (16 hex chars) into standard base64 strings so
+// protojson.Unmarshal decodes the exact underlying 16-byte and 8-byte IDs.
+// Existing base64 values and invalid JSON payloads are returned unchanged.
+func normalizeOTLPJSONHexIDs(data []byte) []byte {
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return data
+	}
+	if !rewriteOTLPHexIDs(root) {
+		return data
+	}
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		return data
+	}
+	return encoded
+}
+
+func rewriteOTLPHexIDs(node any) bool {
+	changed := false
+	switch typed := node.(type) {
+	case map[string]any:
+		for k, v := range typed {
+			if str, ok := v.(string); ok {
+				switch k {
+				case "traceId", "trace_id":
+					if len(str) == 32 {
+						if raw, err := hex.DecodeString(str); err == nil {
+							typed[k] = base64.StdEncoding.EncodeToString(raw)
+							changed = true
+						}
+					}
+				case "spanId", "span_id", "parentSpanId", "parent_span_id":
+					if len(str) == 16 {
+						if raw, err := hex.DecodeString(str); err == nil {
+							typed[k] = base64.StdEncoding.EncodeToString(raw)
+							changed = true
+						}
+					}
+				}
+				continue
+			}
+			if rewriteOTLPHexIDs(v) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if rewriteOTLPHexIDs(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // rejectUnknownEnumNames preserves known-field validation when protojson's

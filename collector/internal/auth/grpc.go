@@ -46,9 +46,27 @@ func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []
 		if err != nil {
 			return nil, err
 		}
+		if info != nil {
+			if perm, required := grpcMethodPermission(info.FullMethod); required && !authCtx.HasPermission(perm) {
+				return nil, status.Errorf(codes.PermissionDenied, "missing required permission: %s", perm)
+			}
+		}
 
 		ctx = WithAuthContext(ctx, authCtx)
 		return handler(ctx, req)
+	}
+}
+
+func grpcMethodPermission(fullMethod string) (Permission, bool) {
+	switch fullMethod {
+	case "/opentelemetry.proto.collector.logs.v1.LogsService/Export":
+		return PermLogsWrite, true
+	case "/opentelemetry.proto.collector.trace.v1.TraceService/Export":
+		return PermTracesWrite, true
+	case "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export":
+		return PermMetricsWrite, true
+	default:
+		return "", false
 	}
 }
 
