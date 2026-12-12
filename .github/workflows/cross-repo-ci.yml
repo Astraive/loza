@@ -271,8 +271,65 @@ jobs:
         working-directory: lozana
         env:
           LOZA_LIVE_COLLECTOR_URL: http://127.0.0.1:9308
+          INPUT_LOZANA_REF: ${{ inputs.lozana_ref }}
         run: |
-          bun run test:live
+          set -euo pipefail
+          if bun -e 'const pkg = JSON.parse(await Bun.file("package.json").text()); process.exit(pkg.scripts?.["test:live"] ? 0 : 1);'; then
+            bun run test:live
+          elif [ -n "${INPUT_LOZANA_REF:-}" ]; then
+            echo "ERROR: lozana/package.json at ref '${INPUT_LOZANA_REF}' does not define scripts['test:live']." >&2
+            exit 1
+          else
+            echo "::notice::Astraive/lozana at default ref does not yet define scripts['test:live']; running built-in live collector API smoke check."
+            bun -e '
+              const base = (process.env.LOZA_LIVE_COLLECTOR_URL || "http://127.0.0.1:9308").replace(/\/+$/, "");
+              const headers = { "Content-Type": "application/json", "X-Loza-Env": "default" };
+              const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+              const health = await fetch(`${base}/health`);
+              assert(health.ok, `GET /health -> ${health.status}`);
+              const eventId = `lozana-smoke-${Date.now()}`;
+              const ingest = await fetch(`${base}/collectors/demo/events`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  schema_version: "v1",
+                  event_version: "v1",
+                  event_id: eventId,
+                  timestamp: new Date().toISOString(),
+                  service: "lozana-live-smoke",
+                  event: "lozana.smoke_check",
+                  kind: "event",
+                  level: "info",
+                  outcome: "success",
+                }),
+              });
+              assert(ingest.ok, `POST /collectors/demo/events -> ${ingest.status}: ${await ingest.text()}`);
+              const qUrl = `${base}/collectors/demo/lql/query`;
+              const okRes = await fetch(qUrl, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  query: "from events | where event_id = $id | take 10",
+                  parameters: { id: { type: "string", value: eventId } },
+                  limit: 10,
+                }),
+              });
+              const okBody = JSON.parse(await okRes.text());
+              assert(okRes.ok && okBody.row_count === 1 && okBody.rows?.[0]?.event_id === eventId, `valid LQL query failed: ${JSON.stringify(okBody)}`);
+              const badRes = await fetch(qUrl, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  query: "from events | where unknown_field_xyz = $id",
+                  parameters: { id: { type: "string", value: eventId } },
+                  limit: 10,
+                }),
+              });
+              const badBody = JSON.parse(await badRes.text());
+              assert(badRes.status === 400 && Array.isArray(badBody.diagnostics) && badBody.diagnostics.length > 0, `invalid LQL diagnostics failed: ${badRes.status} ${JSON.stringify(badBody)}`);
+              console.log("Fallback live collector API smoke check passed.");
+            '
+          fi
 
       - name: Install JavaScript SDK dependencies for conformance
         working-directory: loza/sdks/js
