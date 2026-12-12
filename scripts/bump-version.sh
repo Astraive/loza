@@ -69,6 +69,7 @@ FILES=(
   # Helm charts — version: X.Y.Z  +  appVersion: "X.Y.Z"
   "cortex/deploy/helm/cortex/Chart.yaml"
   "collector/deploy/helm/loza/Chart.yaml"
+  "spec/charts/loza/Chart.yaml"
 
 
   # Umbrella release metadata
@@ -99,6 +100,7 @@ FILES=(
   # Chart default image tags
   "collector/deploy/helm/loza/values.yaml"
   "cortex/deploy/helm/cortex/values.yaml"
+  "spec/charts/loza/values.yaml"
 )
 
 # ---------------------------------------------------------------------------

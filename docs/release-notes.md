@@ -1,5 +1,8 @@
 # LOZA v0.0.1 Release Notes
 
+> [!WARNING]
+> **Status: HISTORICAL — applies to v0.0.1 / v0.2.0 only.** These release notes are a point-in-time snapshot retained for release history; later releases also shipped the JavaScript/TypeScript SDK (`sdks/js`) and subsequent platform updates. For the current release (**0.4.1**), see [CHANGELOG.md](../CHANGELOG.md).
+
 **Release Date:** 2026-05-14
 
 ## Overview

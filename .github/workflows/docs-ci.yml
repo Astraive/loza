@@ -5,8 +5,12 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "spec/**"
       - "README.md"
       - "CHANGELOG.md"
+      - "**/CHANGELOG.md"
+      - "release.yaml"
+      - "**/Chart.yaml"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
       - ".github/workflows/docs-ci.yml"
@@ -14,8 +18,12 @@ on:
     branches: [main]
     paths:
       - "docs/**"
+      - "spec/**"
       - "README.md"
       - "CHANGELOG.md"
+      - "**/CHANGELOG.md"
+      - "release.yaml"
+      - "**/Chart.yaml"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
       - ".github/workflows/docs-ci.yml"

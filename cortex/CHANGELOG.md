@@ -31,6 +31,20 @@
   package is internal to the Cortex module, so no externally importable API is
   broken.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the Cortex release version to `0.4.1` alongside the umbrella
+  release.
+
+## [0.4.0] - 2026-08-27
+
+### Changed
+
+- Synchronized the Cortex release version to `0.4.0` alongside Collector-managed
+  named database connections and LQL query APIs.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed
