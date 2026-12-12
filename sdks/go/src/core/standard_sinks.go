@@ -35,19 +35,21 @@ func hasNonEmptyHeader(headers map[string]string, name string) bool {
 	return false
 }
 
-// bearerCredential returns a Bearer token supplied through an Authorization
-// header, or an empty string when no Bearer credential is present. Sink callers
-// may pass an API key via Headers rather than a dedicated field, so the token
-// must be surfaced to validateCollectorCredentials to enforce TLS.
+// bearerCredential returns a Bearer or Basic credential supplied through an
+// Authorization header, or an empty string when no such credential is present.
+// Sink callers may pass credentials via Headers rather than dedicated fields,
+// so they must be surfaced to validateCollectorCredentials to enforce TLS.
 func bearerCredential(headers map[string]string) string {
-	const prefix = "Bearer "
 	for key, value := range headers {
 		if !strings.EqualFold(key, "Authorization") {
 			continue
 		}
-		if len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix) {
-			if token := strings.TrimSpace(value[len(prefix):]); token != "" {
-				return token
+		trimmed := strings.TrimSpace(value)
+		for _, prefix := range []string{"Bearer ", "Basic "} {
+			if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+				if token := strings.TrimSpace(trimmed[len(prefix):]); token != "" {
+					return token
+				}
 			}
 		}
 	}
@@ -343,7 +345,6 @@ func CollectorSink(cfg CollectorSinkConfig) (Sink, error) {
 		bearerCredential(cfg.Headers),
 		cfg.BasicUsername,
 		cfg.BasicPassword,
-		cfg.Insecure,
 	); err != nil {
 		return nil, err
 	}
@@ -782,7 +783,6 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		bearerCredential(cfg.Headers),
 		cfg.BasicUsername,
 		cfg.BasicPassword,
-		cfg.Insecure,
 	); err != nil {
 		return nil, err
 	}

@@ -802,3 +802,59 @@ func TestHTTPBatchSink_WriteEventPropagatesContextCancellation(t *testing.T) {
 		t.Fatal("WriteEvent did not return after the caller context was canceled")
 	}
 }
+
+func TestStandardSinks_RejectRemotePlaintextBasicAuthorizationHeader(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://collector.example.com/events",
+		"HTTP://collector.example.com/events",
+	} {
+		for _, insecure := range []bool{false, true} {
+			if _, err := CollectorSink(CollectorSinkConfig{
+				Endpoint: endpoint,
+				Headers:  map[string]string{"Authorization": "Basic dXNlcjpwYXNz"},
+				Insecure: insecure,
+			}); err == nil || !strings.Contains(err.Error(), "require TLS") {
+				t.Fatalf("CollectorSink(%q, insecure=%v) error = %v, want TLS rejection", endpoint, insecure, err)
+			}
+
+			if _, err := HTTPBatchSink(HTTPBatchSinkConfig{
+				Endpoint: endpoint,
+				Headers:  map[string]string{"authorization": "basic dXNlcjpwYXNz"},
+				Insecure: insecure,
+			}); err == nil || !strings.Contains(err.Error(), "require TLS") {
+				t.Fatalf("HTTPBatchSink(%q, insecure=%v) error = %v, want TLS rejection", endpoint, insecure, err)
+			}
+		}
+	}
+}
+
+func TestStandardSinks_AllowCredentialedLoopbackWithoutInsecure(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://localhost:9308/events",
+		"HTTP://LOCALHOST:9308/events",
+		"http://127.0.0.1:9308/events",
+		"http://[::1]:9308/events",
+	} {
+		cs, err := CollectorSink(CollectorSinkConfig{
+			Endpoint: endpoint,
+			Headers:  map[string]string{"Authorization": "Basic dXNlcjpwYXNz"},
+			Insecure: false,
+		})
+		if err != nil {
+			t.Fatalf("CollectorSink(%q) error = %v, want loopback allowed without Insecure", endpoint, err)
+		}
+		_ = cs.Close(context.Background())
+
+		hs, err := HTTPBatchSink(HTTPBatchSinkConfig{
+			Endpoint:      endpoint,
+			BasicUsername: "dsn-user",
+			BasicPassword: "dsn-secret",
+			Insecure:      false,
+			FlushInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("HTTPBatchSink(%q) error = %v, want loopback allowed without Insecure", endpoint, err)
+		}
+		_ = hs.Close(context.Background())
+	}
+}

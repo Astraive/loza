@@ -618,18 +618,16 @@ func (c Config) Validate() error {
 		}
 	}
 	// Bearer API keys and Basic-auth credentials are both secrets. Require TLS
-	// whenever either is configured, unless Insecure is explicitly enabled for
-	// a local development host. Without this, a config that only sets APIKey
-	// could send "Authorization: Bearer <key>" over plaintext HTTP.
-	// Bearer API keys are as sensitive as Basic credentials. A DSN with
+	// whenever either is configured for a non-loopback host. Plaintext HTTP is
+	// allowed automatically only for loopback development hosts. A DSN with
 	// tls=false resolves to an http endpoint and is rejected here too.
 	if c.DSNUsername != "" || c.APIKey != "" {
 		if endpointURL, err := url.Parse(strings.TrimSpace(c.CollectorURL)); err == nil &&
 			strings.EqualFold(endpointURL.Scheme, "http") &&
-			(!c.Insecure || !isLocalCollectorHost(endpointURL.Hostname())) {
+			!isLocalCollectorHost(endpointURL.Hostname()) {
 			return &ConfigValidationError{
 				Field:   "CollectorURL",
-				Problem: "credentialed collector endpoints require TLS (set Insecure only for local development)",
+				Problem: "credentialed collector endpoints require TLS (HTTP is allowed only for loopback hosts)",
 			}
 		}
 	}
@@ -700,7 +698,7 @@ func isLocalCollectorHost(host string) bool {
 	}
 }
 
-func validateCollectorCredentials(endpoint, apiKey, username, password string, insecure bool) error {
+func validateCollectorCredentials(endpoint, apiKey, username, password string) error {
 	if endpointURL, err := url.Parse(strings.TrimSpace(endpoint)); err == nil &&
 		endpointURL.User != nil {
 		return fmt.Errorf("loza: collector credentials must not be embedded in the endpoint URL")
@@ -723,11 +721,17 @@ func validateCollectorCredentials(endpoint, apiKey, username, password string, i
 	if username != "" || apiKey != "" {
 		if endpointURL, err := url.Parse(strings.TrimSpace(endpoint)); err == nil &&
 			strings.EqualFold(endpointURL.Scheme, "http") &&
-			(!insecure || !isLocalCollectorHost(endpointURL.Hostname())) {
-			return fmt.Errorf("loza: credentialed collector endpoints require TLS (set Insecure only for local development)")
+			!isLocalCollectorHost(endpointURL.Hostname()) {
+			return fmt.Errorf("loza: credentialed collector endpoints require TLS (HTTP is allowed only for loopback hosts)")
 		}
 	}
 	return nil
+}
+
+// ValidateCredentialedEndpoint enforces the collector credential transport
+// policy for HTTP sinks that accept arbitrary headers.
+func ValidateCredentialedEndpoint(endpoint string, headers map[string]string) error {
+	return validateCollectorCredentials(endpoint, bearerCredential(headers), "", "")
 }
 
 // ── Preset configs ────────────────────────────────────────────────────────────

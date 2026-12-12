@@ -84,4 +84,99 @@ fn config_rejects_api_key_over_plaintext_http() {
         .with_collector_endpoint("http://localhost:9308")
         .with_api_key("local-key");
     assert!(local.validate().is_ok());
+
+    // Uppercase HTTP to a remote host is still rejected.
+    let upper_remote = loza::Config::dev("catalog")
+        .with_collector_endpoint("HTTP://collector.example.com:80")
+        .with_api_key("lz_sec_live_key");
+    assert!(upper_remote.validate().is_err());
+
+    // Uppercase LOCALHOST and bracketed IPv6 loopback are allowed automatically.
+    for endpoint in [
+        "HTTP://LOCALHOST:9308",
+        "http://127.0.0.1:9308",
+        "http://[::1]:9308",
+    ] {
+        let local_variant = loza::Config::dev("catalog")
+            .with_collector_endpoint(endpoint)
+            .with_api_key("local-key");
+        assert!(
+            local_variant.validate().is_ok(),
+            "loopback endpoint {endpoint} must be allowed without insecure"
+        );
+    }
+}
+
+#[test]
+fn direct_client_rejects_remote_plaintext_http_even_when_insecure() {
+    for endpoint in [
+        "http://collector.example.com",
+        "HTTP://collector.example.com",
+    ] {
+        let api_key_client = loza::core::CollectorHttpClient::new(endpoint)
+            .with_api_key("lz_sec_live_secret")
+            .with_insecure(true);
+        let err = api_key_client
+            .ingest(&[])
+            .expect_err("remote Bearer auth must be rejected even with insecure=true");
+        assert!(
+            err.contains("credentialed HTTP requires TLS"),
+            "unexpected error for {endpoint}: {err}"
+        );
+
+        let basic_client = loza::core::CollectorHttpClient::new(endpoint)
+            .with_basic_auth("key-id", "secret")
+            .with_insecure(true);
+        let err = basic_client
+            .ingest(&[])
+            .expect_err("remote Basic auth must be rejected even with insecure=true");
+        assert!(
+            err.contains("credentialed HTTP requires TLS"),
+            "unexpected error for {endpoint}: {err}"
+        );
+    }
+}
+
+#[test]
+fn config_allows_credentialed_loopback_http_sink_without_insecure() {
+    for endpoint in [
+        "http://localhost:9308/events",
+        "HTTP://LOCALHOST:9308/events",
+        "http://127.0.0.1:9308/events",
+        "http://[::1]:9308/events",
+    ] {
+        let cfg = loza::Config::test("catalog").with_sink(loza::SinkConfig::HttpBatch {
+            endpoint: endpoint.to_string(),
+            api_key: Some("local-key".to_string()),
+            basic_username: None,
+            basic_password: None,
+            insecure: false,
+            timeout_ms: 2_000,
+            max_batch_bytes: 256 * 1024,
+            max_retries: 3,
+            enable_compression: true,
+            ndjson: false,
+        });
+        assert!(
+            cfg.validate().is_ok(),
+            "loopback HTTP sink {endpoint} must validate without insecure"
+        );
+    }
+
+    let embedded_userinfo = loza::Config::test("catalog").with_sink(loza::SinkConfig::HttpBatch {
+        endpoint: "https://user:pass@collector.example.com/events".to_string(),
+        api_key: Some("lz_sec_live_key".to_string()),
+        basic_username: None,
+        basic_password: None,
+        insecure: false,
+        timeout_ms: 2_000,
+        max_batch_bytes: 256 * 1024,
+        max_retries: 3,
+        enable_compression: true,
+        ndjson: false,
+    });
+    assert!(
+        embedded_userinfo.validate().is_err(),
+        "embedded URL userinfo must be rejected"
+    );
 }
