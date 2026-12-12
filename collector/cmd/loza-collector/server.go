@@ -591,9 +591,14 @@ func buildMux(state *collectorState) *http.ServeMux {
 			environment := strings.TrimSpace(r.Header.Get("X-Loza-Env"))
 			// authEnabled is immutable for the lifetime of the mux: hot reload rejects
 			// changes to the startup auth policy, so this stays in sync with authMW.
-			if state.config().authEnabled && mode == publichttp.CanonicalCollectorRoute {
+			if state.config().authEnabled {
 				ac := auth.GetAuthContext(r.Context())
-				if ac == nil || !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
+				if mode == publichttp.CanonicalCollectorRoute {
+					if ac == nil || !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+				} else if ac != nil && len(ac.CollectorGrants) > 0 && !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
 					http.Error(w, "Forbidden", http.StatusForbidden)
 					return
 				}

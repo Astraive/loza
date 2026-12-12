@@ -61,13 +61,11 @@ func (s *collectorState) handleDeleteEvents(w http.ResponseWriter, r *http.Reque
 	}
 
 	var scope *publichttp.AuthorizedCollector
-	if isCanonicalCollectorRoute(r) {
-		authorizedScope, ok := canonicalCollectorScope(r)
-		if !ok {
-			writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_missing"})
-			return
-		}
+	if authorizedScope, ok := publichttp.AuthorizedCollectorFromContext(r.Context()); ok && strings.TrimSpace(authorizedScope.Name) != "" {
 		scope = &authorizedScope
+	} else if isCanonicalCollectorRoute(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_missing"})
+		return
 	}
 
 	// Verify that queryDB is available
