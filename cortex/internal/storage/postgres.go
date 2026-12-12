@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net"
 	"net/url"
 	"strconv"
@@ -312,19 +311,6 @@ type PostgresEventStore struct {
 }
 
 func (s *PostgresEventStore) Save(ctx context.Context, event *models.Event, lifecycle *LifecycleData) error {
-	rawJSON, _ := json.Marshal(event.Raw)
-	attrsJSON, _ := json.Marshal(event.Attrs)
-	checkpoints, processes, groups, timers, links := resolveLifecycleArrays(event, lifecycle)
-	checkpointsJSON, _ := json.Marshal(checkpoints)
-	processesJSON, _ := json.Marshal(processes)
-	groupsJSON, _ := json.Marshal(groups)
-	timersJSON, _ := json.Marshal(timers)
-	linksJSON, _ := json.Marshal(links)
-	httpJSON, _ := json.Marshal(event.HTTP)
-	userJSON, _ := json.Marshal(event.User)
-	tenantJSON, _ := json.Marshal(event.Tenant)
-	errorJSON, _ := json.Marshal(event.Error)
-
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
 			schema_version, event_version, event, kind, level, outcome, duration_ms,
@@ -334,13 +320,7 @@ func (s *PostgresEventStore) Save(ctx context.Context, event *models.Event, life
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)`,
-		event.ID, event.EventID, event.Timestamp, event.Service, event.Environment, event.Release,
-		event.SchemaVersion, event.EventVersion, event.Event, event.Kind, event.Level, event.Outcome, event.DurationMs,
-		event.TraceID, event.SpanID, event.TraceFlags, event.RequestID,
-		httpJSON, userJSON, tenantJSON, attrsJSON, errorJSON,
-		checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON,
-		event.SDKName, event.SDKVersion, event.SDKLanguage,
-		rawJSON, event.Provenance, event.IncidentID, time.Now())
+		eventInsertArgs(event, lifecycle)...)
 	return err
 }
 
@@ -371,27 +351,7 @@ func (s *PostgresEventStore) SaveBatch(ctx context.Context, events []*models.Eve
 			lifecycle = lifecycles[i]
 		}
 
-		rawJSON, _ := json.Marshal(e.Raw)
-		attrsJSON, _ := json.Marshal(e.Attrs)
-		checkpoints, processes, groups, timers, links := resolveLifecycleArrays(e, lifecycle)
-		checkpointsJSON, _ := json.Marshal(checkpoints)
-		processesJSON, _ := json.Marshal(processes)
-		groupsJSON, _ := json.Marshal(groups)
-		timersJSON, _ := json.Marshal(timers)
-		linksJSON, _ := json.Marshal(links)
-		httpJSON, _ := json.Marshal(e.HTTP)
-		userJSON, _ := json.Marshal(e.User)
-		tenantJSON, _ := json.Marshal(e.Tenant)
-		errorJSON, _ := json.Marshal(e.Error)
-
-		if _, err := stmt.ExecContext(ctx,
-			e.ID, e.EventID, e.Timestamp, e.Service, e.Environment, e.Release,
-			e.SchemaVersion, e.EventVersion, e.Event, e.Kind, e.Level, e.Outcome, e.DurationMs,
-			e.TraceID, e.SpanID, e.TraceFlags, e.RequestID,
-			httpJSON, userJSON, tenantJSON, attrsJSON, errorJSON,
-			checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON,
-			e.SDKName, e.SDKVersion, e.SDKLanguage,
-			rawJSON, e.Provenance, e.IncidentID, time.Now()); err != nil {
+		if _, err := stmt.ExecContext(ctx, eventInsertArgs(e, lifecycle)...); err != nil {
 			return err
 		}
 	}
@@ -399,298 +359,68 @@ func (s *PostgresEventStore) SaveBatch(ctx context.Context, events []*models.Eve
 	return tx.Commit()
 }
 
-func scanPostgresRow(scanner interface{ Scan(dest ...any) error }) (*models.Event, error) {
-	var event models.Event
-	var rawJSON, attrsJSON, httpJSON, userJSON, tenantJSON, errorJSON []byte
-	var checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON []byte
-	err := scanner.Scan(
-		&event.ID, &event.EventID, &event.Timestamp, &event.Service, &event.Environment, &event.Release,
-		&event.SchemaVersion, &event.EventVersion, &event.Event, &event.Kind, &event.Level, &event.Outcome, &event.DurationMs,
-		&event.TraceID, &event.SpanID, &event.TraceFlags, &event.RequestID,
-		&httpJSON, &userJSON, &tenantJSON, &attrsJSON, &errorJSON,
-		&checkpointsJSON, &processesJSON, &groupsJSON, &timersJSON, &linksJSON,
-		&event.SDKName, &event.SDKVersion, &event.SDKLanguage,
-		&rawJSON, &event.Provenance, &event.IncidentID, &event.CreatedAt)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(rawJSON, &event.Raw); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal raw event JSON")
-	}
-	if err := json.Unmarshal(attrsJSON, &event.Attrs); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal attrs JSON")
-	}
-	if err := json.Unmarshal(httpJSON, &event.HTTP); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal http JSON")
-	}
-	if err := json.Unmarshal(userJSON, &event.User); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal user JSON")
-	}
-	if err := json.Unmarshal(tenantJSON, &event.Tenant); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal tenant JSON")
-	}
-	if err := json.Unmarshal(errorJSON, &event.Error); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal error JSON")
-	}
-	if err := json.Unmarshal(checkpointsJSON, &event.Checkpoints); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal checkpoints JSON")
-	}
-	if err := json.Unmarshal(processesJSON, &event.Processes); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal processes JSON")
-	}
-	if err := json.Unmarshal(groupsJSON, &event.Groups); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal groups JSON")
-	}
-	if err := json.Unmarshal(timersJSON, &event.Timers); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal timers JSON")
-	}
-	if err := json.Unmarshal(linksJSON, &event.Links); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal links JSON")
-	}
-	return &event, nil
-}
-
 var pgSelectCols = "id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, \"user\", tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at"
 
 func (s *PostgresEventStore) Get(ctx context.Context, id string) (*models.Event, error) {
 	query := "SELECT " + pgSelectCols + " FROM events WHERE id = $1"
 	row := s.db.QueryRowContext(ctx, query, id)
-	return scanPostgresRow(row)
+	return scanRowEvent(row)
 }
 
 func (s *PostgresEventStore) List(ctx context.Context, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events ORDER BY timestamp DESC LIMIT $1 OFFSET $2"
-	rows, err := s.db.QueryContext(ctx, query, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "ORDER BY timestamp DESC LIMIT $1 OFFSET $2", limit, offset)
 }
 
 func (s *PostgresEventStore) FindByTraceID(ctx context.Context, traceID string) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE trace_id = $1 ORDER BY timestamp"
-	rows, err := s.db.QueryContext(ctx, query, traceID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE trace_id = $1 ORDER BY timestamp", traceID)
 }
 
 func (s *PostgresEventStore) FindByIncidentID(ctx context.Context, incidentID string) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE incident_id = $1 ORDER BY timestamp"
-	rows, err := s.db.QueryContext(ctx, query, incidentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE incident_id = $1 ORDER BY timestamp", incidentID)
 }
 
 func (s *PostgresEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE service = $1"
-	args := []interface{}{service}
+	clause := "WHERE service = $1"
+	args := []any{service}
 	argIdx := 2
 
 	if from != "" {
-		query += fmt.Sprintf(" AND timestamp >= $%d", argIdx)
+		clause += fmt.Sprintf(" AND timestamp >= $%d", argIdx)
 		args = append(args, from)
 		argIdx++
 	}
 	if to != "" {
-		query += fmt.Sprintf(" AND timestamp <= $%d", argIdx)
+		clause += fmt.Sprintf(" AND timestamp <= $%d", argIdx)
 		args = append(args, to)
 	}
-	query += " ORDER BY timestamp"
+	clause += " ORDER BY timestamp"
 
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, clause, args...)
 }
 
 // Lifecycle-aware query methods
 func (s *PostgresEventStore) FindByEventName(ctx context.Context, eventName string, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE event = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
-	rows, err := s.db.QueryContext(ctx, query, eventName, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE event = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", eventName, limit, offset)
 }
 
 func (s *PostgresEventStore) FindByOutcome(ctx context.Context, outcome string, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE outcome = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
-	rows, err := s.db.QueryContext(ctx, query, outcome, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE outcome = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", outcome, limit, offset)
 }
 
 func (s *PostgresEventStore) FindByLevel(ctx context.Context, level string, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE level = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
-	rows, err := s.db.QueryContext(ctx, query, level, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE level = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", level, limit, offset)
 }
 
 func (s *PostgresEventStore) FindByDurationRange(ctx context.Context, minMs, maxMs float64, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE duration_ms >= $1 AND duration_ms <= $2 ORDER BY duration_ms DESC LIMIT $3 OFFSET $4"
-	rows, err := s.db.QueryContext(ctx, query, minMs, maxMs, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE duration_ms >= $1 AND duration_ms <= $2 ORDER BY duration_ms DESC LIMIT $3 OFFSET $4", minMs, maxMs, limit, offset)
 }
 
 func (s *PostgresEventStore) FindByEnvironment(ctx context.Context, env string, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE environment = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
-	rows, err := s.db.QueryContext(ctx, query, env, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE environment = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", env, limit, offset)
 }
 
 func (s *PostgresEventStore) FindByRelease(ctx context.Context, release string, limit, offset int) ([]*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE release = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3"
-	rows, err := s.db.QueryContext(ctx, query, release, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanPostgresRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE release = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", release, limit, offset)
 }
 
 func (s *PostgresEventStore) CountByOutcome(ctx context.Context, service string, from, to time.Time) (map[string]int64, error) {
@@ -1364,7 +1094,7 @@ func (s *PostgresSignatureStore) FindSimilar(ctx context.Context, sig *models.In
 			log.Warn().Err(err).Msg("failed to unmarshal candidate feature vector")
 		}
 
-		similarity := computeSimilarityPostgres(sig, &candidate)
+		similarity := computeSimilarity(sig, &candidate)
 		resolution := ""
 		if len(candidate.Remediation) > 0 {
 			resolution = candidate.Remediation[0]
@@ -1385,64 +1115,6 @@ func (s *PostgresSignatureStore) FindSimilar(ctx context.Context, sig *models.In
 		results = results[:limit]
 	}
 	return results, nil
-}
-
-func computeSimilarityPostgres(a, b *models.IncidentSignature) float64 {
-	var shapeSim, symptomSim, vectorSim float64
-
-	if a.Shape != "" && b.Shape != "" {
-		if a.Shape == b.Shape {
-			shapeSim = 1.0
-		} else if strings.Contains(a.Shape, b.Shape) || strings.Contains(b.Shape, a.Shape) {
-			shapeSim = 0.7
-		} else {
-			shapeSim = 0.3
-		}
-	}
-
-	aSymptoms := make(map[string]bool)
-	bSymptoms := make(map[string]bool)
-	for _, s := range a.Symptoms {
-		aSymptoms[string(s)] = true
-	}
-	for _, s := range b.Symptoms {
-		bSymptoms[string(s)] = true
-	}
-
-	intersection := 0
-	unionKeys := make(map[string]struct{}, len(aSymptoms)+len(bSymptoms))
-	for k := range aSymptoms {
-		unionKeys[k] = struct{}{}
-	}
-	for k := range bSymptoms {
-		unionKeys[k] = struct{}{}
-		if aSymptoms[k] {
-			intersection++
-		}
-	}
-	if len(unionKeys) > 0 {
-		symptomSim = float64(intersection) / float64(len(unionKeys))
-	}
-
-	if len(a.FeatureVector) > 0 && len(b.FeatureVector) > 0 {
-		dotProduct := 0.0
-		aMag := 0.0
-		bMag := 0.0
-		minLen := len(a.FeatureVector)
-		if len(b.FeatureVector) < minLen {
-			minLen = len(b.FeatureVector)
-		}
-		for i := 0; i < minLen; i++ {
-			dotProduct += a.FeatureVector[i] * b.FeatureVector[i]
-			aMag += a.FeatureVector[i] * a.FeatureVector[i]
-			bMag += b.FeatureVector[i] * b.FeatureVector[i]
-		}
-		if aMag > 0 && bMag > 0 {
-			vectorSim = dotProduct / (math.Sqrt(aMag) * math.Sqrt(bMag))
-		}
-	}
-
-	return 0.4*shapeSim + 0.3*symptomSim + 0.3*vectorSim
 }
 
 type PostgresRemediationStore struct {
