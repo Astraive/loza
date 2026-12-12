@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -81,9 +83,28 @@ type lqlStdioWorker struct {
 	activeReaders atomic.Int64
 }
 
+func resolveLQLBinary(binary string) (string, error) {
+	trimmed := strings.TrimSpace(binary)
+	if trimmed == "" {
+		return "", errors.New("lql compiler binary is empty; set lql.binary or set lql.enabled: false for local development")
+	}
+	if info, err := os.Stat(trimmed); err == nil && !info.IsDir() {
+		return trimmed, nil
+	}
+	if resolved, err := exec.LookPath(trimmed); err == nil {
+		return resolved, nil
+	}
+	if filepath.IsAbs(trimmed) {
+		if resolved, err := exec.LookPath(filepath.Base(trimmed)); err == nil {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("lql compiler binary %q not found (and %q not found in PATH); install the lql binary, set lql.binary to its path, or set lql.enabled: false for local development", trimmed, filepath.Base(trimmed))
+}
+
 func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPool, error) {
 	if strings.TrimSpace(cfg.lqlBinary) == "" {
-		return nil, errors.New("lql compiler binary is empty")
+		return nil, errors.New("lql compiler binary is empty; set lql.binary or set lql.enabled: false for local development")
 	}
 	maxConcurrent := cfg.lqlMaxConcurrent
 	if maxConcurrent < 0 {
@@ -94,6 +115,10 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 	}
 	if maxConcurrent > maxLQLConcurrentRequests {
 		return nil, fmt.Errorf("lql.max_concurrent_requests must be <= %d", maxLQLConcurrentRequests)
+	}
+	resolvedBinary, err := resolveLQLBinary(cfg.lqlBinary)
+	if err != nil {
+		return nil, err
 	}
 	startup := cfg.lqlStartupTimeout
 	if startup <= 0 {
@@ -124,7 +149,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 	var wg sync.WaitGroup
 	for i := 0; i < maxConcurrent; i++ {
 		worker := &lqlStdioWorker{
-			binary:         cfg.lqlBinary,
+			binary:         resolvedBinary,
 			protocol:       protocol,
 			compiler:       cfg.lqlExpectedCompiler,
 			language:       language,
