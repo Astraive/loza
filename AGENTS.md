@@ -39,7 +39,7 @@ Hook definitions live in `.pre-commit-config.yaml` at the repository root.
 Install tool versions aligned with CI for deterministic results:
 
 - **pre-commit**: `>=4.0` (`pip install pre-commit`)
-- **Go**: `1.26.11` (with `gofmt`)
+- **Go**: `1.26.12` (with `gofmt`)
 - **golangci-lint**: `v2.15.0` (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0`)
 - **Python**: `3.11+`
 - **ruff**: `0.17.6` (`pip install ruff==0.17.6`)
