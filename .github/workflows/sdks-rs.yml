@@ -50,39 +50,8 @@ jobs:
       - name: Build
         run: cargo build --all-features
 
-      - name: Tests (excl. collector_e2e)
-        run: >
-          cargo test --all-features
-          --lib
-          --test behavior
-          --test api_behavior_test
-          --test config_env
-          --test dsn_test
-          --test parity
-          --test typed_attribute_helpers
-          --test domain_helpers_test
-          --test smoke
-          --test e2e
-          --test spec_contract_test
-          --test conformance_fixtures
-          --test ingest_envelope_fixture
-          --test config_defaults
-          --test incident_id_test
-          --test client_creation
-          --test sampling_policy
-          --test state_machine
-          --test emitted_shape_fixture
-          --test alias_test
-          --test sink_queue_flush_shutdown
-          --test testing_conformance
-          --test httpbatch_transport
-          --test collector_cortex_conformance
-          --test basic_logging_events
-          --test collector_ack_fixture
-          --test collector_api_cli
-          --test identity_domain_helpers
-          --test lifecycle_event
-          --test process_group_timer_stopwatch
+      - name: Tests
+        run: cargo test --all-features --all-targets
 
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --version 0.9.2 --locked
