@@ -10,23 +10,19 @@ import (
 )
 
 func TestWriteEventAppliesSchemaProjection(t *testing.T) {
-	s := &sink{
-		cfg: Config{
-			Schema: map[string]string{
-				"id":     "event_id",
-				"status": "status_code",
-			},
-		},
-		columns:   []string{"id", "status"},
-		batchSize: 10,
+	s := newMockSink(t, &scriptedHTTPClient{}, 10)
+	s.cfg.Schema = map[string]string{
+		"id":     "event_id",
+		"status": "status_code",
 	}
+	s.columns = []string{"id", "status"}
 
 	err := s.WriteEvent(context.Background(), []byte(`{"event_id":"e1","status_code":200,"ignored":"x"}`), nil)
 	if err != nil {
 		t.Fatalf("write event failed: %v", err)
 	}
 
-	got := s.buf.String()
+	got := s.bufferedPayload()
 	if !strings.Contains(got, `"id":"e1"`) || !strings.Contains(got, `"status":200`) {
 		t.Fatalf("projected payload missing fields: %s", got)
 	}

@@ -167,10 +167,7 @@ func TestCloseFinalFlushFailureDropsExplicitly(t *testing.T) {
 		t.Fatalf("Close must explicitly report the dropped entries, got: %v", err)
 	}
 
-	s.mu.Lock()
-	remaining := len(s.batch)
-	s.mu.Unlock()
-	if remaining != 0 {
+	if remaining := s.coord.Len(); remaining != 0 {
 		t.Fatalf("closed sink must not retain unflushable entries, got %d", remaining)
 	}
 }
@@ -222,10 +219,7 @@ func TestPeriodicFlushErrorIsSurfaced(t *testing.T) {
 	// final flush explicitly drops the unflushable entries rather than
 	// stranding them in a sink that can no longer flush.
 	_ = s.Close(context.Background())
-	s.mu.Lock()
-	retained := len(s.batch)
-	s.mu.Unlock()
-	if retained != 0 {
+	if retained := s.coord.Len(); retained != 0 {
 		t.Fatalf("expected the failed final flush to drop all entries, got %d entries", retained)
 	}
 }
@@ -466,5 +460,166 @@ func TestCloseReturnsFlushErrorToAllCallers(t *testing.T) {
 		if !strings.Contains(err.Error(), "502") {
 			t.Errorf("Close caller %d got unexpected error: %v", i, err)
 		}
+	}
+}
+
+type stallOnceRoundTripper struct {
+	started   chan struct{}
+	startOnce sync.Once
+	calls     atomic.Int32
+}
+
+func (rt *stallOnceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.calls.Add(1) == 1 {
+		rt.startOnce.Do(func() { close(rt.started) })
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusNoContent,
+		Status:     "204 No Content",
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}, nil
+}
+
+func TestCloseReturnsWhenPeriodicFlushStalls(t *testing.T) {
+	rt := &stallOnceRoundTripper{started: make(chan struct{})}
+
+	rawSink, err := New(Config{
+		URL:           "http://loki.example/loki/api/v1/push",
+		BatchSize:     100,
+		FlushInterval: 10 * time.Millisecond,
+		Timeout:       30 * time.Second,
+		Client:        &http.Client{Transport: rt},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	if err := rawSink.WriteEvent(context.Background(), []byte(`{"event":"stalled"}`), nil); err != nil {
+		t.Fatalf("write event: %v", err)
+	}
+
+	select {
+	case <-rt.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("periodic flush did not start")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- rawSink.Close(context.Background()) }()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close hung while periodic flush was stalled")
+	}
+}
+
+func TestPushBatchRetryExitsImmediatelyOnContextCancel(t *testing.T) {
+	var attempts atomic.Int32
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			// Cancel context shortly after the first attempt fails so the
+			// retry backoff timer is interrupted rather than sleeping.
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				cancel()
+			}()
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	rawSink, err := New(Config{
+		URL:           srv.URL,
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+		Client:        srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = rawSink.Close(context.Background()) }()
+
+	if err := rawSink.WriteEvent(context.Background(), []byte(`{"event":"cancel-retry"}`), nil); err != nil {
+		t.Fatalf("write event: %v", err)
+	}
+
+	start := time.Now()
+	err = rawSink.Flush(ctx)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "context canceled") {
+		t.Fatalf("expected context canceled error, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected retry loop to abort before second attempt, got %d attempts", attempts.Load())
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("Flush took %v after context cancel; expected prompt exit", elapsed)
+	}
+}
+
+func TestCloseWaitsForInflightFlush(t *testing.T) {
+	tr := &closeInflightTransport{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		wantLine: "inflight-flush",
+	}
+
+	rawSink, err := New(Config{
+		URL:           "http://loki.example/loki/api/v1/push",
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+		Client:        &http.Client{Transport: tr},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	if err := rawSink.WriteEvent(context.Background(), []byte(`{"event":"inflight-flush"}`), nil); err != nil {
+		t.Fatalf("write event: %v", err)
+	}
+
+	flushErr := make(chan error, 1)
+	go func() { flushErr <- rawSink.Flush(context.Background()) }()
+
+	select {
+	case <-tr.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("in-flight Flush did not start")
+	}
+
+	closeErr := make(chan error, 1)
+	go func() { closeErr <- rawSink.Close(context.Background()) }()
+
+	select {
+	case err := <-closeErr:
+		close(tr.release)
+		t.Fatalf("Close returned before in-flight Flush completed: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(tr.release)
+
+	if err := <-flushErr; err == nil {
+		t.Fatal("expected in-flight Flush to fail")
+	}
+	if err := <-closeErr; err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	if !tr.okWithEntry {
+		t.Fatalf("restored batch was never pushed by Close's final flush (calls=%d)", tr.calls)
 	}
 }

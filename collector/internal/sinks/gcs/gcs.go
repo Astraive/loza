@@ -1,18 +1,17 @@
 package gcs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
 	"cloud.google.com/go/storage"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/sinks/internal/atrest"
+	"github.com/astraive/loza/collector/internal/sinks/internal/bufferedsink"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
 	storagepath "github.com/astraive/loza/collector/internal/storage"
 )
@@ -27,7 +26,10 @@ type Config struct {
 	Schema        map[string]string
 	BatchSize     int
 	FlushInterval time.Duration
-	EncryptKey    string
+	// FlushTimeout bounds each ticker-driven flush so a stalled GCS call cannot
+	// pin the flush loop indefinitely. Optional; defaults to 30s when unset.
+	FlushTimeout time.Duration
+	EncryptKey   string
 
 	// ErrorHandler, when set, receives errors from background (ticker-driven)
 	// flushes, which have no caller to return an error to. It is invoked from
@@ -37,24 +39,12 @@ type Config struct {
 }
 
 type sink struct {
-	cfg       Config
-	mu        sync.Mutex
-	buf       bytes.Buffer
-	batchSize int
-	columns   []string
-	count     int
-	closed    bool
-	stop      chan struct{}
-	closeMu   sync.Mutex
-	wg        sync.WaitGroup
+	cfg     Config
+	columns []string
+	coord   *bufferedsink.Coordinator[[]byte]
 	// putObjectFn is the upload primitive. It is a field so tests can inject
 	// failures; production sinks always use (*sink).putObject.
 	putObjectFn func(context.Context, []byte) error
-	closeOnce   sync.Once
-	// closeErr holds the result of the final flush performed by Close. It is
-	// written exactly once inside closeOnce.Do and read after Do returns, so
-	// sync.Once's memory barriers make it safe for every Close caller.
-	closeErr error
 }
 
 // New creates a GCS sink.
@@ -77,10 +67,11 @@ func New(cfg Config) (collectorevent.Sink, error) {
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 5 * time.Second
 	}
+	if cfg.FlushTimeout <= 0 {
+		cfg.FlushTimeout = 30 * time.Second
+	}
 	s := &sink{
-		cfg:       cfg,
-		batchSize: cfg.BatchSize,
-		stop:      make(chan struct{}),
+		cfg: cfg,
 	}
 	s.putObjectFn = s.putObject
 	if len(cfg.Schema) > 0 {
@@ -101,8 +92,21 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		}
 		s.columns = projection.SortedColumns(s.cfg.Schema)
 	}
-	s.wg.Add(1)
-	go s.flushLoop()
+	coord, err := bufferedsink.New(bufferedsink.Config[[]byte]{
+		Name:          "gcs",
+		BatchSize:     cfg.BatchSize,
+		FlushInterval: cfg.FlushInterval,
+		FlushTimeout:  cfg.FlushTimeout,
+		CloseMode:     bufferedsink.CloseModeRetry,
+		Upload: func(ctx context.Context, batch [][]byte) error {
+			return s.putObjectFn(ctx, joinRecords(batch))
+		},
+		OnFlushError: s.reportFlushError,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.coord = coord
 	return s, nil
 }
 
@@ -116,66 +120,12 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			return err
 		}
 	}
-	payload, n, err := s.appendLocked(encoded)
-	if err != nil {
-		return err
-	}
-	if len(payload) == 0 {
-		return nil
-	}
-	if err := s.putObjectFn(ctx, payload); err != nil {
-		s.restore(payload, n)
-		return err
-	}
-	return nil
+	return s.coord.Add(ctx, formatNDJSONRecord(encoded))
 }
 
-func (s *sink) Flush(ctx context.Context) error { return s.flushBatch(ctx) }
+func (s *sink) Flush(ctx context.Context) error { return s.coord.Flush(ctx) }
 
-func (s *sink) Close(ctx context.Context) error {
-	s.closeMu.Lock()
-	defer s.closeMu.Unlock()
-
-	// Stop the background flush loop only once.
-	s.mu.Lock()
-	alreadyStopping := s.closed
-	s.closed = true
-	s.mu.Unlock()
-	if !alreadyStopping {
-		close(s.stop)
-		s.wg.Wait()
-	}
-
-	// Always attempt a final flush. A failed upload restores the batch to the
-	// buffer, so a subsequent Close retries it instead of reporting success
-	// while data is still stranded. Once the buffer is empty, Close is a no-op.
-	return s.flushBatch(ctx)
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		close(s.stop)
-		s.wg.Wait()
-		s.closeErr = s.flushBatch(ctx)
-	})
-	return s.closeErr
-}
-
-func (s *sink) flushLoop() {
-	defer s.wg.Done()
-	t := time.NewTicker(s.cfg.FlushInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-t.C:
-			if err := s.flushBatch(context.Background()); err != nil {
-				s.reportFlushError(err)
-			}
-		case <-s.stop:
-			return
-		}
-	}
-}
+func (s *sink) Close(ctx context.Context) error { return s.coord.Close(ctx) }
 
 // reportFlushError makes a background flush failure observable. Without this,
 // a persistent putObject failure (for example an auth or quota error) is
@@ -191,65 +141,41 @@ func (s *sink) reportFlushError(err error) {
 	log.Printf("gcs: background flush error: %v", err)
 }
 
-func (s *sink) appendLocked(encoded []byte) ([]byte, int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, 0, errors.New("gcs: sink closed")
-	}
-	s.buf.Write(encoded)
-	if len(encoded) == 0 || encoded[len(encoded)-1] != '\n' {
-		s.buf.WriteByte('\n')
-	}
-	s.count++
-	if s.count < s.batchSize {
-		return nil, 0, nil
-	}
-	payload := append([]byte(nil), s.buf.Bytes()...)
-	n := s.count
-	s.buf.Reset()
-	s.count = 0
-	return payload, n, nil
+func (s *sink) bufferedCount() int {
+	return s.coord.Len()
 }
 
-func (s *sink) flushBatch(ctx context.Context) error {
-	payload, n := s.drain()
-	if len(payload) == 0 {
+func (s *sink) bufferedPayload() string {
+	return string(joinRecords(s.coord.Snapshot()))
+}
+
+func formatNDJSONRecord(encoded []byte) []byte {
+	needNewline := len(encoded) == 0 || encoded[len(encoded)-1] != '\n'
+	extra := 0
+	if needNewline {
+		extra = 1
+	}
+	rec := make([]byte, len(encoded)+extra)
+	copy(rec, encoded)
+	if needNewline {
+		rec[len(encoded)] = '\n'
+	}
+	return rec
+}
+
+func joinRecords(batch [][]byte) []byte {
+	total := 0
+	for _, rec := range batch {
+		total += len(rec)
+	}
+	if total == 0 {
 		return nil
 	}
-	if err := s.putObjectFn(ctx, payload); err != nil {
-		s.restore(payload, n)
-		return err
+	out := make([]byte, 0, total)
+	for _, rec := range batch {
+		out = append(out, rec...)
 	}
-	return nil
-}
-
-func (s *sink) drain() ([]byte, int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.count == 0 {
-		return nil, 0
-	}
-	payload := append([]byte(nil), s.buf.Bytes()...)
-	n := s.count
-	s.buf.Reset()
-	s.count = 0
-	return payload, n
-}
-
-func (s *sink) restore(payload []byte, n int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.buf.Bytes()) > 0 {
-		existing := append([]byte(nil), s.buf.Bytes()...)
-		s.buf.Reset()
-		s.buf.Write(payload)
-		s.buf.Write(existing)
-	} else {
-		s.buf.Reset()
-		s.buf.Write(payload)
-	}
-	s.count += n
+	return out
 }
 
 func (s *sink) putObject(ctx context.Context, payload []byte) error {
