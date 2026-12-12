@@ -337,6 +337,7 @@ func runCollector(cfg collectorConfig) error {
 		if cfg.authEnabled {
 			graphqlSrv.WithAuth(state.keyStore, state.keyCache, state.serverSecret)
 			graphqlSrv.WithAllowLocalDevKeys(cfg.authAllowLocalDevKeys)
+			graphqlSrv.WithTrustedProxies(trustedCIDRs)
 		}
 		auxServers = append(auxServers, graphqlSrv)
 	}
