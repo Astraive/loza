@@ -7,7 +7,7 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 		return nil
 	}
 
-	if policy == DropDuplicateAttr {
+	if policy == DropDuplicateAttr { //nolint:staticcheck // preserve legacy numeric value 3
 		policy = CanonicalWins
 	}
 
@@ -30,7 +30,7 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 		switch policy {
 		case CanonicalWins:
 			continue
-		case AttrWins:
+		case UserWins:
 			if ev.applyCanonical(a) {
 				continue
 			}
@@ -39,7 +39,7 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 			// "attrs." here would make the dot-expanding encoder nest a second
 			// "attrs" object (attrs.attrs.<key>).
 			out = append(out, a)
-		case KeepBothUnderAttrs:
+		case KeepBoth:
 			// Keep the canonical key so the encoder wrapper emits one "attrs"
 			// object (attrs.<key>) rather than a doubly nested one.
 			out = append(out, a)

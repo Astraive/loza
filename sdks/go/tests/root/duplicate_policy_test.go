@@ -83,7 +83,7 @@ func TestDuplicatePolicyAttrWinsOverwritesCanonical(t *testing.T) {
 func TestDuplicatePolicyKeepBothMovesUnderAttrs(t *testing.T) {
 	sink, store := loza.MemorySink()
 	cfg := loza.Test().WithSink(sink)
-	cfg.DuplicateFieldPolicy = loza.KeepBothUnderAttrs
+	cfg.DuplicateFieldPolicy = loza.KeepBoth
 	if err := loza.Configure(cfg); err != nil {
 		t.Fatalf("configure: %v", err)
 	}
