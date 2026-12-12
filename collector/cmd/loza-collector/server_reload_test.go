@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"golang.org/x/time/rate"
 )
 
@@ -146,5 +148,64 @@ func TestStartupAuthPolicyDetectsEveryAuthField(t *testing.T) {
 				t.Fatalf("auth policy change in %q was not detected", name)
 			}
 		})
+	}
+}
+
+func TestReloadCollectorStatePreservesRedisDedupeConfig(t *testing.T) {
+	mr := miniredis.RunT(t)
+	path := filepath.Join(t.TempDir(), "collector.yaml")
+	redisExtra := fmt.Sprintf(`
+dedupe:
+  enabled: true
+  key: event_id
+  window: 5m
+  backend: redis
+  redis_addr: %s
+  redis_db: 0
+  redis_prefix: "reload:dedupe:"
+`, mr.Addr())
+	writeReloadConfig(t, path, true, redisExtra)
+	state := loadReloadConfig(t, path)
+
+	// Initialize processor before reload.
+	if err := state.ensureProcessor(); err != nil {
+		t.Fatalf("initial ensureProcessor: %v", err)
+	}
+	if state.processor == nil {
+		t.Fatal("expected initial processor")
+	}
+
+	// Reload config via reloadCollectorState, which closes and clears state.processor.
+	if err := reloadCollectorState(state); err != nil {
+		t.Fatalf("reloadCollectorState: %v", err)
+	}
+	if state.processor != nil {
+		t.Fatal("expected reloadCollectorState to clear state.processor")
+	}
+
+	// Verify processorConfig preserves all Redis dedupe fields.
+	procCfg := state.processorConfig(state.config())
+	if procCfg.DedupeBackend != "redis" {
+		t.Fatalf("DedupeBackend = %q, want redis", procCfg.DedupeBackend)
+	}
+	if procCfg.DedupeRedisAddr != mr.Addr() {
+		t.Fatalf("DedupeRedisAddr = %q, want %q", procCfg.DedupeRedisAddr, mr.Addr())
+	}
+	if procCfg.DedupeRedisPrefix != "reload:dedupe:" {
+		t.Fatalf("DedupeRedisPrefix = %q, want reload:dedupe:", procCfg.DedupeRedisPrefix)
+	}
+
+	// Re-create processor via ensureProcessor and verify it writes to Redis (not local memory).
+	if err := state.ensureProcessor(); err != nil {
+		t.Fatalf("ensureProcessor after reload: %v", err)
+	}
+	defer func() { _ = state.processor.Close() }()
+
+	res := state.processor.Process(context.Background(), []byte(`{"event_id":"evt-after-reload","event":"click"}`))
+	if res.Err != nil || !res.Accepted {
+		t.Fatalf("process after reload: %+v", res)
+	}
+	if !mr.Exists("reload:dedupe:evt-after-reload") {
+		t.Fatal("expected Redis dedupe key to be persisted in miniredis after reload")
 	}
 }
