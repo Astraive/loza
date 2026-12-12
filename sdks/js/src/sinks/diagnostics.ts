@@ -1,13 +1,17 @@
 const DEFAULT_DIAGNOSTIC_INTERVAL_MS = 30_000;
 const MAX_DIAGNOSTIC_ERROR_LEN = 256;
 const AUTH_TOKEN_RE = /\b(Bearer|Basic)\s+[^\s,;]+/gi;
+const SILENT_TRUE_VALUES = new Set(['1', 'true', 'yes', 'on']);
+const AUTH_ERROR_RE = /401|403|unauthorized|forbidden/i;
+const NETWORK_ERROR_RE = /econnrefused|connection refused|enotfound|unreachable|timed out|timeout|fetch failed|unable to connect/i;
+const OVERLOAD_ERROR_RE = /429|500|502|503|504/;
 
 export function isSilentErrorsEnv(): boolean {
   if (typeof process === 'undefined' || !process.env) {
     return false;
   }
   const val = (process.env.LOZA_SILENT_ERRORS || '').trim().toLowerCase();
-  return val === '1' || val === 'true' || val === 'yes' || val === 'on';
+  return SILENT_TRUE_VALUES.has(val);
 }
 
 export function shouldEmitStderrDiagnostics(environment: string, silent: boolean): boolean {
@@ -42,34 +46,13 @@ export function sanitizeDiagnosticError(error: unknown): string {
 }
 
 export function diagnosticRemediationHint(message: string): string {
-  const lower = message.toLowerCase();
-  if (
-    lower.includes('401') ||
-    lower.includes('403') ||
-    lower.includes('unauthorized') ||
-    lower.includes('forbidden')
-  ) {
+  if (AUTH_ERROR_RE.test(message)) {
     return 'check LOZA_API_KEY or collector authentication settings';
   }
-  if (
-    lower.includes('econnrefused') ||
-    lower.includes('connection refused') ||
-    lower.includes('enotfound') ||
-    lower.includes('unreachable') ||
-    lower.includes('timed out') ||
-    lower.includes('timeout') ||
-    lower.includes('fetch failed') ||
-    lower.includes('unable to connect')
-  ) {
+  if (NETWORK_ERROR_RE.test(message)) {
     return 'verify the collector is running and reachable';
   }
-  if (
-    lower.includes('429') ||
-    lower.includes('500') ||
-    lower.includes('502') ||
-    lower.includes('503') ||
-    lower.includes('504')
-  ) {
+  if (OVERLOAD_ERROR_RE.test(message)) {
     return 'collector is overloaded or unavailable; check collector health';
   }
   return 'configure statsHandler to handle delivery errors or set LOZA_SILENT_ERRORS=true to silence';
