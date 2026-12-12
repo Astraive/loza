@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   generation-check:
     name: Verify generated artifacts are up-to-date
@@ -35,6 +39,22 @@ jobs:
       - name: Check generated artifacts
         working-directory: spec
         run: python codegen/generate.py --check
+
+  go-unit:
+    name: Run spec Go unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            spec/go.sum
+            go.work.sum
+      - name: Run spec Go unit tests
+        working-directory: spec
+        run: go test ./...
 
   mirror-check:
     name: Verify mirror folders are in sync
