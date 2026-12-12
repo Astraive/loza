@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -329,7 +330,7 @@ func (s *PostgresEventStore) Save(ctx context.Context, event *models.Event, life
 		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
 			schema_version, event_version, event, kind, level, outcome, duration_ms,
 			trace_id, span_id, trace_flags, request_id,
-			http, user, tenant, attrs, error,
+			http, "user", tenant, attrs, error,
 			checkpoints, processes, groups, timers, links,
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
@@ -355,7 +356,7 @@ func (s *PostgresEventStore) SaveBatch(ctx context.Context, events []*models.Eve
 		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
 			schema_version, event_version, event, kind, level, outcome, duration_ms,
 			trace_id, span_id, trace_flags, request_id,
-			http, user, tenant, attrs, error,
+			http, "user", tenant, attrs, error,
 			checkpoints, processes, groups, timers, links,
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
@@ -866,11 +867,11 @@ func (s *PostgresEventStore) ListLifecycleSummaries(ctx context.Context, filter 
 	}
 
 	query := fmt.Sprintf("SELECT id, event, service, outcome, duration_ms,"+
-		" json_array_length(COALESCE(checkpoints, '[]'::jsonb)) as cp_count,"+
-		" json_array_length(COALESCE(processes, '[]'::jsonb)) as pr_count,"+
-		" json_array_length(COALESCE(groups, '[]'::jsonb)) as gr_count,"+
-		" json_array_length(COALESCE(timers, '[]'::jsonb)) as ti_count,"+
-		" json_array_length(COALESCE(links, '[]'::jsonb)) as li_count,"+
+		" jsonb_array_length(COALESCE(checkpoints, '[]'::jsonb)) as cp_count,"+
+		" jsonb_array_length(COALESCE(processes, '[]'::jsonb)) as pr_count,"+
+		" jsonb_array_length(COALESCE(groups, '[]'::jsonb)) as gr_count,"+
+		" jsonb_array_length(COALESCE(timers, '[]'::jsonb)) as ti_count,"+
+		" jsonb_array_length(COALESCE(links, '[]'::jsonb)) as li_count,"+
 		" trace_id"+
 		" FROM events %s ORDER BY timestamp DESC LIMIT $%d OFFSET $%d", where, argIdx, argIdx+1)
 	args = append(args, limit, offset)
@@ -916,14 +917,14 @@ func (s *PostgresTopologyStore) GetAlias(ctx context.Context, alias string, time
 	var a models.ServiceAlias
 	err = s.db.QueryRowContext(ctx,
 		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = $1 AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2) ORDER BY valid_from DESC LIMIT 1",
-		alias, ts, ts).Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt)
+		alias, ts).Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt)
 	return &a, err
 }
 
 func (s *PostgresTopologyStore) GetHistory(ctx context.Context, service string) ([]*models.ServiceAlias, error) {
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = $1 OR canonical = $1 ORDER BY valid_from",
-		service, service)
+		service)
 	if err != nil {
 		return nil, err
 	}
@@ -961,6 +962,9 @@ func (s *PostgresGraphStore) GetNode(ctx context.Context, id string) (*models.No
 	err := s.db.QueryRowContext(ctx, "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes WHERE id = $1", id).
 		Scan(&node.ID, &node.Type, &node.Label, &attrsJSON, &node.CreatedAt, &node.UpdatedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: graph node %q", ErrNotFound, id)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(attrsJSON, &node.Attributes); err != nil {
@@ -1066,53 +1070,69 @@ func (s *PostgresGraphStore) Traverse(ctx context.Context, startNodeID string, o
 
 			node, err := s.GetNode(ctx, nodeID)
 			if err != nil {
-				continue
+				if errors.Is(err, ErrNotFound) {
+					continue
+				}
+				return nil, err
 			}
 			resultNodes = append(resultNodes, node)
 
-			edgeRows, err := s.db.QueryContext(ctx,
-				"SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE from_node_id = $1",
-				nodeID)
+			edges, err := s.loadOutgoingEdges(ctx, nodeID, opts.EdgeTypes)
 			if err != nil {
-				continue
+				return nil, err
 			}
-			for edgeRows.Next() {
-				var edge models.Edge
-				var attrsJSON []byte
-				if err := edgeRows.Scan(&edge.ID, &edge.FromNodeID, &edge.ToNodeID, &edge.Type, &edge.Weight, &attrsJSON, &edge.CreatedAt); err != nil {
-					continue
-				}
-				if err := json.Unmarshal(attrsJSON, &edge.Attributes); err != nil {
-					log.Warn().Err(err).Msg("failed to unmarshal edge attributes JSON")
-				}
-
-				if len(opts.EdgeTypes) > 0 {
-					found := false
-					for _, t := range opts.EdgeTypes {
-						if edge.Type == t {
-							found = true
-							break
-						}
-					}
-					if !found {
-						continue
-					}
-				}
-				resultEdges = append(resultEdges, &edge)
+			for _, edge := range edges {
+				resultEdges = append(resultEdges, edge)
 				if !visited[edge.ToNodeID] {
 					queue = append(queue, edge.ToNodeID)
 				}
 			}
-			if err := edgeRows.Err(); err != nil {
-				return nil, err
-			}
-			edgeRows.Close()
 		}
 		queue = queue[currentLen:]
 		depth++
 	}
 
 	return &models.GraphView{Nodes: resultNodes, Edges: resultEdges}, nil
+}
+
+func (s *PostgresGraphStore) loadOutgoingEdges(ctx context.Context, nodeID string, edgeTypes []models.EdgeType) ([]*models.Edge, error) {
+	edgeRows, err := s.db.QueryContext(ctx,
+		"SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE from_node_id = $1",
+		nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer edgeRows.Close()
+
+	var edges []*models.Edge
+	for edgeRows.Next() {
+		var edge models.Edge
+		var attrsJSON []byte
+		if err := edgeRows.Scan(&edge.ID, &edge.FromNodeID, &edge.ToNodeID, &edge.Type, &edge.Weight, &attrsJSON, &edge.CreatedAt); err != nil {
+			continue
+		}
+		if err := json.Unmarshal(attrsJSON, &edge.Attributes); err != nil {
+			log.Warn().Err(err).Msg("failed to unmarshal edge attributes JSON")
+		}
+
+		if len(edgeTypes) > 0 {
+			found := false
+			for _, t := range edgeTypes {
+				if edge.Type == t {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		edges = append(edges, &edge)
+	}
+	if err := edgeRows.Err(); err != nil {
+		return nil, err
+	}
+	return edges, nil
 }
 
 type PostgresIncidentStore struct {
@@ -1133,6 +1153,9 @@ func (s *PostgresIncidentStore) Get(ctx context.Context, id string) (*models.Inc
 	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE id = $1", id).
 		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: incident %q", ErrNotFound, id)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
@@ -1147,6 +1170,9 @@ func (s *PostgresIncidentStore) GetBySignature(ctx context.Context, signatureID 
 	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE signature_id = $1 LIMIT 1", signatureID).
 		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: incident for signature %q", ErrNotFound, signatureID)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
@@ -1211,6 +1237,9 @@ func (s *PostgresSignatureStore) Get(ctx context.Context, id string) (*models.In
 		"SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures WHERE signature_id = $1",
 		id).Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: signature %q", ErrNotFound, id)
+		}
 		return nil, err
 	}
 	if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
@@ -1516,7 +1545,7 @@ func (s *PostgresRemediationStore) ListBySignature(ctx context.Context, signatur
 	var stats []*models.RemediationStats
 	for rows.Next() {
 		var s models.RemediationStats
-		var avgTime sql.NullInt64
+		var avgTime sql.NullFloat64
 		if err := rows.Scan(&s.Action, &s.TotalAttempts, &s.SuccessfulCount, &avgTime); err != nil {
 			return nil, err
 		}
@@ -1524,7 +1553,9 @@ func (s *PostgresRemediationStore) ListBySignature(ctx context.Context, signatur
 			s.SuccessRate = float64(s.SuccessfulCount) / float64(s.TotalAttempts)
 		}
 		if avgTime.Valid {
-			s.AvgTimeToResolve = avgTime.Int64
+			// RemediationStats exposes whole seconds, so fractional averages
+			// are rounded to the nearest second.
+			s.AvgTimeToResolve = int64(math.Round(avgTime.Float64))
 		}
 		stats = append(stats, &s)
 	}
