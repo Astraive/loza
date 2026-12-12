@@ -55,6 +55,46 @@ func (s *VersionedGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) e
 	return nil
 }
 
+// SaveBatch persists nodes and edges under a single exclusive lock acquisition
+// and increments the graph revision once after the batch commits.
+func (s *VersionedGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	if len(nodes) == 0 && len(edges) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if batchStore, ok := s.store.(storage.BatchGraphStore); ok {
+		if err := batchStore.SaveBatch(ctx, nodes, edges); err != nil {
+			return err
+		}
+		s.revision++
+		return nil
+	}
+	mutated := false
+	for _, node := range nodes {
+		if err := s.store.SaveNode(ctx, node); err != nil {
+			if mutated {
+				s.revision++
+			}
+			return err
+		}
+		mutated = true
+	}
+	for _, edge := range edges {
+		if err := s.store.SaveEdge(ctx, edge); err != nil {
+			if mutated {
+				s.revision++
+			}
+			return err
+		}
+		mutated = true
+	}
+	if mutated {
+		s.revision++
+	}
+	return nil
+}
+
 func (s *VersionedGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
 	return s.store.GetEdges(ctx, nodeID, edgeType)
 }

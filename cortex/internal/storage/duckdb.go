@@ -405,6 +405,62 @@ func (s *DuckDBEventStore) FindByIncidentID(ctx context.Context, incidentID stri
 	return queryAllEvents(ctx, s.db, "WHERE incident_id = ? ORDER BY timestamp", incidentID)
 }
 
+func (s *DuckDBEventStore) FindTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error) {
+	return s.findGroupAnchorIDs(ctx, "trace_id", traceIDs)
+}
+
+func (s *DuckDBEventStore) FindIncidentAnchorIDs(ctx context.Context, incidentIDs []string) (map[string]string, error) {
+	return s.findGroupAnchorIDs(ctx, "incident_id", incidentIDs)
+}
+
+func (s *DuckDBEventStore) findGroupAnchorIDs(ctx context.Context, groupCol string, groupIDs []string) (map[string]string, error) {
+	unique := deduplicateNonEmptyStrings(groupIDs)
+	anchors := make(map[string]string, len(unique))
+	if len(unique) == 0 {
+		return anchors, nil
+	}
+
+	for start := 0; start < len(unique); start += anchorLookupChunkSize {
+		end := start + anchorLookupChunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+
+		query := fmt.Sprintf(
+			"SELECT %s, id FROM (SELECT %s, id, ROW_NUMBER() OVER (PARTITION BY %s ORDER BY timestamp ASC, id ASC) AS rn FROM events WHERE %s IN (%s)) sub WHERE rn = 1",
+			groupCol, groupCol, groupCol, groupCol, strings.Join(placeholders, ", "),
+		)
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+
+		for rows.Next() {
+			var groupKey, eventID string
+			if err := rows.Scan(&groupKey, &eventID); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			anchors[groupKey] = eventID
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return anchors, nil
+}
+
 func (s *DuckDBEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
 	query := "WHERE service = ?"
 	args := []interface{}{service}
@@ -669,6 +725,54 @@ func (s *DuckDBTopologyStore) GetAlias(ctx context.Context, alias string, timest
 	return &a, err
 }
 
+func (s *DuckDBTopologyStore) GetAliasesBatch(ctx context.Context, aliases []string) (map[string][]*models.ServiceAlias, error) {
+	unique := deduplicateNonEmptyStrings(aliases)
+	result := make(map[string][]*models.ServiceAlias, len(unique))
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	for start := 0; start < len(unique); start += anchorLookupChunkSize {
+		end := start + anchorLookupChunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, len(chunk))
+		for i, alias := range chunk {
+			placeholders[i] = "?"
+			args[i] = alias
+		}
+
+		query := fmt.Sprintf(
+			"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias IN (%s) ORDER BY alias, valid_from DESC",
+			strings.Join(placeholders, ", "),
+		)
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+
+		for rows.Next() {
+			var a models.ServiceAlias
+			if err := rows.Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			result[a.Alias] = append(result[a.Alias], &a)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return result, nil
+}
+
 func (s *DuckDBTopologyStore) GetHistory(ctx context.Context, service string) ([]*models.ServiceAlias, error) {
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = ? OR canonical = ? ORDER BY valid_from",
@@ -761,6 +865,77 @@ func (s *DuckDBGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) erro
 		"INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
 		edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, time.Now())
 	return err
+}
+
+func (s *DuckDBGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	dedupNodes := deduplicateNodesByID(nodes)
+	dedupEdges := deduplicateEdgesByID(edges)
+	if len(dedupNodes) == 0 && len(dedupEdges) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now()
+	for start := 0; start < len(dedupNodes); start += duckDBGraphBatchChunkSize {
+		end := start + duckDBGraphBatchChunkSize
+		if end > len(dedupNodes) {
+			end = len(dedupNodes)
+		}
+		chunk := dedupNodes[start:end]
+
+		var b strings.Builder
+		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
+		args := make([]interface{}, 0, len(chunk)*6)
+		for i, node := range chunk {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("(?, ?, ?, ?, ?, ?)")
+			attrsJSON, _ := json.Marshal(node.Attributes)
+			args = append(args, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, now)
+		}
+		b.WriteString(" ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at")
+
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+
+	for start := 0; start < len(dedupEdges); start += duckDBGraphBatchChunkSize {
+		end := start + duckDBGraphBatchChunkSize
+		if end > len(dedupEdges) {
+			end = len(dedupEdges)
+		}
+		chunk := dedupEdges[start:end]
+
+		var b strings.Builder
+		b.WriteString("INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ")
+		args := make([]interface{}, 0, len(chunk)*7)
+		for i, edge := range chunk {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString("(?, ?, ?, ?, ?, ?, ?)")
+			attrsJSON, _ := json.Marshal(edge.Attributes)
+			createdAt := edge.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+			args = append(args, edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, createdAt)
+		}
+		b.WriteString(" ON CONFLICT (id) DO NOTHING")
+
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
 }
 
 func (s *DuckDBGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {

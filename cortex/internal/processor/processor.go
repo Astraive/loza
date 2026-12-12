@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
 	"time"
 
 	"github.com/astraive/loza/cortex/internal/config"
@@ -244,25 +243,6 @@ func (p *EventProcessor) extractLifecycle(event *models.Event) *storage.Lifecycl
 	}
 }
 
-func (p *EventProcessor) createLinkEdges(ctx context.Context, event *models.Event) error {
-	var errs []error
-	for _, link := range event.Links {
-		edge := &models.Edge{
-			ID:         fmt.Sprintf("%s->%s:%s", event.ID, link.Target, link.Type),
-			FromNodeID: event.ID,
-			ToNodeID:   link.Target,
-			Type:       models.EdgeType(link.Type),
-			Weight:     1.0,
-			CreatedAt:  time.Now(),
-		}
-		if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
-			log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save link edge")
-			errs = append(errs, fmt.Errorf("failed to save link edge %s: %w", edge.ID, saveErr))
-		}
-	}
-	return errors.Join(errs...)
-}
-
 func (p *EventProcessor) resolveCanonicalService(ctx context.Context, event *models.Event) (string, error) {
 	alias, err := p.topology.GetAlias(ctx, event.Service, event.Timestamp.Format(time.RFC3339Nano))
 	if err == nil {
@@ -274,161 +254,165 @@ func (p *EventProcessor) resolveCanonicalService(ctx context.Context, event *mod
 	return "", fmt.Errorf("failed to resolve service alias %q: %w", event.Service, err)
 }
 
-func (p *EventProcessor) createGraphNodes(ctx context.Context, event *models.Event) error {
-	canonicalService, err := p.resolveCanonicalService(ctx, event)
-	if err != nil {
-		return err
+func matchServiceAlias(records []*models.ServiceAlias, ts time.Time) (string, bool) {
+	if len(records) == 0 {
+		return "", false
 	}
-
-	if err := p.saveCoreGraphArtifacts(ctx, event, canonicalService); err != nil {
-		return err
-	}
-
-	seen := make(map[string]struct{})
-	if event.TraceID != "" {
-		relatedEvents, err := p.eventStore.FindByTraceID(ctx, event.TraceID)
-		if err != nil {
-			return fmt.Errorf("failed to find events for trace %s: %w", event.TraceID, err)
+	normalized := ts.UTC().Round(time.Microsecond)
+	var best *models.ServiceAlias
+	for _, a := range records {
+		if a == nil {
+			continue
 		}
-		var errs []error
-		for _, related := range relatedEvents {
-			if related.ID != event.ID {
-				edgeID := fmt.Sprintf("%s->%s:%s", event.ID, related.ID, models.EdgeTypeSameTrace)
-				if _, ok := seen[edgeID]; ok {
-					continue
-				}
-				seen[edgeID] = struct{}{}
-				edge := &models.Edge{
-					ID:         edgeID,
-					FromNodeID: event.ID,
-					ToNodeID:   related.ID,
-					Type:       models.EdgeTypeSameTrace,
-					Weight:     1.0,
-					CreatedAt:  time.Now(),
-				}
-				if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
-					log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save trace edge")
-					errs = append(errs, fmt.Errorf("failed to save trace edge %s: %w", edge.ID, saveErr))
-				}
-			}
+		validFrom := a.ValidFrom.UTC()
+		if normalized.Before(validFrom) {
+			continue
 		}
-		if err := errors.Join(errs...); err != nil {
-			return err
+		if a.ValidTo != nil && !normalized.Before(a.ValidTo.UTC()) {
+			continue
+		}
+		if best == nil || validFrom.After(best.ValidFrom.UTC()) {
+			best = a
 		}
 	}
-
-	if event.IncidentID != "" {
-		relatedEvents, err := p.eventStore.FindByIncidentID(ctx, event.IncidentID)
-		if err != nil {
-			return fmt.Errorf("failed to find events for incident %s: %w", event.IncidentID, err)
-		}
-		var errs []error
-		for _, related := range relatedEvents {
-			if related.ID != event.ID {
-				edgeID := fmt.Sprintf("%s->%s:%s", event.ID, related.ID, models.EdgeTypeSameIncident)
-				if _, ok := seen[edgeID]; ok {
-					continue
-				}
-				seen[edgeID] = struct{}{}
-				edge := &models.Edge{
-					ID:         edgeID,
-					FromNodeID: event.ID,
-					ToNodeID:   related.ID,
-					Type:       models.EdgeTypeSameIncident,
-					Weight:     1.0,
-					CreatedAt:  time.Now(),
-				}
-				if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
-					log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save incident edge")
-					errs = append(errs, fmt.Errorf("failed to save incident edge %s: %w", edge.ID, saveErr))
-				}
-			}
-		}
-		if err := errors.Join(errs...); err != nil {
-			return err
-		}
+	if best == nil {
+		return "", false
 	}
-
-	if event.Links != nil {
-		if err := p.createLinkEdges(ctx, event); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return best.Canonical, true
 }
 
-func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*models.Event) error {
-	traceGroups := make(map[string][]*models.Event)
-	incidentGroups := make(map[string][]*models.Event)
-	seenEdges := make(map[string]struct{})
-
-	for _, event := range events {
-		canonicalService, err := p.resolveCanonicalService(ctx, event)
-		if err != nil {
-			return err
-		}
-
-		if err := p.saveCoreGraphArtifacts(ctx, event, canonicalService); err != nil {
-			return err
-		}
-
-		if event.TraceID != "" {
-			traceGroups[event.TraceID] = append(traceGroups[event.TraceID], event)
-		}
-		if event.IncidentID != "" {
-			incidentGroups[event.IncidentID] = append(incidentGroups[event.IncidentID], event)
-		}
-
-		if event.Links != nil {
-			if err := p.createLinkEdges(ctx, event); err != nil {
-				return err
-			}
-		}
+func (p *EventProcessor) resolveCanonicalServicesBatch(ctx context.Context, events []*models.Event) ([]string, error) {
+	resolved := make([]string, len(events))
+	if len(events) == 0 {
+		return resolved, nil
 	}
 
-	for traceID, group := range traceGroups {
-		if err := p.linkGroupedEvents(ctx, group, seenEdges, models.EdgeTypeSameTrace); err != nil {
-			return err
+	if batchTopo, ok := p.topology.(storage.BatchTopologyStore); ok {
+		seen := make(map[string]struct{}, len(events))
+		services := make([]string, 0, len(events))
+		for _, event := range events {
+			if event.Service == "" {
+				continue
+			}
+			if _, exists := seen[event.Service]; exists {
+				continue
+			}
+			seen[event.Service] = struct{}{}
+			services = append(services, event.Service)
 		}
+
+		aliasesByService, err := batchTopo.GetAliasesBatch(ctx, services)
+		if err != nil {
+			return nil, fmt.Errorf("failed to resolve service aliases: %w", err)
+		}
+
+		for i, event := range events {
+			if canonical, found := matchServiceAlias(aliasesByService[event.Service], event.Timestamp); found {
+				resolved[i] = canonical
+			} else {
+				resolved[i] = event.Service
+			}
+		}
+		return resolved, nil
+	}
+
+	type aliasKey struct {
+		service string
+		ts      time.Time
+	}
+	cache := make(map[aliasKey]string, len(events))
+	for i, event := range events {
+		key := aliasKey{
+			service: event.Service,
+			ts:      event.Timestamp.UTC().Round(time.Microsecond),
+		}
+		if canonical, ok := cache[key]; ok {
+			resolved[i] = canonical
+			continue
+		}
+		canonical, err := p.resolveCanonicalService(ctx, event)
+		if err != nil {
+			return nil, err
+		}
+		cache[key] = canonical
+		resolved[i] = canonical
+	}
+	return resolved, nil
+}
+
+func earliestEventID(events []*models.Event) string {
+	var best *models.Event
+	for _, e := range events {
+		if e == nil || e.ID == "" {
+			continue
+		}
+		if best == nil || e.Timestamp.Before(best.Timestamp) || (e.Timestamp.Equal(best.Timestamp) && e.ID < best.ID) {
+			best = e
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.ID
+}
+
+func (p *EventProcessor) findTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error) {
+	if len(traceIDs) == 0 {
+		return map[string]string{}, nil
+	}
+	if anchorStore, ok := p.eventStore.(storage.EventAnchorStore); ok {
+		return anchorStore.FindTraceAnchorIDs(ctx, traceIDs)
+	}
+	anchors := make(map[string]string, len(traceIDs))
+	for _, traceID := range traceIDs {
 		relatedEvents, err := p.eventStore.FindByTraceID(ctx, traceID)
 		if err != nil {
-			return fmt.Errorf("failed to find events for trace %s: %w", traceID, err)
+			return nil, fmt.Errorf("failed to find events for trace %s: %w", traceID, err)
 		}
-		for _, event := range group {
-			if err := p.linkExternalEvents(ctx, event, relatedEvents, seenEdges, models.EdgeTypeSameTrace); err != nil {
-				return err
-			}
+		if anchorID := earliestEventID(relatedEvents); anchorID != "" {
+			anchors[traceID] = anchorID
 		}
 	}
-
-	for incidentID, group := range incidentGroups {
-		if err := p.linkGroupedEvents(ctx, group, seenEdges, models.EdgeTypeSameIncident); err != nil {
-			return err
-		}
-		relatedEvents, err := p.eventStore.FindByIncidentID(ctx, incidentID)
-		if err != nil {
-			return fmt.Errorf("failed to find events for incident %s: %w", incidentID, err)
-		}
-		for _, event := range group {
-			if err := p.linkExternalEvents(ctx, event, relatedEvents, seenEdges, models.EdgeTypeSameIncident); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return anchors, nil
 }
 
-func (p *EventProcessor) saveCoreGraphArtifacts(ctx context.Context, event *models.Event, canonicalService string) error {
-	serviceNode := &models.Node{
-		ID:        canonicalService,
-		Type:      models.NodeTypeService,
-		Label:     canonicalService,
-		CreatedAt: time.Now(),
+func (p *EventProcessor) findIncidentAnchorIDs(ctx context.Context, incidentIDs []string) (map[string]string, error) {
+	if len(incidentIDs) == 0 {
+		return map[string]string{}, nil
 	}
-	if err := p.graph.SaveNode(ctx, serviceNode); err != nil {
-		return fmt.Errorf("failed to save service node: %w", err)
+	if anchorStore, ok := p.eventStore.(storage.EventAnchorStore); ok {
+		return anchorStore.FindIncidentAnchorIDs(ctx, incidentIDs)
+	}
+	anchors := make(map[string]string, len(incidentIDs))
+	for _, incidentID := range incidentIDs {
+		relatedEvents, err := p.eventStore.FindByIncidentID(ctx, incidentID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find events for incident %s: %w", incidentID, err)
+		}
+		if anchorID := earliestEventID(relatedEvents); anchorID != "" {
+			anchors[incidentID] = anchorID
+		}
+	}
+	return anchors, nil
+}
+
+func appendCoreGraphArtifacts(
+	event *models.Event,
+	canonicalService string,
+	now time.Time,
+	seenServices map[string]struct{},
+	seenEdges map[string]struct{},
+	nodes *[]*models.Node,
+	edges *[]*models.Edge,
+) {
+	if _, ok := seenServices[canonicalService]; !ok {
+		seenServices[canonicalService] = struct{}{}
+		*nodes = append(*nodes, &models.Node{
+			ID:        canonicalService,
+			Type:      models.NodeTypeService,
+			Label:     canonicalService,
+			CreatedAt: now,
+		})
 	}
 
 	nodeType := models.NodeTypeLog
@@ -438,53 +422,212 @@ func (p *EventProcessor) saveCoreGraphArtifacts(ctx context.Context, event *mode
 		nodeType = models.NodeTypeDeployment
 	}
 
-	eventNode := &models.Node{
+	*nodes = append(*nodes, &models.Node{
 		ID:         event.ID,
 		Type:       nodeType,
 		Label:      string(event.Kind),
 		Attributes: graphAttributesForEvent(event),
 		CreatedAt:  event.Timestamp,
-	}
-	if err := p.graph.SaveNode(ctx, eventNode); err != nil {
-		return fmt.Errorf("failed to save event node: %w", err)
-	}
+	})
 
-	if err := p.graph.SaveEdge(ctx, &models.Edge{
+	appendUniqueEdge(seenEdges, edges, &models.Edge{
 		ID:         fmt.Sprintf("%s->%s", event.ID, canonicalService),
 		FromNodeID: event.ID,
 		ToNodeID:   canonicalService,
 		Type:       models.EdgeTypeDependsOn,
 		Weight:     1.0,
-		CreatedAt:  time.Now(),
-	}); err != nil {
-		return fmt.Errorf("failed to save event-service edge: %w", err)
-	}
+		CreatedAt:  now,
+	})
 
 	if event.Kind == models.EventKindDeploy {
-		deployNode := &models.Node{
-			ID:         fmt.Sprintf("%s-deploy", event.ID),
+		deployNodeID := fmt.Sprintf("%s-deploy", event.ID)
+		*nodes = append(*nodes, &models.Node{
+			ID:         deployNodeID,
 			Type:       models.NodeTypeDeployment,
 			Label:      "deployment",
 			Attributes: graphAttributesForEvent(event),
 			CreatedAt:  event.Timestamp,
-		}
-		if err := p.graph.SaveNode(ctx, deployNode); err != nil {
-			return fmt.Errorf("failed to save deployment node: %w", err)
-		}
+		})
 
-		if err := p.graph.SaveEdge(ctx, &models.Edge{
-			ID:         fmt.Sprintf("%s->%s", deployNode.ID, canonicalService),
-			FromNodeID: deployNode.ID,
+		appendUniqueEdge(seenEdges, edges, &models.Edge{
+			ID:         fmt.Sprintf("%s->%s", deployNodeID, canonicalService),
+			FromNodeID: deployNodeID,
 			ToNodeID:   canonicalService,
 			Type:       models.EdgeTypeDeployedBefore,
 			Weight:     1.0,
-			CreatedAt:  time.Now(),
-		}); err != nil {
-			return fmt.Errorf("failed to save deployment edge: %w", err)
+			CreatedAt:  now,
+		})
+	}
+
+	for _, link := range event.Links {
+		appendUniqueEdge(seenEdges, edges, &models.Edge{
+			ID:         fmt.Sprintf("%s->%s:%s", event.ID, link.Target, link.Type),
+			FromNodeID: event.ID,
+			ToNodeID:   link.Target,
+			Type:       models.EdgeType(link.Type),
+			Weight:     1.0,
+			CreatedAt:  now,
+		})
+	}
+}
+
+func appendUniqueEdge(seen map[string]struct{}, edges *[]*models.Edge, edge *models.Edge) {
+	if _, ok := seen[edge.ID]; ok {
+		return
+	}
+	seen[edge.ID] = struct{}{}
+	*edges = append(*edges, edge)
+}
+
+func appendAnchorStarEdges(
+	group []*models.Event,
+	persistedAnchorID string,
+	edgeType models.EdgeType,
+	seen map[string]struct{},
+	now time.Time,
+	edges *[]*models.Edge,
+) {
+	anchorID := persistedAnchorID
+	if anchorID == "" {
+		anchorID = earliestEventID(group)
+	}
+	if anchorID == "" {
+		return
+	}
+
+	for _, event := range group {
+		if event == nil || event.ID == "" || event.ID == anchorID {
+			continue
+		}
+		appendUniqueEdge(seen, edges, &models.Edge{
+			ID:         fmt.Sprintf("%s->%s:%s", anchorID, event.ID, edgeType),
+			FromNodeID: anchorID,
+			ToNodeID:   event.ID,
+			Type:       edgeType,
+			Weight:     1.0,
+			CreatedAt:  now,
+		})
+		appendUniqueEdge(seen, edges, &models.Edge{
+			ID:         fmt.Sprintf("%s->%s:%s", event.ID, anchorID, edgeType),
+			FromNodeID: event.ID,
+			ToNodeID:   anchorID,
+			Type:       edgeType,
+			Weight:     1.0,
+			CreatedAt:  now,
+		})
+	}
+}
+
+func (p *EventProcessor) saveGraphBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	if len(nodes) == 0 && len(edges) == 0 {
+		return nil
+	}
+	if batchGraph, ok := p.graph.(storage.BatchGraphStore); ok {
+		return batchGraph.SaveBatch(ctx, nodes, edges)
+	}
+	for _, node := range nodes {
+		if err := p.graph.SaveNode(ctx, node); err != nil {
+			return fmt.Errorf("failed to save graph node %s: %w", node.ID, err)
+		}
+	}
+	var edgeErrs []error
+	for _, edge := range edges {
+		if err := p.graph.SaveEdge(ctx, edge); err != nil {
+			log.Warn().Err(err).Str("edge_id", edge.ID).Msg("failed to save graph edge")
+			edgeErrs = append(edgeErrs, fmt.Errorf("failed to save graph edge %s: %w", edge.ID, err))
+		}
+	}
+	return errors.Join(edgeErrs...)
+}
+
+func (p *EventProcessor) createGraphNodes(ctx context.Context, event *models.Event) error {
+	canonicalService, err := p.resolveCanonicalService(ctx, event)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	seenServices := make(map[string]struct{}, 1)
+	seenEdges := make(map[string]struct{})
+	var nodes []*models.Node
+	var edges []*models.Edge
+
+	appendCoreGraphArtifacts(event, canonicalService, now, seenServices, seenEdges, &nodes, &edges)
+
+	if event.TraceID != "" {
+		traceAnchors, err := p.findTraceAnchorIDs(ctx, []string{event.TraceID})
+		if err != nil {
+			return fmt.Errorf("failed to find events for trace %s: %w", event.TraceID, err)
+		}
+		appendAnchorStarEdges([]*models.Event{event}, traceAnchors[event.TraceID], models.EdgeTypeSameTrace, seenEdges, now, &edges)
+	}
+
+	if event.IncidentID != "" {
+		incidentAnchors, err := p.findIncidentAnchorIDs(ctx, []string{event.IncidentID})
+		if err != nil {
+			return fmt.Errorf("failed to find events for incident %s: %w", event.IncidentID, err)
+		}
+		appendAnchorStarEdges([]*models.Event{event}, incidentAnchors[event.IncidentID], models.EdgeTypeSameIncident, seenEdges, now, &edges)
+	}
+
+	return p.saveGraphBatch(ctx, nodes, edges)
+}
+
+func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*models.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	canonicalServices, err := p.resolveCanonicalServicesBatch(ctx, events)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now()
+	seenServices := make(map[string]struct{})
+	seenEdges := make(map[string]struct{})
+	nodes := make([]*models.Node, 0, len(events)+8)
+	edges := make([]*models.Edge, 0, len(events)*3)
+
+	traceGroups := make(map[string][]*models.Event)
+	incidentGroups := make(map[string][]*models.Event)
+	var traceIDs []string
+	var incidentIDs []string
+
+	for i, event := range events {
+		appendCoreGraphArtifacts(event, canonicalServices[i], now, seenServices, seenEdges, &nodes, &edges)
+
+		if event.TraceID != "" {
+			if _, exists := traceGroups[event.TraceID]; !exists {
+				traceIDs = append(traceIDs, event.TraceID)
+			}
+			traceGroups[event.TraceID] = append(traceGroups[event.TraceID], event)
+		}
+		if event.IncidentID != "" {
+			if _, exists := incidentGroups[event.IncidentID]; !exists {
+				incidentIDs = append(incidentIDs, event.IncidentID)
+			}
+			incidentGroups[event.IncidentID] = append(incidentGroups[event.IncidentID], event)
 		}
 	}
 
-	return nil
+	traceAnchors, err := p.findTraceAnchorIDs(ctx, traceIDs)
+	if err != nil {
+		return err
+	}
+	for _, traceID := range traceIDs {
+		appendAnchorStarEdges(traceGroups[traceID], traceAnchors[traceID], models.EdgeTypeSameTrace, seenEdges, now, &edges)
+	}
+
+	incidentAnchors, err := p.findIncidentAnchorIDs(ctx, incidentIDs)
+	if err != nil {
+		return err
+	}
+	for _, incidentID := range incidentIDs {
+		appendAnchorStarEdges(incidentGroups[incidentID], incidentAnchors[incidentID], models.EdgeTypeSameIncident, seenEdges, now, &edges)
+	}
+
+	return p.saveGraphBatch(ctx, nodes, edges)
 }
 
 func graphAttributesForEvent(event *models.Event) map[string]any {
@@ -516,60 +659,4 @@ func graphAttributesForEvent(event *models.Event) map[string]any {
 		}
 	}
 	return attrs
-}
-
-func (p *EventProcessor) linkGroupedEvents(ctx context.Context, events []*models.Event, seen map[string]struct{}, edgeType models.EdgeType) error {
-	if len(events) < 2 {
-		return nil
-	}
-
-	sorted := append([]*models.Event(nil), events...)
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Timestamp.Before(sorted[j].Timestamp)
-	})
-
-	for i := range sorted {
-		for j := i + 1; j < len(sorted); j++ {
-			edgeID := fmt.Sprintf("%s->%s:%s", sorted[i].ID, sorted[j].ID, edgeType)
-			if _, ok := seen[edgeID]; ok {
-				continue
-			}
-			seen[edgeID] = struct{}{}
-			if err := p.graph.SaveEdge(ctx, &models.Edge{
-				ID:         edgeID,
-				FromNodeID: sorted[i].ID,
-				ToNodeID:   sorted[j].ID,
-				Type:       edgeType,
-				Weight:     1.0,
-				CreatedAt:  time.Now(),
-			}); err != nil {
-				return fmt.Errorf("failed to save grouped edge: %w", err)
-			}
-		}
-	}
-	return nil
-}
-
-func (p *EventProcessor) linkExternalEvents(ctx context.Context, event *models.Event, related []*models.Event, seen map[string]struct{}, edgeType models.EdgeType) error {
-	for _, other := range related {
-		if other == nil || other.ID == event.ID {
-			continue
-		}
-		edgeID := fmt.Sprintf("%s->%s:%s", event.ID, other.ID, edgeType)
-		if _, ok := seen[edgeID]; ok {
-			continue
-		}
-		seen[edgeID] = struct{}{}
-		if err := p.graph.SaveEdge(ctx, &models.Edge{
-			ID:         edgeID,
-			FromNodeID: event.ID,
-			ToNodeID:   other.ID,
-			Type:       edgeType,
-			Weight:     1.0,
-			CreatedAt:  time.Now(),
-		}); err != nil {
-			return fmt.Errorf("failed to save external edge: %w", err)
-		}
-	}
-	return nil
 }
