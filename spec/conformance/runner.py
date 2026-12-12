@@ -156,6 +156,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "js",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
         ),
+        Check(
+            "javascript",
+            "transport_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "transport_conformance.py"),
+                "--sdk",
+                "javascript",
+            ),
+            WORKSPACE_ROOT,
+            "shared mock-collector HTTP transport conformance",
+        ),
     ],
     "go": [
         Check(
@@ -273,6 +285,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("go", "test", "./nethttp", "-run", "TestNetHTTPMiddlewareW3CTraceExtraction"),
             WORKSPACE_ROOT / "sdks" / "go" / "src" / "middleware",
             "W3C Trace Context net/http middleware extraction",
+        ),
+        Check(
+            "go",
+            "transport_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "transport_conformance.py"),
+                "--sdk",
+                "go",
+            ),
+            WORKSPACE_ROOT,
+            "shared mock-collector HTTP transport conformance",
         ),
     ],
     "python": [
@@ -403,6 +427,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "py",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
         ),
+        Check(
+            "python",
+            "transport_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "transport_conformance.py"),
+                "--sdk",
+                "python",
+            ),
+            WORKSPACE_ROOT,
+            "shared mock-collector HTTP transport conformance",
+        ),
     ],
     "rust": [
         Check(
@@ -522,6 +558,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "rs",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
         ),
+        Check(
+            "rust",
+            "transport_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "transport_conformance.py"),
+                "--sdk",
+                "rust",
+            ),
+            WORKSPACE_ROOT,
+            "shared mock-collector HTTP transport conformance",
+        ),
     ],
     "lql": [
         Check(
@@ -586,6 +634,11 @@ def _run_check(
     ):
         env = os.environ.copy()
         env.pop("LOZA_API_KEY", None)
+    if check.sdk == "python":
+        env = (env if env is not None else os.environ.copy())
+        py_src = str(WORKSPACE_ROOT / "sdks" / "py" / "src")
+        existing_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{py_src}{os.pathsep}{existing_py}" if existing_py else py_src
     try:
         result = subprocess.run(
             list(check.command),
@@ -690,12 +743,17 @@ def _is_collector_reachable() -> bool:
 
 def _is_python_sdk_installed() -> bool:
     """Check if the loza Python SDK can be imported."""
+    env = os.environ.copy()
+    py_src = str(WORKSPACE_ROOT / "sdks" / "py" / "src")
+    existing_py = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{py_src}{os.pathsep}{existing_py}" if existing_py else py_src
     try:
         result = subprocess.run(
             [sys.executable, "-c", "import loza"],
             capture_output=True,
             text=True,
             timeout=PROBE_TIMEOUT_SECONDS,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return False

@@ -78,6 +78,8 @@ class Logger:
                 self._config.sinks,
                 queue_size=self._config.async_config.queue_size,
                 max_batch_bytes=self._config.async_config.max_batch_bytes,
+                batch_size=getattr(self._config.async_config, "batch_size", 100),
+                flush_interval_ms=getattr(self._config.async_config, "flush_interval_ms", 0),
                 offline_buffer=MemoryOfflineBuffer(self._config.async_config.queue_size),
                 metrics=self._metrics,
             )
@@ -141,6 +143,8 @@ class Logger:
                 self._config.sinks,
                 queue_size=self._config.async_config.queue_size,
                 max_batch_bytes=self._config.async_config.max_batch_bytes,
+                batch_size=getattr(self._config.async_config, "batch_size", 100),
+                flush_interval_ms=getattr(self._config.async_config, "flush_interval_ms", 0),
                 offline_buffer=MemoryOfflineBuffer(self._config.async_config.queue_size),
                 metrics=self._metrics,
             )
