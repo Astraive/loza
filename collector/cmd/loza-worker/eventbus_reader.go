@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -44,21 +45,40 @@ func (r *eventbusQueueReader) Poll(ctx context.Context, timeout time.Duration) (
 
 		handler := func(hCtx context.Context, msg eventbus.Message) error {
 			env := msg.Envelope()
-			committed := make(chan error, 1)
+			settled := make(chan error, 1)
+			var settleOnce sync.Once
 			rec := queueRecord{
 				value: append([]byte(nil), env.Body...),
 				commit: func(cCtx context.Context) error {
-					err := msg.Ack(cCtx)
-					committed <- err
+					var err error
+					settleOnce.Do(func() {
+						err = msg.Ack(cCtx)
+						settled <- err
+					})
+					return err
+				},
+				nack: func(cCtx context.Context, cause error) error {
+					var err error
+					settleOnce.Do(func() {
+						err = msg.Nack(cCtx, cause)
+						handlerErr := cause
+						if handlerErr == nil {
+							handlerErr = err
+						}
+						if handlerErr == nil {
+							handlerErr = errors.New("message nacked")
+						}
+						settled <- handlerErr
+					})
 					return err
 				},
 			}
 			// Some adapters acknowledge when the handler returns nil, so keep
-			// it open until the worker invokes the commit callback.
+			// it open until the worker settles the record via commit or nack.
 			select {
 			case r.ch <- rec:
 				select {
-				case err := <-committed:
+				case err := <-settled:
 					return err
 				case <-hCtx.Done():
 					return hCtx.Err()
