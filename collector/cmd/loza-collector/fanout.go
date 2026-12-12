@@ -258,7 +258,7 @@ func newDuckDBFanoutSink(cfg collectorConfig, output collectorFanoutOutput) (col
 		FlushInterval:   cfg.duckDBFlushInterval,
 		WriterLoop:      cfg.duckDBWriterLoop,
 		WriterQueueSize: cfg.duckDBWriterQueueSize,
-		EncryptRaw:      true,
+		EncryptRaw:      encryptionEnabled(cfg.storageEncryptionKey),
 		EncryptKey:      cfg.storageEncryptionKey,
 	})
 	if err != nil {
@@ -308,7 +308,7 @@ func newClickHouseFanoutSink(cfg collectorConfig, output collectorFanoutOutput) 
 		Schema:     output.chSchema,
 		StoreRaw:   output.chStoreRaw,
 		RawColumn:  output.chRawColumn,
-		EncryptRaw: true,
+		EncryptRaw: encryptionEnabled(cfg.storageEncryptionKey),
 		EncryptKey: cfg.storageEncryptionKey,
 	})
 }
@@ -323,7 +323,7 @@ func newPostgresFanoutSink(cfg collectorConfig, output collectorFanoutOutput) (c
 		Schema:     output.pgSchema,
 		StoreRaw:   output.pgStoreRaw,
 		RawColumn:  output.pgRawColumn,
-		EncryptRaw: true,
+		EncryptRaw: encryptionEnabled(cfg.storageEncryptionKey),
 		EncryptKey: cfg.storageEncryptionKey,
 	})
 }

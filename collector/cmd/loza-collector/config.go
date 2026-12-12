@@ -46,6 +46,7 @@ func loadFileConfig(fc *fileConfig, path string, cfgFileExplicit bool) error {
 func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfgFile := fs.String("c", "loza.yaml", "path to config file")
+	devMode := fs.Bool("dev", false, "enable local development mode (loopback only, auth disabled, unencrypted local storage, optional LQL)")
 	addr := fs.String("addr", "", "collector listen address (overrides config)")
 	apiKey := fs.String("api-key", "", "collector API key (overrides config)")
 	duckDBPath := fs.String("duckdb-path", "", "duckdb path (overrides config)")
@@ -67,8 +68,10 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 	if err != nil {
 		return collectorConfig{}, err
 	}
-	if err := loadFileConfig(&fc, *cfgFile, set["c"]); err != nil {
-		return collectorConfig{}, err
+	if set["c"] || !*devMode {
+		if err := loadFileConfig(&fc, *cfgFile, set["c"]); err != nil {
+			return collectorConfig{}, err
+		}
 	}
 	if err := applyEnvOverrides(&fc); err != nil {
 		return collectorConfig{}, err
@@ -77,8 +80,23 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 		return collectorConfig{}, err
 	}
 
+	if *devMode {
+		fc.Collector.Addr = "127.0.0.1:9308"
+		fc.Collector.Server.HTTP.Addr = "127.0.0.1:9308"
+		fc.Collector.Server.HTTP.DevAllowLocalhostOrigins = true
+		fc.Auth.Enabled = false
+		fc.Auth.ServerSecret = ""
+		fc.Auth.Value = ""
+		fc.Auth.Keys = nil
+		fc.Auth.Grants = nil
+		fc.Auth.Tokens = nil
+		fc.Storage.AllowUnencrypted = true
+		fc.LQL.Optional = true
+	}
+
 	if set["addr"] && *addr != "" {
 		fc.Collector.Addr = *addr
+		fc.Collector.Server.HTTP.Addr = *addr
 	}
 	if set["api-key"] {
 		fc.Auth.Value = *apiKey
@@ -116,6 +134,7 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 		return collectorConfig{}, err
 	}
 	cfg := runtimeConfigFromFile(fc)
+	cfg.devMode = *devMode
 	cfg.configFile = *cfgFile
 	cfg.configArgs = append([]string(nil), args...)
 	return cfg, nil
@@ -1098,7 +1117,7 @@ func validateFileConfig(fc fileConfig) error {
 			return errors.New("auth enabled but no configured grant, key, token, or valid legacy API key")
 		}
 	}
-	if strings.TrimSpace(fc.Storage.EncryptionKey) == "" {
+	if strings.TrimSpace(fc.Storage.EncryptionKey) == "" && !fc.Storage.AllowUnencrypted {
 		return errors.New("storage.encryption_key_env must resolve to a non-empty key")
 	}
 	if fc.RateLimit.Enabled {
@@ -1800,6 +1819,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		duckDBDriver:            fc.DuckDB.Driver,
 		duckDBTable:             fc.DuckDB.Table,
 		lqlEnabled:              fc.LQL.Enabled,
+		lqlOptional:             fc.LQL.Optional,
 		lqlBinary:               fc.LQL.Binary,
 		lqlExpectedProtocol:     fc.LQL.ExpectedProtocolVersion,
 		lqlExpectedCompiler:     fc.LQL.ExpectedCompilerVersion,

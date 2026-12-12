@@ -14,15 +14,12 @@ import (
 )
 
 func DevCommand(ctx context.Context, cfg config.Config, _ []string) error {
-	collectorBin := filepath.Join(cfg.CollectorRepoPath, "cmd", "loza-collector", "main.go")
-	if _, err := os.Stat(collectorBin); err != nil {
-		return fmt.Errorf("collector not found at %s", cfg.CollectorRepoPath)
+	collectorCmd, err := resolveCollectorCommand(ctx, cfg, exec.LookPath)
+	if err != nil {
+		return err
 	}
-
-	collectorCmd := exec.CommandContext(ctx, "go", "run", collectorBin, "-c", configPath(cfg, "loza.local.yaml"))
 	collectorCmd.Stdout = os.Stdout
 	collectorCmd.Stderr = os.Stderr
-	collectorCmd.Dir = cfg.CollectorRepoPath
 
 	if strings.TrimSpace(cfg.CortexRepoPath) == "" {
 		fmt.Println("Starting collector...")
@@ -71,6 +68,37 @@ func DevCommand(ctx context.Context, cfg config.Config, _ []string) error {
 	return superviseDev(collectorCmd, cortexCmd)
 }
 
+// resolveCollectorCommand locates how to run the local collector in dev mode:
+// (a) a local source checkout via `go run ./cmd/loza-collector --dev`,
+// (b) a `loza-collector` binary on PATH via `loza-collector run --dev`, or
+// (c) an actionable error with installation and Docker instructions.
+func resolveCollectorCommand(ctx context.Context, cfg config.Config, lookPath func(string) (string, error)) (*exec.Cmd, error) {
+	repoPath := strings.TrimSpace(cfg.CollectorRepoPath)
+	if repoPath != "" {
+		collectorMain := filepath.Join(repoPath, "cmd", "loza-collector", "main.go")
+		if _, err := os.Stat(collectorMain); err == nil {
+			cmd := exec.CommandContext(ctx, "go", "run", "./cmd/loza-collector", "--dev")
+			cmd.Dir = repoPath
+			return cmd, nil
+		}
+	}
+
+	if lookPath != nil {
+		if binPath, err := lookPath("loza-collector"); err == nil && strings.TrimSpace(binPath) != "" {
+			return exec.CommandContext(ctx, binPath, "run", "--dev"), nil
+		}
+	}
+
+	return nil, fmt.Errorf(
+		"loza-collector not found (no source checkout at %q and 'loza-collector' is not on PATH).\n"+
+			"Next steps:\n"+
+			"  - Install loza-collector onto your PATH, or run from a cloned loza repository\n"+
+			"  - Or start the collector with Docker:\n"+
+			"      docker run --rm -p 127.0.0.1:9308:9308 ghcr.io/astraive/loza:latest run --dev",
+		repoPath,
+	)
+}
+
 // stopCollector terminates and reaps an already-started collector exactly
 // once. Cmd.Wait reaps the child, so Process.Wait must not be used as well.
 func stopCollector(collectorCmd *exec.Cmd) {
@@ -103,8 +131,4 @@ func collectorHealthURL(cfg config.Config) string {
 		base = "http://localhost:9308"
 	}
 	return strings.TrimRight(base, "/") + "/health"
-}
-
-func configPath(cfg config.Config, name string) string {
-	return filepath.Join(cfg.CollectorRepoPath, "configs", name)
 }

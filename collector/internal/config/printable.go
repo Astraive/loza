@@ -79,7 +79,7 @@ var printableAllowlist = map[string]struct{}{
 	"RateLimitConfig.Enabled": {}, "RateLimitConfig.RPS": {}, "RateLimitConfig.Burst": {},
 	"RoutesConfig.Ingest": {}, "RoutesConfig.Health": {}, "RoutesConfig.Ready": {},
 	"RoutesConfig.Metrics":  {},
-	"StorageConfig.Primary": {}, "StorageConfig.Connection": {},
+	"StorageConfig.Primary": {}, "StorageConfig.Connection": {}, "StorageConfig.AllowUnencrypted": {},
 
 	// Database connections (UsernameEnv / PasswordEnv are secrets).
 	"DatabaseConfig.Connections":    {},
@@ -103,7 +103,7 @@ var printableAllowlist = map[string]struct{}{
 	"DuckDBConfig.UseAppender": {}, "DuckDBConfig.WriteTimeout": {},
 	"DuckDBConfig.RetryAttempts": {}, "DuckDBConfig.RetryBackoff": {},
 	"DuckDBConfig.Export": {}, "DuckDBConfig.Schema": {}, "DuckDBConfig.ColumnTypes": {},
-	"LQLConfig.Enabled": {}, "LQLConfig.Binary": {},
+	"LQLConfig.Enabled": {}, "LQLConfig.Optional": {}, "LQLConfig.Binary": {},
 	"LQLConfig.ExpectedProtocolVersion": {}, "LQLConfig.ExpectedCompilerVersion": {},
 	"LQLConfig.ExpectedLanguageVersion": {}, "LQLConfig.StartupTimeout": {},
 	"LQLConfig.CompileTimeout": {}, "LQLConfig.MaxConcurrentRequests": {},

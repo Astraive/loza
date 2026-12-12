@@ -9,6 +9,9 @@ import (
 //go:embed loza-cli.yaml
 var metadataYAML []byte
 
+//go:embed loza-cli.defaults.yaml
+var DefaultConfigYAML []byte
+
 // Version is the module version read from loza-cli.yaml at build time.
 var Version = loadVersion()
 

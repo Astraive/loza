@@ -1,23 +1,25 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
 // The local config is mounted by every example/deploy compose file and by the
 // quickstart `docker run` snippet. It must load on a fresh clone without any
-// API-key or storage secrets beyond the documented dev encryption key.
+// API-key or storage encryption secrets.
 func TestLocalExampleConfigLoadsWithoutCredentials(t *testing.T) {
 	for _, key := range []string{
 		"COLLECTOR_AUTH_SERVER_SECRET",
 		"COLLECTOR_INGEST_KEY_SECRET",
 		"COLLECTOR_ADMIN_KEY_SECRET",
 		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
 	} {
 		t.Setenv(key, "")
 	}
-	t.Setenv("LOZA_STORAGE_ENCRYPTION_KEY", "dev-only-not-for-production")
 
 	path := filepath.Join("..", "..", "configs", "loza.local.yaml")
 	cfg, err := loadCollectorConfigFromArgs([]string{"-c", path})
@@ -26,6 +28,12 @@ func TestLocalExampleConfigLoadsWithoutCredentials(t *testing.T) {
 	}
 	if cfg.authEnabled {
 		t.Fatal("local example config must not require API keys")
+	}
+	if cfg.storageEncryptionKey != "" {
+		t.Fatalf("expected empty storage encryption key, got %q", cfg.storageEncryptionKey)
+	}
+	if !cfg.lqlOptional {
+		t.Fatal("local example config should treat LQL compiler as optional")
 	}
 	for name, got := range map[string]string{
 		"ingest":  cfg.ingestPath,
@@ -42,5 +50,96 @@ func TestLocalExampleConfigLoadsWithoutCredentials(t *testing.T) {
 		if got != want {
 			t.Errorf("route %s = %q, want %q", name, got, want)
 		}
+	}
+}
+
+func TestDevModeConfigLoadsWithEmptyEnvironment(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+		"COLLECTOR_ADDR",
+	} {
+		t.Setenv(key, "")
+	}
+
+	cfg, err := loadCollectorConfigFromArgs([]string{"--dev"})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs(--dev): %v", err)
+	}
+	if !cfg.devMode {
+		t.Fatal("expected devMode to be true")
+	}
+	if cfg.addr != "127.0.0.1:9308" {
+		t.Fatalf("dev mode addr = %q, want 127.0.0.1:9308", cfg.addr)
+	}
+	if cfg.serverConfig.HTTP.Addr != "127.0.0.1:9308" {
+		t.Fatalf("dev mode HTTP addr = %q, want 127.0.0.1:9308", cfg.serverConfig.HTTP.Addr)
+	}
+	if cfg.authEnabled {
+		t.Fatal("dev mode must disable auth")
+	}
+	if !cfg.lqlOptional {
+		t.Fatal("dev mode must mark LQL optional")
+	}
+	if cfg.storageEncryptionKey != "" {
+		t.Fatalf("expected empty storage encryption key, got %q", cfg.storageEncryptionKey)
+	}
+}
+
+func TestDevModeAllowsExplicitAddrOverride(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+
+	cfg, err := loadCollectorConfigFromArgs([]string{"--dev", "--addr", "127.0.0.1:19308"})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs(--dev --addr): %v", err)
+	}
+	if cfg.addr != "127.0.0.1:19308" {
+		t.Fatalf("addr = %q, want 127.0.0.1:19308", cfg.addr)
+	}
+	if cfg.serverConfig.HTTP.Addr != "127.0.0.1:19308" {
+		t.Fatalf("HTTP addr = %q, want 127.0.0.1:19308", cfg.serverConfig.HTTP.Addr)
+	}
+}
+
+func TestProductionConfigRemainsFailClosedWithoutSecrets(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+
+	// Default production posture (no --dev) must fail closed when secrets are unset.
+	_, err := loadCollectorConfigFromArgs([]string{})
+	if err == nil {
+		t.Fatal("expected default production config without secrets to fail validation")
+	}
+	if !strings.Contains(err.Error(), "secret") && !strings.Contains(err.Error(), "encryption_key") {
+		t.Fatalf("expected secret/encryption validation error, got: %v", err)
+	}
+
+	// Even with auth disabled, non-dev config without allow_unencrypted must reject empty LOZA_STORAGE_ENCRYPTION_KEY.
+	cfgPath := filepath.Join(t.TempDir(), "prod-no-auth.yaml")
+	content := "version: \"1.0\"\nauth:\n  enabled: false\n  server_secret: \"\"\n  keys: []\nstorage:\n  primary: duckdb\n  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY\n"
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	_, err = loadCollectorConfigFromArgs([]string{"-c", cfgPath})
+	if err == nil || !strings.Contains(err.Error(), "storage.encryption_key_env") {
+		t.Fatalf("expected storage.encryption_key_env validation error, got: %v", err)
 	}
 }

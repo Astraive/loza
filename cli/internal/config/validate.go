@@ -13,12 +13,6 @@ var validValidationModes = map[string]bool{
 }
 
 func Validate(cfg Config) error {
-	if strings.TrimSpace(cfg.CollectorRepoPath) == "" {
-		return fmt.Errorf("collector_repo_path must not be empty")
-	}
-	if strings.TrimSpace(cfg.SpecRepoPath) == "" {
-		return fmt.Errorf("spec_repo_path must not be empty")
-	}
 	if strings.TrimSpace(cfg.CollectorURL) == "" {
 		return fmt.Errorf("collector_url must not be empty")
 	}

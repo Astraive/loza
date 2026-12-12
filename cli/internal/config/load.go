@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	lozacli "github.com/astraive/loza/cli"
 	"gopkg.in/yaml.v3"
 )
 
@@ -67,11 +68,26 @@ func Load() (Config, error) {
 }
 
 func loadDefaults() (Config, error) {
-	path := findDefaultsFile()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return Config{}, err
+	if override := strings.TrimSpace(os.Getenv("LOZA_CLI_DEFAULTS")); override != "" {
+		raw, err := os.ReadFile(override)
+		if err != nil {
+			return Config{}, err
+		}
+		return parseDefaultsYAML(raw)
 	}
+
+	if path, ok := findDefaultsFileOnDisk(); ok {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return Config{}, err
+		}
+		return parseDefaultsYAML(raw)
+	}
+
+	return parseDefaultsYAML(lozacli.DefaultConfigYAML)
+}
+
+func parseDefaultsYAML(raw []byte) (Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, err
@@ -79,11 +95,7 @@ func loadDefaults() (Config, error) {
 	return cfg, nil
 }
 
-func findDefaultsFile() string {
-	if override := strings.TrimSpace(os.Getenv("LOZA_CLI_DEFAULTS")); override != "" {
-		return override
-	}
-
+func findDefaultsFileOnDisk() (string, bool) {
 	candidates := []string{
 		"loza-cli.defaults.yaml",
 		filepath.Join("..", "loza-cli.defaults.yaml"),
@@ -91,7 +103,7 @@ func findDefaultsFile() string {
 	}
 	for _, candidate := range candidates {
 		if _, err := os.Stat(candidate); err == nil {
-			return candidate
+			return candidate, true
 		}
 	}
 
@@ -101,10 +113,10 @@ func findDefaultsFile() string {
 		for i := 0; i < 4; i++ {
 			candidate := filepath.Join(dir, "loza-cli.defaults.yaml")
 			if _, statErr := os.Stat(candidate); statErr == nil {
-				return candidate
+				return candidate, true
 			}
 			dir = filepath.Dir(dir)
 		}
 	}
-	return "loza-cli.defaults.yaml"
+	return "", false
 }
