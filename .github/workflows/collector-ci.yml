@@ -27,6 +27,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   clean-clone-build:
     name: Fresh clone builds without codegen
@@ -38,6 +42,13 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            collector/go.sum
+            cortex/go.sum
+            gen/go/go.sum
+            spec/go.sum
 
       - name: Verify generated protobuf code is committed
         run: |
@@ -69,6 +80,13 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            collector/go.sum
+            cortex/go.sum
+            gen/go/go.sum
+            spec/go.sum
       - name: Compile cortex collector sync integration tests
         working-directory: cortex
         run: go test -tags=integration -run '^$' ./internal/collectorsync
@@ -109,22 +127,12 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
-
-      - name: Install protoc
-        run: |
-          PROTOC_VERSION=34.1
-          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip" -o /tmp/protoc.zip
-          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
-          rm /tmp/protoc.zip
-
-      - name: Install Go protoc plugins
-        run: |
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-
-      - name: Generate protobuf code
-        working-directory: .
-        run: make proto
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            collector/go.sum
+            gen/go/go.sum
+            spec/go.sum
 
       - name: Run unit tests
         run: go test ./...
@@ -189,22 +197,12 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
-
-      - name: Install protoc
-        run: |
-          PROTOC_VERSION=34.1
-          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip" -o /tmp/protoc.zip
-          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc 'include/*'
-          rm /tmp/protoc.zip
-
-      - name: Install Go protoc plugins
-        run: |
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-          go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
-
-      - name: Generate protobuf code
-        working-directory: .
-        run: make proto
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            collector/go.sum
+            gen/go/go.sum
+            spec/go.sum
 
       - name: Run database, queue, and Redis integration tests
         env:
