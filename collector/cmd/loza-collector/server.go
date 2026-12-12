@@ -888,6 +888,20 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 		return err
 	}
 
+	if _, hasUserID := cfg.duckDBSchema["user_id"]; hasUserID {
+		idxIdent, err := quoteSQLIdent("idx_" + cfg.duckDBTable + "_user_id")
+		if err != nil {
+			return err
+		}
+		userIDIdent, err := quoteSQLIdent("user_id")
+		if err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s(%s)", idxIdent, tableIdent, userIDIdent)); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
