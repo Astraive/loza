@@ -121,6 +121,10 @@ duckdb:
 			t.Fatalf("flag options did not propagate to duckdb.Config: %+v", sinkCfg)
 		}
 	}
+	fanoutCfg := collectorFanoutRuntimeConfig(cfgFlags)
+	if !fanoutCfg.DuckDBUseAppender || fanoutCfg.DuckDBWriteTimeout != 15*time.Second || fanoutCfg.DuckDBRetryAttempts != 6 || fanoutCfg.DuckDBRetryBackoff != 250*time.Millisecond {
+		t.Fatalf("flag options did not propagate to collectorFanoutRuntimeConfig: %+v", fanoutCfg)
+	}
 }
 
 func TestEnsureSchemaContextSortedColumnsAndBaselineIndexes(t *testing.T) {

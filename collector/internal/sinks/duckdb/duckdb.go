@@ -92,6 +92,7 @@ type sink struct {
 	rawColumnName string
 	schema        map[string]string
 	columns       []string
+	projector     *projection.Projector
 	rawQuery      string
 	schemaQuery   string
 	insertQuery   string
@@ -111,15 +112,19 @@ type sink struct {
 	appenderNumCols int
 	appenderColMap  []int
 
-	mu         sync.Mutex
-	flushMu    chan struct{}
-	buffer     [][]any
-	closed     bool
-	closedFlag atomic.Bool
-	lastErr    error
-	hasErr     atomic.Bool
-	stopCh     chan struct{}
-	stopWG     sync.WaitGroup
+	mu          sync.Mutex
+	writeMu     sync.RWMutex
+	flushMu     chan struct{}
+	buffer      [][]any
+	maxRetained int
+	closed      bool
+	closedFlag  atomic.Bool
+	lastErr     error
+	hasErr      atomic.Bool
+	workerErr   error
+	stopCh      chan struct{}
+	workerDone  chan struct{}
+	stopWG      sync.WaitGroup
 
 	writerCh chan []any
 	flushCh  chan chan error
@@ -155,6 +160,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 
 	var schema map[string]string
 	var columns []string
+	var projector *projection.Projector
 	var schemaQuery string
 	storeRaw := false
 	if len(cfg.Schema) > 0 {
@@ -178,7 +184,11 @@ func New(cfg Config) (collectorevent.Sink, error) {
 				return nil, fmt.Errorf("duckdb: raw column %q conflicts with schema column", rawColumnName)
 			}
 		}
-		columns = projection.SortedColumns(schema)
+		projector, err = projection.NewProjector(schema)
+		if err != nil {
+			return nil, fmt.Errorf("duckdb: compile schema projector: %w", err)
+		}
+		columns = projector.Columns()
 		storeRaw = cfg.StoreRaw
 		schemaQuery = buildSchemaInsertQuery(quotedTable, columns, storeRaw, quotedRaw)
 	}
@@ -208,6 +218,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		rawColumnName: rawColumnName,
 		schema:        schema,
 		columns:       columns,
+		projector:     projector,
 		rawQuery:      fmt.Sprintf("INSERT INTO %s (%s) VALUES (?)", quotedTable, quotedRaw),
 		schemaQuery:   schemaQuery,
 		storeRaw:      storeRaw,
@@ -239,7 +250,15 @@ func New(cfg Config) (collectorevent.Sink, error) {
 	if len(s.columns) > 0 {
 		s.insertQuery = s.schemaQuery
 	}
-	s.batchEnabled = s.batchSize > 1 || s.flushEvery > 0
+	s.batchEnabled = s.batchSize > 1 || s.flushEvery > 0 || s.writerLoop
+	maxRetained := s.batchSize * 8
+	if cfg.WriterQueueSize > maxRetained {
+		maxRetained = cfg.WriterQueueSize
+	}
+	if maxRetained < 1024 {
+		maxRetained = 1024
+	}
+	s.maxRetained = maxRetained
 	if s.writerLoop && s.useAppender {
 		ctx, cancel := context.WithTimeout(context.Background(), s.writeTimeout)
 		err := s.resolveAppenderMapping(ctx)
@@ -261,6 +280,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		}
 		s.writerCh = make(chan []any, queueSize)
 		s.flushCh = make(chan chan error)
+		s.workerDone = make(chan struct{})
 		s.stopWG.Add(1)
 		go s.writerWorker()
 	} else if s.batchEnabled && s.flushEvery > 0 {
@@ -285,15 +305,64 @@ func (s *sink) releaseFlush() {
 	<-s.flushMu
 }
 
+func (s *sink) setWorkerErr(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	s.workerErr = err
+	s.lastErr = err
+	s.hasErr.Store(true)
+	s.mu.Unlock()
+}
+
+func (s *sink) getWorkerErr() error {
+	s.mu.Lock()
+	err := s.workerErr
+	if err == nil {
+		err = s.lastErr
+	}
+	closed := s.closed
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if closed {
+		return errors.New("duckdb sink closed")
+	}
+	return errors.New("duckdb writer worker exited")
+}
+
+func (s *sink) restoreBatch(batch [][]any) {
+	if len(batch) == 0 {
+		return
+	}
+	s.mu.Lock()
+	combined := make([][]any, 0, len(batch)+len(s.buffer))
+	combined = append(combined, batch...)
+	combined = append(combined, s.buffer...)
+	s.buffer = capRetained(combined, s.maxRetained)
+	s.mu.Unlock()
+}
+
+func capRetained(rows [][]any, max int) [][]any {
+	if max <= 0 || len(rows) <= max {
+		return rows
+	}
+	drop := len(rows) - max
+	trimmed := make([][]any, max)
+	copy(trimmed, rows[drop:])
+	return trimmed
+}
+
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
 	args, err := s.buildArgs(encoded)
 	if err != nil {
 		return err
 	}
 
-	if !s.batchEnabled {
-		return s.execDirect(ctx, args)
-	}
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
 
 	if s.writerLoop {
 		if s.closedFlag.Load() {
@@ -301,6 +370,11 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		}
 		if s.hasErr.Load() {
 			s.mu.Lock()
+			if s.workerErr != nil {
+				err := s.workerErr
+				s.mu.Unlock()
+				return err
+			}
 			pendingErr := s.lastErr
 			s.lastErr = nil
 			s.hasErr.Store(false)
@@ -311,13 +385,31 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		}
 
 		select {
+		case <-s.workerDone:
+			return s.getWorkerErr()
+		default:
+		}
+
+		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.workerDone:
+			return s.getWorkerErr()
 		case <-s.stopCh:
 			return errors.New("duckdb sink closed")
 		case s.writerCh <- args:
 			return nil
 		}
+	}
+
+	if !s.batchEnabled {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return errors.New("duckdb sink closed")
+		}
+		s.mu.Unlock()
+		return s.execDirect(ctx, args)
 	}
 
 	var batch [][]any
@@ -350,18 +442,28 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		// events are not silently lost when the flush lock cannot be acquired
 		// (for example, ctx canceled while waiting on flushMu). Keep the batch
 		// ahead of any events buffered concurrently to preserve their order.
-		s.mu.Lock()
-		s.buffer = append(batch, s.buffer...)
-		s.mu.Unlock()
+		s.restoreBatch(batch)
 		return errors.Join(pendingErr, err)
 	}
 	defer s.releaseFlush()
-	return errors.Join(pendingErr, s.execBatch(ctx, batch))
+	if err := s.execBatch(ctx, batch); err != nil {
+		s.restoreBatch(batch)
+		return errors.Join(pendingErr, err)
+	}
+	return pendingErr
 }
 
 func (s *sink) Flush(ctx context.Context) error {
+	s.writeMu.RLock()
+	defer s.writeMu.RUnlock()
+
 	if s.writerLoop {
 		s.mu.Lock()
+		if s.workerErr != nil {
+			err := s.workerErr
+			s.mu.Unlock()
+			return err
+		}
 		if s.closed {
 			pendingErr := s.lastErr
 			s.lastErr = nil
@@ -371,22 +473,56 @@ func (s *sink) Flush(ctx context.Context) error {
 		}
 		s.mu.Unlock()
 
+		select {
+		case <-s.workerDone:
+			return s.getWorkerErr()
+		default:
+		}
+
 		ack := make(chan error, 1)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.workerDone:
+			return s.getWorkerErr()
 		case <-s.stopCh:
 			return errors.New("duckdb sink closed")
 		case s.flushCh <- ack:
 		}
 
 		select {
+		case err := <-ack:
+			return err
+		default:
+		}
+		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-ack:
 			return err
+		case <-s.workerDone:
+			select {
+			case err := <-ack:
+				return err
+			default:
+				return s.getWorkerErr()
+			}
 		}
 	}
+
+	s.mu.Lock()
+	if s.closed {
+		pendingErr := s.lastErr
+		s.lastErr = nil
+		s.mu.Unlock()
+		return pendingErr
+	}
+	s.mu.Unlock()
+
+	return s.flushSync(ctx, false)
+}
+
+func (s *sink) flushSync(ctx context.Context, closing bool) error {
 	if err := s.acquireFlush(ctx); err != nil {
 		return err
 	}
@@ -406,14 +542,19 @@ func (s *sink) Flush(ctx context.Context) error {
 	var writeErr error
 	if len(batch) > 0 {
 		writeErr = s.execBatch(ctx, batch)
+		if writeErr != nil && !closing {
+			s.restoreBatch(batch)
+		}
 	}
 	return errors.Join(pendingErr, writeErr)
 }
 
 func (s *sink) Close(ctx context.Context) error {
+	s.writeMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		s.writeMu.Unlock()
 		return nil
 	}
 	s.closed = true
@@ -421,15 +562,31 @@ func (s *sink) Close(ctx context.Context) error {
 	s.mu.Unlock()
 
 	close(s.stopCh)
+	s.writeMu.Unlock()
+
 	s.stopWG.Wait()
 
 	var last error
-	if err := s.Flush(ctx); err != nil {
-		last = err
+	if s.writerLoop {
+		s.mu.Lock()
+		workerErr := s.workerErr
+		pendingErr := s.lastErr
+		s.lastErr = nil
+		s.hasErr.Store(workerErr != nil)
+		s.mu.Unlock()
+		if workerErr != nil && pendingErr == workerErr {
+			last = workerErr
+		} else {
+			last = errors.Join(workerErr, pendingErr)
+		}
+	} else {
+		if err := s.flushSync(ctx, true); err != nil {
+			last = err
+		}
 	}
 	if s.ownsDB && s.db != nil {
 		if err := s.db.Close(); err != nil {
-			last = err
+			last = errors.Join(last, err)
 		}
 	}
 	return last
@@ -456,7 +613,7 @@ func (s *sink) periodicFlush() {
 			return
 		case <-t.C:
 			ctx, cancel := context.WithTimeout(context.Background(), s.writeTimeout)
-			err := s.Flush(ctx)
+			err := s.flushSync(ctx, false)
 			cancel()
 			if err != nil {
 				s.setLastErr(err)
@@ -467,6 +624,7 @@ func (s *sink) periodicFlush() {
 
 func (s *sink) writerWorker() {
 	defer s.stopWG.Done()
+	defer close(s.workerDone)
 
 	if s.useAppender {
 		s.writerWorkerAppender()
@@ -474,7 +632,7 @@ func (s *sink) writerWorker() {
 	}
 
 	if stmt, err := s.db.Prepare(s.insertQuery); err != nil {
-		s.setLastErr(err)
+		s.setWorkerErr(err)
 		return
 	} else {
 		s.writerStmt = stmt
@@ -495,11 +653,20 @@ func (s *sink) writerWorker() {
 		ctx, cancel := context.WithTimeout(context.Background(), s.writeTimeout)
 		err := s.execBatchPrepared(ctx, s.writerStmt, batch)
 		cancel()
-		batch = batch[:0]
 		if err != nil {
-			s.setLastErr(err)
+			batch = capRetained(batch, s.maxRetained)
+			s.mu.Lock()
+			s.lastErr = err
+			s.hasErr.Store(true)
+			s.mu.Unlock()
+			return err
 		}
-		return err
+		batch = batch[:0]
+		s.mu.Lock()
+		s.lastErr = nil
+		s.hasErr.Store(s.workerErr != nil)
+		s.mu.Unlock()
+		return nil
 	}
 
 	for {
@@ -509,12 +676,20 @@ func (s *sink) writerWorker() {
 		}
 		select {
 		case <-s.stopCh:
+			flushFailed := false
 			for {
 				select {
 				case args := <-s.writerCh:
 					batch = append(batch, args)
+					if len(batch) >= s.batchSize && !flushFailed {
+						if err := flushBatch(); err != nil {
+							flushFailed = true
+						}
+					}
 				default:
-					_ = flushBatch()
+					if !flushFailed {
+						_ = flushBatch()
+					}
 					return
 				}
 			}
@@ -524,24 +699,31 @@ func (s *sink) writerWorker() {
 				_ = flushBatch()
 			}
 		case ack := <-s.flushCh:
-			var drainErr error
-			for draining := true; draining; {
+			var flushErr error
+			flushFailed := false
+			queued := len(s.writerCh)
+		drainFlush:
+			for i := 0; i < queued; i++ {
 				select {
 				case args := <-s.writerCh:
 					batch = append(batch, args)
-					if len(batch) >= s.batchSize {
+					if len(batch) >= s.batchSize && !flushFailed {
 						if err := flushBatch(); err != nil {
-							drainErr = errors.Join(drainErr, err)
+							flushErr = errors.Join(flushErr, err)
+							flushFailed = true
+							break drainFlush
 						}
 					}
 				default:
-					if err := flushBatch(); err != nil {
-						drainErr = errors.Join(drainErr, err)
-					}
-					ack <- drainErr
-					draining = false
+					break drainFlush
 				}
 			}
+			if !flushFailed {
+				if err := flushBatch(); err != nil {
+					flushErr = errors.Join(flushErr, err)
+				}
+			}
+			ack <- flushErr
 		case <-tick:
 			_ = flushBatch()
 		}
@@ -648,33 +830,46 @@ func (s *sink) writerWorkerAppender() {
 	// We need a dedicated connection for the Appender.
 	conn, err := s.db.Conn(context.Background())
 	if err != nil {
-		s.setLastErr(err)
+		s.setWorkerErr(err)
 		return
 	}
 	defer conn.Close()
 
-	var appender *duckdb.Appender
-	err = conn.Raw(func(driverConn any) error {
-		dxc, ok := driverConn.(driver.Conn)
-		if !ok {
-			return fmt.Errorf("duckdb: not a driver.Conn")
-		}
-		// NewAppenderFromConn expects unquoted schema and table names. Its C
-		// API only understands schema.table, so catalog-qualified names are
-		// rejected rather than silently appending to the wrong table.
-		schema, table, err := appenderTableRef(s.table)
-		if err != nil {
+	openAppender := func() (*duckdb.Appender, error) {
+		var app *duckdb.Appender
+		err := conn.Raw(func(driverConn any) error {
+			dxc, ok := driverConn.(driver.Conn)
+			if !ok {
+				return fmt.Errorf("duckdb: not a driver.Conn")
+			}
+			// NewAppenderFromConn expects unquoted schema and table names. Its C
+			// API only understands schema.table, so catalog-qualified names are
+			// rejected rather than silently appending to the wrong table.
+			schema, table, err := appenderTableRef(s.table)
+			if err != nil {
+				return err
+			}
+			app, err = duckdb.NewAppenderFromConn(dxc, schema, table)
 			return err
+		})
+		if err != nil {
+			return nil, err
 		}
-		appender, err = duckdb.NewAppenderFromConn(dxc, schema, table)
-		return err
-	})
+		return app, nil
+	}
 
+	appender, err := openAppender()
 	if err != nil {
-		s.setLastErr(err)
+		s.setWorkerErr(err)
 		return
 	}
-	defer appender.Close()
+	defer func() {
+		if appender != nil {
+			if closeErr := appender.Close(); closeErr != nil {
+				s.setLastErr(closeErr)
+			}
+		}
+	}()
 
 	var ticker *time.Ticker
 	if s.flushEvery > 0 {
@@ -683,17 +878,121 @@ func (s *sink) writerWorkerAppender() {
 	}
 
 	dargs := make([]driver.Value, s.appenderNumCols)
+	pending := make([][]any, 0, s.batchSize)
 	count := 0
+	needsReplay := false
+
+	recreateAppender := func() error {
+		if appender != nil {
+			_ = appender.Close()
+			appender = nil
+		}
+		needsReplay = true
+		app, openErr := openAppender()
+		if openErr != nil {
+			return openErr
+		}
+		appender = app
+		return nil
+	}
+
+	appendOne := func(args []any) error {
+		pending = append(pending, args)
+		count = len(pending)
+		if needsReplay || appender == nil {
+			pending = capRetained(pending, s.maxRetained)
+			count = len(pending)
+			return nil
+		}
+		mapAppenderArgs(dargs, args, s.appenderColMap)
+		if err := appender.AppendRow(dargs...); err != nil {
+			s.mu.Lock()
+			s.lastErr = err
+			s.hasErr.Store(true)
+			s.mu.Unlock()
+			pending = capRetained(pending, s.maxRetained)
+			count = len(pending)
+			_ = recreateAppender()
+			return err
+		}
+		return nil
+	}
+
 	flushBatch := func() error {
 		if count == 0 {
 			return nil
 		}
-		err := appender.Flush()
-		count = 0
-		if err != nil {
-			s.setLastErr(err)
+		if !needsReplay && appender != nil {
+			err := appender.Flush()
+			if err == nil {
+				pending = pending[:0]
+				count = 0
+				s.mu.Lock()
+				s.lastErr = nil
+				s.hasErr.Store(s.workerErr != nil)
+				s.mu.Unlock()
+				return nil
+			}
+			s.mu.Lock()
+			s.lastErr = err
+			s.hasErr.Store(true)
+			s.mu.Unlock()
+			pending = capRetained(pending, s.maxRetained)
+			count = len(pending)
+			_ = recreateAppender()
+			return err
 		}
-		return err
+
+		// Replay pending rows into a fresh appender, falling back to a
+		// transactional SQL batch if the appender cannot be recreated or flushed.
+		if appender == nil {
+			_ = recreateAppender()
+		}
+		if appender != nil {
+			var replayErr error
+			for _, row := range pending {
+				mapAppenderArgs(dargs, row, s.appenderColMap)
+				if err := appender.AppendRow(dargs...); err != nil {
+					replayErr = err
+					break
+				}
+			}
+			if replayErr == nil {
+				replayErr = appender.Flush()
+			}
+			if replayErr == nil {
+				pending = pending[:0]
+				count = 0
+				needsReplay = false
+				s.mu.Lock()
+				s.lastErr = nil
+				s.hasErr.Store(s.workerErr != nil)
+				s.mu.Unlock()
+				return nil
+			}
+			_ = recreateAppender()
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), s.writeTimeout)
+		err := s.execBatch(ctx, pending)
+		cancel()
+		if err != nil {
+			pending = capRetained(pending, s.maxRetained)
+			count = len(pending)
+			s.mu.Lock()
+			s.lastErr = err
+			s.hasErr.Store(true)
+			s.mu.Unlock()
+			return err
+		}
+		pending = pending[:0]
+		count = 0
+		needsReplay = false
+		s.mu.Lock()
+		s.lastErr = nil
+		s.hasErr.Store(s.workerErr != nil)
+		s.mu.Unlock()
+		return nil
 	}
 
 	for {
@@ -703,55 +1002,55 @@ func (s *sink) writerWorkerAppender() {
 		}
 		select {
 		case <-s.stopCh:
+			flushFailed := false
 			for {
 				select {
 				case args := <-s.writerCh:
-					mapAppenderArgs(dargs, args, s.appenderColMap)
-					if err := appender.AppendRow(dargs...); err != nil {
-						s.setLastErr(err)
-					} else {
-						count++
+					_ = appendOne(args)
+					if count >= s.batchSize && !flushFailed {
+						if err := flushBatch(); err != nil {
+							flushFailed = true
+						}
 					}
 				default:
-					_ = flushBatch()
+					if !flushFailed {
+						_ = flushBatch()
+					}
 					return
 				}
 			}
 		case args := <-s.writerCh:
-			mapAppenderArgs(dargs, args, s.appenderColMap)
-			if err := appender.AppendRow(dargs...); err != nil {
-				s.setLastErr(err)
-			} else {
-				count++
-				if count >= s.batchSize {
-					_ = flushBatch()
-				}
+			if err := appendOne(args); err == nil && count >= s.batchSize {
+				_ = flushBatch()
 			}
 		case ack := <-s.flushCh:
-			var drainErr error
-			for draining := true; draining; {
+			var flushErr error
+			flushFailed := false
+			queued := len(s.writerCh)
+		drainAppenderFlush:
+			for i := 0; i < queued; i++ {
 				select {
 				case args := <-s.writerCh:
-					mapAppenderArgs(dargs, args, s.appenderColMap)
-					if err := appender.AppendRow(dargs...); err != nil {
-						s.setLastErr(err)
-						drainErr = errors.Join(drainErr, err)
-					} else {
-						count++
-						if count >= s.batchSize {
-							if err := flushBatch(); err != nil {
-								drainErr = errors.Join(drainErr, err)
-							}
+					if err := appendOne(args); err != nil {
+						flushErr = errors.Join(flushErr, err)
+					}
+					if count >= s.batchSize && !flushFailed {
+						if err := flushBatch(); err != nil {
+							flushErr = errors.Join(flushErr, err)
+							flushFailed = true
+							break drainAppenderFlush
 						}
 					}
 				default:
-					if err := flushBatch(); err != nil {
-						drainErr = errors.Join(drainErr, err)
-					}
-					ack <- drainErr
-					draining = false
+					break drainAppenderFlush
 				}
 			}
+			if !flushFailed {
+				if err := flushBatch(); err != nil {
+					flushErr = errors.Join(flushErr, err)
+				}
+			}
+			ack <- flushErr
 		case <-tick:
 			_ = flushBatch()
 		}
@@ -770,7 +1069,15 @@ func (s *sink) buildArgs(encoded []byte) ([]any, error) {
 		return []any{string(encoded)}, nil
 	}
 
-	values, err := projection.ProjectValues(encoded, s.schema, s.columns)
+	var (
+		values []any
+		err    error
+	)
+	if s.projector != nil {
+		values, err = s.projector.ProjectValues(encoded)
+	} else {
+		values, err = projection.ProjectValues(encoded, s.schema, s.columns)
+	}
 	if err != nil {
 		return nil, err
 	}

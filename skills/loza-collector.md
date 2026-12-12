@@ -41,17 +41,18 @@ A key/token can be constrained by kind/access mode, collector, environments, ser
 
 ## Complete configuration map
 
-Start with the release defaults (`loza config print`) and change only required values. The checked-in Collector accepts these functional sections:
+Start with the collector defaults (`loza collector config print`, which prints collector defaults rather than CLI config printed by `loza config print`) and change only required values. The checked-in Collector accepts these functional sections:
 
 | Section | Important fields | Purpose |
 |---|---|---|
-| `collector`/HTTP | `addr`, `read_header_timeout`, `shutdown_timeout`, `max_body_bytes`, `max_events_per_request`, `ingest_path`, `health_path`, `ready_path`, `metrics_path` | Listener, request bounds, lifecycle, route aliases |
-| `server.http` | read/write/idle timeouts, max header/body settings | HTTP server limits |
-| `server.grpc` | `enabled`, address, TLS settings | Optional gRPC surface; enable only when documented |
-| `server.graphql` | `enabled`, address/path settings | Optional GraphQL surface; protect it |
-| `auth` | `enabled`, `server_secret`, `cache_ttl`, `negative_cache_ttl`, `default_collector`, `collectors`, `keys`, `tokens`, `allow_local_dev_keys`, `api_key_header` | Key/token authentication and scope |
-| `storage` | `primary`, `encryption_key_env` | Primary backend and raw storage encryption |
-| `duckdb` | `path`, `driver`, `table`, `raw_column`, `store_raw`, `checkpoint_on_stop`, `max_open_conns`, `max_idle_conns`, `batch_size`, `flush_interval`, `writer_loop`, `writer_queue_size`, `use_appender`, `write_timeout`, retry settings, checkpoint/export settings, schema/column types | Local durable event storage and export |
+| `collector` | `addr`, `read_header_timeout`, `shutdown_timeout`, `max_body_bytes`, `max_events_per_request`, `server` | Listener, request bounds, lifecycle, server surfaces |
+| `collector.server.http` | `enabled`, `addr`, `read_header_timeout`, `max_body_bytes`, `max_header_bytes`, `idle_timeout`, `tls`, `dev_allow_localhost_origins` | HTTP server limits and TLS |
+| `collector.server.grpc` | `enabled`, `port`, `max_connections`, `max_concurrent_streams`, `max_recv_msg_size`, `max_send_msg_size`, `keepalive`, `tls` | Optional gRPC surface; enable only when documented |
+| `collector.server.graphql` | `enabled`, `port`, `playground`, `depth_limit`, `batch_limit` | Optional GraphQL surface; protect it |
+| `routes` | `ingest`, `health`, `ready`, `metrics` | Configurable HTTP route paths |
+| `auth` | `enabled`, `header`, `value_env`, `value`, `server_secret`, `cache_ttl`, `negative_cache_ttl`, `jwt`, `default_collector`, `collectors`, `grants`, `keys`, `tokens`, `allow_local_dev_keys` | Key/token/JWT authentication and scope |
+| `storage` | `primary`, `connection`, `encryption_key_env` | Primary backend and raw storage encryption |
+| `duckdb` | `path`, `driver`, `table`, `raw_column`, `store_raw`, `checkpoint_on_shutdown`, `checkpoint_interval`, `max_open_conns`, `max_idle_conns`, `batch_size`, `flush_interval`, `writer_loop`, `writer_queue_size`, `use_appender`, `write_timeout`, retry settings, export settings, schema/column types | Local durable event storage and export |
 | `lql` | `enabled`, binary/protocol/compiler/language, startup/compile timeouts, max concurrency | LQL compiler integration |
 | `rate_limit` | `enabled`, `rps`, `burst` | Global request limiting |
 | `logging` | `level`, `format` | Structured/text logging |
@@ -70,7 +71,6 @@ Start with the release defaults (`loza config print`) and change only required v
 | `kafka`/worker | brokers/topic/acks/idempotence/retries; consumer group/poll timeout | Legacy Kafka queue path and worker |
 | `eventbus` | type/topic/DLQ/consumer group; memory, Redis, NATS, Kafka settings | Queue backend selection |
 | `cortex_bridge` | enabled/mode/endpoint/insecure/timeout/batch/flush/queue/header/API key | Optional Collector-to-Cortex forwarding |
-| `cortex_schema` | enabled | Cortex tables/schema in local storage |
 
 Example local development configuration (disable auth only on an isolated loopback listener):
 
@@ -193,7 +193,7 @@ Configure retries with bounded attempts/backoff/jitter. Set `dead_letter` polici
 
 ## Fanout and storage
 
-DuckDB is the local primary path. Keep its file on durable storage and do not copy it while writes are active unless using the documented export/checkpoint flow. Fanout outputs may include release-supported Loki, ClickHouse, Postgres, S3, Kafka, or other configured implementations. Set one explicit delivery policy (`require_primary`, `require_all`, or `best_effort` where supported), then decide whether primary/secondary/fallback/policy failures enter the DLQ.
+DuckDB is the local primary path. Keep its file on durable storage and do not copy it while writes are active unless using the documented export/checkpoint flow. Fanout outputs support DuckDB, Loki, OTLP, ClickHouse, Postgres, S3, and GCS. Set one explicit delivery policy (`require_primary`, `require_all`, or `best_effort` where supported), then decide whether primary/secondary/fallback/policy failures enter the DLQ.
 
 For queue mode, configure `eventbus.type` and its backend fields (memory, Redis, NATS, or Kafka), topic, DLQ topic, consumer group, and retry/ack semantics. `enable_idempotence` is not the same as end-to-end exactly-once delivery; verify the broker and consumer contract.
 
@@ -208,7 +208,7 @@ For queue mode, configure `eventbus.type` and its backend fields (memory, Redis,
 ## CLI operator path
 
 ```text
-loza config print|validate
+loza collector config print|validate
 loza status
 loza sinks list|show NAME|test NAME
 loza query ...

@@ -13,6 +13,7 @@ import (
 
 	collectorconfig "github.com/astraive/loza/collector/internal/config"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/fanout"
 )
 
 var (
@@ -52,7 +53,7 @@ type workerConfig struct {
 	retryJitter             bool
 	dlqEnabled              bool
 	dlqPath                 string
-	fanoutOutputs           []workerFanoutOutput
+	fanoutOutputs           []fanout.Output
 	deliveryPolicy          string
 	fallbackEnabled         bool
 	fallbackOnPrimaryFail   bool
@@ -435,9 +436,9 @@ func validateWorkerDatabaseConnections(fc workerFileConfig) error {
 			return fmt.Errorf("database.connections[%d].name %q is duplicated", index, name)
 		}
 		if backend == "postgresql" {
-			backend = fanoutSinkPostgres
+			backend = fanout.SinkPostgres
 		}
-		if backend != fanoutSinkDuckDB && backend != fanoutSinkPostgres && backend != fanoutSinkClickHouse {
+		if backend != fanout.SinkDuckDB && backend != fanout.SinkPostgres && backend != fanout.SinkClickHouse {
 			return fmt.Errorf("database.connections[%d].type %q is unsupported", index, connection.Type)
 		}
 		seen[name] = backend
@@ -452,7 +453,7 @@ func validateWorkerDatabaseConnections(fc workerFileConfig) error {
 		}
 		outputType := strings.ToLower(strings.TrimSpace(output.Type))
 		if outputType == "" {
-			outputType = fanoutSinkDuckDB
+			outputType = fanout.SinkDuckDB
 		}
 		if outputType != referenceType {
 			return fmt.Errorf("fanout.outputs[%d].connection type %q does not match output type %q", index, referenceType, outputType)

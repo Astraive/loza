@@ -18,12 +18,14 @@ permissions:
   contents: read
 
 jobs:
-  publish:
-    name: Publish Go SDK
+  verify:
+    name: Verify Go SDK
     if: inputs.component == 'sdk-go'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -55,21 +57,36 @@ jobs:
         run: go test ./...
         working-directory: sdks/go
 
-      - name: Check component tag is available
-        run: python scripts/release/tag-component.py sdk-go --dry-run
-
-      - name: Create component tag
-        if: inputs.dry_run != true
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - id: tag
+        name: Check component tag is available
         run: |
           tag="$(python scripts/release/tag-component.py sdk-go --dry-run)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish Go SDK
+    needs: verify
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+          check-latest: true
+          cache: true
+
+      - name: Create component tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
           gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-            -f "ref=refs/tags/${tag}" \
+            -f "ref=refs/tags/${COMPONENT_TAG}" \
             -f "sha=${GITHUB_SHA}"
 
       - name: Verify published module resolution
-        if: inputs.dry_run != true
         shell: bash
         env:
           RELEASE_VERSION: ${{ inputs.version }}

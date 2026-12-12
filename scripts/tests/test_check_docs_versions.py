@@ -1,4 +1,4 @@
-"""Tests for the docs version-drift / historical-banner check."""
+"""Tests for the docs version-drift, historical-banner, and link check."""
 
 from __future__ import annotations
 
@@ -68,6 +68,50 @@ def test_version_claims_accept_current_and_newer(tmp_path: Path):
         check_docs_versions.check_version_claims(tmp_path, "0.4.1", ("README.md",))
         == []
     )
+
+
+def test_sdk_readme_version_matches_pyproject(tmp_path: Path):
+    py_dir = tmp_path / "sdks" / "py"
+    py_dir.mkdir(parents=True)
+    (py_dir / "pyproject.toml").write_text(
+        '[project]\nname = "loza"\nversion = "0.4.1"\n', encoding="utf-8"
+    )
+    (py_dir / "README.md").write_text(
+        "# LOZA Python SDK\n\n**Status**: STABLE (v0.4.0) - Production-ready\n",
+        encoding="utf-8",
+    )
+
+    errors = check_docs_versions.check_sdk_readme_versions(tmp_path)
+    assert len(errors) == 1
+    assert "v0.4.0" in errors[0] and "v0.4.1" in errors[0]
+
+    (py_dir / "README.md").write_text(
+        "# LOZA Python SDK\n\n**Status**: STABLE (v0.4.1) - Production-ready\n",
+        encoding="utf-8",
+    )
+    assert check_docs_versions.check_sdk_readme_versions(tmp_path) == []
+
+
+def test_relative_links_catch_missing_and_case_mismatch(tmp_path: Path):
+    docs_dir = tmp_path / "sdks" / "py" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "SECURITY.md").write_text("# Security\n", encoding="utf-8")
+    readme = tmp_path / "sdks" / "py" / "README.md"
+    readme.write_text(
+        "- [ok](docs/SECURITY.md#section)\n"
+        "- [ext](https://example.com/foo)\n"
+        "- [wrong-case](docs/security.md)\n"
+        "- [missing](docs/MISSING.md)\n"
+        "```markdown\n"
+        "- [ignored-in-fence](docs/NOT_CHECKED.md)\n"
+        "```\n",
+        encoding="utf-8",
+    )
+
+    errors = check_docs_versions.check_relative_links(tmp_path, ("sdks/py/README.md",))
+    assert len(errors) == 2
+    assert any("docs/security.md" in e for e in errors)
+    assert any("docs/MISSING.md" in e for e in errors)
 
 
 def test_main_passes_on_real_repository():
