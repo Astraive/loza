@@ -1,6 +1,6 @@
 # LQL user reference
 
-LQL is a typed, Kusto-inspired query language for LOZA wide events. The compiler targets DuckDB and ClickHouse. The checked-in LQL crate is version `0.4.2`; use the installed release's grammar and `loza query --help` rather than assuming this version is deployed.
+LQL is a typed, Kusto-inspired query language for LOZA wide events. The Rust library and Collector-managed connections target DuckDB, ClickHouse, and PostgreSQL, while the offline `lql` CLI supports DuckDB (`compile`) and ClickHouse (`compile-ch`) only. The checked-in LQL crate is version `0.5.1`; use the installed release's grammar and `loza query --help` rather than assuming this version is deployed.
 
 ## Pipeline shape
 
@@ -14,7 +14,7 @@ Common stages include `where`, `project`, `extend`, `summarize`, `sort`, and `li
 
 ## CLI usage
 
-Development of the LQL repository can use:
+Development of the LQL repository can use the offline CLI (`compile` for DuckDB, `compile-ch` for ClickHouse; PostgreSQL compilation is available via the Rust library and Collector-managed connections):
 
 ```bash
 cargo run --bin lql -- compile 'from events | where duration_ms > 1000 | limit 20'
@@ -25,11 +25,11 @@ cargo run --bin lql -- check 'from events | where level = "error"'
 Release users should query through the installed Collector-facing CLI:
 
 ```bash
-loza query --engine duckdb --format table --limit 100 \
+loza query --format table --limit 100 \
   -q 'from events | where service = "checkout" and level = "error" | limit 100'
 ```
 
-Use `--raw-sql` only for an explicitly supported engine and release. LQL compilation does not grant authorization; the Collector still enforces collector scope and permissions.
+The `--engine` flag applies only with `--raw-sql` (LQL queries always execute through the Collector's configured LQL backend). Use `--raw-sql` only for an explicitly supported engine and release. LQL compilation does not grant authorization; the Collector still enforces collector scope and permissions.
 
 ## Query safety
 
@@ -42,4 +42,4 @@ Use `--raw-sql` only for an explicitly supported engine and release. LQL compila
 
 ## Targets and differences
 
-DuckDB and ClickHouse differ in supported functions and type behavior. Compile/check against the target engine before shipping a query. A query accepted by the local Rust CLI is not proof that the Collector's deployed engine, schema, or release accepts it.
+DuckDB, ClickHouse, and PostgreSQL differ in supported functions and type behavior. The offline `lql` CLI checks DuckDB and ClickHouse (`compile` / `compile-ch`), while PostgreSQL is supported through the Rust library and Collector-managed connections. Compile/check against the target engine before shipping a query. A query accepted by the local Rust CLI is not proof that the Collector's deployed engine, schema, or release accepts it.

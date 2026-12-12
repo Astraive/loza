@@ -39,6 +39,8 @@ CURRENT_FACING_DOCS = (
     "docs/security.md",
 )
 
+SKILLS_GLOB = "skills/**/*.md"
+
 CHANGELOG_VERSION_RE = re.compile(r"^##\s*\[(?P<version>\d+\.\d+\.\d+)\]", re.MULTILINE)
 
 # A shields.io version badge (version-vX.Y.Z) or an explicit, machine-readable
@@ -50,6 +52,28 @@ VERSION_CLAIM_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+
+FENCE_OPEN_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})\s*(?P<lang>[^\s`~]*)\s*$")
+LOZA_QUERY_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\s)loza\s+query(?:\s|$)")
+ENGINE_FLAG_RE = re.compile(r"(?:^|\s)--?engine(?:=|\s|$)")
+RAW_SQL_FLAG_RE = re.compile(r"(?:^|\s)--?raw-sql(?:=|\s|$)")
+INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+
+
+def discover_skill_docs(root: Path) -> tuple[str, ...]:
+    """Return sorted repo-relative POSIX paths for all markdown files under ``skills/``."""
+    return tuple(
+        sorted(
+            path.relative_to(root).as_posix()
+            for path in root.glob(SKILLS_GLOB)
+            if path.is_file()
+        )
+    )
+
+
+def current_facing_docs(root: Path) -> tuple[str, ...]:
+    """Return all current-facing docs, including ``skills/**/*.md``."""
+    return CURRENT_FACING_DOCS + discover_skill_docs(root)
 
 
 def parse_version(version: str) -> tuple[int, int, int]:
@@ -103,6 +127,115 @@ def check_version_claims(
     return errors
 
 
+def _iter_fenced_commands(lines: list[str]) -> list[tuple[int, str]]:
+    """Extract logical shell commands (joining ``\\`` continuations) from fenced blocks."""
+    commands: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    buf: list[str] = []
+    cmd_start = 0
+
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not in_fence:
+            match = FENCE_OPEN_RE.match(stripped)
+            if match is not None:
+                fence = match.group("fence")
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                buf = []
+                cmd_start = 0
+            continue
+
+        if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+            if buf:
+                commands.append((cmd_start, " ".join(buf)))
+                buf = []
+            in_fence = False
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                commands.append((cmd_start, " ".join(buf)))
+                buf = []
+            continue
+
+        if not buf:
+            cmd_start = lineno
+
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1].rstrip())
+        else:
+            buf.append(stripped)
+            commands.append((cmd_start, " ".join(buf)))
+            buf = []
+
+    if buf:
+        commands.append((cmd_start, " ".join(buf)))
+    return commands
+
+
+def check_loza_query_engine_usage(
+    root: Path,
+    docs: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Flag ``loza query`` examples that pass ``--engine`` without ``--raw-sql``."""
+    target_docs = docs if docs is not None else current_facing_docs(root)
+    errors: list[str] = []
+
+    for rel in target_docs:
+        path = root / rel
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+
+        for lineno, command in _iter_fenced_commands(lines):
+            if (
+                LOZA_QUERY_CMD_RE.search(command)
+                and ENGINE_FLAG_RE.search(command)
+                and not RAW_SQL_FLAG_RE.search(command)
+            ):
+                errors.append(
+                    f"{rel}:{lineno}: 'loza query' example passes '--engine' without "
+                    "'--raw-sql' (--engine is ignored for LQL queries)"
+                )
+
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if not in_fence:
+                match = FENCE_OPEN_RE.match(stripped)
+                if match is not None:
+                    fence = match.group("fence")
+                    in_fence = True
+                    fence_char = fence[0]
+                    fence_len = len(fence)
+                    continue
+            else:
+                if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                    in_fence = False
+                continue
+
+            for snippet in INLINE_CODE_RE.findall(line):
+                if "[--engine" in snippet:
+                    continue
+                if (
+                    LOZA_QUERY_CMD_RE.search(snippet)
+                    and ENGINE_FLAG_RE.search(snippet)
+                    and not RAW_SQL_FLAG_RE.search(snippet)
+                ):
+                    errors.append(
+                        f"{rel}:{lineno}: inline 'loza query' snippet passes '--engine' "
+                        "without '--raw-sql' (--engine is ignored for LQL queries)"
+                    )
+
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -123,8 +256,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}")
         return 1
 
+    docs = current_facing_docs(args.root)
     errors = check_historical_banners(args.root)
-    errors += check_version_claims(args.root, version)
+    errors += check_version_claims(args.root, version, docs=docs)
+    errors += check_loza_query_engine_usage(args.root, docs=docs)
     if errors:
         print("FAIL: docs version-drift check")
         for error in errors:
@@ -132,7 +267,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"OK: historical banners present and current-version claims match v{version}"
+        f"OK: historical banners present, current-version claims match v{version}, "
+        "and loza query --engine examples are valid"
     )
     return 0
 

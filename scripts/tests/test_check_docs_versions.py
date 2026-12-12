@@ -70,6 +70,48 @@ def test_version_claims_accept_current_and_newer(tmp_path: Path):
     )
 
 
+def test_discover_skill_docs_includes_markdown_files(tmp_path: Path):
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "loza-lql.md").write_text("# LQL\n", encoding="utf-8")
+    (skills_dir / "notes.txt").write_text("ignored\n", encoding="utf-8")
+    assert check_docs_versions.discover_skill_docs(tmp_path) == ("skills/loza-lql.md",)
+
+
+def test_loza_query_engine_without_raw_sql_is_flagged(tmp_path: Path):
+    skill = tmp_path / "skills" / "loza-lql.md"
+    skill.parent.mkdir()
+    skill.write_text(
+        "# LQL\n\n"
+        "```bash\n"
+        "loza query --engine duckdb --format table \\\n"
+        "  -q 'from events | limit 10'\n"
+        "```\n\n"
+        "Or inline: `loza query --engine=clickhouse -q 'from events | limit 5'`\n",
+        encoding="utf-8",
+    )
+    errors = check_docs_versions.check_loza_query_engine_usage(tmp_path)
+    assert len(errors) == 2
+    assert all("--engine" in error and "--raw-sql" in error for error in errors)
+
+
+def test_loza_query_engine_with_raw_sql_or_without_engine_passes(tmp_path: Path):
+    skill = tmp_path / "skills" / "loza-lql.md"
+    skill.parent.mkdir()
+    skill.write_text(
+        "# LQL\n\n"
+        "```bash\n"
+        "loza query --format table --limit 100 \\\n"
+        "  -q 'from events | limit 100'\n"
+        "loza query --engine duckdb --raw-sql \\\n"
+        "  -q 'SELECT * FROM events LIMIT 10'\n"
+        "```\n\n"
+        "Synopsis: `loza query [-q LQL] [--engine duckdb|clickhouse] [--raw-sql]`\n",
+        encoding="utf-8",
+    )
+    assert check_docs_versions.check_loza_query_engine_usage(tmp_path) == []
+
+
 def test_main_passes_on_real_repository():
     repo_root = SCRIPTS_DIR.parent
     assert check_docs_versions.main(["--root", str(repo_root)]) == 0

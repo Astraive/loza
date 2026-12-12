@@ -35,14 +35,14 @@ Cortex-specific groups may include `loza cortex run|ingest|reconstruct|similar|r
 
 ```bash
 loza status
-loza query --engine duckdb \
+loza query \
   --format table \
   --limit 100 \
   --param service=checkout \
   -q 'from events where service = $service and level = "error" limit 100'
 ```
 
-Use a time window, service/event filter, and explicit limit. Prefer typed `--param key=value` values where supported. Use `--raw-sql` only when the selected engine and installed release explicitly support it; never concatenate untrusted user input into SQL.
+Use a time window, service/event filter, and explicit limit. Prefer typed `--param key=value` values where supported. The `--engine` flag applies only with `--raw-sql`; use `--raw-sql` only when the selected engine and installed release explicitly support it, and never concatenate untrusted user input into SQL.
 
 ## Tail and watch
 
