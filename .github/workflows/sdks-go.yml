@@ -72,7 +72,7 @@ jobs:
       - name: Install Python deps
         if: matrix.os == 'ubuntu-latest'
         run: |
-          pip install pytest
+          pip install pytest jsonschema
           pip install -e ../py
 
       - name: Setup Bun
