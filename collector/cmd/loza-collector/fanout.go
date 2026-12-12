@@ -258,6 +258,7 @@ func newDuckDBFanoutSink(cfg collectorConfig, output collectorFanoutOutput) (col
 		FlushInterval:   cfg.duckDBFlushInterval,
 		WriterLoop:      cfg.duckDBWriterLoop,
 		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
 		EncryptRaw:      true,
 		EncryptKey:      cfg.storageEncryptionKey,
 	})

@@ -85,3 +85,45 @@ func TestApplyWorkerEnvOverridesEventBusKafkaDeprecatedAlias(t *testing.T) {
 		t.Errorf("consumer group = %q, want %q (alias must remain supported)", fc.EventBus.Kafka.ConsumerGroup, "alias-group")
 	}
 }
+
+func TestApplyWorkerEnvOverridesDuckDBUseAppender(t *testing.T) {
+	t.Setenv("DUCKDB_USE_APPENDER", "true")
+	fc := collectorconfig.Default()
+	if err := applyWorkerEnvOverrides(&fc); err != nil {
+		t.Fatalf("apply overrides true: %v", err)
+	}
+	if !fc.DuckDB.UseAppender {
+		t.Fatalf("expected fc.DuckDB.UseAppender=true")
+	}
+	rc := workerRuntimeConfig(fc)
+	if !rc.duckDBUseAppender {
+		t.Fatalf("expected workerRuntimeConfig.duckDBUseAppender=true")
+	}
+
+	t.Setenv("DUCKDB_USE_APPENDER", "false")
+	if err := applyWorkerEnvOverrides(&fc); err != nil {
+		t.Fatalf("apply overrides false: %v", err)
+	}
+	if fc.DuckDB.UseAppender {
+		t.Fatalf("expected fc.DuckDB.UseAppender=false")
+	}
+	rc = workerRuntimeConfig(fc)
+	if rc.duckDBUseAppender {
+		t.Fatalf("expected workerRuntimeConfig.duckDBUseAppender=false")
+	}
+
+	t.Setenv("DUCKDB_USE_APPENDER", "not-a-bool")
+	if err := applyWorkerEnvOverrides(&fc); err == nil {
+		t.Fatalf("expected error for invalid DUCKDB_USE_APPENDER")
+	}
+}
+
+func TestPrimaryWorkerDuckDBConfigPassesUseAppender(t *testing.T) {
+	for _, want := range []bool{false, true} {
+		cfg := workerConfig{duckDBUseAppender: want}
+		got := primaryWorkerDuckDBConfig(nil, cfg)
+		if got.UseAppender != want {
+			t.Fatalf("primaryWorkerDuckDBConfig UseAppender=%v, want %v", got.UseAppender, want)
+		}
+	}
+}
