@@ -1181,8 +1181,30 @@ func TestHandleIngestSpoolModeAcceptsAndAsyncFailsToSink(t *testing.T) {
 	if state.metrics.sinkWriteErrors.Load() == 0 {
 		t.Fatalf("expected async sink errors to be recorded")
 	}
-	if state.metrics.spoolBytes.Load() == 0 {
-		t.Fatalf("expected spool bytes > 0")
+
+	// With DLQ enabled, durable DLQ persistence advances the spool checkpoint and compacts the spool.
+	compactDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(compactDeadline) {
+		if state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("expected spool to compact to 0 bytes after durable DLQ write, got %d", got)
+	}
+	rawDLQ, err := os.ReadFile(cfg.dlqPath)
+	if err != nil {
+		t.Fatalf("read dlq: %v", err)
+	}
+	var dlqEntry struct {
+		Raw string `json:"raw"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(rawDLQ), &dlqEntry); err != nil {
+		t.Fatalf("decode dlq entry: %v (content: %q)", err, string(rawDLQ))
+	}
+	if !strings.Contains(dlqEntry.Raw, `"event_id":"evt-1"`) {
+		t.Fatalf("expected failed event in DLQ, got %q", dlqEntry.Raw)
 	}
 }
 

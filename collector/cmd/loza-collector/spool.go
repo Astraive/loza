@@ -11,9 +11,23 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	processing "github.com/astraive/loza/collector/internal/processing"
 )
 
-const maxSpoolReplayRecordBytes = 16 * 1024 * 1024
+const (
+	maxSpoolReplayRecordBytes       = 16 * 1024 * 1024
+	defaultSpoolRetryInitialBackoff = 50 * time.Millisecond
+	defaultSpoolRetryMaxBackoff     = 5 * time.Second
+)
+
+type spoolProcessOutcome int
+
+const (
+	spoolOutcomeDone spoolProcessOutcome = iota
+	spoolOutcomeRetry
+	spoolOutcomeShutdown
+)
 
 var (
 	errSpoolCapacity         = errors.New("spool capacity exceeded")
@@ -72,6 +86,7 @@ func (s *collectorState) initReliability() error {
 
 	s.deliveryQueue = make(chan spoolDelivery, s.config().deliveryQueueSize)
 	s.deliverySpace = make(chan struct{}, 1)
+	s.deliveryStop = make(chan struct{})
 	s.deliveryWG.Add(1)
 	go s.deliveryWorker()
 
@@ -138,6 +153,9 @@ func (s *collectorState) saveSpoolPosition() error {
 
 func (s *collectorState) closeReliability() {
 	s.closeOnce.Do(func() {
+		if s.deliveryStop != nil {
+			close(s.deliveryStop)
+		}
 		if s.deliveryQueue != nil {
 			s.spoolMu.Lock()
 			close(s.deliveryQueue)
@@ -146,6 +164,7 @@ func (s *collectorState) closeReliability() {
 			s.deliveryQueue = nil
 			s.deliverySpace = nil
 		}
+		s.deliveryStop = nil
 		if s.reliabilityCancel != nil {
 			s.reliabilityCancel()
 			s.reliabilityCancel = nil
@@ -268,7 +287,7 @@ func (s *collectorState) validateDeliveryPayload(raw []byte) error {
 		"max_bytes":   s.config().maxQueueBytes,
 	})
 	err := fmt.Errorf("%w: event=%d max=%d", errDeliveryQueueCapacity, len(raw), s.config().maxQueueBytes)
-	s.maybeWriteDLQ(raw, err)
+	_ = s.maybeWriteDLQ(raw, err)
 	return err
 }
 
@@ -340,19 +359,91 @@ func (s *collectorState) deliveryWorker() {
 			s.markSpoolDelivered(item)
 			continue
 		}
-		s.processSpoolEvent(item)
+		if !s.deliverSpoolItem(item) {
+			return
+		}
 	}
 }
 
-func (s *collectorState) processSpoolEvent(item spoolDelivery) {
+func (s *collectorState) spoolRetryBackoffBounds() (time.Duration, time.Duration) {
+	cfg := s.config()
+	initial := cfg.retryInitialBackoff
+	if initial <= 0 {
+		initial = defaultSpoolRetryInitialBackoff
+	}
+	maxBackoff := cfg.retryMaxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultSpoolRetryMaxBackoff
+	}
+	if maxBackoff < initial {
+		maxBackoff = initial
+	}
+	return initial, maxBackoff
+}
+
+func (s *collectorState) deliverSpoolItem(item spoolDelivery) bool {
+	initial, maxBackoff := s.spoolRetryBackoffBounds()
+	backoff := initial
+	for {
+		switch s.processSpoolEvent(item) {
+		case spoolOutcomeDone:
+			return true
+		case spoolOutcomeShutdown:
+			return false
+		case spoolOutcomeRetry:
+			if !s.waitSpoolRetryBackoff(backoff) {
+				return false
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
+func (s *collectorState) waitSpoolRetryBackoff(d time.Duration) bool {
+	ctx := s.reliabilityCtx
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		ctxDone = ctx.Done()
+	}
+	stop := s.deliveryStop
+	if stop != nil {
+		select {
+		case <-stop:
+			return false
+		default:
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctxDone:
+		return false
+	case <-stop:
+		return false
+	}
+}
+
+func (s *collectorState) processSpoolEvent(item spoolDelivery) spoolProcessOutcome {
 	raw := item.payload
+	if s.reliabilityCtx != nil && s.reliabilityCtx.Err() != nil {
+		return spoolOutcomeShutdown
+	}
 	if err := s.ensureProcessor(); err != nil {
+		if errors.Is(err, errProcessorClosed) || (s.reliabilityCtx != nil && s.reliabilityCtx.Err() != nil) {
+			return spoolOutcomeShutdown
+		}
 		s.metrics.sinkWriteErrors.Add(1)
 		s.sinkHealthy.Store(false)
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
-		// DLQ fallback for pipeline init failure
-		s.maybeWriteDLQ(raw, err)
-		return
+		return spoolOutcomeRetry
 	}
 
 	ctx := s.reliabilityCtx
@@ -360,49 +451,93 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 		ctx = context.Background()
 	}
 	s.processorMu.RLock()
+	if s.processorClosed || s.processor == nil {
+		s.processorMu.RUnlock()
+		return spoolOutcomeShutdown
+	}
 	result := s.processor.Process(ctx, raw)
 	s.processorMu.RUnlock()
 	if failures := result.Outcome.FailureCount(); failures > 0 {
 		s.metrics.sinkWriteErrors.Add(int64(failures))
 	}
 
-	if result.Err != nil {
-		s.sinkHealthy.Store(false)
-		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
-		s.maybeWriteDLQ(raw, result.Err)
-		return
+	if result.Quarantined {
+		if result.QuarantineErr == nil {
+			s.markSpoolDelivered(item)
+			return spoolOutcomeDone
+		}
+		logJSON("error", "spool_quarantine_failed", map[string]any{"error": result.QuarantineErr.Error()})
+		if s.reliabilityCtx != nil && s.reliabilityCtx.Err() != nil {
+			return spoolOutcomeShutdown
+		}
+		return spoolOutcomeRetry
 	}
 
-	s.sinkHealthy.Store(true)
-	s.markSpoolDelivered(item)
+	if result.Err == nil {
+		s.sinkHealthy.Store(true)
+		s.markSpoolDelivered(item)
+		return spoolOutcomeDone
+	}
+
+	if result.DLQWritten {
+		s.sinkHealthy.Store(false)
+		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
+		s.markSpoolDelivered(item)
+		return spoolOutcomeDone
+	}
+
+	if (s.reliabilityCtx != nil && s.reliabilityCtx.Err() != nil) || errors.Is(result.Err, errProcessorClosed) {
+		return spoolOutcomeShutdown
+	}
+
+	s.sinkHealthy.Store(false)
+	logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
+
+	if errors.Is(result.Err, processing.ErrDedupeUnavailable) {
+		return spoolOutcomeRetry
+	}
+
+	if result.DLQErr != nil {
+		return spoolOutcomeRetry
+	}
+
+	dlqErr := s.maybeWriteDLQ(raw, result.Err)
+	if dlqErr == nil {
+		s.markSpoolDelivered(item)
+		return spoolOutcomeDone
+	}
+	if errors.Is(dlqErr, errProcessorClosed) {
+		return spoolOutcomeShutdown
+	}
+	return spoolOutcomeRetry
 }
 
-func (s *collectorState) maybeWriteDLQ(raw []byte, err error) {
+func (s *collectorState) maybeWriteDLQ(raw []byte, err error) error {
 	s.processorMu.RLock()
 	if s.processorClosed {
 		s.processorMu.RUnlock()
-		return
+		return errProcessorClosed
 	}
 	proc := s.processor
 	if proc != nil {
 		// Keep the read lock across the write so a concurrent teardown (which
 		// takes the write lock) cannot close the processor out from under us.
-		proc.WriteDLQ(raw, err)
+		dlqErr := proc.WriteDLQ(raw, err)
 		s.processorMu.RUnlock()
-		return
+		return dlqErr
 	}
 	s.processorMu.RUnlock()
 
 	if initErr := s.ensureProcessor(); initErr != nil {
 		logJSON("error", "collector_dlq_processor_not_initialized", map[string]any{"error": initErr.Error()})
-		return
+		return initErr
 	}
 	s.processorMu.RLock()
 	defer s.processorMu.RUnlock()
 	if s.processorClosed || s.processor == nil {
-		return
+		return errProcessorClosed
 	}
-	s.processor.WriteDLQ(raw, err)
+	return s.processor.WriteDLQ(raw, err)
 }
 
 func (s *collectorState) markSpoolDelivered(item spoolDelivery) {
