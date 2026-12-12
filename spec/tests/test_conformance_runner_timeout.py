@@ -235,7 +235,13 @@ class TestRunCheckTimeout(unittest.TestCase):
             )
 
     def test_non_lql_check_keeps_inherited_environment(self):
-        check = _check(sys.executable, "-c", "pass")
+        check = runner.Check(
+            sdk="rust",
+            group="timeout_probe",
+            command=(sys.executable, "-c", "pass"),
+            cwd=Path(__file__).resolve().parent,
+            description="timeout regression probe",
+        )
         with (
             mock.patch.dict(runner.os.environ, {"LOZA_API_KEY": "ambient-token"}, clear=True),
             mock.patch.object(runner.subprocess, "run") as run,
@@ -244,6 +250,23 @@ class TestRunCheckTimeout(unittest.TestCase):
             runner._run_check(check, verbose=False, timeout=1.0)
 
         self.assertIsNone(run.call_args.kwargs["env"])
+
+    def test_python_check_keeps_inherited_environment_and_sets_pythonpath(self):
+        check = _check(sys.executable, "-c", "pass")
+        with (
+            mock.patch.dict(runner.os.environ, {"LOZA_API_KEY": "ambient-token"}, clear=True),
+            mock.patch.object(runner.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
+            runner._run_check(check, verbose=False, timeout=1.0)
+
+        self.assertEqual(
+            run.call_args.kwargs["env"],
+            {
+                "LOZA_API_KEY": "ambient-token",
+                "PYTHONPATH": str(runner.WORKSPACE_ROOT / "sdks" / "py" / "src"),
+            },
+        )
 
     def test_json_timeout_with_partial_bytes_emits_parseable_report(self):
         check = runner.Check(
