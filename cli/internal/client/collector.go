@@ -191,6 +191,47 @@ func FetchMetricsContext(ctx context.Context, baseURL string) ([]byte, error) {
 	return readResponseBody(resp.Body)
 }
 
+// ScopedQueryRequest is a structured, ownership-scoped request for POST /query.
+type ScopedQueryRequest struct {
+	Limit   int    `json:"limit,omitempty"`
+	EventID string `json:"event_id,omitempty"`
+}
+
+// QueryScoped runs a structured, ownership-scoped query against the collector's
+// /query endpoint without sending raw SQL.
+func QueryScoped(baseURL string, req ScopedQueryRequest) ([]byte, error) {
+	if req.Limit < 0 {
+		req.Limit = 0
+	} else if req.Limit > 1000 {
+		req.Limit = 1000
+	}
+	req.EventID = strings.TrimSpace(req.EventID)
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal scoped query: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/query", bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("scoped query request failed: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if err := applyAPIKeyAuth(httpReq); err != nil {
+		return nil, err
+	}
+	resp, err := clientWithTimeout(defaultTimeout).Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("scoped query request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := readResponseBody(resp.Body)
+		return nil, fmt.Errorf("scoped query returned %d: %s", resp.StatusCode, string(body))
+	}
+	return readResponseBody(resp.Body)
+}
+
 // Query runs a query against the collector's query endpoint.
 func Query(baseURL, engine, sqlQuery string) ([]byte, error) {
 	payload := map[string]string{"engine": engine, "query": sqlQuery}
