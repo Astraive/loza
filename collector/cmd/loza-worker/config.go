@@ -35,6 +35,10 @@ type workerConfig struct {
 	duckDBFlushInterval     time.Duration
 	duckDBWriterLoop        bool
 	duckDBWriterQueueSize   int
+	duckDBUseAppender       bool
+	duckDBWriteTimeout      time.Duration
+	duckDBRetryAttempts     int
+	duckDBRetryBackoff      time.Duration
 	duckDBSchema            map[string]string
 	duckDBColumnTypes       map[string]string
 	kafkaBrokers            []string
@@ -150,25 +154,39 @@ func loadWorkerConfigFromArgs(args []string) (workerConfig, error) {
 	cfgFile := "loza.yaml"
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.StringVar(&cfgFile, "c", cfgFile, "path to config file")
+	duckDBUseAppender := fs.Bool("use-appender", false, "enable duckdb appender (overrides config)")
+	duckDBWriteTimeout := fs.Duration("write-timeout", 0, "duckdb write timeout (overrides config)")
+	duckDBRetryAttempts := fs.Int("retry-attempts", -1, "duckdb retry attempts (overrides config)")
+	duckDBRetryBackoff := fs.Duration("retry-backoff", 0, "duckdb retry backoff (overrides config)")
 	if err := fs.Parse(args); err != nil {
 		return workerConfig{}, err
 	}
-	cfgFileExplicit := false
+	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "c" {
-			cfgFileExplicit = true
-		}
+		set[f.Name] = true
 	})
 
 	fc, err := collectorconfig.LoadDefaults()
 	if err != nil {
 		return workerConfig{}, err
 	}
-	if err := loadWorkerFileConfig(&fc, cfgFile, cfgFileExplicit); err != nil {
+	if err := loadWorkerFileConfig(&fc, cfgFile, set["c"]); err != nil {
 		return workerConfig{}, err
 	}
 	if err := applyWorkerEnvOverrides(&fc); err != nil {
 		return workerConfig{}, err
+	}
+	if set["use-appender"] {
+		fc.DuckDB.UseAppender = *duckDBUseAppender
+	}
+	if set["write-timeout"] {
+		fc.DuckDB.WriteTimeout = *duckDBWriteTimeout
+	}
+	if set["retry-attempts"] && *duckDBRetryAttempts >= 0 {
+		fc.DuckDB.RetryAttempts = *duckDBRetryAttempts
+	}
+	if set["retry-backoff"] {
+		fc.DuckDB.RetryBackoff = *duckDBRetryBackoff
 	}
 	if fc.Storage.EncryptionKey == "" && strings.TrimSpace(fc.Storage.EncryptionKeyEnv) != "" {
 		fc.Storage.EncryptionKey = os.Getenv(fc.Storage.EncryptionKeyEnv)
@@ -266,6 +284,18 @@ func applyWorkerEnvOverrides(fc *workerFileConfig) error {
 		*dst = n
 		return nil
 	}
+	setBool := func(key string, dst *bool) error {
+		v, ok := get(key)
+		if !ok {
+			return nil
+		}
+		b, err := strconv.ParseBool(strings.ToLower(v))
+		if err != nil {
+			return fmt.Errorf("%s: invalid bool %q", key, v)
+		}
+		*dst = b
+		return nil
+	}
 	setStringLower := func(key string, dst *string) {
 		if v, ok := get(key); ok {
 			*dst = strings.ToLower(v)
@@ -273,6 +303,18 @@ func applyWorkerEnvOverrides(fc *workerFileConfig) error {
 	}
 
 	setString("DUCKDB_PATH", &fc.DuckDB.Path)
+	if err := setBool("DUCKDB_USE_APPENDER", &fc.DuckDB.UseAppender); err != nil {
+		return err
+	}
+	if err := setDuration("DUCKDB_WRITE_TIMEOUT", &fc.DuckDB.WriteTimeout); err != nil {
+		return err
+	}
+	if err := setInt("DUCKDB_RETRY_ATTEMPTS", &fc.DuckDB.RetryAttempts); err != nil {
+		return err
+	}
+	if err := setDuration("DUCKDB_RETRY_BACKOFF", &fc.DuckDB.RetryBackoff); err != nil {
+		return err
+	}
 	setCSV("COLLECTOR_KAFKA_BROKERS", &fc.Kafka.Brokers)
 	setString("COLLECTOR_KAFKA_TOPIC", &fc.Kafka.Topic)
 	setString("COLLECTOR_DEDUPE_REDIS_ADDR", &fc.Dedupe.RedisAddr)
@@ -350,6 +392,9 @@ func validateWorkerConfig(fc workerFileConfig) error {
 	}
 	if !workerConfigIdentPattern.MatchString(fc.DuckDB.RawColumn) {
 		return fmt.Errorf("invalid duckdb.raw_column %q", fc.DuckDB.RawColumn)
+	}
+	if fc.DuckDB.UseAppender && fc.DuckDB.MaxOpenConns < 2 {
+		return errors.New("duckdb.max_open_conns must be >= 2 when duckdb.use_appender is true")
 	}
 	if fc.Retry.Enabled {
 		if fc.Retry.MaxAttempts <= 0 {
@@ -431,6 +476,10 @@ func workerRuntimeConfig(fc workerFileConfig) workerConfig {
 		duckDBFlushInterval:     fc.DuckDB.FlushInterval,
 		duckDBWriterLoop:        fc.DuckDB.WriterLoop,
 		duckDBWriterQueueSize:   fc.DuckDB.WriterQueueSize,
+		duckDBUseAppender:       fc.DuckDB.UseAppender,
+		duckDBWriteTimeout:      fc.DuckDB.WriteTimeout,
+		duckDBRetryAttempts:     fc.DuckDB.RetryAttempts,
+		duckDBRetryBackoff:      fc.DuckDB.RetryBackoff,
 		duckDBSchema:            fc.DuckDB.Schema,
 		duckDBColumnTypes:       fc.DuckDB.ColumnTypes,
 		kafkaBrokers:            append([]string(nil), fc.Kafka.Brokers...),

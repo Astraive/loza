@@ -1430,6 +1430,9 @@ func validateFileConfig(fc fileConfig) error {
 	if fc.DuckDB.MaxOpenConns <= 0 || fc.DuckDB.MaxIdleConns <= 0 {
 		return errors.New("duckdb max_open_conns and max_idle_conns must be > 0")
 	}
+	if fc.DuckDB.UseAppender && fc.DuckDB.MaxOpenConns < 2 {
+		return errors.New("duckdb.max_open_conns must be >= 2 when duckdb.use_appender is true")
+	}
 	if fc.DuckDB.CheckpointInterval < 0 {
 		return errors.New("duckdb.checkpoint_interval must be >= 0")
 	}

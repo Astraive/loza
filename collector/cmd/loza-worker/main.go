@@ -186,20 +186,7 @@ func runWorker(cfg workerConfig) error {
 		return fmt.Errorf("failed to initialize schema: %w", err)
 	}
 
-	primarySink, err := duckdb.New(duckdb.Config{
-		DB:              db,
-		Driver:          cfg.duckDBDriver,
-		Table:           cfg.duckDBTable,
-		StoreRaw:        cfg.duckDBStoreRaw,
-		RawColumn:       cfg.duckDBRawColumn,
-		Schema:          cfg.duckDBSchema,
-		BatchSize:       cfg.duckDBBatchSize,
-		FlushInterval:   cfg.duckDBFlushInterval,
-		WriterLoop:      cfg.duckDBWriterLoop,
-		WriterQueueSize: cfg.duckDBWriterQueueSize,
-		EncryptRaw:      true,
-		EncryptKey:      cfg.storageEncryptionKey,
-	})
+	primarySink, err := duckdb.New(buildWorkerDuckDBSinkConfig(db, cfg, cfg.duckDBTable, cfg.duckDBRawColumn, cfg.duckDBStoreRaw))
 	if err != nil {
 		return fmt.Errorf("failed to create duckdb sink: %w", err)
 	}

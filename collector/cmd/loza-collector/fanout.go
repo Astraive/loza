@@ -247,20 +247,7 @@ func newDuckDBFanoutSink(cfg collectorConfig, output collectorFanoutOutput) (col
 		return nil, nil, fmt.Errorf("fanout output %q: ensure schema: %w", output.name, err)
 	}
 
-	sink, err := duckdb.New(duckdb.Config{
-		DB:              db,
-		Driver:          cfg.duckDBDriver,
-		Table:           table,
-		StoreRaw:        storeRaw,
-		RawColumn:       rawColumn,
-		Schema:          cfg.duckDBSchema,
-		BatchSize:       cfg.duckDBBatchSize,
-		FlushInterval:   cfg.duckDBFlushInterval,
-		WriterLoop:      cfg.duckDBWriterLoop,
-		WriterQueueSize: cfg.duckDBWriterQueueSize,
-		EncryptRaw:      true,
-		EncryptKey:      cfg.storageEncryptionKey,
-	})
+	sink, err := duckdb.New(buildDuckDBSinkConfig(db, cfg, table, rawColumn, storeRaw))
 	if err != nil {
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("fanout output %q: create sink: %w", output.name, err)

@@ -265,9 +265,34 @@ func createFanoutSinksWithFactories(cfg workerConfig, factories workerFanoutSink
 	return secondary, fallback, dbs, nil
 }
 
+var workerBaselineEventIndexColumns = []string{"timestamp", "service", "event_id"}
+
+func buildWorkerDuckDBSinkConfig(db *sql.DB, cfg workerConfig, table, rawColumn string, storeRaw bool) duckdb.Config {
+	return duckdb.Config{
+		DB:              db,
+		Driver:          cfg.duckDBDriver,
+		Table:           table,
+		StoreRaw:        storeRaw,
+		RawColumn:       rawColumn,
+		Schema:          cfg.duckDBSchema,
+		BatchSize:       cfg.duckDBBatchSize,
+		FlushInterval:   cfg.duckDBFlushInterval,
+		WriterLoop:      cfg.duckDBWriterLoop,
+		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
+		WriteTimeout:    cfg.duckDBWriteTimeout,
+		RetryAttempts:   cfg.duckDBRetryAttempts,
+		RetryBackoff:    cfg.duckDBRetryBackoff,
+		EncryptRaw:      true,
+		EncryptKey:      cfg.storageEncryptionKey,
+	}
+}
+
 func ensureSchema(db *sql.DB, cfg workerConfig) error {
-	columns := make([]string, 0, len(cfg.duckDBSchema)+1)
-	for col, path := range cfg.duckDBSchema {
+	sortedCols := duckdb.SortedSchemaColumns(cfg.duckDBSchema)
+	columns := make([]string, 0, len(sortedCols)+1)
+	for _, col := range sortedCols {
+		path := cfg.duckDBSchema[col]
 		colIdent, err := quoteWorkerSQLIdent(col)
 		if err != nil {
 			return err
@@ -294,8 +319,29 @@ func ensureSchema(db *sql.DB, cfg workerConfig) error {
 		return err
 	}
 	query := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", tableIdent, strings.Join(columns, ", "))
-	_, err = db.Exec(query)
-	return err
+	if _, err := db.Exec(query); err != nil {
+		return err
+	}
+
+	tablePrefix := strings.ReplaceAll(strings.TrimSpace(cfg.duckDBTable), ".", "_")
+	for _, col := range workerBaselineEventIndexColumns {
+		if _, ok := cfg.duckDBSchema[col]; !ok {
+			continue
+		}
+		idxIdent, err := quoteWorkerSQLIdent("idx_" + tablePrefix + "_" + col)
+		if err != nil {
+			return err
+		}
+		colIdent, err := quoteWorkerSQLIdent(col)
+		if err != nil {
+			return err
+		}
+		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, colIdent)
+		if _, err := db.Exec(idxQuery); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func quoteWorkerSQLIdent(ident string) (string, error) {
@@ -384,20 +430,7 @@ func newDuckDBFanoutSink(cfg workerConfig, output workerFanoutOutput) (collector
 		return nil, nil, fmt.Errorf("fanout output %q: ensure schema: %w", output.name, err)
 	}
 
-	sink, err := duckdb.New(duckdb.Config{
-		DB:              db,
-		Driver:          cfg.duckDBDriver,
-		Table:           table,
-		StoreRaw:        storeRaw,
-		RawColumn:       rawColumn,
-		Schema:          cfg.duckDBSchema,
-		BatchSize:       cfg.duckDBBatchSize,
-		FlushInterval:   cfg.duckDBFlushInterval,
-		WriterLoop:      cfg.duckDBWriterLoop,
-		WriterQueueSize: cfg.duckDBWriterQueueSize,
-		EncryptRaw:      true,
-		EncryptKey:      cfg.storageEncryptionKey,
-	})
+	sink, err := duckdb.New(buildWorkerDuckDBSinkConfig(db, cfg, table, rawColumn, storeRaw))
 	if err != nil {
 		_ = db.Close()
 		return nil, nil, fmt.Errorf("fanout output %q: create sink: %w", output.name, err)
