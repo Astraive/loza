@@ -65,6 +65,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Verify compatibility matrix and LQL version pins
+        run: |
+          python spec/scripts/check_compatibility_matrix.py
+          python -m unittest spec/tests/test_check_compatibility_matrix.py -v
+
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -125,6 +134,20 @@ jobs:
       - name: Generate protobuf code
         working-directory: .
         run: make proto
+
+      - name: Provision pinned Linux lql binary
+        working-directory: .
+        run: |
+          set -euo pipefail
+          read -r LQL_VERSION LQL_SHA256 < <(python3 -c 'import json; m=json.load(open("spec/compatibility-matrix.json")); print(m["components"]["lql"]["version"], m["components"]["lql"]["binaries"]["linux-x64"]["sha256"])')
+          LQL_BIN="$RUNNER_TEMP/lql"
+          curl --fail --location --retry 3 \
+            "https://github.com/Astraive/lql/releases/download/v${LQL_VERSION}/lql-linux-x64" \
+            --output "$LQL_BIN"
+          printf '%s  %s\n' "$LQL_SHA256" "$LQL_BIN" | sha256sum --check --status
+          chmod 0755 "$LQL_BIN"
+          echo "LOZA_LQL_BINARY=$LQL_BIN" >> "$GITHUB_ENV"
+          echo "LOZA_REQUIRE_LQL_BINARY=1" >> "$GITHUB_ENV"
 
       - name: Run unit tests
         run: go test ./...
