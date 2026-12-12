@@ -456,16 +456,11 @@ fanout:
         username: default
         password: default
         table: events
-        batch_size: 100
-        flush_interval: 5s
     
     - name: postgres-output
       type: postgres
       postgres:
-        addr: postgres:5432
-        database: loza
-        username: postgres
-        password: postgres
+        dsn: "postgres://postgres:postgres@postgres:5432/loza?sslmode=disable"
         table: events
     
     - name: s3-output
@@ -571,28 +566,26 @@ let logger = loza::create_loza(config);
 
 ## Environment Variables
 
-All configuration can be overridden via environment variables:
+Common collector settings can be overridden via environment variables (see `collector/cmd/loza-collector/config.go` for the complete list):
 
 ```bash
 # Collector
-export LOZA_COLLECTOR_ADDR=":9309"
-export LOZA_API_KEY="secret123"
-export LOZA_DUCKDB_PATH="/data/loza.db"
-export LOZA_RETENTION_DAYS=30
-export LOZA_RETENTION_MAX_SIZE=10737418240
-
-# Logging
-export LOZA_LOGGING_LEVEL="debug"
+export COLLECTOR_ADDR=":9309"
+export COLLECTOR_API_KEY="secret123"
+export DUCKDB_PATH="/data/loza.db"
 
 # Reliability
-export LOZA_RELIABILITY_MODE="spool"
+export COLLECTOR_RELIABILITY_MODE="spool"
 ```
+
+Retention (`retention.days`, `retention.max_size`) and logging (`logging.level`, `logging.format`) are configured in YAML rather than via environment variables.
 
 ## Cortex TLS
 
 Cortex serves both HTTP and gRPC over plaintext by default (`tls.enabled: false`).
 To protect API keys and incident data, enable TLS and provide a server key pair:
 
+<!-- non-collector-yaml: cortex-tls -->
 ```yaml
 tls:
   enabled: true
@@ -616,16 +609,16 @@ the corresponding fields at runtime. `min_version`, `mutual_tls`, and
 
 ## Default Configuration
 
-The default configuration is embedded in LOZA binaries. To see defaults:
+The default collector configuration is bundled in `loza-collector.defaults.yaml`. To print the resolved collector configuration (use `loza config print` for CLI configuration):
 
 ```bash
-loza config print
+loza collector config print
 ```
 
-To validate your configuration:
+To validate your collector configuration:
 
 ```bash
-loza config validate -c loza.yaml
+loza collector config validate -c loza.yaml
 ```
 
 ## Configuration Examples

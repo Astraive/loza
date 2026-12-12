@@ -288,6 +288,33 @@ CONTRACT = {
   "jsonl",
   "protobuf"
 ],
+  "transport": {
+  "default_content_type": "application/json",
+  "default_encoding": "gzip",
+  "default_compression": True,
+  "default_ndjson": False,
+  "default_batch_size": 100,
+  "default_flush_interval_ms": 5000,
+  "default_max_retries": 3,
+  "default_total_attempts": 4,
+  "default_base_delay_ms": 100,
+  "default_max_delay_ms": 30000,
+  "default_timeout_ms": 5000,
+  "retryable_http_statuses": [
+  429,
+  503
+],
+  "retryable_network_errors": [
+  "timeout",
+  "connection_refused",
+  "connection_reset",
+  "eof",
+  "dns",
+  "temporary"
+],
+  "retry_after_clamp_min_ms": 0,
+  "quarantined_partial_policy": "success_when_only_quarantined"
+},
   "limits": {
   "max_event_size_bytes": 65536,
   "max_batch_events": 1000,
@@ -402,7 +429,21 @@ LOZA_SPEC_VERSION = CONTRACT['spec_version']
 LOZA_INGEST_API_VERSION = CONTRACT['api_version']
 LOZA_EVENT_VERSION = CONTRACT['event_version']
 MAX_EVENT_BYTES = CONTRACT['limits']['max_event_size_bytes']
+MAX_BATCH_EVENTS = CONTRACT['limits']['max_batch_events']
 MAX_BATCH_BYTES = CONTRACT['limits']['max_batch_size_bytes']
+TRANSPORT_DEFAULTS = CONTRACT['transport']
+DEFAULT_CONTENT_TYPE = TRANSPORT_DEFAULTS['default_content_type']
+DEFAULT_ENCODING = TRANSPORT_DEFAULTS['default_encoding']
+DEFAULT_COMPRESSION = TRANSPORT_DEFAULTS['default_compression']
+DEFAULT_NDJSON = TRANSPORT_DEFAULTS['default_ndjson']
+DEFAULT_BATCH_SIZE = TRANSPORT_DEFAULTS['default_batch_size']
+DEFAULT_FLUSH_INTERVAL_MS = TRANSPORT_DEFAULTS['default_flush_interval_ms']
+DEFAULT_MAX_RETRIES = TRANSPORT_DEFAULTS['default_max_retries']
+DEFAULT_TOTAL_ATTEMPTS = TRANSPORT_DEFAULTS['default_total_attempts']
+DEFAULT_BASE_DELAY_MS = TRANSPORT_DEFAULTS['default_base_delay_ms']
+DEFAULT_MAX_DELAY_MS = TRANSPORT_DEFAULTS['default_max_delay_ms']
+DEFAULT_TIMEOUT_MS = TRANSPORT_DEFAULTS['default_timeout_ms']
+RETRYABLE_HTTP_STATUSES = set(TRANSPORT_DEFAULTS['retryable_http_statuses'])
 ALLOWED_TOP_LEVEL_FIELDS = set(CONTRACT['allowed_top_level_fields'])
 CANONICAL_FIELDS = set(CONTRACT['canonical_fields'])
 ALLOWED_KINDS = set(CONTRACT['enums']['kinds'])
@@ -434,6 +475,9 @@ class CollectorAck:
     retryable: bool = False
     reason: str = ''
     message: str = ''
+    index: int | None = None
+    code: str = ''
+    duplicate: bool = False
 
 @dataclass(slots=True)
 class CollectorError:
@@ -442,6 +486,7 @@ class CollectorError:
     retryable: bool = False
     field: str = ''
     event_id: str = ''
+    index: int | None = None
 
 @dataclass(slots=True)
 class CollectorResponse:
@@ -450,7 +495,10 @@ class CollectorResponse:
     accepted: int = 0
     rejected: int = 0
     invalid: int = 0
+    quarantined: int = 0
+    duplicates: int = 0
     deduped: int = 0
+    retry_after_ms: int | None = None
     reason: str = ''
     error: str = ''
     acks: list[CollectorAck] = field(default_factory=list)
@@ -459,35 +507,132 @@ class CollectorResponse:
     def retryable_error(self) -> tuple[bool, str]:
         for item in self.errors:
             if item.retryable:
-                return True, item.message or item.code
+                return True, item.message or item.code or 'retryable_error'
         for ack in self.acks:
             if ack.retryable:
-                return True, ack.message or ack.reason or ack.status
+                return True, ack.message or ack.reason or ack.status or 'retryable_ack'
         return False, ''
 
+    def _matched_quarantined_errors(self) -> list[bool]:
+        matched = [False] * len(self.errors)
+        if self.quarantined <= 0 or self.rejected > 0 or self.invalid > 0 or self.status in {'rejected', 'invalid'}:
+            return matched
+        event_indexes: dict[str, set[int]] = {}
+        for ack in self.acks:
+            if ack.event_id and ack.index is not None:
+                event_indexes.setdefault(ack.event_id, set()).add(ack.index)
+        for item in self.errors:
+            if item.event_id and item.index is not None:
+                event_indexes.setdefault(item.event_id, set()).add(item.index)
+        quarantine_keys: list[str] = [''] * len(self.acks)
+        quarantine_key_ids: dict[str, str] = {}
+        conflicting_keys: set[str] = set()
+        ambiguous = False
+        for i, ack in enumerate(self.acks):
+            if ack.status != 'quarantined' or ack.retryable:
+                continue
+            if ack.index is not None:
+                key = f'index:{ack.index}'
+            elif ack.event_id:
+                idxs = event_indexes.get(ack.event_id, set())
+                if len(idxs) == 0:
+                    key = f'event:{ack.event_id}'
+                elif len(idxs) == 1:
+                    key = f'index:{next(iter(idxs))}'
+                else:
+                    ambiguous = True
+                    key = f'ambiguous-event:{i}'
+            else:
+                key = f'position:{i}'
+            quarantine_keys[i] = key
+            prev_id = quarantine_key_ids.get(key, '')
+            if prev_id and ack.event_id and prev_id != ack.event_id:
+                conflicting_keys.add(key)
+            elif ack.event_id:
+                quarantine_key_ids[key] = ack.event_id
+        distinct = {k for k in quarantine_keys if k}
+        if not ambiguous and len(distinct) == self.quarantined:
+            for i, ack in enumerate(self.acks):
+                key = quarantine_keys[i]
+                if not key or key in conflicting_keys:
+                    continue
+                for j, item in enumerate(self.errors):
+                    if item.retryable:
+                        continue
+                    ids_agree = (not item.event_id) or (not ack.event_id) or (item.event_id == ack.event_id)
+                    same_index = item.index is not None and ack.index is not None and item.index == ack.index
+                    same_event_id = (
+                        bool(item.event_id)
+                        and item.event_id == ack.event_id
+                        and len(event_indexes.get(item.event_id, set())) <= 1
+                        and (item.index is None or ack.index is None or item.index == ack.index)
+                    )
+                    if ids_agree and (same_index or same_event_id):
+                        matched[j] = True
+        return matched
+
     def permanent_failure(self) -> tuple[bool, str]:
-        if self.rejected <= 0 and self.invalid <= 0 and self.status not in NON_ACCEPTED_COLLECTOR_STATUSES:
-            return False, ''
+        matched = self._matched_quarantined_errors()
+        for i, item in enumerate(self.errors):
+            if item.retryable or matched[i]:
+                continue
+            return True, item.message or item.code or 'permanent collector error'
         for ack in self.acks:
             if not ack.retryable and ack.status in {'rejected', 'invalid'}:
                 return True, ack.reason or ack.message or ack.status
-        for item in self.errors:
-            if not item.retryable and (item.message or item.code):
-                return True, item.message or item.code
-        return True, self.error or self.reason or f'accepted={self.accepted} rejected={self.rejected} invalid={self.invalid}'
+        if self.status in {'rejected', 'invalid'} or self.rejected > 0 or self.invalid > 0:
+            return True, self.error or self.reason or f'accepted={self.accepted} rejected={self.rejected} invalid={self.invalid}'
+        if self.status in {'partial', 'quarantined'}:
+            if self.quarantined > 0 and self.rejected == 0 and self.invalid == 0:
+                return False, ''
+            return True, self.error or self.reason or f'accepted={self.accepted} rejected={self.rejected} invalid={self.invalid}'
+        return False, ''
+
+def clamp_retry_delay_ms(delay_ms: int | float, max_delay_ms: int | float) -> float:
+    if max_delay_ms <= 0:
+        return 0.0
+    if delay_ms <= 0:
+        return 0.0
+    return float(min(delay_ms, max_delay_ms))
+
+def classify_collector_response(status_code: int, response: CollectorResponse) -> tuple[str, str]:
+    summary = response.error or response.reason or f'accepted={response.accepted} rejected={response.rejected} invalid={response.invalid}'
+    retryable, reason = response.retryable_error()
+    if retryable:
+        return 'retryable', reason or summary
+    if status_code in RETRYABLE_HTTP_STATUSES:
+        return 'retryable', summary
+    failed, perm_reason = response.permanent_failure()
+    if status_code >= 300:
+        return 'permanent', perm_reason or summary
+    if failed:
+        return 'permanent', perm_reason or summary
+    return 'success', ''
+
+def _opt_int_field(payload: dict[str, Any], key: str) -> int | None:
+    value = payload.get(key)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 def parse_collector_response(payload: dict[str, Any]) -> CollectorResponse:
     return CollectorResponse(
         request_id=str(payload.get('request_id', '')),
         status=str(payload.get('status', '')),
-        accepted=int(payload.get('accepted', 0)),
-        rejected=int(payload.get('rejected', 0)),
-        invalid=int(payload.get('invalid', 0)),
-        deduped=int(payload.get('deduped', 0)),
+        accepted=int(payload.get('accepted', 0) or 0),
+        rejected=int(payload.get('rejected', 0) or 0),
+        invalid=int(payload.get('invalid', 0) or 0),
+        quarantined=int(payload.get('quarantined', 0) or 0),
+        duplicates=int(payload.get('duplicates', 0) or 0),
+        deduped=int(payload.get('deduped', 0) or 0),
+        retry_after_ms=_opt_int_field(payload, 'retry_after_ms'),
         reason=str(payload.get('reason', '')),
         error=str(payload.get('error', '')),
-        acks=[CollectorAck(event_id=str(item.get('event_id', '')), status=str(item.get('status', '')), retryable=bool(item.get('retryable', False)), reason=str(item.get('reason', '')), message=str(item.get('message', ''))) for item in payload.get('acks', []) if isinstance(item, dict)],
-        errors=[CollectorError(code=str(item.get('code', '')), message=str(item.get('message', '')), retryable=bool(item.get('retryable', False)), field=str(item.get('field', '')), event_id=str(item.get('event_id', ''))) for item in payload.get('errors', []) if isinstance(item, dict)],
+        acks=[CollectorAck(event_id=str(item.get('event_id', '')), status=str(item.get('status', '')), retryable=bool(item.get('retryable', False)), reason=str(item.get('reason', '')), message=str(item.get('message', '')), index=_opt_int_field(item, 'index'), code=str(item.get('code', '')), duplicate=bool(item.get('duplicate', False))) for item in payload.get('acks', []) if isinstance(item, dict)],
+        errors=[CollectorError(code=str(item.get('code', '')), message=str(item.get('message', '')), retryable=bool(item.get('retryable', False)), field=str(item.get('field', '')), event_id=str(item.get('event_id', '')), index=_opt_int_field(item, 'index')) for item in payload.get('errors', []) if isinstance(item, dict)],
     )
 
 def looks_like_loza_event(payload: dict[str, Any]) -> bool:

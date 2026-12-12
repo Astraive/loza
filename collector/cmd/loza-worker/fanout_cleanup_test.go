@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/fanout"
 )
 
 type workerFanoutCleanupTestSink struct {
@@ -29,16 +30,16 @@ func (s *workerFanoutCleanupTestSink) Close(context.Context) error {
 func TestCreateFanoutSinksClosesEarlierSinksOnUnsupportedType(t *testing.T) {
 	secondarySink := &workerFanoutCleanupTestSink{}
 	fallbackSink := &workerFanoutCleanupTestSink{}
-	cfg := workerConfig{fanoutOutputs: []workerFanoutOutput{
-		{name: "secondary", role: fanoutRoleSecondary, sinkType: fanoutSinkLoki, enabled: true},
-		{name: "fallback", role: fanoutRoleFallback, sinkType: fanoutSinkOTLP, enabled: true},
-		{name: "unsupported", role: fanoutRoleSecondary, sinkType: "unknown", enabled: true},
+	cfg := workerConfig{fanoutOutputs: []fanout.Output{
+		{Name: "secondary", Role: fanout.RoleSecondary, SinkType: fanout.SinkLoki, Enabled: true},
+		{Name: "fallback", Role: fanout.RoleFallback, SinkType: fanout.SinkOTLP, Enabled: true},
+		{Name: "unsupported", Role: fanout.RoleSecondary, SinkType: "unknown", Enabled: true},
 	}}
-	factories := workerFanoutSinkFactories{
-		loki: func(workerFanoutOutput) (collectorevent.Sink, error) {
+	factories := fanout.Factories{
+		Loki: func(fanout.Output) (collectorevent.Sink, error) {
 			return secondarySink, nil
 		},
-		otlp: func(workerFanoutOutput) (collectorevent.Sink, error) {
+		OTLP: func(fanout.Output) (collectorevent.Sink, error) {
 			return fallbackSink, nil
 		},
 	}
@@ -67,13 +68,13 @@ func TestCreateFanoutSinksClosesSinksAndDatabasesOnConstructorError(t *testing.T
 		t.Fatalf("open failing database connection: %v", err)
 	}
 
-	cfg := workerConfig{fanoutOutputs: []workerFanoutOutput{
-		{name: "first", role: fanoutRoleSecondary, sinkType: fanoutSinkDuckDB, enabled: true},
-		{name: "second", role: fanoutRoleSecondary, sinkType: fanoutSinkDuckDB, enabled: true},
+	cfg := workerConfig{fanoutOutputs: []fanout.Output{
+		{Name: "first", Role: fanout.RoleSecondary, SinkType: fanout.SinkDuckDB, Enabled: true},
+		{Name: "second", Role: fanout.RoleSecondary, SinkType: fanout.SinkDuckDB, Enabled: true},
 	}}
-	factories := workerFanoutSinkFactories{
-		duckDB: func(_ workerConfig, output workerFanoutOutput) (collectorevent.Sink, *sql.DB, error) {
-			if output.name == "first" {
+	factories := fanout.Factories{
+		DuckDB: func(_ fanout.RuntimeConfig, output fanout.Output) (collectorevent.Sink, *sql.DB, error) {
+			if output.Name == "first" {
 				return firstSink, firstDB, nil
 			}
 			return failedSink, failedDB, errors.New("simulated constructor failure")
@@ -97,11 +98,11 @@ func TestCreateFanoutSinksClosesSinksAndDatabasesOnConstructorError(t *testing.T
 
 func TestCreateFanoutSinksTransfersOwnershipOnSuccess(t *testing.T) {
 	sink := &workerFanoutCleanupTestSink{}
-	cfg := workerConfig{fanoutOutputs: []workerFanoutOutput{
-		{name: "secondary", role: fanoutRoleSecondary, sinkType: fanoutSinkLoki, enabled: true},
+	cfg := workerConfig{fanoutOutputs: []fanout.Output{
+		{Name: "secondary", Role: fanout.RoleSecondary, SinkType: fanout.SinkLoki, Enabled: true},
 	}}
-	factories := workerFanoutSinkFactories{
-		loki: func(workerFanoutOutput) (collectorevent.Sink, error) {
+	factories := fanout.Factories{
+		Loki: func(fanout.Output) (collectorevent.Sink, error) {
 			return sink, nil
 		},
 	}

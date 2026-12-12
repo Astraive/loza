@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"golang.org/x/time/rate"
@@ -227,10 +226,9 @@ func TestIngestPipelineRegressionAcrossModes(t *testing.T) {
 		cfg.dedupeEnabled = true
 		cfg.dedupeKey = "event_id"
 		state := &collectorState{
-			cfg:          cfg,
-			ingestSink:   &fakeSink{},
-			rateLimiter:  rate.NewLimiter(rate.Inf, 1),
-			dedupeSeenAt: map[string]time.Time{},
+			cfg:         cfg,
+			ingestSink:  &fakeSink{},
+			rateLimiter: rate.NewLimiter(rate.Inf, 1),
 		}
 		state.ready.Store(true)
 		state.sinkHealthy.Store(true)
