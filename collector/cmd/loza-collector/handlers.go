@@ -65,24 +65,23 @@ func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bo
 	return true
 }
 
-func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
-	}
+func stampAuthorizedOwnershipMap(payload map[string]any, scope publichttp.AuthorizedCollector) (bool, *governanceError) {
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
+		return false, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
 	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+		return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
 	}
-	payload[collectorOwnershipColumn] = scope.Name
-	payload[environmentOwnershipColumn] = scope.Environment
-	stamped, err := json.Marshal(payload)
-	if err != nil {
-		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
+	changed := false
+	if value, exists := payload[collectorOwnershipColumn]; !exists || value != scope.Name {
+		payload[collectorOwnershipColumn] = scope.Name
+		changed = true
 	}
-	return stamped, nil
+	if value, exists := payload[environmentOwnershipColumn]; !exists || value != scope.Environment {
+		payload[environmentOwnershipColumn] = scope.Environment
+		changed = true
+	}
+	return changed, nil
 }
 
 // ingestErrorStatus maps an error from ingest.ParseEvents to an HTTP status and
@@ -181,40 +180,43 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	resp := ingest.Response{RequestID: requestID}
 	acceptedForCortex := make([][]byte, 0, len(rawEvents))
 	for i, raw := range rawEvents {
-		if !validation.IsJSONObject(raw) {
+		payload, ok := validation.DecodeJSONObject(raw)
+		if !ok {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, "", "expected_json_object", "event payload must be a JSON object")
 			continue
 		}
 
-		eventID, _ := validation.ExtractStringPath(raw, "event_id")
-		if reason, ok := s.validateEventContract(raw, s.config().schemaSchemaVersion, s.config().schemaEventVersion); ok {
+		eventID, _ := validation.ExtractStringPathFromMap(payload, "event_id")
+		if reason, invalid := s.validateEventContract(payload, s.config().schemaSchemaVersion, s.config().schemaEventVersion); invalid {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, reason, reason)
 			continue
 		}
-		if prepared, gerr := s.prepareEvent(raw); gerr != nil {
+		prepared, dirty, gerr := s.prepareEventMap(raw, payload)
+		if gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
 			continue
-		} else {
-			raw = prepared
 		}
+		raw = prepared
 
 		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
+			stamped, gerr := stampAuthorizedOwnershipMap(payload, scope)
 			if gerr != nil {
 				s.metrics.eventsInvalid.Add(1)
 				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
 				continue
 			}
-			raw = stamped
+			if stamped {
+				dirty = true
+			}
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
 			if s.dedupeEnabled() {
-				dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
+				dedupeValue, ok := validation.ExtractStringPathFromMap(payload, s.config().dedupeKey)
 				if ok {
 					duplicate, err := s.isDuplicate(dedupeValue)
 					if err != nil {
@@ -230,6 +232,17 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 				}
+			}
+
+			if dirty {
+				marshaled, err := json.Marshal(payload)
+				if err != nil {
+					s.metrics.eventsInvalid.Add(1)
+					resp.AddInvalid(i, eventID, "event_rewrite_failed", err.Error())
+					continue
+				}
+				raw = marshaled
+				dirty = false
 			}
 
 			if err := s.appendAndEnqueueSpool(raw); err != nil {
@@ -249,6 +262,16 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else {
+			if dirty {
+				marshaled, err := json.Marshal(payload)
+				if err != nil {
+					s.metrics.eventsInvalid.Add(1)
+					resp.AddInvalid(i, eventID, "event_rewrite_failed", err.Error())
+					continue
+				}
+				raw = marshaled
+				dirty = false
+			}
 			// Direct mode - processor handles delivery with deduplication
 			if err := s.ensureProcessor(); err != nil {
 				s.metrics.eventsRejected.Add(1)
@@ -258,7 +281,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			s.processorMu.RLock()
-			result := s.processor.Process(r.Context(), raw)
+			result := s.processor.ProcessParsed(r.Context(), raw, payload, dirty)
 			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
@@ -339,15 +362,10 @@ func ingestStatus(resp ingest.Response) int {
 	return status
 }
 
-func (s *collectorState) validateEventContract(raw []byte, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
+func (s *collectorState) validateEventContract(payload map[string]any, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
 	if !s.schemaValidationEnabled() {
 		return "", false
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return "invalid_json", true
-	}
-	speccontract.NormalizeEventAliasesMap(payload)
 	if schemaVersion, _ := payload["schema_version"].(string); schemaVersion != "" && schemaVersion != expectedSchemaVersion {
 		return "unsupported_schema_version", true
 	}
@@ -357,7 +375,11 @@ func (s *collectorState) validateEventContract(raw []byte, expectedSchemaVersion
 	mode := strings.ToLower(strings.TrimSpace(s.config().schemaMode))
 	if mode != "" && mode != "off" {
 		strict := mode == "enforce"
-		if err := speccontract.ValidateEventMap(payload, strict); err != nil {
+		candidate := payload
+		if _, hasAlias := payload["event_type"]; hasAlias {
+			candidate, _ = speccontract.NormalizeEventAliasesCopyMap(payload)
+		}
+		if err := speccontract.ValidateEventMap(candidate, strict); err != nil {
 			switch {
 			case strings.Contains(err.Error(), "schema_version"):
 				return "unsupported_schema_version", true
@@ -502,23 +524,24 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			continue
 		}
 
-		if !validation.IsJSONObject(raw) {
+		payload, ok := validation.DecodeJSONObject(raw)
+		if !ok {
 			s.metrics.eventsInvalid.Add(1)
 			continue
 		}
-		if _, ok := s.validateEventContract(raw, s.config().schemaSchemaVersion, s.config().schemaEventVersion); ok {
+		if _, invalid := s.validateEventContract(payload, s.config().schemaSchemaVersion, s.config().schemaEventVersion); invalid {
 			s.metrics.eventsInvalid.Add(1)
 			continue
 		}
-		if prepared, gerr := s.prepareEvent(raw); gerr != nil {
+		prepared, dirty, gerr := s.prepareEventMap(raw, payload)
+		if gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			continue
-		} else {
-			raw = prepared
 		}
+		raw = prepared
 
 		if s.dedupeEnabled() {
-			eventID, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
+			eventID, ok := validation.ExtractStringPathFromMap(payload, s.config().dedupeKey)
 			if ok {
 				duplicate, err := s.isDuplicate(eventID)
 				if err != nil {
@@ -531,6 +554,16 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 					continue
 				}
 			}
+		}
+
+		if dirty {
+			marshaled, err := json.Marshal(payload)
+			if err != nil {
+				s.metrics.eventsInvalid.Add(1)
+				continue
+			}
+			raw = marshaled
+			dirty = false
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
@@ -553,7 +586,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				continue
 			}
 			s.processorMu.RLock()
-			result := s.processor.Process(ctx, raw)
+			result := s.processor.ProcessParsed(ctx, raw, payload, dirty)
 			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
