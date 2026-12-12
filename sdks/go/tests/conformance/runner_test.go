@@ -774,7 +774,7 @@ func TestConformanceFixtures(t *testing.T) {
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusAccepted)
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"status":"accepted","accepted":%d,"rejected":0}`, len(fx.Events))))
+				_, _ = fmt.Fprintf(w, `{"status":"accepted","accepted":%d,"rejected":0}`, len(fx.Events))
 			}))
 			defer srv.Close()
 
