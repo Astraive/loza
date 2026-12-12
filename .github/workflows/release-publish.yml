@@ -173,6 +173,8 @@ jobs:
     if: inputs.dry_run != true && needs.plan.outputs.has_github_release == 'true'
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.github_release_matrix) }}
@@ -203,6 +205,8 @@ jobs:
     if: inputs.dry_run != true && needs.plan.outputs.has_spec == 'true'
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.spec_matrix) }}
@@ -276,8 +280,6 @@ jobs:
       component: ${{ matrix.component }}
       version: ${{ matrix.new_version }}
       dry_run: ${{ inputs.dry_run }}
-    secrets:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   dry-run-py:
     name: Verify Python SDK (dry run)
@@ -310,8 +312,6 @@ jobs:
       component: ${{ matrix.component }}
       version: ${{ matrix.new_version }}
       dry_run: ${{ inputs.dry_run }}
-    secrets:
-      PYPIP_TOKEN: ${{ secrets.PYPIP_TOKEN }}
 
   dry-run-rs:
     name: Verify Rust crate (dry run)
@@ -335,6 +335,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      attestations: write
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.rs_matrix) }}

@@ -42,6 +42,23 @@ jobs:
         working-directory: .
       - run: cargo test --all-features
       - run: cargo package
+      - name: Generate crate checksum
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          (cd target/package && sha256sum "loza-${RELEASE_VERSION}.crate" > "loza-${RELEASE_VERSION}.crate.sha256" && sha256sum -c "loza-${RELEASE_VERSION}.crate.sha256")
+      - name: Upload crate checksum artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loza-rs-${{ inputs.version }}-checksum
+          path: sdks/rs/target/package/loza-${{ inputs.version }}.crate.sha256
+          if-no-files-found: error
+      - name: Upload crate archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loza-rs-${{ inputs.version }}-crate
+          path: sdks/rs/target/package/loza-${{ inputs.version }}.crate
+          if-no-files-found: error
       - id: tag
         name: Check component tag is available
         working-directory: .
@@ -56,6 +73,8 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      attestations: write
+      actions: read
     defaults:
       run:
         working-directory: sdks/rs
@@ -64,6 +83,17 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Download crate archive artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loza-rs-${{ inputs.version }}-crate
+          path: sdks/rs/target/package
+
+      - name: Attest crate archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sdks/rs/target/package/loza-${{ inputs.version }}.crate
 
       - name: Authenticate with crates.io
         id: crates-auth
