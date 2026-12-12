@@ -156,6 +156,7 @@ class Config:
     redactor: Any = None
     metrics: Any = None
     stats_handler: Any = None
+    silent_errors: bool = False
     async_config: AsyncConfig = field(default_factory=AsyncConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     field_naming: FieldNamingConfig = field(default_factory=FieldNamingConfig)
@@ -258,6 +259,9 @@ class Config:
 
     def with_logger(self, value: Any) -> "Config":
         return replace(self, logger=value)
+
+    def with_silent_errors(self, silent: bool = True) -> "Config":
+        return replace(self, silent_errors=silent)
 
     @classmethod
     def disabled(cls) -> "Config":
@@ -447,6 +451,9 @@ def _apply_env_vars(cfg: Config) -> Config:
     if hash_salt_env:
         cfg.security.hash_salt = hash_salt_env
 
+    # Stderr diagnostic suppression
+    cfg.silent_errors = get_env_bool("LOZA_SILENT_ERRORS", default=cfg.silent_errors)
+
     return cfg
 
 
@@ -498,6 +505,7 @@ _MERGED_EXTRA_FIELDS = (
     "retry",
     "timeout",
     "logger",
+    "silent_errors",
 )
 
 

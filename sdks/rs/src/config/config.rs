@@ -52,6 +52,7 @@ pub struct Config {
     pub schema: SchemaConfig,
     pub sinks: Vec<SinkConfig>,
     pub stats_handler: Option<Arc<dyn StatsHandler>>,
+    pub silent_errors: bool,
     pub deployment_id: String,
     pub include_host: bool,
     pub panic_recovery: bool,
@@ -112,6 +113,7 @@ pub(crate) struct FileConfig {
     pub(crate) insecure: Option<bool>,
     pub(crate) duplicate_policy: Option<String>,
     pub(crate) max_event_bytes: Option<usize>,
+    pub(crate) silent_errors: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -396,6 +398,11 @@ impl Config {
         self
     }
 
+    pub fn with_silent_errors(mut self, silent: bool) -> Self {
+        self.silent_errors = silent;
+        self
+    }
+
     pub fn with_deployment_id(mut self, deployment_id: impl Into<String>) -> Self {
         self.deployment_id = deployment_id.into();
         self
@@ -659,6 +666,9 @@ impl FileConfig {
         if let Some(value) = self.max_event_bytes {
             cfg.max_event_bytes = value;
         }
+        if let Some(value) = self.silent_errors {
+            cfg.silent_errors = value;
+        }
         cfg
     }
 }
@@ -804,6 +814,9 @@ fn merge_code_config(mut base: Config, code: Config) -> Config {
     if code.stats_handler.is_some() {
         base.stats_handler = code.stats_handler;
     }
+    if code.silent_errors != defaults.silent_errors {
+        base.silent_errors = code.silent_errors;
+    }
     if !code.deployment_id.is_empty() {
         base.deployment_id = code.deployment_id;
     }
@@ -861,6 +874,9 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
     }
     if override_cfg.max_event_bytes.is_some() {
         base.max_event_bytes = override_cfg.max_event_bytes;
+    }
+    if override_cfg.silent_errors.is_some() {
+        base.silent_errors = override_cfg.silent_errors;
     }
     base
 }

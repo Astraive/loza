@@ -23,6 +23,7 @@ type Logger struct {
 	cfg          Config
 	mu           sync.RWMutex
 	pipeline     *Pipeline
+	diagnostics  *stderrDiagnostics
 	syncGate     chan struct{}
 	syncClosed   bool
 	syncCloseErr error
@@ -34,10 +35,14 @@ func New(cfg Config) (*Logger, error) {
 		return nil, err
 	}
 	applyConfigDefaults(&cfg)
+	diag := newStderrDiagnostics(cfg.Environment, cfg.SilentErrors)
+	if err := installDefaultCollectorSink(&cfg, diag); err != nil {
+		return nil, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	l := &Logger{cfg: cfg, syncGate: make(chan struct{}, 1)}
+	l := &Logger{cfg: cfg, diagnostics: diag, syncGate: make(chan struct{}, 1)}
 	l.syncGate <- struct{}{}
 	if cfg.Async.Enabled {
 		l.pipeline = NewPipeline(l.makePipelineCfg())
@@ -169,6 +174,9 @@ func (l *Logger) makePipelineCfg() PipelineConfig {
 		Fallback:      fallback,
 		OnDrop:        onDrop,
 		OnError:       onError,
+		Environment:   l.cfg.Environment,
+		SilentErrors:  l.cfg.SilentErrors,
+		Diagnostics:   l.diagnostics,
 	}
 }
 

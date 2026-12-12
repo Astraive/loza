@@ -1149,9 +1149,9 @@ func LegacyHTTPBatchSink(endpoint string) (Sink, error) { return core.LegacyHTTP
 
 // ── Presets ───────────────────────────────────────────────────────────────────
 
-func Production() Config { return core.Production() }
-func Dev() Config        { return core.Dev() }
-func Test() Config       { return core.Test() }
+func Production(service ...string) Config { return core.Production(service...) }
+func Dev() Config                         { return core.Dev() }
+func Test() Config                        { return core.Test() }
 
 // ParseLevel parses a level string.
 func ParseLevel(s string) Level { return core.ParseLevel(s) }
@@ -1200,6 +1200,7 @@ func WithEnricher(enricher ContextEnricher) ConfigOption { return core.WithEnric
 func WithFallbackSink(sink Sink) ConfigOption            { return core.WithFallbackSink(sink) }
 func WithCollectorEndpoint(endpoint string) ConfigOption { return core.WithCollectorEndpoint(endpoint) }
 func WithStatsHandler(handler StatsHandler) ConfigOption { return core.WithStatsHandler(handler) }
+func WithSilentErrors(silent bool) ConfigOption          { return core.WithSilentErrors(silent) }
 func WithDeploymentID(deploymentID string) ConfigOption  { return core.WithDeploymentID(deploymentID) }
 func WithIncludeHost(includeHost bool) ConfigOption      { return core.WithIncludeHost(includeHost) }
 func WithPanicRecovery(panicRecovery bool) ConfigOption  { return core.WithPanicRecovery(panicRecovery) }

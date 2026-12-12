@@ -179,6 +179,7 @@ type Config struct {
 	Enricher          ContextEnricher
 	FallbackSink      Sink
 	StatsHandler      StatsHandler
+	SilentErrors      bool   // Suppress default rate-limited stderr diagnostics for unhandled async errors
 	CollectorEndpoint string // Deprecated: use CollectorURL instead
 
 	// ── Optional metadata ─────────────────────────────────────────────────────
@@ -223,6 +224,7 @@ type Config struct {
 	codeSetAllowPII        bool
 	codeSetDropOversized   bool
 	codeSetInsecure        bool
+	codeSetSilentErrors    bool
 }
 
 // WithService returns a copy of cfg with Service set.
@@ -396,6 +398,13 @@ func (c Config) WithInsecure(insecure bool) Config {
 // WithStatsHandler sets callbacks for emit/drop/error telemetry.
 func (c Config) WithStatsHandler(handler StatsHandler) Config {
 	c.StatsHandler = handler
+	return c
+}
+
+// WithSilentErrors suppresses default rate-limited stderr diagnostics for unhandled async errors.
+func (c Config) WithSilentErrors(silent bool) Config {
+	c.SilentErrors = silent
+	c.codeSetSilentErrors = true
 	return c
 }
 
@@ -626,7 +635,7 @@ func (c Config) Validate() error {
 	if c.DSNUsername != "" || c.APIKey != "" {
 		if endpointURL, err := url.Parse(strings.TrimSpace(c.CollectorURL)); err == nil &&
 			strings.EqualFold(endpointURL.Scheme, "http") &&
-			(!c.Insecure || !isLocalCollectorHost(endpointURL.Hostname())) {
+			!isLocalCollectorHost(endpointURL.Hostname()) {
 			return &ConfigValidationError{
 				Field:   "CollectorURL",
 				Problem: "credentialed collector endpoints require TLS (set Insecure only for local development)",
@@ -723,7 +732,7 @@ func validateCollectorCredentials(endpoint, apiKey, username, password string, i
 	if username != "" || apiKey != "" {
 		if endpointURL, err := url.Parse(strings.TrimSpace(endpoint)); err == nil &&
 			strings.EqualFold(endpointURL.Scheme, "http") &&
-			(!insecure || !isLocalCollectorHost(endpointURL.Hostname())) {
+			!isLocalCollectorHost(endpointURL.Hostname()) {
 			return fmt.Errorf("loza: credentialed collector endpoints require TLS (set Insecure only for local development)")
 		}
 	}
@@ -777,8 +786,9 @@ func Dev() Config {
 
 // Production returns a config suitable for production:
 // compact JSON, stdout, async, sample errors + slow requests, info level.
-func Production() Config {
-	return Config{
+// An optional service name may be provided: Production("checkout").
+func Production(service ...string) Config {
+	cfg := Config{
 		Level:             LevelInfo,
 		Environment:       envOr("LOZA_ENV", "production"),
 		Version:           envOr("LOZA_SERVICE_VERSION", "unknown"),
@@ -822,6 +832,12 @@ func Production() Config {
 		IDGen: getGlobalIDGen(),
 		Clock: realClock{},
 	}
+	if len(service) > 0 {
+		if trimmed := strings.TrimSpace(service[0]); trimmed != "" {
+			cfg.Service = trimmed
+		}
+	}
+	return cfg
 }
 
 // Test returns a config suitable for unit tests:
@@ -1013,6 +1029,15 @@ func LoadFromEnvE(base Config) (Config, error) {
 		}
 	}
 
+	// Load stderr diagnostic suppression setting
+	if silent := os.Getenv("LOZA_SILENT_ERRORS"); silent != "" {
+		if enabled, err := strconv.ParseBool(silent); err == nil {
+			cfg.SilentErrors = enabled
+		} else {
+			record("LOZA_SILENT_ERRORS", silent, err)
+		}
+	}
+
 	return cfg, errors.Join(errs...)
 }
 
@@ -1167,62 +1192,90 @@ func NewClient(cfg Config) (*Logger, error) {
 		merged.CollectorURL = safeCollectorEndpoint(merged.CollectorEndpoint)
 	}
 
-	// If no explicit sink was configured, route events to the collector endpoint
-	if shouldInstallDefaultCollectorSink(merged) {
-		// Build headers from config (auth + service identity). Bearer API-key
-		// authentication takes precedence over DSN Basic credentials.
-		headers := make(map[string]string)
-		if merged.APIKey != "" {
-			headers["Authorization"] = "Bearer " + merged.APIKey
-		} else if merged.DSNUsername != "" {
-			headers["Authorization"] = basicAuthorization(merged.DSNUsername, merged.DSNPassword)
-		}
-		if merged.Service != "" {
-			headers["X-Loza-Service"] = merged.Service
-		}
-		if merged.Environment != "" {
-			headers["X-Loza-Env"] = merged.Environment
-		}
+	return New(merged)
+}
 
-		// Build a transport that honors the configured timeout, connection
-		// timeout, retry count and backoff. Previously the default sink used
-		// a hard-coded HTTP client and silently ignored all four settings.
-		transport := NewHTTPTransport(HTTPTransportConfig{
-			MaxRetries:        merged.MaxRetries,
-			MaxBackoff:        merged.MaxBackoff,
-			Timeout:           merged.Timeout,
-			ConnectionTimeout: merged.ConnectionTimeout,
-		})
-
-		batchSink, err := HTTPBatchSink(HTTPBatchSinkConfig{
-			Endpoint:      collectorRouteURL(merged.CollectorURL, merged.CollectorName, "/events"),
-			Headers:       headers,
-			BatchSize:     merged.BatchSize,
-			FlushInterval: merged.Async.FlushInterval,
-			MaxBufferSize: merged.MaxBufferSize,
-			Gzip:          merged.EnableCompression,
-			Insecure:      merged.Insecure,
-			Client:        transport.Client(),
-			Transport:     transport,
-			OnError: func(err error) {
-				if merged.StatsHandler != nil {
-					merged.StatsHandler.OnError(err)
-				}
-			},
-			OnDrop: func(reason string) {
-				if merged.StatsHandler != nil {
-					merged.StatsHandler.OnDrop(reason)
-				}
-			},
-		})
-		if err != nil {
-			return nil, fmt.Errorf("loza: initialize httpbatch sink: %w", err)
-		}
-		merged.Sinks = []Sink{batchSink}
-		merged.Sink = batchSink
+func installDefaultCollectorSink(cfg *Config, diag *stderrDiagnostics) error {
+	if cfg == nil {
+		return nil
+	}
+	cfg.CollectorURL = safeCollectorEndpoint(cfg.CollectorURL)
+	if strings.TrimSpace(cfg.CollectorURL) == "" && strings.TrimSpace(cfg.CollectorEndpoint) != "" {
+		cfg.CollectorURL = safeCollectorEndpoint(cfg.CollectorEndpoint)
+	}
+	if !shouldInstallDefaultCollectorSink(*cfg) {
+		return nil
 	}
 
-	return New(merged)
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if apiKey == "" && strings.TrimSpace(cfg.DSNUsername) == "" {
+		if envKey := strings.TrimSpace(os.Getenv("LOZA_API_KEY")); envKey != "" {
+			apiKey = envKey
+			cfg.APIKey = envKey
+		}
+	}
+
+	// Build headers from config (auth + service identity). Bearer API-key
+	// authentication takes precedence over DSN Basic credentials.
+	headers := make(map[string]string)
+	if apiKey != "" {
+		headers["Authorization"] = "Bearer " + apiKey
+	} else if cfg.DSNUsername != "" {
+		headers["Authorization"] = basicAuthorization(cfg.DSNUsername, cfg.DSNPassword)
+	}
+	if cfg.Service != "" {
+		headers["X-Loza-Service"] = cfg.Service
+	}
+	if cfg.Environment != "" {
+		headers["X-Loza-Env"] = cfg.Environment
+	}
+
+	// Build a transport that honors the configured timeout, connection
+	// timeout, retry count and backoff.
+	transport := NewHTTPTransport(HTTPTransportConfig{
+		MaxRetries:        cfg.MaxRetries,
+		MaxBackoff:        cfg.MaxBackoff,
+		Timeout:           cfg.Timeout,
+		ConnectionTimeout: cfg.ConnectionTimeout,
+	})
+
+	flushInterval := cfg.Async.FlushInterval
+	if flushInterval <= 0 {
+		flushInterval = cfg.FlushInterval
+	}
+
+	statsHandler := cfg.StatsHandler
+	var onError func(error)
+	if statsHandler != nil {
+		onError = statsHandler.OnError
+	}
+
+	batchSink, err := HTTPBatchSink(HTTPBatchSinkConfig{
+		Endpoint:      collectorRouteURL(cfg.CollectorURL, cfg.CollectorName, "/events"),
+		Headers:       headers,
+		BatchSize:     cfg.BatchSize,
+		FlushInterval: flushInterval,
+		MaxBufferSize: cfg.MaxBufferSize,
+		Gzip:          cfg.EnableCompression,
+		Insecure:      cfg.Insecure,
+		Client:        transport.Client(),
+		Transport:     transport,
+		OnError:       onError,
+		OnDrop: func(reason string) {
+			if statsHandler != nil {
+				statsHandler.OnDrop(reason)
+			}
+		},
+		Environment:  cfg.Environment,
+		SilentErrors: cfg.SilentErrors,
+		Diagnostics:  diag,
+	})
+	if err != nil {
+		return fmt.Errorf("loza: initialize httpbatch sink: %w", err)
+	}
+	cfg.Sinks = []Sink{batchSink}
+	cfg.Sink = batchSink
+	return nil
 }
 
 func shouldInstallDefaultCollectorSink(cfg Config) bool {
@@ -1334,6 +1387,9 @@ func mergeCodeConfig(base, code Config) Config {
 	}
 	if code.StatsHandler != nil {
 		base.StatsHandler = code.StatsHandler
+	}
+	if code.codeSetSilentErrors || code.SilentErrors {
+		base.SilentErrors = code.SilentErrors
 	}
 	if code.Level != 0 {
 		base.Level = code.Level

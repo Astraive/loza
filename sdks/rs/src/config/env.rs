@@ -29,6 +29,7 @@ pub(crate) fn load_env_config() -> FileConfig {
         insecure: env_bool("LOZA_INSECURE").or(dsn_insecure),
         duplicate_policy: env_string("LOZA_DUPLICATE_POLICY"),
         max_event_bytes: env_usize("LOZA_MAX_EVENT_BYTES"),
+        silent_errors: env_bool("LOZA_SILENT_ERRORS"),
     }
 }
 

@@ -130,6 +130,10 @@ fn health_probe_sends_basic_auth() {
 #[test]
 fn health_probe_uses_env_api_key_and_header() {
     let _guard = env_lock();
+    let prev_primary_key = std::env::var_os("LOZA_API_KEY");
+    let prev_collector_key = std::env::var_os("LOZA_COLLECTOR_API_KEY");
+    let prev_collector_header = std::env::var_os("LOZA_COLLECTOR_API_KEY_HEADER");
+    std::env::remove_var("LOZA_API_KEY");
     std::env::set_var("LOZA_COLLECTOR_API_KEY", "env-health-key");
     std::env::set_var("LOZA_COLLECTOR_API_KEY_HEADER", "X-API-Key");
 
@@ -139,8 +143,18 @@ fn health_probe_uses_env_api_key_and_header() {
         .as_sink_config();
 
     let healthy = loza::health(&sink);
-    std::env::remove_var("LOZA_COLLECTOR_API_KEY");
-    std::env::remove_var("LOZA_COLLECTOR_API_KEY_HEADER");
+    match prev_primary_key {
+        Some(value) => std::env::set_var("LOZA_API_KEY", value),
+        None => std::env::remove_var("LOZA_API_KEY"),
+    }
+    match prev_collector_key {
+        Some(value) => std::env::set_var("LOZA_COLLECTOR_API_KEY", value),
+        None => std::env::remove_var("LOZA_COLLECTOR_API_KEY"),
+    }
+    match prev_collector_header {
+        Some(value) => std::env::set_var("LOZA_COLLECTOR_API_KEY_HEADER", value),
+        None => std::env::remove_var("LOZA_COLLECTOR_API_KEY_HEADER"),
+    }
 
     assert!(
         healthy,

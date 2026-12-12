@@ -759,7 +759,10 @@ type HTTPBatchSinkConfig struct {
 	Transport *HTTPTransport
 	OnError   func(error)
 	// OnDrop is notified once for every event discarded by the overflow policy.
-	OnDrop func(reason string)
+	OnDrop       func(reason string)
+	Environment  string
+	SilentErrors bool
+	Diagnostics  *stderrDiagnostics
 }
 
 type httpBatchSink struct {
@@ -771,6 +774,7 @@ type httpBatchSink struct {
 	timer        *time.Ticker
 	stop         chan struct{}
 	closeOnce    sync.Once
+	diagnostics  *stderrDiagnostics
 }
 
 func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
@@ -809,11 +813,16 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: 5 * time.Second}
 	}
+	diag := cfg.Diagnostics
+	if diag == nil {
+		diag = newStderrDiagnostics(cfg.Environment, cfg.SilentErrors)
+	}
 	s := &httpBatchSink{
-		cfg:   cfg,
-		buf:   make([][]byte, 0, cfg.BatchSize),
-		timer: time.NewTicker(cfg.FlushInterval),
-		stop:  make(chan struct{}),
+		cfg:         cfg,
+		buf:         make([][]byte, 0, cfg.BatchSize),
+		timer:       time.NewTicker(cfg.FlushInterval),
+		stop:        make(chan struct{}),
+		diagnostics: diag,
 	}
 	go s.loop()
 	return s, nil
@@ -1007,8 +1016,12 @@ func (s *httpBatchSink) loop() {
 	for {
 		select {
 		case <-s.timer.C:
-			if err := s.Flush(context.Background()); err != nil && s.cfg.OnError != nil {
-				s.cfg.OnError(err)
+			if err := s.Flush(context.Background()); err != nil {
+				if s.cfg.OnError != nil {
+					s.cfg.OnError(err)
+				} else if s.diagnostics != nil {
+					s.diagnostics.Report(err)
+				}
 			}
 		case <-s.stop:
 			return

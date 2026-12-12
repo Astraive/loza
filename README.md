@@ -264,6 +264,8 @@ The admin token uses `lz_sec_live_kadmin_${COLLECTOR_ADMIN_KEY_SECRET}` and is i
 
 ### 2. Emit an Event from an SDK
 
+All four SDKs automatically pick up `LOZA_API_KEY` exported in step 1 when sending events to the collector. If background delivery fails (for example, on HTTP 401 or a stopped collector) and no custom error handler is registered, each SDK emits a rate-limited diagnostic warning to stderr (set `LOZA_SILENT_ERRORS=true` to silence).
+
 #### Go
 
 ```go
@@ -271,14 +273,22 @@ package main
 
 import (
 	"context"
+	"log"
 
 	"github.com/astraive/loza/sdks/go"
 )
 
 func main() {
-	loza.Configure(loza.Production("checkout").
-		WithCollectorEndpoint("http://127.0.0.1:9308"))
-	defer loza.Shutdown(context.Background())
+	// Picks up LOZA_API_KEY from step 1 automatically.
+	if err := loza.Configure(loza.Production("checkout").
+		WithCollectorEndpoint("http://127.0.0.1:9308")); err != nil {
+		log.Fatal(err)
+	}
+	defer func() {
+		if err := loza.Shutdown(context.Background()); err != nil {
+			log.Printf("loza shutdown: %v", err)
+		}
+	}()
 
 	ctx := loza.StartEvent(context.Background(), loza.Params{
 		Event:  "checkout.request",
@@ -288,7 +298,9 @@ func main() {
 
 	loza.Enrich(ctx, loza.UserID("u-1"))
 	loza.Finish(ctx, "success", loza.Int("status_code", 200))
-	_ = loza.Emit(ctx)
+	if err := loza.Emit(ctx); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -297,12 +309,13 @@ func main() {
 ```python
 import loza
 
+# Picks up LOZA_API_KEY from step 1 automatically.
 loza.configure(
     loza.production("checkout")
     .with_collector_endpoint("http://127.0.0.1:9308")
 )
 
-ctx = loza.start_event(event="checkout.request", kind="http")
+ctx = loza.start_event(loza.Params(event="checkout.request", kind="http"))
 loza.enrich(ctx, loza.UserID("u-1"))
 loza.finish(ctx, "success", loza.Int("status_code", 200))
 loza.emit(ctx)
@@ -313,6 +326,7 @@ loza.shutdown()
 
 ```rust
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Picks up LOZA_API_KEY from step 1 automatically.
     loza::configure(
         loza::Config::production("checkout")
             .with_collector_endpoint("http://127.0.0.1:9308"),
@@ -334,6 +348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```ts
 import { loza, configure, production, string } from '@astraive/loza';
 
+// Picks up LOZA_API_KEY from step 1 automatically.
 configure(
   production('checkout')
     .withCollectorEndpoint('http://127.0.0.1:9308')

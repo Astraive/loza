@@ -20,10 +20,11 @@ import type { ProcessHandle, GroupHandle, TimerHandle } from './timing.ts';
 /** Resolve the effective sink: explicit sink > HTTPBatchSink from collectorUrl > null. */
 function resolveSink(cfg: Config): Sink | null {
   if (cfg.sink) return cfg.sink;
-  if (cfg.collectorUrl) {
+  if (cfg.collectorUrl && cfg.environment.trim().toLowerCase() !== 'test') {
+    const apiKey = cfg.apiKey || (!cfg.username && typeof process !== 'undefined' ? (process.env?.LOZA_API_KEY || '').trim() : '');
     return new HTTPBatchSink({
       endpoint: collectorRouteURL(cfg.collectorUrl, cfg.collectorName, '/events'),
-      apiKey: cfg.apiKey,
+      apiKey,
       username: cfg.username,
       password: cfg.password,
       service: cfg.service,
@@ -37,6 +38,8 @@ function resolveSink(cfg: Config): Sink | null {
       timeout: cfg.timeoutMs,
       enableCompression: cfg.enableCompression,
       statsHandler: cfg.statsHandler as StatsHandler | undefined,
+      environment: cfg.environment,
+      silentErrors: cfg.silentErrors,
     });
   }
   return null;
