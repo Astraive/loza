@@ -21,6 +21,9 @@ func (s *collectorState) HandleSinkTest(w http.ResponseWriter, r *http.Request) 
 func (s *collectorState) HandleSchemaList(w http.ResponseWriter, r *http.Request) {
 	s.handleSchemaList(w, r)
 }
+func (s *collectorState) HandleSchemaFields(w http.ResponseWriter, r *http.Request) {
+	s.handleSchemaFields(w, r)
+}
 func (s *collectorState) HandleSchemaDiff(w http.ResponseWriter, r *http.Request) {
 	s.handleSchemaDiff(w, r)
 }

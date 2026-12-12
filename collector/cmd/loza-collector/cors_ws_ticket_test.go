@@ -28,7 +28,10 @@ func TestCORSMiddlewarePolicy(t *testing.T) {
 	})
 
 	t.Run("production allows listed origin preflight and GET/POST, rejects unlisted", func(t *testing.T) {
-		handler := withCORS(inner, []string{allowedOrigin}, false)
+		handler := withCORS(serverruntime.HTTPConfig{
+			AllowedOrigins:           []string{allowedOrigin},
+			DevAllowLocalhostOrigins: false,
+		}, inner)
 
 		// Allowed OPTIONS preflight
 		req := httptest.NewRequest(http.MethodOptions, "/collectors/orders/status", nil)
@@ -44,7 +47,7 @@ func TestCORSMiddlewarePolicy(t *testing.T) {
 			t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, allowedOrigin)
 		}
 		allowHeaders := rec.Header().Get("Access-Control-Allow-Headers")
-		for _, h := range []string{"Authorization", "X-Loza-Env", "Content-Type", "X-Request-Id"} {
+		for _, h := range []string{"Authorization", "X-Loza-Env", "X-Loza-Service", "Content-Type", "X-Request-Id"} {
 			if !strings.Contains(allowHeaders, h) {
 				t.Fatalf("Access-Control-Allow-Headers = %q, missing %q", allowHeaders, h)
 			}
@@ -62,27 +65,37 @@ func TestCORSMiddlewarePolicy(t *testing.T) {
 			t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, allowedOrigin)
 		}
 
-		// Unlisted origin rejected for both OPTIONS and POST
-		for _, method := range []string{http.MethodOptions, http.MethodPost} {
-			req = httptest.NewRequest(method, "/collectors/orders/lql/query", nil)
-			req.Header.Set("Origin", "https://evil.example.test")
-			rec = httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			if rec.Code != http.StatusForbidden {
-				t.Fatalf("unlisted %s status = %d, want 403", method, rec.Code)
-			}
-			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
-				t.Fatalf("unlisted %s leaked Access-Control-Allow-Origin = %q", method, got)
-			}
+		// Unlisted origin preflight rejected with 403 and no allow-origin
+		req = httptest.NewRequest(http.MethodOptions, "/collectors/orders/lql/query", nil)
+		req.Header.Set("Origin", "https://evil.example.test")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("unlisted OPTIONS status = %d, want 403", rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("unlisted OPTIONS leaked Access-Control-Allow-Origin = %q", got)
+		}
+
+		// Unlisted origin non-preflight omits allow-origin
+		req = httptest.NewRequest(http.MethodPost, "/collectors/orders/lql/query", nil)
+		req.Header.Set("Origin", "https://evil.example.test")
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("unlisted POST leaked Access-Control-Allow-Origin = %q", got)
 		}
 
 		// Localhost rejected when DevAllowLocalhostOrigins is false
-		req = httptest.NewRequest(http.MethodGet, "/health", nil)
+		req = httptest.NewRequest(http.MethodOptions, "/health", nil)
 		req.Header.Set("Origin", "http://localhost:3000")
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("localhost in prod status = %d, want 403", rec.Code)
+			t.Fatalf("localhost preflight in prod status = %d, want 403", rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("localhost in prod leaked Access-Control-Allow-Origin = %q", got)
 		}
 
 		// Non-browser request with no Origin passes through
@@ -95,7 +108,10 @@ func TestCORSMiddlewarePolicy(t *testing.T) {
 	})
 
 	t.Run("development allows localhost origins but still rejects remote unlisted origins", func(t *testing.T) {
-		handler := withCORS(inner, []string{allowedOrigin}, true)
+		handler := withCORS(serverruntime.HTTPConfig{
+			AllowedOrigins:           []string{allowedOrigin},
+			DevAllowLocalhostOrigins: true,
+		}, inner)
 
 		req := httptest.NewRequest(http.MethodOptions, "/ws/ticket", nil)
 		req.Header.Set("Origin", "http://localhost:3000")
@@ -108,12 +124,15 @@ func TestCORSMiddlewarePolicy(t *testing.T) {
 			t.Fatalf("Access-Control-Allow-Origin = %q, want http://localhost:3000", got)
 		}
 
-		req = httptest.NewRequest(http.MethodGet, "/health", nil)
+		req = httptest.NewRequest(http.MethodOptions, "/health", nil)
 		req.Header.Set("Origin", "https://evil.example.test")
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("dev remote unlisted status = %d, want 403", rec.Code)
+			t.Fatalf("dev remote unlisted preflight status = %d, want 403", rec.Code)
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+			t.Fatalf("dev remote unlisted leaked Access-Control-Allow-Origin = %q", got)
 		}
 	})
 }
@@ -126,7 +145,7 @@ func newMultiKeyTestState(t *testing.T) (*collectorState, string) {
 	cfg.authServerSecret = "test-server-secret-value"
 	cfg.authCacheTTL = time.Minute
 	cfg.authNegativeCacheTTL = time.Second
-	cfg.authDefaultCollector = "default"
+	cfg.authDefaultCollector = "orders"
 	cfg.apiKey = "" // AuthValue intentionally empty to verify multi-key WS auth
 	cfg.serverConfig.HTTP.AuthEnabled = true
 	cfg.serverConfig.HTTP.AuthValue = ""
@@ -154,7 +173,7 @@ func newMultiKeyTestState(t *testing.T) (*collectorState, string) {
 func TestWebSocketTicketEndToEndMultiKeyAuth(t *testing.T) {
 	state, apiKey := newMultiKeyTestState(t)
 	mux := buildMux(state)
-	srv := httptest.NewServer(withCORS(mux, state.cfg.serverConfig.HTTP.AllowedOrigins, true))
+	srv := httptest.NewServer(withCORS(state.cfg.serverConfig.HTTP, mux))
 	defer srv.Close()
 
 	issueTicket := func(t *testing.T, path, env string) string {
@@ -289,7 +308,7 @@ func TestCanonicalTailLevelFilterAndWriteTimeoutExemption(t *testing.T) {
 	state.cfg.duckDBRawColumn = "raw"
 
 	mux := buildMux(state)
-	handler := withSecurityHeaders(withCORS(withResponseCompression(mux), state.cfg.serverConfig.HTTP.AllowedOrigins, true))
+	handler := withSecurityHeaders(withCORS(state.cfg.serverConfig.HTTP, withResponseCompression(mux)))
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
