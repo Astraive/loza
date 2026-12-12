@@ -3,6 +3,7 @@ package jsonenc
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func TestWriterBuildsNestedJSONAndReusesBuffer(t *testing.T) {
@@ -126,5 +127,20 @@ func TestAppendNumbersEncodesSpecialFloatsAsNull(t *testing.T) {
 		if got := string(AppendFloat64(nil, value)); got != "null" {
 			t.Fatalf("special float %v = %s, want null", value, got)
 		}
+	}
+}
+
+func TestAppendTimeField(t *testing.T) {
+	ts := time.Date(2026, 6, 15, 12, 34, 56, 123456789, time.UTC)
+
+	w := New(make([]byte, 0, 128))
+	w.BeginObject()
+	w.AppendTimeField("rfc3339", ts, time.RFC3339)
+	w.AppendTimeField("rfc3339_nano", ts, time.RFC3339Nano)
+	w.EndObject()
+
+	want := `{"rfc3339":"2026-06-15T12:34:56Z","rfc3339_nano":"2026-06-15T12:34:56.123456789Z"}`
+	if got := string(w.Bytes()); got != want {
+		t.Fatalf("AppendTimeField = %s, want %s", got, want)
 	}
 }

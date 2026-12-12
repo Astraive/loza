@@ -1,15 +1,20 @@
 package jsonenc
 
+import "time"
+
 // Writer is a low-level append-only JSON byte writer.
 // It tracks object/array nesting to insert commas automatically.
 type Writer struct {
-	buf   []byte
-	first []bool // stack: true = first field in current object/array
+	buf      []byte
+	first    []bool // stack: true = first field in current object/array
+	firstBuf [8]bool
 }
 
 // New returns a Writer that appends to buf.
 func New(buf []byte) *Writer {
-	return &Writer{buf: buf}
+	w := &Writer{buf: buf}
+	w.first = w.firstBuf[:0]
+	return w
 }
 
 // Bytes returns the accumulated buffer.
@@ -86,6 +91,15 @@ func (w *Writer) AppendKey(key string) {
 func (w *Writer) AppendStringField(key, val string) {
 	w.AppendKey(key)
 	w.buf = AppendEscapedString(w.buf, val)
+}
+
+// AppendTimeField writes key:"<formatted time>" using time.Time.AppendFormat
+// directly into the underlying buffer without allocating a string.
+func (w *Writer) AppendTimeField(key string, t time.Time, layout string) {
+	w.AppendKey(key)
+	w.buf = append(w.buf, '"')
+	w.buf = t.AppendFormat(w.buf, layout)
+	w.buf = append(w.buf, '"')
 }
 
 // AppendInt64Field writes key:number (int64).
