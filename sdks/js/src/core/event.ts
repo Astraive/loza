@@ -2,8 +2,24 @@ import { uuidv7 } from './uuidv7.ts';
 import {
   EventClosedError,
   EventAlreadyFinishedError,
+  EventValidationError,
   extractError,
 } from './errors.ts';
+
+/** Canonical event outcomes from spec/schema/event.strict.schema.json. */
+export const CANONICAL_OUTCOMES: ReadonlySet<string> = new Set([
+  'success',
+  'error',
+  'partial',
+  'abandoned',
+  'retried',
+  'cancelled',
+  'timeout',
+  'skipped',
+  'rejected',
+  'quarantined',
+  'unknown',
+]);
 import type { ErrorInfo } from './errors.ts';
 import { LevelInfo, levelName, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
@@ -566,7 +582,14 @@ export class Event {
 
   /** Ensure the event can be mutated. */
   private ensureMutable(): void {
-    if (this._emitted || this._state === EventStateEmitted || this._state === EventStateFailedValidation) {
+    if (
+      this._emitted ||
+      this._state === EventStateFinished ||
+      this._state === EventStateEmitting ||
+      this._state === EventStateEmitted ||
+      this._state === EventStateFailedValidation ||
+      this._state === EventStateDeliveryFailed
+    ) {
       throw new EventClosedError();
     }
   }
@@ -710,13 +733,16 @@ export class Event {
 
   /** Finish the event with an outcome. */
   finish(outcome: string, ...attrs: Attr[]): void {
-    this.ensureMutable();
     if (this._state === EventStateFinished) {
       throw new EventAlreadyFinishedError();
     }
+    this.ensureMutable();
+    if (!CANONICAL_OUTCOMES.has(outcome)) {
+      throw new EventValidationError(`invalid outcome: "${outcome}"`);
+    }
     this.outcome = outcome;
     this.finishedAt = _now();
-    this.durationMs = this.finishedAt - this.startedAt;
+    this.durationMs = Math.max(0, this.finishedAt - this.startedAt);
     this._state = EventStateFinished;
     for (const attr of attrs) {
       this.applyAttr(attr);
@@ -725,30 +751,42 @@ export class Event {
 
   /** Finish the event with an error. */
   finishError(err: unknown, ...attrs: Attr[]): void {
+    if (this._state === EventStateFinished) {
+      throw new EventAlreadyFinishedError();
+    }
+    this.ensureMutable();
     this.error = extractError(err);
     this.finish('error', ...attrs);
   }
 
-  /** Mark the event as emitted. Returns false if already emitted. */
+  /** Mark the event as emitted. Returns false if already emitting or emitted. */
   markEmitted(): boolean {
-    if (this._emitted) return false;
-    this._emitted = true;
+    if (this._state === EventStateEmitting || this._state === EventStateEmitted) return false;
+    if (
+      this._state === EventStateFailedValidation ||
+      this._state === EventStateDeliveryFailed
+    ) {
+      throw new EventClosedError();
+    }
     this._state = EventStateEmitting;
     return true;
   }
 
   /** Mark the event as successfully emitted. */
   markEmittedDone(): void {
+    this._emitted = true;
     this._state = EventStateEmitted;
   }
 
   /** Mark the event as failed validation. */
   markFailedValidation(): void {
+    this._emitted = false;
     this._state = EventStateFailedValidation;
   }
 
   /** Mark the event as delivery failed. */
   markDeliveryFailed(): void {
+    this._emitted = false;
     this._state = EventStateDeliveryFailed;
   }
 

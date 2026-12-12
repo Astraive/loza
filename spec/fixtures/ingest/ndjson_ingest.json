@@ -3,8 +3,8 @@
   "mode": "ndjson",
   "content_type": "application/x-ndjson",
   "body_lines": [
-    "{\"event_id\":\"evt_ndjson_001\",\"timestamp\":\"2026-05-12T00:00:00Z\",\"service\":\"checkout\",\"event\":\"checkout.request\",\"kind\":\"http\",\"schema_version\":\"v1\",\"event_version\":\"v1\"}",
-    "{\"event_id\":\"evt_ndjson_002\",\"timestamp\":\"2026-05-12T00:00:01Z\",\"service\":\"checkout\",\"event\":\"checkout.request\",\"kind\":\"http\",\"schema_version\":\"v1\",\"event_version\":\"v1\"}"
+    "{\"event_id\":\"018f7f3a-bb00-7b00-8000-000000000101\",\"timestamp\":\"2026-05-12T00:00:00Z\",\"service\":\"checkout\",\"event\":\"checkout.request\",\"kind\":\"http\",\"schema_version\":\"v1\",\"event_version\":\"v1\"}",
+    "{\"event_id\":\"018f7f3a-bb00-7b00-8000-000000000102\",\"timestamp\":\"2026-05-12T00:00:01Z\",\"service\":\"checkout\",\"event\":\"checkout.request\",\"kind\":\"http\",\"schema_version\":\"v1\",\"event_version\":\"v1\"}"
   ],
   "expected": {
     "accepted_event_count": 2,

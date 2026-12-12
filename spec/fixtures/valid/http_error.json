@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "event_version": "v1",
   "timestamp": "2026-05-12T00:05:00Z",
-  "event_id": "evt_http_error_001",
+  "event_id": "018f7f3a-bb00-7b00-8000-00000000000a",
   "service": "checkout",
   "event": "checkout.request",
   "kind": "http",

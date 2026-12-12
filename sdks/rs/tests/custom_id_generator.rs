@@ -18,8 +18,14 @@ fn event_context_new_honors_custom_id_generator() {
 
     loza::testkit::reset_for_test();
     let ctx3 = EventContext::new("svc", Params::new("default.id.event"));
-    assert!(
-        ctx3.event_id.starts_with("evt_"),
-        "default event id should still start with 'evt_'"
+    assert_eq!(
+        ctx3.event_id.len(),
+        36,
+        "default event id should be a 36-char RFC 9562 UUIDv7"
     );
+    assert_eq!(ctx3.event_id.as_bytes()[14], b'7');
+    assert!(matches!(
+        ctx3.event_id.as_bytes()[19],
+        b'8' | b'9' | b'a' | b'b'
+    ));
 }

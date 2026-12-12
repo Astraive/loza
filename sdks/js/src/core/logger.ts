@@ -1,9 +1,11 @@
 import {
   Event, EventStateEmitting, EventStateEmitted,
+  EventStateDeliveryFailed, EventStateFailedValidation,
   Float64, Int64,
   String as StringAttr,
 } from './event.ts';
 import type { Attr, Params } from './event.ts';
+import { EventClosedError, LozaError } from './errors.ts';
 import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
 import type { Config, ConfigOptions } from '../config/config.ts';
 import type { Sink } from '../sinks/sink.ts';
@@ -46,6 +48,8 @@ function resolveSink(cfg: Config): Sink | null {
 export class Logger {
   private cfg: Config;
   private _resolvedSink: Sink | null;
+  private _closed = false;
+  private _shutdownPromise: Promise<void> | null = null;
 
   constructor(cfg?: Partial<Config>) {
     this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
@@ -176,7 +180,17 @@ export class Logger {
 
   /** Emit the event — sanitize, encode, apply redactor, deliver to sink. */
   async emit(ctx: Event): Promise<string | null> {
-    if (ctx.emitted) return null; // idempotent
+    if (ctx.state === EventStateEmitting || ctx.state === EventStateEmitted) return null; // idempotent
+    if (
+      ctx.state === EventStateDeliveryFailed ||
+      ctx.state === EventStateFailedValidation
+    ) {
+      throw new EventClosedError();
+    }
+    if (this._closed) {
+      ctx.markDeliveryFailed();
+      throw new LozaError('logger has been shut down');
+    }
 
     if (!ctx.markEmitted()) return null;
 
@@ -331,7 +345,7 @@ export class Logger {
 
   // Lifecycle outcome helpers
   async drop(ctx: Event, reason: string, ...attrs: Attr[]): Promise<string | null> {
-    ctx.finish('dropped', StringAttr('drop_reason', reason), ...attrs);
+    ctx.finish('abandoned', StringAttr('drop_reason', reason), ...attrs);
     return this.emit(ctx);
   }
   async cancel(ctx: Event, reason: string, ...attrs: Attr[]): Promise<string | null> {
@@ -383,9 +397,32 @@ export class Logger {
     return Promise.resolve();
   }
 
-  /** Drain pending work, then close the sink. */
-  async close(): Promise<void> {
-    await this.closeSink(this._resolvedSink);
+  /** Drain pending work, then close the sink. Idempotent; supports optional timeoutMs. */
+  async close(timeoutMs?: number): Promise<void> {
+    this._closed = true;
+    if (!this._shutdownPromise) {
+      this._shutdownPromise = this.closeSink(this._resolvedSink);
+    }
+    if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) {
+      return this._shutdownPromise;
+    }
+    const work = this._shutdownPromise;
+    // Prevent unhandledRejection if timeout expires before work finishes and work later rejects.
+    work.catch(() => {});
+    const waitMs = Math.max(0, timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new LozaError(`shutdown timed out after ${waitMs}ms`));
+          }, waitMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /** @internal Reset this logger and retire the previous sink. */
@@ -415,9 +452,9 @@ export class Logger {
     if (drainFailed) throw primaryError;
   }
 
-  /** Shutdown drains and closes the sink. */
-  shutdown(): Promise<void> {
-    return this.close();
+  /** Shutdown drains and closes the sink. Idempotent; supports optional timeoutMs. */
+  shutdown(timeoutMs?: number): Promise<void> {
+    return this.close(timeoutMs);
   }
 
   /** Drain the sink queue — stop accepting new events and flush pending. */
@@ -457,6 +494,8 @@ export class Logger {
   _reconfigure(cfg: Config): void {
     this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
     this._resolvedSink = resolveSink(this.cfg);
+    this._closed = false;
+    this._shutdownPromise = null;
   }
 }
 

@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "event_version": "v1",
   "timestamp": "2026-05-15T10:00:00Z",
-  "event_id": "evt_base_minimal",
+  "event_id": "018f7f3a-bb00-7b00-8000-00000000000e",
   "service": "sdk-test",
   "event": "test.minimal",
   "kind": "event",

@@ -6,7 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 ## [Unreleased]
 
+### Breaking Changes
+- **Unified SDK Lifecycle Contract (Go, JavaScript/TypeScript, Python, Rust)**:
+  - **Monotonic RFC 9562 UUIDv7 `event_id`s**: Python and Rust SDKs now generate standard 36-character monotonic RFC 9562 UUIDv7 strings for `event_id` instead of `evt_*`-prefixed IDs, matching Go and JavaScript/TypeScript. The `event.schema.json` and `event.strict.schema.json` schemas now enforce the UUIDv7 pattern on `event_id`. Custom test ID generator hooks remain supported.
+  - **Post-`Finish` immutability**: Go, JavaScript/TypeScript, and Rust SDKs now reject mutations (attribute writes, checkpoints, timing handle starts/completions) after `Finish` with a typed closed-event error, matching Python. Double-`Finish` continues to return a typed already-finished error.
+  - **Canonical `outcome` validation**: `Finish` across all four SDKs now validates `outcome` against the 11 canonical values in `event.strict.schema.json` (`success`, `error`, `partial`, `abandoned`, `retried`, `cancelled`, `timeout`, `skipped`, `rejected`, `quarantined`, `unknown`). Internal `Drop`/`drop` helpers now record canonical outcome `abandoned` instead of `dropped`.
+  - **Terminal delivery-failure re-emit in JavaScript/TypeScript**: Failed sink delivery leaves the event in `delivery_failed`, and subsequent `emit()` calls throw `EventClosedError` instead of returning `null`.
+
 ### Fixed
+- **Unified SDK Lifecycle Contract**:
+  - Go and JavaScript/TypeScript SDKs now serialize `duration_ms` whenever an event is finished, including `duration_ms: 0` for sub-millisecond or frozen-clock events.
+  - Rust SDK no longer double-counts `events_emitted_total` on idempotent re-`emit()`.
+  - Rust and JavaScript/TypeScript SDKs now support bounded-timeout and idempotent `shutdown`, and Go, Rust, and JavaScript/TypeScript SDKs reject post-shutdown synchronous and asynchronous emissions.
+  - Added a shared `lifecycle_parity` behavioral conformance group to `spec/conformance/runner.py` covering Go, JavaScript/TypeScript, Python, and Rust.
 - Go SDK: GoldenTest rejects snapshots or golden files containing trailing junk or a second JSON value.
 - Kafka adapter: honor Kafka's retriable flag for delivery callbacks, with a
   code-based fallback; permanent and unclassified errors still fail fast.

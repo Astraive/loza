@@ -99,7 +99,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 	}
 
 	// 11. duration_ms
-	if ev.DurationMS > 0 {
+	if !ev.FinishedAt.IsZero() || ev.Outcome != "" || ev.DurationMS > 0 {
 		w.AppendInt64Field("duration_ms", ev.DurationMS)
 	}
 

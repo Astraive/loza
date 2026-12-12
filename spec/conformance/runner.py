@@ -149,6 +149,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "js",
             "API parity",
         ),
+        Check(
+            "javascript",
+            "lifecycle_parity",
+            ("bun", "test", "tests/lifecycle-parity.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "unified SDK lifecycle contract parity",
+        ),
     ],
     "go": [
         Check(
@@ -252,6 +259,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ),
             WORKSPACE_ROOT / "sdks" / "go",
             "stable-v1 manifest and dependency boundary",
+        ),
+        Check(
+            "go",
+            "lifecycle_parity",
+            ("go", "test", "./tests/conformance", "-run", "TestLifecycleParity"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "unified SDK lifecycle contract parity",
         ),
     ],
     "python": [
@@ -375,6 +389,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT / "sdks" / "py",
             "stable-v1 API parity vs superset manifest",
         ),
+        Check(
+            "python",
+            "lifecycle_parity",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_lifecycle_parity.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "unified SDK lifecycle contract parity",
+        ),
     ],
     "rust": [
         Check(
@@ -486,6 +507,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--test", "parity"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "stable-v1 API parity vs superset manifest",
+        ),
+        Check(
+            "rust",
+            "lifecycle_parity",
+            ("cargo", "test", "-q", "--test", "lifecycle_parity"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "unified SDK lifecycle contract parity",
         ),
     ],
     "lql": [

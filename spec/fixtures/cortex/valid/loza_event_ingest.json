@@ -1,5 +1,5 @@
 {
-  "event_id": "evt_cortex_001",
+  "event_id": "018f7f3a-bb00-7b00-8000-00000000001c",
   "timestamp": "2026-05-18T01:44:00Z",
   "service": "api-server",
   "event": "user.login",
