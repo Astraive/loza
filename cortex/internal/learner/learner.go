@@ -10,6 +10,7 @@ import (
 
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/storage"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
 
@@ -63,26 +64,35 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 		return fmt.Errorf("feedback validation failed: %w", err)
 	}
 
+	if feedback.FeedbackID == "" {
+		feedback.FeedbackID = uuid.NewString()
+	}
+	feedback.OutcomeCategory = models.OutcomeCategory(feedback.OutcomeCode)
 	if feedback.Timestamp.IsZero() {
 		feedback.Timestamp = time.Now()
 	}
 
-	remediation, err := l.remediationStore.Get(ctx, feedback.RemediationID)
-	if err != nil {
-		return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
+	var remediation *models.Remediation
+	if feedback.RemediationID != "" {
+		var err error
+		remediation, err = l.remediationStore.Get(ctx, feedback.RemediationID)
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
+		}
 	}
 
 	var sig *models.IncidentSignature
-	if remediation.SignatureID != "" {
+	if remediation != nil && remediation.SignatureID != "" {
 		// Look up the signature before persisting feedback so transient lookup
 		// failures can be retried without leaving a duplicate feedback record.
 		// Hold the lock through the read-modify-write to avoid lost updates.
 		l.signatureMu.Lock()
 		defer l.signatureMu.Unlock()
 
+		var err error
 		sig, err = l.signatureStore.Get(ctx, remediation.SignatureID)
 		if err != nil {
-			if !isSignatureNotFound(err) {
+			if !isNotFound(err) {
 				return fmt.Errorf("get signature %q: %w", remediation.SignatureID, err)
 			}
 			sig = nil // feedback is persisted; skip a genuinely missing signature
@@ -91,6 +101,10 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 
 	if err := l.feedbackStore.Save(ctx, feedback); err != nil {
 		return fmt.Errorf("failed to save feedback: %w", err)
+	}
+
+	if feedback.RemediationID == "" || remediation == nil {
+		return nil
 	}
 
 	allFeedback, err := l.feedbackStore.GetByRemediation(ctx, feedback.RemediationID)
@@ -247,13 +261,17 @@ func (l *Learner) ReinforcePattern(ctx context.Context, signatureID string, reme
 	return l.signatureStore.Save(ctx, sig)
 }
 
-// isSignatureNotFound reports whether err represents a genuinely missing
-// signature. The concrete stores return sql.ErrNoRows for a missing row while
-// other implementations use the storage.ErrNotFound sentinel; wrapped forms of
+// isNotFound reports whether err represents a genuinely missing record.
+// The concrete stores return sql.ErrNoRows for a missing row while other
+// implementations use the storage.ErrNotFound sentinel; wrapped forms of
 // either are also treated as not found so transient failures are never
-// mistaken for an absent signature.
-func isSignatureNotFound(err error) bool {
+// mistaken for an absent record.
+func isNotFound(err error) bool {
 	return errors.Is(err, storage.ErrNotFound) || errors.Is(err, sql.ErrNoRows)
+}
+
+func isSignatureNotFound(err error) bool {
+	return isNotFound(err)
 }
 
 func average(v []float64) float64 {
