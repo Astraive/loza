@@ -179,6 +179,9 @@
     "span_id": {
       "type": "string"
     },
+    "parent_span_id": {
+      "type": "string"
+    },
     "incident_id": {
       "type": "string"
     },
