@@ -24,6 +24,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      attestations: write
     defaults:
       run:
         working-directory: sdks/rs
@@ -41,9 +42,26 @@ jobs:
         working-directory: .
       - run: cargo test --all-features
       - run: cargo package
+      - name: Generate crate checksum
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          (cd target/package && sha256sum "loza-${RELEASE_VERSION}.crate" > "loza-${RELEASE_VERSION}.crate.sha256" && sha256sum -c "loza-${RELEASE_VERSION}.crate.sha256")
+      - name: Upload crate checksum artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: loza-rs-${{ inputs.version }}-checksum
+          path: sdks/rs/target/package/loza-${{ inputs.version }}.crate.sha256
+          if-no-files-found: error
       - name: Check component tag is available
         run: python scripts/release/tag-component.py sdk-rs --dry-run
         working-directory: .
+
+      - name: Attest crate archive
+        if: inputs.dry_run != true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sdks/rs/target/package/loza-${{ inputs.version }}.crate
 
       - name: Authenticate with crates.io
         if: inputs.dry_run != true
