@@ -163,7 +163,15 @@ class Logger:
             import socket
 
             params.host = socket.gethostname()
-        ctx = EventContext(service=params.service or self._config.service, params=params)
+        ctx = EventContext(
+            service=params.service or self._config.service,
+            params=params,
+            trace_id=params.trace_id,
+            span_id=params.span_id,
+            parent_id=params.parent_id,
+            tracestate=params.tracestate,
+            trace_flags=params.trace_flags,
+        )
         ctx._max_checkpoints = self._config.max_checkpoints
         for attr in params.custom:
             self._apply_attr(ctx, attr)

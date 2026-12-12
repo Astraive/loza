@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"reflect"
 	"sync"
 
@@ -40,10 +41,21 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 	var endpointRoutes endpointRouteCache
 
 	return func(c *fiberpkg.Ctx) (err error) {
-		ctx := loza.StartEvent(c.UserContext(), loza.Params{
-			Event:  eventName,
-			Method: c.Method(),
-			Path:   c.Path(),
+		hdr := make(http.Header, 4)
+		for _, name := range []string{"Traceparent", "Tracestate", "X-Trace-Id", "X-Request-Id"} {
+			for _, v := range c.Request().Header.PeekAll(name) {
+				hdr.Add(name, string(v))
+			}
+		}
+		baseCtx, extracted := loza.ExtractHTTPContext(c.UserContext(), hdr)
+		ctx := loza.StartEvent(baseCtx, loza.Params{
+			Event:     eventName,
+			Method:    c.Method(),
+			Path:      c.Path(),
+			RequestID: extracted.RequestID,
+			TraceID:   extracted.TraceID,
+			SpanID:    extracted.SpanID,
+			ParentID:  extracted.ParentID,
 		})
 		c.SetUserContext(ctx)
 

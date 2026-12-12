@@ -30,11 +30,16 @@ func MiddlewareWithConfig(cfg Config) ginpkg.HandlerFunc {
 	}
 
 	return func(c *ginpkg.Context) {
-		ctx := loza.StartEvent(c.Request.Context(), loza.Params{
-			Event:  eventName,
-			Method: c.Request.Method,
-			Path:   c.Request.URL.Path,
-			Route:  c.FullPath(),
+		baseCtx, extracted := loza.ExtractHTTPContext(c.Request.Context(), c.Request.Header)
+		ctx := loza.StartEvent(baseCtx, loza.Params{
+			Event:     eventName,
+			Method:    c.Request.Method,
+			Path:      c.Request.URL.Path,
+			Route:     c.FullPath(),
+			RequestID: extracted.RequestID,
+			TraceID:   extracted.TraceID,
+			SpanID:    extracted.SpanID,
+			ParentID:  extracted.ParentID,
 		})
 		c.Request = c.Request.WithContext(ctx)
 

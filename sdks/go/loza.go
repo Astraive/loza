@@ -294,43 +294,28 @@ func StartHTTPEvent(ctx context.Context, params Params) context.Context {
 func StartHTTPEventFromRequest(r *http.Request, params Params) context.Context {
 	ctx := context.Background()
 	if r != nil {
-		ctx = r.Context()
 		if params.Method == "" {
 			params.Method = r.Method
 		}
 		if params.Path == "" && r.URL != nil {
 			params.Path = r.URL.Path
 		}
-		// Prefer explicit headers, fall back to extraction that supports traceparent/OTel
+		var extracted ExtractedHTTPContext
+		ctx, extracted = core.ExtractHTTPContextFromRequest(r)
+		if params.RequestID == "" {
+			params.RequestID = extracted.RequestID
+		}
 		if params.RequestID == "" {
 			params.RequestID = RequestIDFromHTTP(r)
 		}
-		// Use ExtractHTTPHeaders to honor traceparent / Otel propagation
-		headerAttrs := core.ExtractHTTPHeaders(r)
-		for _, a := range headerAttrs {
-			switch a.Key {
-			case "request_id":
-				if params.RequestID == "" {
-					if v, ok := a.Value.(string); ok {
-						params.RequestID = v
-					}
-				}
-			case "trace_id":
-				if params.TraceID == "" {
-					if v, ok := a.Value.(string); ok {
-						params.TraceID = v
-					}
-				}
-			case "span_id":
-				if params.SpanID == "" {
-					if v, ok := a.Value.(string); ok {
-						params.SpanID = v
-					}
-				}
-			default:
-				// attach any additional header-derived attrs to Custom
-				params.Custom = append(params.Custom, a)
-			}
+		if params.TraceID == "" {
+			params.TraceID = extracted.TraceID
+		}
+		if params.SpanID == "" {
+			params.SpanID = extracted.SpanID
+		}
+		if params.ParentID == "" {
+			params.ParentID = extracted.ParentID
 		}
 	}
 	return StartHTTPEvent(ctx, params)
@@ -736,6 +721,22 @@ func InjectHTTPHeaders(req *http.Request) {
 // InjectHTTPHeaderCarrier injects LOZA + trace headers into a header map.
 func InjectHTTPHeaderCarrier(ctx context.Context, header http.Header) http.Header {
 	return core.InjectHTTPHeaderCarrier(ctx, header)
+}
+
+// ExtractedHTTPContext holds inbound HTTP correlation and W3C Trace Context fields.
+type ExtractedHTTPContext = core.ExtractedHTTPContext
+
+// ExtractHTTPContext parses W3C traceparent/tracestate headers and stores the active
+// OpenTelemetry SpanContext on ctx for outbound propagation, with X-Trace-ID and
+// X-Request-ID fallback.
+func ExtractHTTPContext(ctx context.Context, header http.Header) (context.Context, ExtractedHTTPContext) {
+	return core.ExtractHTTPContext(ctx, header)
+}
+
+// ExtractHTTPContextFromRequest extracts W3C traceparent/tracestate headers from r
+// and returns the enriched context and extracted fields.
+func ExtractHTTPContextFromRequest(r *http.Request) (context.Context, ExtractedHTTPContext) {
+	return core.ExtractHTTPContextFromRequest(r)
 }
 
 // ExtractHTTPHeaders extracts common LOZA tracing/request attrs from inbound headers.

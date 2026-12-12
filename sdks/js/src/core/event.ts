@@ -406,6 +406,8 @@ export interface Params {
   spanId?: string;
   incidentId?: string;
   parentId?: string;
+  traceFlags?: string;
+  traceState?: string;
   outcome?: string;
   custom?: Attr[];
 }
@@ -473,6 +475,8 @@ export class Event {
   spanId: string;
   incidentId = '';
   parentId = '';
+  traceFlags = '';
+  traceState = '';
 
   timestamp: string;
   service: string;
@@ -520,6 +524,8 @@ export class Event {
     this.spanId = params.spanId || '';
     this.incidentId = params.incidentId || '';
     this.parentId = params.parentId || '';
+    this.traceFlags = params.traceFlags || '';
+    this.traceState = params.traceState || '';
 
     this.startedAt = _now();
     this.timestamp = new Date(this.startedAt).toISOString();
