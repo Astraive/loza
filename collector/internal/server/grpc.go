@@ -35,6 +35,8 @@ type GRPCServer struct {
 	authEnabled       bool
 	allowLocalDevKeys bool
 	trustedProxies    []*net.IPNet
+	defaultCollector  string
+	collectors        []string
 	keyStore          auth.KeyStore
 	keyCache          *auth.MemoryKeyCache
 	serverSecret      []byte
@@ -78,6 +80,20 @@ func (s *GRPCServer) WithAllowLocalDevKeys(v bool) *GRPCServer {
 // WithTrustedProxies sets the trusted proxy CIDRs for IP-based ABAC checks.
 func (s *GRPCServer) WithTrustedProxies(proxies []*net.IPNet) *GRPCServer {
 	s.trustedProxies = proxies
+	return s
+}
+
+// WithDefaultCollector configures the fallback collector used when incoming
+// gRPC requests omit x-loza-collector metadata.
+func (s *GRPCServer) WithDefaultCollector(collector string) *GRPCServer {
+	s.defaultCollector = collector
+	return s
+}
+
+// WithCollectors configures the valid collector names for collector-scoped
+// gRPC authorization.
+func (s *GRPCServer) WithCollectors(collectors []string) *GRPCServer {
+	s.collectors = append([]string(nil), collectors...)
 	return s
 }
 
@@ -125,6 +141,12 @@ func (s *GRPCServer) Start(ctx context.Context) error {
 		grpcOpts := []auth.GRPCAuthOption{auth.GRPCWithAllowLocalDevKeys(s.allowLocalDevKeys)}
 		if len(s.trustedProxies) > 0 {
 			grpcOpts = append(grpcOpts, auth.GRPCWithTrustedProxies(s.trustedProxies))
+		}
+		if s.defaultCollector != "" {
+			grpcOpts = append(grpcOpts, auth.GRPCWithDefaultCollector(s.defaultCollector))
+		}
+		if len(s.collectors) > 0 {
+			grpcOpts = append(grpcOpts, auth.GRPCWithCollectors(s.collectors))
 		}
 		opts = append(opts,
 			grpc.ChainUnaryInterceptor(auth.UnaryAuthInterceptor(s.keyStore, s.keyCache, s.serverSecret, grpcOpts...)),

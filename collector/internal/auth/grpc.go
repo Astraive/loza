@@ -20,6 +20,8 @@ type GRPCAuthOption func(*grpcAuthConfig)
 type grpcAuthConfig struct {
 	allowLocalDevKeys bool
 	trustedProxies    []*net.IPNet
+	defaultCollector  string
+	validCollectors   map[string]struct{}
 }
 
 // GRPCWithAllowLocalDevKeys controls whether lz_local_dev_* keys are accepted.
@@ -32,8 +34,56 @@ func GRPCWithTrustedProxies(proxies []*net.IPNet) GRPCAuthOption {
 	return func(c *grpcAuthConfig) { c.trustedProxies = proxies }
 }
 
+// GRPCWithDefaultCollector configures the fallback collector used when the
+// incoming x-loza-collector metadata is not set.
+func GRPCWithDefaultCollector(collector string) GRPCAuthOption {
+	trimmed := strings.TrimSpace(collector)
+	return func(c *grpcAuthConfig) { c.defaultCollector = trimmed }
+}
+
+// GRPCWithCollectors configures the set of valid collector names for
+// collector-scoped gRPC authorization.
+func GRPCWithCollectors(collectors []string) GRPCAuthOption {
+	return func(c *grpcAuthConfig) {
+		if len(collectors) == 0 {
+			c.validCollectors = nil
+			return
+		}
+		valid := make(map[string]struct{}, len(collectors))
+		for _, collector := range collectors {
+			trimmed := strings.TrimSpace(collector)
+			if trimmed != "" {
+				valid[trimmed] = struct{}{}
+			}
+		}
+		if len(valid) > 0 {
+			c.validCollectors = valid
+		}
+	}
+}
+
+type grpcMethodPolicy struct {
+	allowAuthenticatedOnly bool
+	requiredPermissions    []Permission
+}
+
+// grpcMethodPolicies maps every supported collector gRPC full method name to
+// its authorization policy. Any method absent from this map is denied by default.
+var grpcMethodPolicies = map[string]grpcMethodPolicy{
+	"/loza.core.CollectorService/Health": {allowAuthenticatedOnly: true},
+	"/loza.core.CollectorService/Ready":  {allowAuthenticatedOnly: true},
+	"/loza.core.CollectorIngest/Ping":    {allowAuthenticatedOnly: true},
+
+	"/loza.core.LogIngest/Push":                                 {requiredPermissions: []Permission{PermEventsWrite, PermLogsWrite}},
+	"/loza.core.LozaIngest/Ingest":                              {requiredPermissions: []Permission{PermEventsWrite}},
+	"/loza.core.LozaIngest/IngestStream":                        {requiredPermissions: []Permission{PermEventsWrite}},
+	"/loza.core.CollectorIngest/Ingest":                         {requiredPermissions: []Permission{PermEventsWrite}},
+	"/loza.core.CollectorIngest/IngestStream":                   {requiredPermissions: []Permission{PermEventsWrite}},
+	"/opentelemetry.proto.collector.logs.v1.LogsService/Export": {requiredPermissions: []Permission{PermLogsWrite, PermEventsWrite}},
+}
+
 // UnaryAuthInterceptor returns a gRPC unary server interceptor that validates
-// API keys from the "authorization" metadata.
+// API keys from the "authorization" metadata and enforces RBAC and collector grants.
 func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []byte, opts ...GRPCAuthOption) grpc.UnaryServerInterceptor {
 	var ac grpcAuthConfig
 	for _, o := range opts {
@@ -47,13 +97,21 @@ func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []
 			return nil, err
 		}
 
+		fullMethod := ""
+		if info != nil {
+			fullMethod = info.FullMethod
+		}
+		if err := grpcAuthorize(ctx, authCtx, fullMethod, &ac); err != nil {
+			return nil, err
+		}
+
 		ctx = WithAuthContext(ctx, authCtx)
 		return handler(ctx, req)
 	}
 }
 
 // StreamAuthInterceptor returns a gRPC stream server interceptor that validates
-// API keys from the "authorization" metadata.
+// API keys from the "authorization" metadata and enforces RBAC and collector grants.
 func StreamAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []byte, opts ...GRPCAuthOption) grpc.StreamServerInterceptor {
 	var ac grpcAuthConfig
 	for _, o := range opts {
@@ -67,9 +125,70 @@ func StreamAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret [
 			return err
 		}
 
+		fullMethod := ""
+		if info != nil {
+			fullMethod = info.FullMethod
+		}
+		if err := grpcAuthorize(ss.Context(), authCtx, fullMethod, &ac); err != nil {
+			return err
+		}
+
 		wrapped := &authStream{ServerStream: ss, ctx: WithAuthContext(ss.Context(), authCtx)}
 		return handler(srv, wrapped)
 	}
+}
+
+func grpcAuthorize(ctx context.Context, authCtx *AuthContext, fullMethod string, cfg *grpcAuthConfig) error {
+	if authCtx == nil {
+		return status.Error(codes.PermissionDenied, "insufficient permissions")
+	}
+
+	policy, ok := grpcMethodPolicies[fullMethod]
+	if !ok {
+		return status.Error(codes.PermissionDenied, "method not permitted")
+	}
+	if policy.allowAuthenticatedOnly {
+		return nil
+	}
+
+	md, _ := metadata.FromIncomingContext(ctx)
+	explicitCollector := strings.TrimSpace(getMetadataValue(md, "x-loza-collector"))
+	env := strings.TrimSpace(getMetadataValue(md, "x-loza-env"))
+
+	collector := explicitCollector
+	if collector == "" && cfg != nil {
+		collector = cfg.defaultCollector
+	}
+
+	hasValidCollectors := cfg != nil && len(cfg.validCollectors) > 0
+	if len(authCtx.CollectorGrants) > 0 || hasValidCollectors || explicitCollector != "" {
+		if collector == "" {
+			return status.Error(codes.PermissionDenied, "collector not permitted")
+		}
+		if hasValidCollectors {
+			if _, valid := cfg.validCollectors[collector]; !valid {
+				return status.Error(codes.PermissionDenied, "collector not permitted")
+			}
+		}
+		if !authorizesCollectorAny(authCtx, collector, env, policy.requiredPermissions) {
+			return status.Error(codes.PermissionDenied, "insufficient permissions for collector")
+		}
+		return nil
+	}
+
+	if !authCtx.HasAnyPermission(policy.requiredPermissions...) {
+		return status.Error(codes.PermissionDenied, "insufficient permissions")
+	}
+	return nil
+}
+
+func authorizesCollectorAny(ac *AuthContext, collector, environment string, perms []Permission) bool {
+	for _, perm := range perms {
+		if ac.AuthorizesCollector(collector, environment, perm) {
+			return true
+		}
+	}
+	return false
 }
 
 func grpcAuthenticate(ctx context.Context, store KeyStore, cache *MemoryKeyCache, serverSecret []byte, rateLimiter *KeyRateLimiter, allowLocalDevKeys bool, trustedProxies []*net.IPNet) (*AuthContext, error) {
