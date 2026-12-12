@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,6 +45,26 @@ func loadFileConfig(fc *fileConfig, path string, cfgFileExplicit bool) error {
 	return collectorconfig.LoadFile(fc, path)
 }
 
+func ensureStorageEncryptionKey(fc *fileConfig) error {
+	if strings.TrimSpace(fc.Storage.EncryptionKey) != "" || !fc.Storage.AllowEphemeralKey {
+		return nil
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Errorf("generate ephemeral storage encryption key: %w", err)
+	}
+	fc.Storage.EncryptionKey = hex.EncodeToString(raw[:])
+	envName := strings.TrimSpace(fc.Storage.EncryptionKeyEnv)
+	if envName == "" {
+		envName = "LOZA_STORAGE_ENCRYPTION_KEY"
+	}
+	logJSON("warn", "storage_ephemeral_encryption_key", map[string]any{
+		"env_var": envName,
+		"warning": fmt.Sprintf("WARNING: %s is unset; generated an ephemeral local-development storage encryption key. This key is for local development only and will not persist across restarts.", envName),
+	})
+	return nil
+}
+
 func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfgFile := fs.String("c", "loza.yaml", "path to config file")
@@ -71,6 +93,9 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 		return collectorConfig{}, err
 	}
 	if err := applyEnvOverrides(&fc); err != nil {
+		return collectorConfig{}, err
+	}
+	if err := ensureStorageEncryptionKey(&fc); err != nil {
 		return collectorConfig{}, err
 	}
 	if err := loadSchemaRegistryFile(&fc); err != nil {
@@ -1098,8 +1123,12 @@ func validateFileConfig(fc fileConfig) error {
 			return errors.New("auth enabled but no configured grant, key, token, or valid legacy API key")
 		}
 	}
-	if strings.TrimSpace(fc.Storage.EncryptionKey) == "" {
-		return errors.New("storage.encryption_key_env must resolve to a non-empty key")
+	if strings.TrimSpace(fc.Storage.EncryptionKey) == "" && !fc.Storage.AllowEphemeralKey {
+		envName := strings.TrimSpace(fc.Storage.EncryptionKeyEnv)
+		if envName == "" {
+			envName = "LOZA_STORAGE_ENCRYPTION_KEY"
+		}
+		return fmt.Errorf("storage encryption key is required: environment variable %s is unset or empty; set %s=<key> (for local development only, set storage.allow_ephemeral_key: true)", envName, envName)
 	}
 	if fc.RateLimit.Enabled {
 		if fc.RateLimit.RPS <= 0 {
