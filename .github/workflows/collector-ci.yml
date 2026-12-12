@@ -126,7 +126,11 @@ jobs:
         working-directory: .
         run: make proto
 
-      - name: Run unit tests
+      - name: Run collector unit tests
+        run: go test ./...
+
+      - name: Run cortex unit tests
+        working-directory: cortex
         run: go test ./...
   integration:
     runs-on: ubuntu-latest
