@@ -29,7 +29,10 @@ func TestApplyWorkerEnvOverridesEventBusKafkaCanonicalWins(t *testing.T) {
 	t.Setenv("LOZA_KAFKA_TOPIC", "alias-topic")
 	t.Setenv("LOZA_KAFKA_GROUP", "alias-group")
 
-	fc := collectorconfig.Default()
+	fc, err := collectorconfig.LoadDefaults()
+	if err != nil {
+		t.Fatalf("load defaults: %v", err)
+	}
 	if err := applyWorkerEnvOverrides(&fc); err != nil {
 		t.Fatalf("apply overrides: %v", err)
 	}
@@ -50,7 +53,10 @@ func TestApplyWorkerEnvOverridesEventBusKafkaCanonicalOnly(t *testing.T) {
 	t.Setenv("LOZA_EVENTBUS_KAFKA_TOPIC", "canonical-topic")
 	t.Setenv("LOZA_EVENTBUS_KAFKA_GROUP", "canonical-group")
 
-	fc := collectorconfig.Default()
+	fc, err := collectorconfig.LoadDefaults()
+	if err != nil {
+		t.Fatalf("load defaults: %v", err)
+	}
 	if err := applyWorkerEnvOverrides(&fc); err != nil {
 		t.Fatalf("apply overrides: %v", err)
 	}
@@ -71,7 +77,10 @@ func TestApplyWorkerEnvOverridesEventBusKafkaDeprecatedAlias(t *testing.T) {
 	t.Setenv("LOZA_KAFKA_TOPIC", "alias-topic")
 	t.Setenv("LOZA_KAFKA_GROUP", "alias-group")
 
-	fc := collectorconfig.Default()
+	fc, err := collectorconfig.LoadDefaults()
+	if err != nil {
+		t.Fatalf("load defaults: %v", err)
+	}
 	if err := applyWorkerEnvOverrides(&fc); err != nil {
 		t.Fatalf("apply overrides: %v", err)
 	}
