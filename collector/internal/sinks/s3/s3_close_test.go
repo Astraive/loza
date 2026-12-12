@@ -1,9 +1,11 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -154,7 +156,7 @@ func TestCloseReportsFailedFinalFlush(t *testing.T) {
 	if err := s.Close(context.Background()); err == nil {
 		t.Fatal("expected Close to report the failed final flush of the restored record")
 	}
-	if n := s.count; n == 0 {
+	if n := s.bufferedCount(); n == 0 {
 		t.Fatal("expected the failed record to remain buffered for a future retry")
 	}
 }
@@ -253,15 +255,17 @@ func TestCloseReturnsFlushErrorOnEveryCall(t *testing.T) {
 		HTTPClient:  failingHTTPClient{},
 		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
 	})
-	s := &sink{
-		cfg: Config{
-			Client:      client,
-			Bucket:      "bucket",
-			ObjectKeyFn: func() string { return "events.ndjson" },
-		},
-		batchSize: 10,
-		stop:      make(chan struct{}),
+	got, err := New(Config{
+		Client:        client,
+		Bucket:        "bucket",
+		ObjectKeyFn:   func() string { return "events.ndjson" },
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
 	}
+	s := got.(*sink)
 
 	if err := s.WriteEvent(context.Background(), []byte(`{"id":"e1"}`), nil); err != nil {
 		t.Fatalf("write event failed: %v", err)
@@ -276,13 +280,114 @@ func TestCloseReturnsFlushErrorOnEveryCall(t *testing.T) {
 }
 
 func TestCloseReturnsNilWhenFlushSucceeds(t *testing.T) {
-	s := &sink{
-		batchSize: 10,
-		stop:      make(chan struct{}),
+	got, err := New(Config{
+		Client:        &awss3.Client{},
+		Bucket:        "bucket",
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
 	}
+	s := got.(*sink)
 	for i := 1; i <= 2; i++ {
 		if err := s.Close(context.Background()); err != nil {
 			t.Fatalf("Close call %d returned %v; want nil", i, err)
 		}
 	}
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestPeriodicFlushErrorReportedToHandler(t *testing.T) {
+	client := awss3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("id", "secret", ""),
+		HTTPClient:  failingHTTPClient{},
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+	})
+	errCh := make(chan error, 1)
+	got, err := New(Config{
+		Client:        client,
+		Bucket:        "bucket",
+		ObjectKeyFn:   func() string { return "events.ndjson" },
+		BatchSize:     100,
+		FlushInterval: 10 * time.Millisecond,
+		ErrorHandler: func(flushErr error) {
+			select {
+			case errCh <- flushErr:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	t.Cleanup(func() { _ = got.Close(context.Background()) })
+
+	if err := got.WriteEvent(context.Background(), []byte(`{"id":"e1"}`), nil); err != nil {
+		t.Fatalf("write event: %v", err)
+	}
+
+	select {
+	case flushErr := <-errCh:
+		if !errors.Is(flushErr, errSimulatedPut) {
+			t.Fatalf("unexpected periodic flush error: %v", flushErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("periodic flush error was not surfaced to ErrorHandler")
+	}
+}
+
+func TestPeriodicFlushErrorLoggedWhenNoHandler(t *testing.T) {
+	buf := &syncLogBuffer{}
+	previous := log.Writer()
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	client := awss3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("id", "secret", ""),
+		HTTPClient:  failingHTTPClient{},
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+	})
+	got, err := New(Config{
+		Client:        client,
+		Bucket:        "bucket",
+		ObjectKeyFn:   func() string { return "events.ndjson" },
+		BatchSize:     100,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	t.Cleanup(func() { _ = got.Close(context.Background()) })
+
+	if err := got.WriteEvent(context.Background(), []byte(`{"id":"e1"}`), nil); err != nil {
+		t.Fatalf("write event: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(buf.String(), "s3: background flush error") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("periodic flush error was not logged, got %q", buf.String())
 }

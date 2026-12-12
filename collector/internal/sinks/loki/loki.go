@@ -10,12 +10,12 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/sinks/internal/bufferedsink"
 )
 
 // Config controls Loki sink behavior.
@@ -34,27 +34,16 @@ type Config struct {
 
 	// OnFlushError, when set, is invoked with any error returned by a
 	// background periodic flush. It is never called for errors returned to
-	// callers from WriteEvent, Flush, or Close. Use it to surface repeated
-	// push failures to monitoring instead of letting them be silently lost.
+	// callers from WriteEvent, Flush, or Close. It is invoked from the sink's
+	// background goroutine, so it should return promptly and must not call
+	// back into the sink. Use it to surface repeated push failures to
+	// monitoring instead of letting them be silently lost.
 	OnFlushError func(error)
 }
 
 type sink struct {
-	cfg Config
-
-	mu        sync.Mutex
-	batch     []lokiEntry
-	closed    bool
-	stop      chan struct{}
-	closeOnce sync.Once
-	closeErr  error
-	wg        sync.WaitGroup
-
-	// inflight tracks WriteEvent calls that have pulled a batch off s.batch
-	// and are about to push it. Close waits on inflight before its final
-	// Flush so that a failed push's restore() is included in that Flush
-	// instead of being stranded after it.
-	inflight sync.WaitGroup
+	cfg   Config
+	coord *bufferedsink.Coordinator[lokiEntry]
 }
 
 type lokiEntry struct {
@@ -108,12 +97,21 @@ func New(cfg Config) (collectorevent.Sink, error) {
 	cfg.Headers = copyStringMap(cfg.Headers)
 
 	s := &sink{
-		cfg:   cfg,
-		batch: make([]lokiEntry, 0, cfg.BatchSize),
-		stop:  make(chan struct{}),
+		cfg: cfg,
 	}
-	s.wg.Add(1)
-	go s.flushLoop()
+	coord, err := bufferedsink.New(bufferedsink.Config[lokiEntry]{
+		Name:          "loki",
+		BatchSize:     cfg.BatchSize,
+		FlushInterval: cfg.FlushInterval,
+		FlushTimeout:  3*cfg.Timeout + time.Second,
+		CloseMode:     bufferedsink.CloseModeOnceDrop,
+		Upload:        s.pushBatch,
+		OnFlushError:  s.reportFlushError,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.coord = coord
 	return s, nil
 }
 
@@ -134,99 +132,12 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, ev *collectoreven
 		Line:      line,
 	}
 
-	batch, err := s.appendEntry(entry)
-	if err != nil {
-		return err
-	}
-	if len(batch) == 0 {
-		return nil
-	}
-	// appendEntry registered this push while holding s.mu, after confirming
-	// the sink was not closed. Pair that registration here so Close can wait
-	// for the push (and any restore) to finish before its final Flush.
-	defer s.inflight.Done()
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := s.pushBatch(ctx, batch); err != nil {
-		s.restore(batch)
-		return err
-	}
-	return nil
+	return s.coord.Add(ctx, entry)
 }
 
-func (s *sink) Flush(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	batch := s.drain()
-	if len(batch) == 0 {
-		return nil
-	}
-	if err := s.pushBatch(ctx, batch); err != nil {
-		s.restore(batch)
-		return err
-	}
-	return nil
-}
+func (s *sink) Flush(ctx context.Context) error { return s.coord.Flush(ctx) }
 
-func (s *sink) Close(ctx context.Context) error {
-	s.closeOnce.Do(func() {
-		// Set closed under the same lock that hands out batches for a push.
-		// After this point appendEntry cannot register new in-flight pushes,
-		// so waiting on inflight below cannot race with a new Add.
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		close(s.stop)
-		// Drain the periodic loop and every push that was already in flight.
-		// A failed in-flight push restores its batch, so finalFlush sees the
-		// complete set of entries that still need delivery.
-		s.wg.Wait()
-		s.inflight.Wait()
-		// Store the flush result on the sink so it is published to every
-		// Close caller. sync.Once.Do guarantees all callers return only after
-		// the winning call finishes, so this write is visible to all of them.
-		s.closeErr = s.finalFlush(ctx)
-	})
-	return s.closeErr
-}
-
-// finalFlush performs the one and only flush of a closing sink. It must not
-// use Flush: Flush restores a failed batch into s.batch, but after Close the
-// flush loop is stopped and appendEntry rejects writes, so restored entries
-// would be stranded forever. Instead, a failed final push is reported as an
-// explicit drop of the buffered entries.
-func (s *sink) finalFlush(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	batch := s.drain()
-	if len(batch) == 0 {
-		return nil
-	}
-	if err := s.pushBatch(ctx, batch); err != nil {
-		return fmt.Errorf("loki: close: dropping %d buffered entries after final flush failed: %w", len(batch), err)
-	}
-	return nil
-}
-
-func (s *sink) flushLoop() {
-	defer s.wg.Done()
-	t := time.NewTicker(s.cfg.FlushInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-t.C:
-			if err := s.Flush(context.Background()); err != nil {
-				s.reportFlushError(err)
-			}
-		case <-s.stop:
-			return
-		}
-	}
-}
+func (s *sink) Close(ctx context.Context) error { return s.coord.Close(ctx) }
 
 // reportFlushError makes a failed periodic flush observable: it always logs
 // the error and, when configured, forwards it to the OnFlushError callback so
@@ -241,51 +152,6 @@ func (s *sink) reportFlushError(err error) {
 	}
 }
 
-func (s *sink) appendEntry(entry lokiEntry) ([]lokiEntry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, fmt.Errorf("loki: sink closed")
-	}
-	s.batch = append(s.batch, entry)
-	if len(s.batch) < s.cfg.BatchSize {
-		return nil, nil
-	}
-	// Register the in-flight push while still holding s.mu and after the
-	// closed check. Close sets closed under the same lock before it waits,
-	// so no Add can race with (or follow) that Wait.
-	s.inflight.Add(1)
-	batch := make([]lokiEntry, len(s.batch))
-	copy(batch, s.batch)
-	s.batch = s.batch[:0]
-	return batch, nil
-}
-
-func (s *sink) drain() []lokiEntry {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.batch) == 0 {
-		return nil
-	}
-	batch := make([]lokiEntry, len(s.batch))
-	copy(batch, s.batch)
-	s.batch = s.batch[:0]
-	return batch
-}
-
-func (s *sink) restore(batch []lokiEntry) {
-	if len(batch) == 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.batch) > 0 {
-		s.batch = append(append(make([]lokiEntry, 0, len(batch)+len(s.batch)), batch...), s.batch...)
-	} else {
-		s.batch = append(make([]lokiEntry, 0, len(batch)), batch...)
-	}
-}
-
 func (s *sink) pushBatch(ctx context.Context, batch []lokiEntry) error {
 	if len(batch) == 0 {
 		return nil
@@ -294,7 +160,13 @@ func (s *sink) pushBatch(ctx context.Context, batch []lokiEntry) error {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+			timer := time.NewTimer(time.Duration(attempt) * 100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 
 		err := s.doPushBatch(ctx, batch)
