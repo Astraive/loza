@@ -153,9 +153,7 @@ func BenchmarkProcessorDeduplication(b *testing.B) {
 			idx := i % poolSize
 			if idx == 0 && i > 0 {
 				b.StopTimer()
-				p.dedupeMu.Lock()
-				clear(p.dedupeSeenAt)
-				p.dedupeMu.Unlock()
+				p.dedupeCache = NewDedupeCache(maxDedupeEntries)
 				b.StartTimer()
 			}
 			res := p.Process(ctx, payloads[idx])
@@ -239,9 +237,7 @@ func BenchmarkProcessorFullPipeline(b *testing.B) {
 		idx := i % poolSize
 		if idx == 0 && i > 0 {
 			b.StopTimer()
-			p.dedupeMu.Lock()
-			clear(p.dedupeSeenAt)
-			p.dedupeMu.Unlock()
+			p.dedupeCache = NewDedupeCache(maxDedupeEntries)
 			b.StartTimer()
 		}
 		res := p.Process(ctx, payloads[idx])
