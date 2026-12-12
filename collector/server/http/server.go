@@ -33,6 +33,7 @@ type PublicHandlerSet interface {
 	HandleBlueprintList(http.ResponseWriter, *http.Request)
 	HandleQuery(http.ResponseWriter, *http.Request)
 	HandleLQLQuery(http.ResponseWriter, *http.Request)
+	HandleLQLCheck(http.ResponseWriter, *http.Request)
 	HandlePIIAudit(http.ResponseWriter, *http.Request)
 	HandlePolicyValidate(http.ResponseWriter, *http.Request)
 	HandleRetentionApply(http.ResponseWriter, *http.Request)
@@ -220,6 +221,14 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 		"/lql/query",
 		http.HandlerFunc(handlers.HandleLQLQuery),
 		http.HandlerFunc(handlers.HandleLQLQuery),
+		"events:read",
+		"events:read",
+	)
+	registerDataRoute(
+		"POST",
+		"/lql/check",
+		http.HandlerFunc(handlers.HandleLQLCheck),
+		http.HandlerFunc(handlers.HandleLQLCheck),
 		"events:read",
 		"events:read",
 	)
