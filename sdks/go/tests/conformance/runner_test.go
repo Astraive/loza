@@ -327,7 +327,9 @@ func TestConformanceFixtures(t *testing.T) {
 		}
 
 		sink, store := loza.MemorySink()
-		cfg := loza.Test().WithSink(sink).WithDuplicatePolicy(loza.KeepBothUnderAttrs)
+		// Keep attrs whose names collide with canonical fields (e.g. status_code)
+		// instead of silently dropping them, so every fixture attr can be checked.
+		cfg := loza.Test().WithSink(sink).WithDuplicatePolicy(loza.KeepBoth)
 		if err := loza.Configure(cfg); err != nil {
 			t.Fatalf("configure: %v", err)
 		}
