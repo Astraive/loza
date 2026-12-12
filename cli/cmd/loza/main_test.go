@@ -35,6 +35,14 @@ func TestCLIEntryPointsUseLinkedVersion(t *testing.T) {
 	}
 }
 
+func TestUsageDocumentsLQLQueryDefault(t *testing.T) {
+	output := captureRunOutput(t, nil)
+	const want = "query        Query events via LQL (or --raw-sql for SQL)"
+	if !strings.Contains(output, want) {
+		t.Fatalf("usage output does not contain %q:\n%s", want, output)
+	}
+}
+
 func captureRunOutput(t *testing.T, args []string) string {
 	t.Helper()
 
