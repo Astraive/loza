@@ -102,11 +102,11 @@ func New(cfg Config) (collectorevent.Sink, error) {
 				return nil, fmt.Errorf("clickhouse: raw column %q conflicts with schema column", rawColumnName)
 			}
 		}
-		columns = projection.SortedColumns(schema)
-		projector, err = projection.Compile(schema, columns)
+		projector, err = projection.NewProjector(schema)
 		if err != nil {
 			return nil, fmt.Errorf("clickhouse: compile schema projector: %w", err)
 		}
+		columns = projector.Columns()
 		storeRaw = cfg.StoreRaw
 		schemaQuery = buildSchemaInsertQuery(quotedTable, columns, storeRaw, quotedRaw)
 	}

@@ -22,33 +22,51 @@ var benchSchema = map[string]string{
 }
 
 // BenchmarkProjectValues measures the core enrich operation:
-// scan JSON + extract canonical columns from nested paths with a compiled Projector.
+// decode JSON + extract canonical columns from nested paths.
 // Target: >1M ops/sec (<1µs per operation).
 func BenchmarkProjectValues(b *testing.B) {
 	cols := SortedColumns(benchSchema)
-	projector, err := Compile(benchSchema, cols)
-	if err != nil {
-		b.Fatalf("compile projector: %v", err)
-	}
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, _ = projector.ProjectValues(benchEvent)
+		_, _ = ProjectValues(benchEvent, benchSchema, cols)
 	}
 }
 
-// BenchmarkProjectEncoded measures projecting encoded JSON into NDJSON
-// using a compiled Projector.
-func BenchmarkProjectEncoded(b *testing.B) {
-	cols := SortedColumns(benchSchema)
-	projector, err := Compile(benchSchema, cols)
+// BenchmarkProjectorValues measures compiled Projector.ProjectValues.
+// Target: >1M ops/sec (<1µs per operation).
+func BenchmarkProjectorValues(b *testing.B) {
+	p, err := NewProjector(benchSchema)
 	if err != nil {
-		b.Fatalf("compile projector: %v", err)
+		b.Fatalf("NewProjector: %v", err)
 	}
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, _ = projector.ProjectEncoded(benchEvent)
+		_, _ = p.ProjectValues(benchEvent)
+	}
+}
+
+// BenchmarkProjectorEncoded measures compiled Projector.ProjectEncoded.
+func BenchmarkProjectorEncoded(b *testing.B) {
+	p, err := NewProjector(benchSchema)
+	if err != nil {
+		b.Fatalf("NewProjector: %v", err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = p.ProjectEncoded(benchEvent)
+	}
+}
+
+// BenchmarkProjectEncoded measures package-level ProjectEncoded.
+func BenchmarkProjectEncoded(b *testing.B) {
+	cols := SortedColumns(benchSchema)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = ProjectEncoded(benchEvent, benchSchema, cols)
 	}
 }
 

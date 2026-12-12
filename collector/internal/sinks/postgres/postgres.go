@@ -93,11 +93,11 @@ func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
 				return nil, fmt.Errorf("postgres: raw column %q conflicts with schema column", rawColumnName)
 			}
 		}
-		columns = projection.SortedColumns(schema)
-		projector, err = projection.Compile(schema, columns)
+		projector, err = projection.NewProjector(schema)
 		if err != nil {
 			return nil, fmt.Errorf("postgres: compile schema projector: %w", err)
 		}
+		columns = projector.Columns()
 		storeRaw = cfg.StoreRaw
 		schemaQuery = buildSchemaInsertQuery(quotedTable, columns, storeRaw, quotedRaw)
 	}

@@ -1,6 +1,7 @@
 package projection
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -99,382 +100,357 @@ func TestExtractPathRejectsKeyAdjacentToIndex(t *testing.T) {
 	}
 }
 
-func assertProjectedValuesMatch(t *testing.T, got, want []any) {
-	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("values length mismatch: got %d, want %d\ngot:  %#v\nwant: %#v", len(got), len(want), got, want)
+// legacyProjectValues preserves the original DecodeObject + ExtractPath behavior for differential testing.
+func legacyProjectValues(encoded []byte, schema map[string]string, columns []string) ([]any, error) {
+	doc, err := DecodeObject(encoded)
+	if err != nil {
+		return nil, err
 	}
-	for i := range want {
-		if reflect.DeepEqual(got[i], want[i]) {
+	out := make([]any, 0, len(columns))
+	for _, col := range columns {
+		path := schema[col]
+		v, ok := ExtractPath(doc, path)
+		if !ok {
+			out = append(out, nil)
 			continue
 		}
-		// For object/array leaves serialized as JSON strings, compare semantic JSON equality
-		// and verify the output is compact (no newlines or unquoted whitespace).
-		gs, gOK := got[i].(string)
-		ws, wOK := want[i].(string)
-		if gOK && wOK && ((strings.HasPrefix(ws, "{") && strings.HasSuffix(ws, "}")) || (strings.HasPrefix(ws, "[") && strings.HasSuffix(ws, "]"))) {
-			var gv, wv any
-			if err := json.Unmarshal([]byte(gs), &gv); err == nil {
-				if err := json.Unmarshal([]byte(ws), &wv); err == nil && reflect.DeepEqual(gv, wv) {
-					continue
-				}
-			}
+		out = append(out, normalizeValue(v))
+	}
+	return out, nil
+}
+
+// legacyProjectEncoded preserves the original DecodeObject + ExtractPath + json.Marshal behavior.
+func legacyProjectEncoded(encoded []byte, schema map[string]string, columns []string) ([]byte, error) {
+	doc, err := DecodeObject(encoded)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]any, len(columns))
+	for _, col := range columns {
+		path := schema[col]
+		v, ok := ExtractPath(doc, path)
+		if !ok {
+			continue
 		}
-		t.Fatalf("value mismatch at col %d:\ngot:  %#v (%T)\nwant: %#v (%T)", i, got[i], got[i], want[i], want[i])
+		out[col] = v
 	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) == 0 || b[len(b)-1] != '\n' {
+		b = append(b, '\n')
+	}
+	return b, nil
 }
 
-func assertProjectedEncodedMatch(t *testing.T, got, want []byte) {
-	t.Helper()
-	if len(got) == 0 || got[len(got)-1] != '\n' {
-		t.Fatalf("expected newline-terminated NDJSON, got %q", string(got))
-	}
-	if strings.Contains(string(got[:len(got)-1]), "\n") {
-		t.Fatalf("expected single-line NDJSON, got %q", string(got))
-	}
-	var gm, wm map[string]any
-	if err := json.Unmarshal(got, &gm); err != nil {
-		t.Fatalf("failed to unmarshal Projector.ProjectEncoded output %q: %v", string(got), err)
-	}
-	if err := json.Unmarshal(want, &wm); err != nil {
-		t.Fatalf("failed to unmarshal legacy ProjectEncoded output %q: %v", string(want), err)
-	}
-	if !reflect.DeepEqual(gm, wm) {
-		t.Fatalf("encoded JSON mismatch:\ngot:  %s (parsed: %#v)\nwant: %s (parsed: %#v)", string(got), gm, string(want), wm)
-	}
-}
-
-func TestProjectorParityWithLegacy(t *testing.T) {
+func TestProjectorDifferentialAgainstLegacy(t *testing.T) {
 	cases := []struct {
-		name   string
-		schema map[string]string
-		input  string
+		name    string
+		schema  map[string]string
+		payload string
 	}{
 		{
-			name:   "bench event full schema",
-			schema: benchSchema,
-			input:  string(benchEvent),
+			name:    "benchEvent",
+			schema:  benchSchema,
+			payload: string(benchEvent),
 		},
 		{
-			name: "empty input",
+			name: "nested_objects_and_arrays",
 			schema: map[string]string{
-				"a": "a",
-				"b": "x.y",
+				"first":    "items[0].name",
+				"second":   "items[2].val",
+				"oob":      "items[9].name",
+				"mat01":    "matrix[0][1]",
+				"mat10":    "matrix[1].[0]",
+				"deep":     "a.b.c.d",
+				"missing":  "no.such.path",
+				"compound": "items[1]",
+				"obj":      "meta",
 			},
-			input: "",
+			payload: `{"items":[{"name":"a"},{"z":1,"a":2,"z":3},{"val":42}],"matrix":[[10,20],[30,40]],"a":{"b":{"c":{"d":true}}},"meta":{"b":"two","a":"one"},"extra":{"nested":[1,2,3]}}`,
 		},
 		{
-			name: "whitespace only input",
+			name: "escaped_strings_surrogates_and_html",
 			schema: map[string]string{
-				"a": "a",
-				"b": "x.y",
+				"esc":       "esc",
+				"surrogate": "surrogate",
+				"lone":      "lone",
+				"html":      "html",
+				"sep":       "sep",
+				"unicode":   "unicode",
+				"esckey":    "ab",
 			},
-			input: "   \t\r\n  ",
+			payload: `{"esc":"line1\n\t\"\\\/\b\f\r\u0041","surrogate":"\uD83D\uDE00","lone":"\uD800","html":"<script>&</script>","sep":"\u2028\u2029","unicode":"héllo 世界","a\u0062":"matched_escaped_key"}`,
 		},
 		{
-			name: "empty object",
+			name: "numbers_booleans_and_nulls",
 			schema: map[string]string{
-				"a": "a",
+				"zero":      "zero",
+				"negzero":   "negzero",
+				"int":       "int",
+				"negint":    "negint",
+				"bigint":    "bigint",
+				"float":     "float",
+				"dotzero":   "dotzero",
+				"sci":       "sci",
+				"small":     "small",
+				"verysmall": "verysmall",
+				"huge":      "huge",
+				"t":         "t",
+				"f":         "f",
+				"n":         "n",
+				"miss":      "miss",
 			},
-			input: "{}",
+			payload: `{"zero":0,"negzero":-0,"int":402,"negint":-999,"bigint":1234567890123456789,"float":1.50,"dotzero":1.0,"sci":1e2,"small":1e-7,"verysmall":1e-12,"huge":1e22,"t":true,"f":false,"n":null}`,
 		},
 		{
-			name: "scalars booleans numbers and explicit null vs missing",
+			name: "duplicate_keys_last_write_wins",
 			schema: map[string]string{
-				"str":      "s",
-				"int_num":  "i",
-				"neg_num":  "neg",
-				"neg_zero": "nz",
-				"flt_num":  "f",
-				"exp_num":  "e",
-				"big_int":  "big",
-				"t":        "bool_t",
-				"fa":       "bool_f",
-				"nil_val":  "explicit_null",
-				"missing":  "does_not_exist",
+				"top":  "a",
+				"nx":   "nested.x",
+				"ny":   "nested.y",
+				"nz":   "nested.z",
+				"sub":  "replaced.k",
+				"repl": "replaced",
 			},
-			input: `{"s":"hello","i":42,"neg":-17,"nz":-0,"f":3.14159,"e":1.5e-3,"big":1234567890123456789,"bool_t":true,"bool_f":false,"explicit_null":null}`,
+			payload: `{"a":1,"a":2,"nested":{"x":10,"y":20},"nested":{"x":30,"z":40},"replaced":{"k":"old"},"replaced":null}`,
 		},
 		{
-			name: "nested arrays and mixed segments",
+			name: "overlapping_parent_and_child_and_aliased_columns",
 			schema: map[string]string{
-				"cp1_name": "checkpoints[1].name",
-				"cp0_name": "checkpoints[0].name",
-				"oob":      "checkpoints[5].name",
-				"mat":      "matrix[1][2]",
-				"mat_alt":  "matrix[0].[1]",
-				"not_arr":  "scalar[0]",
+				"parent": "a",
+				"child":  "a.x",
+				"alias1": "a.x",
+				"alias2": "a.x",
 			},
-			input: `{"checkpoints":[{"name":"start"},{"name":"end"}],"matrix":[[10,20,30],[40,50,60]],"scalar":"abc"}`,
+			payload: `{"a":{"y":2,"x":"hello"}}`,
 		},
 		{
-			name: "escaped keys and escaped string values",
-			schema: map[string]string{
-				"k1":      "quote\"key",
-				"k2":      "slash\\key",
-				"k3":      "uni",
-				"surr":    "emoji",
-				"lone":    "lone_surrogate",
-				"ctrl":    "controls",
-				"skipped": "after_escaped",
-			},
-			input: `{"quote\"key":"a\"b\\c\/d","slash\\key":"ok","un\u0069":"\u0041\u00e9","emoji":"\uD83D\uDE00","lone_surrogate":"\uD800abc\uDC00","controls":"\b\f\n\r\t","skip":"\"\\\u0041","after_escaped":"found"}`,
+			name:    "empty_payload",
+			schema:  benchSchema,
+			payload: "",
 		},
 		{
-			name: "duplicate keys last key wins scalar and nested",
-			schema: map[string]string{
-				"x":     "x",
-				"name":  "event.name",
-				"level": "event.level",
-				"code":  "event.code",
-			},
-			input: `{"x":1,"x":2,"event":{"name":"first","level":"warn","code":500},"event":{"name":"second","code":200}}`,
+			name:    "whitespace_only_payload",
+			schema:  benchSchema,
+			payload: "  \t\r\n  ",
 		},
 		{
-			name: "duplicate key overwrites object with scalar",
-			schema: map[string]string{
-				"name": "event.name",
-			},
-			input: `{"event":{"name":"first"},"event":"not-an-object"}`,
+			name:    "top_level_null",
+			schema:  benchSchema,
+			payload: "null",
 		},
 		{
-			name: "duplicate key overwrites object with null",
-			schema: map[string]string{
-				"name":  "event.name",
-				"event": "event",
-			},
-			input: `{"event":{"name":"first"},"event":null}`,
+			name:    "top_level_null_with_whitespace",
+			schema:  benchSchema,
+			payload: " \n null \t ",
 		},
 		{
-			name: "multiple columns mapped to same path",
-			schema: map[string]string{
-				"a": "event.status",
-				"b": "event.status",
-				"c": "event.meta",
-				"d": "event.meta",
-			},
-			input: `{"event":{"status":201,"meta":{"k":"v"}}}`,
+			name:    "empty_object",
+			schema:  benchSchema,
+			payload: "{}",
 		},
 		{
-			name: "overlapping prefix paths object and child",
+			name: "pretty_printed_whitespace",
 			schema: map[string]string{
-				"http_obj":    "event.http",
-				"http_status": "event.http.status_code",
-				"http_method": "event.http.method",
-				"event_obj":   "event",
+				"a": "a.b",
+				"c": "arr[1]",
 			},
-			input: `{"event":{"http":{"method":"POST","status_code":402,"path":"/pay"},"ok":true}}`,
-		},
-		{
-			name: "overlapping prefix paths array and element",
-			schema: map[string]string{
-				"items_all": "items",
-				"item_1":    "items[1]",
-				"item_1_id": "items[1].id",
-			},
-			input: `{"items":[{"id":"a"},{"id":"b","n":2}]}`,
-		},
-		{
-			name: "pretty printed object and array leaves compact cleanly",
-			schema: map[string]string{
-				"meta": "meta",
-				"tags": "tags",
-				"id":   "id",
-			},
-			input: "{\n  \"id\": \"evt_1\",\n  \"meta\": {\n    \"a\": 1,\n    \"b\": \"hello world\"\n  },\n  \"tags\": [\n    \"x\",\n    \"y\"\n  ]\n}\n",
-		},
-		{
-			name: "large fanout key map (>8 sibling keys)",
-			schema: map[string]string{
-				"c1":  "k1",
-				"c2":  "k2",
-				"c3":  "k3",
-				"c4":  "k4",
-				"c5":  "k5",
-				"c6":  "k6",
-				"c7":  "k7",
-				"c8":  "k8",
-				"c9":  "k9",
-				"c10": "k10",
-			},
-			input: `{"k1":1,"k3":3,"k5":5,"k7":7,"k9":9,"k10":"ten","extra":true}`,
+			payload: "{\n  \"a\" : {\n    \"b\" : \"ok\"\n  } ,\n  \"arr\" : [ 1 , 2 , 3 ]\n}\n",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cols := SortedColumns(tc.schema)
-			proj, err := Compile(tc.schema, cols)
+			proj, err := NewProjector(tc.schema)
 			if err != nil {
-				t.Fatalf("Compile failed: %v", err)
+				t.Fatalf("NewProjector failed: %v", err)
 			}
 
-			gotVals, err := proj.ProjectValues([]byte(tc.input))
+			wantVals, err := legacyProjectValues([]byte(tc.payload), tc.schema, cols)
+			if err != nil {
+				t.Fatalf("legacyProjectValues failed: %v", err)
+			}
+			gotVals, err := proj.ProjectValues([]byte(tc.payload))
 			if err != nil {
 				t.Fatalf("Projector.ProjectValues failed: %v", err)
 			}
-			wantVals, err := ProjectValues([]byte(tc.input), tc.schema, cols)
-			if err != nil {
-				t.Fatalf("legacy ProjectValues failed: %v", err)
+			if !reflect.DeepEqual(gotVals, wantVals) {
+				t.Fatalf("Projector.ProjectValues mismatch:\n got: %#v\nwant: %#v", gotVals, wantVals)
 			}
-			assertProjectedValuesMatch(t, gotVals, wantVals)
 
-			gotEnc, err := proj.ProjectEncoded([]byte(tc.input))
+			gotPkgVals, err := ProjectValues([]byte(tc.payload), tc.schema, cols)
+			if err != nil {
+				t.Fatalf("ProjectValues failed: %v", err)
+			}
+			if !reflect.DeepEqual(gotPkgVals, wantVals) {
+				t.Fatalf("ProjectValues mismatch:\n got: %#v\nwant: %#v", gotPkgVals, wantVals)
+			}
+
+			wantEnc, err := legacyProjectEncoded([]byte(tc.payload), tc.schema, cols)
+			if err != nil {
+				t.Fatalf("legacyProjectEncoded failed: %v", err)
+			}
+			gotEnc, err := proj.ProjectEncoded([]byte(tc.payload))
 			if err != nil {
 				t.Fatalf("Projector.ProjectEncoded failed: %v", err)
 			}
-			wantEnc, err := ProjectEncoded([]byte(tc.input), tc.schema, cols)
-			if err != nil {
-				t.Fatalf("legacy ProjectEncoded failed: %v", err)
+			if !bytes.Equal(gotEnc, wantEnc) {
+				t.Fatalf("Projector.ProjectEncoded mismatch:\n got: %q\nwant: %q", string(gotEnc), string(wantEnc))
 			}
-			assertProjectedEncodedMatch(t, gotEnc, wantEnc)
+
+			gotPkgEnc, err := ProjectEncoded([]byte(tc.payload), tc.schema, cols)
+			if err != nil {
+				t.Fatalf("ProjectEncoded failed: %v", err)
+			}
+			if !bytes.Equal(gotPkgEnc, wantEnc) {
+				t.Fatalf("ProjectEncoded mismatch:\n got: %q\nwant: %q", string(gotPkgEnc), string(wantEnc))
+			}
 		})
 	}
 }
 
-func TestProjectorLargeSchemaOver64Columns(t *testing.T) {
-	schema := make(map[string]string, 70)
+func TestProjectorLargeSchemaExceedsStackSlots(t *testing.T) {
+	schema := make(map[string]string, 24)
 	var b strings.Builder
 	b.WriteByte('{')
-	for i := 0; i < 70; i++ {
-		col := fmt.Sprintf("col_%02d", i)
-		key := fmt.Sprintf("k_%02d", i)
-		schema[col] = key
+	for i := 0; i < 24; i++ {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		fmt.Fprintf(&b, "%q:%d", key, i)
+		col := fmt.Sprintf("col_%02d", i)
+		key := fmt.Sprintf("k_%02d", i)
+		schema[col] = key
+		fmt.Fprintf(&b, "%q:%q", key, fmt.Sprintf("val_%02d", i))
 	}
-	// Duplicate last key to exercise >64 column subtree clear path.
-	b.WriteString(`,"k_69":999}`)
+	b.WriteByte('}')
+	payload := []byte(b.String())
 
 	cols := SortedColumns(schema)
-	proj, err := Compile(schema, cols)
+	proj, err := NewProjector(schema)
 	if err != nil {
-		t.Fatalf("Compile failed: %v", err)
+		t.Fatalf("NewProjector failed: %v", err)
+	}
+	wantVals, _ := legacyProjectValues(payload, schema, cols)
+	gotVals, err := proj.ProjectValues(payload)
+	if err != nil {
+		t.Fatalf("ProjectValues failed: %v", err)
+	}
+	if !reflect.DeepEqual(gotVals, wantVals) {
+		t.Fatalf("mismatch:\n got: %#v\nwant: %#v", gotVals, wantVals)
 	}
 
-	input := []byte(b.String())
-	gotVals, err := proj.ProjectValues(input)
+	wantEnc, _ := legacyProjectEncoded(payload, schema, cols)
+	gotEnc, err := proj.ProjectEncoded(payload)
 	if err != nil {
-		t.Fatalf("Projector.ProjectValues failed: %v", err)
+		t.Fatalf("ProjectEncoded failed: %v", err)
 	}
-	wantVals, err := ProjectValues(input, schema, cols)
-	if err != nil {
-		t.Fatalf("legacy ProjectValues failed: %v", err)
-	}
-	assertProjectedValuesMatch(t, gotVals, wantVals)
-
-	gotEnc, err := proj.ProjectEncoded(input)
-	if err != nil {
-		t.Fatalf("Projector.ProjectEncoded failed: %v", err)
-	}
-	wantEnc, err := ProjectEncoded(input, schema, cols)
-	if err != nil {
-		t.Fatalf("legacy ProjectEncoded failed: %v", err)
-	}
-	assertProjectedEncodedMatch(t, gotEnc, wantEnc)
-}
-
-func TestProjectorRejectsMalformedJSONAndInvalidRoots(t *testing.T) {
-	schema := map[string]string{
-		"name": "event.name",
-		"code": "event.code",
-	}
-	cols := SortedColumns(schema)
-	proj, err := Compile(schema, cols)
-	if err != nil {
-		t.Fatalf("Compile failed: %v", err)
-	}
-
-	invalidInputs := []struct {
-		name  string
-		input string
-	}{
-		{name: "array root", input: `[1,2,3]`},
-		{name: "string root", input: `"hello"`},
-		{name: "number root", input: `123`},
-		{name: "bool root", input: `true`},
-		{name: "null root", input: `null`},
-		{name: "trailing bytes", input: `{"event":{"name":"ok"}} trailing`},
-		{name: "trailing second object", input: `{"event":{"name":"ok"}}{}`},
-		{name: "truncated object", input: `{"event":{"name":"ok"}`},
-		{name: "trailing comma in object", input: `{"event":{"name":"ok",}}`},
-		{name: "trailing comma in skipped array", input: `{"skipped":[1,2,]}`},
-		{name: "malformed value in skipped branch", input: `{"event":{"name":"ok"},"skipped":{"bad":tru}}`},
-		{name: "invalid escape in skipped string", input: `{"event":{"name":"ok"},"skipped":"bad\xescape"}`},
-		{name: "incomplete unicode escape", input: `{"event":{"name":"\u12"}}`},
-		{name: "non-hex unicode escape", input: `{"event":{"name":"\u123g"}}`},
-		{name: "unescaped control char", input: "{\"event\":{\"name\":\"line1\nline2\"}}"},
-		{name: "leading zero number", input: `{"event":{"code":01}}`},
-		{name: "trailing dot number", input: `{"event":{"code":1.}}`},
-		{name: "bare minus", input: `{"event":{"code":-}}`},
-		{name: "bad exponent", input: `{"event":{"code":1e+}}`},
-		{name: "missing colon", input: `{"event" {"name":"ok"}}`},
-		{name: "non-string key", input: `{123:"val"}`},
-		{name: "unterminated string", input: `{"event":{"name":"unterminated`},
-	}
-
-	for _, tc := range invalidInputs {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := proj.ProjectValues([]byte(tc.input)); err == nil {
-				t.Fatalf("ProjectValues: expected error for %q, got nil", tc.input)
-			}
-			if _, err := proj.ProjectEncoded([]byte(tc.input)); err == nil {
-				t.Fatalf("ProjectEncoded: expected error for %q, got nil", tc.input)
-			}
-		})
+	if !bytes.Equal(gotEnc, wantEnc) {
+		t.Fatalf("encoded mismatch:\n got: %q\nwant: %q", gotEnc, wantEnc)
 	}
 }
 
-func TestProjectorCompileErrors(t *testing.T) {
-	if _, err := Compile(map[string]string{"a": "event..name"}, []string{"a"}); err == nil {
-		t.Fatal("expected Compile error for invalid path")
+func TestProjectorRejectsMalformedJSON(t *testing.T) {
+	proj, err := NewProjector(map[string]string{"a": "a", "b": "nested.b"})
+	if err != nil {
+		t.Fatalf("NewProjector failed: %v", err)
 	}
-	if _, err := Compile(map[string]string{}, []string{"a"}); err == nil {
-		t.Fatal("expected Compile error for missing column path")
+
+	malformed := []string{
+		`[]`,
+		`[1,2,3]`,
+		`"string"`,
+		`123`,
+		`true`,
+		`false`,
+		`{} {}`,
+		`null true`,
+		`{"a":1} trailing`,
+		`{"a":1,}`,
+		`{"a":1`,
+		`{"a":}`,
+		`{1:"a"}`,
+		`{"a" 1}`,
+		`{"a":1 "b":2}`,
+		`{"unprojected": [1, 2,]}`,
+		`{"unprojected": tru}`,
+		`{"unprojected": fals}`,
+		`{"unprojected": nul}`,
+		`{"unprojected": 01}`,
+		`{"unprojected": 1.}`,
+		`{"unprojected": 1e}`,
+		`{"unprojected": 1e+}`,
+		`{"unprojected": -}`,
+		`{"unprojected": "unterminated`,
+		`{"unprojected": "\x"}`,
+		`{"unprojected": "\u123g"}`,
+		"{\"unprojected\": \"ctrl\x01char\"}",
+		`{"a": 1e999}`,
+	}
+
+	for _, payload := range malformed {
+		if _, err := proj.ProjectValues([]byte(payload)); err == nil {
+			t.Errorf("ProjectValues expected error for malformed payload %q, got nil", payload)
+		}
+		if _, err := proj.ProjectEncoded([]byte(payload)); err == nil {
+			t.Errorf("ProjectEncoded expected error for malformed payload %q, got nil", payload)
+		}
 	}
 }
 
-func TestProjectorConcurrentUse(t *testing.T) {
-	cols := SortedColumns(benchSchema)
-	proj, err := Compile(benchSchema, cols)
-	if err != nil {
-		t.Fatalf("Compile failed: %v", err)
+func TestNewProjectorRejectsInvalidPath(t *testing.T) {
+	if _, err := NewProjector(map[string]string{"bad": "a..b"}); err == nil {
+		t.Fatal("expected NewProjector to reject invalid path")
 	}
-	wantVals, err := ProjectValues(benchEvent, benchSchema, cols)
-	if err != nil {
-		t.Fatalf("legacy ProjectValues failed: %v", err)
+}
+
+func TestPackageProjectValuesRespectsSchemaMutation(t *testing.T) {
+	schema := map[string]string{"x": "a"}
+	cols := []string{"x"}
+	payload := []byte(`{"a":"first","b":"second"}`)
+
+	got1, err := ProjectValues(payload, schema, cols)
+	if err != nil || len(got1) != 1 || got1[0] != "first" {
+		t.Fatalf("unexpected first result: %v, %v", got1, err)
 	}
-	wantEnc, err := ProjectEncoded(benchEvent, benchSchema, cols)
-	if err != nil {
-		t.Fatalf("legacy ProjectEncoded failed: %v", err)
+	schema["x"] = "b"
+	got2, err := ProjectValues(payload, schema, cols)
+	if err != nil || len(got2) != 1 || got2[0] != "second" {
+		t.Fatalf("unexpected second result after schema mutation: %v, %v", got2, err)
 	}
+}
+
+func TestProjectorConcurrentSafety(t *testing.T) {
+	proj, err := NewProjector(benchSchema)
+	if err != nil {
+		t.Fatalf("NewProjector failed: %v", err)
+	}
+	wantVals, _ := legacyProjectValues(benchEvent, benchSchema, SortedColumns(benchSchema))
+	wantEnc, _ := legacyProjectEncoded(benchEvent, benchSchema, SortedColumns(benchSchema))
 
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 100; i++ {
-				gotVals, err := proj.ProjectValues(benchEvent)
+			for i := 0; i < 200; i++ {
+				vals, err := proj.ProjectValues(benchEvent)
 				if err != nil {
-					t.Errorf("ProjectValues failed: %v", err)
+					t.Errorf("ProjectValues error: %v", err)
 					return
 				}
-				if !reflect.DeepEqual(gotVals, wantVals) {
-					t.Errorf("ProjectValues mismatch: got %#v, want %#v", gotVals, wantVals)
+				if !reflect.DeepEqual(vals, wantVals) {
+					t.Errorf("ProjectValues mismatch")
 					return
 				}
-				gotEnc, err := proj.ProjectEncoded(benchEvent)
+				enc, err := proj.ProjectEncoded(benchEvent)
 				if err != nil {
-					t.Errorf("ProjectEncoded failed: %v", err)
+					t.Errorf("ProjectEncoded error: %v", err)
 					return
 				}
-				var gm, wm map[string]any
-				_ = json.Unmarshal(gotEnc, &gm)
-				_ = json.Unmarshal(wantEnc, &wm)
-				if !reflect.DeepEqual(gm, wm) {
+				if !bytes.Equal(enc, wantEnc) {
 					t.Errorf("ProjectEncoded mismatch")
 					return
 				}
@@ -482,4 +458,31 @@ func TestProjectorConcurrentUse(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestProjectorAllocationRegression(t *testing.T) {
+	proj, err := NewProjector(benchSchema)
+	if err != nil {
+		t.Fatalf("NewProjector failed: %v", err)
+	}
+
+	valAllocs := testing.AllocsPerRun(100, func() {
+		vals, err := proj.ProjectValues(benchEvent)
+		if err != nil || len(vals) != len(benchSchema) {
+			t.Fatalf("unexpected ProjectValues result: %v, %v", vals, err)
+		}
+	})
+	if valAllocs >= 15 {
+		t.Fatalf("Projector.ProjectValues allocated %.1f allocs/op, want < 15", valAllocs)
+	}
+
+	encAllocs := testing.AllocsPerRun(100, func() {
+		enc, err := proj.ProjectEncoded(benchEvent)
+		if err != nil || len(enc) == 0 {
+			t.Fatalf("unexpected ProjectEncoded result: %q, %v", enc, err)
+		}
+	})
+	if encAllocs > 3 {
+		t.Fatalf("Projector.ProjectEncoded allocated %.1f allocs/op, want <= 3", encAllocs)
+	}
 }
