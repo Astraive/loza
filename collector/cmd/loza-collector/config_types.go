@@ -319,57 +319,70 @@ type collectorMetrics struct {
 type collectorState struct {
 	// cfgMu guards cfg. Hot reload swaps the whole config while request
 	// handlers read individual fields, so readers must go through config().
-	cfgMu               sync.RWMutex
-	cfg                 collectorConfig
-	startedAt           time.Time
-	ingestSink          collectorevent.Sink
-	hybridQueueSink     collectorevent.Sink
-	secondarySinks      []namedSink
-	fallbackSink        *namedSink
-	ready               atomic.Bool
-	sinkHealthy         atomic.Bool
-	spoolHealthy        atomic.Bool
-	diskHealthy         atomic.Bool
-	rateLimiter         *rate.Limiter
-	metrics             collectorMetrics
-	inflightMu          sync.Mutex
-	rng                 *rand.Rand
-	spoolFile           *os.File
-	spoolPosFile        string
-	spoolBadFile        string
-	spoolProcessedPos   int64
-	spoolMu             sync.Mutex
-	deliveryQueue       chan spoolDelivery
-	deliverySpace       chan struct{}
-	deliveryWG          sync.WaitGroup
-	metricsInit         sync.Once
-	metricsHTTP         http.Handler
-	dedupeMu            sync.Mutex
-	dedupeSeenAt        map[string]time.Time
-	dedupeStore         dedupeStore
-	dlqMu               sync.Mutex
-	tailMu              sync.Mutex
-	tailSubscribers     map[chan []byte]struct{}
-	processorMu         sync.RWMutex
-	processor           *processing.Processor
-	processorClosed     bool
-	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
-	cortexBridge        *cortexBridgeClient
-	queryDB             *sql.DB
-	queryConnection     database.Connection
-	databaseConnections map[string]database.Connection
-	databaseMetadata    map[string]database.Metadata
-	lqlCompiler         LQLCompiler
-	reliabilityCtx      context.Context
-	reliabilityCancel   context.CancelFunc
-	retentionStop       chan struct{}
-	closeOnce           sync.Once
-	eventBus            eventbus.Bus
-	keyStore            adminKeyStore
-	keyCache            *auth.MemoryKeyCache
-	keyRateLimiter      *auth.KeyRateLimiter
-	serverSecret        []byte
-	trustedCIDRs        []*net.IPNet
+	cfgMu                    sync.RWMutex
+	cfg                      collectorConfig
+	startedAt                time.Time
+	ingestSink               collectorevent.Sink
+	hybridQueueSink          collectorevent.Sink
+	secondarySinks           []namedSink
+	fallbackSink             *namedSink
+	ready                    atomic.Bool
+	sinkHealthy              atomic.Bool
+	spoolHealthy             atomic.Bool
+	diskHealthy              atomic.Bool
+	rateLimiter              *rate.Limiter
+	metrics                  collectorMetrics
+	inflightMu               sync.Mutex
+	rng                      *rand.Rand
+	spoolFile                *os.File
+	spoolPosFile             string
+	spoolBadFile             string
+	spoolProcessedPos        int64
+	spoolMu                  sync.Mutex
+	spoolCommitMu            sync.Mutex
+	spoolCommitActive        bool
+	spoolCommitQueue         []*spoolCommitRequest
+	spoolFsyncs              atomic.Int64
+	spoolPosMu               sync.Mutex
+	spoolPosPersisted        atomic.Int64
+	spoolCheckpointBatchSize int
+	spoolCheckpointInterval  time.Duration
+	enqueueMu                sync.Mutex
+	enqueueClosed            bool
+	enqueueTail              chan struct{}
+	deliveryQueue            chan spoolDelivery
+	deliverySpace            chan struct{}
+	deliveryWG               sync.WaitGroup
+	metricsInit              sync.Once
+	metricsHTTP              http.Handler
+	dedupeMu                 sync.Mutex
+	dedupeSeenAt             map[string]time.Time
+	dedupeStore              dedupeStore
+	dlqMu                    sync.Mutex
+	tailMu                   sync.Mutex
+	tailSubscribers          map[chan []byte]struct{}
+	processorMu              sync.RWMutex
+	processor                *processing.Processor
+	processorClosed          bool
+	schemaRegistryMu         sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
+	cortexBridge             *cortexBridgeClient
+	queryDB                  *sql.DB
+	queryConnection          database.Connection
+	databaseConnections      map[string]database.Connection
+	databaseMetadata         map[string]database.Metadata
+	lqlCompiler              LQLCompiler
+	enqueueCtx               context.Context
+	enqueueCancel            context.CancelFunc
+	deliveryCtx              context.Context
+	deliveryCancel           context.CancelFunc
+	retentionStop            chan struct{}
+	closeOnce                sync.Once
+	eventBus                 eventbus.Bus
+	keyStore                 adminKeyStore
+	keyCache                 *auth.MemoryKeyCache
+	keyRateLimiter           *auth.KeyRateLimiter
+	serverSecret             []byte
+	trustedCIDRs             []*net.IPNet
 }
 
 func (c *collectorConfig) buildEventBusConfig() eventbus.Config {
