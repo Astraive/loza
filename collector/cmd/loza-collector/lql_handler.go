@@ -35,7 +35,7 @@ type LQLRequest struct {
 // request body and is passed to the compiler for mandatory ownership filters.
 type LQLScope struct {
 	Collector   string `json:"collector"`
-	Environment string `json:"environment"`
+	Environment string `json:"environment,omitempty"`
 }
 
 // LQLCompileRequest is the only input accepted by the Collector compiler

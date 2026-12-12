@@ -77,11 +77,15 @@ func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) 
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
 		return raw, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
-	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	if scope.Environment != "" {
+		if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
+			return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+		}
+		payload[environmentOwnershipColumn] = scope.Environment
+	} else if value, exists := payload[environmentOwnershipColumn]; !exists || value == nil {
+		payload[environmentOwnershipColumn] = ""
 	}
 	payload[collectorOwnershipColumn] = scope.Name
-	payload[environmentOwnershipColumn] = scope.Environment
 	stamped, err := json.Marshal(payload)
 	if err != nil {
 		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
