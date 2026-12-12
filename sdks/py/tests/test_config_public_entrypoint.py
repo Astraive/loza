@@ -8,7 +8,9 @@ variables, silently diverging from ``new_client``.
 
 import pytest
 
+import loza
 from loza.config import Config, load_layered_config, new_client
+from loza.core import config as core_config
 
 
 ENV_KEYS = (
@@ -80,3 +82,10 @@ def test_new_client_is_exported_full_pipeline(monkeypatch):
 
     with pytest.raises(ValueError, match="unsupported level"):
         new_client(Config(level="bogus"))
+
+
+def test_public_entrypoints_share_canonical_core_objects():
+    """loza, loza.config, and loza.core.config must resolve to identical objects."""
+    assert loza.Config is Config is core_config.Config
+    assert loza.load_layered_config is load_layered_config is core_config.load_layered_config
+    assert new_client is core_config.new_client
