@@ -382,7 +382,7 @@ describe('Sink boundaries', () => {
     });
   });
 
-  it('kafkaSink forwards configuration and routes by topic', async () => {
+  it('kafkaSink forwards configuration and routes by X-Loza-Kafka-Topic header', async () => {
     // Credentials must reach HTTPBatchSink instead of being silently dropped.
     // With only `endpoint` forwarded (the old behavior) this would not throw.
     assert.throws(
@@ -396,12 +396,15 @@ describe('Sink boundaries', () => {
       /unsupported key\(s\): mystery/
     );
 
-    // `topic` must be mapped to the collector's `service` routing metadata,
-    // and other options (e.g. `enableCompression`) must be forwarded.
-    const received = Promise.withResolvers<{
-      source?: { service?: string };
-      events?: Array<{ event?: string }>;
-    }>();
+    // `topic` must be sent via the `X-Loza-Kafka-Topic` HTTP header without
+    // overwriting `source.service`, and omitted when empty or whitespace-only.
+    const requests: Array<{
+      headers: http.IncomingHttpHeaders;
+      envelope: {
+        source?: { service?: string };
+        events?: Array<{ event?: string }>;
+      };
+    }> = [];
     const { server, endpoint } = await listenServer((req, res) => {
       let data = '';
       req.on('data', chunk => { data += chunk.toString(); });
@@ -409,21 +412,51 @@ describe('Sink boundaries', () => {
         res.statusCode = 200;
         res.setHeader('content-type', 'application/json');
         res.end(acceptedResponse);
-        try { received.resolve(JSON.parse(data)); } catch (error) { received.reject(error); }
+        requests.push({ headers: req.headers, envelope: JSON.parse(data) });
       });
     });
     try {
       const sink = kafkaSink({
         endpoint,
         topic: 'orders-topic',
+        service: 'checkout',
         enableCompression: false,
       });
       await sink.write('{"event":"kafka-route"}');
       await sink.flush();
-      const envelope = await received.promise;
-      assert.equal(envelope.source?.service, 'orders-topic');
-      assert.equal(envelope.events?.[0]?.event, 'kafka-route');
       await sink.close();
+
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].headers['x-loza-kafka-topic'], 'orders-topic');
+      assert.equal(requests[0].envelope.source?.service, 'checkout');
+      assert.equal(requests[0].envelope.events?.[0]?.event, 'kafka-route');
+
+      const noServiceSink = kafkaSink({
+        endpoint,
+        topic: 'orders-topic',
+        enableCompression: false,
+      });
+      await noServiceSink.write('{"event":"kafka-no-service"}');
+      await noServiceSink.flush();
+      await noServiceSink.close();
+
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1].headers['x-loza-kafka-topic'], 'orders-topic');
+      assert.equal(requests[1].envelope.source?.service, '');
+
+      const whitespaceTopicSink = kafkaSink({
+        endpoint,
+        topic: '   ',
+        service: 'checkout',
+        enableCompression: false,
+      });
+      await whitespaceTopicSink.write('{"event":"kafka-empty-topic"}');
+      await whitespaceTopicSink.flush();
+      await whitespaceTopicSink.close();
+
+      assert.equal(requests.length, 3);
+      assert.equal(requests[2].headers['x-loza-kafka-topic'], undefined);
+      assert.equal(requests[2].envelope.source?.service, 'checkout');
     } finally {
       await closeServer(server);
     }

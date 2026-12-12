@@ -7,9 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // telemetryRequestURL returns a telemetry-safe representation of u that keeps
@@ -56,12 +53,15 @@ func WrapHTTPClient(client *http.Client) *http.Client {
 func (rt *lozaRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 	ctx := req.Context()
-	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+	injected := make(http.Header)
+	if injectTraceHeaders(ctx, injected) {
 		req = req.Clone(ctx)
 		if req.Header == nil {
 			req.Header = make(http.Header)
 		}
-		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
+		for k, vals := range injected {
+			req.Header[k] = append([]string(nil), vals...)
+		}
 	}
 	if HasEvent(ctx) {
 		_ = Default().Checkpoint(ctx, "http.client.started",

@@ -144,7 +144,7 @@ export {
   StdoutSink, StderrSink, FileSink, RotatingFileSink, NoopSink, MemorySink, HTTPBatchSink, CollectorSink,
   MultiSink, OtlpSink,
   stdoutSink, stderrSink, fileSink, rotatingFileSink, noopSink, memorySink, httpBatchSink, collectorSink,
-  multiSink, otlpSink, httpSink, kafkaSink,
+  multiSink, otlpSink, httpSink, kafkaSink, KAFKA_TOPIC_HEADER,
   drain as sinkDrain, pause as sinkPause, resume as sinkResume,
   queueSize as sinkQueueSize,
   health as sinkHealth,

@@ -80,12 +80,14 @@ type (
 	StatsHandler = core.StatsHandler
 	// DeliveryFailureHandler receives explicit delivery-failure callbacks.
 	DeliveryFailureHandler = core.DeliveryFailureHandler
-	// MetricsCollector exposes Prometheus metrics for SDK and transport observability.
-	MetricsCollector = core.MetricsCollector
+	// MetricsRecorder records SDK and transport observability metrics.
+	MetricsRecorder = core.MetricsRecorder
 	// MetricsSnapshot is the stable cross-SDK metrics snapshot placeholder.
 	MetricsSnapshot = map[string]any
-	// PrometheusStatsHandler wraps a MetricsCollector for StatsHandler integration.
-	PrometheusStatsHandler = core.PrometheusStatsHandler
+	// TraceContextExtractor extracts trace and span IDs from a context.
+	TraceContextExtractor = core.TraceContextExtractor
+	// TraceHeaderInjector injects trace propagation headers into an HTTP header map.
+	TraceHeaderInjector = core.TraceHeaderInjector
 	// ConfigOption mutates and returns Config.
 	ConfigOption = core.ConfigOption
 	// IDGenerator generates unique string IDs for events.
@@ -723,9 +725,16 @@ func RequestIDFromHTTP(r *http.Request) string {
 	return core.RequestIDFromHTTP(r)
 }
 
-// TraceFromOTel returns trace/span ids from OTel span context.
-func TraceFromOTel(ctx context.Context) (traceID string, spanID string) {
-	return core.TraceFromOTel(ctx)
+// RegisterTraceExtractor registers a pluggable trace context extractor hook
+// used by StartEvent (when OTelBridge is enabled) and HTTP context helpers.
+func RegisterTraceExtractor(fn TraceContextExtractor) {
+	core.RegisterTraceExtractor(fn)
+}
+
+// RegisterTraceInjector registers a pluggable trace header injector hook
+// used by outbound HTTP propagation helpers.
+func RegisterTraceInjector(fn TraceHeaderInjector) {
+	core.RegisterTraceInjector(fn)
 }
 
 // InjectHTTPHeaders injects LOZA + trace headers into an outbound request.
@@ -949,8 +958,13 @@ func Capture(fn func()) ([]*Event, error) { return core.Capture(fn) }
 // MultiSink fans out events to multiple sinks.
 func MultiSink(sinks ...Sink) Sink { return core.MultiSink(sinks...) }
 
+// OTLPSink sends events to an OpenTelemetry-compatible endpoint.
+func OTLPSink(endpoint string) (Sink, error) { return core.OTLPSink(endpoint) }
+
 // OTLSink sends events to an OpenTelemetry-compatible endpoint.
-func OTLSink(endpoint string) (Sink, error) { return core.OTLSink(endpoint) }
+//
+// Deprecated: Use OTLPSink instead.
+func OTLSink(endpoint string) (Sink, error) { return core.OTLPSink(endpoint) }
 
 // Drain empties the sink's buffer if it implements Drainable, else flushes.
 func Drain(ctx context.Context, s Sink) error { return core.Drain(ctx, s) }
@@ -1229,20 +1243,6 @@ func WithRetry(maxRetries int) ConfigOption       { return core.WithRetry(maxRet
 func WithQueueSize(size int) ConfigOption         { return core.WithQueueSize(size) }
 func WithLogger(l *logger) ConfigOption           { return core.WithLogger(l) }
 func Disabled() Config                            { return core.Disabled() }
-func NewMetricsCollector(namespace string, maxBufferSize int) *MetricsCollector {
-	return core.NewMetricsCollector(namespace, maxBufferSize)
-}
-func NewPrometheusStatsHandler(namespace string, maxBufferSize int) *PrometheusStatsHandler {
-	return core.NewPrometheusStatsHandler(namespace, maxBufferSize)
-}
-
-// RenderPrometheus returns a stable textual metrics endpoint hint for SDK parity.
-func RenderPrometheus(metrics *MetricsCollector) string {
-	if metrics == nil {
-		return ""
-	}
-	return "# LOZA Go metrics are exposed through MetricsCollector.Handler()\n"
-}
 
 // ── Samplers ─────────────────────────────────────────────────────────────────
 

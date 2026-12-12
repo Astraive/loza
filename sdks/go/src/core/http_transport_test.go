@@ -584,7 +584,7 @@ func TestHTTPTransport_CustomClientPreservesRetriesAndMetrics(t *testing.T) {
 			}, nil
 		}),
 	}
-	metrics := NewMetricsCollector("loza_http", 4)
+	metrics := &stubMetricsRecorder{}
 	transport := NewHTTPTransport(HTTPTransportConfig{
 		MaxRetries: 1,
 		MaxBackoff: 10 * time.Millisecond,
@@ -608,15 +608,35 @@ func TestHTTPTransport_CustomClientPreservesRetriesAndMetrics(t *testing.T) {
 		t.Fatalf("expected 2 attempts, got %d", attempts.Load())
 	}
 
-	rec := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	body := rec.Body.String()
-	if !strings.Contains(body, `loza_http_retry_total{attempt="1"} 1`) {
-		t.Fatalf("expected retry metric in output, got %s", body)
+	if got := metrics.retries.Load(); got != 1 {
+		t.Fatalf("expected 1 retry recorded, got %d", got)
 	}
-	if !strings.Contains(body, `loza_http_backpressure_total 1`) {
-		t.Fatalf("expected backpressure metric in output, got %s", body)
+	if got := metrics.lastAttempt.Load(); got != 1 {
+		t.Fatalf("expected retry attempt 1, got %d", got)
 	}
+	if got := metrics.backpressure.Load(); got != 1 {
+		t.Fatalf("expected 1 backpressure event recorded, got %d", got)
+	}
+}
+
+type stubMetricsRecorder struct {
+	retries      atomic.Int64
+	lastAttempt  atomic.Int64
+	backpressure atomic.Int64
+}
+
+func (s *stubMetricsRecorder) OnEventCreated()                   {}
+func (s *stubMetricsRecorder) OnEventFinished()                  {}
+func (s *stubMetricsRecorder) OnEventEmitted(bool)               {}
+func (s *stubMetricsRecorder) OnEventDropped(string)             {}
+func (s *stubMetricsRecorder) ObserveEmitDuration(time.Duration) {}
+func (s *stubMetricsRecorder) SetBufferSize(int)                 {}
+func (s *stubMetricsRecorder) OnRetry(attempt int) {
+	s.retries.Add(1)
+	s.lastAttempt.Store(int64(attempt))
+}
+func (s *stubMetricsRecorder) OnBackpressure() {
+	s.backpressure.Add(1)
 }
 
 func TestHTTPTransport_NonRetryableError_NoRetries(t *testing.T) {

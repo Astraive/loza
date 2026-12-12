@@ -92,15 +92,22 @@ def otlp_sink(endpoint: str = "", **kwargs: Any) -> HTTPBatchSink:
     )
 
 
+KAFKA_TOPIC_HEADER = "X-Loza-Kafka-Topic"
+
+
 def kafka_sink(endpoint: str = "", topic: str = "", **kwargs: Any) -> HTTPBatchSink:
     """Send events to the collector with Kafka routing metadata.
 
     The collector must have a Kafka sink configured to handle these events.
+    When ``topic`` is non-empty (after stripping whitespace), it is sent via the
+    ``X-Loza-Kafka-Topic`` HTTP header without overwriting ``service``.
     """
-    service = kwargs.pop("service", "")
+    headers = dict(kwargs.pop("headers", None) or {})
+    if topic.strip():
+        headers[KAFKA_TOPIC_HEADER] = topic
     return HTTPBatchSink(
         endpoint=endpoint or "http://127.0.0.1:9308/events",
-        service=topic or service,
+        headers=headers,
         **kwargs,
     )
 
@@ -136,6 +143,7 @@ __all__ = [
     "Health",
     "otlp_sink",
     "OTLPSink",
+    "KAFKA_TOPIC_HEADER",
     "kafka_sink",
     "KafkaSink",
 ]

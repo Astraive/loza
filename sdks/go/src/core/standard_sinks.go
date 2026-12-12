@@ -319,7 +319,7 @@ type CollectorSinkConfig struct {
 	Insecure          bool
 	Client            *http.Client
 	Transport         *HTTPTransport
-	Metrics           *MetricsCollector
+	Metrics           MetricsRecorder
 	MaxRetries        int
 	MaxBackoff        time.Duration
 	Timeout           time.Duration
@@ -1065,12 +1065,18 @@ func (s *multiSink) Close(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ── OTLSink ───────────────────────────────────────────────────────────────────
+// ── OTLPSink ──────────────────────────────────────────────────────────────────
+
+// OTLPSink creates an OTLP-compatible sink that forwards events via HTTP batch.
+func OTLPSink(endpoint string) (Sink, error) {
+	return HTTPBatchSink(HTTPBatchSinkConfig{Endpoint: endpoint})
+}
 
 // OTLSink sends events to an OpenTelemetry-compatible endpoint.
-// OTLSink creates an OTLP-compatible sink that forwards events via HTTP batch.
+//
+// Deprecated: Use OTLPSink instead.
 func OTLSink(endpoint string) (Sink, error) {
-	return HTTPBatchSink(HTTPBatchSinkConfig{Endpoint: endpoint})
+	return OTLPSink(endpoint)
 }
 
 // ── Drain / Pause / Resume / QueueSize / Health ──────────────────────────────

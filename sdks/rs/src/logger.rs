@@ -835,6 +835,7 @@ fn install_default_collector_sink(config: &mut Config) {
         api_key: (!config.api_key.is_empty()).then(|| config.api_key.clone()),
         basic_username: config.basic_username.clone(),
         basic_password: config.basic_password.clone(),
+        headers: std::collections::BTreeMap::new(),
         insecure: config.insecure,
         timeout_ms: 2_000,
         max_batch_bytes: 256 * 1024,

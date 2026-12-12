@@ -6,7 +6,7 @@ use base64::Engine as _;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -20,11 +20,12 @@ use time::OffsetDateTime;
 pub type CollectorAckHandler = Box<dyn Fn(&Value) + Send + Sync>;
 
 /// Delivery settings sourced from `SinkConfig::HttpBatch`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HttpSinkOptions {
     max_retries: u32,
     enable_compression: bool,
     max_batch_bytes: usize,
+    headers: BTreeMap<String, String>,
 }
 
 impl Default for HttpSinkOptions {
@@ -33,6 +34,7 @@ impl Default for HttpSinkOptions {
             max_retries: 3,
             enable_compression: true,
             max_batch_bytes: 256 * 1024,
+            headers: BTreeMap::new(),
         }
     }
 }
@@ -151,6 +153,7 @@ pub fn write_sink_with_ack(
             api_key,
             basic_username,
             basic_password,
+            headers,
             insecure,
             timeout_ms: _,
             max_retries,
@@ -167,6 +170,7 @@ pub fn write_sink_with_ack(
                 max_retries: *max_retries,
                 enable_compression: *enable_compression,
                 max_batch_bytes: *max_batch_bytes,
+                headers: headers.clone(),
             };
             if *ndjson {
                 post_http_ndjson_with_ack(endpoint, &[encoded.to_string()], ack, auth, &options)
@@ -196,6 +200,7 @@ pub fn write_batch_sink_with_ack(
             api_key,
             basic_username,
             basic_password,
+            headers,
             insecure,
             timeout_ms: _,
             max_retries,
@@ -212,6 +217,7 @@ pub fn write_batch_sink_with_ack(
                 max_retries: *max_retries,
                 enable_compression: *enable_compression,
                 max_batch_bytes: *max_batch_bytes,
+                headers: headers.clone(),
             };
             for chunk in batch_chunks(encoded_events, options.max_batch_bytes) {
                 if *ndjson {
@@ -282,6 +288,9 @@ fn post_http_batch_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
+    for (name, value) in &options.headers {
+        request = request.set(name, value);
+    }
     for (name, value) in collector_auth_headers(&client) {
         request = request.set(&name, &value);
     }
@@ -428,6 +437,9 @@ fn post_http_ndjson_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
+    for (name, value) in &options.headers {
+        request = request.set(name, value);
+    }
     for (name, value) in collector_auth_headers(&client) {
         request = request.set(&name, &value);
     }

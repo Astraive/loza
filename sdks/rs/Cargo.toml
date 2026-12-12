@@ -10,14 +10,11 @@ readme = "README.md"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 fastrand = "2"
 flate2 = "1"
 ureq = { version = "2", features = ["gzip", "json"] }
-url = "2"
-regex = "1"
-sha2 = "0.10"
+regex = { version = "1", optional = true }
 ring = "0.17"
 base64 = "0.22"
 hostname = "0.4"
@@ -30,12 +27,14 @@ hyper = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]
 default = []
+regex = ["dep:regex"]
 actix = ["dep:actix-web", "dep:futures-util"]
 axum = ["dep:axum", "dep:tower", "dep:hyper", "dep:tracing"]
 tower = ["dep:tower", "dep:http", "dep:futures-util"]

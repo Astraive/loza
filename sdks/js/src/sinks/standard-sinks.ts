@@ -186,6 +186,7 @@ export class HTTPBatchSink implements Sink {
   private username: string;
   private password: string;
   private authHeader: string;
+  private customHeaders: Record<string, string>;
   private sdkName: string;
   private sdkVersion: string;
   private service: string;
@@ -217,6 +218,7 @@ export class HTTPBatchSink implements Sink {
     username?: string;
     password?: string;
     authHeader?: string;
+    headers?: Record<string, string>;
     sdkName?: string;
     sdkVersion?: string;
     service?: string;
@@ -258,6 +260,7 @@ export class HTTPBatchSink implements Sink {
       throw new Error('invalid HTTP sink options: credentials require HTTPS (HTTP is allowed only for localhost)');
     }
     this.authHeader = opts.authHeader || 'Authorization';
+    this.customHeaders = opts.headers ? { ...opts.headers } : {};
     this.sdkName = opts.sdkName || 'loza-js';
     this.sdkVersion = opts.sdkVersion || SDK_VERSION;
     this.service = opts.service || '';
@@ -554,6 +557,7 @@ export class HTTPBatchSink implements Sink {
       const mod = isHttps ? https : http;
 
       const headers: Record<string, string> = {
+        ...this.customHeaders,
         'Content-Type': this.ndjson ? 'application/x-ndjson' : 'application/json',
         'Content-Length': body.length.toString(),
         ...(this.enableCompression ? { 'Content-Encoding': 'gzip' } : {}),
@@ -620,6 +624,7 @@ export interface HTTPBatchSinkOptions {
   username?: string;
   password?: string;
   authHeader?: string;
+  headers?: Record<string, string>;
   sdkVersion?: string;
   service?: string;
   timeout?: number;
@@ -710,6 +715,9 @@ export async function health(sink: Sink): Promise<{ name: string; status: 'healt
   return { name: sink.name(), status: healthy ? 'healthy' : 'unhealthy' };
 }
 
+/** HTTP header used by {@link kafkaSink} to propagate the target Kafka topic. */
+export const KAFKA_TOPIC_HEADER = 'X-Loza-Kafka-Topic';
+
 /** Options accepted by {@link kafkaSink}. */
 export interface KafkaSinkOptions {
   endpoint?: string;
@@ -717,6 +725,7 @@ export interface KafkaSinkOptions {
   username?: string;
   password?: string;
   authHeader?: string;
+  headers?: Record<string, string>;
   sdkName?: string;
   sdkVersion?: string;
   service?: string;
@@ -733,21 +742,21 @@ export interface KafkaSinkOptions {
 }
 
 const KAFKA_SINK_OPTION_KEYS = new Set<keyof KafkaSinkOptions>([
-  'endpoint', 'apiKey', 'username', 'password', 'authHeader', 'sdkName',
-  'sdkVersion', 'service', 'topic', 'timeout', 'retries', 'baseDelay',
-  'maxDelay', 'enableCompression', 'ndjson', 'batchSize', 'flushIntervalMs',
-  'statsHandler',
+  'endpoint', 'apiKey', 'username', 'password', 'authHeader', 'headers',
+  'sdkName', 'sdkVersion', 'service', 'topic', 'timeout', 'retries',
+  'baseDelay', 'maxDelay', 'enableCompression', 'ndjson', 'batchSize',
+  'flushIntervalMs', 'statsHandler',
 ]);
 
 /**
  * Send events to the collector with Kafka routing metadata.
  *
  * This is a thin wrapper over HTTPBatchSink: the collector must have a Kafka
- * sink configured to route events by the `topic`/`service` metadata. All HTTP
- * batch options (credentials, timeouts, retries, ...) are forwarded to the
- * underlying sink, and `topic` is used as the routing `service` (matching the
- * Python SDK's `kafka_sink`). Unsupported keys are rejected rather than
- * silently discarded.
+ * sink configured to route events. All HTTP batch options (credentials,
+ * timeouts, retries, ...) are forwarded to the underlying sink, and when
+ * `topic` is non-empty (after trimming whitespace) it is attached via the
+ * `X-Loza-Kafka-Topic` HTTP header without overwriting `service`. Unsupported
+ * keys are rejected rather than silently discarded.
  */
 export function kafkaSink(config?: Record<string, unknown>): Sink {
   const raw = config ?? {};
@@ -763,11 +772,18 @@ export function kafkaSink(config?: Record<string, unknown>): Sink {
 
   const endpoint = (raw.endpoint as string) || 'http://127.0.0.1:9308/events';
   const topic = raw.topic as string | undefined;
-  const service = topic || (raw.service as string | undefined) || '';
+  const service = (raw.service as string | undefined) || '';
+  const headers: Record<string, string> = {
+    ...((raw.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (typeof topic === 'string' && topic.trim() !== '') {
+    headers[KAFKA_TOPIC_HEADER] = topic;
+  }
 
   return new HTTPBatchSink({
     endpoint,
     service,
+    headers,
     apiKey: raw.apiKey as string | undefined,
     username: raw.username as string | undefined,
     password: raw.password as string | undefined,

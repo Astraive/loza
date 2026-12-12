@@ -4,24 +4,21 @@ import (
 	"context"
 	"errors"
 	"testing"
-
-	"go.opentelemetry.io/otel/trace"
 )
 
 // TestTraceContextPropagation verifies that trace context is extracted from context.Context
 // when StartEvent is called without explicit trace IDs in params.
 // Requirements: 39.1, 39.2, 39.3, 39.4, 39.5, 39.6, 39.8
 func TestTraceContextPropagation(t *testing.T) {
-	t.Run("extracts trace context from OTel span context", func(t *testing.T) {
-		// Create an OTel span context
-		traceID := trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-		spanID := trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8}
-		sc := trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID:    traceID,
-			SpanID:     spanID,
-			TraceFlags: trace.FlagsSampled,
+	t.Run("extracts trace context from registered trace extractor", func(t *testing.T) {
+		expectedTraceID := "0102030405060708090a0b0c0d0e0f10"
+		expectedParentSpanID := "0102030405060708"
+		RegisterTraceExtractor(func(_ context.Context) (string, string) {
+			return expectedTraceID, expectedParentSpanID
 		})
-		ctx := trace.ContextWithSpanContext(context.Background(), sc)
+		t.Cleanup(func() { RegisterTraceExtractor(nil) })
+
+		ctx := context.Background()
 
 		// Create logger with OTelBridge enabled and start event without explicit trace IDs
 		logger, err := New(Test().WithOTelBridge(true))
@@ -36,14 +33,12 @@ func TestTraceContextPropagation(t *testing.T) {
 			t.Fatal("expected event in context")
 		}
 
-		// Verify trace_id is extracted from OTel context
-		expectedTraceID := traceID.String()
+		// Verify trace_id is extracted from context hook
 		if ev.TraceID != expectedTraceID {
 			t.Errorf("expected trace_id=%q, got %q", expectedTraceID, ev.TraceID)
 		}
 
-		// Verify parent_span_id is set to the OTel span ID
-		expectedParentSpanID := spanID.String()
+		// Verify parent_span_id is set to the extracted span ID
 		if ev.ParentID != expectedParentSpanID {
 			t.Errorf("expected parent_span_id=%q, got %q", expectedParentSpanID, ev.ParentID)
 		}
@@ -127,15 +122,11 @@ func TestTraceContextPropagation(t *testing.T) {
 	})
 
 	t.Run("uses explicit trace IDs from params", func(t *testing.T) {
-		// Create an OTel span context (should be ignored)
-		traceID := trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-		spanID := trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8}
-		sc := trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID:    traceID,
-			SpanID:     spanID,
-			TraceFlags: trace.FlagsSampled,
+		RegisterTraceExtractor(func(_ context.Context) (string, string) {
+			return "0102030405060708090a0b0c0d0e0f10", "0102030405060708"
 		})
-		ctx := trace.ContextWithSpanContext(context.Background(), sc)
+		t.Cleanup(func() { RegisterTraceExtractor(nil) })
+		ctx := context.Background()
 
 		// Create logger and start event with explicit trace IDs
 		logger, err := New(Test())

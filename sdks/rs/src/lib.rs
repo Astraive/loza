@@ -1359,6 +1359,7 @@ pub fn OtlpSink(endpoint: impl Into<String>) -> SinkConfig {
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers: std::collections::BTreeMap::new(),
         insecure: false,
         timeout_ms: 2_000,
         max_batch_bytes: 256 * 1024,
@@ -1716,6 +1717,7 @@ pub fn CollectorSinkWithEndpoint(endpoint: impl Into<String>) -> SinkConfig {
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers: std::collections::BTreeMap::new(),
         insecure: false,
         timeout_ms: 2_000,
         max_batch_bytes: 256 * 1024,
@@ -1733,12 +1735,20 @@ pub fn HTTPBatchSink(endpoint: impl Into<String>) -> SinkConfig {
     CollectorSinkWithEndpoint(endpoint)
 }
 
-pub fn KafkaSink(endpoint: impl Into<String>, _topic: impl Into<String>) -> SinkConfig {
+pub const KAFKA_TOPIC_HEADER: &str = "X-Loza-Kafka-Topic";
+
+pub fn KafkaSink(endpoint: impl Into<String>, topic: impl Into<String>) -> SinkConfig {
+    let topic = topic.into();
+    let mut headers = std::collections::BTreeMap::new();
+    if !topic.trim().is_empty() {
+        headers.insert(KAFKA_TOPIC_HEADER.to_string(), topic);
+    }
     SinkConfig::HttpBatch {
         endpoint: endpoint.into(),
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers,
         insecure: false,
         timeout_ms: 2_000,
         max_batch_bytes: 256 * 1024,
