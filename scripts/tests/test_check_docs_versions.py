@@ -1,4 +1,4 @@
-"""Tests for the docs version-drift / historical-banner check."""
+"""Tests for the docs version-drift, historical-banner, and Cortex contract check."""
 
 from __future__ import annotations
 
@@ -68,6 +68,84 @@ def test_version_claims_accept_current_and_newer(tmp_path: Path):
         check_docs_versions.check_version_claims(tmp_path, "0.4.1", ("README.md",))
         == []
     )
+
+
+def test_cortex_version_flags_stale_readme(tmp_path: Path):
+    cortex_dir = tmp_path / "cortex"
+    cortex_dir.mkdir()
+    (cortex_dir / "loza-cortex.yaml").write_text("name: loza-cortex\nversion: 0.4.1\n", encoding="utf-8")
+    (cortex_dir / "README.md").write_text("# Cortex\n\n**Status: v0.2.3 STABLE**\n", encoding="utf-8")
+
+    errors = check_docs_versions.check_cortex_version(tmp_path)
+    assert len(errors) == 1
+    assert "v0.2.3" in errors[0] and "v0.4.1" in errors[0]
+
+    (cortex_dir / "README.md").write_text("# Cortex\n\n**Status: v0.4.1 STABLE**\n", encoding="utf-8")
+    assert check_docs_versions.check_cortex_version(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_token"),
+    [
+        ('{"type": "subscribe", "filter": {}}', "subscribe"),
+        ('{"suggested_remediations": []}', "suggested_remediations"),
+        ("Set CORTEX_WS_PORT=9314", "CORTEX_WS_PORT"),
+        ("Set CORTEX_GRPC_PORT=9313", "CORTEX_GRPC_PORT"),
+        ("| 9314 | Cortex WebSocket |", "9314"),
+    ],
+)
+def test_forbidden_tokens_rejected(tmp_path: Path, content: str, expected_token: str):
+    doc = tmp_path / "doc.md"
+    doc.write_text(content + "\n", encoding="utf-8")
+    errors = check_docs_versions.check_forbidden_tokens(tmp_path, ("doc.md",))
+    assert errors
+    assert any(expected_token in err for err in errors)
+
+
+def test_go_contract_keys_reject_unknown_reconstruct_and_ws_fields(tmp_path: Path):
+    # Minimal Go contract structs
+    (tmp_path / "cortex/internal/models").mkdir(parents=True)
+    (tmp_path / "cortex/internal/api").mkdir(parents=True)
+    (tmp_path / "spec/transport/contracts").mkdir(parents=True)
+    (tmp_path / "cortex/docs").mkdir(parents=True)
+
+    (tmp_path / "cortex/internal/models/reconstruction.go").write_text(
+        'package models\ntype IncidentContext struct {\n\tIncidentID string `json:"incident_id"`\n\tSuggestedActions []string `json:"suggested_actions"`\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "cortex/internal/models/incident.go").write_text(
+        'package models\ntype Symptom struct {\n\tType string `json:"type"`\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "cortex/internal/models/signature.go").write_text(
+        'package models\ntype SimilarIncident struct {\n\tIncidentID string `json:"incident_id"`\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "cortex/internal/models/remediation.go").write_text(
+        'package models\ntype Remediation struct {\n\tAction string `json:"action"`\n}\ntype RemediationFeedback struct {\n\tOutcomeCode int `json:"outcome_code"`\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "spec/transport/contracts/contracts.go").write_text(
+        'package contracts\ntype WebSocketRequest struct {\n\tAction string `json:"action"`\n}\ntype WebSocketResponse struct {\n\tType string `json:"type,omitempty"`\n\tData any `json:"data,omitempty"`\n}\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "cortex/internal/api/websocket.go").write_text(
+        'package api\nfunc (s *Server) executeWebSocketAction() {\n\tswitch req.Action {\n\tcase "healthz":\n\t}\n}\n',
+        encoding="utf-8",
+    )
+
+    (tmp_path / "cortex/docs/api-reference.md").write_text(
+        "### POST /reconstruct\n\n**Response**\n\n```json\n{\"incident_id\": \"inc-1\", \"elapsed_ms\": 10}\n```\n\n"
+        "### POST /feedback/remediation\n\n**Request Body**\n\n```json\n{\"action\": \"rollback\"}\n```\n\n"
+        "### POST /feedback/incident\n\n**Request Body**\n\n```json\n{\"outcome_code\": 200}\n```\n\n"
+        "### GET /ws\n\n```json\n{\"type\": \"subscribe\", \"filter\": {}}\n```\n",
+        encoding="utf-8",
+    )
+
+    errors = check_docs_versions.check_go_contract_keys(tmp_path)
+    assert any("elapsed_ms" in err for err in errors)
+    assert any("filter" in err for err in errors)
+    assert any("healthz" in err for err in errors)
 
 
 def test_main_passes_on_real_repository():
