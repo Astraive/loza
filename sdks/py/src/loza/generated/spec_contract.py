@@ -35,6 +35,21 @@ try:
         LOZA_INGEST_API_VERSION,
         LOZA_EVENT_VERSION,
         MAX_EVENT_BYTES,
+        MAX_BATCH_EVENTS,
+        MAX_BATCH_BYTES,
+        TRANSPORT_DEFAULTS,
+        DEFAULT_CONTENT_TYPE,
+        DEFAULT_ENCODING,
+        DEFAULT_COMPRESSION,
+        DEFAULT_NDJSON,
+        DEFAULT_BATCH_SIZE,
+        DEFAULT_FLUSH_INTERVAL_MS,
+        DEFAULT_MAX_RETRIES,
+        DEFAULT_TOTAL_ATTEMPTS,
+        DEFAULT_BASE_DELAY_MS,
+        DEFAULT_MAX_DELAY_MS,
+        DEFAULT_TIMEOUT_MS,
+        RETRYABLE_HTTP_STATUSES,
         ALLOWED_TOP_LEVEL_FIELDS,
         CANONICAL_FIELDS,
         ALLOWED_KINDS,
@@ -45,6 +60,8 @@ try:
         CollectorAck,
         CollectorError,
         CollectorResponse,
+        clamp_retry_delay_ms,
+        classify_collector_response,
         parse_collector_response,
         looks_like_loza_event,
         normalize_event_aliases,
@@ -77,6 +94,21 @@ except ImportError:
                 LOZA_INGEST_API_VERSION,
                 LOZA_EVENT_VERSION,
                 MAX_EVENT_BYTES,
+                MAX_BATCH_EVENTS,
+                MAX_BATCH_BYTES,
+                TRANSPORT_DEFAULTS,
+                DEFAULT_CONTENT_TYPE,
+                DEFAULT_ENCODING,
+                DEFAULT_COMPRESSION,
+                DEFAULT_NDJSON,
+                DEFAULT_BATCH_SIZE,
+                DEFAULT_FLUSH_INTERVAL_MS,
+                DEFAULT_MAX_RETRIES,
+                DEFAULT_TOTAL_ATTEMPTS,
+                DEFAULT_BASE_DELAY_MS,
+                DEFAULT_MAX_DELAY_MS,
+                DEFAULT_TIMEOUT_MS,
+                RETRYABLE_HTTP_STATUSES,
                 ALLOWED_TOP_LEVEL_FIELDS,
                 CANONICAL_FIELDS,
                 ALLOWED_KINDS,
@@ -87,6 +119,8 @@ except ImportError:
                 CollectorAck,
                 CollectorError,
                 CollectorResponse,
+                clamp_retry_delay_ms,
+                classify_collector_response,
                 parse_collector_response,
                 looks_like_loza_event,
                 normalize_event_aliases,
@@ -128,6 +162,21 @@ except ImportError:
         LOZA_INGEST_API_VERSION = backup.LOZA_INGEST_API_VERSION
         LOZA_EVENT_VERSION = backup.LOZA_EVENT_VERSION
         MAX_EVENT_BYTES = getattr(backup, "MAX_EVENT_BYTES", 65536)
+        MAX_BATCH_EVENTS = getattr(backup, "MAX_BATCH_EVENTS", 1000)
+        MAX_BATCH_BYTES = getattr(backup, "MAX_BATCH_BYTES", 1048576)
+        TRANSPORT_DEFAULTS = getattr(backup, "TRANSPORT_DEFAULTS", {})
+        DEFAULT_CONTENT_TYPE = getattr(backup, "DEFAULT_CONTENT_TYPE", "application/json")
+        DEFAULT_ENCODING = getattr(backup, "DEFAULT_ENCODING", "gzip")
+        DEFAULT_COMPRESSION = getattr(backup, "DEFAULT_COMPRESSION", True)
+        DEFAULT_NDJSON = getattr(backup, "DEFAULT_NDJSON", False)
+        DEFAULT_BATCH_SIZE = getattr(backup, "DEFAULT_BATCH_SIZE", 100)
+        DEFAULT_FLUSH_INTERVAL_MS = getattr(backup, "DEFAULT_FLUSH_INTERVAL_MS", 5000)
+        DEFAULT_MAX_RETRIES = getattr(backup, "DEFAULT_MAX_RETRIES", 3)
+        DEFAULT_TOTAL_ATTEMPTS = getattr(backup, "DEFAULT_TOTAL_ATTEMPTS", 4)
+        DEFAULT_BASE_DELAY_MS = getattr(backup, "DEFAULT_BASE_DELAY_MS", 100)
+        DEFAULT_MAX_DELAY_MS = getattr(backup, "DEFAULT_MAX_DELAY_MS", 30000)
+        DEFAULT_TIMEOUT_MS = getattr(backup, "DEFAULT_TIMEOUT_MS", 5000)
+        RETRYABLE_HTTP_STATUSES = getattr(backup, "RETRYABLE_HTTP_STATUSES", frozenset({429, 503}))
         ALLOWED_TOP_LEVEL_FIELDS = backup.ALLOWED_TOP_LEVEL_FIELDS
         CANONICAL_FIELDS = backup.CANONICAL_FIELDS
         ALLOWED_KINDS = backup.ALLOWED_KINDS
@@ -138,6 +187,12 @@ except ImportError:
         CollectorAck = backup.CollectorAck
         CollectorError = backup.CollectorError
         CollectorResponse = backup.CollectorResponse
+        clamp_retry_delay_ms = getattr(
+            backup,
+            "clamp_retry_delay_ms",
+            lambda delay_ms, max_delay_ms: max(0.0, min(float(delay_ms), float(max_delay_ms))),
+        )
+        classify_collector_response = getattr(backup, "classify_collector_response", None)
         parse_collector_response = backup.parse_collector_response
         looks_like_loza_event = backup.looks_like_loza_event
         normalize_event_aliases = backup.normalize_event_aliases
@@ -157,6 +212,21 @@ __all__ = [
     "LOZA_INGEST_API_VERSION",
     "LOZA_EVENT_VERSION",
     "MAX_EVENT_BYTES",
+    "MAX_BATCH_EVENTS",
+    "MAX_BATCH_BYTES",
+    "TRANSPORT_DEFAULTS",
+    "DEFAULT_CONTENT_TYPE",
+    "DEFAULT_ENCODING",
+    "DEFAULT_COMPRESSION",
+    "DEFAULT_NDJSON",
+    "DEFAULT_BATCH_SIZE",
+    "DEFAULT_FLUSH_INTERVAL_MS",
+    "DEFAULT_MAX_RETRIES",
+    "DEFAULT_TOTAL_ATTEMPTS",
+    "DEFAULT_BASE_DELAY_MS",
+    "DEFAULT_MAX_DELAY_MS",
+    "DEFAULT_TIMEOUT_MS",
+    "RETRYABLE_HTTP_STATUSES",
     "ALLOWED_TOP_LEVEL_FIELDS",
     "CANONICAL_FIELDS",
     "ALLOWED_KINDS",
@@ -167,6 +237,8 @@ __all__ = [
     "CollectorAck",
     "CollectorError",
     "CollectorResponse",
+    "clamp_retry_delay_ms",
+    "classify_collector_response",
     "parse_collector_response",
     "looks_like_loza_event",
     "normalize_event_aliases",

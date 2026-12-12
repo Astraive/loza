@@ -121,10 +121,9 @@ func TestHandleIngestDedupeWindowExpiry(t *testing.T) {
 	cfg.dedupeWindow = 100 * time.Millisecond
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state.ready.Store(true)
 
@@ -189,7 +188,6 @@ func TestSpoolCrashReplay(t *testing.T) {
 	state1.ingestSink = errSink{err: context.DeadlineExceeded}
 	state1.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
 	state1.rng = randSourceForTests()
-	state1.dedupeSeenAt = make(map[string]time.Time)
 	state1.ready.Store(true)
 	state1.sinkHealthy.Store(true)
 	state1.spoolHealthy.Store(true)
@@ -209,7 +207,6 @@ func TestSpoolCrashReplay(t *testing.T) {
 	state2.ingestSink = sink
 	state2.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
 	state2.rng = randSourceForTests()
-	state2.dedupeSeenAt = make(map[string]time.Time)
 	state2.ready.Store(true)
 	state2.sinkHealthy.Store(true)
 	state2.spoolHealthy.Store(true)
@@ -319,11 +316,10 @@ func TestShutdownDrainsSpoolBeforeClosingSinks(t *testing.T) {
 
 	sink := newShutdownOrderSink()
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -372,7 +368,6 @@ func TestDeliveryQueueBackpressuresInsteadOfDropping(t *testing.T) {
 		cfg:           cfg,
 		ingestSink:    &fakeSink{},
 		rng:           randSourceForTests(),
-		dedupeSeenAt:  make(map[string]time.Time),
 		deliveryQueue: make(chan spoolDelivery, 1),
 	}
 	if err := state.ensureProcessor(); err != nil {
@@ -412,7 +407,6 @@ func TestDeliveryQueueReservesBytesBeforePublication(t *testing.T) {
 		cfg:           cfg,
 		ingestSink:    &fakeSink{},
 		rng:           randSourceForTests(),
-		dedupeSeenAt:  make(map[string]time.Time),
 		deliveryQueue: make(chan spoolDelivery),
 	}
 	if err := state.ensureProcessor(); err != nil {
@@ -469,11 +463,10 @@ func TestDLQContainsRawAndReason(t *testing.T) {
 	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   errSink{err: context.DeadlineExceeded},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  errSink{err: context.DeadlineExceeded},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -524,11 +517,10 @@ func TestSpoolLimitRejectsBeforeWriting(t *testing.T) {
 	cfg.spoolFsync = true
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   &fakeSink{},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  &fakeSink{},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -612,11 +604,10 @@ func TestSpoolQueueBytesLimitDropsToDLQ(t *testing.T) {
 	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   &capturedSink{},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  &capturedSink{},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -654,11 +645,10 @@ func TestSpoolReplaySkipsInvalidLinesAndCompacts(t *testing.T) {
 
 	sink := &capturedSink{}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -774,11 +764,10 @@ func TestSpoolBackpressureDoesNotDeadlockDeliveryWorker(t *testing.T) {
 
 		sink := newShutdownOrderSink()
 		state := &collectorState{
-			cfg:          cfg,
-			ingestSink:   sink,
-			rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-			rng:          randSourceForTests(),
-			dedupeSeenAt: make(map[string]time.Time),
+			cfg:         cfg,
+			ingestSink:  sink,
+			rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+			rng:         randSourceForTests(),
 		}
 		state.ready.Store(true)
 		state.sinkHealthy.Store(true)
@@ -881,11 +870,10 @@ func TestSpoolBackpressureDoesNotDeadlockDeliveryWorker(t *testing.T) {
 
 		sink := newShutdownOrderSink()
 		state := &collectorState{
-			cfg:          cfg,
-			ingestSink:   sink,
-			rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-			rng:          randSourceForTests(),
-			dedupeSeenAt: make(map[string]time.Time),
+			cfg:         cfg,
+			ingestSink:  sink,
+			rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+			rng:         randSourceForTests(),
 		}
 		state.ready.Store(true)
 		state.sinkHealthy.Store(true)
@@ -979,11 +967,10 @@ func TestSpoolBackpressureShutdownCompletesCleanly(t *testing.T) {
 
 	sink := newShutdownOrderSink()
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -1072,11 +1059,10 @@ func TestSpoolBackpressureRespectsRequestContextCancel(t *testing.T) {
 
 	sink := newShutdownOrderSink()
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
