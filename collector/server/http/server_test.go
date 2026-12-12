@@ -40,6 +40,7 @@ func (h *routeTestHandlers) HandleBlueprintList(w http.ResponseWriter, r *http.R
 }
 func (h *routeTestHandlers) HandleQuery(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
 func (h *routeTestHandlers) HandleLQLQuery(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
+func (h *routeTestHandlers) HandleLQLCheck(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandlePIIAudit(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandlePolicyValidate(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r)
@@ -98,6 +99,24 @@ func TestBuildMuxCollectorScopedAuthorization(t *testing.T) {
 		})
 	}
 	mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, protect, collectorProtect, "")
+
+	// Verify POST /collectors/{collector}/lql/check enforces the same auth and scope as /lql/query.
+	unauthCheck := httptest.NewRequest(http.MethodPost, "/collectors/orders/lql/check", nil)
+	unauthRec := httptest.NewRecorder()
+	mux.ServeHTTP(unauthRec, unauthCheck)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /collectors/orders/lql/check, got %d", unauthRec.Code)
+	}
+	authCheck := httptest.NewRequest(http.MethodPost, "/collectors/orders/lql/check", nil)
+	authCheck.Header.Set("Authorization", "Bearer test")
+	authCheck.Header.Set("X-Loza-Env", "dev")
+	authRec := httptest.NewRecorder()
+	mux.ServeHTTP(authRec, authCheck)
+	if authRec.Code != http.StatusOK || !handlers.seen || handlers.scope.Name != "orders" {
+		t.Fatalf("expected 200 with orders scope for /collectors/orders/lql/check, got status=%d seen=%v scope=%+v", authRec.Code, handlers.seen, handlers.scope)
+	}
+	handlers.seen = false
+	handlers.scope = AuthorizedCollector{}
 
 	request := func(path string, headers map[string]string) *httptest.ResponseRecorder {
 		t.Helper()

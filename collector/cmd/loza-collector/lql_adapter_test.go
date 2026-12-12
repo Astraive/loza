@@ -511,6 +511,28 @@ func runLQLMockStdioServer() {
 		case "slow":
 			time.Sleep(300 * time.Millisecond)
 			result = map[string]any{"plan": lqlMockPlan("slow")}
+		case "check":
+			if strings.Contains(req.Params.Query, "==") {
+				line, _ := json.Marshal(map[string]any{
+					"id": req.ID,
+					"error": map[string]any{
+						"code":    "check_failed",
+						"message": "LQL check failed",
+						"diagnostics": []map[string]any{{
+							"code":         "LQL003",
+							"severity":     "error",
+							"message":      "unexpected token '==' at position 28, expected expression",
+							"primary_span": map[string]int{"start": 28, "end": 30},
+							"labels":       []any{},
+						}},
+					},
+				})
+				_, _ = writer.Write(line)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
+				continue
+			}
+			result = map[string]any{"ok": true}
 		default:
 			result = map[string]any{"plan": lqlMockPlan(req.Params.Query)}
 		}
@@ -602,5 +624,62 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 		if want := "SELECT '" + query + "'"; body.Plan.SQL != want {
 			t.Fatalf("request %q got SQL %q, want %q (protocol desync)", query, body.Plan.SQL, want)
 		}
+	}
+}
+
+func TestLQLStdioCompilerCheckValidInvalidAndBusy(t *testing.T) {
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiler.Close(context.Background())
+
+	// Valid query returns ok=true with empty diagnostics.
+	okRes, err := compiler.Check(context.Background(), LQLCheckRequest{
+		Source: "from events | limit 10",
+		Target: "duckdb",
+		Limit:  100,
+		Scope:  LQLScope{Collector: "edge-1", Environment: "prod"},
+	})
+	if err != nil {
+		t.Fatalf("expected valid check to succeed, got %v", err)
+	}
+	if !okRes.OK || len(okRes.Diagnostics) != 0 {
+		t.Fatalf("expected ok=true and 0 diagnostics, got %+v", okRes)
+	}
+
+	// Invalid query returns ok=false with structured diagnostics.
+	badRes, err := compiler.Check(context.Background(), LQLCheckRequest{
+		Source: `from events | where service == "api"`,
+		Target: "duckdb",
+		Limit:  100,
+		Scope:  LQLScope{Collector: "edge-1", Environment: "prod"},
+	})
+	if err != nil {
+		t.Fatalf("expected diagnostic check not to return transport error, got %v", err)
+	}
+	if badRes.OK || len(badRes.Diagnostics) != 1 || badRes.Diagnostics[0].Code != "LQL003" {
+		t.Fatalf("expected LQL003 diagnostic, got %+v", badRes)
+	}
+
+	// While the single stdio slot is busy, Check fails fast with ErrLQLCompilerBusy.
+	compiler.sem <- struct{}{}
+	defer func() { <-compiler.sem }()
+	start := time.Now()
+	_, err = compiler.Check(context.Background(), LQLCheckRequest{
+		Source: "from events | limit 10",
+		Target: "duckdb",
+		Limit:  100,
+	})
+	if !errors.Is(err, ErrLQLCompilerBusy) {
+		t.Fatalf("expected ErrLQLCompilerBusy when slot is occupied, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("expected non-blocking busy failure, took %v", elapsed)
 	}
 }

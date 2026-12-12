@@ -207,6 +207,71 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
 }
 
+const lqlCheckMaxTimeout = 1500 * time.Millisecond
+
+func (c *lqlStdioCompiler) Check(ctx context.Context, req LQLCheckRequest) (LQLCheckResult, error) {
+	select {
+	case c.sem <- struct{}{}:
+		defer func() { <-c.sem }()
+	default:
+		return LQLCheckResult{}, ErrLQLCompilerBusy
+	}
+	if req.Limit <= 0 {
+		req.Limit = 1000
+	}
+	if req.Limit > 1000 {
+		req.Limit = 1000
+	}
+	if strings.TrimSpace(req.Source) == "" {
+		return LQLCheckResult{
+			OK:          false,
+			Diagnostics: []LQLDiagnostic{{Code: "LQL000", Severity: "error", Message: "query is empty"}},
+		}, nil
+	}
+	deadline := c.timeout
+	if deadline <= 0 || deadline > lqlCheckMaxTimeout {
+		deadline = lqlCheckMaxTimeout
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.ensureStartedLocked(checkCtx); err != nil {
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(err)
+	}
+	response, err := c.requestLocked(checkCtx, "check", map[string]any{
+		"query":      req.Source,
+		"target":     req.Target,
+		"parameters": req.Parameters,
+		"schema":     nil,
+		"policy": map[string]any{
+			"allowed_sources": []string{"events"},
+			"max_result_rows": req.Limit,
+		},
+		"scope": req.Scope,
+	})
+	if err != nil {
+		_ = c.killLocked()
+		c.restartFailures = 0
+		c.restartNotBefore = time.Time{}
+		c.lastRestartError = err
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(err)
+	}
+	if response.Error != nil {
+		if len(response.Error.Diagnostics) > 0 {
+			return LQLCheckResult{
+				OK:          false,
+				Diagnostics: response.Error.Diagnostics,
+			}, nil
+		}
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
+	}
+	return LQLCheckResult{
+		OK:          true,
+		Diagnostics: []LQLDiagnostic{},
+	}, nil
+}
+
 func (c *lqlStdioCompiler) Close(context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

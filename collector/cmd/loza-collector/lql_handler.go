@@ -48,6 +48,25 @@ type LQLCompileRequest struct {
 	Scope      LQLScope              `json:"scope"`
 }
 
+// LQLCheckRequest is the input accepted by dry-run LQL validation.
+type LQLCheckRequest struct {
+	Source     string                `json:"source"`
+	Parameters map[string]QueryValue `json:"parameters,omitempty"`
+	Limit      int                   `json:"limit"`
+	Target     string                `json:"target"`
+	Scope      LQLScope              `json:"scope"`
+}
+
+// LQLCheckResult is the structured output of dry-run LQL validation.
+type LQLCheckResult struct {
+	OK          bool            `json:"ok"`
+	Diagnostics []LQLDiagnostic `json:"diagnostics"`
+}
+
+// ErrLQLCompilerBusy is returned by Check when the single stdio compiler slot
+// is currently occupied by another request (e.g. POST /lql/query).
+var ErrLQLCompilerBusy = errors.New("lql compiler is busy")
+
 // ParameterizedPlan is the compiler output executed by DuckDB.
 type ParameterizedPlan struct {
 	SQL          string      `json:"sql"`
@@ -79,6 +98,7 @@ type LQLColumn struct {
 // process adapter is developed independently.
 type LQLCompiler interface {
 	Compile(context.Context, LQLCompileRequest) (ParameterizedPlan, error)
+	Check(context.Context, LQLCheckRequest) (LQLCheckResult, error)
 	Close(context.Context) error
 }
 
@@ -232,4 +252,81 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		})
 
 	}
+}
+
+// HandleLQLCheck handles dry-run POST /lql/check. It enforces the same auth,
+// collector scope, and server-owned QueryPolicy as POST /lql/query, and never
+// executes SQL against DuckDB or any connected database.
+func (s *collectorState) HandleLQLCheck(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
+		return
+	}
+	scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context())
+	if !ok || strings.TrimSpace(scope.Name) == "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
+		return
+	}
+	var req LQLRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Query) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query_required"})
+		return
+	}
+	if req.Limit <= 0 || req.Limit > 1000 {
+		req.Limit = 1000
+	}
+	connection, queryTimeout, err := s.databaseConnection(req.Connection)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
+		return
+	}
+	if s.lqlCompiler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+		return
+	}
+	checkTimeout := 2 * time.Second
+	if queryTimeout > 0 && queryTimeout < checkTimeout {
+		checkTimeout = queryTimeout
+	}
+	ctx, cancel := database.BoundedContext(r.Context(), checkTimeout)
+	defer cancel()
+
+	result, err := s.lqlCompiler.Check(ctx, LQLCheckRequest{
+		Source:     req.Query,
+		Parameters: req.Parameters,
+		Limit:      req.Limit,
+		Target:     connection.Backend(),
+		Scope: LQLScope{
+			Collector:   scope.Name,
+			Environment: scope.Environment,
+		},
+	})
+	if err != nil {
+		if errors.Is(err, ErrLQLCompilerBusy) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_busy"})
+			return
+		}
+		var compileErr *LQLCompileError
+		if errors.As(err, &compileErr) && !compileErr.Unavailable {
+			diags := compileErr.Diagnostics
+			if diags == nil {
+				diags = []LQLDiagnostic{}
+			}
+			writeJSON(w, http.StatusOK, LQLCheckResult{
+				OK:          false,
+				Diagnostics: diags,
+			})
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+		return
+	}
+	if result.Diagnostics == nil {
+		result.Diagnostics = []LQLDiagnostic{}
+	}
+	writeJSON(w, http.StatusOK, result)
 }
