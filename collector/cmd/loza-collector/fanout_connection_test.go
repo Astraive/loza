@@ -3,6 +3,8 @@ package main
 import (
 	"reflect"
 	"testing"
+
+	"github.com/astraive/loza/collector/internal/fanout"
 )
 
 // Regression test for MASS-0102: a connection marked enabled: false must not
@@ -11,33 +13,33 @@ func TestApplyFanoutConnectionRejectsDisabledConnection(t *testing.T) {
 	tests := []struct {
 		name       string
 		connection databaseConnectionConfig
-		output     collectorFanoutOutput
+		output     fanout.Output
 	}{
 		{
 			name: "duckdb",
 			connection: databaseConnectionConfig{
-				name: "disabled", backend: fanoutSinkDuckDB, enabled: false,
+				name: "disabled", backend: fanout.SinkDuckDB, enabled: false,
 				path: "/disabled.duckdb", table: "events", rawColumn: "raw", storeRaw: true,
 			},
-			output: collectorFanoutOutput{name: "out", connection: "disabled", sinkType: fanoutSinkDuckDB},
+			output: fanout.Output{Name: "out", Connection: "disabled", SinkType: fanout.SinkDuckDB},
 		},
 		{
 			name: "postgres",
 			connection: databaseConnectionConfig{
-				name: "disabled", backend: fanoutSinkPostgres, enabled: false,
+				name: "disabled", backend: fanout.SinkPostgres, enabled: false,
 				host: "db.internal", port: 5432, database: "events", username: "user", password: "secret",
 				table: "events", rawColumn: "raw", storeRaw: true,
 			},
-			output: collectorFanoutOutput{name: "out", connection: "disabled", sinkType: fanoutSinkPostgres},
+			output: fanout.Output{Name: "out", Connection: "disabled", SinkType: fanout.SinkPostgres},
 		},
 		{
 			name: "clickhouse",
 			connection: databaseConnectionConfig{
-				name: "disabled", backend: fanoutSinkClickHouse, enabled: false,
+				name: "disabled", backend: fanout.SinkClickHouse, enabled: false,
 				hosts: []string{"ch.internal:9000"}, database: "events", username: "user", password: "secret",
 				table: "events", rawColumn: "raw", storeRaw: true,
 			},
-			output: collectorFanoutOutput{name: "out", connection: "disabled", sinkType: fanoutSinkClickHouse},
+			output: fanout.Output{Name: "out", Connection: "disabled", SinkType: fanout.SinkClickHouse},
 		},
 	}
 
@@ -60,33 +62,33 @@ func TestApplyFanoutConnectionRejectsDisabledConnection(t *testing.T) {
 
 func TestApplyFanoutConnectionAppliesEnabledConnection(t *testing.T) {
 	cfg := collectorConfig{databaseConnections: []databaseConnectionConfig{{
-		name: "active", backend: fanoutSinkDuckDB, enabled: true,
+		name: "active", backend: fanout.SinkDuckDB, enabled: true,
 		path: "/active.duckdb", table: "events", rawColumn: "raw", storeRaw: true,
 	}}}
-	output := collectorFanoutOutput{name: "out", connection: "active", sinkType: fanoutSinkDuckDB}
+	output := fanout.Output{Name: "out", Connection: "active", SinkType: fanout.SinkDuckDB}
 
 	if err := applyFanoutConnection(&output, cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if output.duckDBPath != "/active.duckdb" || output.duckDBTable != "events" || output.duckDBRawColumn != "raw" {
+	if output.DuckDBPath != "/active.duckdb" || output.DuckDBTable != "events" || output.DuckDBRawColumn != "raw" {
 		t.Fatalf("enabled connection fields were not applied: %+v", output)
 	}
-	if output.duckDBStoreRaw == nil || !*output.duckDBStoreRaw {
+	if output.DuckDBStoreRaw == nil || !*output.DuckDBStoreRaw {
 		t.Fatalf("enabled connection store_raw was not applied: %+v", output)
 	}
 }
 
 func TestApplyFanoutConnectionSkipsDisabledAndFindsEnabled(t *testing.T) {
 	cfg := collectorConfig{databaseConnections: []databaseConnectionConfig{
-		{name: "disabled", backend: fanoutSinkDuckDB, enabled: false, path: "/disabled.duckdb"},
-		{name: "active", backend: fanoutSinkDuckDB, enabled: true, path: "/active.duckdb"},
+		{name: "disabled", backend: fanout.SinkDuckDB, enabled: false, path: "/disabled.duckdb"},
+		{name: "active", backend: fanout.SinkDuckDB, enabled: true, path: "/active.duckdb"},
 	}}
-	output := collectorFanoutOutput{name: "out", connection: "active"}
+	output := fanout.Output{Name: "out", Connection: "active"}
 
 	if err := applyFanoutConnection(&output, cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if output.duckDBPath != "/active.duckdb" {
-		t.Fatalf("expected enabled connection path, got %q", output.duckDBPath)
+	if output.DuckDBPath != "/active.duckdb" {
+		t.Fatalf("expected enabled connection path, got %q", output.DuckDBPath)
 	}
 }

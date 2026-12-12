@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/fanout"
 	"golang.org/x/time/rate"
 )
 
@@ -28,11 +28,11 @@ type sequenceSink struct {
 // any sink is created, so an earlier fallback cannot be silently overwritten
 // and leak its background flush loop/resources.
 func TestValidateFanoutRolesRejectsMultipleEnabledFallbacks(t *testing.T) {
-	outputs := []collectorFanoutOutput{
-		{name: "fb-a", role: fanoutRoleFallback, enabled: true},
-		{name: "fb-b", role: fanoutRoleFallback, enabled: true},
+	outputs := []fanout.Output{
+		{Name: "fb-a", Role: fanout.RoleFallback, Enabled: true},
+		{Name: "fb-b", Role: fanout.RoleFallback, Enabled: true},
 	}
-	err := validateFanoutRoles(outputs)
+	err := fanout.ValidateRoles(outputs)
 	if err == nil {
 		t.Fatal("expected an error for multiple enabled fallback outputs")
 	}
@@ -42,21 +42,21 @@ func TestValidateFanoutRolesRejectsMultipleEnabledFallbacks(t *testing.T) {
 }
 
 func TestValidateFanoutRolesAllowsSingleEnabledFallback(t *testing.T) {
-	outputs := []collectorFanoutOutput{
-		{name: "fb-a", role: fanoutRoleFallback, enabled: true},
-		{name: "fb-disabled", role: fanoutRoleFallback, enabled: false},
-		{name: "sec", role: fanoutRoleSecondary, enabled: true},
+	outputs := []fanout.Output{
+		{Name: "fb-a", Role: fanout.RoleFallback, Enabled: true},
+		{Name: "fb-disabled", Role: fanout.RoleFallback, Enabled: false},
+		{Name: "sec", Role: fanout.RoleSecondary, Enabled: true},
 	}
-	if err := validateFanoutRoles(outputs); err != nil {
+	if err := fanout.ValidateRoles(outputs); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
 func TestCreateFanoutSinksRejectsMultipleFallbacks(t *testing.T) {
 	cfg := collectorConfig{
-		fanoutOutputs: []collectorFanoutOutput{
-			{name: "fb-a", role: fanoutRoleFallback, enabled: true},
-			{name: "fb-b", role: fanoutRoleFallback, enabled: true},
+		fanoutOutputs: []fanout.Output{
+			{Name: "fb-a", Role: fanout.RoleFallback, Enabled: true},
+			{Name: "fb-b", Role: fanout.RoleFallback, Enabled: true},
 		},
 	}
 	secondary, fallback, dbs, err := createFanoutSinks(cfg)
@@ -342,27 +342,24 @@ func (s *closeTrackingSink) CloseCount() int {
 }
 
 func TestCreateFanoutSinksClosesSinksOnLaterFactoryError(t *testing.T) {
-	originalFactory := fanoutSinkFactory
-	t.Cleanup(func() { fanoutSinkFactory = originalFactory })
-
 	first := &closeTrackingSink{name: "first"}
 	wantErr := errors.New("second sink failed")
-	calls := 0
-	fanoutSinkFactory = func(_ collectorConfig, _ collectorFanoutOutput, _ string) (collectorevent.Sink, *sql.DB, error) {
-		calls++
-		if calls == 1 {
-			return first, nil, nil
-		}
-		return nil, nil, wantErr
+	factories := fanout.Factories{
+		Loki: func(fanout.Output) (collectorevent.Sink, error) {
+			return first, nil
+		},
+		OTLP: func(fanout.Output) (collectorevent.Sink, error) {
+			return nil, wantErr
+		},
 	}
 
 	cfg := testCollectorConfig()
-	cfg.fanoutOutputs = []collectorFanoutOutput{
-		{name: "first", enabled: true, sinkType: fanoutSinkLoki},
-		{name: "second", enabled: true, sinkType: fanoutSinkOTLP},
+	cfg.fanoutOutputs = []fanout.Output{
+		{Name: "first", Enabled: true, SinkType: fanout.SinkLoki},
+		{Name: "second", Enabled: true, SinkType: fanout.SinkOTLP},
 	}
 
-	secondary, fallback, dbs, err := createFanoutSinks(cfg)
+	secondary, fallback, dbs, err := createFanoutSinksWithFactories(cfg, factories)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("expected factory error, got %v", err)
 	}
@@ -375,21 +372,20 @@ func TestCreateFanoutSinksClosesSinksOnLaterFactoryError(t *testing.T) {
 }
 
 func TestCreateFanoutSinksClosesSinksOnConnectionError(t *testing.T) {
-	originalFactory := fanoutSinkFactory
-	t.Cleanup(func() { fanoutSinkFactory = originalFactory })
-
 	first := &closeTrackingSink{name: "first"}
-	fanoutSinkFactory = func(_ collectorConfig, _ collectorFanoutOutput, _ string) (collectorevent.Sink, *sql.DB, error) {
-		return first, nil, nil
+	factories := fanout.Factories{
+		Loki: func(fanout.Output) (collectorevent.Sink, error) {
+			return first, nil
+		},
 	}
 
 	cfg := testCollectorConfig()
-	cfg.fanoutOutputs = []collectorFanoutOutput{
-		{name: "first", enabled: true, sinkType: fanoutSinkLoki},
-		{name: "second", enabled: true, sinkType: fanoutSinkLoki, connection: "missing"},
+	cfg.fanoutOutputs = []fanout.Output{
+		{Name: "first", Enabled: true, SinkType: fanout.SinkLoki},
+		{Name: "second", Enabled: true, SinkType: fanout.SinkLoki, Connection: "missing"},
 	}
 
-	_, _, _, err := createFanoutSinks(cfg)
+	_, _, _, err := createFanoutSinksWithFactories(cfg, factories)
 	if err == nil || !strings.Contains(err.Error(), "unknown database connection") {
 		t.Fatalf("expected unknown connection error, got %v", err)
 	}
@@ -399,26 +395,20 @@ func TestCreateFanoutSinksClosesSinksOnConnectionError(t *testing.T) {
 }
 
 func TestCreateFanoutSinksClosesSinksOnUnsupportedType(t *testing.T) {
-	originalFactory := fanoutSinkFactory
-	t.Cleanup(func() { fanoutSinkFactory = originalFactory })
-
 	first := &closeTrackingSink{name: "first"}
-	calls := 0
-	fanoutSinkFactory = func(cfg collectorConfig, output collectorFanoutOutput, sinkType string) (collectorevent.Sink, *sql.DB, error) {
-		calls++
-		if calls == 1 {
-			return first, nil, nil
-		}
-		return originalFactory(cfg, output, sinkType)
+	factories := fanout.Factories{
+		Loki: func(fanout.Output) (collectorevent.Sink, error) {
+			return first, nil
+		},
 	}
 
 	cfg := testCollectorConfig()
-	cfg.fanoutOutputs = []collectorFanoutOutput{
-		{name: "first", enabled: true, sinkType: fanoutSinkLoki},
-		{name: "second", enabled: true, sinkType: "bogus"},
+	cfg.fanoutOutputs = []fanout.Output{
+		{Name: "first", Enabled: true, SinkType: fanout.SinkLoki},
+		{Name: "second", Enabled: true, SinkType: "bogus"},
 	}
 
-	_, _, _, err := createFanoutSinks(cfg)
+	_, _, _, err := createFanoutSinksWithFactories(cfg, factories)
 	if err == nil || !strings.Contains(err.Error(), "unsupported type") {
 		t.Fatalf("expected unsupported type error, got %v", err)
 	}

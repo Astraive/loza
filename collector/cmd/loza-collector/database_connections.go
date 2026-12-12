@@ -5,14 +5,12 @@ import (
 	"crypto/tls"
 	"database/sql"
 	"fmt"
-	"net"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/astraive/loza/collector/internal/database"
+	"github.com/astraive/loza/collector/internal/fanout"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/marcboeker/go-duckdb"
 )
@@ -82,7 +80,7 @@ func openNamedDuckDB(ctx context.Context, cfg collectorConfig, item databaseConn
 }
 
 func openNamedPostgres(ctx context.Context, cfg collectorConfig, item databaseConnectionConfig) (database.Connection, error) {
-	dsn := postgresDSN(item)
+	dsn := fanout.PostgresDSN(item.host, item.port, item.database, item.username, item.password, item.sslMode)
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return nil, err
@@ -116,19 +114,6 @@ func openNamedClickHouse(ctx context.Context, cfg collectorConfig, item database
 		Database: item.database, Table: item.table, Enabled: item.enabled,
 		Capabilities: []string{"query", "health", "write"},
 	}}, nil
-}
-
-func postgresDSN(item databaseConnectionConfig) string {
-	u := &url.URL{Scheme: "postgres", Host: net.JoinHostPort(item.host, strconv.Itoa(item.port)), Path: "/" + item.database}
-	u.User = url.UserPassword(item.username, item.password)
-	query := u.Query()
-	sslMode := item.sslMode
-	if sslMode == "" {
-		sslMode = "require"
-	}
-	query.Set("sslmode", sslMode)
-	u.RawQuery = query.Encode()
-	return u.String()
 }
 
 func databaseSchemaConfig(cfg collectorConfig, item databaseConnectionConfig) collectorConfig {
