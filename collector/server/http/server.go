@@ -28,6 +28,7 @@ type PublicHandlerSet interface {
 	HandleSink(http.ResponseWriter, *http.Request)
 	HandleSinkTest(http.ResponseWriter, *http.Request)
 	HandleSchemaList(http.ResponseWriter, *http.Request)
+	HandleSchemaFields(http.ResponseWriter, *http.Request)
 	HandleSchemaDiff(http.ResponseWriter, *http.Request)
 	HandleSchemaCheck(http.ResponseWriter, *http.Request)
 	HandleSchemaPublish(http.ResponseWriter, *http.Request)
@@ -217,6 +218,7 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/sinks/{name}", http.HandlerFunc(handlers.HandleSink), "events:read", "events:read")
 	dataRoute("POST", "/sinks/{name}/test", http.HandlerFunc(handlers.HandleSinkTest), "events:write", "events:write")
 	dataRoute("GET", "/schema", http.HandlerFunc(handlers.HandleSchemaList), "schema:read", "events:read")
+	dataRoute("GET", "/schema/fields", http.HandlerFunc(handlers.HandleSchemaFields), "schema:read", "events:read")
 	dataRoute("POST", "/schema/check", http.HandlerFunc(handlers.HandleSchemaCheck), "schema:read", "events:read")
 	dataRoute("POST", "/schema/diff", http.HandlerFunc(handlers.HandleSchemaDiff), "schema:read", "events:read")
 	dataRoute("POST", "/query", http.HandlerFunc(handlers.HandleQuery), "events:read", "events:read")
@@ -237,8 +239,8 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/tail", http.HandlerFunc(handlers.HandleTail), "events:read", "events:read")
 
 	// ── Write endpoints ──────────────────────────────────────────────────
-	dataRoute("POST", "/schema/publish", http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
-	dataRoute("POST", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
+	registerDataRoute("POST", "/schema/publish", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
+	registerDataRoute("POST", "/schema/blueprint", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
 
 	// ── Replay ───────────────────────────────────────────────────────────
 	dataRoute("POST", "/replay", http.HandlerFunc(handlers.HandleReplay), "events:write", "events:write")

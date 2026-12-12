@@ -1,10 +1,12 @@
-# loza.local.yaml — self-contained configuration for local Docker examples,
-# the deploy demo compose files, and the quickstart `docker run` snippet.
+# loza.local.yaml — self-contained configuration for local development,
+# Docker examples, deploy demo compose files, and the quickstart snippet.
 #
 # It intentionally disables API-key auth so the plain `curl` examples work,
+# disables LQL so no external LQL compiler binary is required, allows an
+# ephemeral local-dev encryption key when LOZA_STORAGE_ENCRYPTION_KEY is unset,
 # and uses a relative DuckDB path so no host directories need to exist.
-# Set LOZA_STORAGE_ENCRYPTION_KEY in the environment before starting the
-# collector (the compose files and quickstart below provide a dev-only value).
+# For persistent local storage across restarts, set LOZA_STORAGE_ENCRYPTION_KEY
+# in the environment before starting the collector.
 
 version: "1.0"
 
@@ -39,6 +41,7 @@ routes:
 storage:
   primary: "duckdb"
   encryption_key_env: "LOZA_STORAGE_ENCRYPTION_KEY"
+  allow_ephemeral_key: true
 
 duckdb:
   path: "loza.db"
@@ -72,6 +75,9 @@ duckdb:
 
 reliability:
   mode: "direct"
+
+lql:
+  enabled: false
 
 metrics:
   prometheus: true
