@@ -18,6 +18,9 @@ import (
 	"github.com/astraive/loza/collector/internal/validation"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // ingestRejectResponse builds a standard single-event rejection response.
@@ -472,8 +475,49 @@ func (s *collectorState) handleTail(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func authorizedBatchScope(ctx context.Context) (publichttp.AuthorizedCollector, bool) {
+	if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+		return scope, true
+	}
+	if scope, ok := auth.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+		return publichttp.AuthorizedCollector{Name: scope.Name, Environment: scope.Environment}, true
+	}
+	return publichttp.AuthorizedCollector{}, false
+}
+
 func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]byte) (int, error) {
-	// Per-key event rate limiting (only when auth context is available from HTTP middleware)
+	cfg := s.config()
+	scope, scoped := authorizedBatchScope(ctx)
+
+	if ac := auth.GetAuthContext(ctx); ac != nil {
+		if !auth.HasIngestWritePermission(ac) {
+			return 0, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
+		}
+		explicitCollector := false
+		if !scoped {
+			if md, ok := metadata.FromIncomingContext(ctx); ok {
+				if vals := md.Get("x-loza-collector"); len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+					scope.Name = strings.TrimSpace(vals[0])
+					explicitCollector = true
+				}
+				if vals := md.Get("x-loza-env"); len(vals) > 0 {
+					scope.Environment = strings.TrimSpace(vals[0])
+				}
+			}
+			if scope.Name == "" {
+				scope.Name = strings.TrimSpace(cfg.authDefaultCollector)
+			}
+		}
+		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
+			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
+				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
+				return 0, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
+			}
+			scoped = true
+		}
+	}
+
+	// Per-key event rate limiting (when auth context is available)
 	if s.keyRateLimiter != nil {
 		ac := auth.GetAuthContext(ctx)
 		if ac != nil && ac.MaxEventsPerMinute > 0 {
@@ -515,6 +559,15 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			continue
 		} else {
 			raw = prepared
+		}
+
+		if scoped {
+			stamped, gerr := stampAuthorizedOwnership(raw, scope)
+			if gerr != nil {
+				s.metrics.eventsInvalid.Add(1)
+				continue
+			}
+			raw = stamped
 		}
 
 		if s.dedupeEnabled() {

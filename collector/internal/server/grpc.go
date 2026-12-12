@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -35,6 +37,7 @@ type GRPCServer struct {
 	authEnabled       bool
 	allowLocalDevKeys bool
 	trustedProxies    []*net.IPNet
+	defaultCollector  string
 	keyStore          auth.KeyStore
 	keyCache          *auth.MemoryKeyCache
 	serverSecret      []byte
@@ -78,6 +81,13 @@ func (s *GRPCServer) WithAllowLocalDevKeys(v bool) *GRPCServer {
 // WithTrustedProxies sets the trusted proxy CIDRs for IP-based ABAC checks.
 func (s *GRPCServer) WithTrustedProxies(proxies []*net.IPNet) *GRPCServer {
 	s.trustedProxies = proxies
+	return s
+}
+
+// WithDefaultCollector sets the default collector slug used when gRPC callers
+// do not pass x-loza-collector metadata.
+func (s *GRPCServer) WithDefaultCollector(name string) *GRPCServer {
+	s.defaultCollector = strings.TrimSpace(name)
 	return s
 }
 
@@ -135,10 +145,10 @@ func (s *GRPCServer) Start(ctx context.Context) error {
 	s.srv = grpc.NewServer(opts...)
 
 	lozav1.RegisterCollectorServiceServer(s.srv, &collectorSvcServer{state: s.state})
-	lozav1.RegisterLogIngestServer(s.srv, &logIngestSvcServer{state: s.state})
-	lozav1.RegisterLozaIngestServer(s.srv, &lozaIngestSvcServer{state: s.state})
-	lozav1.RegisterCollectorIngestServer(s.srv, &collectorIngestServer{state: s.state})
-	collectorlogsv1.RegisterLogsServiceServer(s.srv, &otlpLogsServiceServer{state: s.state})
+	lozav1.RegisterLogIngestServer(s.srv, &logIngestSvcServer{state: s.state, defaultCollector: s.defaultCollector})
+	lozav1.RegisterLozaIngestServer(s.srv, &lozaIngestSvcServer{state: s.state, defaultCollector: s.defaultCollector})
+	lozav1.RegisterCollectorIngestServer(s.srv, &collectorIngestServer{state: s.state, defaultCollector: s.defaultCollector})
+	collectorlogsv1.RegisterLogsServiceServer(s.srv, &otlpLogsServiceServer{state: s.state, defaultCollector: s.defaultCollector})
 
 	var err error
 	s.lis, err = net.Listen("tcp", s.cfg.Port)
@@ -213,28 +223,80 @@ func (s *collectorSvcServer) Ready(ctx context.Context, req *lozav1.CollectorSta
 
 type logIngestSvcServer struct {
 	lozav1.UnimplementedLogIngestServer
-	state State
+	state            State
+	defaultCollector string
 }
 
 type lozaIngestSvcServer struct {
 	lozav1.UnimplementedLozaIngestServer
-	state State
+	state            State
+	defaultCollector string
 }
 
 type otlpLogsServiceServer struct {
 	collectorlogsv1.UnimplementedLogsServiceServer
-	state State
+	state            State
+	defaultCollector string
+}
+
+func firstGRPCMetadataValue(md metadata.MD, key string) string {
+	if vals := md.Get(key); len(vals) > 0 {
+		return strings.TrimSpace(vals[0])
+	}
+	return ""
+}
+
+// authorizeGRPCIngest enforces write permissions and collector-grant scope for
+// authenticated gRPC ingestion calls and attaches the authorized collector
+// scope to ctx so downstream ingestion stamps server-owned fields.
+func authorizeGRPCIngest(ctx context.Context, defaultCollector string) (context.Context, error) {
+	ac := auth.GetAuthContext(ctx)
+	if ac == nil {
+		return ctx, nil
+	}
+	if !auth.HasIngestWritePermission(ac) {
+		return ctx, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
+	}
+
+	md, _ := metadata.FromIncomingContext(ctx)
+	collector := firstGRPCMetadataValue(md, "x-loza-collector")
+	explicitCollector := collector != ""
+	if collector == "" {
+		collector = strings.TrimSpace(defaultCollector)
+	}
+	environment := firstGRPCMetadataValue(md, "x-loza-env")
+
+	if len(ac.CollectorGrants) > 0 || explicitCollector {
+		if !ac.AuthorizesCollector(collector, environment, auth.PermEventsWrite) &&
+			!ac.AuthorizesCollector(collector, environment, auth.PermLogsWrite) {
+			return ctx, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
+		}
+		ctx = auth.WithAuthorizedCollector(ctx, collector, environment)
+	}
+	return ctx, nil
+}
+
+func grpcIngestError(err error) error {
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
+	return status.Errorf(codes.Internal, "ingest failed: %v", err)
 }
 
 func (s *logIngestSvcServer) Push(ctx context.Context, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
-	return ingestGRPCBatch(ctx, s.state, batch)
+	return ingestGRPCBatch(ctx, s.state, s.defaultCollector, batch)
 }
 
 func (s *lozaIngestSvcServer) Ingest(ctx context.Context, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
-	return ingestGRPCBatch(ctx, s.state, batch)
+	return ingestGRPCBatch(ctx, s.state, s.defaultCollector, batch)
 }
 
 func (s *lozaIngestSvcServer) IngestStream(stream lozav1.LozaIngest_IngestStreamServer) error {
+	ctx, err := authorizeGRPCIngest(stream.Context(), s.defaultCollector)
+	if err != nil {
+		return err
+	}
+
 	var (
 		totalAccepted int64
 		totalRejected int64
@@ -257,7 +319,7 @@ func (s *lozaIngestSvcServer) IngestStream(stream lozav1.LozaIngest_IngestStream
 			}
 			return status.Errorf(codes.Internal, "stream recv failed: %v", err)
 		}
-		resp, err := ingestGRPCBatch(stream.Context(), s.state, batch)
+		resp, err := ingestGRPCBatch(ctx, s.state, s.defaultCollector, batch)
 		if err != nil {
 			return err
 		}
@@ -269,7 +331,12 @@ func (s *lozaIngestSvcServer) IngestStream(stream lozav1.LozaIngest_IngestStream
 	}
 }
 
-func ingestGRPCBatch(ctx context.Context, state State, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
+func ingestGRPCBatch(ctx context.Context, state State, defaultCollector string, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
+	var err error
+	ctx, err = authorizeGRPCIngest(ctx, defaultCollector)
+	if err != nil {
+		return nil, err
+	}
 	if batch == nil || batch.Events == nil {
 		return &lozav1.PushResponse{}, nil
 	}
@@ -293,7 +360,7 @@ func ingestGRPCBatch(ctx context.Context, state State, batch *lozav1.RawEventBat
 
 	accepted, err := state.Ingest(ctx, events)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "ingest failed: %v", err)
+		return nil, grpcIngestError(err)
 	}
 
 	resp.Accepted = int64(accepted)
@@ -304,6 +371,10 @@ func ingestGRPCBatch(ctx context.Context, state State, batch *lozav1.RawEventBat
 }
 
 func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1.ExportLogsServiceRequest) (*collectorlogsv1.ExportLogsServiceResponse, error) {
+	ctx, err := authorizeGRPCIngest(ctx, s.defaultCollector)
+	if err != nil {
+		return nil, err
+	}
 	events, err := otlpconv.ConvertExportLogsRequest(req, otlpconv.Config{
 		SchemaVersion:  "v1",
 		EventVersion:   "v1",
@@ -313,7 +384,7 @@ func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1
 		return nil, status.Errorf(codes.InvalidArgument, "otlp conversion failed: %v", err)
 	}
 	if _, err := s.state.Ingest(ctx, events); err != nil {
-		return nil, status.Errorf(codes.Internal, "ingest failed: %v", err)
+		return nil, grpcIngestError(err)
 	}
 	return &collectorlogsv1.ExportLogsServiceResponse{}, nil
 }
@@ -321,10 +392,15 @@ func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1
 // collectorIngestServer implements the CollectorIngest gRPC service for SDK lightweight connectors.
 type collectorIngestServer struct {
 	lozav1.UnimplementedCollectorIngestServer
-	state State
+	state            State
+	defaultCollector string
 }
 
 func (s *collectorIngestServer) Ingest(ctx context.Context, batch *lozav1.IngestBatch) (*lozav1.IngestResponse, error) {
+	ctx, err := authorizeGRPCIngest(ctx, s.defaultCollector)
+	if err != nil {
+		return nil, err
+	}
 	if batch == nil || len(batch.Events) == 0 {
 		return &lozav1.IngestResponse{}, nil
 	}
@@ -366,7 +442,7 @@ func (s *collectorIngestServer) Ingest(ctx context.Context, batch *lozav1.Ingest
 	if len(rawEvents) > 0 {
 		n, err := s.state.Ingest(ctx, rawEvents)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "ingest failed: %v", err)
+			return nil, grpcIngestError(err)
 		}
 		accepted = int64(n)
 		rejected = int64(len(rawEvents)) - accepted
@@ -381,6 +457,11 @@ func (s *collectorIngestServer) Ingest(ctx context.Context, batch *lozav1.Ingest
 }
 
 func (s *collectorIngestServer) IngestStream(stream lozav1.CollectorIngest_IngestStreamServer) error {
+	ctx, err := authorizeGRPCIngest(stream.Context(), s.defaultCollector)
+	if err != nil {
+		return err
+	}
+
 	var totalAccepted int64
 	var totalRejected int64
 	var totalInvalid int64
@@ -401,7 +482,7 @@ func (s *collectorIngestServer) IngestStream(stream lozav1.CollectorIngest_Inges
 		}
 
 		batch := &lozav1.IngestBatch{Events: []*lozav1.Event{event}}
-		resp, err := s.Ingest(stream.Context(), batch)
+		resp, err := s.Ingest(ctx, batch)
 		if err != nil {
 			return err
 		}
