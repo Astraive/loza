@@ -59,14 +59,10 @@ func bufferContents(s *sink) string {
 	return s.buf.String()
 }
 
-// TestFlushSerializesWithConcurrentWriteEvent reproduces the race behind
-// MASS-0252. drain() used to release mu before PutObject, so a WriteEvent
-// batch and a ticker/Flush batch could own disjoint payloads at once. On a
-// partial failure restore() would prepend the failed payload ahead of records
-// appended in the meantime, reordering or duplicating NDJSON records. The
-// fix serializes the whole drain+upload+restore cycle under uploadMu, so a
-// concurrent WriteEvent must wait while a flush upload is in flight.
-func TestFlushSerializesWithConcurrentWriteEvent(t *testing.T) {
+// TestWriteEventAndWriteBatchDoNotBlockOnInFlightPut verifies that concurrent
+// WriteEvent and WriteBatch calls only acquire s.mu for buffer appends/drains
+// and do not block waiting for an in-flight PutObject network call.
+func TestWriteEventAndWriteBatchDoNotBlockOnInFlightPut(t *testing.T) {
 	entered := make(chan struct{})
 	var enteredOnce sync.Once
 	release := make(chan struct{})
@@ -81,7 +77,7 @@ func TestFlushSerializesWithConcurrentWriteEvent(t *testing.T) {
 	s := newMockSink(httpClient, 100) // large batch: only Flush uploads here
 	ctx := context.Background()
 
-	if err := s.WriteEvent(ctx, []byte("rec1\n"), nil); err != nil {
+	if err := s.WriteEvent(ctx, []byte(`{"id":"rec1"}`), nil); err != nil {
 		t.Fatalf("seed write failed: %v", err)
 	}
 
@@ -94,19 +90,35 @@ func TestFlushSerializesWithConcurrentWriteEvent(t *testing.T) {
 		t.Fatal("flush upload did not start")
 	}
 
+	// While Flush is blocked in PutObject, both WriteEvent and WriteBatch must
+	// append to the buffer immediately without blocking on the network call.
 	writeDone := make(chan error, 1)
-	go func() { writeDone <- s.WriteEvent(ctx, []byte("rec2\n"), nil) }()
-
-	// The in-flight flush owns the buffer. A concurrent WriteEvent must not
-	// append while it is uploading; before the fix it completed immediately
-	// and mutated the buffer behind the uploader's back.
+	go func() { writeDone <- s.WriteEvent(ctx, []byte(`{"id":"rec2"}`), nil) }()
 	select {
 	case err := <-writeDone:
-		t.Fatalf("WriteEvent completed during an in-flight upload (err=%v): buffer=%q", err, bufferContents(s))
-	case <-time.After(300 * time.Millisecond):
+		if err != nil {
+			t.Fatalf("concurrent WriteEvent failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("WriteEvent blocked on an in-flight PutObject")
 	}
-	if got := bufferContents(s); got != "" {
-		t.Fatalf("buffer was mutated during an in-flight upload: %q", got)
+
+	batchDone := make(chan error, 1)
+	go func() {
+		batchDone <- s.WriteBatch(ctx, [][]byte{
+			[]byte(`{"id":"rec3"}`),
+			[]byte(`{"id":"rec4"}`),
+		})
+	}()
+	select {
+	case err := <-batchDone:
+		if err != nil {
+			t.Fatalf("concurrent WriteBatch failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("WriteBatch blocked on an in-flight PutObject")
 	}
 
 	close(release)
@@ -119,18 +131,99 @@ func TestFlushSerializesWithConcurrentWriteEvent(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("flush did not complete")
 	}
-	select {
-	case err := <-writeDone:
-		if err != nil {
-			t.Fatalf("write failed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("concurrent write did not complete")
+
+	got := bufferContents(s)
+	want := "{\"id\":\"rec2\"}\n{\"id\":\"rec3\"}\n{\"id\":\"rec4\"}\n"
+	if got != want {
+		t.Fatalf("unexpected buffer after concurrent writes:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+// TestConcurrentRestoresPreserveNDJSONAndFlushOnClose verifies that concurrent
+// failed uploads restore intact NDJSON records without corrupting line
+// boundaries and that Close flushes all restored records.
+func TestConcurrentRestoresPreserveNDJSONAndFlushOnClose(t *testing.T) {
+	var mu sync.Mutex
+	var uploaded []string
+	var failCalls int
+
+	httpClient := &scriptedHTTPClient{
+		do: func(req *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			failCalls++
+			call := failCalls
+			mu.Unlock()
+			// Fail the first two concurrent uploads so both trigger restore().
+			if call <= 2 {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Status:     "500 Internal Server Error",
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader("err")),
+				}, nil
+			}
+			mu.Lock()
+			uploaded = append(uploaded, string(body))
+			mu.Unlock()
+			return putObjectOKResponse(), nil
+		},
 	}
 
-	// rec1 was flushed; rec2 is appended only after that upload finished,
-	// so no record is reordered or duplicated.
-	if got := bufferContents(s); got != "rec2\n" {
-		t.Fatalf("unexpected final buffer: %q", got)
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("key", "secret", ""),
+		HTTPClient:  httpClient,
+		Retryer:     func() aws.Retryer { return aws.NopRetryer{} },
+	})
+	s := &sink{
+		cfg: Config{
+			Client:      client,
+			Bucket:      "test-bucket",
+			ObjectKeyFn: func() string { return "archive/test.ndjson" },
+		},
+		batchSize: 2,
+		stop:      make(chan struct{}),
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = s.WriteBatch(context.Background(), [][]byte{
+			[]byte(`{"id":"a1"}`),
+			[]byte(`{"id":"a2"}`),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = s.WriteBatch(context.Background(), [][]byte{
+			[]byte(`{"id":"b1"}`),
+			[]byte(`{"id":"b2"}`),
+		})
+	}()
+	wg.Wait()
+
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploaded) != 1 {
+		t.Fatalf("expected 1 final flush upload, got %d", len(uploaded))
+	}
+	lines := strings.Split(strings.TrimSpace(uploaded[0]), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 intact NDJSON lines, got %d: %q", len(lines), uploaded[0])
+	}
+	seen := make(map[string]bool, 4)
+	for _, line := range lines {
+		seen[line] = true
+	}
+	for _, want := range []string{`{"id":"a1"}`, `{"id":"a2"}`, `{"id":"b1"}`, `{"id":"b2"}`} {
+		if !seen[want] {
+			t.Fatalf("missing restored record %s in final flush %q", want, uploaded[0])
+		}
 	}
 }

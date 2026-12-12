@@ -1,9 +1,14 @@
 package clickhouse
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
 func TestNewRejectsInvalidTableIdentifier(t *testing.T) {
@@ -69,4 +74,161 @@ func TestNewRejectsRawColumnConflict(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "conflicts with schema column") {
 		t.Fatalf("expected raw-column conflict error, got: %v", err)
 	}
+}
+
+type fakeClickHouseBatch struct {
+	driver.Batch
+	rows      [][]any
+	sent      int
+	aborted   int
+	appendErr error
+	sendErr   error
+}
+
+func (b *fakeClickHouseBatch) Append(v ...any) error {
+	if b.appendErr != nil {
+		return b.appendErr
+	}
+	row := append([]any(nil), v...)
+	b.rows = append(b.rows, row)
+	return nil
+}
+
+func (b *fakeClickHouseBatch) Send() error {
+	b.sent++
+	return b.sendErr
+}
+
+func (b *fakeClickHouseBatch) Abort() error {
+	b.aborted++
+	return nil
+}
+
+type fakeClickHouseConn struct {
+	driver.Conn
+	queries    []string
+	batch      *fakeClickHouseBatch
+	prepareErr error
+}
+
+func (c *fakeClickHouseConn) PrepareBatch(_ context.Context, query string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
+	c.queries = append(c.queries, query)
+	if c.prepareErr != nil {
+		return nil, c.prepareErr
+	}
+	return c.batch, nil
+}
+
+func TestWriteBatchRawOnlyMode(t *testing.T) {
+	batch := &fakeClickHouseBatch{}
+	conn := &fakeClickHouseConn{batch: batch}
+	s := &sink{
+		conn:      conn,
+		table:     "`loza_events`",
+		rawColumn: "`raw`",
+	}
+
+	events := [][]byte{
+		[]byte(`{"event_id":"e1"}`),
+		[]byte(`{"event_id":"e2"}`),
+	}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch raw-only failed: %v", err)
+	}
+	wantSQL := "INSERT INTO `loza_events` (`raw`) VALUES"
+	if len(conn.queries) != 1 || conn.queries[0] != wantSQL {
+		t.Fatalf("PrepareBatch SQL = %v, want [%q]", conn.queries, wantSQL)
+	}
+	if batch.sent != 1 {
+		t.Fatalf("batch.Send() calls = %d, want 1", batch.sent)
+	}
+	wantRows := [][]any{
+		{`{"event_id":"e1"}`},
+		{`{"event_id":"e2"}`},
+	}
+	if !reflect.DeepEqual(batch.rows, wantRows) {
+		t.Fatalf("appended rows = %#v, want %#v", batch.rows, wantRows)
+	}
+}
+
+func TestWriteBatchSchemaModeWithStoreRawEnabledAndDisabled(t *testing.T) {
+	schema := map[string]string{
+		"event_id": "event_id",
+		"service":  "service",
+	}
+	columns := []string{"event_id", "service"}
+	events := [][]byte{
+		[]byte(`{"event_id":"e1","service":"api"}`),
+		[]byte(`{"event_id":"e2","service":"worker"}`),
+	}
+
+	t.Run("storeRaw=true", func(t *testing.T) {
+		batch := &fakeClickHouseBatch{}
+		conn := &fakeClickHouseConn{batch: batch}
+		s := &sink{
+			conn:      conn,
+			table:     "`loza_events`",
+			rawColumn: "`raw`",
+			schema:    schema,
+			columns:   columns,
+			storeRaw:  true,
+		}
+		if err := s.WriteBatch(context.Background(), events); err != nil {
+			t.Fatalf("WriteBatch schema+raw failed: %v", err)
+		}
+		wantSQL := "INSERT INTO `loza_events` (`event_id`, `service`, `raw`) VALUES"
+		if len(conn.queries) != 1 || conn.queries[0] != wantSQL {
+			t.Fatalf("PrepareBatch SQL = %v, want [%q]", conn.queries, wantSQL)
+		}
+		if batch.sent != 1 || len(batch.rows) != 2 {
+			t.Fatalf("expected 1 Send and 2 rows, got sent=%d rows=%d", batch.sent, len(batch.rows))
+		}
+		if len(batch.rows[0]) != 3 || batch.rows[0][2] != `{"event_id":"e1","service":"api"}` {
+			t.Fatalf("unexpected row[0]: %#v", batch.rows[0])
+		}
+	})
+
+	t.Run("storeRaw=false", func(t *testing.T) {
+		batch := &fakeClickHouseBatch{}
+		conn := &fakeClickHouseConn{batch: batch}
+		s := &sink{
+			conn:      conn,
+			table:     "`loza_events`",
+			rawColumn: "`raw`",
+			schema:    schema,
+			columns:   columns,
+			storeRaw:  false,
+		}
+		if err := s.WriteBatch(context.Background(), events); err != nil {
+			t.Fatalf("WriteBatch schema-only failed: %v", err)
+		}
+		wantSQL := "INSERT INTO `loza_events` (`event_id`, `service`) VALUES"
+		if len(conn.queries) != 1 || conn.queries[0] != wantSQL {
+			t.Fatalf("PrepareBatch SQL = %v, want [%q]", conn.queries, wantSQL)
+		}
+		if batch.sent != 1 || len(batch.rows) != 2 {
+			t.Fatalf("expected 1 Send and 2 rows, got sent=%d rows=%d", batch.sent, len(batch.rows))
+		}
+		if len(batch.rows[0]) != 2 {
+			t.Fatalf("unexpected row[0] width: %#v", batch.rows[0])
+		}
+	})
+
+	t.Run("append error aborts batch", func(t *testing.T) {
+		wantErr := errors.New("append boom")
+		batch := &fakeClickHouseBatch{appendErr: wantErr}
+		conn := &fakeClickHouseConn{batch: batch}
+		s := &sink{
+			conn:      conn,
+			table:     "`loza_events`",
+			rawColumn: "`raw`",
+		}
+		err := s.WriteBatch(context.Background(), events)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("WriteBatch err = %v, want %v", err, wantErr)
+		}
+		if batch.aborted != 1 || batch.sent != 0 {
+			t.Fatalf("expected aborted=1 sent=0, got aborted=%d sent=%d", batch.aborted, batch.sent)
+		}
+	})
 }

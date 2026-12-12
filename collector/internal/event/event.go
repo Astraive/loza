@@ -15,6 +15,12 @@ type Sink interface {
 	Close(ctx context.Context) error
 }
 
+// BatchSink is an optional interface that Sink implementations may satisfy
+// to write multiple encoded events in a single batch operation.
+type BatchSink interface {
+	WriteBatch(ctx context.Context, events [][]byte) error
+}
+
 // Level represents collector-side event severity.
 type Level uint8
 

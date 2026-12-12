@@ -10,6 +10,8 @@ import (
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/sinks/internal/atrest"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -28,8 +30,14 @@ type Config struct {
 	EncryptKey string
 }
 
+type pgxPool interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+	Close()
+}
+
 type sink struct {
-	pool        *pgxpool.Pool
+	pool        pgxPool
 	rawColumn   string
 	schema      map[string]string
 	columns     []string
@@ -39,6 +47,8 @@ type sink struct {
 	encryptRaw  bool
 	encryptKey  string
 }
+
+var _ collectorevent.BatchSink = (*sink)(nil)
 
 var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -154,6 +164,57 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	}
 	_, err = s.pool.Exec(ctx, s.schemaQuery, values...)
 	return err
+}
+
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	if len(s.columns) == 0 {
+		for _, encoded := range events {
+			value := string(encoded)
+			if s.encryptRaw {
+				enc, err := atrest.EncryptString(encoded, s.encryptKey)
+				if err != nil {
+					return err
+				}
+				value = enc
+			}
+			batch.Queue(s.rawQuery, value)
+		}
+	} else {
+		for _, encoded := range events {
+			values, err := projection.ProjectValues(encoded, s.schema, s.columns)
+			if err != nil {
+				return err
+			}
+			if s.storeRaw {
+				if s.encryptRaw {
+					enc, err := atrest.EncryptString(encoded, s.encryptKey)
+					if err != nil {
+						return err
+					}
+					values = append(values, enc)
+				} else {
+					values = append(values, string(encoded))
+				}
+			}
+			batch.Queue(s.schemaQuery, values...)
+		}
+	}
+
+	br := s.pool.SendBatch(ctx, batch)
+	var firstErr error
+	for range events {
+		if _, err := br.Exec(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if closeErr := br.Close(); closeErr != nil && firstErr == nil {
+		firstErr = closeErr
+	}
+	return firstErr
 }
 
 func (s *sink) Flush(_ context.Context) error { return nil }
