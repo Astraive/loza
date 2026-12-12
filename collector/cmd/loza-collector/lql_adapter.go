@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,12 +46,35 @@ type lqlStdioCompiler struct {
 	activeReaders atomic.Int64
 }
 
+func resolveLQLBinary(binary string) (string, error) {
+	trimmed := strings.TrimSpace(binary)
+	if trimmed == "" {
+		return "", errors.New("lql compiler binary is empty; set lql.binary or set lql.enabled: false for local development")
+	}
+	if info, err := os.Stat(trimmed); err == nil && !info.IsDir() {
+		return trimmed, nil
+	}
+	if resolved, err := exec.LookPath(trimmed); err == nil {
+		return resolved, nil
+	}
+	if filepath.IsAbs(trimmed) {
+		if resolved, err := exec.LookPath(filepath.Base(trimmed)); err == nil {
+			return resolved, nil
+		}
+	}
+	return "", fmt.Errorf("lql compiler binary %q not found (and %q not found in PATH); install the lql binary, set lql.binary to its path, or set lql.enabled: false for local development", trimmed, filepath.Base(trimmed))
+}
+
 func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCompiler, error) {
 	if strings.TrimSpace(cfg.lqlBinary) == "" {
-		return nil, errors.New("lql compiler binary is empty")
+		return nil, errors.New("lql compiler binary is empty; set lql.binary or set lql.enabled: false for local development")
 	}
 	if cfg.lqlMaxConcurrent > 1 {
 		return nil, errors.New("lql stdio compiler supports exactly one concurrent request")
+	}
+	resolvedBinary, err := resolveLQLBinary(cfg.lqlBinary)
+	if err != nil {
+		return nil, err
 	}
 	startup := cfg.lqlStartupTimeout
 	if startup <= 0 {
@@ -61,7 +86,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 	}
 	maxConcurrent := 1
 	compiler := &lqlStdioCompiler{
-		binary: cfg.lqlBinary, protocol: cfg.lqlExpectedProtocol,
+		binary: resolvedBinary, protocol: cfg.lqlExpectedProtocol,
 		compiler: cfg.lqlExpectedCompiler, language: cfg.lqlExpectedLanguage,
 		timeout: compileTimeout, startupTimeout: startup, sem: make(chan struct{}, maxConcurrent),
 	}

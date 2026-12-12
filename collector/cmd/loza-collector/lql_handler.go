@@ -302,7 +302,6 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		}
 		offset = decodedOffset
 	}
-
 	ctx, cancel := database.BoundedContext(r.Context(), queryTimeout)
 	defer cancel()
 	if s.lqlCompiler == nil {
@@ -365,7 +364,6 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed", "request_id": requestID})
 		return
 	}
-
 	var pageRows [][]any
 	hasMore := false
 	if offset < len(queryResult.Rows) {
