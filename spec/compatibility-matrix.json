@@ -1,0 +1,55 @@
+{
+  "manifest_version": 1,
+  "active_schema_version": "v1",
+  "protocol": {
+    "ingest_api_version": "v1",
+    "lql_protocol_version": 1,
+    "lql_language_version": "0.1"
+  },
+  "components": {
+    "loza": {
+      "repository": "Astraive/loza",
+      "version": "0.4.1",
+      "ref": "main",
+      "manifest": "loza.yaml"
+    },
+    "lql": {
+      "repository": "Astraive/lql",
+      "version": "0.5.1",
+      "ref": "main",
+      "manifest": "lql.yaml",
+      "protocol_version": 1,
+      "language_version": "0.1",
+      "binaries": {
+        "linux-x64": {
+          "asset": "lql-linux-x64",
+          "sha256": "3e8eb6d42ea3cf864ca9af50dab37834ba8363e4a89253898e214746d047bd89"
+        },
+        "linux-arm64": {
+          "asset": "lql-linux-arm64",
+          "sha256": "afd287f33b7167047ef66d35cd2e18d4338b98e78da423848651f5cfe2ea69af"
+        }
+      }
+    },
+    "lozana": {
+      "repository": "Astraive/lozana",
+      "version": "0.3.1",
+      "ref": "main",
+      "manifest": "lozana.yaml"
+    }
+  },
+  "supported_combinations": [
+    {
+      "loza": "0.4.1",
+      "lql": "0.5.1",
+      "lozana": "0.3.1",
+      "schema_version": "v1",
+      "ingest_api_version": "v1",
+      "lql_protocol_version": 1,
+      "lql_language_version": "0.1",
+      "status": "Active",
+      "support_ends": "N/A",
+      "notes": "Current stable cross-repository release line"
+    }
+  ]
+}

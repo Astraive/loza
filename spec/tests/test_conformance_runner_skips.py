@@ -123,6 +123,47 @@ class TestSkippedCheckAccounting(unittest.TestCase):
         self.assertIn("WARNING", stderr.getvalue())
         self.assertIn("no collector", stderr.getvalue())
 
+    def test_fail_on_skip_exits_nonzero_on_partial_skip(self):
+        pass_check = _check("state_machine")
+        skip_check = _check("collector_integration")
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [pass_check, skip_check]}),
+            mock.patch.object(
+                runner, "_run_check", return_value=_passed_result(pass_check)
+            ),
+            mock.patch.object(runner, "_is_collector_reachable", return_value=False),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["runner.py", "--sdk", "go", "--group", "all", "--fail-on-skip"],
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(stderr),
+        ):
+            exit_code = runner.main()
+        self.assertEqual(exit_code, 1)
+        self.assertIn("ERROR", stderr.getvalue())
+        self.assertIn("--fail-on-skip", stderr.getvalue())
+
+    def test_fail_on_skip_succeeds_when_no_checks_skip(self):
+        pass_check = _check("state_machine")
+        with (
+            mock.patch.object(runner, "SDK_GROUPS", {"go": [pass_check]}),
+            mock.patch.object(
+                runner, "_run_check", return_value=_passed_result(pass_check)
+            ),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["runner.py", "--sdk", "go", "--group", "all", "--fail-on-skip"],
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            exit_code = runner.main()
+        self.assertEqual(exit_code, 0)
+
     def test_json_main_writes_only_json_to_stdout(self):
         check = runner.Check(
             "go",

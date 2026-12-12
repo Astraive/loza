@@ -4,15 +4,29 @@ on:
   push:
     branches: [main]
     paths:
+      - "loza.yaml"
       - "spec/**"
       - "sdks/js/**"
+      - "collector/loza-collector.defaults.yaml"
+      - "collector/Dockerfile"
+      - "collector/deploy/Dockerfile.collector"
+      - "collector/deploy/docker/Dockerfile.collector"
+      - "collector/deploy/helm/loza/values.yaml"
+      - ".github/workflows/publish-docker.yml"
       - ".github/workflows/spec-ci.yml"
   pull_request:
     branches: [main]
     paths:
+      - "loza.yaml"
       - "spec/**"
       - ".github/workflows/spec-ci.yml"
       - "sdks/js/**"
+      - "collector/loza-collector.defaults.yaml"
+      - "collector/Dockerfile"
+      - "collector/deploy/Dockerfile.collector"
+      - "collector/deploy/docker/Dockerfile.collector"
+      - "collector/deploy/helm/loza/values.yaml"
+      - ".github/workflows/publish-docker.yml"
 
 permissions:
   contents: read
@@ -59,6 +73,11 @@ jobs:
       - name: Check spec contract
         working-directory: spec
         run: python scripts/check_spec_contract.py
+      - name: Check compatibility matrix and LQL version pins
+        working-directory: spec
+        run: |
+          python scripts/check_compatibility_matrix.py
+          python -m unittest tests/test_check_compatibility_matrix.py -v
 
   conformance-check:
     name: Verify grouped SDK conformance
