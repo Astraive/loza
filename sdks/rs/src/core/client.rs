@@ -949,6 +949,48 @@ mod tests {
         Some(rustls::StreamOwned::new(conn, stream))
     }
 
+    fn read_http_request<R: Read>(reader: &mut R) -> bool {
+        let mut req = Vec::new();
+        let mut buf = [0_u8; 4096];
+        let header_end = loop {
+            let Ok(read) = reader.read(&mut buf) else {
+                return false;
+            };
+            if read == 0 {
+                return false;
+            }
+            req.extend_from_slice(&buf[..read]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&req[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        while req.len() < header_end + content_length {
+            let Ok(read) = reader.read(&mut buf) else {
+                return false;
+            };
+            if read == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..read]);
+        }
+
+        true
+    }
+
     fn spawn_tls_collector() -> (u16, thread::JoinHandle<()>) {
         use ureq::rustls;
 
@@ -981,14 +1023,11 @@ mod tests {
                 let Ok((stream, _)) = listener.accept() else {
                     break;
                 };
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let Some(mut tls) = accept_tls(&server_config, stream) else {
                     continue;
                 };
-                let mut buf = [0_u8; 4096];
-                let Ok(read) = tls.read(&mut buf) else {
-                    continue;
-                };
-                if read == 0 {
+                if !read_http_request(&mut tls) {
                     continue;
                 }
                 let body = r#"{"status":"accepted"}"#;
@@ -999,6 +1038,11 @@ mod tests {
                 );
                 let _ = tls.write_all(response.as_bytes());
                 let _ = tls.flush();
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+                let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+                let mut drain = [0_u8; 64];
+                while matches!(tls.read(&mut drain), Ok(n) if n > 0) {}
                 break;
             }
         });
