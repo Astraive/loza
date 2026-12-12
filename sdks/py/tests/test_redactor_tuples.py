@@ -59,3 +59,39 @@ def test_redact_patterns_descends_into_tuples() -> None:
     assert isinstance(result["items"], tuple)
     assert result["items"][0]["note"] == redactor.REDACTED_VALUE
     assert result["items"][0]["keep"] == "fine"
+
+
+def test_redactors_preserve_caller_immutability_for_containers_and_mutable_leaves() -> None:
+    def _make_payload() -> dict:
+        return {
+            "password": "secret",
+            "nested": {"list": [1, 2], "tags": {"a", "b"}, "raw": bytearray(b"abc")},
+            "tuple_leaves": ({"x"}, bytearray(b"xyz")),
+        }
+
+    redactors = (
+        redactor.redact_keys("password"),
+        redactor.hash_keys("password"),
+        redactor.drop_keys("password"),
+        redactor.mask_keys("password"),
+        redactor.redact_patterns(r"secret"),
+    )
+
+    for fn in redactors:
+        payload = _make_payload()
+        result = fn(payload)
+
+        # Mutate returned containers and mutable leaf objects.
+        result["nested"]["list"].append(3)
+        result["nested"]["tags"].add("c")
+        result["nested"]["raw"].extend(b"def")
+        result["tuple_leaves"][0].add("y")
+        result["tuple_leaves"][1].extend(b"123")
+
+        # Original payload must remain completely untouched.
+        assert payload["password"] == "secret"
+        assert payload["nested"]["list"] == [1, 2]
+        assert payload["nested"]["tags"] == {"a", "b"}
+        assert payload["nested"]["raw"] == bytearray(b"abc")
+        assert payload["tuple_leaves"][0] == {"x"}
+        assert payload["tuple_leaves"][1] == bytearray(b"xyz")

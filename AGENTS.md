@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file documents the local lint, formatting, schema, documentation, and workflow security guardrails for the LOZA monorepo so contributors and coding agents can run the exact checks enforced by CI before pushing.
+This file documents the local lint, formatting, schema, documentation, workflow security guardrails, and automated test suites for the LOZA monorepo so contributors and coding agents can run the exact checks enforced by CI before pushing.
 
 ## Pre-commit Hook Setup
 
@@ -48,10 +48,50 @@ Install tool versions aligned with CI for deterministic results:
 - **Biome**: `2.6.10` (installed via `bun install --frozen-lockfile` in `sdks/js` and `clients/javascript`)
 - **Buf CLI**: `1.76.0` (`go install github.com/bufbuild/buf/cmd/buf@v1.76.0`)
 
+## Automated Test Suites
+
+Use the commands below to run the same automated test suites locally that GitHub Actions enforces on pull requests and `main` pushes.
+
+### Rust SDK (`sdks/rs`)
+
+Runs all library, integration, and example test targets automatically (matches `.github/workflows/sdks-rs.yml`):
+
+```bash
+cd sdks/rs
+cargo test --all-features --all-targets
+```
+
+- All 50 test files in `sdks/rs/tests/` are discovered automatically.
+- The 10 live collector tests in `sdks/rs/tests/collector_e2e.rs` are marked with `#[ignore]` and skipped by default unless explicitly invoked with `-- --ignored` and the required collector environment variables (`LOZA_TEST_COLLECTOR_URL`, `LOZA_API_KEY`).
+
+### Spec Python Unit Tests (`spec/tests`)
+
+Runs all Python unit tests under `spec/tests/` automatically (matches the `spec-unit-tests` job in `.github/workflows/spec-ci.yml`):
+
+```bash
+python -m pip install pytest jsonschema
+cd spec
+python -m pytest -q tests
+```
+
+### Repository Scripts (`scripts`)
+
+Runs all Python tests under `scripts/` automatically, including `scripts/test_ci_wrappers.py` and `scripts/tests/test_bump_version_lockfile.py` (matches `.github/workflows/scripts-ci.yml`):
+
+```bash
+python -m pip install pytest pyyaml
+python -m pytest -q scripts/
+```
+
 ## Workflow Security Guardrails
 
 When modifying any file under `.github/workflows/`:
 
 1. Pin every external `uses:` action to a full 40-character commit SHA (`<owner>/<repo>@<40-char-sha> # vX.Y.Z`).
 2. Keep top-level `permissions:` read-only (`contents: read`) and scope write permissions only to individual jobs that require them.
-3. Verify with `make lint-workflows` (`python3 scripts/check-workflow-security.py`).
+3. Verify with `make lint-workflows` or by running the security script and its unit tests (matches `.github/workflows/workflow-security.yml`):
+
+```bash
+python scripts/test_check_workflow_security.py -v
+python scripts/check-workflow-security.py
+```
