@@ -141,15 +141,32 @@ func TestListIncidentsPaginationAndFilters(t *testing.T) {
 		}
 	})
 
-	t.Run("clamps limit above max and rejects invalid query params", func(t *testing.T) {
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/incidents?limit=500", nil))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200 for clamped limit, got %d: %s", rec.Code, rec.Body.String())
+	t.Run("clamps out-of-range limit/offset and rejects non-integer query params", func(t *testing.T) {
+		for _, tc := range []struct {
+			url     string
+			wantLen int
+		}{
+			{url: "/incidents?limit=0", wantLen: 1},
+			{url: "/incidents?limit=-5", wantLen: 1},
+			{url: "/incidents?limit=500", wantLen: 3},
+			{url: "/incidents?offset=-1", wantLen: 3},
+		} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.url, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 for %s, got %d: %s", tc.url, rec.Code, rec.Body.String())
+			}
+			var resp ListIncidentsResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal response for %s: %v", tc.url, err)
+			}
+			if len(resp.Incidents) != tc.wantLen {
+				t.Fatalf("%s: len(incidents) = %d, want %d", tc.url, len(resp.Incidents), tc.wantLen)
+			}
 		}
 
-		for _, badURL := range []string{"/incidents?limit=0", "/incidents?limit=-5", "/incidents?limit=abc", "/incidents?offset=-1", "/incidents?offset=xyz"} {
-			rec = httptest.NewRecorder()
+		for _, badURL := range []string{"/incidents?limit=abc", "/incidents?offset=xyz"} {
+			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, badURL, nil))
 			if rec.Code != http.StatusBadRequest {
 				t.Fatalf("expected 400 for %s, got %d", badURL, rec.Code)
