@@ -110,7 +110,7 @@ func TestOTLPSinkAndDeprecatedOTLSinkAlias(t *testing.T) {
 		make func(string) (loza.Sink, error)
 	}{
 		{name: "OTLPSink", make: loza.OTLPSink},
-		{name: "OTLSink", make: loza.OTLSink},
+		{name: "OTLSink", make: loza.OTLSink}, //nolint:staticcheck // intentionally testing deprecated alias
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sink, err := tc.make(srv.URL + "/events")
