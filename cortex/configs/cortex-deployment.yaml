@@ -19,8 +19,8 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: cortex
           image: ghcr.io/astraive/loza-cortex:0.4.1
@@ -51,6 +51,11 @@ spec:
                 secretKeyRef:
                   name: cortex-secrets
                   key: api-keys
+            - name: CORTEX_HMAC_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: cortex-secrets
+                  key: hmac-secret
           livenessProbe:
             httpGet:
               path: /healthz
