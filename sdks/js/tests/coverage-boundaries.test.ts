@@ -112,8 +112,11 @@ describe('Coverage boundaries', () => {
     assert.equal(classify(429, response()), 'retryable');
     assert.equal(classify(503, response()), 'retryable');
     assert.equal(classify(500, response()), 'permanent');
-    assert.equal(classify(200, response({ status: 'rejected', accepted: 1 })), 'retryable');
+    assert.equal(classify(200, response({ status: 'rejected', accepted: 1 })), 'permanent');
     assert.equal(classify(200, response({ status: 'rejected', accepted: 0 })), 'permanent');
+    assert.equal(classify(200, response({ status: 'partial', accepted: 1, invalid: 1 })), 'permanent');
+    assert.equal(classify(200, response({ status: 'partial', accepted: 1, rejected: 1 })), 'permanent');
+    assert.equal(classify(200, response({ status: 'partial', accepted: 1, quarantined: 1 })), 'success');
     assert.equal(classify(200, response()), 'success');
 
     const parseRetryAfter = (value: string | null | undefined) => internals.parseRetryAfter(value);
