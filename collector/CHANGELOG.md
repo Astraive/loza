@@ -27,6 +27,19 @@ All notable changes to this project are documented in this file.
 
 - Correct the Go SDK connection example to handle HTTP sink construction errors.
 
+## [0.4.1] - 2026-08-27
+
+### Fixed
+
+- Add real PostgreSQL and ClickHouse named-connection integration coverage.
+
+## [0.4.0] - 2026-08-27
+
+### Added
+
+- Add Collector-managed named DuckDB, PostgreSQL, and ClickHouse connections.
+- Add authenticated database metadata, connection-test, and LQL query APIs.
+
 ## [0.3.4] - 2026-08-26
 
 ### Security

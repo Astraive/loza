@@ -47,6 +47,12 @@ def test_historical_banner_required(tmp_path: Path):
     ) == []
 
 
+def test_historical_docs_include_legacy_release_docs():
+    assert "docs/specification-and-release-index.md" in check_docs_versions.HISTORICAL_DOCS
+    assert "docs/release-notes.md" in check_docs_versions.HISTORICAL_DOCS
+    assert len(check_docs_versions.HISTORICAL_DOCS) == 7
+
+
 def test_version_claims_flag_stale_badge_and_declaration(tmp_path: Path):
     readme = tmp_path / "README.md"
     readme.write_text(
@@ -66,6 +72,108 @@ def test_version_claims_accept_current_and_newer(tmp_path: Path):
     )
     assert (
         check_docs_versions.check_version_claims(tmp_path, "0.4.1", ("README.md",))
+        == []
+    )
+
+
+def test_release_manifests_and_changelogs_flag_lag_and_drift(tmp_path: Path):
+    (tmp_path / "release.yaml").write_text(
+        "components:\n"
+        "  loza: loza.yaml\n"
+        "  spec: spec/loza-spec.yaml\n"
+        "  cli: cli/loza-cli.yaml\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "loza.yaml").write_text("name: loza\nversion: 0.4.1\n", encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text("## [0.4.1] - 2026-08-27\n", encoding="utf-8")
+
+    (tmp_path / "spec").mkdir()
+    (tmp_path / "spec" / "loza-spec.yaml").write_text(
+        "name: loza-spec\nversion: 0.4.1\n", encoding="utf-8"
+    )
+    (tmp_path / "spec" / "CHANGELOG.md").write_text(
+        "## [0.3.4] - 2026-08-26\n", encoding="utf-8"
+    )
+
+    (tmp_path / "cli").mkdir()
+    (tmp_path / "cli" / "loza-cli.yaml").write_text(
+        "name: loza-cli\nversion: 0.3.4\n", encoding="utf-8"
+    )
+    (tmp_path / "cli" / "CHANGELOG.md").write_text(
+        "## [0.3.4] - 2026-08-26\n", encoding="utf-8"
+    )
+
+    errors = check_docs_versions.check_release_manifests_and_changelogs(tmp_path, "0.4.1")
+    assert any("spec/CHANGELOG.md" in e and "0.3.4" in e for e in errors)
+    assert any("cli/loza-cli.yaml" in e and "0.3.4" in e for e in errors)
+
+    # Fix both and verify clean pass
+    (tmp_path / "spec" / "CHANGELOG.md").write_text(
+        "## [0.4.1] - 2026-08-27\n", encoding="utf-8"
+    )
+    (tmp_path / "cli" / "loza-cli.yaml").write_text(
+        "name: loza-cli\nversion: 0.4.1\n", encoding="utf-8"
+    )
+    (tmp_path / "cli" / "CHANGELOG.md").write_text(
+        "## [0.4.1] - 2026-08-27\n", encoding="utf-8"
+    )
+    assert check_docs_versions.check_release_manifests_and_changelogs(tmp_path, "0.4.1") == []
+
+
+def test_helm_charts_flag_version_and_app_version_drift(tmp_path: Path):
+    chart = tmp_path / "spec" / "charts" / "loza" / "Chart.yaml"
+    chart.parent.mkdir(parents=True)
+    chart.write_text(
+        'apiVersion: v2\nname: loza\nversion: 0.2.6\nappVersion: "0.2.6"\n',
+        encoding="utf-8",
+    )
+
+    errors = check_docs_versions.check_helm_charts(
+        tmp_path, "0.4.1", ("spec/charts/loza/Chart.yaml",)
+    )
+    assert len(errors) == 2
+    assert any("chart version 0.2.6" in e for e in errors)
+    assert any("chart appVersion 0.2.6" in e for e in errors)
+
+    chart.write_text(
+        'apiVersion: v2\nname: loza\nversion: 0.4.1\nappVersion: "0.4.1"\n',
+        encoding="utf-8",
+    )
+    assert (
+        check_docs_versions.check_helm_charts(
+            tmp_path, "0.4.1", ("spec/charts/loza/Chart.yaml",)
+        )
+        == []
+    )
+
+
+def test_compatibility_docs_reject_corrupted_and_unshipped_versions(tmp_path: Path):
+    compat = tmp_path / "spec" / "compatibility.md"
+    compat.parent.mkdir(parents=True)
+    compat.write_text(
+        "- Active Schema Version: v0.0.2\n"
+        "- PATCH: v0.0.1 -> v0.0.1\n"
+        "| Go SDK 1.0.x | supports ingest API v1 |\n",
+        encoding="utf-8",
+    )
+
+    errors = check_docs_versions.check_compatibility_docs(
+        tmp_path, ("spec/compatibility.md",)
+    )
+    assert any("v0.0.2" in e for e in errors)
+    assert any("v0.0.1" in e for e in errors)
+    assert any("1.0.x" in e for e in errors)
+
+    compat.write_text(
+        "- Active Schema Version: v1\n"
+        "- PATCH: v1.0.0 -> v1.0.1\n"
+        "| Go SDK 0.4.1 | supports ingest API v1 |\n",
+        encoding="utf-8",
+    )
+    assert (
+        check_docs_versions.check_compatibility_docs(
+            tmp_path, ("spec/compatibility.md",)
+        )
         == []
     )
 

@@ -63,6 +63,20 @@
   `LOZA_HASH_SECRET` to share a stable key across processes; without it a
   random per-process key is used and hashes are not stable across restarts.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the Python SDK release version to `0.4.1` alongside the umbrella
+  release.
+
+## [0.4.0] - 2026-08-27
+
+### Added
+
+- Add PostgreSQL LQL target and named target selection support in the Python
+  client alongside the `0.4.0` umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed

@@ -4,7 +4,8 @@ This document provides an overview of schema compatibility policies across all v
 
 ## Current Version
 
-- **Active Schema Version**: v0.0.2
+- **Active Schema Version**: v1
+- **Current LOZA Release**: 0.4.1
 - **Status**: Stable
 - **Location**: `v1/`
 
@@ -13,8 +14,8 @@ This document provides an overview of schema compatibility policies across all v
 LOZA schemas follow [Semantic Versioning](https://semver.org/):
 
 - **MAJOR** version (v1 → v2): Breaking changes
-- **MINOR** version (v0.0.1): Backward-compatible additions
-- **PATCH** version (v0.0.1 → v0.0.1): Documentation updates
+- **MINOR** version (v1.0 → v1.1): Backward-compatible additions
+- **PATCH** version (v1.0.0 → v1.0.1): Documentation updates
 
 ## Version-Specific Compatibility
 
@@ -153,17 +154,17 @@ Example:
   "old_field": {
     "type": "string",
     "x-loza-deprecated": "use new_field instead",
-    "x-loza-deprecated-since": "v0.0.1",
-    "x-loza-removed-in": "v0.0.1"
+    "x-loza-deprecated-since": "v1.1",
+    "x-loza-removed-in": "v2.0"
   }
 }
 ```
 
 ## Support Status
 
-| Version | Status | Released | Support Ends | Notes |
-|---------|--------|----------|--------------|-------|
-| v0.0.2  | Active | 2026-05-21 | N/A | Current stable |
+| Schema Version | Status | LOZA Release | Support Ends | Notes |
+|----------------|--------|--------------|--------------|-------|
+| v1             | Active | 0.4.1        | N/A          | Canonical `LOZA_SPEC_VERSION`, `LOZA_INGEST_API_VERSION`, and `LOZA_EVENT_VERSION` (`v1`) |
 
 ## Resources
 

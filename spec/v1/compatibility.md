@@ -4,7 +4,8 @@ This document defines the compatibility rules and version coexistence policies f
 
 ## Version Information
 
-- **Schema Version**: v0.0.1
+- **Schema Version**: v1
+- **Current LOZA Release**: 0.4.1
 - **Status**: Active
 - **Release Date**: 2024-01-15
 - **Compatibility Level**: Baseline
@@ -19,22 +20,22 @@ LOZA schemas follow semantic versioning (MAJOR.MINOR.PATCH):
   - Required field additions
   - Enum value removal
   
-- **MINOR** (v0.0.1): Backward-compatible additions
+- **MINOR** (v1.0 → v1.1): Backward-compatible additions
   - New optional fields
   - New enum values
   - Documentation enhancements
   
-- **PATCH** (v0.0.1 → v0.0.1): Non-functional changes
+- **PATCH** (v1.0.0 → v1.0.1): Non-functional changes
   - Documentation fixes
   - Example updates
   - Clarifications
 
 ## Compatibility Guarantees
 
-### Within Major Version (v0.0.1)
+### Within Major Version (v1.x)
 
-- **Backward Compatible**: All v0.0.1 schemas are backward compatible
-- **Forward Compatible**: Older collectors can process events from newer v0.0.1 schemas (unknown fields ignored)
+- **Backward Compatible**: All v1.x schemas are backward compatible
+- **Forward Compatible**: Older collectors can process events from newer v1.x schemas (unknown fields ignored)
 - **Migration Period**: Not required for minor/patch updates
 
 ### Across Major Versions (v1 → v2)
@@ -48,11 +49,11 @@ LOZA schemas follow semantic versioning (MAJOR.MINOR.PATCH):
 
 ### Supported Combinations
 
-| SDK Version | Collector Version | Status |
-|-------------|-------------------|--------|
-| v0.0.1      | v0.0.1           | ✅ Fully Supported |
-| v0.0.1      | v0.0.1           | ✅ Supported (migration) |
-| v0.0.1      | v0.0.1           | ⚠️ Limited (v2 features unavailable) |
+| SDK Schema Version | Collector Schema Version | Status |
+|--------------------|--------------------------|--------|
+| v1                 | v1                       | ✅ Fully Supported |
+| v1                 | v2 (future)              | ✅ Supported (migration) |
+| v2 (future)        | v1                       | ⚠️ Limited (v2 features unavailable) |
 
 ### Migration Strategy
 
@@ -152,23 +153,23 @@ Use golden test files in `examples/golden/` for validation:
 ### ❌ Breaking: Removing a field
 
 ```json
-// v0.0.1
+// v1
 {
   "event_id": "...",
   "event_type": "...",
-  "deprecated_field": "value"  // ← Removed in v0.0.1
+  "deprecated_field": "value"  // ← Removed in v2
 }
 ```
 
 ### ❌ Breaking: Changing field type
 
 ```json
-// v0.0.1
+// v1
 {
   "duration_ms": 123  // number
 }
 
-// v0.0.1 (BREAKING)
+// v2 (BREAKING)
 {
   "duration_ms": "123ms"  // string
 }
@@ -177,13 +178,13 @@ Use golden test files in `examples/golden/` for validation:
 ### ✅ Non-Breaking: Adding optional field
 
 ```json
-// v0.0.1
+// v1.0
 {
   "event_id": "...",
   "event_type": "..."
 }
 
-// v0.0.1 (Compatible)
+// v1.1 (Compatible)
 {
   "event_id": "...",
   "event_type": "...",
@@ -232,9 +233,9 @@ Example:
 
 ## Support Matrix
 
-| Version | Status | Support End Date | Notes |
-|---------|--------|------------------|-------|
-| v0.0.1  | Active | N/A              | Current stable version |
+| Schema Version | Status | LOZA Release | Support End Date | Notes |
+|----------------|--------|--------------|------------------|-------|
+| v1             | Active | 0.4.1        | N/A              | Current stable schema version |
 
 ## Contact
 
