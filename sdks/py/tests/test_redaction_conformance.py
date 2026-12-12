@@ -14,13 +14,7 @@ from loza.core.event import Attr, Params
 from loza.core.logger import Logger
 from loza.sinks import MemorySink
 
-FIXTURE_PATH = (
-    Path(__file__).resolve().parents[3]
-    / "spec"
-    / "fixtures"
-    / "redaction"
-    / "redaction-contract.json"
-)
+FIXTURE_PATH = Path(__file__).resolve().parents[3] / "spec" / "fixtures" / "redaction" / "redaction-contract.json"
 
 
 def _load_fixture() -> dict:

@@ -18,7 +18,7 @@ function resolveHashKey(secret?: string | Uint8Array): Buffer | Uint8Array {
       return secret;
     }
   }
-  const configured = typeof process !== 'undefined' ? process.env?.[HASH_SECRET_ENV] : undefined;
+  const configured = process.env[HASH_SECRET_ENV];
   if (configured && configured.length > 0) {
     return Buffer.from(configured, 'utf8');
   }
@@ -58,7 +58,7 @@ function splitKeySegments(key: string): string[] {
 
 /** Return true when `needle` appears as a contiguous run of segments in `haystack`. */
 function containsSegmentRun(haystack: string[], needle: string[]): boolean {
-  if (needle.length === 0 || needle.length > haystack.length) return false;
+  if (needle.length > haystack.length) return false;
   outer: for (let i = 0; i <= haystack.length - needle.length; i++) {
     for (let j = 0; j < needle.length; j++) {
       if (haystack[i + j] !== needle[j]) continue outer;
