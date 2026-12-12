@@ -232,8 +232,8 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/tail", http.HandlerFunc(handlers.HandleTail), "events:read", "events:read")
 
 	// ── Write endpoints ──────────────────────────────────────────────────
-	dataRoute("POST", "/schema/publish", http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
-	dataRoute("POST", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
+	registerDataRoute("POST", "/schema/publish", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
+	registerDataRoute("POST", "/schema/blueprint", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
 
 	// ── Replay ───────────────────────────────────────────────────────────
 	dataRoute("POST", "/replay", http.HandlerFunc(handlers.HandleReplay), "events:write", "events:write")
