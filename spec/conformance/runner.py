@@ -5,6 +5,7 @@ import argparse
 import json
 import locale
 import os
+import re
 import subprocess
 import sys
 import time
@@ -75,14 +76,14 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "javascript",
             "canonical_fields",
-            ("bun", "test", "tests/conformance.test.ts"),
+            ("bun", "test", "tests/canonical-fields.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
             "canonical field ownership",
         ),
         Check(
             "javascript",
             "duplicate_policy",
-            ("bun", "test", "tests/conformance.test.ts"),
+            ("bun", "test", "tests/duplicate-policy.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
             "duplicate policy and behavior",
         ),
@@ -103,7 +104,7 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "javascript",
             "panic_error_safety",
-            ("bun", "test", "tests/event.test.ts"),
+            ("bun", "test", "tests/emit-failure-state.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
             "panic-safe error paths",
         ),
@@ -117,9 +118,9 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "javascript",
             "metrics",
-            ("bun", "test", "tests/sink.test.ts"),
+            ("bun", "test", "tests/metrics-sanitization.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
-            "metrics-adjacent checks",
+            "metrics exposition and sanitization",
         ),
         Check(
             "javascript",
@@ -145,7 +146,7 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "javascript",
             "parity",
-            ("bun", "test", "tests/conformance.test.ts"),
+            ("bun", "test", "tests/parity.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
             "API parity",
         ),
@@ -521,6 +522,128 @@ SDK_GROUPS: dict[str, list[Check]] = {
 }
 
 
+PARITY_SDKS = ("go", "python", "rust", "javascript")
+MANIFEST_PATH = LOZA_SPEC_ROOT / "conformance" / "manifest.json"
+SDK_GOLDEN_RUNNER_FILES: dict[str, Path] = {
+    "go": WORKSPACE_ROOT / "sdks" / "go" / "tests" / "conformance" / "runner_test.go",
+    "python": WORKSPACE_ROOT / "sdks" / "py" / "tests" / "test_spec_conformance.py",
+    "rust": WORKSPACE_ROOT / "sdks" / "rs" / "tests" / "conformance_fixtures.rs",
+    "javascript": WORKSPACE_ROOT / "sdks" / "js" / "tests" / "conformance.test.ts",
+}
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key in manifest: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _load_manifest_strict(path: Path = MANIFEST_PATH) -> dict[str, object]:
+    raw = path.read_text(encoding="utf-8")
+    loaded = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+    if not isinstance(loaded, dict):
+        raise ValueError(f"manifest at {path} must be a JSON object")
+    return loaded
+
+
+def manifest_fixture_categories(manifest_path: Path = MANIFEST_PATH) -> list[str]:
+    manifest = _load_manifest_strict(manifest_path)
+    return [
+        key
+        for key, value in manifest.items()
+        if isinstance(value, list) and all(isinstance(item, str) for item in value)
+    ]
+
+
+def check_sdk_category_parity(
+    manifest_path: Path = MANIFEST_PATH,
+    runner_files: dict[str, Path] | None = None,
+    sdk_groups: dict[str, list[Check]] | None = None,
+) -> tuple[bool, dict[str, dict[str, object]], list[str]]:
+    categories = manifest_fixture_categories(manifest_path)
+    runners = SDK_GOLDEN_RUNNER_FILES if runner_files is None else runner_files
+    groups = SDK_GROUPS if sdk_groups is None else sdk_groups
+
+    report: dict[str, dict[str, object]] = {}
+    errors: list[str] = []
+
+    if not categories:
+        errors.append(f"manifest at {manifest_path} defines no fixture categories")
+
+    # Ensure JavaScript conformance groups each target a distinct test file.
+    js_checks = groups.get("javascript", [])
+    seen_js_commands: dict[tuple[str, ...], str] = {}
+    for check in js_checks:
+        if check.command in seen_js_commands:
+            errors.append(
+                f"javascript group {check.group!r} duplicates command "
+                f"{' '.join(check.command)!r} already used by {seen_js_commands[check.command]!r}"
+            )
+        else:
+            seen_js_commands[check.command] = check.group
+
+    for sdk in PARITY_SDKS:
+        sdk_checks = groups.get(sdk, [])
+        if not any(check.group == "golden_fixtures" for check in sdk_checks):
+            errors.append(f"{sdk}: missing golden_fixtures conformance group")
+
+        runner_path = runners.get(sdk)
+        if runner_path is None or not runner_path.is_file():
+            missing = list(categories)
+            report[sdk] = {
+                "covered": 0,
+                "total": len(categories),
+                "coverage_pct": 0.0,
+                "missing": missing,
+            }
+            errors.append(f"{sdk}: golden fixture runner not found at {runner_path}")
+            continue
+
+        source = runner_path.read_text(encoding="utf-8")
+        if "manifest.json" not in source:
+            errors.append(f"{sdk}: {runner_path} does not load manifest.json")
+
+        missing = [
+            category
+            for category in categories
+            if not re.search(rf"\b{re.escape(category)}\b", source)
+        ]
+        covered = len(categories) - len(missing)
+        pct = (100.0 * covered / len(categories)) if categories else 0.0
+        report[sdk] = {
+            "covered": covered,
+            "total": len(categories),
+            "coverage_pct": pct,
+            "missing": missing,
+        }
+        if missing:
+            errors.append(
+                f"{sdk}: covers {covered}/{len(categories)} ({pct:.1f}%) manifest "
+                f"categories; missing: {', '.join(missing)}"
+            )
+
+    return not errors, report, errors
+
+
+def _print_parity_summary(
+    report: dict[str, dict[str, object]], errors: list[str]
+) -> None:
+    print("Manifest fixture category parity:", file=sys.stderr)
+    for sdk in PARITY_SDKS:
+        entry = report.get(sdk)
+        if entry is None:
+            continue
+        print(
+            f"  {sdk:10s}: {entry['covered']}/{entry['total']} ({entry['coverage_pct']:.1f}%)",
+            file=sys.stderr,
+        )
+    for err in errors:
+        print(f"PARITY ERROR: {err}", file=sys.stderr)
+
+
 def _all_groups() -> list[str]:
     groups = {check.group for checks in SDK_GROUPS.values() for check in checks}
     return sorted(groups)
@@ -759,7 +882,12 @@ def main() -> int:
     parser.add_argument(
         "--matrix",
         action="store_true",
-        help="Print grouped conformance matrix and exit.",
+        help="Print grouped conformance matrix, verify 100%% fixture parity, and exit.",
+    )
+    parser.add_argument(
+        "--check-parity",
+        action="store_true",
+        help="Verify 100%% manifest fixture category parity across all SDKs and exit.",
     )
     parser.add_argument(
         "--json",
@@ -770,7 +898,20 @@ def main() -> int:
 
     if args.matrix:
         _print_matrix()
-        return 0
+        parity_ok, report, errors = check_sdk_category_parity()
+        _print_parity_summary(report, errors)
+        return 0 if parity_ok else 1
+
+    if args.check_parity:
+        parity_ok, report, errors = check_sdk_category_parity()
+        _print_parity_summary(report, errors)
+        return 0 if parity_ok else 1
+
+    if args.sdk == "all" and args.group == "all":
+        parity_ok, report, errors = check_sdk_category_parity()
+        _print_parity_summary(report, errors)
+        if not parity_ok:
+            return 1
 
     checks = _selected_checks(args.sdk, args.group)
     results: list[CheckResult] = []

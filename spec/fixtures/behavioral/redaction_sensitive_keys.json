@@ -1,0 +1,42 @@
+{
+  "schema_version": "v1",
+  "name": "redaction_sensitive_keys",
+  "domain": "redaction",
+  "description": "Default redaction replaces sensitive attribute values with [REDACTED] while preserving non-sensitive attributes.",
+  "config": {
+    "service": "checkout",
+    "redaction": "default"
+  },
+  "params": {
+    "service": "checkout",
+    "event": "auth.login",
+    "kind": "event"
+  },
+  "attrs": {
+    "password": "super-secret-password",
+    "api_key": "sk-live-12345",
+    "authorization": "Bearer tok_xyz",
+    "user.id": "user_42",
+    "cart.id": "cart_42"
+  },
+  "finish": {
+    "outcome": "success"
+  },
+  "expected": {
+    "redacted_keys": [
+      "password",
+      "api_key",
+      "authorization"
+    ],
+    "redacted_value": "[REDACTED]",
+    "preserved": {
+      "user.id": "user_42",
+      "cart.id": "cart_42"
+    },
+    "not_contains": [
+      "super-secret-password",
+      "sk-live-12345",
+      "Bearer tok_xyz"
+    ]
+  }
+}

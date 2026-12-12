@@ -22,9 +22,93 @@ from referencing.jsonschema import DRAFT202012
 _SCHEMA_DIR = Path(__file__).resolve().parents[1] / "schemas" / "json"
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
+
+
 def _load_json(path: Path) -> object:
     with path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+        try:
+            return json.load(handle, object_pairs_hook=_reject_duplicate_keys)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+
+
+MANIFEST_FIXTURE_CATEGORIES: tuple[str, ...] = (
+    "valid",
+    "loose_only_valid",
+    "invalid",
+    "strict_only_invalid",
+    "invalid_ingest",
+    "invalid_collector_response",
+    "invalid_limits",
+    "emitted_shape",
+    "collector_ack_behavior",
+    "ingest_envelopes",
+    "sdk_equivalence",
+    "behavioral_batching",
+    "behavioral_retries",
+    "behavioral_redaction",
+    "behavioral_context_propagation",
+    "behavioral_idempotency",
+    "behavioral_error_handling",
+    "behavioral_config_precedence",
+    "behavioral_flush_shutdown",
+)
+
+BEHAVIORAL_CATEGORIES: tuple[str, ...] = (
+    "behavioral_batching",
+    "behavioral_retries",
+    "behavioral_redaction",
+    "behavioral_context_propagation",
+    "behavioral_idempotency",
+    "behavioral_error_handling",
+    "behavioral_config_precedence",
+    "behavioral_flush_shutdown",
+)
+
+MANIFEST_SCHEMA: dict[str, object] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "required": ["strict_schema", "loose_schema"],
+    "properties": {
+        "version": {"type": "string", "minLength": 1},
+        "product_version": {"type": "string", "minLength": 1},
+        "strict_schema": {"type": "string", "minLength": 1},
+        "loose_schema": {"type": "string", "minLength": 1},
+        "fixtures_by_coverage": {
+            "type": "object",
+            "additionalProperties": {"type": "string", "minLength": 1},
+        },
+        **{
+            category: {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+            }
+            for category in MANIFEST_FIXTURE_CATEGORIES
+        },
+    },
+    "additionalProperties": False,
+}
+
+
+def _validate_manifest_schema(manifest: object, manifest_path: Path) -> dict[str, object]:
+    if not isinstance(manifest, dict):
+        raise TypeError(f"{manifest_path}: manifest must be an object")
+    validator = Draft202012Validator(MANIFEST_SCHEMA)
+    errors = sorted(validator.iter_errors(manifest), key=lambda err: list(err.path))
+    if errors:
+        first = errors[0]
+        location = ".".join(str(part) for part in first.path) or "<root>"
+        raise AssertionError(
+            f"manifest schema validation failed for {manifest_path} at {location}: {first.message}"
+        )
+    return manifest
 
 
 def _build_schema_store() -> dict[str, object]:
@@ -106,6 +190,8 @@ def _assert_fixture_coverage(spec_root: Path, referenced: set[str]) -> None:
         spec_root / "fixtures" / "ingest",
         spec_root / "fixtures" / "collector-responses",
         spec_root / "fixtures" / "emitted-shape",
+        spec_root / "fixtures" / "sdk-equivalence",
+        spec_root / "fixtures" / "behavioral",
     )
     for directory in required_dirs:
         if not directory.exists():
@@ -228,6 +314,43 @@ def _validate_ingest_invalid(paths: list[Path], validator: Draft202012Validator)
         print(f"✓ ingest_invalid fail {path}")
 
 
+def _validate_sdk_equivalence(paths: list[Path]) -> None:
+    required = ("schema_version", "event_version", "service", "event", "kind", "level", "outcome")
+    for path in paths:
+        payload = _load_json(path)
+        if not isinstance(payload, dict):
+            raise AssertionError(f"sdk_equivalence: fixture must be an object: {path}")
+        for field in required:
+            if field not in payload or not str(payload[field]).strip():
+                raise AssertionError(f"sdk_equivalence: missing required field {field!r} in {path}")
+        print(f"✓ sdk_equivalence pass {path}")
+
+
+def _validate_behavioral_fixtures(paths: list[Path], category: str) -> None:
+    expected_domain = category.removeprefix("behavioral_")
+    for path in paths:
+        payload = _load_json(path)
+        if not isinstance(payload, dict):
+            raise AssertionError(f"{category}: fixture must be an object: {path}")
+        if payload.get("schema_version") != "v1":
+            raise AssertionError(f"{category}: schema_version must be 'v1' in {path}")
+        if not isinstance(payload.get("name"), str) or not payload["name"].strip():
+            raise AssertionError(f"{category}: name must be non-empty string in {path}")
+        if payload.get("domain") != expected_domain:
+            raise AssertionError(
+                f"{category}: expected domain {expected_domain!r}, got {payload.get('domain')!r} in {path}"
+            )
+        has_single = isinstance(payload.get("params"), dict) and isinstance(payload.get("finish"), dict)
+        has_multi = isinstance(payload.get("events"), list) and len(payload["events"]) > 0
+        if not (has_single or has_multi):
+            raise AssertionError(
+                f"{category}: fixture must define either params+finish or non-empty events in {path}"
+            )
+        if not isinstance(payload.get("expected"), dict) or not payload["expected"]:
+            raise AssertionError(f"{category}: expected must be a non-empty object in {path}")
+        print(f"✓ {category} pass {path}")
+
+
 def _build_event_validators(
     manifest_dir: Path,
     manifest: dict[str, object],
@@ -257,9 +380,7 @@ def main() -> int:
     manifest_path = spec_root / "conformance" / "manifest.json"
     if not manifest_path.exists():
         manifest_path = spec_root / "examples" / "golden" / "manifest.json"
-    manifest = _load_json(manifest_path)
-    if not isinstance(manifest, dict):
-        raise TypeError("manifest must be an object")
+    manifest = _validate_manifest_schema(_load_json(manifest_path), manifest_path)
     manifest_dir = manifest_path.parent
 
     ingest_schema = (spec_root / "schema" / "ingest.schema.json").resolve()
@@ -322,6 +443,14 @@ def main() -> int:
     ingest_envelopes = _must_exist(
         manifest_dir, list(manifest.get("ingest_envelopes", [])), seen, "ingest_envelopes"
     )
+    sdk_equivalence = _must_exist(
+        manifest_dir, list(manifest.get("sdk_equivalence", [])), seen, "sdk_equivalence"
+    )
+    behavioral_by_category: dict[str, list[Path]] = {}
+    for category in BEHAVIORAL_CATEGORIES:
+        behavioral_by_category[category] = _must_exist(
+            manifest_dir, list(manifest.get(category, [])), seen, category
+        )
 
     _assert_fixture_coverage(spec_root, seen)
 
@@ -338,6 +467,9 @@ def main() -> int:
     _validate_fail(invalid_collector_response, collector_validator, "collector_response_invalid")
     _validate_ingest_fixtures(ingest_envelopes, ingest_validator, loose_validator)
     _validate_ingest_invalid(invalid_ingest, ingest_validator)
+    _validate_sdk_equivalence(sdk_equivalence)
+    for category, paths in behavioral_by_category.items():
+        _validate_behavioral_fixtures(paths, category)
     contract_path = (spec_root / "generated" / "contract" / "loza-contract.json").resolve()
     max_event_bytes = 65536
     if contract_path.exists():
@@ -359,6 +491,8 @@ def main() -> int:
         + len(emitted_shape)
         + len(collector_ack_behavior)
         + len(ingest_envelopes)
+        + len(sdk_equivalence)
+        + sum(len(paths) for paths in behavioral_by_category.values())
     )
     print(f"\n✓ conformance fixtures verified: {total} checks")
     return 0

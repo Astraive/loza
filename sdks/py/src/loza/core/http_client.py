@@ -71,6 +71,14 @@ def _collector_response_outcome(status: int, response: CollectorResponse) -> tup
         return "retryable", reason or _collector_response_summary(response)
     if status in {429, 503}:
         return "retryable", reason or _collector_response_summary(response)
+    if (
+        200 <= status < 300
+        and response.status == "quarantined"
+        and response.rejected <= 0
+        and response.invalid <= 0
+        and not any(ack.status in {"rejected", "invalid"} for ack in response.acks)
+    ):
+        return "success", ""
     failed, reason = response.permanent_failure()
     if failed or status >= 300:
         return "permanent", reason or _collector_response_summary(response)
