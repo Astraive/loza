@@ -518,7 +518,7 @@ func (l *Logger) Emit(ctx context.Context) error {
 	// event fails with EventClosedError. EmitEventWithContext already treats an
 	// emitted event as a no-op, so repeated calls return nil without mutation.
 	if enricher != nil && !ev.IsEmitted() {
-		if err := ev.AddAttrs(enricher(ctx)); err != nil {
+		if err := ev.appendEnricherAttrs(enricher(ctx)); err != nil {
 			return err
 		}
 	}
@@ -697,33 +697,51 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 			releaseEventSlot()
 		}
 	} else {
-		failed := false
-		delivered := len(cfg.Sinks) == 0
-		for _, s := range cfg.Sinks {
-			if werr := s.WriteEvent(ctx, buf, deliverEv); werr != nil {
-				notifyError(werr)
-				failed = true
-				err = werr
-			} else {
-				delivered = true
-			}
-		}
-		if failed && cfg.FallbackSink != nil {
-			if ferr := cfg.FallbackSink.WriteEvent(ctx, buf, deliverEv); ferr != nil {
-				notifyError(ferr)
-				err = ferr
-			} else {
-				delivered = true
-			}
-		}
-		if delivered {
-			if ev.markEmitted() {
-				notifyEmit()
+		if gerr := l.acquireSyncGate(ctx); gerr != nil {
+			notifyError(gerr)
+			if ev.markDeliveryFailed() {
+				notifyDeliveryFailed(gerr)
 				releaseEventSlot()
 			}
-		} else if ev.markDeliveryFailed() {
-			notifyDeliveryFailed(err)
-			releaseEventSlot()
+			err = gerr
+		} else if l.syncClosed {
+			l.releaseSyncGate()
+			err = ErrPipelineClosed
+			notifyError(err)
+			if ev.markDeliveryFailed() {
+				notifyDeliveryFailed(err)
+				releaseEventSlot()
+			}
+		} else {
+			failed := false
+			delivered := len(cfg.Sinks) == 0
+			for _, s := range cfg.Sinks {
+				if werr := s.WriteEvent(ctx, buf, deliverEv); werr != nil {
+					notifyError(werr)
+					failed = true
+					err = werr
+				} else {
+					delivered = true
+				}
+			}
+			if failed && cfg.FallbackSink != nil {
+				if ferr := cfg.FallbackSink.WriteEvent(ctx, buf, deliverEv); ferr != nil {
+					notifyError(ferr)
+					err = ferr
+				} else {
+					delivered = true
+				}
+			}
+			l.releaseSyncGate()
+			if delivered {
+				if ev.markEmitted() {
+					notifyEmit()
+					releaseEventSlot()
+				}
+			} else if ev.markDeliveryFailed() {
+				notifyDeliveryFailed(err)
+				releaseEventSlot()
+			}
 		}
 	}
 
@@ -1023,7 +1041,7 @@ func (l *Logger) Drop(ctx context.Context, reason string) error {
 	l.mu.RLock()
 	clock := l.cfg.Clock
 	l.mu.RUnlock()
-	if err := ev.finish(clock.Now(), "dropped", []Attr{String("drop_reason", reason)}); err != nil {
+	if err := ev.finish(clock.Now(), "abandoned", []Attr{String("drop_reason", reason)}); err != nil {
 		return err
 	}
 	return l.Emit(ctx)

@@ -100,7 +100,13 @@ mod tests {
         core::uuidv7::set_id_generator(Box::new(|| "evt_test".to_string()));
         assert_eq!(core::uuidv7::new_event_id(), "evt_test");
         core::uuidv7::reset_id_generator();
-        assert!(core::uuidv7::new_event_id().starts_with("evt_"));
+        let default_id = core::uuidv7::new_event_id();
+        assert_eq!(default_id.len(), 36);
+        assert_eq!(default_id.as_bytes()[14], b'7');
+        assert!(matches!(
+            default_id.as_bytes()[19],
+            b'8' | b'9' | b'a' | b'b'
+        ));
     }
 
     #[test]

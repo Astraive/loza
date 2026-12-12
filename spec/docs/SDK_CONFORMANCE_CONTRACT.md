@@ -33,7 +33,7 @@ Alias semantics are fixed in v0.0.2:
 - **StartEvent(ctx, Params)** creates a new event context
   - MUST set canonical fields: service, event, kind, level (default: info)
   - MUST initialize state machine to STARTED
-  - MUST generate event_id (UUIDv7 or equivalent)
+  - MUST generate `event_id` as a monotonic RFC 9562 UUIDv7 string (`xxxxxxxx-xxxx-7xxx-yxxx-xxxxxxxxxxxx`, lowercase hex, version `7`, variant `8`/`9`/`a`/`b`), while supporting test ID generator overrides
   - MUST capture timestamp at creation time (immutable)
   - MUST capture duration_start for later duration_ms calculation
 
@@ -45,18 +45,24 @@ Alias semantics are fixed in v0.0.2:
 - **Stopwatch()** records local elapsed time before optional attachment to an event.
 
 - **Finish(ctx, outcome, attrs...)** transitions event to FINISHED
-  - MUST set outcome field (minimum stable outcomes: success, error, partial, abandoned, retried)
-  - MUST calculate duration_ms = now - duration_start
+  - MUST set outcome field (canonical enum from `event.strict.schema.json`: `success`, `error`, `partial`, `abandoned`, `retried`, `cancelled`, `timeout`, `skipped`, `rejected`, `quarantined`, `unknown`)
+  - MUST calculate `duration_ms = now - duration_start` and serialize `duration_ms` whenever the event is finished (including `duration_ms: 0` for sub-millisecond events)
   - MUST accept optional attrs to merge into event
-  - MUST NOT allow state transitions after Finish (idempotent)
-  - MUST validate outcome is canonical (reject unknown outcomes)
+  - MUST NOT allow state transitions or mutations after Finish (reject attribute writes, checkpoints, and timing handle starts with a typed closed-event error; reject repeated Finish calls with a typed already-finished error)
+  - MUST validate outcome is canonical (reject unknown outcomes without mutating event state)
 
 - **Emit(ctx)** serializes and delivers event
   - MUST serialize to JSON per event.schema.json
   - MUST validate against strict schema if strictMode enabled
   - MUST call StatsHandler hooks: OnEmit, OnDrop, OnDeliveryFailed
   - MUST return delivery status to caller
-  - MUST support idempotent emit (same event_id, same outcome, retry-safe)
+  - MUST support idempotent emit: re-emitting a succeeded event MUST be a no-op that does NOT increment `events_emitted_total` again; re-emitting a failed event (`delivery_failed` / `failed_validation`) MUST return or throw a typed closed-event error
+  - MUST reject sync and async emissions after `Shutdown` has been called
+
+- **Shutdown(timeout)** drains, flushes, and closes sinks
+  - MUST accept a bounded timeout (or context deadline)
+  - MUST be idempotent: repeated `Shutdown` calls MUST succeed without error
+  - MUST block all subsequent sync and async emissions
 
 ### 1.2 State Machine
 ```
@@ -86,7 +92,7 @@ These MUST NOT be overridden by custom attributes:
 - schema_version (always "v1")
 - event_version (always "v1")
 - timestamp (ISO 8601, immutable at creation)
-- event_id (UUIDv7 or equivalent)
+- event_id (monotonic RFC 9562 UUIDv7)
 - service (from Config or Params)
 - event (event name, from Params)
 - kind (http, async, batch, cron, etc.)

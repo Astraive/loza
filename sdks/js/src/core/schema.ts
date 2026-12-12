@@ -48,7 +48,7 @@ export class DefaultSchema implements Schema {
     if (view.region) out.region = view.region;
     if (view.host) out.host = view.host;
     if (view.runtime) out.runtime = view.runtime;
-    if (view.durationMs) out.duration_ms = view.durationMs;
+    if (view.finishedAt > 0 || view.outcome !== '' || view.durationMs > 0) out.duration_ms = view.durationMs;
     if (view.traceId) out.trace_id = view.traceId;
     if (view.spanId) out.span_id = view.spanId;
     if (view.incidentId) out.incident_id = view.incidentId;

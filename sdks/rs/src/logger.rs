@@ -8,10 +8,11 @@ use crate::{
 };
 use serde_json::Map;
 use serde_json::Value;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DEFAULT_ASYNC_QUEUE_SIZE: usize = 8192;
 const DEFAULT_ASYNC_MAX_BATCH_BYTES: usize = 256 * 1024;
@@ -39,6 +40,9 @@ pub struct Logger {
     config: Config,
     async_runtime: Option<Arc<AsyncRuntime>>,
     metrics: Arc<MetricsCollector>,
+    closed: Arc<AtomicBool>,
+    shutdown_completed: Arc<AtomicBool>,
+    shutdown_lock: Arc<Mutex<()>>,
 }
 
 impl Clone for Logger {
@@ -47,6 +51,9 @@ impl Clone for Logger {
             config: self.config.clone(),
             async_runtime: self.async_runtime.clone(),
             metrics: self.metrics.clone(),
+            closed: self.closed.clone(),
+            shutdown_completed: self.shutdown_completed.clone(),
+            shutdown_lock: self.shutdown_lock.clone(),
         }
     }
 }
@@ -87,6 +94,9 @@ impl Logger {
             config,
             async_runtime,
             metrics,
+            closed: Arc::new(AtomicBool::new(false)),
+            shutdown_completed: Arc::new(AtomicBool::new(false)),
+            shutdown_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -267,7 +277,6 @@ impl Logger {
         let started = Instant::now();
         match ctx.lifecycle_state().as_str() {
             crate::event::EVENT_EMITTED => {
-                self.metrics.record_event_emitted(true);
                 return Ok(ctx.cached_emitted_payload().unwrap_or_default());
             }
             crate::event::EVENT_EMITTING
@@ -281,6 +290,14 @@ impl Logger {
                 });
             }
             _ => {}
+        }
+        if self.closed.load(Ordering::Acquire) {
+            ctx.mark_delivery_failed();
+            self.metrics.record_event_dropped("closed");
+            self.notify_drop("closed");
+            return Err(LozaError::Transport(
+                "logger has been shut down".to_string(),
+            ));
         }
         if let Err(err) = self.validate(ctx) {
             ctx.mark_validation_failed();
@@ -325,6 +342,7 @@ impl Logger {
         }
         if let Some(runtime) = &self.async_runtime {
             runtime.enqueue(encoded.clone()).map_err(|err| {
+                ctx.mark_delivery_failed();
                 self.metrics.record_backpressure();
                 self.metrics.record_event_dropped("backpressure");
                 self.notify_drop("backpressure");
@@ -361,16 +379,55 @@ impl Logger {
     }
 
     pub fn shutdown(&self) -> Result<(), LozaError> {
+        self.shutdown_inner(None)
+    }
+
+    pub fn shutdown_with_timeout(&self, timeout: Duration) -> Result<(), LozaError> {
+        self.shutdown_inner(Some(timeout))
+    }
+
+    fn shutdown_inner(&self, timeout: Option<Duration>) -> Result<(), LozaError> {
+        self.closed.store(true, Ordering::Release);
+        let _guard = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown_completed.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if let Some(runtime) = &self.async_runtime {
-            runtime.shutdown().map_err(LozaError::Transport)?;
+            runtime
+                .shutdown_with_timeout(timeout)
+                .map_err(LozaError::Transport)?;
+            self.shutdown_completed.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let sinks = self.config.sinks.clone();
+        if let Some(dur) = timeout {
+            let (tx, rx) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let res = flush_sinks(&sinks).and_then(|_| close_sinks(&sinks));
+                let _ = tx.send(res);
+            });
+            match rx.recv_timeout(dur) {
+                Ok(Ok(())) => {
+                    self.shutdown_completed.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Ok(Err(err)) => Err(LozaError::Transport(format!("shutdown failed: {err}"))),
+                Err(RecvTimeoutError::Timeout) => Err(LozaError::Transport(format!(
+                    "shutdown timed out after {}ms",
+                    dur.as_millis()
+                ))),
+                Err(RecvTimeoutError::Disconnected) => Err(LozaError::Transport(
+                    "shutdown worker disconnected".to_string(),
+                )),
+            }
         } else {
-            self.flush()?;
-        }
-        for configured_sink in &self.config.sinks {
-            sink::close_sink(configured_sink)
+            flush_sinks(&sinks)
+                .map_err(|err| LozaError::Transport(format!("flush failed: {err}")))?;
+            close_sinks(&sinks)
                 .map_err(|err| LozaError::Transport(format!("shutdown failed: {err}")))?;
+            self.shutdown_completed.store(true, Ordering::Release);
+            Ok(())
         }
-        Ok(())
     }
 
     pub fn metrics(&self) -> Arc<MetricsCollector> {
@@ -428,10 +485,13 @@ impl Logger {
         ctx: &mut EventContext,
         reason: impl Into<String>,
     ) -> Result<(), LozaError> {
-        ctx.outcome = Some("dropped".to_string());
-        ctx.partial = true;
-        ctx.partial_reason = Some(reason.into());
-        Ok(())
+        let result = ctx.finish("abandoned");
+        if result.is_ok() {
+            ctx.partial = true;
+            ctx.partial_reason = Some(reason.into());
+            self.metrics.record_event_finished();
+        }
+        result
     }
 
     pub fn cancel(&self, ctx: &mut EventContext) -> Result<(), LozaError> {
@@ -664,6 +724,8 @@ enum AsyncCommand {
 struct AsyncRuntime {
     tx: SyncSender<AsyncCommand>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    shutdown_done: AtomicBool,
+    shutdown_lock: Mutex<()>,
 }
 
 impl AsyncRuntime {
@@ -684,6 +746,8 @@ impl AsyncRuntime {
         Ok(Self {
             tx,
             worker: Mutex::new(Some(worker)),
+            shutdown_done: AtomicBool::new(false),
+            shutdown_lock: Mutex::new(()),
         })
     }
 
@@ -703,19 +767,37 @@ impl AsyncRuntime {
             .map_err(|err| format!("async flush ack failed: {err}"))?
     }
 
-    fn shutdown(&self) -> Result<(), String> {
+    fn shutdown_with_timeout(&self, timeout: Option<Duration>) -> Result<(), String> {
+        let _guard = self.shutdown_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown_done.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(AsyncCommand::Shutdown(ack_tx))
-            .map_err(|err| format!("async shutdown send failed: {err}"))?;
-        let result = ack_rx
-            .recv()
-            .map_err(|err| format!("async shutdown ack failed: {err}"))?;
+        if self.tx.send(AsyncCommand::Shutdown(ack_tx)).is_err() {
+            // Worker already stopped.
+            self.shutdown_done.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let result = match timeout {
+            Some(dur) => match ack_rx.recv_timeout(dur) {
+                Ok(res) => res,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!("shutdown timed out after {}ms", dur.as_millis()));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("async shutdown ack failed: disconnected".to_string());
+                }
+            },
+            None => ack_rx
+                .recv()
+                .map_err(|err| format!("async shutdown ack failed: {err}"))?,
+        };
         if let Ok(mut worker) = self.worker.lock() {
             if let Some(handle) = worker.take() {
                 let _ = handle.join();
             }
         }
+        self.shutdown_done.store(true, Ordering::Release);
         result
     }
 }

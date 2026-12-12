@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
 type EventState string
@@ -153,10 +155,8 @@ func (e *Event) setStateLocked(state EventState) {
 
 func (e *Event) ensureMutableLocked() error {
 	switch e.state {
-	case "", EventStateCreated, EventStateActive, EventStateFinished:
+	case "", EventStateCreated, EventStateActive:
 		return nil
-	case EventStateEmitted:
-		return &EventClosedError{EventID: e.EventID, State: e.state}
 	default:
 		return &EventClosedError{EventID: e.EventID, State: e.state}
 	}
@@ -224,6 +224,26 @@ func (e *Event) markTerminalState(state EventState) bool {
 	return true
 }
 
+// appendEnricherAttrs appends context-enricher attributes during Logger.Emit
+// before emission begins, allowing finished-but-unemitted events while still
+// rejecting emitted/closed states.
+func (e *Event) appendEnricherAttrs(attrs []Attr) error {
+	if len(attrs) == 0 {
+		return nil
+	}
+	e.mu.Lock()
+	switch e.state {
+	case "", EventStateCreated, EventStateActive, EventStateFinished:
+		e.Attrs = append(e.Attrs, attrs...)
+		e.mu.Unlock()
+		return nil
+	default:
+		err := &EventClosedError{EventID: e.EventID, State: e.state}
+		e.mu.Unlock()
+		return err
+	}
+}
+
 // AddAttrs appends attrs to the event under the mutex.
 func (e *Event) AddAttrs(attrs []Attr) error {
 	if len(attrs) == 0 {
@@ -259,19 +279,24 @@ func (e *Event) AddCheckpoint(cp EventCheckpoint) error {
 // Requirements: 1.4, 2.5
 func (e *Event) finish(now time.Time, outcome string, attrs []Attr) error {
 	e.mu.Lock()
+	if !e.FinishedAt.IsZero() && e.state == EventStateFinished {
+		e.mu.Unlock()
+		return &EventAlreadyFinishedError{EventID: e.EventID}
+	}
 	if err := e.ensureMutableLocked(); err != nil {
 		e.mu.Unlock()
 		return err
 	}
-	if !e.FinishedAt.IsZero() {
+	if _, ok := speccontract.AllowedOutcomes[outcome]; !ok {
 		e.mu.Unlock()
-		return &EventAlreadyFinishedError{EventID: e.EventID}
+		return fmt.Errorf("loza: invalid outcome %q", outcome)
 	}
 	e.FinishedAt = now
 	e.DurationMS = now.Sub(e.StartedAt).Milliseconds()
-	if outcome != "" {
-		e.Outcome = outcome
+	if e.DurationMS < 0 {
+		e.DurationMS = 0
 	}
+	e.Outcome = outcome
 	for _, a := range attrs {
 		e.applyCanonical(a)
 	}
@@ -299,16 +324,19 @@ func (e *Event) finishWithError(now time.Time, err error, extractor ErrorExtract
 	info := extractor(err)
 
 	e.mu.Lock()
+	if !e.FinishedAt.IsZero() && e.state == EventStateFinished {
+		e.mu.Unlock()
+		return &EventAlreadyFinishedError{EventID: e.EventID}
+	}
 	if err := e.ensureMutableLocked(); err != nil {
 		e.mu.Unlock()
 		return err
 	}
-	if !e.FinishedAt.IsZero() {
-		e.mu.Unlock()
-		return &EventAlreadyFinishedError{EventID: e.EventID}
-	}
 	e.FinishedAt = now
 	e.DurationMS = now.Sub(e.StartedAt).Milliseconds()
+	if e.DurationMS < 0 {
+		e.DurationMS = 0
+	}
 	e.Outcome = "error"
 	e.Level = LevelError
 	e.Error = info
@@ -577,7 +605,7 @@ func (e *Event) Get(key string) (any, bool) {
 	case "status_code":
 		return e.StatusCode, e.StatusCode != 0
 	case "duration_ms":
-		return e.DurationMS, e.DurationMS != 0
+		return e.DurationMS, !e.FinishedAt.IsZero() || e.DurationMS != 0
 	case "method":
 		return e.Method, e.Method != ""
 	case "path":

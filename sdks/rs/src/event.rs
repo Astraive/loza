@@ -462,15 +462,52 @@ impl EventContext {
         }
     }
 
-    pub(crate) fn ensure_mutable(&self) -> Result<(), LozaError> {
+    pub fn ensure_mutable(&self) -> Result<(), LozaError> {
         let state = self.lifecycle_state();
         match state.as_str() {
-            EVENT_CREATED | EVENT_ACTIVE | EVENT_FINISHED => Ok(()),
+            EVENT_CREATED | EVENT_ACTIVE => Ok(()),
             _ => Err(LozaError::EventClosed {
                 event_id: self.event_id.clone(),
                 state,
             }),
         }
+    }
+
+    pub fn try_set_attr(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<Value>,
+    ) -> Result<(), LozaError> {
+        self.ensure_mutable()?;
+        self.set_attr(key, value);
+        Ok(())
+    }
+
+    pub fn try_append_attr(&mut self, attr: Attr) -> Result<(), LozaError> {
+        self.ensure_mutable()?;
+        self.append_attr(attr);
+        Ok(())
+    }
+
+    pub fn try_checkpoint(&mut self, name: &str) -> Result<(), LozaError> {
+        self.ensure_mutable()?;
+        self.checkpoint(name);
+        Ok(())
+    }
+
+    pub fn try_start_process(&mut self, name: &str) -> Result<ProcessHandle, LozaError> {
+        self.ensure_mutable()?;
+        Ok(self.start_process(name))
+    }
+
+    pub fn try_start_timer(&mut self, name: &str) -> Result<TimerHandle, LozaError> {
+        self.ensure_mutable()?;
+        Ok(self.start_timer(name))
+    }
+
+    pub fn try_start_group(&mut self, name: &str) -> Result<GroupHandle, LozaError> {
+        self.ensure_mutable()?;
+        Ok(self.start_group(name))
     }
 
     pub fn set_attr(&mut self, key: impl Into<String>, value: impl Into<Value>) {
@@ -614,13 +651,26 @@ impl EventContext {
     }
 
     pub fn finish(&mut self, outcome: impl Into<String>) -> Result<(), LozaError> {
+        if self.lifecycle_state() == EVENT_FINISHED {
+            return Err(LozaError::EventAlreadyFinished {
+                event_id: self.event_id.clone(),
+            });
+        }
         self.ensure_mutable()?;
         if self.outcome.is_some() {
             return Err(LozaError::EventAlreadyFinished {
                 event_id: self.event_id.clone(),
             });
         }
-        self.outcome = Some(outcome.into());
+        let outcome = outcome.into();
+        if !crate::generated::spec_contract::ALLOWED_OUTCOMES.contains(&outcome.as_str()) {
+            return Err(LozaError::Validation(crate::errors::ValidationError::new(
+                Some("outcome"),
+                "invalid_outcome",
+                format!("invalid outcome: \"{outcome}\""),
+            )));
+        }
+        self.outcome = Some(outcome);
         self.duration_ms = Some(now_unix_ms().saturating_sub(self.started_unix_ms));
         self.event_state = EVENT_FINISHED.to_string();
         self.set_lifecycle(EVENT_FINISHED, false, false);

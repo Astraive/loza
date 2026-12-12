@@ -29,7 +29,12 @@ def test_at_most_once_delivery() -> None:
     event = json.loads(payload)
     assert "event_id" in event, "Event must have unique ID"
     assert isinstance(event["event_id"], str), "event_id must be string"
-    assert event["event_id"].startswith("evt_"), "event_id should follow LOZA format"
+    import re
+
+    assert re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        event["event_id"],
+    ), "event_id should follow RFC 9562 UUIDv7 format"
 
 
 def test_multiple_events_have_unique_ids() -> None:

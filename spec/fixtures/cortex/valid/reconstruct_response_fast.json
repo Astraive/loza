@@ -3,7 +3,10 @@
   "status": "resolved",
   "severity": "high",
   "primary_service": "api-server",
-  "affected_services": ["api-server", "db-service"],
+  "affected_services": [
+    "api-server",
+    "db-service"
+  ],
   "nodes": [
     {
       "id": "svc_api",
@@ -32,7 +35,7 @@
   ],
   "evidence": [
     {
-      "event_id": "evt_001",
+      "event_id": "018f7f3a-bb00-7b00-8000-00000000001d",
       "reason": "First error in sequence",
       "confidence": 0.9
     }

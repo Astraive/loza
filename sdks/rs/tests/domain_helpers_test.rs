@@ -60,7 +60,7 @@ fn test_domain_packs() {
 fn test_lifecycle_extras() {
     let mut ctx = start_event(None, Params::new("test"));
     Drop(&mut ctx, "timeout");
-    assert_eq!(ctx.outcome, Some("dropped".to_string()));
+    assert_eq!(ctx.outcome, Some("abandoned".to_string()));
 
     let mut ctx2 = start_event(None, Params::new("test"));
     Cancel(&mut ctx2);
@@ -88,7 +88,7 @@ fn test_lifecycle_extras() {
 fn test_lifecycle_snake_case() {
     let mut ctx = start_event(None, Params::new("test"));
     drop(&mut ctx, "timeout");
-    assert_eq!(ctx.outcome, Some("dropped".to_string()));
+    assert_eq!(ctx.outcome, Some("abandoned".to_string()));
 
     let mut ctx2 = start_event(None, Params::new("test"));
     cancel(&mut ctx2);
