@@ -348,3 +348,83 @@ func TestProcessorConcurrentRetryJitter(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+type failingAppendWriter struct {
+	err error
+}
+
+func (w *failingAppendWriter) Write([]byte) (int, error) { return 0, w.err }
+func (w *failingAppendWriter) Close() error              { return nil }
+
+func TestProcessSetsDLQWrittenOnSuccessAndFailure(t *testing.T) {
+	t.Run("dlq write succeeds", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DLQEnabled:          true,
+			DLQPath:             dlqPath,
+			DLQOnPrimaryFail:    true,
+			ValidateJSONObjects: true,
+		}, &alwaysFailSink{err: errors.New("primary failed")}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event":"a"}`))
+		if res.Err == nil {
+			t.Fatal("expected processing error")
+		}
+		if !res.DLQWritten {
+			t.Fatal("expected Result.DLQWritten to be true when DLQ append succeeds")
+		}
+	})
+
+	t.Run("dlq disabled", func(t *testing.T) {
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DLQEnabled:          false,
+			ValidateJSONObjects: true,
+		}, &alwaysFailSink{err: errors.New("primary failed")}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event":"a"}`))
+		if res.Err == nil {
+			t.Fatal("expected processing error")
+		}
+		if res.DLQWritten {
+			t.Fatal("expected Result.DLQWritten to be false when DLQ is disabled")
+		}
+	})
+
+	t.Run("dlq append fails", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DLQEnabled:          true,
+			DLQPath:             dlqPath,
+			DLQOnPrimaryFail:    true,
+			ValidateJSONObjects: true,
+		}, &alwaysFailSink{err: errors.New("primary failed")}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		p.dlqMu.Lock()
+		_ = p.dlqFile.Close()
+		p.dlqFile = &failingAppendWriter{err: errors.New("disk full")}
+		p.dlqMu.Unlock()
+
+		res := p.Process(context.Background(), []byte(`{"event":"a"}`))
+		if res.Err == nil {
+			t.Fatal("expected processing error")
+		}
+		if res.DLQWritten {
+			t.Fatal("expected Result.DLQWritten to be false when DLQ append fails")
+		}
+	})
+}

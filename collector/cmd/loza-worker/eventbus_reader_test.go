@@ -37,8 +37,12 @@ func (b *capturingBus) Close(context.Context) error { return nil }
 func (b *capturingBus) Health(context.Context) eventbus.Health { return eventbus.Health{OK: true} }
 
 type fakeMessage struct {
-	env   eventbus.Envelope
-	acked bool
+	env     eventbus.Envelope
+	acked   bool
+	ackCnt  int
+	nacked  bool
+	nackCnt int
+	nackErr error
 }
 
 func (m *fakeMessage) ID() string                  { return m.env.ID }
@@ -46,9 +50,15 @@ func (m *fakeMessage) Topic() string               { return "topic" }
 func (m *fakeMessage) Envelope() eventbus.Envelope { return m.env }
 func (m *fakeMessage) Ack(context.Context) error {
 	m.acked = true
+	m.ackCnt++
 	return nil
 }
-func (m *fakeMessage) Nack(context.Context, error) error { return nil }
+func (m *fakeMessage) Nack(_ context.Context, err error) error {
+	m.nacked = true
+	m.nackCnt++
+	m.nackErr = err
+	return nil
+}
 
 // registerHandler drives Poll once to install the subscription handler. A very
 // short timeout makes Poll return on its deadline without producing records.
@@ -508,5 +518,220 @@ func TestMemoryBusReaderCloseUnblocksFullBuffer(t *testing.T) {
 	case <-bus.finished:
 	case <-time.After(time.Second):
 		t.Fatal("reader Close did not unblock the memory-bus handler")
+	}
+}
+
+func TestEventbusHandlerSettlesOnNackAtMostOnce(t *testing.T) {
+	bus := &capturingBus{}
+	r := newEventbusQueueReader(bus, "topic", "group")
+	handler := registerHandler(t, r, bus)
+
+	msg := &fakeMessage{env: eventbus.Envelope{ID: "m-nack", Body: []byte(`{"event":"fail"}`)}}
+	done := make(chan error, 1)
+	go func() {
+		done <- handler(context.Background(), msg)
+	}()
+
+	var rec queueRecord
+	select {
+	case rec = <-r.ch:
+	case <-time.After(time.Second):
+		t.Fatal("handler did not enqueue a record")
+	}
+
+	cause := errors.New("sink unavailable")
+	if err := rec.nack(context.Background(), cause); err != nil {
+		t.Fatalf("nack: %v", err)
+	}
+	// Second settlement attempt (commit or nack) must be a no-op and must not block.
+	if err := rec.commit(context.Background()); err != nil {
+		t.Fatalf("second settlement commit: %v", err)
+	}
+	if err := rec.nack(context.Background(), errors.New("duplicate")); err != nil {
+		t.Fatalf("second settlement nack: %v", err)
+	}
+
+	if msg.ackCnt != 0 {
+		t.Fatalf("msg.Ack called %d times, want 0", msg.ackCnt)
+	}
+	if msg.nackCnt != 1 {
+		t.Fatalf("msg.Nack called %d times, want 1", msg.nackCnt)
+	}
+	if !errors.Is(msg.nackErr, cause) {
+		t.Fatalf("msg.Nack error = %v, want %v", msg.nackErr, cause)
+	}
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, cause) {
+			t.Fatalf("handler error = %v, want %v", err, cause)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("handler did not unblock after nack")
+	}
+}
+
+func TestMemoryBusWorkerNackRedeliversAndRecovers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bus, err := memory.New(ctx, eventbus.Config{
+		Memory: eventbus.MemoryConfig{MaxRetries: 2},
+	})
+	if err != nil {
+		t.Fatalf("new memory bus: %v", err)
+	}
+	reader := newEventbusQueueReader(bus, "events", "worker")
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+	if _, err := reader.Poll(ctx, 50*time.Millisecond); err != nil {
+		t.Fatalf("initial poll: %v", err)
+	}
+
+	if err := bus.Publish(ctx, "events", []eventbus.Envelope{{
+		ID:   "evt-retry-1",
+		Body: []byte(`{"event":"checkout"}`),
+	}}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	attempts := 0
+	sink := &testSink{
+		writeFn: func(context.Context, []byte, *collectorevent.Event) error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("temporary sink outage")
+			}
+			return nil
+		},
+	}
+	processor, err := processing.New(processing.Config{
+		DeliveryPolicy:      "require_primary",
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	state := &workerState{processor: processor}
+
+	// First delivery fails and nacks; memory bus must unblock and redeliver.
+	firstBatch, err := reader.Poll(ctx, time.Second)
+	if err != nil || len(firstBatch) != 1 {
+		t.Fatalf("first poll: len=%d err=%v, want len=1", len(firstBatch), err)
+	}
+	if outcome := state.handleRecord(ctx, firstBatch[0]); outcome != recordNacked {
+		t.Fatalf("first outcome = %v, want recordNacked", outcome)
+	}
+
+	// Second delivery succeeds and commits.
+	secondBatch, err := reader.Poll(ctx, time.Second)
+	if err != nil || len(secondBatch) != 1 {
+		t.Fatalf("second poll (redelivery): len=%d err=%v, want len=1", len(secondBatch), err)
+	}
+	if outcome := state.handleRecord(ctx, secondBatch[0]); outcome != recordCommitted {
+		t.Fatalf("second outcome = %v, want recordCommitted", outcome)
+	}
+	if attempts != 2 {
+		t.Fatalf("sink attempts = %d, want 2", attempts)
+	}
+}
+
+func TestRedisBusWorkerNackRequeuesAndRecovers(t *testing.T) {
+	const (
+		stream = "loza.worker.nack"
+		group  = "loza-worker-nack-test"
+	)
+	mr := miniredis.RunT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	bus, err := redisadapter.New(ctx, eventbus.Config{
+		Type:          "redis",
+		Topic:         stream,
+		ConsumerGroup: group,
+		Redis: eventbus.RedisConfig{
+			Addr:   mr.Addr(),
+			Stream: stream,
+			Group:  group,
+		},
+	})
+	if err != nil {
+		t.Fatalf("new Redis bus: %v", err)
+	}
+	reader := newEventbusQueueReader(bus, stream, group)
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	}()
+
+	if _, err := reader.Poll(ctx, 50*time.Millisecond); err != nil {
+		t.Fatalf("subscribe reader: %v", err)
+	}
+	if err := bus.Publish(ctx, stream, []eventbus.Envelope{{
+		ID:        "worker-nack-1",
+		Event:     "checkout",
+		Timestamp: time.Now().UTC(),
+		Body:      []byte(`{"event":"checkout"}`),
+	}}); err != nil {
+		t.Fatalf("publish event: %v", err)
+	}
+
+	attempts := 0
+	sink := &testSink{
+		writeFn: func(context.Context, []byte, *collectorevent.Event) error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("temporary sink outage")
+			}
+			return nil
+		},
+	}
+	processor, err := processing.New(processing.Config{
+		DeliveryPolicy:      "require_primary",
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+	state := &workerState{processor: processor}
+
+	firstBatch, err := reader.Poll(ctx, time.Second)
+	if err != nil || len(firstBatch) != 1 {
+		t.Fatalf("first poll: len=%d err=%v, want len=1", len(firstBatch), err)
+	}
+	if outcome := state.handleRecord(ctx, firstBatch[0]); outcome != recordNacked {
+		t.Fatalf("first outcome = %v, want recordNacked", outcome)
+	}
+
+	// Redis bus requeues the failed message onto the stream for redelivery.
+	secondBatch, err := reader.Poll(ctx, 2*time.Second)
+	if err != nil || len(secondBatch) != 1 {
+		t.Fatalf("second poll (requeued): len=%d err=%v, want len=1", len(secondBatch), err)
+	}
+	if outcome := state.handleRecord(ctx, secondBatch[0]); outcome != recordCommitted {
+		t.Fatalf("second outcome = %v, want recordCommitted", outcome)
+	}
+	pending, err := client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending after recovery commit: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Fatalf("pending after recovery commit = %d, want 0", pending.Count)
+	}
+	if attempts != 2 {
+		t.Fatalf("sink attempts = %d, want 2", attempts)
 	}
 }
