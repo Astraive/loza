@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -266,8 +267,15 @@ func createFanoutSinksWithFactories(cfg workerConfig, factories workerFanoutSink
 }
 
 func ensureSchema(db *sql.DB, cfg workerConfig) error {
-	columns := make([]string, 0, len(cfg.duckDBSchema)+1)
-	for col, path := range cfg.duckDBSchema {
+	schemaCols := make([]string, 0, len(cfg.duckDBSchema))
+	for col := range cfg.duckDBSchema {
+		schemaCols = append(schemaCols, col)
+	}
+	sort.Strings(schemaCols)
+
+	columns := make([]string, 0, len(schemaCols)+1)
+	for _, col := range schemaCols {
+		path := cfg.duckDBSchema[col]
 		colIdent, err := quoteWorkerSQLIdent(col)
 		if err != nil {
 			return err
@@ -395,6 +403,7 @@ func newDuckDBFanoutSink(cfg workerConfig, output workerFanoutOutput) (collector
 		FlushInterval:   cfg.duckDBFlushInterval,
 		WriterLoop:      cfg.duckDBWriterLoop,
 		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
 		EncryptRaw:      true,
 		EncryptKey:      cfg.storageEncryptionKey,
 	})

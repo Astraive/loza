@@ -35,6 +35,7 @@ type workerConfig struct {
 	duckDBFlushInterval     time.Duration
 	duckDBWriterLoop        bool
 	duckDBWriterQueueSize   int
+	duckDBUseAppender       bool
 	duckDBSchema            map[string]string
 	duckDBColumnTypes       map[string]string
 	kafkaBrokers            []string
@@ -271,8 +272,23 @@ func applyWorkerEnvOverrides(fc *workerFileConfig) error {
 			*dst = strings.ToLower(v)
 		}
 	}
+	setBool := func(key string, dst *bool) error {
+		v, ok := get(key)
+		if !ok {
+			return nil
+		}
+		b, err := parseWorkerConfigBool(v)
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		*dst = b
+		return nil
+	}
 
 	setString("DUCKDB_PATH", &fc.DuckDB.Path)
+	if err := setBool("DUCKDB_USE_APPENDER", &fc.DuckDB.UseAppender); err != nil {
+		return err
+	}
 	setCSV("COLLECTOR_KAFKA_BROKERS", &fc.Kafka.Brokers)
 	setString("COLLECTOR_KAFKA_TOPIC", &fc.Kafka.Topic)
 	setString("COLLECTOR_DEDUPE_REDIS_ADDR", &fc.Dedupe.RedisAddr)
@@ -431,6 +447,7 @@ func workerRuntimeConfig(fc workerFileConfig) workerConfig {
 		duckDBFlushInterval:     fc.DuckDB.FlushInterval,
 		duckDBWriterLoop:        fc.DuckDB.WriterLoop,
 		duckDBWriterQueueSize:   fc.DuckDB.WriterQueueSize,
+		duckDBUseAppender:       fc.DuckDB.UseAppender,
 		duckDBSchema:            fc.DuckDB.Schema,
 		duckDBColumnTypes:       fc.DuckDB.ColumnTypes,
 		kafkaBrokers:            append([]string(nil), fc.Kafka.Brokers...),
@@ -498,4 +515,15 @@ func validWorkerTableName(name string) bool {
 		}
 	}
 	return true
+}
+
+func parseWorkerConfigBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true, nil
+	case "0", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid bool %q", raw)
+	}
 }

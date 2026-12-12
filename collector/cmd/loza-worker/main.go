@@ -173,6 +173,24 @@ func executeWorkerCLI(args []string) error {
 	return nil
 }
 
+func primaryWorkerDuckDBConfig(db *sql.DB, cfg workerConfig) duckdb.Config {
+	return duckdb.Config{
+		DB:              db,
+		Driver:          cfg.duckDBDriver,
+		Table:           cfg.duckDBTable,
+		StoreRaw:        cfg.duckDBStoreRaw,
+		RawColumn:       cfg.duckDBRawColumn,
+		Schema:          cfg.duckDBSchema,
+		BatchSize:       cfg.duckDBBatchSize,
+		FlushInterval:   cfg.duckDBFlushInterval,
+		WriterLoop:      cfg.duckDBWriterLoop,
+		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
+		EncryptRaw:      true,
+		EncryptKey:      cfg.storageEncryptionKey,
+	}
+}
+
 func runWorker(cfg workerConfig) error {
 	db, err := sql.Open(cfg.duckDBDriver, cfg.duckDBPath)
 	if err != nil {
@@ -186,20 +204,7 @@ func runWorker(cfg workerConfig) error {
 		return fmt.Errorf("failed to initialize schema: %w", err)
 	}
 
-	primarySink, err := duckdb.New(duckdb.Config{
-		DB:              db,
-		Driver:          cfg.duckDBDriver,
-		Table:           cfg.duckDBTable,
-		StoreRaw:        cfg.duckDBStoreRaw,
-		RawColumn:       cfg.duckDBRawColumn,
-		Schema:          cfg.duckDBSchema,
-		BatchSize:       cfg.duckDBBatchSize,
-		FlushInterval:   cfg.duckDBFlushInterval,
-		WriterLoop:      cfg.duckDBWriterLoop,
-		WriterQueueSize: cfg.duckDBWriterQueueSize,
-		EncryptRaw:      true,
-		EncryptKey:      cfg.storageEncryptionKey,
-	})
+	primarySink, err := duckdb.New(primaryWorkerDuckDBConfig(db, cfg))
 	if err != nil {
 		return fmt.Errorf("failed to create duckdb sink: %w", err)
 	}

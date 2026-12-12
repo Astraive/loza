@@ -170,3 +170,48 @@ func TestQuoteWorkerSQLIdentRejectsQualification(t *testing.T) {
 		t.Fatal("quoteWorkerSQLIdent accepted a qualified column name")
 	}
 }
+
+func TestEnsureSchemaDeterministicColumnOrder(t *testing.T) {
+	db := newRecordingDB(t)
+	cfg := workerConfig{
+		duckDBTable:     "events",
+		duckDBRawColumn: "raw",
+		duckDBStoreRaw:  true,
+		duckDBSchema: map[string]string{
+			"z_col": "z",
+			"a_col": "a",
+			"m_col": "m",
+		},
+	}
+	if err := ensureSchema(db, cfg); err != nil {
+		t.Fatalf("ensureSchema failed: %v", err)
+	}
+	if len(recordedQueries) != 1 {
+		t.Fatalf("expected 1 CREATE TABLE query, got %d: %v", len(recordedQueries), recordedQueries)
+	}
+	want := `CREATE TABLE IF NOT EXISTS "events" ("a_col" TEXT, "m_col" TEXT, "z_col" TEXT, "raw" TEXT)`
+	if recordedQueries[0] != want {
+		t.Fatalf("CREATE TABLE query mismatch\n got: %s\nwant: %s", recordedQueries[0], want)
+	}
+}
+
+func TestWorkerFanoutDuckDBSinkPassesUseAppender(t *testing.T) {
+	_ = newRecordingDB(t) // ensure loza_fanout_recording driver is registered
+	cfg := workerConfig{
+		duckDBDriver:         "loza_fanout_recording",
+		duckDBTable:          "cat.main.events",
+		duckDBRawColumn:      "raw",
+		duckDBStoreRaw:       true,
+		duckDBBatchSize:      2,
+		duckDBWriterLoop:     true,
+		duckDBUseAppender:    true,
+		storageEncryptionKey: "test-worker-fanout-key",
+	}
+	_, _, err := newDuckDBFanoutSink(cfg, workerFanoutOutput{
+		name:       "duckdb-secondary",
+		duckDBPath: "ignored",
+	})
+	if err == nil || !strings.Contains(err.Error(), "catalog-qualified") {
+		t.Fatalf("expected catalog-qualified appender rejection when UseAppender=true, got %v", err)
+	}
+}

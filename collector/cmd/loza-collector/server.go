@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -134,20 +135,7 @@ func runCollector(cfg collectorConfig) error {
 			}
 		}
 
-		sink, err = duckdb.New(duckdb.Config{
-			DB:              db,
-			Driver:          cfg.duckDBDriver,
-			Table:           cfg.duckDBTable,
-			StoreRaw:        cfg.duckDBStoreRaw,
-			RawColumn:       cfg.duckDBRawColumn,
-			Schema:          cfg.duckDBSchema,
-			BatchSize:       cfg.duckDBBatchSize,
-			FlushInterval:   cfg.duckDBFlushInterval,
-			WriterLoop:      cfg.duckDBWriterLoop,
-			WriterQueueSize: cfg.duckDBWriterQueueSize,
-			EncryptRaw:      true,
-			EncryptKey:      cfg.storageEncryptionKey,
-		})
+		sink, err = duckdb.New(primaryDuckDBConfig(db, cfg))
 		if err != nil {
 			return fmt.Errorf("failed to create duckdb sink: %w", err)
 		}
@@ -839,6 +827,24 @@ func withOwnershipProjections(cfg collectorConfig) collectorConfig {
 	return cfg
 }
 
+func primaryDuckDBConfig(db *sql.DB, cfg collectorConfig) duckdb.Config {
+	return duckdb.Config{
+		DB:              db,
+		Driver:          cfg.duckDBDriver,
+		Table:           cfg.duckDBTable,
+		StoreRaw:        cfg.duckDBStoreRaw,
+		RawColumn:       cfg.duckDBRawColumn,
+		Schema:          cfg.duckDBSchema,
+		BatchSize:       cfg.duckDBBatchSize,
+		FlushInterval:   cfg.duckDBFlushInterval,
+		WriterLoop:      cfg.duckDBWriterLoop,
+		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
+		EncryptRaw:      true,
+		EncryptKey:      cfg.storageEncryptionKey,
+	}
+}
+
 func ensureSchema(db *sql.DB, cfg collectorConfig) error {
 	return ensureSchemaContext(context.Background(), db, cfg)
 }
@@ -848,8 +854,15 @@ func ensureSchema(db *sql.DB, cfg collectorConfig) error {
 // locked database cannot block startup beyond the caller's deadline.
 func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {
 	cfg = withOwnershipProjections(cfg)
-	columns := make([]string, 0, len(cfg.duckDBSchema)+1)
-	for col, path := range cfg.duckDBSchema {
+	schemaCols := make([]string, 0, len(cfg.duckDBSchema))
+	for col := range cfg.duckDBSchema {
+		schemaCols = append(schemaCols, col)
+	}
+	sort.Strings(schemaCols)
+
+	columns := make([]string, 0, len(schemaCols)+1)
+	for _, col := range schemaCols {
+		path := cfg.duckDBSchema[col]
 		colIdent, err := quoteSQLIdent(col)
 		if err != nil {
 			return err
@@ -908,7 +921,14 @@ func autoMigrateBlueprintColumnsContext(ctx context.Context, db *sql.DB, cfg col
 	if err != nil {
 		return err
 	}
-	for col, path := range cfg.duckDBSchema {
+	schemaCols := make([]string, 0, len(cfg.duckDBSchema))
+	for col := range cfg.duckDBSchema {
+		schemaCols = append(schemaCols, col)
+	}
+	sort.Strings(schemaCols)
+
+	for _, col := range schemaCols {
+		path := cfg.duckDBSchema[col]
 		if existing[col] {
 			continue
 		}
