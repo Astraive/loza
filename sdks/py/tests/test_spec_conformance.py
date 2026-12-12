@@ -169,9 +169,7 @@ def test_invalid_golden_fixtures_fail_manifest_schemas() -> None:
 def test_alias_mode_fixtures_match_loose_vs_strict_schemas() -> None:
     manifest = _load_manifest()
     loose, strict = _event_validators(manifest)
-    for path in _fixture_paths(manifest, "loose_only_valid") + _fixture_paths(
-        manifest, "strict_only_invalid"
-    ):
+    for path in _fixture_paths(manifest, "loose_only_valid") + _fixture_paths(manifest, "strict_only_invalid"):
         payload = _load_payload(path)
         assert list(loose.iter_errors(payload)) == [], f"expected loose pass on {path.name}"
         assert list(strict.iter_errors(payload)), f"expected strict failure on {path.name}"
@@ -180,9 +178,7 @@ def test_alias_mode_fixtures_match_loose_vs_strict_schemas() -> None:
 def test_invalid_ingest_collector_response_and_limits_fixtures() -> None:
     manifest = _load_manifest()
     ingest_validator = _build_validator(_spec_root() / "schemas" / "json" / "ingest.schema.json")
-    collector_validator = _build_validator(
-        _spec_root() / "schemas" / "json" / "collector-response.schema.json"
-    )
+    collector_validator = _build_validator(_spec_root() / "schemas" / "json" / "collector-response.schema.json")
 
     for path in _fixture_paths(manifest, "invalid_ingest"):
         payload = _load_payload(path)
@@ -229,9 +225,7 @@ def test_emitted_shape_fixtures() -> None:
 
 def test_collector_ack_behavior_manifest_fixtures() -> None:
     manifest = _load_manifest()
-    collector_validator = _build_validator(
-        _spec_root() / "schemas" / "json" / "collector-response.schema.json"
-    )
+    collector_validator = _build_validator(_spec_root() / "schemas" / "json" / "collector-response.schema.json")
     sample_event = (
         '{"event_id":"evt_1","service":"checkout","event":"payment.completed",'
         '"schema_version":"v1","event_version":"v1","timestamp":"2026-01-01T00:00:00Z","kind":"event"}'
@@ -242,9 +236,7 @@ def test_collector_ack_behavior_manifest_fixtures() -> None:
             assert list(collector_validator.iter_errors(fixture)) == []
             continue
         assert list(collector_validator.iter_errors(fixture["response"])) == []
-        server, url, _ = _serve_sequence(
-            [(fixture["http_status"], json.dumps(fixture["response"]).encode("utf-8"))]
-        )
+        server, url, _ = _serve_sequence([(fixture["http_status"], json.dumps(fixture["response"]).encode("utf-8"))])
         try:
             sink = HTTPBatchSink(url, service="checkout", retries=0, base_delay=0.0)
             if fixture["expected"]["outcome"] == "success":
@@ -353,8 +345,7 @@ def test_behavioral_retries_fixtures() -> None:
     for path in _fixture_paths(manifest, "behavioral_retries"):
         fixture = _load_payload(path)
         responses = [
-            (r["http_status"], json.dumps(r["body"]).encode("utf-8"))
-            for r in fixture["transport"]["responses"]
+            (r["http_status"], json.dumps(r["body"]).encode("utf-8")) for r in fixture["transport"]["responses"]
         ]
         server, url, captured = _serve_sequence(responses)
         try:

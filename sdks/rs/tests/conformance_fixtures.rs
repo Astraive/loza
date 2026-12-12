@@ -76,7 +76,12 @@ struct SchemaSpec {
 }
 
 fn load_schema_spec(manifest_dir: &Path, schema_rel: &str) -> SchemaSpec {
-    let base_schema = load_json(&spec_root().join("schemas").join("json").join("event.schema.json"));
+    let base_schema = load_json(
+        &spec_root()
+            .join("schemas")
+            .join("json")
+            .join("event.schema.json"),
+    );
     let target_schema = load_json(&manifest_dir.join(schema_rel));
 
     let mut allowed_kinds = BTreeSet::new();
@@ -304,7 +309,9 @@ fn write_json_response(stream: &mut std::net::TcpStream, status: u16, body: &str
         body.len(),
         body
     );
-    stream.write_all(response.as_bytes()).expect("write response");
+    stream
+        .write_all(response.as_bytes())
+        .expect("write response");
     let _ = stream.flush();
 }
 
@@ -430,7 +437,8 @@ fn emitted_shape_and_ingest_envelopes_and_sdk_equivalence_fixtures() {
     for path in fixture_paths(&manifest, &manifest_dir, "emitted_shape") {
         let fixture = load_json(&path);
         let params = &fixture["params"];
-        let logger = New(Config::test(params["service"].as_str().unwrap()).with_sink(SinkConfig::Noop));
+        let logger =
+            New(Config::test(params["service"].as_str().unwrap()).with_sink(SinkConfig::Noop));
         let mut ctx = logger.start_event(
             Params::new(params["event"].as_str().unwrap())
                 .with_kind(params["kind"].as_str().unwrap())
@@ -471,14 +479,21 @@ fn emitted_shape_and_ingest_envelopes_and_sdk_equivalence_fixtures() {
                 let env = client.envelope(&encoded);
                 client.validate_envelope(&env).expect("valid envelope");
                 assert_eq!(env["api_version"], fixture["expected"]["api_version"]);
-                assert_eq!(env["source"]["service"], fixture["expected"]["source.service"]);
+                assert_eq!(
+                    env["source"]["service"],
+                    fixture["expected"]["source.service"]
+                );
                 assert_eq!(
                     env["events"].as_array().unwrap().len(),
                     fixture["expected"]["events_count"].as_u64().unwrap() as usize
                 );
             }
             "single_event" => {
-                assert!(validate_event_against_schema(&fixture["body"], &loose, false));
+                assert!(validate_event_against_schema(
+                    &fixture["body"],
+                    &loose,
+                    false
+                ));
             }
             "ndjson" => {
                 for line in fixture["body_lines"].as_array().unwrap() {
@@ -492,7 +507,8 @@ fn emitted_shape_and_ingest_envelopes_and_sdk_equivalence_fixtures() {
 
     for path in fixture_paths(&manifest, &manifest_dir, "sdk_equivalence") {
         let fixture = load_json(&path);
-        let logger = New(Config::test(fixture["service"].as_str().unwrap()).with_sink(SinkConfig::Noop));
+        let logger =
+            New(Config::test(fixture["service"].as_str().unwrap()).with_sink(SinkConfig::Noop));
         let mut params = Params::new(fixture["event"].as_str().unwrap())
             .with_kind(fixture["kind"].as_str().unwrap());
         params.level = fixture["level"].as_str().unwrap().to_string();
@@ -517,7 +533,10 @@ fn emitted_shape_and_ingest_envelopes_and_sdk_equivalence_fixtures() {
             "level",
             "outcome",
         ] {
-            assert_eq!(emitted[field], fixture[field], "sdk_equivalence mismatch on {field}");
+            assert_eq!(
+                emitted[field], fixture[field],
+                "sdk_equivalence mismatch on {field}"
+            );
         }
     }
 }
@@ -545,12 +564,17 @@ fn collector_ack_behavior_manifest_fixtures() {
                     Ok((mut stream, _)) => {
                         accepted += 1;
                         stream.set_nonblocking(false).unwrap();
-                        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
                         let _ = read_http_request(&mut stream);
                         write_json_response(&mut stream, status, &body);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        if status != 429 && accepted > 0 && started.elapsed() > Duration::from_millis(150) {
+                        if status != 429
+                            && accepted > 0
+                            && started.elapsed() > Duration::from_millis(150)
+                        {
                             break;
                         }
                         thread::sleep(Duration::from_millis(10));
@@ -568,12 +592,19 @@ fn collector_ack_behavior_manifest_fixtures() {
         handle.join().expect("server thread");
 
         match fixture["expected"]["outcome"].as_str().unwrap() {
-            "success" => assert!(result.is_ok(), "expected success for {}: {:?}", path.display(), result),
+            "success" => assert!(
+                result.is_ok(),
+                "expected success for {}: {:?}",
+                path.display(),
+                result
+            ),
             "failure" => {
                 let err = result.expect_err("expected failure");
                 if let Some(snippet) = fixture["expected"]["message_contains"].as_str() {
                     assert!(
-                        err.to_string().to_lowercase().contains(&snippet.to_lowercase()),
+                        err.to_string()
+                            .to_lowercase()
+                            .contains(&snippet.to_lowercase()),
                         "expected {snippet} in {err}"
                     );
                 }
@@ -603,11 +634,17 @@ fn behavioral_batching_and_retries_fixtures() {
         let handle = thread::spawn(move || {
             for _ in 0..expected_requests {
                 let (mut stream, _) = listener.accept().expect("accept");
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let raw = read_http_request(&mut stream);
                 let decoded = decode_http_body(&raw);
                 captured_clone.lock().unwrap().push(decoded);
-                write_json_response(&mut stream, 202, r#"{"status":"accepted","accepted":1,"rejected":0}"#);
+                write_json_response(
+                    &mut stream,
+                    202,
+                    r#"{"status":"accepted","accepted":1,"rejected":0}"#,
+                );
             }
         });
 
@@ -634,7 +671,10 @@ fn behavioral_batching_and_retries_fixtures() {
         let mut names = Vec::new();
         for env in envs.iter() {
             assert_eq!(env["api_version"], fixture["expected"]["api_version"]);
-            assert_eq!(env["source"]["service"], fixture["expected"]["source_service"]);
+            assert_eq!(
+                env["source"]["service"],
+                fixture["expected"]["source_service"]
+            );
             for ev in env["events"].as_array().unwrap() {
                 names.push(ev["event"].as_str().unwrap().to_string());
             }
@@ -674,7 +714,9 @@ fn behavioral_batching_and_retries_fixtures() {
         let handle = thread::spawn(move || {
             for (status, body) in responses {
                 let (mut stream, _) = listener.accept().expect("accept");
-                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let _ = read_http_request(&mut stream);
                 *attempts_clone.lock().unwrap() += 1;
                 write_json_response(&mut stream, status, &body);
@@ -711,11 +753,9 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
     for path in fixture_paths(&manifest, &manifest_dir, "behavioral_redaction") {
         let fixture = load_json(&path);
         let service = fixture["config"]["service"].as_str().unwrap();
-        let logger = New(
-            Config::test(service)
-                .with_sink(SinkConfig::Noop)
-                .with_redactor(loza::default_redactor()),
-        );
+        let logger = New(Config::test(service)
+            .with_sink(SinkConfig::Noop)
+            .with_redactor(loza::default_redactor()));
         let p = &fixture["params"];
         let mut ctx = logger.start_event(
             Params::new(p["event"].as_str().unwrap()).with_kind(p["kind"].as_str().unwrap()),
@@ -779,7 +819,8 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
         let fixture = load_json(&path);
         let store = loza::MemorySinkStore::default();
         let p = &fixture["params"];
-        let logger = New(Config::test(p["service"].as_str().unwrap()).with_sink(SinkConfig::Memory(store.clone())));
+        let logger = New(Config::test(p["service"].as_str().unwrap())
+            .with_sink(SinkConfig::Memory(store.clone())));
         let mut ctx = logger.start_event(
             Params::new(p["event"].as_str().unwrap()).with_kind(p["kind"].as_str().unwrap()),
         );
@@ -791,7 +832,10 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
         logger
             .finish(&mut ctx, fixture["finish"]["outcome"].as_str().unwrap())
             .expect("first finish");
-        let _ = logger.finish(&mut ctx, fixture["duplicate_finish"]["outcome"].as_str().unwrap());
+        let _ = logger.finish(
+            &mut ctx,
+            fixture["duplicate_finish"]["outcome"].as_str().unwrap(),
+        );
         logger.emit(&ctx).expect("first emit");
         if fixture["duplicate_emit"].as_bool().unwrap_or(false) {
             let _ = logger.emit(&ctx);
@@ -824,7 +868,9 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
             }
         }
         let err_msg = fixture["finish"]["error_message"].as_str().unwrap();
-        logger.finish_error(&mut ctx, err_msg).expect("finish_error");
+        logger
+            .finish_error(&mut ctx, err_msg)
+            .expect("finish_error");
         let encoded = logger.emit(&ctx).expect("emit");
         let payload: Value = serde_json::from_str(&encoded).expect("decode");
         assert!(validate_event_against_schema(&payload, &strict, true));
@@ -834,7 +880,11 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
         for (key, want) in fixture["expected"]["equals"].as_object().unwrap() {
             assert_eq!(lookup_attr(&payload, key), Some(want));
         }
-        assert!(encoded.contains(fixture["expected"]["error_message_contains"].as_str().unwrap()));
+        assert!(encoded.contains(
+            fixture["expected"]["error_message_contains"]
+                .as_str()
+                .unwrap()
+        ));
     }
 
     // behavioral_config_precedence
