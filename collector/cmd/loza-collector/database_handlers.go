@@ -36,6 +36,9 @@ func (s *collectorState) databaseConnection(name string) (database.Connection, t
 	}
 	connection := s.databaseConnections[name]
 	if connection == nil {
+		if name == "primary" && s.queryConnection != nil && !s.queryConnectionAlreadyListed() {
+			return s.queryConnection, 10 * time.Second, nil
+		}
 		return nil, 0, fmt.Errorf("database connection %q not found", name)
 	}
 	for _, configured := range s.config().databaseConnections {
@@ -138,8 +141,6 @@ func (s *collectorState) HandleDatabaseConnectionTest(w http.ResponseWriter, r *
 	}
 	if err != nil {
 		response["error"] = "connection_test_failed"
-		writeJSON(w, http.StatusServiceUnavailable, response)
-		return
 	}
 	writeJSON(w, http.StatusOK, response)
 }

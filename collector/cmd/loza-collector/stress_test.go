@@ -68,7 +68,6 @@ func TestStressHighConcurrency(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	concurrencyLevels := []int{100, 500, 1000, 2000}
 	results := make(map[int]struct {
@@ -176,7 +175,6 @@ func TestStressLargePayloads(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	payloadSizes := []int{1024, 10240, 102400, 512000, 1048576} // 1KB, 10KB, 100KB, 500KB, 1MB
 	type sizeResult struct {
@@ -286,7 +284,6 @@ func TestStressSustainedLoad(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Run 200 events/sec for 10 seconds = 2000 events total
 	workers := 10
@@ -420,7 +417,6 @@ func TestStressBurstTraffic(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Limit(cfg.rateLimitRPS), cfg.rateLimitBurst)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Burst: 5000 simultaneous requests
 	burstSize := 5000
@@ -521,7 +517,6 @@ func TestStressQueryPressure(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 	state.queryDB = db
 
 	for i := 0; i < 100; i++ {
@@ -601,11 +596,10 @@ func TestStressSpoolCapacityExhaustion(t *testing.T) {
 	// Use a failing sink so spool fills up instead of draining
 	sink := &errSink{err: fmt.Errorf("simulated sink failure")}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Inf, 0),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -667,7 +661,6 @@ func TestStressCortexDownGracefulDegradation(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Send many events with cortex bridge disabled — should still work
 	var accepted, rejected int64
@@ -732,7 +725,6 @@ func TestStressRetryStorms(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Simulate retry storm: same event sent 100 times concurrently
 	evtID := "stress-retry-storm-001"
@@ -826,7 +818,6 @@ func TestStressLargeResultSets(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 	state.queryDB = db
 
 	// Ingest 5000 events
@@ -925,7 +916,6 @@ func TestStressConnectionPoolExhaustion(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 	state.queryDB = db
 
 	// Hammer with many concurrent writes + reads
@@ -1025,7 +1015,6 @@ func TestStressMixedWorkload(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 	state.queryDB = db
 
 	// Pre-seed data
