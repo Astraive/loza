@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from loza.config import config as legacy_config
 from loza.core import config as core_config
 
 
@@ -26,31 +25,29 @@ def isolated_file_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
         monkeypatch.delenv(key, raising=False)
 
 
-@pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
-def test_env_overrides_explicit_false_code_config(module, isolated_file_config, monkeypatch) -> None:
+def test_env_overrides_explicit_false_code_config(isolated_file_config, monkeypatch) -> None:
     """Env vars have highest precedence and override explicit False code config."""
     monkeypatch.setenv("LOZA_STRICT", "true")
     monkeypatch.setenv("LOZA_ASYNC_ENABLED", "true")
 
-    cfg = module.Config(
+    cfg = core_config.Config(
         service="svc",
         strict=False,
         checkpoint_emit_immediately=False,
-        duplicate_policy=module.CanonicalWins,
-        async_config=module.AsyncConfig(enabled=False),
+        duplicate_policy=core_config.CanonicalWins,
+        async_config=core_config.AsyncConfig(enabled=False),
     )
 
-    logger = module.new_client(cfg)
+    logger = core_config.new_client(cfg)
     effective = logger._config
 
     assert effective.strict is True
     assert effective.checkpoint_emit_immediately is False
     assert effective.async_config.enabled is True
-    assert effective.duplicate_policy == module.CanonicalWins
+    assert effective.duplicate_policy == core_config.CanonicalWins
 
 
-@pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
-def test_explicit_false_code_config_disables_file_flags(module, tmp_path: Path, monkeypatch) -> None:
+def test_explicit_false_code_config_disables_file_flags(tmp_path: Path, monkeypatch) -> None:
     """Code config overrides file config when env vars are unset."""
     defaults = tmp_path / "defaults.yaml"
     defaults.write_text(
@@ -62,72 +59,69 @@ def test_explicit_false_code_config_disables_file_flags(module, tmp_path: Path, 
     for key in ("LOZA_STRICT", "LOZA_ASYNC_ENABLED", "LOZA_DUPLICATE_POLICY"):
         monkeypatch.delenv(key, raising=False)
 
-    cfg = module.Config(
+    cfg = core_config.Config(
         service="svc",
         strict=False,
         checkpoint_emit_immediately=False,
-        duplicate_policy=module.CanonicalWins,
-        async_config=module.AsyncConfig(enabled=False),
+        duplicate_policy=core_config.CanonicalWins,
+        async_config=core_config.AsyncConfig(enabled=False),
     )
 
-    logger = module.new_client(cfg)
+    logger = core_config.new_client(cfg)
     effective = logger._config
 
     assert effective.strict is False
     assert effective.checkpoint_emit_immediately is False
     assert effective.async_config.enabled is False
-    assert effective.duplicate_policy == module.CanonicalWins
+    assert effective.duplicate_policy == core_config.CanonicalWins
 
 
-@pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
-def test_unset_code_config_does_not_override_lower_layers(module, isolated_file_config, monkeypatch) -> None:
+def test_unset_code_config_does_not_override_lower_layers(isolated_file_config, monkeypatch) -> None:
     """Fields left unspecified in code config must not clobber lower-layer values."""
     monkeypatch.setenv("LOZA_STRICT", "true")
     monkeypatch.setenv("LOZA_ASYNC_ENABLED", "true")
 
-    logger = module.new_client(module.Config(service="svc"))
+    logger = core_config.new_client(core_config.Config(service="svc"))
     effective = logger._config
 
     assert effective.strict is True
     assert effective.async_config.enabled is True
 
 
-@pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
-def test_merge_code_config_honours_explicit_false_and_default_reset(module) -> None:
+def test_merge_code_config_honours_explicit_false_and_default_reset() -> None:
     """Direct merge test for both booleans and the duplicate-policy default reset."""
-    base = module.Config()
+    base = core_config.Config()
     base.strict = True
     base.checkpoint_emit_immediately = True
     base.async_config.enabled = True
-    base.duplicate_policy = module.LastWins
+    base.duplicate_policy = core_config.LastWins
 
-    merged = module._merge_code_config(
+    merged = core_config._merge_code_config(
         base,
-        module.Config(
+        core_config.Config(
             strict=False,
             checkpoint_emit_immediately=False,
-            duplicate_policy=module.CanonicalWins,
-            async_config=module.AsyncConfig(enabled=False),
+            duplicate_policy=core_config.CanonicalWins,
+            async_config=core_config.AsyncConfig(enabled=False),
         ),
     )
 
     assert merged.strict is False
     assert merged.checkpoint_emit_immediately is False
     assert merged.async_config.enabled is False
-    assert merged.duplicate_policy == module.CanonicalWins
+    assert merged.duplicate_policy == core_config.CanonicalWins
 
 
-@pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
-def test_merge_code_config_leaves_unset_fields_untouched(module) -> None:
-    base = module.Config()
+def test_merge_code_config_leaves_unset_fields_untouched() -> None:
+    base = core_config.Config()
     base.strict = True
     base.checkpoint_emit_immediately = True
     base.async_config.enabled = True
-    base.duplicate_policy = module.LastWins
+    base.duplicate_policy = core_config.LastWins
 
-    merged = module._merge_code_config(base, module.Config())
+    merged = core_config._merge_code_config(base, core_config.Config())
 
     assert merged.strict is True
     assert merged.checkpoint_emit_immediately is True
     assert merged.async_config.enabled is True
-    assert merged.duplicate_policy == module.LastWins
+    assert merged.duplicate_policy == core_config.LastWins
