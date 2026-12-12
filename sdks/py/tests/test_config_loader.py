@@ -1,9 +1,8 @@
 import pytest
 
-from loza.config.config import _parse_scalar as parse_scalar_config
-from loza.config.config import load_layered_config as load_config_module
-from loza.core.config import _parse_scalar as parse_scalar_core
-from loza.core.config import load_layered_config as load_core_module
+import loza
+import loza.config
+from loza.core.config import _parse_scalar, load_layered_config
 
 
 @pytest.mark.parametrize(
@@ -24,12 +23,10 @@ from loza.core.config import load_layered_config as load_core_module
     ],
 )
 def test_parse_scalar_recognizes_full_boolean_vocabulary(raw, expected):
-    assert parse_scalar_config(raw) is expected
-    assert parse_scalar_core(raw) is expected
+    assert _parse_scalar(raw) is expected
 
 
-@pytest.mark.parametrize("loader", [load_config_module, load_core_module], ids=["config", "core"])
-def test_yaml_no_and_off_do_not_enable_booleans(tmp_path, monkeypatch, loader):
+def test_yaml_no_and_off_do_not_enable_booleans(tmp_path, monkeypatch):
     defaults = tmp_path / "loza-py.defaults.yaml"
     defaults.write_text("service: svc\n", encoding="utf-8")
     user = tmp_path / ".loza-py.yaml"
@@ -51,7 +48,7 @@ def test_yaml_no_and_off_do_not_enable_booleans(tmp_path, monkeypatch, loader):
     monkeypatch.setenv("LOZA_PY_DEFAULTS", str(defaults))
     monkeypatch.setenv("LOZA_PY_CONFIG", str(user))
 
-    cfg = loader()
+    cfg = load_layered_config()
 
     assert cfg.strict is False
     assert cfg.checkpoint_emit_immediately is False
@@ -61,8 +58,7 @@ def test_yaml_no_and_off_do_not_enable_booleans(tmp_path, monkeypatch, loader):
     assert cfg.security.drop_oversized_events is False
 
 
-@pytest.mark.parametrize("loader", [load_config_module, load_core_module], ids=["config", "core"])
-def test_yaml_yes_and_on_enable_booleans(tmp_path, monkeypatch, loader):
+def test_yaml_yes_and_on_enable_booleans(tmp_path, monkeypatch):
     defaults = tmp_path / "loza-py.defaults.yaml"
     defaults.write_text("service: svc\n", encoding="utf-8")
     user = tmp_path / ".loza-py.yaml"
@@ -83,7 +79,7 @@ def test_yaml_yes_and_on_enable_booleans(tmp_path, monkeypatch, loader):
     monkeypatch.setenv("LOZA_PY_DEFAULTS", str(defaults))
     monkeypatch.setenv("LOZA_PY_CONFIG", str(user))
 
-    cfg = loader()
+    cfg = load_layered_config()
 
     assert cfg.strict is True
     assert cfg.checkpoint_emit_immediately is True
@@ -114,8 +110,14 @@ def test_load_layered_config_defaults_then_user(tmp_path, monkeypatch):
     monkeypatch.setenv("LOZA_PY_DEFAULTS", str(defaults))
     monkeypatch.setenv("LOZA_PY_CONFIG", str(user))
 
-    cfg = load_core_module()
+    cfg = load_layered_config()
 
     assert cfg.service == "user-service"
     assert cfg.level == "debug"
     assert cfg.security.max_event_bytes == 262144
+
+
+def test_config_shim_reexports_core_symbols():
+    assert loza.Config is loza.config.Config
+    assert loza.load_layered_config is loza.config.load_layered_config
+    assert loza.config.load_layered_config is load_layered_config

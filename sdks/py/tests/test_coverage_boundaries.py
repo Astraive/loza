@@ -168,8 +168,6 @@ def test_config_validation_and_layer_precedence(monkeypatch: pytest.MonkeyPatch,
 
 
 def test_simple_yaml_preserves_hash_in_values_and_strips_real_comments() -> None:
-    from loza.config import config as legacy_config
-
     source = (
         'collector_endpoint: "https://host/#frag" # trailing comment\n'
         "api_key: ab#cd\n"
@@ -185,7 +183,6 @@ def test_simple_yaml_preserves_hash_in_values_and_strips_real_comments() -> None
         "plain": "value",
     }
     assert config_module._parse_simple_yaml(source) == expected
-    assert legacy_config._parse_simple_yaml(source) == expected
 
 
 def test_lql_queries_encode_values_and_decode_failures(monkeypatch: pytest.MonkeyPatch) -> None:
