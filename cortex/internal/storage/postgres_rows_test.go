@@ -87,7 +87,7 @@ func (r *fakeRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// eventColumns/eventValues mirror pgSelectCols and scanPostgresRow.
+// eventColumns/eventValues mirror pgSelectCols and scanRowEvent.
 func eventColumns() []string {
 	return []string{
 		"id", "event_id", "timestamp", "service", "environment", "release",
