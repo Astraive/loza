@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	lozacortex "github.com/astraive/loza/cortex"
@@ -227,7 +228,8 @@ func (s *Server) Router() http.Handler {
 		rg.With(requireWriter).Post("/events/batch", s.IngestBatch)
 		rg.With(requireWriter).Post("/events/jsonl", s.IngestJSONL)
 
-		// Reconstruct endpoints: reader role required
+		// Reconstruct and incident listing endpoints: reader role required
+		rg.With(requireReader).Get("/incidents", s.ListIncidents)
 		rg.With(requireReader).Post("/reconstruct", s.Reconstruct)
 		rg.With(requireReader).Post("/incidents/{incident_id}/reconstruct", s.ReconstructIncident)
 
@@ -386,6 +388,95 @@ func writeIngestionError(w http.ResponseWriter, err error) {
 		return
 	}
 	http.Error(w, "internal error", http.StatusInternalServerError)
+}
+
+const (
+	defaultIncidentsLimit = 20
+	maxIncidentsLimit     = 100
+	incidentsListPageSize = 200
+	maxIncidentsScan      = 5000
+)
+
+type ListIncidentsResponse struct {
+	Incidents []*models.Incident `json:"incidents"`
+	Total     int                `json:"total"`
+}
+
+func (s *Server) ListIncidents(w http.ResponseWriter, r *http.Request) {
+	if s.incidents == nil {
+		http.Error(w, "incident store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
+	limit := defaultIncidentsLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed <= 0 {
+			http.Error(w, "limit must be a positive integer", http.StatusBadRequest)
+			return
+		}
+		if parsed > maxIncidentsLimit {
+			parsed = maxIncidentsLimit
+		}
+		limit = parsed
+	}
+
+	offset := 0
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			http.Error(w, "offset must be a non-negative integer", http.StatusBadRequest)
+			return
+		}
+		offset = parsed
+	}
+
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	severityFilter := strings.TrimSpace(r.URL.Query().Get("severity"))
+
+	filtered := make([]*models.Incident, 0)
+	for scanOffset := 0; scanOffset < maxIncidentsScan; scanOffset += incidentsListPageSize {
+		batch, err := s.incidents.List(r.Context(), incidentsListPageSize, scanOffset)
+		if err != nil {
+			log.Error().Err(err).Msg("failed to list incidents")
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		for _, inc := range batch {
+			if inc == nil {
+				continue
+			}
+			if statusFilter != "" && !strings.EqualFold(inc.Status, statusFilter) {
+				continue
+			}
+			if severityFilter != "" && !strings.EqualFold(inc.Severity, severityFilter) {
+				continue
+			}
+			filtered = append(filtered, inc)
+		}
+		if len(batch) < incidentsListPageSize {
+			break
+		}
+	}
+
+	total := len(filtered)
+	page := make([]*models.Incident, 0)
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = filtered[offset:end]
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(ListIncidentsResponse{
+		Incidents: page,
+		Total:     total,
+	}); err != nil {
+		log.Error().Err(err).Msg("failed to encode incidents list response")
+	}
 }
 
 type ReconstructRequest struct {
