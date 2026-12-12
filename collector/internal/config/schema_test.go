@@ -357,3 +357,29 @@ func TestDefaultDoesNotPanicOnBrokenDefaults(t *testing.T) {
 
 	require.NotPanics(t, func() { _ = Default() })
 }
+
+func TestLoadDefaultsFallsBackToEmbeddedWhenNoFileOnDisk(t *testing.T) {
+	origTrusted, origCWD := defaultsTrustedPaths, defaultsCWDCandidates
+	t.Cleanup(func() {
+		defaultsTrustedPaths, defaultsCWDCandidates = origTrusted, origCWD
+	})
+	defaultsTrustedPaths = nil
+	defaultsCWDCandidates = nil
+
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	tmpDir := t.TempDir()
+	require.NoError(t, os.Chdir(tmpDir))
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Setenv(defaultsEnvVar, "")
+
+	cfg, err := LoadDefaults()
+	require.NoError(t, err)
+	assert.Equal(t, ":9308", cfg.Collector.Addr)
+	assert.True(t, cfg.Auth.Enabled)
+	assert.Equal(t, "LOZA_STORAGE_ENCRYPTION_KEY", cfg.Storage.EncryptionKeyEnv)
+	assert.False(t, cfg.Storage.AllowUnencrypted)
+	assert.True(t, cfg.LQL.Enabled)
+	assert.False(t, cfg.LQL.Optional)
+}

@@ -2,9 +2,10 @@
 # the deploy demo compose files, and the quickstart `docker run` snippet.
 #
 # It intentionally disables API-key auth so the plain `curl` examples work,
+# permits unencrypted local storage when LOZA_STORAGE_ENCRYPTION_KEY is unset,
 # and uses a relative DuckDB path so no host directories need to exist.
-# Set LOZA_STORAGE_ENCRYPTION_KEY in the environment before starting the
-# collector (the compose files and quickstart below provide a dev-only value).
+# Set LOZA_STORAGE_ENCRYPTION_KEY in the environment if you want encrypted
+# local storage.
 
 version: "1.0"
 
@@ -39,6 +40,7 @@ routes:
 storage:
   primary: "duckdb"
   encryption_key_env: "LOZA_STORAGE_ENCRYPTION_KEY"
+  allow_unencrypted: true
 
 duckdb:
   path: "loza.db"
@@ -69,6 +71,9 @@ duckdb:
     http.status: "INTEGER"
     duration_ms: "DOUBLE"
     timestamp: "TIMESTAMP"
+
+lql:
+  optional: true
 
 reliability:
   mode: "direct"

@@ -12,6 +12,9 @@ import (
 //go:embed loza.yaml
 var metadataYAML []byte
 
+//go:embed loza-collector.defaults.yaml
+var DefaultConfigYAML []byte
+
 var (
 	// MetadataErr reports the error, if any, encountered while parsing the
 	// embedded loza.yaml at init time. A nil value means the metadata parsed

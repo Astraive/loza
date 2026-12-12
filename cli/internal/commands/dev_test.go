@@ -1,10 +1,16 @@
 package commands
 
 import (
+	"context"
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/cli/internal/config"
 )
 
 // startLongRunningCollector starts a stand-in for the collector server: a
@@ -63,5 +69,89 @@ func TestSuperviseDevStopsCollectorWhenCortexFails(t *testing.T) {
 
 	if collector.ProcessState == nil {
 		t.Fatal("collector was not reaped by Cmd.Wait on the cortex error path")
+	}
+}
+
+func TestResolveCollectorCommandPrefersSourceCheckout(t *testing.T) {
+	repoDir := t.TempDir()
+	mainPath := filepath.Join(repoDir, "cmd", "loza-collector", "main.go")
+	if err := os.MkdirAll(filepath.Dir(mainPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(mainPath, []byte("package main\n"), 0o600); err != nil {
+		t.Fatalf("write main.go: %v", err)
+	}
+
+	lookPathCalled := false
+	cmd, err := resolveCollectorCommand(
+		context.Background(),
+		config.Config{CollectorRepoPath: repoDir},
+		func(string) (string, error) {
+			lookPathCalled = true
+			return "/usr/local/bin/loza-collector", nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("resolveCollectorCommand: %v", err)
+	}
+	if lookPathCalled {
+		t.Fatal("expected source checkout to take precedence over PATH lookup")
+	}
+	if cmd.Dir != repoDir {
+		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, repoDir)
+	}
+	wantArgs := []string{"go", "run", "./cmd/loza-collector", "--dev"}
+	if len(cmd.Args) != len(wantArgs) {
+		t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
+	}
+	for i := range wantArgs {
+		if cmd.Args[i] != wantArgs[i] {
+			t.Fatalf("cmd.Args[%d] = %q, want %q (full: %v)", i, cmd.Args[i], wantArgs[i], cmd.Args)
+		}
+	}
+}
+
+func TestResolveCollectorCommandFallsBackToPathBinary(t *testing.T) {
+	cmd, err := resolveCollectorCommand(
+		context.Background(),
+		config.Config{CollectorRepoPath: filepath.Join(t.TempDir(), "missing")},
+		func(name string) (string, error) {
+			if name != "loza-collector" {
+				t.Fatalf("lookPath called with %q, want loza-collector", name)
+			}
+			return "/usr/local/bin/loza-collector", nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("resolveCollectorCommand: %v", err)
+	}
+	if cmd.Dir != "" {
+		t.Fatalf("cmd.Dir = %q, want empty", cmd.Dir)
+	}
+	wantArgs := []string{"/usr/local/bin/loza-collector", "run", "--dev"}
+	if len(cmd.Args) != len(wantArgs) {
+		t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
+	}
+	for i := range wantArgs {
+		if cmd.Args[i] != wantArgs[i] {
+			t.Fatalf("cmd.Args[%d] = %q, want %q (full: %v)", i, cmd.Args[i], wantArgs[i], cmd.Args)
+		}
+	}
+}
+
+func TestResolveCollectorCommandReturnsActionableErrorWhenMissing(t *testing.T) {
+	_, err := resolveCollectorCommand(
+		context.Background(),
+		config.Config{CollectorRepoPath: filepath.Join(t.TempDir(), "missing")},
+		func(string) (string, error) {
+			return "", errors.New("not found")
+		},
+	)
+	if err == nil {
+		t.Fatal("expected error when neither source checkout nor PATH binary exists")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "loza-collector") || !strings.Contains(msg, "docker run") {
+		t.Fatalf("expected actionable error mentioning loza-collector and docker run, got: %s", msg)
 	}
 }
