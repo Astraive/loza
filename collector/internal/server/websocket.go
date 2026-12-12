@@ -112,7 +112,7 @@ func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
 	upgrader := NewWebSocketUpgrader(cfg.AllowedOrigins, cfg.DevAllowLocalhostOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth.PrepareWebSocketRequest(r)
-		if cfg.AuthEnabled {
+		if cfg.AuthEnabled && auth.GetAuthContext(r.Context()) == nil {
 			provided := strings.TrimSpace(r.Header.Get(cfg.AuthHeader))
 			if credential := auth.WebSocketCredential(r); credential != "" {
 				provided = credential
