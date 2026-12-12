@@ -246,17 +246,6 @@ pub fn close_sink(sink: &SinkConfig) -> io::Result<()> {
     flush_sink(sink)
 }
 
-#[allow(dead_code)]
-fn post_http_batch(endpoint: &str, encoded_events: &[String]) -> io::Result<()> {
-    post_http_batch_with_ack(
-        endpoint,
-        encoded_events,
-        None,
-        (None, None, None, false),
-        &HttpSinkOptions::default(),
-    )
-}
-
 fn post_http_batch_with_ack(
     endpoint: &str,
     encoded_events: &[String],
@@ -396,17 +385,6 @@ fn notify_ack(ack: Option<&CollectorAckHandler>, raw: &str) {
             handler(&parsed);
         }
     }
-}
-
-#[allow(dead_code)]
-fn post_http_ndjson(endpoint: &str, encoded_events: &[String]) -> io::Result<()> {
-    post_http_ndjson_with_ack(
-        endpoint,
-        encoded_events,
-        None,
-        (None, None, None, false),
-        &HttpSinkOptions::default(),
-    )
 }
 
 fn post_http_ndjson_with_ack(
