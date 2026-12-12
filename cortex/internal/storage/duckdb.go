@@ -175,8 +175,7 @@ func (s *DuckDBStorage) Init(ctx context.Context) error {
 		outcome_category TEXT NOT NULL,
 		time_to_resolve_seconds BIGINT,
 		timestamp TIMESTAMP NOT NULL,
-		notes TEXT,
-		FOREIGN KEY (remediation_id) REFERENCES remediations(remediation_id)
+		notes TEXT
 	);
 	`
 

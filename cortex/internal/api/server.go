@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	lozacortex "github.com/astraive/loza/cortex"
@@ -35,6 +36,12 @@ var cortexVersion = lozacortex.Version
 
 // defaultMaxBodyBytes is the fallback body size limit when config.MaxBodyBytes is 0.
 const defaultMaxBodyBytes = 10 * 1024 * 1024 // 10MB
+
+const (
+	defaultIncidentListLimit = 20
+	minIncidentListLimit     = 1
+	maxIncidentListLimit     = 100
+)
 
 type Server struct {
 	config      *config.Config
@@ -179,7 +186,12 @@ func (s *Server) analyzerState() string {
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 
+	var allowedOrigins []string
+	if s.config != nil {
+		allowedOrigins = s.config.Server.AllowedOrigins
+	}
 	r.Use(middleware.SecurityHeaders)
+	r.Use(middleware.CORS(allowedOrigins))
 	r.Use(httpmiddleware.RequestID)
 	// NOTE: Do not install chi's RealIP middleware here. It unconditionally
 	// overwrites r.RemoteAddr from client-controlled X-Forwarded-For / X-Real-IP
@@ -227,7 +239,8 @@ func (s *Server) Router() http.Handler {
 		rg.With(requireWriter).Post("/events/batch", s.IngestBatch)
 		rg.With(requireWriter).Post("/events/jsonl", s.IngestJSONL)
 
-		// Reconstruct endpoints: reader role required
+		// Incident and reconstruct endpoints: reader role required
+		rg.With(requireReader).Get("/incidents", s.ListIncidents)
 		rg.With(requireReader).Post("/reconstruct", s.Reconstruct)
 		rg.With(requireReader).Post("/incidents/{incident_id}/reconstruct", s.ReconstructIncident)
 
@@ -446,40 +459,215 @@ func (s *Server) ReconstructIncident(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) RecordRemediation(w http.ResponseWriter, r *http.Request) {
-	var remediation models.Remediation
-	if err := json.NewDecoder(r.Body).Decode(&remediation); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
-	}
-
-	if err := s.remediation.RecordRemediation(r.Context(), &remediation); err != nil {
-		log.Error().Err(err).Msg("record remediation failed")
+func (s *Server) ListIncidents(w http.ResponseWriter, r *http.Request) {
+	if s.incidents == nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
+	limit := defaultIncidentListLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil {
+			http.Error(w, "invalid limit parameter", http.StatusBadRequest)
+			return
+		}
+		if parsed < minIncidentListLimit {
+			limit = minIncidentListLimit
+		} else if parsed > maxIncidentListLimit {
+			limit = maxIncidentListLimit
+		} else {
+			limit = parsed
+		}
+	}
+
+	offset := 0
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil {
+			http.Error(w, "invalid offset parameter", http.StatusBadRequest)
+			return
+		}
+		if parsed > 0 {
+			offset = parsed
+		}
+	}
+
+	incidents, err := s.incidents.List(r.Context(), limit, offset)
+	if err != nil {
+		log.Error().Err(err).Msg("list incidents failed")
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if incidents == nil {
+		incidents = []*models.Incident{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(map[string]string{"status": "recorded"}); err != nil {
-		log.Error().Err(err).Msg("failed to encode remediation response")
+	if err := json.NewEncoder(w).Encode(map[string]any{"incidents": incidents}); err != nil {
+		log.Error().Err(err).Msg("failed to encode incidents response")
 	}
 }
 
-func (s *Server) RecordIncidentFeedback(w http.ResponseWriter, r *http.Request) {
-	var feedback models.RemediationFeedback
-	if err := json.NewDecoder(r.Body).Decode(&feedback); err != nil {
+type remediationRequest struct {
+	RemediationID string                 `json:"remediation_id"`
+	IncidentID    string                 `json:"incident_id"`
+	SignatureID   string                 `json:"signature_id,omitempty"`
+	Action        string                 `json:"action"`
+	Timestamp     time.Time              `json:"timestamp"`
+	Operator      string                 `json:"operator,omitempty"`
+	Attributes    map[string]interface{} `json:"attributes"`
+	Vote          string                 `json:"vote,omitempty"`
+	Comment       string                 `json:"comment,omitempty"`
+}
+
+func (s *Server) RecordRemediation(w http.ResponseWriter, r *http.Request) {
+	var req remediationRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
 
-	if err := s.remediation.RecordFeedback(r.Context(), &feedback); err != nil {
+	req.RemediationID = strings.TrimSpace(req.RemediationID)
+	req.IncidentID = strings.TrimSpace(req.IncidentID)
+	req.Action = strings.TrimSpace(req.Action)
+	req.Vote = strings.TrimSpace(req.Vote)
+
+	if req.Vote != "" {
+		if req.RemediationID == "" || req.IncidentID == "" {
+			http.Error(w, "remediation_id and incident_id are required", http.StatusBadRequest)
+			return
+		}
+		var outcomeCode int
+		switch strings.ToLower(req.Vote) {
+		case "helpful":
+			outcomeCode = http.StatusOK
+		case "unhelpful":
+			outcomeCode = http.StatusInternalServerError
+		default:
+			http.Error(w, "invalid vote: must be helpful or unhelpful", http.StatusBadRequest)
+			return
+		}
+
+		feedback := &models.RemediationFeedback{
+			RemediationID:   req.RemediationID,
+			IncidentID:      req.IncidentID,
+			OutcomeCode:     outcomeCode,
+			OutcomeCategory: models.OutcomeCategory(outcomeCode),
+			Timestamp:       req.Timestamp,
+			Notes:           strings.TrimSpace(req.Comment),
+		}
+		if err := s.remediation.RecordFeedback(r.Context(), feedback); err != nil {
+			log.Error().Err(err).Msg("record remediation vote failed")
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	} else {
+		if req.RemediationID == "" || req.IncidentID == "" || req.Action == "" {
+			http.Error(w, "remediation_id, incident_id, and action are required", http.StatusBadRequest)
+			return
+		}
+		remediation := &models.Remediation{
+			RemediationID: req.RemediationID,
+			IncidentID:    req.IncidentID,
+			SignatureID:   req.SignatureID,
+			Action:        req.Action,
+			Timestamp:     req.Timestamp,
+			Operator:      req.Operator,
+			Attributes:    req.Attributes,
+		}
+		if err := s.remediation.RecordRemediation(r.Context(), remediation); err != nil {
+			log.Error().Err(err).Msg("record remediation failed")
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(map[string]any{"status": "recorded", "success": true}); err != nil {
+		log.Error().Err(err).Msg("failed to encode remediation response")
+	}
+}
+
+type incidentFeedbackRequest struct {
+	FeedbackID      string    `json:"feedback_id"`
+	RemediationID   string    `json:"remediation_id"`
+	IncidentID      string    `json:"incident_id"`
+	OutcomeCode     int       `json:"outcome_code"`
+	OutcomeCategory string    `json:"outcome_category"`
+	TimeToResolve   int64     `json:"time_to_resolve_seconds"`
+	Timestamp       time.Time `json:"timestamp"`
+	Notes           string    `json:"notes,omitempty"`
+	Accurate        *bool     `json:"accurate,omitempty"`
+	ActualRootCause string    `json:"actual_root_cause,omitempty"`
+}
+
+func (s *Server) RecordIncidentFeedback(w http.ResponseWriter, r *http.Request) {
+	var req incidentFeedbackRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	req.IncidentID = strings.TrimSpace(req.IncidentID)
+	req.RemediationID = strings.TrimSpace(req.RemediationID)
+	req.Notes = strings.TrimSpace(req.Notes)
+	req.ActualRootCause = strings.TrimSpace(req.ActualRootCause)
+
+	feedback := &models.RemediationFeedback{
+		FeedbackID:      strings.TrimSpace(req.FeedbackID),
+		RemediationID:   req.RemediationID,
+		IncidentID:      req.IncidentID,
+		OutcomeCode:     req.OutcomeCode,
+		OutcomeCategory: req.OutcomeCategory,
+		TimeToResolve:   req.TimeToResolve,
+		Timestamp:       req.Timestamp,
+		Notes:           req.Notes,
+	}
+
+	if req.Accurate != nil {
+		if feedback.IncidentID == "" {
+			http.Error(w, "incident_id is required", http.StatusBadRequest)
+			return
+		}
+		if feedback.OutcomeCode == 0 {
+			if *req.Accurate {
+				feedback.OutcomeCode = http.StatusOK
+			} else {
+				feedback.OutcomeCode = http.StatusInternalServerError
+			}
+		}
+		feedback.OutcomeCategory = models.OutcomeCategory(feedback.OutcomeCode)
+		if req.ActualRootCause != "" {
+			if feedback.Notes != "" {
+				feedback.Notes = fmt.Sprintf("actual_root_cause: %s; %s", req.ActualRootCause, feedback.Notes)
+			} else {
+				feedback.Notes = fmt.Sprintf("actual_root_cause: %s", req.ActualRootCause)
+			}
+		}
+	} else {
+		if feedback.IncidentID == "" {
+			http.Error(w, "incident_id is required", http.StatusBadRequest)
+			return
+		}
+	}
+
+	if err := feedback.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if err := s.remediation.RecordFeedback(r.Context(), feedback); err != nil {
 		log.Error().Err(err).Msg("record incident feedback failed")
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(map[string]string{"status": "recorded"}); err != nil {
+	if err := json.NewEncoder(w).Encode(map[string]any{"status": "recorded", "success": true}); err != nil {
 		log.Error().Err(err).Msg("failed to encode remediation response")
 	}
 }

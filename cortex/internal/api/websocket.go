@@ -4,9 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strconv"
-	"strings"
 
 	"github.com/astraive/loza/cortex/internal/eventconv"
 	"github.com/astraive/loza/cortex/internal/middleware"
@@ -24,47 +21,14 @@ func newCortexWSUpgrader(allowedOrigins []string) websocket.Upgrader {
 			if origin == "" {
 				return true // Non-browser clients (curl, SDKs)
 			}
-			// Check configured allowlist
-			for _, allowed := range allowedOrigins {
-				if origin == allowed {
-					return true
-				}
-			}
-			// Allow loopback origins for development. Compare the parsed scheme and
-			// host exactly (with an optional numeric port) rather than matching a
-			// string prefix: values like "http://localhost:80@evil.com" put the
-			// real host in userinfo and must not be treated as localhost.
-			if isDevelopmentLoopbackOrigin(origin) {
-				return true
-			}
-			return false
+			return middleware.IsAllowedOrigin(origin, allowedOrigins)
 		},
 	}
 }
 
-// isDevelopmentLoopbackOrigin reports whether origin is a plain http Origin for
-// a loopback host, optionally followed by a numeric port. The origin is parsed
-// instead of prefix-matched so that crafted values such as
-// "http://localhost:80@evil.com" (userinfo) or "http://localhost:evil.com"
-// (non-numeric port) cannot bypass the allowlist.
+// isDevelopmentLoopbackOrigin delegates to the shared middleware loopback check.
 func isDevelopmentLoopbackOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.User != nil ||
-		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
-		return false
-	}
-
-	host := strings.ToLower(u.Hostname())
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-		return false
-	}
-
-	if port := u.Port(); port != "" {
-		if _, err := strconv.Atoi(port); err != nil {
-			return false
-		}
-	}
-	return true
+	return middleware.IsDevelopmentLoopbackOrigin(origin)
 }
 
 func (s *Server) WebSocketHandler() http.Handler {

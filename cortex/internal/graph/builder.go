@@ -154,7 +154,7 @@ func (b *Builder) traverseGraphLocked(ctx context.Context, store storage.GraphSt
 	var queue []string
 	queue = append(queue, startNodeID)
 
-	var allNodes []*models.Node
+	allNodes := []*models.Node{}
 	// Candidate edges are collected during traversal and filtered against the
 	// final node set below, so an edge is never returned unless both of its
 	// endpoints are part of the view.
@@ -230,7 +230,7 @@ func (b *Builder) traverseGraphLocked(ctx context.Context, store storage.GraphSt
 	for _, node := range allNodes {
 		nodeIDs[node.ID] = struct{}{}
 	}
-	var allEdges []*models.Edge
+	allEdges := []*models.Edge{}
 	for _, edge := range candidateEdges {
 		if _, ok := nodeIDs[edge.FromNodeID]; !ok {
 			continue

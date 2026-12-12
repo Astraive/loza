@@ -10,6 +10,7 @@ import (
 
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/storage"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 )
 
@@ -63,23 +64,35 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 		return fmt.Errorf("feedback validation failed: %w", err)
 	}
 
+	if feedback.FeedbackID == "" {
+		feedback.FeedbackID = uuid.NewString()
+	}
+
 	if feedback.Timestamp.IsZero() {
 		feedback.Timestamp = time.Now()
 	}
 
-	remediation, err := l.remediationStore.Get(ctx, feedback.RemediationID)
-	if err != nil {
-		return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
+	var remediation *models.Remediation
+	if feedback.RemediationID != "" {
+		var err error
+		remediation, err = l.remediationStore.Get(ctx, feedback.RemediationID)
+		if err != nil {
+			if !isSignatureNotFound(err) {
+				return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
+			}
+			remediation = nil // feedback is persisted; skip signature update for an unrecorded remediation
+		}
 	}
 
 	var sig *models.IncidentSignature
-	if remediation.SignatureID != "" {
+	if remediation != nil && remediation.SignatureID != "" {
 		// Look up the signature before persisting feedback so transient lookup
 		// failures can be retried without leaving a duplicate feedback record.
 		// Hold the lock through the read-modify-write to avoid lost updates.
 		l.signatureMu.Lock()
 		defer l.signatureMu.Unlock()
 
+		var err error
 		sig, err = l.signatureStore.Get(ctx, remediation.SignatureID)
 		if err != nil {
 			if !isSignatureNotFound(err) {
@@ -91,6 +104,10 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 
 	if err := l.feedbackStore.Save(ctx, feedback); err != nil {
 		return fmt.Errorf("failed to save feedback: %w", err)
+	}
+
+	if remediation == nil {
+		return nil
 	}
 
 	allFeedback, err := l.feedbackStore.GetByRemediation(ctx, feedback.RemediationID)

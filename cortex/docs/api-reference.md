@@ -16,6 +16,14 @@ The `/healthz`, `/readyz`, and `/metrics` endpoints do not require authenticatio
 
 When `rate_limit.enabled` is true, requests are throttled per API key and per IP address. Limits are configured via `rate_limit.per_api_key_rpm` and `rate_limit.per_ip_rpm`.
 
+## CORS
+
+Browser cross-origin requests are validated against `server.allowed_origins` plus validated local loopback development origins (`http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`).
+
+- Allowed origins receive an exact `Access-Control-Allow-Origin: <origin>` header (wildcard `*` is never emitted).
+- Preflight `OPTIONS` requests are handled before authentication and rate limiting, allowing methods `GET, POST, OPTIONS` and headers `Authorization, Content-Type, X-Request-Id`.
+- Untrusted origins outside the allowlist are rejected with `403 Forbidden` and no `Access-Control-Allow-Origin` header.
+
 ## gRPC Authentication
 
 The gRPC API (port 9313 by default) is protected by unary and stream interceptors installed when the server is constructed. Both interceptors use the same `Auth` component, API keys, and rate limiter as the HTTP API, so a single configuration covers both transports.
@@ -48,6 +56,7 @@ A caller's role is checked with the same `reader < writer < admin` hierarchy as 
 | `/events` | POST | Ingest a single event |
 | `/events/batch` | POST | Ingest a batch of events |
 | `/events/jsonl` | POST | Ingest NDJSON stream |
+| `/incidents` | GET | List recent incidents |
 | `/reconstruct` | POST | Reconstruct incident context |
 | `/incidents/{incident_id}/reconstruct` | POST | Reconstruct by incident ID |
 | `/graph/service/{service}` | GET | Get service graph neighborhood |
@@ -220,6 +229,39 @@ Ingest events in NDJSON format (one JSON object per line).
 
 ---
 
+### GET /incidents
+
+List recent incidents directly from the incident store (requires `reader` role).
+
+**Query Parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| limit | int | 20 | Maximum number of incidents to return (clamped to `1..100`) |
+| offset | int | 0 | Pagination offset (clamped to `>= 0`) |
+
+**Response**
+
+```json
+{
+  "incidents": [
+    {
+      "id": "inc-001",
+      "timestamp": "2026-05-20T10:00:00Z",
+      "status": "active",
+      "severity": "high",
+      "primary_service": "payment-service",
+      "affected_services": ["payment-service", "auth-service"],
+      "created_at": "2026-05-20T10:00:00Z"
+    }
+  ]
+}
+```
+
+When no incidents exist, `incidents` is always an empty JSON array (`[]`).
+
+---
+
 ### POST /reconstruct
 
 Reconstruct an incident context from stored events.
@@ -361,9 +403,9 @@ Get the incident graph showing events and their relationships.
 
 ### POST /feedback/remediation
 
-Record operator feedback on a remediation suggestion.
+Record either a remediation execution (`models.Remediation`) or an operator remediation vote (`vote: "helpful" | "unhelpful"`).
 
-**Request Body**
+**Request Body (Canonical Remediation)**
 
 ```json
 {
@@ -378,31 +420,47 @@ Record operator feedback on a remediation suggestion.
 }
 ```
 
+**Request Body (Operator Vote)**
+
+```json
+{
+  "remediation_id": "inc-001-action-0",
+  "incident_id": "inc-001",
+  "vote": "helpful",
+  "comment": "Rollback mitigated the error spike"
+}
+```
+
 | Field | Type | Required | Description |
 |---|---|---|---|
 | remediation_id | string | Yes | The remediation identifier |
 | incident_id | string | Yes | The incident identifier |
-| signature_id | string | No | The associated incident signature |
-| action | string | Yes | The remediation action taken |
+| signature_id | string | No | The associated incident signature (canonical payload) |
+| action | string | Conditional | Required for canonical remediation payloads when `vote` is omitted |
+| vote | string | Conditional | Operator vote (`helpful` maps to outcome `200`, `unhelpful` maps to `500`) |
+| comment | string | No | Optional operator comment when submitting a `vote` |
 | timestamp | string (date-time) | No | Defaults to the current time if omitted |
 | operator | string | No | The operator who performed the remediation |
-| attributes | object | Yes | Additional remediation attributes |
+| attributes | object | No | Additional remediation attributes |
 
 **Response**
 
 ```json
 {
-  "status": "recorded"
+  "status": "recorded",
+  "success": true
 }
 ```
+
+Invalid payloads return `400 Bad Request`.
 
 ---
 
 ### POST /feedback/incident
 
-Record feedback on an incident reconstruction.
+Record feedback on an incident reconstruction. Supports both canonical `RemediationFeedback` payloads and incident accuracy payloads (without requiring a stored `remediation_id`).
 
-**Request Body**
+**Request Body (Canonical Remediation Feedback)**
 
 ```json
 {
@@ -417,14 +475,27 @@ Record feedback on an incident reconstruction.
 }
 ```
 
+**Request Body (Incident Accuracy Feedback)**
+
+```json
+{
+  "incident_id": "inc-001",
+  "accurate": true,
+  "actual_root_cause": "payment-service deployment v2.4.1",
+  "notes": "Confirmed root cause"
+}
+```
+
 | Field | Type | Required | Description |
 |---|---|---|---|
-| feedback_id | string | Yes | The feedback identifier |
-| remediation_id | string | Yes | The remediation identifier |
+| feedback_id | string | No | The feedback identifier (auto-generated if omitted) |
+| remediation_id | string | No | Optional remediation identifier; omitted for incident-level accuracy feedback |
 | incident_id | string | Yes | The incident identifier |
-| outcome_code | integer | Yes | HTTP-style outcome code from 100 to 599 |
+| outcome_code | integer | Conditional | HTTP-style outcome code from 100 to 599 (required when `accurate` is omitted) |
 | outcome_category | string | No | Derived from `outcome_code` and overwritten by the server; callers need not provide it |
-| time_to_resolve_seconds | integer | Yes | Time to resolve, in seconds |
+| accurate | boolean | Conditional | Incident accuracy flag (`true` maps to outcome `200`, `false` maps to `500`) |
+| actual_root_cause | string | No | Optional actual root cause recorded with accuracy feedback |
+| time_to_resolve_seconds | integer | No | Time to resolve, in seconds |
 | timestamp | string (date-time) | No | Defaults to the current time if omitted |
 | notes | string | No | Additional operator notes |
 
@@ -432,9 +503,12 @@ Record feedback on an incident reconstruction.
 
 ```json
 {
-  "status": "recorded"
+  "status": "recorded",
+  "success": true
 }
 ```
+
+Invalid payloads return `400 Bad Request`.
 
 ---
 
