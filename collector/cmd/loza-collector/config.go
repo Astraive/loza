@@ -16,6 +16,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/auth"
 	collectorconfig "github.com/astraive/loza/collector/internal/config"
+	"github.com/astraive/loza/collector/internal/fanout"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"gopkg.in/yaml.v3"
 )
@@ -1315,17 +1316,17 @@ func validateFileConfig(fc fileConfig) error {
 
 		role := strings.ToLower(strings.TrimSpace(output.Role))
 		if role == "" {
-			role = fanoutRoleSecondary
+			role = fanout.RoleSecondary
 		}
-		if role != fanoutRoleSecondary && role != fanoutRoleFallback {
-			return fmt.Errorf("fanout.outputs[%d].role must be %q or %q", i, fanoutRoleSecondary, fanoutRoleFallback)
+		if role != fanout.RoleSecondary && role != fanout.RoleFallback {
+			return fmt.Errorf("fanout.outputs[%d].role must be %q or %q", i, fanout.RoleSecondary, fanout.RoleFallback)
 		}
 		sinkType := strings.ToLower(strings.TrimSpace(output.Type))
 		if sinkType == "" {
-			sinkType = fanoutSinkDuckDB
+			sinkType = fanout.SinkDuckDB
 		}
-		if sinkType != fanoutSinkDuckDB && sinkType != fanoutSinkLoki && sinkType != fanoutSinkOTLP &&
-			sinkType != fanoutSinkClickHouse && sinkType != fanoutSinkPostgres && sinkType != fanoutSinkS3 && sinkType != fanoutSinkGCS {
+		if sinkType != fanout.SinkDuckDB && sinkType != fanout.SinkLoki && sinkType != fanout.SinkOTLP &&
+			sinkType != fanout.SinkClickHouse && sinkType != fanout.SinkPostgres && sinkType != fanout.SinkS3 && sinkType != fanout.SinkGCS {
 			return fmt.Errorf("fanout.outputs[%d].type %q is not supported", i, sinkType)
 		}
 		if reference := strings.TrimSpace(output.Connection); reference != "" {
@@ -1337,7 +1338,7 @@ func validateFileConfig(fc fileConfig) error {
 				found = true
 				referenceType := strings.ToLower(strings.TrimSpace(connection.Type))
 				if referenceType == "postgresql" {
-					referenceType = fanoutSinkPostgres
+					referenceType = fanout.SinkPostgres
 				}
 				if referenceType != sinkType {
 					return fmt.Errorf("fanout.outputs[%d].connection %q type %q does not match output type %q", i, reference, referenceType, sinkType)
@@ -1353,7 +1354,7 @@ func validateFileConfig(fc fileConfig) error {
 			continue
 		}
 		switch sinkType {
-		case fanoutSinkDuckDB:
+		case fanout.SinkDuckDB:
 			if strings.TrimSpace(output.DuckDB.Path) == "" {
 				return fmt.Errorf("fanout.outputs[%d].duckdb.path must not be empty when enabled", i)
 			}
@@ -1363,19 +1364,19 @@ func validateFileConfig(fc fileConfig) error {
 			if rawColumn := strings.TrimSpace(output.DuckDB.RawColumn); rawColumn != "" && !configIdentPattern.MatchString(rawColumn) {
 				return fmt.Errorf("fanout.outputs[%d].duckdb.raw_column %q is invalid", i, rawColumn)
 			}
-		case fanoutSinkLoki:
+		case fanout.SinkLoki:
 			if strings.TrimSpace(output.Loki.URL) == "" {
 				return fmt.Errorf("fanout.outputs[%d].loki.url must not be empty when enabled", i)
 			}
-		case fanoutSinkOTLP:
+		case fanout.SinkOTLP:
 			if strings.TrimSpace(output.OTLP.Endpoint) == "" {
 				return fmt.Errorf("fanout.outputs[%d].otlp.endpoint must not be empty when enabled", i)
 			}
-		case fanoutSinkClickHouse:
+		case fanout.SinkClickHouse:
 			if len(output.ClickHouse.Addrs) == 0 {
 				return fmt.Errorf("fanout.outputs[%d].clickhouse.addrs must not be empty when enabled", i)
 			}
-		case fanoutSinkPostgres:
+		case fanout.SinkPostgres:
 			if strings.TrimSpace(output.Postgres.DSN) == "" {
 				return fmt.Errorf("fanout.outputs[%d].postgres.dsn must not be empty when enabled", i)
 			}
@@ -1385,16 +1386,16 @@ func validateFileConfig(fc fileConfig) error {
 			if rawColumn := strings.TrimSpace(output.Postgres.RawColumn); rawColumn != "" && !configIdentPattern.MatchString(rawColumn) {
 				return fmt.Errorf("fanout.outputs[%d].postgres.raw_column %q is invalid", i, rawColumn)
 			}
-		case fanoutSinkS3:
+		case fanout.SinkS3:
 			if strings.TrimSpace(output.S3.Bucket) == "" {
 				return fmt.Errorf("fanout.outputs[%d].s3.bucket must not be empty when enabled", i)
 			}
-		case fanoutSinkGCS:
+		case fanout.SinkGCS:
 			if strings.TrimSpace(output.GCS.Bucket) == "" {
 				return fmt.Errorf("fanout.outputs[%d].gcs.bucket must not be empty when enabled", i)
 			}
 		}
-		if role == fanoutRoleFallback {
+		if role == fanout.RoleFallback {
 			enabledFallbackOutputs++
 		}
 	}
@@ -1914,7 +1915,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		retryJitter:             fc.Retry.Jitter,
 		dlqEnabled:              fc.DeadLetter.Enabled,
 		dlqPath:                 fc.DeadLetter.Path,
-		fanoutOutputs:           fanoutOutputsFromFile(fc.Fanout.Outputs),
+		fanoutOutputs:           fanout.OutputsFromFile(fc.Fanout.Outputs),
 		deliveryPolicy:          strings.ToLower(fc.Fanout.Delivery.Policy),
 		fallbackEnabled:         fc.Fanout.Delivery.Fallback.Enabled,
 		fallbackOnPrimaryFail:   fc.Fanout.Delivery.Fallback.OnPrimaryFailure,
@@ -1983,63 +1984,6 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		eventBusKafkaMaxRetries: fc.EventBus.Kafka.MaxRetries,
 		eventBusKafkaCompress:   strings.ToLower(strings.TrimSpace(fc.EventBus.Kafka.Compression)),
 	}
-}
-
-func fanoutOutputsFromFile(outputs []collectorconfig.FanoutOutputConfig) []collectorFanoutOutput {
-	mapped := make([]collectorFanoutOutput, 0, len(outputs))
-	for _, output := range outputs {
-		mapped = append(mapped, collectorFanoutOutput{
-			name:            strings.TrimSpace(output.Name),
-			role:            strings.ToLower(strings.TrimSpace(output.Role)),
-			sinkType:        strings.ToLower(strings.TrimSpace(output.Type)),
-			connection:      strings.TrimSpace(output.Connection),
-			enabled:         output.Enabled,
-			duckDBPath:      strings.TrimSpace(output.DuckDB.Path),
-			duckDBTable:     strings.TrimSpace(output.DuckDB.Table),
-			duckDBRawColumn: strings.TrimSpace(output.DuckDB.RawColumn),
-			duckDBStoreRaw:  output.DuckDB.StoreRaw,
-			lokiURL:         strings.TrimSpace(output.Loki.URL),
-			lokiTenantID:    strings.TrimSpace(output.Loki.TenantID),
-			lokiLabels:      output.Loki.Labels,
-			lokiBatchSize:   output.Loki.BatchSize,
-			lokiFlushIntvl:  output.Loki.FlushInterval,
-			lokiTimeout:     output.Loki.Timeout,
-			otlpEndpoint:    strings.TrimSpace(output.OTLP.Endpoint),
-			otlpInsecure:    output.OTLP.Insecure,
-			otlpProtocol:    strings.ToLower(strings.TrimSpace(output.OTLP.Protocol)),
-			otlpTimeout:     output.OTLP.Timeout,
-			otlpLogger:      strings.TrimSpace(output.OTLP.Logger),
-			chAddrs:         output.ClickHouse.Addrs,
-			chDatabase:      strings.TrimSpace(output.ClickHouse.Database),
-			chUsername:      strings.TrimSpace(output.ClickHouse.Username),
-			chPassword:      output.ClickHouse.Password,
-			chTable:         strings.TrimSpace(output.ClickHouse.Table),
-			chSchema:        output.ClickHouse.Schema,
-			chStoreRaw:      output.ClickHouse.StoreRaw,
-			chRawColumn:     strings.TrimSpace(output.ClickHouse.RawColumn),
-			pgDSN:           strings.TrimSpace(output.Postgres.DSN),
-			pgTable:         strings.TrimSpace(output.Postgres.Table),
-			pgSchema:        output.Postgres.Schema,
-			pgStoreRaw:      output.Postgres.StoreRaw,
-			pgRawColumn:     strings.TrimSpace(output.Postgres.RawColumn),
-			s3Bucket:        strings.TrimSpace(output.S3.Bucket),
-			s3Prefix:        strings.TrimSpace(output.S3.Prefix),
-			s3Region:        strings.TrimSpace(output.S3.Region),
-			s3Endpoint:      strings.TrimSpace(output.S3.Endpoint),
-			s3AccessKey:     strings.TrimSpace(output.S3.AccessKey),
-			s3SecretKey:     output.S3.SecretKey,
-			s3Schema:        output.S3.Schema,
-			s3BatchSize:     output.S3.BatchSize,
-			s3FlushIntvl:    output.S3.FlushInterval,
-			gcsBucket:       strings.TrimSpace(output.GCS.Bucket),
-			gcsPrefix:       strings.TrimSpace(output.GCS.Prefix),
-			gcsCredsFile:    strings.TrimSpace(output.GCS.CredentialsFile),
-			gcsSchema:       output.GCS.Schema,
-			gcsBatchSize:    output.GCS.BatchSize,
-			gcsFlushIntvl:   output.GCS.FlushInterval,
-		})
-	}
-	return mapped
 }
 
 func validTableName(name string) bool {
