@@ -186,9 +186,9 @@ export class MetricsCollector {
     if (this.sdkMetricsActive) {
       this.appendCounter(lines, prefix, 'events_created_total', 'Total number of events created via StartEvent', this.eventsCreated);
       this.appendCounter(lines, prefix, 'events_finished_total', 'Total number of events finished via Finish/FinishError', this.eventsFinished);
-      this.appendLabeledCounter(lines, prefix, 'events_emitted_total', 'Total number of events emitted to sink', 'status', this.labeledCounters.events_emitted_total ?? {});
-      this.appendLabeledCounter(lines, prefix, 'events_dropped_total', 'Total number of events dropped', 'reason', this.labeledCounters.events_dropped_total ?? {});
-      this.appendLabeledCounter(lines, prefix, 'retry_total', 'Total number of retry attempts', 'attempt', this.labeledCounters.retry_total ?? {});
+      this.appendLabeledCounter(lines, prefix, 'events_emitted_total', 'Total number of events emitted to sink', 'status', this.labeledCounters.events_emitted_total!);
+      this.appendLabeledCounter(lines, prefix, 'events_dropped_total', 'Total number of events dropped', 'reason', this.labeledCounters.events_dropped_total!);
+      this.appendLabeledCounter(lines, prefix, 'retry_total', 'Total number of retry attempts', 'attempt', this.labeledCounters.retry_total!);
       this.appendCounter(lines, prefix, 'backpressure_total', 'Total number of backpressure events', this.backpressure);
       this.appendGauge(lines, prefix, 'buffer_size', 'Current number of events in buffer', this.bufferSize);
       this.appendGauge(lines, prefix, 'buffer_capacity', 'Maximum buffer size', this.bufferCapacity);

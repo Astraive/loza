@@ -67,6 +67,9 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
     assert.equal(snap.labeledCounters?.events_emitted_total?.success, 1);
     assert.equal(snap.labeledCounters?.events_emitted_total?.failure ?? 0, 0);
     assert.equal(snap.emitDuration?.count, 1);
+
+    await logger.flush();
+    await logger.close();
   });
 
   it('sync primary failure -> fallback failure calls onDeliveryFailed once and records failure metric', async () => {
@@ -231,21 +234,150 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
       assert.ok(prom.includes(expected), `expected Prometheus output to include ${expected}:\n${prom}`);
     }
 
-    // Throwing StatsHandler must never break emit()
+    // Throwing StatsHandler must never break emit(), drop, or delivery failure
+    const throwingStats: StatsHandler = {
+      onEmit: () => { throw new Error('onEmit boom'); },
+      onDrop: () => { throw new Error('onDrop boom'); },
+      onError: () => { throw new Error('onError boom'); },
+      onDeliveryFailed: () => { throw new Error('onDeliveryFailed boom'); },
+    };
     const throwingLogger = new Logger(
       testConfig('js-throwing-stats')
         .withSink(new MemorySink())
-        .withStatsHandler({
-          onEmit: () => { throw new Error('onEmit boom'); },
-          onDrop: () => { throw new Error('onDrop boom'); },
-          onError: () => { throw new Error('onError boom'); },
-          onDeliveryFailed: () => { throw new Error('onDeliveryFailed boom'); },
-        })
+        .withStatsHandler(throwingStats)
         .build(),
     );
     const ctx2 = throwingLogger.startEvent({ event: 'safe.emit' });
     throwingLogger.finish(ctx2, 'success');
     const out = await throwingLogger.emit(ctx2);
     assert.ok(out);
+
+    const throwingDropLogger = new Logger(
+      testConfig('js-throwing-drop')
+        .withSampler(sampleNone())
+        .withStatsHandler(throwingStats)
+        .build(),
+    );
+    const ctxDrop = throwingDropLogger.startEvent({ event: 'safe.drop' });
+    throwingDropLogger.finishError(ctxDrop, new Error('boom'));
+    assert.equal(await throwingDropLogger.emit(ctxDrop), null);
+
+    const throwingFailLogger = new Logger(
+      testConfig('js-throwing-fail')
+        .withSink(new FailingSink('primary boom'))
+        .withStatsHandler(throwingStats)
+        .build(),
+    );
+    const ctxFail = throwingFailLogger.startEvent({ event: 'safe.fail' });
+    throwingFailLogger.finish(ctxFail, 'success');
+    assert.equal(await throwingFailLogger.emit(ctxFail), null);
+  });
+
+  it('covers MetricsCollector edge cases, labeled counters, custom buckets, and HTTPBatchSink overflow metrics', async () => {
+    const metrics = new MetricsCollector({
+      namespace: 'custom_ns',
+      histogramBuckets: [0.5, 0.1, -1, Number.NaN, Number.POSITIVE_INFINITY, 0.1],
+    });
+    metrics.inc('legacy_counter', 2);
+    metrics.setGauge('legacy_gauge', 7);
+    metrics.incLabeled('custom_labeled', 'z');
+    metrics.incLabeled('custom_labeled', 'z', 3);
+    metrics.incLabeled('events_emitted_total', 'success');
+    metrics.onEventEmitted();
+    metrics.onEventDropped('a"b\\c\nd');
+    metrics.observeEmitDuration(Number.NaN);
+    metrics.observeEmitDuration(-0.5);
+    metrics.observeEmitDuration(0.05);
+    metrics.observeEmitDuration(5.0);
+    metrics.setBufferCapacity(64);
+
+    const snap = metrics.snapshot();
+    assert.equal(snap.gauges.buffer_capacity, 64);
+    assert.equal(snap.labeledCounters?.custom_labeled?.z, 4);
+    assert.equal(snap.emitDuration?.count, 4);
+    assert.equal(snap.emitDuration?.buckets['0.1'], 3);
+    assert.equal(snap.emitDuration?.buckets['0.5'], 3);
+
+    const promDefaultNs = metrics.renderPrometheus('   ');
+    assert.ok(promDefaultNs.includes('loza_sdk_events_created_total 0'));
+    assert.ok(promDefaultNs.includes('loza_sdk_events_dropped_total{reason="a\\"b\\\\c\\nd"} 1'));
+    assert.ok(promDefaultNs.includes('loza_sdk_legacy_counter 2'));
+    assert.ok(promDefaultNs.includes('loza_sdk_legacy_gauge 7'));
+
+    const promCustomNs = metrics.renderPrometheus();
+    assert.ok(promCustomNs.includes('custom_ns_buffer_capacity 64'));
+
+    // Validation error path with metrics + finishError
+    const valMetrics = new MetricsCollector();
+    const valLogger = new Logger(
+      testConfig('js-val-metrics')
+        .withMetrics(valMetrics)
+        .withRedactor(() => { throw new Error('redactor boom'); })
+        .build(),
+    );
+    const valCtx = valLogger.startEvent({ event: 'val.err' });
+    valLogger.finishError(valCtx, new Error('op failed'));
+    await assert.rejects(() => valLogger.emit(valCtx), /redactor boom/);
+    const valSnap = valMetrics.snapshot();
+    assert.equal(valSnap.counters.events_finished_total, 1);
+    assert.equal(valSnap.labeledCounters?.events_dropped_total?.validation, 1);
+    assert.equal(valSnap.labeledCounters?.events_emitted_total?.failure, 1);
+
+    // HTTPBatchSink overflow + throwing StatsHandler isolation
+    const server = http.createServer((_req, res) => {
+      res.statusCode = 503;
+      res.end('unavailable');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const endpoint = `http://127.0.0.1:${addr.port}/events`;
+
+    try {
+      const sinkMetrics = new MetricsCollector();
+      const sink = new HTTPBatchSink({
+        endpoint,
+        batchSize: 10,
+        maxQueueSize: 1,
+        overflowPolicy: 'drop-oldest',
+        flushIntervalMs: 15,
+        retries: 0,
+        enableCompression: false,
+        fallbackSink: new FailingSink('fb boom'),
+        metrics: sinkMetrics,
+        statsHandler: {
+          onBufferOverflow: () => { throw new Error('overflow boom'); },
+          onDrop: () => { throw new Error('drop boom'); },
+          onError: () => { throw new Error('error boom'); },
+          onDeliveryFailed: () => { throw new Error('delivery failed boom'); },
+        },
+      });
+      await sink.write('{"event":"one"}');
+      await sink.write('{"event":"two"}');
+      await new Promise(resolve => setTimeout(resolve, 60));
+      const sinkSnap = sinkMetrics.snapshot();
+      assert.ok((sinkSnap.counters.backpressure_total ?? 0) >= 1);
+      assert.ok((sinkSnap.labeledCounters?.events_dropped_total?.capacity ?? 0) >= 1);
+      assert.ok((sinkSnap.labeledCounters?.events_emitted_total?.failure ?? 0) >= 1);
+      await sink.close().catch(() => undefined);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+
+    // Network error retry path records retry_total metric
+    const netMetrics = new MetricsCollector();
+    const netSink = new HTTPBatchSink({
+      endpoint: 'http://127.0.0.1:1/events',
+      batchSize: 1,
+      retries: 1,
+      baseDelay: 1,
+      maxDelay: 2,
+      timeout: 50,
+      enableCompression: false,
+      metrics: netMetrics,
+    });
+    await assert.rejects(() => netSink.write('{"event":"net.err"}'), /collector send failed/);
+    assert.equal(netMetrics.snapshot().labeledCounters?.retry_total?.['1'], 1);
+    await netSink.close().catch(() => undefined);
   });
 });
