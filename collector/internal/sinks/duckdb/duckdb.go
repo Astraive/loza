@@ -85,6 +85,7 @@ type sink struct {
 	rawColumn    string
 	schema       map[string]string
 	columns      []string
+	projector    *projection.Projector
 	rawQuery     string
 	schemaQuery  string
 	insertQuery  string
@@ -144,6 +145,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 
 	var schema map[string]string
 	var columns []string
+	var projector *projection.Projector
 	var schemaQuery string
 	storeRaw := false
 	if len(cfg.Schema) > 0 {
@@ -167,7 +169,11 @@ func New(cfg Config) (collectorevent.Sink, error) {
 				return nil, fmt.Errorf("duckdb: raw column %q conflicts with schema column", rawColumnName)
 			}
 		}
-		columns = projection.SortedColumns(schema)
+		projector, err = projection.NewProjector(schema)
+		if err != nil {
+			return nil, fmt.Errorf("duckdb: compile schema projector: %w", err)
+		}
+		columns = projector.Columns()
 		storeRaw = cfg.StoreRaw
 		schemaQuery = buildSchemaInsertQuery(quotedTable, columns, storeRaw, quotedRaw)
 	}
@@ -196,6 +202,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		rawColumn:     quotedRaw,
 		schema:        schema,
 		columns:       columns,
+		projector:     projector,
 		rawQuery:      fmt.Sprintf("INSERT INTO %s (%s) VALUES (?)", quotedTable, quotedRaw),
 		schemaQuery:   schemaQuery,
 		storeRaw:      storeRaw,
@@ -611,7 +618,15 @@ func (s *sink) buildArgs(encoded []byte) ([]any, error) {
 		return []any{string(encoded)}, nil
 	}
 
-	values, err := projection.ProjectValues(encoded, s.schema, s.columns)
+	var (
+		values []any
+		err    error
+	)
+	if s.projector != nil {
+		values, err = s.projector.ProjectValues(encoded)
+	} else {
+		values, err = projection.ProjectValues(encoded, s.schema, s.columns)
+	}
 	if err != nil {
 		return nil, err
 	}
