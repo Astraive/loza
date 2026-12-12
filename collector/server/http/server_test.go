@@ -315,3 +315,73 @@ func TestBuildMuxRegistersNonCollidingIngestPath(t *testing.T) {
 		t.Fatal("custom legacy ingest route did not reach the ingest handler")
 	}
 }
+
+func TestBuildMuxRejectsCanonicalScopedSchemaAndBlueprintWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		canonicalPath string
+		legacyPath    string
+	}{
+		{
+			name:          "schema_publish",
+			canonicalPath: "/collectors/collector-a/schema/publish",
+			legacyPath:    "/schema/publish",
+		},
+		{
+			name:          "schema_blueprint",
+			canonicalPath: "/collectors/collector-a/schema/blueprint",
+			legacyPath:    "/schema/blueprint",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handlers := &routeTestHandlers{}
+			var gotRoutePerm, gotCollectorPerm string
+			protect := func(next http.Handler, perm string) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotRoutePerm = perm
+					next.ServeHTTP(w, r)
+				})
+			}
+			collectorProtect := func(next http.Handler, perm string, resolve CollectorResolver, _ CollectorRouteMode) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotCollectorPerm = perm
+					collector, ok := resolve(r)
+					if !ok {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					next.ServeHTTP(w, r.WithContext(WithAuthorizedCollector(r.Context(), collector, "prod")))
+				})
+			}
+
+			mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, protect, collectorProtect, "default")
+
+			canonicalRec := httptest.NewRecorder()
+			mux.ServeHTTP(canonicalRec, httptest.NewRequest(http.MethodPost, tc.canonicalPath, nil))
+			if canonicalRec.Code != http.StatusBadRequest {
+				t.Fatalf("canonical %s status = %d, want %d (body=%s)", tc.canonicalPath, canonicalRec.Code, http.StatusBadRequest, canonicalRec.Body.String())
+			}
+			if gotCollectorPerm != "project:admin" {
+				t.Fatalf("canonical %s collector permission = %q, want project:admin", tc.canonicalPath, gotCollectorPerm)
+			}
+			if handlers.seen {
+				t.Fatalf("canonical %s unexpectedly invoked publish handler", tc.canonicalPath)
+			}
+			if canonicalRec.Body.String() != "{\"error\":\"scoped_operation_unsupported\"}\n" {
+				t.Fatalf("canonical %s body = %q, want scoped_operation_unsupported", tc.canonicalPath, canonicalRec.Body.String())
+			}
+
+			legacyRec := httptest.NewRecorder()
+			mux.ServeHTTP(legacyRec, httptest.NewRequest(http.MethodPost, tc.legacyPath, nil))
+			if legacyRec.Code != http.StatusOK {
+				t.Fatalf("legacy %s status = %d, want %d", tc.legacyPath, legacyRec.Code, http.StatusOK)
+			}
+			if gotRoutePerm != "schema:write" {
+				t.Fatalf("legacy %s route permission = %q, want schema:write", tc.legacyPath, gotRoutePerm)
+			}
+			if !handlers.seen {
+				t.Fatalf("legacy %s did not invoke publish handler", tc.legacyPath)
+			}
+		})
+	}
+}
