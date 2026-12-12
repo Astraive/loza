@@ -38,7 +38,7 @@ ctx := loza.StartHTTPEventFromRequest(r, loza.Params{
 loza.Enrich(ctx,
     loza.RequestID(requestID),
     loza.Service("checkout"),
-    loza.MarkSensitive("payment_token"),
+    loza.MarkSensitive(loza.String("payment_token", token)),
 )
 
 if err := handleCheckout(ctx); err != nil {
