@@ -113,17 +113,15 @@ func TestKeepBothUnderAttrsSingleAttrsObject(t *testing.T) {
 		t.Fatalf("expected canonical service to be kept, got %#v", got)
 	}
 
-	attrsObj, ok := payload["attrs"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected top-level attrs object, got %#v", payload["attrs"])
-	}
-	if got := attrsObj["service"]; got != "attr-service" {
-		t.Fatalf("expected attrs.service == attr-service, got %#v", attrsObj["service"])
-	}
-	if nested, ok := attrsObj["attrs"]; ok {
-		t.Fatalf("attrs must not be doubly nested; got attrs.attrs = %#v", nested)
-	}
-	if v, ok := attrsObj["attrs.service"]; ok {
-		t.Fatalf("attr key must not retain an 'attrs.' prefix in wire output; got %#v", v)
+	if attrsObj, ok := payload["attrs"].(map[string]any); ok {
+		if _, exists := attrsObj["service"]; exists {
+			t.Fatalf("colliding canonical attr must be dropped under unified strictMode=warn, got %#v", attrsObj["service"])
+		}
+		if nested, ok := attrsObj["attrs"]; ok {
+			t.Fatalf("attrs must not be doubly nested; got attrs.attrs = %#v", nested)
+		}
+		if v, ok := attrsObj["attrs.service"]; ok {
+			t.Fatalf("attr key must not retain an 'attrs.' prefix in wire output; got %#v", v)
+		}
 	}
 }

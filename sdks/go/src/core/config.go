@@ -25,9 +25,56 @@ type FieldNamingConfig struct {
 
 // ── Duplicate field policy ────────────────────────────────────────────────────
 
+// StrictMode controls how the SDK handles custom attribute collisions with
+// reserved canonical top-level fields.
+type StrictMode string
+
+const (
+	// StrictModeWarn keeps canonical fields, drops colliding custom attrs, and logs a warning (default).
+	StrictModeWarn StrictMode = "warn"
+	// StrictModeEnforce rejects events whose custom attrs collide with canonical top-level fields.
+	StrictModeEnforce StrictMode = "enforce"
+	// StrictModeOff keeps canonical fields and drops colliding custom attrs silently.
+	StrictModeOff StrictMode = "off"
+)
+
+// ParseStrictMode parses a three-valued strictMode string ("warn", "enforce", "off").
+func ParseStrictMode(raw string) (StrictMode, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(StrictModeWarn):
+		return StrictModeWarn, nil
+	case string(StrictModeEnforce):
+		return StrictModeEnforce, nil
+	case string(StrictModeOff):
+		return StrictModeOff, nil
+	default:
+		return "", fmt.Errorf("invalid strictMode %q: expected one of warn, enforce, off", raw)
+	}
+}
+
+// ParseDuplicateFieldPolicy parses a legacy duplicate_policy string.
+//
+// Deprecated: Use ParseStrictMode and StrictMode instead.
+func ParseDuplicateFieldPolicy(raw string) (DuplicateFieldPolicy, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "canonical_wins", "first_wins", "drop_duplicate_attr":
+		return CanonicalWins, nil
+	case "user_wins", "attr_wins", "attrs_win", "last_wins":
+		return AttrWins, nil
+	case "keep_both", "keep_both_under_attrs":
+		return KeepBothUnderAttrs, nil
+	case "error_on_duplicate", "error":
+		return ErrorOnDuplicate, nil
+	default:
+		return CanonicalWins, fmt.Errorf("unknown duplicate_policy %q", raw)
+	}
+}
+
 // DuplicateFieldPolicy controls what happens when a custom Attr has the same
 // key as a canonical field (e.g. loza.String("service", "x") when service is
 // already set from Params).
+//
+// Deprecated: Use StrictMode ("warn", "enforce", "off") instead.
 type DuplicateFieldPolicy int
 
 const (
@@ -196,7 +243,11 @@ type Config struct {
 	// When false (default), TraceFromOTel is skipped to avoid the ~50-100ns context.Value lookup.
 	OTelBridge bool
 	Security   SecurityConfig
+	// StrictMode controls canonical field collision handling: "warn" (default),
+	// "enforce", or "off".
+	StrictMode StrictMode
 	// Strict enables stronger runtime validation for event shape and attrs.
+	// Deprecated for collision control: use StrictMode instead.
 	Strict bool
 	// ValidateEncoded controls post-encode spec contract validation in strict mode.
 	// Default: true when Strict is true. Set false for custom schemas
@@ -214,10 +265,13 @@ type Config struct {
 	// is a valid zero value that mergeCodeConfig deliberately ignores, so it
 	// cannot be used as an invalid-state sentinel.
 	dsnErr                 error
+	duplicatePolicyErr     error
 	codeSetCompression     bool
 	codeSetAsync           bool
 	codeSetBackpressure    bool
 	codeSetStrict          bool
+	codeSetStrictMode      bool
+	codeSetDuplicatePolicy bool
 	codeSetValidateEncoded bool
 	codeSetRedactByDefault bool
 	codeSetAllowPII        bool
@@ -337,16 +391,50 @@ func (c Config) WithBackpressure(policy BackpressurePolicy) Config {
 }
 
 // WithDuplicatePolicy sets duplicate field conflict policy.
+//
+// Deprecated: Use WithStrictMode instead.
 func (c Config) WithDuplicatePolicy(policy DuplicateFieldPolicy) Config {
 	c.DuplicateFieldPolicy = policy
+	c.codeSetDuplicatePolicy = true
+	return c
+}
+
+// WithStrictMode sets the three-valued strict mode ("warn", "enforce", "off").
+func (c Config) WithStrictMode(mode StrictMode) Config {
+	c.StrictMode = mode
+	c.codeSetStrictMode = true
 	return c
 }
 
 // WithStrict enables or disables strict mode validation.
+//
+// Deprecated: Use WithStrictMode instead.
 func (c Config) WithStrict(strict bool) Config {
 	c.Strict = strict
 	c.codeSetStrict = true
 	return c
+}
+
+// EffectiveStrictMode resolves the effective three-valued StrictMode from
+// StrictMode and legacy DuplicateFieldPolicy / Strict adapters.
+func (c Config) EffectiveStrictMode() StrictMode {
+	if strings.TrimSpace(string(c.StrictMode)) != "" {
+		if parsed, err := ParseStrictMode(string(c.StrictMode)); err == nil {
+			return parsed
+		}
+	}
+	if c.codeSetDuplicatePolicy || c.DuplicateFieldPolicy != CanonicalWins {
+		switch c.DuplicateFieldPolicy {
+		case ErrorOnDuplicate:
+			return StrictModeEnforce
+		default:
+			return StrictModeWarn
+		}
+	}
+	if c.Strict {
+		return StrictModeEnforce
+	}
+	return StrictModeWarn
 }
 
 // WithValidateEncoded returns a copy of cfg with ValidateEncoded set.
@@ -481,6 +569,26 @@ func (c Config) Validate() error {
 		return &ConfigValidationError{
 			Field:   "DSN",
 			Problem: c.dsnErr.Error(),
+		}
+	}
+	if c.duplicatePolicyErr != nil {
+		return &ConfigValidationError{
+			Field:   "DuplicateFieldPolicy",
+			Problem: c.duplicatePolicyErr.Error(),
+		}
+	}
+	if strings.TrimSpace(string(c.StrictMode)) != "" {
+		if _, err := ParseStrictMode(string(c.StrictMode)); err != nil {
+			return &ConfigValidationError{
+				Field:   "StrictMode",
+				Problem: err.Error(),
+			}
+		}
+	}
+	if c.DuplicateFieldPolicy < CanonicalWins || c.DuplicateFieldPolicy > ErrorOnDuplicate {
+		return &ConfigValidationError{
+			Field:   "DuplicateFieldPolicy",
+			Problem: fmt.Sprintf("unknown duplicate field policy %d", c.DuplicateFieldPolicy),
 		}
 	}
 
@@ -1013,6 +1121,32 @@ func LoadFromEnvE(base Config) (Config, error) {
 		}
 	}
 
+	// Load strictMode and legacy strict / duplicate_policy adapters
+	if rawStrictMode := os.Getenv("LOZA_STRICT_MODE"); rawStrictMode != "" {
+		if mode, err := ParseStrictMode(rawStrictMode); err == nil {
+			cfg.StrictMode = mode
+		} else {
+			cfg.StrictMode = StrictMode(rawStrictMode)
+			record("LOZA_STRICT_MODE", rawStrictMode, err)
+		}
+	}
+	if rawStrict := os.Getenv("LOZA_STRICT"); rawStrict != "" {
+		if strictVal, err := strconv.ParseBool(rawStrict); err == nil {
+			cfg.Strict = strictVal
+		} else {
+			record("LOZA_STRICT", rawStrict, err)
+		}
+	}
+	if rawPolicy := os.Getenv("LOZA_DUPLICATE_POLICY"); rawPolicy != "" {
+		if policy, err := ParseDuplicateFieldPolicy(rawPolicy); err == nil {
+			cfg.DuplicateFieldPolicy = policy
+			cfg.codeSetDuplicatePolicy = true
+		} else {
+			cfg.duplicatePolicyErr = err
+			record("LOZA_DUPLICATE_POLICY", rawPolicy, err)
+		}
+	}
+
 	return cfg, errors.Join(errs...)
 }
 
@@ -1377,6 +1511,20 @@ func mergeCodeConfig(base, code Config) Config {
 	}
 	if code.codeSetStrict {
 		base.Strict = code.Strict
+		base.codeSetStrict = true
+	} else if code.Strict {
+		base.Strict = true
+	}
+	if code.codeSetStrictMode || strings.TrimSpace(string(code.StrictMode)) != "" {
+		base.StrictMode = code.StrictMode
+		base.codeSetStrictMode = true
+	}
+	if code.codeSetDuplicatePolicy || code.DuplicateFieldPolicy != CanonicalWins {
+		base.DuplicateFieldPolicy = code.DuplicateFieldPolicy
+		base.codeSetDuplicatePolicy = true
+	}
+	if code.duplicatePolicyErr != nil {
+		base.duplicatePolicyErr = code.duplicatePolicyErr
 	}
 	if code.codeSetValidateEncoded {
 		base.ValidateEncoded = code.ValidateEncoded

@@ -44,7 +44,7 @@ pub mod axum_impl {
         // MASS-0804 (this PR): remaining enrichment goes through the
         // middleware's configured logger so its settings (e.g.
         // duplicate_policy) are honored.
-        logger.append(ctx, crate::Int("duration_ms", duration_ms));
+        logger.append(ctx, crate::Int("http.duration_ms", duration_ms));
     }
 
     #[allow(dead_code)]
@@ -249,7 +249,7 @@ pub mod axum_impl {
             // Seed values so duplicate resolution actually matters for the
             // attributes that remain generic (http.user_agent, duration_ms).
             configured.append(&mut ctx, crate::String("http.user_agent", "seed-agent"));
-            configured.append(&mut ctx, crate::Int("duration_ms", 0));
+            configured.append(&mut ctx, crate::Int("http.duration_ms", 0));
 
             append_request_attrs(&configured, &mut ctx, "incoming-agent", "10.0.0.1");
             append_response_attrs(&configured, &mut ctx, 200, 5);
@@ -266,12 +266,12 @@ pub mod axum_impl {
             // MASS-0803 (main): status_code is recorded on the typed field,
             // not as a generic attribute.
             assert_eq!(ctx.status_code, Some(200));
-            // MASS-0804 (this PR): duration_ms goes through the configured
+            // MASS-0804: http.duration_ms goes through the configured
             // logger with user_wins, so the incoming value replaces the seed.
             assert_eq!(
-                ctx.attrs.get("duration_ms").and_then(|v| v.as_i64()),
+                ctx.http.get("duration_ms").and_then(|v| v.as_i64()),
                 Some(5),
-                "duration_ms must be appended via the configured logger"
+                "http.duration_ms must be appended via the configured logger"
             );
         }
 

@@ -50,7 +50,7 @@ func TestShutdownTimeoutRejectsNonPositive(t *testing.T) {
 }
 
 func TestStrictConfigureValidationSemantics(t *testing.T) {
-	err := loza.Configure(loza.Test().WithStrict(true))
+	err := loza.Configure(loza.Test().WithStrict(true)) //nolint:staticcheck // Testing legacy WithStrict config validation semantics.
 	if err == nil {
 		t.Fatalf("expected strict config validation error")
 	}
@@ -139,7 +139,7 @@ func TestHTTPContextHeaderCarrierHelpers(t *testing.T) {
 		loza.WithAsyncFlushInterval(10*time.Millisecond),
 		loza.WithAsyncMaxBatchBytes(1024),
 		loza.WithBackpressure(loza.DropNewest),
-		loza.WithStrict(true),
+		loza.WithStrict(true), //nolint:staticcheck // Exercises legacy WithStrict option wrapper.
 	)
 	if err := loza.Configure(cfg); err != nil {
 		t.Fatalf("configure: %v", err)

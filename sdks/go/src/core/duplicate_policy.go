@@ -1,14 +1,13 @@
 package core
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
-func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
+func applyStrictModeCollisionPolicy(ev *Event, mode StrictMode) error {
 	if ev == nil {
 		return nil
-	}
-
-	if policy == DropDuplicateAttr {
-		policy = CanonicalWins
 	}
 
 	ev.MuLock()
@@ -27,29 +26,30 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 			continue
 		}
 
-		switch policy {
-		case CanonicalWins:
-			continue
-		case AttrWins:
-			if ev.applyCanonical(a) {
-				continue
-			}
-			// Keep the canonical key: the encoder already places every extra
-			// attr under a single top-level "attrs" object. Prefixing with
-			// "attrs." here would make the dot-expanding encoder nest a second
-			// "attrs" object (attrs.attrs.<key>).
-			out = append(out, a)
-		case KeepBothUnderAttrs:
-			// Keep the canonical key so the encoder wrapper emits one "attrs"
-			// object (attrs.<key>) rather than a doubly nested one.
-			out = append(out, a)
-		case ErrorOnDuplicate:
+		switch mode {
+		case StrictModeEnforce:
 			return &DuplicateFieldError{Key: a.Key}
+		case StrictModeWarn, "":
+			fmt.Fprintf(os.Stderr, "loza: warning: custom attribute %q collides with canonical field; keeping canonical value and dropping custom attribute\n", a.Key)
+			continue
+		case StrictModeOff:
+			continue
 		default:
-			return fmt.Errorf("loza: unknown duplicate field policy %d", policy)
+			return fmt.Errorf("loza: invalid strictMode %q", mode)
 		}
 	}
 
 	ev.Attrs = out
 	return nil
+}
+
+func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
+	switch policy {
+	case ErrorOnDuplicate:
+		return applyStrictModeCollisionPolicy(ev, StrictModeEnforce)
+	case CanonicalWins, AttrWins, KeepBothUnderAttrs, DropDuplicateAttr:
+		return applyStrictModeCollisionPolicy(ev, StrictModeWarn)
+	default:
+		return fmt.Errorf("loza: unknown duplicate field policy %d", policy)
+	}
 }

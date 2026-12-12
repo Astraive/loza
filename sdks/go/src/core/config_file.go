@@ -26,6 +26,8 @@ type FileConfig struct {
 	Timeout           string `yaml:"timeout"`
 	ConnectionTimeout string `yaml:"connection_timeout"`
 	EnableCompression *bool  `yaml:"enable_compression"`
+	StrictMode        string `yaml:"strict_mode"`
+	DuplicatePolicy   string `yaml:"duplicate_policy"`
 }
 
 // ErrConfigFileNotFound is returned when no config file is found.
@@ -185,6 +187,21 @@ func mergeFileConfig(base Config, fc FileConfig) Config {
 	if fc.EnableCompression != nil && !base.EnableCompression {
 		base.EnableCompression = *fc.EnableCompression
 	}
+	if fc.StrictMode != "" && base.StrictMode == "" {
+		if parsed, err := ParseStrictMode(fc.StrictMode); err == nil {
+			base.StrictMode = parsed
+		} else {
+			base.StrictMode = StrictMode(fc.StrictMode)
+		}
+	}
+	if fc.DuplicatePolicy != "" && !base.codeSetDuplicatePolicy && base.DuplicateFieldPolicy == CanonicalWins {
+		if parsed, err := ParseDuplicateFieldPolicy(fc.DuplicatePolicy); err == nil {
+			base.DuplicateFieldPolicy = parsed
+			base.codeSetDuplicatePolicy = true
+		} else {
+			base.duplicatePolicyErr = err
+		}
+	}
 	return base
 }
 
@@ -227,6 +244,12 @@ func overlayFileConfig(base, override FileConfig) FileConfig {
 	}
 	if override.EnableCompression != nil {
 		base.EnableCompression = override.EnableCompression
+	}
+	if override.StrictMode != "" {
+		base.StrictMode = override.StrictMode
+	}
+	if override.DuplicatePolicy != "" {
+		base.DuplicatePolicy = override.DuplicatePolicy
 	}
 	return base
 }
@@ -320,6 +343,10 @@ func parseSimpleYAML(content string, fc *FileConfig) error {
 		case "enable_compression":
 			b := value == "true" || value == "yes" || value == "1"
 			fc.EnableCompression = &b
+		case "strict_mode":
+			fc.StrictMode = value
+		case "duplicate_policy":
+			fc.DuplicatePolicy = value
 		}
 	}
 	return nil

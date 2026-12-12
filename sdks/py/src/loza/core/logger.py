@@ -54,6 +54,7 @@ class Logger:
     def __init__(self, config: Config) -> None:
         config.validate()
         self._config = config
+        self._strict_mode = config.effective_strict_mode(warn=True)
         self._lifecycle_lock = RLock()
         self._closed = False
         self._closing = False
@@ -119,6 +120,7 @@ class Logger:
             self._pipeline.stop()
             self._pipeline = None
         self._config = config
+        self._strict_mode = config.effective_strict_mode(warn=True)
         self._closed = False
         self._closing = False
         self._closed_sinks.clear()
@@ -362,16 +364,17 @@ class Logger:
             ctx.emitted_payload = encoded
             self._notify_emit(ctx)
             return encoded
-        except EventValidationError:
+        except EventValidationError as exc:
             ctx.event_state = EVENT_FAILED_VALIDATION
             ctx.emitted = False
-            self._notify_emit_failure(ctx)
+            self._notify_emit_failure(ctx, exc)
             raise
         except ValueError as exc:
             ctx.event_state = EVENT_FAILED_VALIDATION
             ctx.emitted = False
-            self._notify_emit_failure(ctx)
-            raise EventValidationError(str(exc)) from exc
+            err = EventValidationError(str(exc))
+            self._notify_emit_failure(ctx, err)
+            raise err from exc
         except Exception as exc:
             ctx.event_state = EVENT_DELIVERY_FAILED
             ctx.emitted = False
@@ -746,20 +749,21 @@ class Logger:
 
     def _apply_duplicate_field_policy(self, ctx: EventContext) -> None:
         from .canonical import is_canonical
+        from .duplicate_policy import StrictModeEnforce, StrictModeWarn
 
-        policy = self._config.duplicate_policy
+        mode = self._strict_mode
         keys_to_remove: list[str] = []
         for key in list(ctx.attrs.keys()):
             if not is_canonical(key):
                 continue
-            if policy in {CanonicalWins, FirstWins}:
-                keys_to_remove.append(key)
-            elif policy in {UserWins, LastWins}:
-                pass  # user attr overwrites canonical — already in attrs
-            elif policy == KeepBoth:
-                ctx.attrs[f"attrs.{key}"] = ctx.attrs.pop(key)
-            elif policy == ErrorOnDuplicate:
-                raise EventValidationError(f"duplicate canonical field: {key}")
+            if mode == StrictModeEnforce:
+                raise EventValidationError(f"duplicate field: {key}")
+            if mode == StrictModeWarn:
+                print(
+                    f"[loza] strictMode=warn: custom attribute {key!r} collides with reserved canonical field; dropping custom attribute",
+                    file=sys.stderr,
+                )
+            keys_to_remove.append(key)
         for key in keys_to_remove:
             del ctx.attrs[key]
 
@@ -772,9 +776,14 @@ class Logger:
             except Exception:
                 pass
 
-    def _notify_emit_failure(self, ctx: EventContext) -> None:
+    def _notify_emit_failure(self, ctx: EventContext, error: Exception | None = None) -> None:
         if self._metrics is not None:
             self._metrics.on_event_emitted(False)
+        if error is not None and self._stats_handler is not None:
+            try:
+                self._stats_handler.on_error(error)
+            except Exception:
+                pass
 
     def _notify_drop(self, reason: str) -> None:
         if self._metrics is not None:

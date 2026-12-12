@@ -25,7 +25,7 @@ describe('Facade', () => {
 
     const ctx = startEvent({ event: 'checkout.request' });
     append(ctx, userId('u_123'), cartId('cart_456'));
-    finish(ctx, 'success', int('status_code', 200));
+    finish(ctx, 'success', int('http.status_code', 200));
     const encoded = await emit(ctx);
 
     assert.ok(encoded);
@@ -35,7 +35,7 @@ describe('Facade', () => {
     assert.equal(parsed.outcome, 'success');
     assert.equal(parsed.user.id, 'u_123');
     assert.equal(parsed.attrs.cart.id, 'cart_456');
-    assert.equal(parsed.attrs.status_code, 200);
+    assert.equal(parsed.http.status_code, 200);
   });
 
   it('enrich works like append', async () => {

@@ -118,16 +118,16 @@ export type { Level } from './core/level.ts';
 // --- Config + Builder ---
 export {
   defaultConfig, dev, development, production, test, withOptions, ConfigBuilder,
-  fromEnv, disabled, validateConfig,
+  fromEnv, disabled, validateConfig, parseStrictMode,
   dev as Dev, development as Development, production as Production, test as Test,
   WithService, WithAlias, WithVersion, WithEnvironment, WithSink, WithSampler,
   WithRedactor, WithSchema, WithEventSchema, WithAsync,
-  WithCollectorEndpoint, WithDuplicatePolicy, WithStatsHandler,
+  WithCollectorEndpoint, WithStrictMode, WithDuplicatePolicy, WithStatsHandler,
   WithDeploymentID, WithIncludeHost, WithPanicRecovery,
   WithApiKey, WithBasicAuth,
   WithRelease, WithNamespace, WithOtelBridge, WithRetry, WithTimeout, WithQueueSize, WithOverflowPolicy, WithLogger,
 } from './config/config.ts';
-export type { Config, AsyncConfig, SecurityConfig, ConfigOptions } from './config/config.ts';
+export type { Config, AsyncConfig, SecurityConfig, ConfigOptions, StrictMode } from './config/config.ts';
 
 // --- Config file loading ---
 export { loadFileConfig, parseSimpleYAML } from './config/config-file.ts';

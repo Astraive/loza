@@ -38,6 +38,10 @@ pub struct Config {
     pub region: String,
     pub level: String,
     pub strict: bool,
+    pub strict_mode: String,
+    pub(crate) strict_mode_explicit: bool,
+    pub(crate) strict_explicit: bool,
+    pub(crate) duplicate_policy_explicit: bool,
     pub async_enabled: bool,
     pub collector_endpoint: String,
     pub collector_name: String,
@@ -69,6 +73,7 @@ impl std::fmt::Debug for Config {
             .field("environment", &self.environment)
             .field("level", &self.level)
             .field("strict", &self.strict)
+            .field("strict_mode", &self.strict_mode)
             .field("collector_endpoint", &self.collector_endpoint)
             .field("collector_name", &self.collector_name)
             .field(
@@ -103,6 +108,8 @@ pub(crate) struct FileConfig {
     pub(crate) region: Option<String>,
     pub(crate) level: Option<String>,
     pub(crate) strict: Option<bool>,
+    #[serde(alias = "strictMode")]
+    pub(crate) strict_mode: Option<String>,
     pub(crate) async_enabled: Option<bool>,
     pub(crate) collector_endpoint: Option<String>,
     pub(crate) collector_name: Option<String>,
@@ -383,7 +390,65 @@ impl Config {
 
     pub fn with_duplicate_policy(mut self, policy: impl Into<String>) -> Self {
         self.duplicate_policy = policy.into();
+        self.duplicate_policy_explicit = true;
         self
+    }
+
+    pub fn with_strict_mode(mut self, mode: impl Into<String>) -> Self {
+        self.strict_mode = mode.into();
+        self.strict_mode_explicit = true;
+        self
+    }
+
+    pub fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self.strict_explicit = true;
+        self
+    }
+
+    pub(crate) fn effective_strict_mode(
+        &self,
+        warn: bool,
+    ) -> Result<crate::internal::core::duplicate_policy::StrictMode, crate::errors::LozaError> {
+        use crate::internal::core::duplicate_policy::{DuplicatePolicy, StrictMode};
+
+        if self.strict_mode_explicit || self.strict_mode != "warn" {
+            return StrictMode::parse(&self.strict_mode).map_err(|msg| {
+                crate::errors::LozaError::Validation(crate::errors::ValidationError::new(
+                    Some("strict_mode"),
+                    "invalid_strict_mode",
+                    msg,
+                ))
+            });
+        }
+        if self.duplicate_policy_explicit || self.duplicate_policy != "canonical_wins" {
+            let policy = DuplicatePolicy::parse(&self.duplicate_policy).map_err(|msg| {
+                crate::errors::LozaError::Validation(crate::errors::ValidationError::new(
+                    Some("duplicate_policy"),
+                    "invalid_duplicate_policy",
+                    msg,
+                ))
+            })?;
+            let mapped = StrictMode::from_legacy_policy(policy);
+            if warn {
+                eprintln!(
+                    "[loza] DEPRECATED: duplicate_policy={:?} is deprecated; mapping to strict_mode={:?}. Use with_strict_mode({:?}) or LOZA_STRICT_MODE instead.",
+                    self.duplicate_policy,
+                    mapped.as_str(),
+                    mapped.as_str()
+                );
+            }
+            return Ok(mapped);
+        }
+        if self.strict_explicit && self.strict {
+            if warn {
+                eprintln!(
+                    "[loza] DEPRECATED: strict=true is deprecated; mapping to strict_mode=\"enforce\". Use with_strict_mode(\"enforce\") or LOZA_STRICT_MODE=enforce instead."
+                );
+            }
+            return Ok(StrictMode::Enforce);
+        }
+        Ok(StrictMode::Warn)
     }
 
     pub fn with_async(mut self, enabled: bool) -> Self {
@@ -546,6 +611,28 @@ impl Config {
                 ),
             ));
         }
+        if let Err(msg) =
+            crate::internal::core::duplicate_policy::StrictMode::parse(&self.strict_mode)
+        {
+            return Err(crate::errors::LozaError::Validation(
+                crate::errors::ValidationError::new(
+                    Some("strict_mode"),
+                    "invalid_strict_mode",
+                    msg,
+                ),
+            ));
+        }
+        if let Err(msg) =
+            crate::internal::core::duplicate_policy::DuplicatePolicy::parse(&self.duplicate_policy)
+        {
+            return Err(crate::errors::LozaError::Validation(
+                crate::errors::ValidationError::new(
+                    Some("duplicate_policy"),
+                    "invalid_duplicate_policy",
+                    msg,
+                ),
+            ));
+        }
         if self.basic_username.is_some() != self.basic_password.is_some() {
             return Err(crate::errors::LozaError::Validation(
                 crate::errors::ValidationError::new(
@@ -627,6 +714,11 @@ impl FileConfig {
         }
         if let Some(value) = self.strict {
             cfg.strict = value;
+            cfg.strict_explicit = true;
+        }
+        if let Some(value) = self.strict_mode {
+            cfg.strict_mode = value;
+            cfg.strict_mode_explicit = true;
         }
         if let Some(value) = self.async_enabled {
             cfg.async_enabled = value;
@@ -655,6 +747,7 @@ impl FileConfig {
         }
         if let Some(value) = self.duplicate_policy {
             cfg.duplicate_policy = value;
+            cfg.duplicate_policy_explicit = true;
         }
         if let Some(value) = self.max_event_bytes {
             cfg.max_event_bytes = value;
@@ -768,8 +861,13 @@ fn merge_code_config(mut base: Config, code: Config) -> Config {
     if code.level != defaults.level {
         base.level = code.level;
     }
-    if code.strict != defaults.strict {
+    if code.strict != defaults.strict || code.strict_explicit {
         base.strict = code.strict;
+        base.strict_explicit = code.strict_explicit;
+    }
+    if code.strict_mode != defaults.strict_mode || code.strict_mode_explicit {
+        base.strict_mode = code.strict_mode;
+        base.strict_mode_explicit = true;
     }
     if code.async_enabled != defaults.async_enabled {
         base.async_enabled = code.async_enabled;
@@ -790,8 +888,9 @@ fn merge_code_config(mut base: Config, code: Config) -> Config {
     if code.insecure != defaults.insecure {
         base.insecure = code.insecure;
     }
-    if code.duplicate_policy != defaults.duplicate_policy {
+    if code.duplicate_policy != defaults.duplicate_policy || code.duplicate_policy_explicit {
         base.duplicate_policy = code.duplicate_policy;
+        base.duplicate_policy_explicit = true;
     }
     if code.max_event_bytes != defaults.max_event_bytes {
         base.max_event_bytes = code.max_event_bytes;
@@ -834,6 +933,9 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
     }
     if override_cfg.strict.is_some() {
         base.strict = override_cfg.strict;
+    }
+    if override_cfg.strict_mode.is_some() {
+        base.strict_mode = override_cfg.strict_mode;
     }
     if override_cfg.async_enabled.is_some() {
         base.async_enabled = override_cfg.async_enabled;

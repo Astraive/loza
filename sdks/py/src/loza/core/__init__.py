@@ -155,6 +155,9 @@ from .logger import Logger
 
 # config — config classes, constants, factories
 from .config import (
+    StrictModeWarn,
+    StrictModeEnforce,
+    StrictModeOff,
     CanonicalWins,
     UserWins,
     FirstWins,
@@ -192,6 +195,7 @@ from .config_options import (
     WithAsync,
     WithCollectorEndpoint,
     WithDuplicatePolicy,
+    WithStrictMode,
     WithStatsHandler,
     WithDeploymentID,
     WithIncludeHost,
@@ -221,6 +225,7 @@ from .config_options import (
     with_async,
     with_collector_endpoint,
     with_duplicate_policy,
+    with_strict_mode,
     with_stats_handler,
     with_deployment_id,
     with_include_host,

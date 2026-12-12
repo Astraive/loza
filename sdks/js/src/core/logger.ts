@@ -4,7 +4,7 @@ import {
   String as StringAttr,
 } from './event.ts';
 import type { Attr, Params } from './event.ts';
-import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
+import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig, ConfigBuilder, mapLegacyDuplicatePolicy } from '../config/config.ts';
 import type { Config, ConfigOptions } from '../config/config.ts';
 import type { Sink } from '../sinks/sink.ts';
 import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
@@ -15,6 +15,8 @@ import { LevelDebug, LevelInfo, LevelNotice, LevelWarn, LevelError, LevelFatal, 
 import type { Level } from './level.ts';
 import { sanitizeEvent } from './sanitize.ts';
 import { EventView } from './event-view.ts';
+import { EventValidationError } from './errors.ts';
+import { CANONICAL_FIELDS } from '../generated/spec-contract.ts';
 import type { ProcessHandle, GroupHandle, TimerHandle } from './timing.ts';
 
 /** Resolve the effective sink: explicit sink > HTTPBatchSink from collectorUrl > null. */
@@ -48,7 +50,18 @@ export class Logger {
   private _resolvedSink: Sink | null;
 
   constructor(cfg?: Partial<Config>) {
-    this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
+    const merged: Config = { ...defaultConfig(), ...cfg };
+    if (cfg && !(cfg instanceof ConfigBuilder) && cfg.strictMode === undefined) {
+      if (cfg.duplicatePolicy !== undefined) {
+        const mapped = mapLegacyDuplicatePolicy(cfg.duplicatePolicy);
+        merged.strictMode = mapped;
+        console.warn(`[loza] deprecation warning: duplicatePolicy="${cfg.duplicatePolicy}" is deprecated; mapped to strictMode="${mapped}". Use strictMode instead.`);
+      } else if (cfg.strict === true) {
+        merged.strictMode = 'enforce';
+        console.warn('[loza] deprecation warning: strict=true is deprecated; mapped to strictMode="enforce". Use strictMode instead.');
+      }
+    }
+    this.cfg = validateConfig(merged);
     this._resolvedSink = resolveSink(this.cfg);
   }
 
@@ -195,6 +208,19 @@ export class Logger {
       // Sanitize: clone + apply sensitive/hash/drop
       const sanitized = sanitizeEvent(ctx);
 
+      // Enforce canonical-precedence and strictMode collision policy
+      const strictMode = this.cfg.strictMode ?? 'warn';
+      for (const key of Object.keys(sanitized.attrs)) {
+        if (!CANONICAL_FIELDS.has(key)) continue;
+        if (strictMode === 'enforce') {
+          throw new EventValidationError(`duplicate field: ${key}`);
+        }
+        if (strictMode === 'warn') {
+          console.warn(`[loza] warning: custom attribute "${key}" collides with canonical field; keeping canonical value and dropping custom attribute`);
+        }
+        delete sanitized.attrs[key];
+      }
+
       // Create immutable view for schema encoding
       const view = new EventView(sanitized);
 
@@ -210,6 +236,14 @@ export class Logger {
       encoded = encodeJSON(payload);
     } catch (err) {
       ctx.markFailedValidation();
+      const handler = this.cfg.statsHandler as StatsHandler | undefined;
+      if (handler?.onError) {
+        try {
+          handler.onError(err);
+        } catch {
+          // Never let statsHandler errors mask the original validation error
+        }
+      }
       throw err;
     }
 

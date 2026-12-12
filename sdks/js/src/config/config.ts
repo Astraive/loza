@@ -42,8 +42,56 @@ function applyCollectorURL(cfg: Config, raw: string): void {
   applyDSN(cfg, parseDSN(raw));
 }
 
-/** Reject credentialed non-local plaintext HTTP before any request is made. */
+/** Three-valued strict mode for canonical field collision handling. */
+export type StrictMode = 'warn' | 'enforce' | 'off';
+
+export const VALID_STRICT_MODES: ReadonlySet<string> = new Set(['warn', 'enforce', 'off']);
+
+export const VALID_DUPLICATE_POLICIES: ReadonlySet<string> = new Set([
+  'canonical_wins',
+  'user_wins',
+  'attr_wins',
+  'attrs_win',
+  'first_wins',
+  'last_wins',
+  'keep_both',
+  'keep_both_under_attrs',
+  'drop_duplicate_attr',
+  'error_on_duplicate',
+  'error',
+]);
+
+/** Parse and normalize a strictMode value, throwing on unknown values. */
+export function parseStrictMode(raw: string): StrictMode {
+  const normalized = raw.trim().toLowerCase();
+  if (!VALID_STRICT_MODES.has(normalized)) {
+    throw new Error(`invalid Loza config: invalid strictMode "${raw}" (expected one of: warn, enforce, off)`);
+  }
+  return normalized as StrictMode;
+}
+
+/** Validate a legacy duplicatePolicy string and map it deterministically to StrictMode. */
+export function mapLegacyDuplicatePolicy(raw: string): StrictMode {
+  const normalized = raw.trim().toLowerCase();
+  if (!VALID_DUPLICATE_POLICIES.has(normalized)) {
+    throw new Error(`invalid Loza config: unknown duplicatePolicy "${raw}"`);
+  }
+  if (normalized === 'error_on_duplicate' || normalized === 'error') {
+    return 'enforce';
+  }
+  return 'warn';
+}
+
+/** Reject invalid strictMode/duplicatePolicy and credentialed non-local plaintext HTTP before any request is made. */
 export function validateConfig(cfg: Config): Config {
+  cfg.strictMode = parseStrictMode(cfg.strictMode ?? 'warn');
+  if (cfg.duplicatePolicy !== undefined && cfg.duplicatePolicy !== '') {
+    const normalizedPolicy = cfg.duplicatePolicy.trim().toLowerCase();
+    if (!VALID_DUPLICATE_POLICIES.has(normalizedPolicy)) {
+      throw new Error(`invalid Loza config: unknown duplicatePolicy "${cfg.duplicatePolicy}"`);
+    }
+    cfg.duplicatePolicy = normalizedPolicy;
+  }
   if (!cfg.collectorUrl) return cfg;
   const endpoint = new URL(cfg.collectorUrl);
   if (endpoint.username || endpoint.password) {
@@ -102,6 +150,8 @@ export interface Config {
   redactor: Redactor | null;
   schema: Schema;
   level: string;
+  strictMode: StrictMode;
+  /** @deprecated Use strictMode ('warn' | 'enforce' | 'off') instead. */
   strict: boolean;
   async: AsyncConfig;
   security: SecurityConfig;
@@ -113,6 +163,7 @@ export interface Config {
   enableCompression: boolean;
   includeHost: boolean;
   includeRuntime: boolean;
+  /** @deprecated Use strictMode ('warn' | 'enforce' | 'off') instead. */
   duplicatePolicy: string;
   logger: Logger | null;
   statsHandler?: unknown;
@@ -172,6 +223,28 @@ export function fromEnv(): Config {
     cfg.collectorUrl = process.env.LOZA_COLLECTOR_URL || process.env.COLLECTOR_URL || cfg.collectorUrl;
     cfg.apiKey = process.env.LOZA_API_KEY || process.env.API_KEY || cfg.apiKey;
     cfg.level = process.env.LOZA_LEVEL || process.env.LOG_LEVEL || cfg.level;
+
+    const envStrictMode = process.env.LOZA_STRICT_MODE?.trim();
+    const envDuplicatePolicy = process.env.LOZA_DUPLICATE_POLICY?.trim();
+    const envStrict = process.env.LOZA_STRICT?.trim();
+    if (envStrictMode) {
+      cfg.strictMode = parseStrictMode(envStrictMode);
+    } else if (envDuplicatePolicy) {
+      cfg.duplicatePolicy = envDuplicatePolicy;
+      cfg.strictMode = mapLegacyDuplicatePolicy(envDuplicatePolicy);
+      console.warn(`[loza] deprecation warning: LOZA_DUPLICATE_POLICY is deprecated; mapped "${envDuplicatePolicy}" to strictMode="${cfg.strictMode}". Use LOZA_STRICT_MODE instead.`);
+    } else if (envStrict) {
+      const lower = envStrict.toLowerCase();
+      if (lower === '1' || lower === 'true' || lower === 'yes' || lower === 'on') {
+        cfg.strict = true;
+        cfg.strictMode = 'enforce';
+      } else if (lower === '0' || lower === 'false' || lower === 'no' || lower === 'off') {
+        cfg.strict = false;
+      } else {
+        throw new Error(`invalid Loza config: invalid LOZA_STRICT "${envStrict}"`);
+      }
+      console.warn(`[loza] deprecation warning: LOZA_STRICT is deprecated; mapped to strictMode="${cfg.strictMode}". Use LOZA_STRICT_MODE instead.`);
+    }
   }
   return validateConfig(cfg);
 }
@@ -195,6 +268,7 @@ export function defaultConfig(): Config {
     redactor: null,
     schema: new DefaultSchema(),
     level: 'info',
+    strictMode: 'warn',
     strict: false,
     async: {
       enabled: false,
@@ -272,6 +346,7 @@ export interface ConfigOptions {
   redactor?: Redactor;
   schema?: Schema;
   level?: string;
+  strictMode?: StrictMode;
   strict?: boolean;
   async?: boolean;
   asyncQueueSize?: number;
@@ -307,7 +382,9 @@ export class ConfigBuilder implements Config {
   redactor: Redactor | null;
   schema: Schema;
   level: string;
+  strictMode: StrictMode;
   strict: boolean;
+  private _strictModeExplicit = false;
   async: AsyncConfig;
   security: SecurityConfig;
   batchSize: number;
@@ -342,6 +419,7 @@ export class ConfigBuilder implements Config {
     this.redactor = base.redactor;
     this.schema = base.schema;
     this.level = base.level;
+    this.strictMode = base.strictMode;
     this.strict = base.strict;
     this.async = { ...base.async };
     this.security = { ...base.security };
@@ -381,8 +459,30 @@ export class ConfigBuilder implements Config {
   withRedactor(redactor: Redactor): this { this.redactor = redactor; return this; }
   withSchema(schema: Schema): this { this.schema = schema; return this; }
   withLevel(level: string): this { this.level = level; return this; }
-  withStrict(strict: boolean): this { this.strict = strict; return this; }
-  withDuplicatePolicy(policy: string): this { this.duplicatePolicy = policy; return this; }
+  withStrictMode(mode: StrictMode): this {
+    this.strictMode = parseStrictMode(mode);
+    this._strictModeExplicit = true;
+    return this;
+  }
+  /** @deprecated Use withStrictMode('warn' | 'enforce' | 'off') instead. */
+  withStrict(strict: boolean): this {
+    this.strict = strict;
+    if (!this._strictModeExplicit && strict) {
+      this.strictMode = 'enforce';
+      console.warn('[loza] deprecation warning: withStrict(true) is deprecated; mapped to strictMode="enforce". Use withStrictMode instead.');
+    }
+    return this;
+  }
+  /** @deprecated Use withStrictMode('warn' | 'enforce' | 'off') instead. */
+  withDuplicatePolicy(policy: string): this {
+    this.duplicatePolicy = policy;
+    const mapped = mapLegacyDuplicatePolicy(policy);
+    if (!this._strictModeExplicit) {
+      this.strictMode = mapped;
+    }
+    console.warn(`[loza] deprecation warning: withDuplicatePolicy("${policy}") is deprecated; mapped to strictMode="${mapped}". Use withStrictMode instead.`);
+    return this;
+  }
   withAsync(enabled: boolean): this { this.async.enabled = enabled; return this; }
   withCollectorEndpoint(url: string): this { return this.withCollectorUrl(url); }
   withStatsHandler(statsHandler: unknown): this { this.statsHandler = statsHandler; return this; }
@@ -426,7 +526,16 @@ export function withOptions(base: Config, opts: ConfigOptions): Config {
   if (opts.redactor !== undefined) cfg.redactor = opts.redactor;
   if (opts.schema !== undefined) cfg.schema = opts.schema;
   if (opts.level !== undefined) cfg.level = opts.level;
-  if (opts.strict !== undefined) cfg.strict = opts.strict;
+  if (opts.strictMode !== undefined) {
+    cfg.strictMode = parseStrictMode(opts.strictMode);
+  }
+  if (opts.strict !== undefined) {
+    cfg.strict = opts.strict;
+    if (opts.strictMode === undefined && opts.duplicatePolicy === undefined && opts.strict) {
+      cfg.strictMode = 'enforce';
+      console.warn('[loza] deprecation warning: strict=true is deprecated; mapped to strictMode="enforce". Use strictMode instead.');
+    }
+  }
   if (opts.async !== undefined) cfg.async = { ...cfg.async, enabled: opts.async };
   if (opts.asyncQueueSize !== undefined) cfg.async = { ...cfg.async, enabled: true, queueSize: opts.asyncQueueSize };
   if (opts.overflowPolicy !== undefined) cfg.async = { ...cfg.async, overflowPolicy: opts.overflowPolicy };
@@ -434,7 +543,14 @@ export function withOptions(base: Config, opts: ConfigOptions): Config {
   if (opts.batchSize !== undefined) cfg.batchSize = opts.batchSize;
   if (opts.flushIntervalMs !== undefined) cfg.flushIntervalMs = opts.flushIntervalMs;
   if (opts.enableCompression !== undefined) cfg.enableCompression = opts.enableCompression;
-  if (opts.duplicatePolicy !== undefined) cfg.duplicatePolicy = opts.duplicatePolicy;
+  if (opts.duplicatePolicy !== undefined) {
+    cfg.duplicatePolicy = opts.duplicatePolicy;
+    const mapped = mapLegacyDuplicatePolicy(opts.duplicatePolicy);
+    if (opts.strictMode === undefined) {
+      cfg.strictMode = mapped;
+    }
+    console.warn(`[loza] deprecation warning: duplicatePolicy="${opts.duplicatePolicy}" is deprecated; mapped to strictMode="${mapped}". Use strictMode instead.`);
+  }
   if (opts.includeHost !== undefined) cfg.includeHost = opts.includeHost;
   if (opts.sink !== undefined) cfg.sink = opts.sink;
   if (opts.logger !== undefined) cfg.logger = opts.logger;
@@ -457,6 +573,7 @@ export function WithSchema(schema: Schema): ConfigOption { return cfg => withOpt
 export function WithEventSchema(schema: Schema): ConfigOption { return WithSchema(schema); }
 export function WithAsync(enabled: boolean): ConfigOption { return cfg => withOptions(cfg, { async: enabled }); }
 export function WithCollectorEndpoint(collectorUrl: string): ConfigOption { return cfg => withOptions(cfg, { collectorUrl }); }
+export function WithStrictMode(strictMode: StrictMode): ConfigOption { return cfg => withOptions(cfg, { strictMode }); }
 export function WithDuplicatePolicy(duplicatePolicy: string): ConfigOption { return cfg => withOptions(cfg, { duplicatePolicy }); }
 
 export function WithBasicAuth(username: string, password: string): ConfigOption {

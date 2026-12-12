@@ -1,5 +1,5 @@
 // Integration tests for Rust SDK with collector
-use loza::{Config, New, Params, LOZA_SPEC_VERSION};
+use loza::{Config, ContextCarrier, New, Params, LOZA_SPEC_VERSION};
 use serde_json::Value;
 
 /// Fetch the `attrs` object from an emitted event, failing loudly when it is absent.
@@ -98,25 +98,20 @@ fn test_partial_event_outcome() {
 fn test_trace_context_preservation() {
     let logger = New(Config::test("trace_test"));
 
-    let mut ctx = logger.start_event(
-        Params::new("trace_event"), // Params has trace_id/span_id fields, but they're set via inherit_from or ContextCarrier
-    );
-
-    // Set via attributes instead
-    logger.enrich(&mut ctx, "trace_id", "trace_abc123");
-    logger.enrich(&mut ctx, "span_id", "span_def456");
+    let carrier = ContextCarrier::new()
+        .with_trace_id("trace_abc123")
+        .with_span_id("span_def456");
+    let mut ctx = logger.start_event(Params::new("trace_event").inherit_from_carrier(&carrier));
     let _ = logger.finish(&mut ctx, "success");
     let payload = logger.emit(&ctx).unwrap();
 
     let event: Value = serde_json::from_str(&payload).unwrap();
-    // Should have attributes; fail if `attrs` is missing instead of skipping the check.
-    let attrs = attrs_of(&event);
     assert_eq!(
-        attrs.get("trace_id").and_then(Value::as_str),
+        event.get("trace_id").and_then(Value::as_str),
         Some("trace_abc123")
     );
     assert_eq!(
-        attrs.get("span_id").and_then(Value::as_str),
+        event.get("span_id").and_then(Value::as_str),
         Some("span_def456")
     );
 }

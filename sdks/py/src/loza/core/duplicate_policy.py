@@ -2,6 +2,18 @@ from __future__ import annotations
 
 from typing import Any
 
+StrictModeWarn = "warn"
+StrictModeEnforce = "enforce"
+StrictModeOff = "off"
+
+VALID_STRICT_MODES = frozenset(
+    {
+        StrictModeWarn,
+        StrictModeEnforce,
+        StrictModeOff,
+    }
+)
+
 CanonicalWins = "canonical_wins"
 UserWins = "user_wins"
 AttrsWin = UserWins
@@ -22,6 +34,39 @@ VALID_POLICIES = frozenset(
         ErrorOnDuplicate,
     }
 )
+
+# Extended set of legacy duplicate-policy names accepted by the deprecated adapter.
+LEGACY_DUPLICATE_POLICIES = VALID_POLICIES | frozenset(
+    {
+        "attr_wins",
+        "attrs_win",
+        "drop_duplicate_attr",
+        "keep_both_under_attrs",
+        "error",
+    }
+)
+
+
+def parse_strict_mode(mode: str) -> str:
+    """Validate and normalize a three-valued strictMode string."""
+    if not isinstance(mode, str):
+        raise ValueError(f"unknown strictMode: {mode!r}; expected one of {sorted(VALID_STRICT_MODES)}")
+    normalized = mode.strip().lower()
+    if normalized not in VALID_STRICT_MODES:
+        raise ValueError(f"unknown strictMode: {mode!r}; expected one of {sorted(VALID_STRICT_MODES)}")
+    return normalized
+
+
+def map_legacy_duplicate_policy(policy: str) -> str:
+    """Map a deprecated duplicate_policy value to its effective strictMode."""
+    if not isinstance(policy, str):
+        raise ValueError(f"unknown duplicate policy: {policy!r}; expected one of {sorted(VALID_POLICIES)}")
+    normalized = policy.strip().lower()
+    if normalized not in LEGACY_DUPLICATE_POLICIES:
+        raise ValueError(f"unknown duplicate policy: {policy!r}; expected one of {sorted(VALID_POLICIES)}")
+    if normalized in {ErrorOnDuplicate, "error"}:
+        return StrictModeEnforce
+    return StrictModeWarn
 
 
 def validate_policy(policy: str) -> None:

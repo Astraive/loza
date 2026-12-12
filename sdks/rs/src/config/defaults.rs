@@ -49,6 +49,10 @@ impl Config {
             region: String::new(),
             level: "info".to_string(),
             strict: false,
+            strict_mode: "warn".to_string(),
+            strict_mode_explicit: false,
+            strict_explicit: false,
+            duplicate_policy_explicit: false,
             async_enabled: false,
             collector_endpoint: String::new(),
             collector_name: String::new(),
@@ -84,8 +88,13 @@ fn apply_runtime_env(cfg: &mut Config) {
     if let Some(endpoint) = env_cfg.collector_endpoint {
         cfg.collector_endpoint = endpoint;
     }
+    if let Some(mode) = env_cfg.strict_mode {
+        cfg.strict_mode = mode;
+        cfg.strict_mode_explicit = true;
+    }
     if let Some(policy) = env_cfg.duplicate_policy {
         cfg.duplicate_policy = policy;
+        cfg.duplicate_policy_explicit = true;
     }
     if let Some(max_event_bytes) = env_cfg.max_event_bytes {
         cfg.max_event_bytes = max_event_bytes;

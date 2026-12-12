@@ -54,14 +54,24 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                core::duplicate_policy::DuplicatePolicy::parse(raw),
+                core::duplicate_policy::DuplicatePolicy::parse(raw).unwrap(),
                 expected
             );
         }
+        assert!(core::duplicate_policy::DuplicatePolicy::parse("other").is_err());
         assert_eq!(
-            core::duplicate_policy::DuplicatePolicy::parse("other"),
-            core::duplicate_policy::DuplicatePolicy::LastWins
+            core::duplicate_policy::StrictMode::parse("warn").unwrap(),
+            core::duplicate_policy::StrictMode::Warn
         );
+        assert_eq!(
+            core::duplicate_policy::StrictMode::parse("enforce").unwrap(),
+            core::duplicate_policy::StrictMode::Enforce
+        );
+        assert_eq!(
+            core::duplicate_policy::StrictMode::parse("off").unwrap(),
+            core::duplicate_policy::StrictMode::Off
+        );
+        assert!(core::duplicate_policy::StrictMode::parse("invalid").is_err());
         use self::core::duplicate_policy::DuplicatePolicy::*;
         assert_eq!(
             core::duplicate::resolve_duplicate(json!("old"), json!("new"), CanonicalWins).unwrap(),

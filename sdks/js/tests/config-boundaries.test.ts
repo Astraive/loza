@@ -47,7 +47,7 @@ describe('Config boundaries', () => {
       .withCollectorUrl('http://localhost:9308/events').withCollectorName('collector')
       .withApiKey(' key ').withBasicAuth('', '').withSink(sink).withSinks(sink)
       .withSampler(sampleNone()).withRedactor(redact('secret')).withSchema(new OTelSchema())
-      .withLevel('debug').withStrict(true).withDuplicatePolicy('merge').withAsync(true)
+      .withLevel('debug').withStrict(true).withDuplicatePolicy('canonical_wins').withAsync(true)
       .withCollectorEndpoint('http://localhost:9308/events').withStatsHandler({})
       .withDeploymentID('dep').withIncludeHost(false).withPanicRecovery(true)
       .withBatchSize(2).withFlushInterval(20).withEnableCompression(false).withRelease('r')
@@ -67,7 +67,7 @@ describe('Config boundaries', () => {
       WithService('svc'), WithAlias('alias'), WithVersion('1'), WithEnvironment('prod'),
       WithSink(sink), WithSampler(sampleNone()), WithRedactor(redact('token')), WithSchema(schema),
       WithEventSchema(schema), WithAsync(true), WithCollectorEndpoint('http://localhost:9308'),
-      WithDuplicatePolicy('drop'), WithBasicAuth('lz_pub_capability', ''), WithStatsHandler({}),
+      WithDuplicatePolicy('error_on_duplicate'), WithBasicAuth('lz_pub_capability', ''), WithStatsHandler({}),
       WithDeploymentID('dep'), WithIncludeHost(false), WithPanicRecovery(true), WithApiKey(' key '),
       WithRelease('release'), WithNamespace('ns'), WithOtelBridge(true), WithRetry(2),
       WithTimeout(100), WithQueueSize(4), WithLogger(noopLogger),
@@ -235,7 +235,7 @@ describe('Config boundaries', () => {
       collectorUrl: 'http://localhost:9308', collectorName: 'collector', apiKey: 'key',
       username: 'user', password: 'pass', sampler: sampleNone(), redactor: redact('secret'),
       schema: new OTelSchema(), level: 'debug', strict: true, async: true, asyncQueueSize: 4,
-      workers: 2, batchSize: 3, flushIntervalMs: 4, enableCompression: false, duplicatePolicy: 'drop',
+      workers: 2, batchSize: 3, flushIntervalMs: 4, enableCompression: false, duplicatePolicy: 'canonical_wins',
       includeHost: false,
     });
     assert.equal(cfg.service, 'svc');
