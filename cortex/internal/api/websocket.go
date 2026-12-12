@@ -26,11 +26,6 @@ func newCortexWSUpgrader(allowedOrigins []string) websocket.Upgrader {
 	}
 }
 
-// isDevelopmentLoopbackOrigin delegates to the shared middleware loopback check.
-func isDevelopmentLoopbackOrigin(origin string) bool {
-	return middleware.IsDevelopmentLoopbackOrigin(origin)
-}
-
 func (s *Server) WebSocketHandler() http.Handler {
 	upgrader := newCortexWSUpgrader(s.config.Server.AllowedOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -43,10 +38,19 @@ func (s *Server) WebSocketHandler() http.Handler {
 		// Limit maximum frame size to prevent memory exhaustion
 		conn.SetReadLimit(1 * 1024 * 1024) // 1MB max frame
 
+		var apiKey, clientIP string
+		if s.rateLimit != nil {
+			apiKey, clientIP = s.rateLimit.ClientIdentity(r)
+		}
+
 		for {
 			var req transportcontracts.WebSocketRequest
 			if err := conn.ReadJSON(&req); err != nil {
 				return
+			}
+			if s.rateLimit != nil && !s.rateLimit.Allow(apiKey, clientIP) {
+				_ = conn.WriteJSON(transportcontracts.WebSocketResponse{Type: "error", Error: "rate limit exceeded"})
+				continue
 			}
 			resp, err := s.executeWebSocketAction(r.Context(), req)
 			if err != nil {
@@ -96,8 +100,8 @@ func (s *Server) executeWebSocketAction(ctx context.Context, req transportcontra
 				query = candidate
 			}
 		}
-		// Route GraphQL-over-WebSocket through the shared query-depth
-		// validation and label over-limit traversals with its own transport.
+		// Route GraphQL-over-WebSocket through the shared AST complexity and
+		// depth validation and label over-limit traversals with its own transport.
 		return s.graphql.executeQuery(withDepthTransport(ctx, depthTransportGraphQLWebSocket), query, vars, req.OperationName), nil
 	default:
 		return nil, fmt.Errorf("unknown websocket action %q", req.Action)

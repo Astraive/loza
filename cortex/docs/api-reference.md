@@ -18,11 +18,7 @@ When `rate_limit.enabled` is true, requests are throttled per API key and per IP
 
 ## CORS
 
-Browser cross-origin requests are validated against `server.allowed_origins` plus validated local loopback development origins (`http://localhost[:port]`, `http://127.0.0.1[:port]`, `http://[::1][:port]`).
-
-- Allowed origins receive an exact `Access-Control-Allow-Origin: <origin>` header (wildcard `*` is never emitted).
-- Preflight `OPTIONS` requests are handled before authentication and rate limiting, allowing methods `GET, POST, OPTIONS` and headers `Authorization, Content-Type, X-Request-Id`.
-- Untrusted origins outside the allowlist are rejected with `403 Forbidden` and no `Access-Control-Allow-Origin` header.
+Browser cross-origin requests are validated against `server.allowed_origins` plus validated development loopback origins (`http://localhost`, `http://127.0.0.1`, `http://[::1]` with optional numeric port). Preflight `OPTIONS` requests are handled before authentication and rate limiting, returning HTTP 200 for allowed origins with `Access-Control-Allow-Origin` echoed to the matched origin (never `*`), `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type, X-Request-Id`. Untrusted cross-origin requests receive HTTP 403.
 
 ## gRPC Authentication
 
@@ -231,14 +227,14 @@ Ingest events in NDJSON format (one JSON object per line).
 
 ### GET /incidents
 
-List recent incidents directly from the incident store (requires `reader` role).
+List recent stored incidents ordered by timestamp descending. Requires the `reader` role when authentication is enabled.
 
 **Query Parameters**
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| limit | int | 20 | Maximum number of incidents to return (clamped to `1..100`) |
-| offset | int | 0 | Pagination offset (clamped to `>= 0`) |
+| limit | int | 20 | Maximum number of incidents to return (clamped to 1..100) |
+| offset | int | 0 | Pagination offset (clamped to >= 0) |
 
 **Response**
 
@@ -258,7 +254,7 @@ List recent incidents directly from the incident store (requires `reader` role).
 }
 ```
 
-When no incidents exist, `incidents` is always an empty JSON array (`[]`).
+When no incidents exist, `incidents` is returned as an empty array `[]`.
 
 ---
 
@@ -403,7 +399,7 @@ Get the incident graph showing events and their relationships.
 
 ### POST /feedback/remediation
 
-Record either a remediation execution (`models.Remediation`) or an operator remediation vote (`vote: "helpful" | "unhelpful"`).
+Record a remediation action or operator helpfulness vote on a remediation suggestion.
 
 **Request Body (Canonical Remediation)**
 
@@ -427,21 +423,11 @@ Record either a remediation execution (`models.Remediation`) or an operator reme
   "remediation_id": "inc-001-action-0",
   "incident_id": "inc-001",
   "vote": "helpful",
-  "comment": "Rollback mitigated the error spike"
+  "comment": "Rollback restored service latency"
 }
 ```
 
-| Field | Type | Required | Description |
-|---|---|---|---|
-| remediation_id | string | Yes | The remediation identifier |
-| incident_id | string | Yes | The incident identifier |
-| signature_id | string | No | The associated incident signature (canonical payload) |
-| action | string | Conditional | Required for canonical remediation payloads when `vote` is omitted |
-| vote | string | Conditional | Operator vote (`helpful` maps to outcome `200`, `unhelpful` maps to `500`) |
-| comment | string | No | Optional operator comment when submitting a `vote` |
-| timestamp | string (date-time) | No | Defaults to the current time if omitted |
-| operator | string | No | The operator who performed the remediation |
-| attributes | object | No | Additional remediation attributes |
+When `vote` is provided, `"helpful"` maps to outcome code `200` (`success`) and `"unhelpful"` maps to `500` (`failed`). Invalid payloads return HTTP 400.
 
 **Response**
 
@@ -452,15 +438,13 @@ Record either a remediation execution (`models.Remediation`) or an operator reme
 }
 ```
 
-Invalid payloads return `400 Bad Request`.
-
 ---
 
 ### POST /feedback/incident
 
-Record feedback on an incident reconstruction. Supports both canonical `RemediationFeedback` payloads and incident accuracy payloads (without requiring a stored `remediation_id`).
+Record feedback on an incident reconstruction or remediation outcome.
 
-**Request Body (Canonical Remediation Feedback)**
+**Request Body (Canonical Outcome)**
 
 ```json
 {
@@ -475,29 +459,18 @@ Record feedback on an incident reconstruction. Supports both canonical `Remediat
 }
 ```
 
-**Request Body (Incident Accuracy Feedback)**
+**Request Body (Incident Accuracy)**
 
 ```json
 {
   "incident_id": "inc-001",
   "accurate": true,
-  "actual_root_cause": "payment-service deployment v2.4.1",
-  "notes": "Confirmed root cause"
+  "actual_root_cause": "connection pool exhaustion",
+  "notes": "Root cause analysis matched the postmortem"
 }
 ```
 
-| Field | Type | Required | Description |
-|---|---|---|---|
-| feedback_id | string | No | The feedback identifier (auto-generated if omitted) |
-| remediation_id | string | No | Optional remediation identifier; omitted for incident-level accuracy feedback |
-| incident_id | string | Yes | The incident identifier |
-| outcome_code | integer | Conditional | HTTP-style outcome code from 100 to 599 (required when `accurate` is omitted) |
-| outcome_category | string | No | Derived from `outcome_code` and overwritten by the server; callers need not provide it |
-| accurate | boolean | Conditional | Incident accuracy flag (`true` maps to outcome `200`, `false` maps to `500`) |
-| actual_root_cause | string | No | Optional actual root cause recorded with accuracy feedback |
-| time_to_resolve_seconds | integer | No | Time to resolve, in seconds |
-| timestamp | string (date-time) | No | Defaults to the current time if omitted |
-| notes | string | No | Additional operator notes |
+When `accurate` is provided, `remediation_id` is not required; `true` maps to outcome code `200` (`success`) and `false` maps to `500` (`failed`). Invalid payloads return HTTP 400.
 
 **Response**
 
@@ -507,8 +480,6 @@ Record feedback on an incident reconstruction. Supports both canonical `Remediat
   "success": true
 }
 ```
-
-Invalid payloads return `400 Bad Request`.
 
 ---
 

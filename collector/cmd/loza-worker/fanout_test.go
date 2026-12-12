@@ -8,14 +8,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/astraive/loza/collector/internal/fanout"
 )
 
 func TestValidateFanoutRolesRejectsMultipleEnabledFallbacks(t *testing.T) {
-	outputs := []workerFanoutOutput{
-		{name: "fb-a", role: fanoutRoleFallback, enabled: true},
-		{name: "fb-b", role: fanoutRoleFallback, enabled: true},
+	outputs := []fanout.Output{
+		{Name: "fb-a", Role: fanout.RoleFallback, Enabled: true},
+		{Name: "fb-b", Role: fanout.RoleFallback, Enabled: true},
 	}
-	err := validateFanoutRoles(outputs)
+	err := fanout.ValidateRoles(outputs)
 	if err == nil {
 		t.Fatal("expected an error for multiple enabled fallback outputs")
 	}
@@ -25,12 +27,12 @@ func TestValidateFanoutRolesRejectsMultipleEnabledFallbacks(t *testing.T) {
 }
 
 func TestValidateFanoutRolesAllowsSingleEnabledFallback(t *testing.T) {
-	outputs := []workerFanoutOutput{
-		{name: "fb-a", role: fanoutRoleFallback, enabled: true},
-		{name: "fb-disabled", role: fanoutRoleFallback, enabled: false},
-		{name: "sec", role: fanoutRoleSecondary, enabled: true},
+	outputs := []fanout.Output{
+		{Name: "fb-a", Role: fanout.RoleFallback, Enabled: true},
+		{Name: "fb-disabled", Role: fanout.RoleFallback, Enabled: false},
+		{Name: "sec", Role: fanout.RoleSecondary, Enabled: true},
 	}
-	if err := validateFanoutRoles(outputs); err != nil {
+	if err := fanout.ValidateRoles(outputs); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -40,9 +42,9 @@ func TestValidateFanoutRolesAllowsSingleEnabledFallback(t *testing.T) {
 // leak its background flush loop/resources.
 func TestCreateFanoutSinksRejectsMultipleFallbacks(t *testing.T) {
 	cfg := workerConfig{
-		fanoutOutputs: []workerFanoutOutput{
-			{name: "fb-a", role: fanoutRoleFallback, enabled: true},
-			{name: "fb-b", role: fanoutRoleFallback, enabled: true},
+		fanoutOutputs: []fanout.Output{
+			{Name: "fb-a", Role: fanout.RoleFallback, Enabled: true},
+			{Name: "fb-b", Role: fanout.RoleFallback, Enabled: true},
 		},
 	}
 	secondary, fallback, dbs, err := createFanoutSinks(cfg)

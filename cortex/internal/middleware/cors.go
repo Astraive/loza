@@ -37,15 +37,14 @@ func IsDevelopmentLoopbackOrigin(origin string) bool {
 	return true
 }
 
-// IsAllowedOrigin reports whether origin is explicitly permitted by
-// allowedOrigins or is a validated loopback development origin. Wildcard "*"
-// entries are ignored so credentials and bearer tokens are never exposed to
-// arbitrary origins.
+// IsAllowedOrigin reports whether origin is explicitly listed in allowedOrigins
+// (ignoring wildcard "*") or is a validated development loopback origin.
 func IsAllowedOrigin(origin string, allowedOrigins []string) bool {
 	if origin == "" {
 		return false
 	}
 	for _, allowed := range allowedOrigins {
+		allowed = strings.TrimSpace(allowed)
 		if allowed == "" || allowed == "*" {
 			continue
 		}
@@ -65,23 +64,23 @@ func isAllowedCORSRequestMethod(method string) bool {
 	}
 }
 
-// CORS enforces origin allowlisting and handles browser preflight requests.
-// Requests without an Origin header (non-browser or same-origin callers) pass
-// through unchanged. Untrusted cross-origin requests are rejected with 403
-// Forbidden and no Access-Control-Allow-Origin header.
+// CORS returns HTTP middleware enforcing an explicit origin allowlist plus
+// validated development loopback origins. Untrusted cross-origin requests are
+// rejected with 403 Forbidden and wildcard origins are never echoed.
 func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 	origins := make([]string, len(allowedOrigins))
 	copy(origins, allowedOrigins)
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Add("Vary", "Origin")
+
 			origin := r.Header.Get("Origin")
 			if origin == "" {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			w.Header().Add("Vary", "Origin")
 			if !IsAllowedOrigin(origin, origins) {
 				http.Error(w, "origin not allowed", http.StatusForbidden)
 				return

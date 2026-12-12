@@ -67,7 +67,7 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 	if feedback.FeedbackID == "" {
 		feedback.FeedbackID = uuid.NewString()
 	}
-
+	feedback.OutcomeCategory = models.OutcomeCategory(feedback.OutcomeCode)
 	if feedback.Timestamp.IsZero() {
 		feedback.Timestamp = time.Now()
 	}
@@ -76,11 +76,8 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 	if feedback.RemediationID != "" {
 		var err error
 		remediation, err = l.remediationStore.Get(ctx, feedback.RemediationID)
-		if err != nil {
-			if !isSignatureNotFound(err) {
-				return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
-			}
-			remediation = nil // feedback is persisted; skip signature update for an unrecorded remediation
+		if err != nil && !isNotFound(err) {
+			return fmt.Errorf("failed to get remediation %q: %w", feedback.RemediationID, err)
 		}
 	}
 
@@ -95,7 +92,7 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 		var err error
 		sig, err = l.signatureStore.Get(ctx, remediation.SignatureID)
 		if err != nil {
-			if !isSignatureNotFound(err) {
+			if !isNotFound(err) {
 				return fmt.Errorf("get signature %q: %w", remediation.SignatureID, err)
 			}
 			sig = nil // feedback is persisted; skip a genuinely missing signature
@@ -106,7 +103,7 @@ func (l *Learner) RecordFeedback(ctx context.Context, feedback *models.Remediati
 		return fmt.Errorf("failed to save feedback: %w", err)
 	}
 
-	if remediation == nil {
+	if feedback.RemediationID == "" || remediation == nil {
 		return nil
 	}
 
@@ -264,13 +261,17 @@ func (l *Learner) ReinforcePattern(ctx context.Context, signatureID string, reme
 	return l.signatureStore.Save(ctx, sig)
 }
 
-// isSignatureNotFound reports whether err represents a genuinely missing
-// signature. The concrete stores return sql.ErrNoRows for a missing row while
-// other implementations use the storage.ErrNotFound sentinel; wrapped forms of
+// isNotFound reports whether err represents a genuinely missing record.
+// The concrete stores return sql.ErrNoRows for a missing row while other
+// implementations use the storage.ErrNotFound sentinel; wrapped forms of
 // either are also treated as not found so transient failures are never
-// mistaken for an absent signature.
-func isSignatureNotFound(err error) bool {
+// mistaken for an absent record.
+func isNotFound(err error) bool {
 	return errors.Is(err, storage.ErrNotFound) || errors.Is(err, sql.ErrNoRows)
+}
+
+func isSignatureNotFound(err error) bool {
+	return isNotFound(err)
 }
 
 func average(v []float64) float64 {

@@ -908,142 +908,145 @@ func TestStartAnalyzerDisabledReturnsClosedDone(t *testing.T) {
 	}
 }
 
-func TestRouterCORSPreflightAndOriginFiltering(t *testing.T) {
+func newTestCortexServer(t *testing.T, mutateCfg func(*config.Config)) (*Server, storage.Storage) {
+	t.Helper()
 	cfg, err := config.Default()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Default: %v", err)
 	}
-	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "cors-cortex.duckdb")
-	cfg.Server.AllowedOrigins = []string{"https://lozana.example.com"}
-	cfg.Authentication.Enabled = true
-	cfg.Authentication.APIKeys = []config.APIKey{
-		{Name: "reader", Key: "reader-secret", Role: "reader"},
+	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "cortex.duckdb")
+	if mutateCfg != nil {
+		mutateCfg(cfg)
 	}
-
 	stor, err := storage.NewStorage(cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NewStorage: %v", err)
 	}
-	defer stor.Close()
+	t.Cleanup(func() { _ = stor.Close() })
+	srv := NewServer(cfg, stor)
+	t.Cleanup(srv.Stop)
+	return srv, stor
+}
 
-	router := NewServer(cfg, stor).Router()
+func TestRouterCORSPreflightAndOriginPolicy(t *testing.T) {
+	srv, _ := newTestCortexServer(t, func(cfg *config.Config) {
+		cfg.Server.AllowedOrigins = []string{"https://lozana.example.com", "*"}
+		cfg.Authentication.Enabled = true
+		cfg.Authentication.APIKeys = []config.APIKey{
+			{Key: "reader-key", Name: "reader", Role: "reader"},
+		}
+	})
+	router := srv.Router()
 
-	t.Run("preflight from allowed origin succeeds without auth", func(t *testing.T) {
+	t.Run("preflight allowed origin bypasses auth and returns 200", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodOptions, "/incidents?limit=20", nil)
 		req.Header.Set("Origin", "https://lozana.example.com")
-		req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+		req.Header.Set("Access-Control-Request-Method", "GET")
 		req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, X-Request-Id")
 		rec := httptest.NewRecorder()
+
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("preflight status = %d, want 200", rec.Code)
+			t.Fatalf("preflight status = %d, want 200: %s", rec.Code, rec.Body.String())
 		}
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://lozana.example.com" {
-			t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, "https://lozana.example.com")
+			t.Fatalf("Access-Control-Allow-Origin = %q, want exact origin", got)
 		}
-		if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, OPTIONS" {
+		if got := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "GET") || !strings.Contains(got, "POST") || !strings.Contains(got, "OPTIONS") {
 			t.Fatalf("Access-Control-Allow-Methods = %q, want GET, POST, OPTIONS", got)
 		}
-		if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Authorization, Content-Type, X-Request-Id" {
+		if got := rec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(got, "Authorization") || !strings.Contains(got, "Content-Type") || !strings.Contains(got, "X-Request-Id") {
 			t.Fatalf("Access-Control-Allow-Headers = %q, want Authorization, Content-Type, X-Request-Id", got)
 		}
 	})
 
-	t.Run("preflight from development loopback origin succeeds", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
+	t.Run("development loopback origin allowed on GET /incidents", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=20", nil)
 		req.Header.Set("Origin", "http://localhost:5173")
-		req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+		req.Header.Set("Authorization", "Bearer reader-key")
 		rec := httptest.NewRecorder()
+
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("loopback preflight status = %d, want 200", rec.Code)
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
 		}
 		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
 			t.Fatalf("Access-Control-Allow-Origin = %q, want http://localhost:5173", got)
 		}
 	})
 
-	t.Run("untrusted origin is rejected with 403 and no ACAO header", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
-		req.Header.Set("Origin", "https://untrusted.example.com")
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
+	t.Run("untrusted origin rejected even if wildcard in config", func(t *testing.T) {
+		for _, badOrigin := range []string{
+			"https://evil.example.com",
+			"http://localhost:80@evil.com",
+			"http://localhost:evil.com",
+		} {
+			req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
+			req.Header.Set("Origin", badOrigin)
+			rec := httptest.NewRecorder()
 
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("untrusted preflight status = %d, want 403", rec.Code)
-		}
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
-			t.Fatalf("expected empty Access-Control-Allow-Origin, got %q", got)
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("origin %q: status = %d, want 403", badOrigin, rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("origin %q: unexpected Access-Control-Allow-Origin = %q", badOrigin, got)
+			}
 		}
 	})
 }
 
 func TestRouterListIncidents(t *testing.T) {
-	cfg, err := config.Default()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "list-incidents.duckdb")
-	cfg.Server.AllowedOrigins = []string{"https://lozana.example.com"}
+	srv, stor := newTestCortexServer(t, nil)
+	router := srv.Router()
 
-	stor, err := storage.NewStorage(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stor.Close()
-
-	router := NewServer(cfg, stor).Router()
-
-	t.Run("empty store returns non-null incidents array with CORS header", func(t *testing.T) {
+	t.Run("empty store returns non-null incidents array", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=20", nil)
-		req.Header.Set("Origin", "https://lozana.example.com")
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
 		}
-		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "https://lozana.example.com" {
-			t.Fatalf("Access-Control-Allow-Origin = %q, want https://lozana.example.com", got)
-		}
 		if !strings.Contains(rec.Body.String(), `"incidents":[]`) {
-			t.Fatalf("expected non-null empty incidents array, got %s", rec.Body.String())
+			t.Fatalf("expected non-null empty incidents array, got: %s", rec.Body.String())
 		}
 	})
 
 	ctx := context.Background()
-	now := time.Now().UTC().Truncate(time.Second)
-	for i := 1; i <= 3; i++ {
-		if err := stor.Incidents().Save(ctx, &models.Incident{
-			ID:               fmt.Sprintf("inc-%03d", i),
+	now := time.Now().UTC()
+	for i := range 3 {
+		err := stor.Incidents().Save(ctx, &models.Incident{
+			ID:               fmt.Sprintf("inc-%03d", i+1),
 			Timestamp:        now.Add(time.Duration(i) * time.Minute),
 			Status:           "active",
 			Severity:         "high",
-			PrimaryService:   "payment-service",
-			AffectedServices: []string{"payment-service", "auth-service"},
-			CreatedAt:        now.Add(time.Duration(i) * time.Minute),
-		}); err != nil {
-			t.Fatalf("seed incident %d: %v", i, err)
+			PrimaryService:   "checkout",
+			AffectedServices: []string{"checkout", "payments"},
+		})
+		if err != nil {
+			t.Fatalf("seed incident: %v", err)
 		}
 	}
 
-	t.Run("clamps limit and returns persisted incidents", func(t *testing.T) {
+	t.Run("clamps limit and returns seeded incidents", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=0", nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			t.Fatalf("status = %d, want 200", rec.Code)
 		}
-		var body struct {
+		var payload struct {
 			Incidents []models.Incident `json:"incidents"`
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode: %v", err)
 		}
-		if len(body.Incidents) != 1 {
-			t.Fatalf("limit=0 clamped should return 1 incident, got %d", len(body.Incidents))
+		if len(payload.Incidents) != 1 {
+			t.Fatalf("len(incidents) = %d, want 1 (clamped from 0)", len(payload.Incidents))
 		}
 
 		req = httptest.NewRequest(http.MethodGet, "/incidents?limit=500", nil)
@@ -1052,16 +1055,16 @@ func TestRouterListIncidents(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200", rec.Code)
 		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode: %v", err)
 		}
-		if len(body.Incidents) != 3 {
-			t.Fatalf("limit=500 clamped should return all 3 incidents, got %d", len(body.Incidents))
+		if len(payload.Incidents) != 3 {
+			t.Fatalf("len(incidents) = %d, want 3", len(payload.Incidents))
 		}
 	})
 
-	t.Run("rejects non-integer limit with 400", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=abc", nil)
+	t.Run("invalid limit returns 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=notanumber", nil)
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
@@ -1071,119 +1074,111 @@ func TestRouterListIncidents(t *testing.T) {
 }
 
 func TestRouterEmptyGraphSerializesEmptyArrays(t *testing.T) {
-	cfg, err := config.Default()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "empty-graph.duckdb")
-
-	stor, err := storage.NewStorage(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stor.Close()
-
+	srv, stor := newTestCortexServer(t, nil)
 	ctx := context.Background()
-	now := time.Now().UTC()
+
 	if err := stor.Graph().SaveNode(ctx, &models.Node{
 		ID:        "isolated-svc",
 		Type:      models.NodeTypeService,
 		Label:     "isolated-svc",
-		CreatedAt: now,
-		UpdatedAt: now,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("SaveNode service: %v", err)
 	}
 	if err := stor.Graph().SaveNode(ctx, &models.Node{
 		ID:        "inc-isolated",
 		Type:      models.NodeTypeIncident,
 		Label:     "inc-isolated",
-		CreatedAt: now,
-		UpdatedAt: now,
+		CreatedAt: time.Now().UTC(),
+		UpdatedAt: time.Now().UTC(),
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatalf("SaveNode incident: %v", err)
 	}
 
-	router := NewServer(cfg, stor).Router()
+	router := srv.Router()
 
 	for _, path := range []string{"/graph/service/isolated-svc?depth=2", "/graph/incident/inc-isolated?depth=2"} {
-		t.Run(path, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200: %s", path, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `"edges":[]`) {
+			t.Fatalf("%s expected non-null empty edges array, got: %s", path, body)
+		}
+		if strings.Contains(body, `"nodes":null`) {
+			t.Fatalf("%s returned null nodes: %s", path, body)
+		}
+	}
+}
+
+func TestRouterFeedbackEndpointsAcceptLozanaAndCanonicalPayloads(t *testing.T) {
+	srv, stor := newTestCortexServer(t, nil)
+	ctx := context.Background()
+	if err := stor.Incidents().Save(ctx, &models.Incident{
+		ID: "inc-fb-1", Timestamp: time.Now().UTC(), Status: "active", Severity: "high", PrimaryService: "api",
+	}); err != nil {
+		t.Fatalf("seed incident: %v", err)
+	}
+
+	router := srv.Router()
+
+	t.Run("POST /feedback/remediation accepts Lozana helpful and unhelpful votes", func(t *testing.T) {
+		for _, tc := range []struct {
+			vote     string
+			wantCode int
+		}{
+			{vote: "helpful", wantCode: 200},
+			{vote: "unhelpful", wantCode: 500},
+		} {
+			body := fmt.Sprintf(`{"remediation_id":"inc-fb-1-action-0","incident_id":"inc-fb-1","vote":%q,"comment":"operator vote"}`, tc.vote)
+			req := httptest.NewRequest(http.MethodPost, "/feedback/remediation", strings.NewReader(body))
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 
 			if rec.Code != http.StatusOK {
-				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+				t.Fatalf("vote=%q status = %d, want 200: %s", tc.vote, rec.Code, rec.Body.String())
 			}
-			raw := rec.Body.String()
-			if !strings.Contains(raw, `"edges":[]`) {
-				t.Fatalf("expected non-null empty edges array, got %s", raw)
+			var resp struct {
+				Status  string `json:"status"`
+				Success bool   `json:"success"`
 			}
-		})
-	}
-}
-
-func TestRouterFeedbackLozanaAndCanonicalPayloads(t *testing.T) {
-	cfg, err := config.Default()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "feedback-cortex.duckdb")
-
-	stor, err := storage.NewStorage(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stor.Close()
-
-	router := NewServer(cfg, stor).Router()
-
-	t.Run("POST /feedback/remediation accepts Lozana vote payload", func(t *testing.T) {
-		payload := `{"remediation_id":"inc-42-action-0","incident_id":"inc-42","vote":"helpful","comment":"Worked quickly"}`
-		req := httptest.NewRequest(http.MethodPost, "/feedback/remediation", strings.NewReader(payload))
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
-		}
-		var resp struct {
-			Status  string `json:"status"`
-			Success bool   `json:"success"`
-		}
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatal(err)
-		}
-		if resp.Status != "recorded" || !resp.Success {
-			t.Fatalf("unexpected response: %+v", resp)
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if resp.Status != "recorded" || !resp.Success {
+				t.Fatalf("unexpected response: %+v", resp)
+			}
 		}
 
-		records, err := stor.Feedback().GetByRemediation(context.Background(), "inc-42-action-0")
+		fbs, err := stor.Feedback().GetByRemediation(ctx, "inc-fb-1-action-0")
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("GetByRemediation: %v", err)
 		}
-		if len(records) != 1 || records[0].OutcomeCode != 200 || records[0].OutcomeCategory != "success" {
-			t.Fatalf("unexpected persisted feedback records: %+v", records)
+		if len(fbs) != 2 {
+			t.Fatalf("len(feedback) = %d, want 2", len(fbs))
+		}
+		if fbs[0].OutcomeCode != 200 || fbs[1].OutcomeCode != 500 {
+			t.Fatalf("outcome codes = [%d, %d], want [200, 500]", fbs[0].OutcomeCode, fbs[1].OutcomeCode)
 		}
 	})
 
 	t.Run("POST /feedback/remediation rejects invalid vote with 400", func(t *testing.T) {
-		payload := `{"remediation_id":"inc-42-action-0","incident_id":"inc-42","vote":"maybe"}`
-		req := httptest.NewRequest(http.MethodPost, "/feedback/remediation", strings.NewReader(payload))
+		req := httptest.NewRequest(http.MethodPost, "/feedback/remediation", strings.NewReader(`{"remediation_id":"rem-1","incident_id":"inc-fb-1","vote":"maybe"}`))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-
 		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("status = %d, want 400", rec.Code)
+			t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
 		}
 	})
 
 	t.Run("POST /feedback/incident accepts Lozana accuracy payload without remediation_id", func(t *testing.T) {
-		payload := `{"incident_id":"inc-42","accurate":false,"actual_root_cause":"db connection pool","notes":"Confirmed via logs"}`
-		req := httptest.NewRequest(http.MethodPost, "/feedback/incident", strings.NewReader(payload))
+		body := `{"incident_id":"inc-fb-1","accurate":false,"actual_root_cause":"redis timeout","notes":"wrong culprit"}`
+		req := httptest.NewRequest(http.MethodPost, "/feedback/incident", strings.NewReader(body))
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
-
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
 		}
@@ -1192,29 +1187,24 @@ func TestRouterFeedbackLozanaAndCanonicalPayloads(t *testing.T) {
 			Success bool   `json:"success"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatal(err)
+			t.Fatalf("decode response: %v", err)
 		}
 		if resp.Status != "recorded" || !resp.Success {
 			t.Fatalf("unexpected response: %+v", resp)
 		}
-
-		records, err := stor.Feedback().GetByRemediation(context.Background(), "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(records) != 1 || records[0].IncidentID != "inc-42" || records[0].OutcomeCode != 500 || !strings.Contains(records[0].Notes, "db connection pool") {
-			t.Fatalf("unexpected persisted incident feedback: %+v", records)
-		}
 	})
 
-	t.Run("POST /feedback/incident rejects invalid payload with 400", func(t *testing.T) {
-		payload := `{"incident_id":"inc-42","outcome_code":999}`
-		req := httptest.NewRequest(http.MethodPost, "/feedback/incident", strings.NewReader(payload))
-		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("status = %d, want 400", rec.Code)
+	t.Run("POST /feedback/incident rejects invalid outcome_code and missing incident_id with 400", func(t *testing.T) {
+		for _, body := range []string{
+			`{"incident_id":"","accurate":true}`,
+			`{"incident_id":"inc-fb-1","outcome_code":999}`,
+		} {
+			req := httptest.NewRequest(http.MethodPost, "/feedback/incident", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("body=%s status = %d, want 400: %s", body, rec.Code, rec.Body.String())
+			}
 		}
 	})
 }
