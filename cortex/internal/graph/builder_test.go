@@ -3,6 +3,8 @@ package graph
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,20 +14,31 @@ import (
 )
 
 type fakeGraphStore struct {
-	nodes         map[string]*models.Node
-	edges         map[string][]*models.Edge
-	savedNodes    []*models.Node
-	savedEdges    []*models.Edge
-	nodeErr       error
-	edgeErr       error
-	saveErr       error
-	getEdgesCalls int
-	edgeSaved     chan struct{}
-	nodeStarted   chan struct{}
-	releaseNode   chan struct{}
+	mu              sync.Mutex
+	nodes           map[string]*models.Node
+	edges           map[string][]*models.Edge
+	savedNodes      []*models.Node
+	savedEdges      []*models.Edge
+	nodeErr         error
+	edgeErr         error
+	saveErr         error
+	bidirectional   bool
+	getEdgesCalls   int
+	getEdgesByNode  map[string]int
+	edgeSaved       chan struct{}
+	nodeStarted     chan struct{}
+	releaseNode     chan struct{}
+	getEdgesStarted chan struct{}
+	releaseGetEdges chan struct{}
+	ioDelay         time.Duration
 }
 
 func (f *fakeGraphStore) SaveNode(_ context.Context, node *models.Node) error {
+	if f.ioDelay > 0 {
+		time.Sleep(f.ioDelay)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.saveErr != nil {
 		return f.saveErr
 	}
@@ -35,13 +48,28 @@ func (f *fakeGraphStore) SaveNode(_ context.Context, node *models.Node) error {
 }
 
 func (f *fakeGraphStore) GetNode(_ context.Context, id string) (*models.Node, error) {
-	if f.nodeErr != nil {
-		return nil, f.nodeErr
+	if f.ioDelay > 0 {
+		time.Sleep(f.ioDelay)
 	}
-	if f.nodeStarted != nil {
-		close(f.nodeStarted)
-		<-f.releaseNode
+	f.mu.Lock()
+	nodeErr := f.nodeErr
+	started := f.nodeStarted
+	release := f.releaseNode
+	if started != nil {
+		f.nodeStarted = nil
 	}
+	f.mu.Unlock()
+
+	if nodeErr != nil {
+		return nil, nodeErr
+	}
+	if started != nil {
+		close(started)
+		<-release
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if node, ok := f.nodes[id]; ok {
 		return node, nil
 	}
@@ -49,6 +77,8 @@ func (f *fakeGraphStore) GetNode(_ context.Context, id string) (*models.Node, er
 }
 
 func (f *fakeGraphStore) ListNodes(_ context.Context, nodeType string, limit int) ([]*models.Node, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	var out []*models.Node
 	for _, node := range f.nodes {
 		if nodeType == "" || string(node.Type) == nodeType {
@@ -62,32 +92,67 @@ func (f *fakeGraphStore) ListNodes(_ context.Context, nodeType string, limit int
 }
 
 func (f *fakeGraphStore) SaveEdge(_ context.Context, edge *models.Edge) error {
+	if f.ioDelay > 0 {
+		time.Sleep(f.ioDelay)
+	}
+	f.mu.Lock()
 	if f.saveErr != nil {
-		return f.saveErr
+		err := f.saveErr
+		f.mu.Unlock()
+		return err
 	}
 	f.savedEdges = append(f.savedEdges, edge)
 	f.edges[edge.FromNodeID] = append(f.edges[edge.FromNodeID], edge)
-	if f.edgeSaved != nil {
+	if f.bidirectional && edge.ToNodeID != edge.FromNodeID {
+		f.edges[edge.ToNodeID] = append(f.edges[edge.ToNodeID], edge)
+	}
+	edgeSaved := f.edgeSaved
+	f.mu.Unlock()
+
+	if edgeSaved != nil {
 		select {
-		case f.edgeSaved <- struct{}{}:
+		case edgeSaved <- struct{}{}:
 		default:
 		}
 	}
 	return nil
 }
+
 func (f *fakeGraphStore) GetEdges(_ context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
+	if f.ioDelay > 0 {
+		time.Sleep(f.ioDelay)
+	}
+	f.mu.Lock()
 	f.getEdgesCalls++
-	if f.edgeErr != nil {
-		return nil, f.edgeErr
+	if f.getEdgesByNode != nil {
+		f.getEdgesByNode[nodeID]++
+	}
+	edgeErr := f.edgeErr
+	started := f.getEdgesStarted
+	release := f.releaseGetEdges
+	if started != nil {
+		f.getEdgesStarted = nil
 	}
 	var out []*models.Edge
-	for _, edge := range f.edges[nodeID] {
-		if edgeType == "" || string(edge.Type) == edgeType {
-			out = append(out, edge)
+	if edgeErr == nil {
+		for _, edge := range f.edges[nodeID] {
+			if edgeType == "" || string(edge.Type) == edgeType {
+				out = append(out, edge)
+			}
 		}
+	}
+	f.mu.Unlock()
+
+	if edgeErr != nil {
+		return nil, edgeErr
+	}
+	if started != nil {
+		close(started)
+		<-release
 	}
 	return out, nil
 }
+
 func (f *fakeGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
 	return nil, nil
 }
@@ -348,51 +413,91 @@ func TestAnalyzerWritesRefreshExistingBuilder(t *testing.T) {
 	}
 }
 
-// Regression test: both write paths invalidate the adjacency cache, and a
-// failed write leaves a previously populated cache untouched.
+// Regression test: SaveEdge invalidates both endpoints without wiping
+// unaffected cached nodes, SaveNode bumps Version without wiping cached
+// adjacency, and failed writes leave Version and AdjacencyCache untouched.
 func TestGraphWritesInvalidateAdjacencyCache(t *testing.T) {
 	ctx := context.Background()
 	store := &fakeGraphStore{
-		nodes: map[string]*models.Node{},
-		edges: map[string][]*models.Edge{},
+		nodes:         map[string]*models.Node{},
+		edges:         map[string][]*models.Edge{},
+		bidirectional: true,
 	}
 	store.nodes["n1"] = &models.Node{ID: "n1", Type: models.NodeTypeService, Label: "n1"}
+	store.nodes["n2"] = &models.Node{ID: "n2", Type: models.NodeTypeService, Label: "n2"}
+	store.nodes["other"] = &models.Node{ID: "other", Type: models.NodeTypeService, Label: "other"}
 	store.edges["n1"] = []*models.Edge{{ID: "e1", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1}}
+	store.edges["n2"] = []*models.Edge{{ID: "e1", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1}}
 	builder := NewBuilder(store)
 
-	populate := func(expected int) {
+	populate := func(nodeID string, expected int) {
 		t.Helper()
-		if _, err := builder.TraverseGraph(ctx, "n1", models.TraversalOptions{MaxDepth: 1}); err != nil {
-			t.Fatalf("traverse: %v", err)
+		if _, err := builder.TraverseGraph(ctx, nodeID, models.TraversalOptions{MaxDepth: 1}); err != nil {
+			t.Fatalf("traverse %s: %v", nodeID, err)
 		}
-		if got, ok := builder.adjCache.GetEdges("n1"); !ok || len(got) != expected {
-			t.Fatalf("expected populated adjacency cache with %d edges, ok=%v got %d", expected, ok, len(got))
+		if got, ok := builder.adjCache.GetEdges(nodeID); !ok || len(got) != expected {
+			t.Fatalf("expected populated adjacency cache for %s with %d edges, ok=%v got %d", nodeID, expected, ok, len(got))
 		}
 	}
 
-	populate(1)
-	if err := builder.AddNode(ctx, &models.Node{ID: "n2", Type: models.NodeTypeService, Label: "n2"}); err != nil {
+	populate("n1", 1)
+	populate("n2", 1)
+	populate("other", 0)
+
+	revBefore := builder.versionedStore.Version()
+	if err := builder.AddNode(ctx, &models.Node{ID: "n3", Type: models.NodeTypeService, Label: "n3"}); err != nil {
 		t.Fatalf("add node: %v", err)
 	}
-	if got, ok := builder.adjCache.GetEdges("n1"); ok || got != nil {
-		t.Fatalf("expected AddNode to invalidate adjacency cache, ok=%v got %d edges", ok, len(got))
+	if builder.versionedStore.Version() != revBefore+1 {
+		t.Fatalf("expected AddNode to advance revision from %d to %d, got %d", revBefore, revBefore+1, builder.versionedStore.Version())
+	}
+	if got, ok := builder.adjCache.GetEdges("n1"); !ok || len(got) != 1 {
+		t.Fatalf("expected AddNode to preserve cached adjacency for n1, ok=%v got %d edges", ok, len(got))
 	}
 
-	populate(1)
+	revBefore = builder.versionedStore.Version()
 	if err := builder.AddEdge(ctx, &models.Edge{ID: "e2", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1}); err != nil {
 		t.Fatalf("add edge: %v", err)
 	}
+	if builder.versionedStore.Version() != revBefore+1 {
+		t.Fatalf("expected AddEdge to advance revision from %d to %d, got %d", revBefore, revBefore+1, builder.versionedStore.Version())
+	}
 	if got, ok := builder.adjCache.GetEdges("n1"); ok || got != nil {
-		t.Fatalf("expected AddEdge to invalidate adjacency cache, ok=%v got %d edges", ok, len(got))
+		t.Fatalf("expected AddEdge to invalidate FromNodeID n1, ok=%v got %d edges", ok, len(got))
+	}
+	if got, ok := builder.adjCache.GetEdges("n2"); ok || got != nil {
+		t.Fatalf("expected AddEdge to invalidate ToNodeID n2, ok=%v got %d edges", ok, len(got))
+	}
+	if _, ok := builder.adjCache.GetEdges("other"); !ok {
+		t.Fatal("expected AddEdge to preserve unaffected cached node 'other'")
 	}
 
-	populate(2)
+	populate("n1", 2)
+	populate("n2", 2)
+	revBefore = builder.versionedStore.Version()
 	store.saveErr = errors.New("graph store write failed")
-	if err := builder.AddNode(ctx, &models.Node{ID: "n3", Type: models.NodeTypeService, Label: "n3"}); err == nil {
+
+	if err := builder.AddNode(ctx, &models.Node{ID: "n4", Type: models.NodeTypeService, Label: "n4"}); err == nil {
 		t.Fatal("expected AddNode to propagate the storage error")
+	}
+	if builder.versionedStore.Version() != revBefore {
+		t.Fatalf("expected failed AddNode to leave Version unchanged at %d, got %d", revBefore, builder.versionedStore.Version())
 	}
 	if got, ok := builder.adjCache.GetEdges("n1"); !ok || len(got) != 2 {
 		t.Fatalf("expected failed AddNode to preserve adjacency cache, ok=%v got %d edges", ok, len(got))
+	}
+
+	if err := builder.AddEdge(ctx, &models.Edge{ID: "e3", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1}); err == nil {
+		t.Fatal("expected AddEdge to propagate the storage error")
+	}
+	if builder.versionedStore.Version() != revBefore {
+		t.Fatalf("expected failed AddEdge to leave Version unchanged at %d, got %d", revBefore, builder.versionedStore.Version())
+	}
+	if got, ok := builder.adjCache.GetEdges("n1"); !ok || len(got) != 2 {
+		t.Fatalf("expected failed AddEdge to preserve adjacency cache for n1, ok=%v got %d edges", ok, len(got))
+	}
+	if got, ok := builder.adjCache.GetEdges("n2"); !ok || len(got) != 2 {
+		t.Fatalf("expected failed AddEdge to preserve adjacency cache for n2, ok=%v got %d edges", ok, len(got))
 	}
 }
 
@@ -456,15 +561,27 @@ func TestTraverseGraphCachesEmptyEdgeResults(t *testing.T) {
 	}
 }
 
+// TestTraverseSerializesCachedAdjacencyWithSharedWrites verifies that shared
+// store writes do not block behind an in-flight traversal's storage I/O and
+// that targeted invalidation refreshes affected nodes while keeping unrelated
+// cached nodes warm.
 func TestTraverseSerializesCachedAdjacencyWithSharedWrites(t *testing.T) {
+	nodeStarted := make(chan struct{})
+	releaseNode := make(chan struct{})
 	store := &fakeGraphStore{
-		nodes:       map[string]*models.Node{"n1": {ID: "n1", Type: models.NodeTypeService}},
-		edges:       map[string][]*models.Edge{},
-		nodeStarted: make(chan struct{}),
-		releaseNode: make(chan struct{}),
+		nodes: map[string]*models.Node{
+			"n1":    {ID: "n1", Type: models.NodeTypeService},
+			"other": {ID: "other", Type: models.NodeTypeService},
+		},
+		edges:          map[string][]*models.Edge{},
+		getEdgesByNode: map[string]int{},
+		nodeStarted:    nodeStarted,
+		releaseNode:    releaseNode,
 	}
 	builder := NewBuilder(store)
 	builder.adjCache.SetEdges("n1", nil)
+	builder.adjCache.SetEdges("other", nil)
+
 	type traversalResult struct {
 		view *models.GraphView
 		err  error
@@ -474,28 +591,40 @@ func TestTraverseSerializesCachedAdjacencyWithSharedWrites(t *testing.T) {
 		view, err := builder.TraverseGraph(context.Background(), "n1", models.TraversalOptions{MaxDepth: 1})
 		done <- traversalResult{view: view, err: err}
 	}()
-	<-store.nodeStarted
-	store.nodeStarted = nil
-	writeLockAvailable := builder.versionedStore.mu.TryLock()
-	if writeLockAvailable {
-		builder.versionedStore.mu.Unlock()
+
+	<-nodeStarted
+
+	// SaveEdge must complete without waiting for the paused traversal's GetNode I/O.
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- builder.versionedStore.SaveEdge(context.Background(), &models.Edge{
+			ID: "e1", FromNodeID: "n1", ToNodeID: "n1", Type: models.EdgeTypeDependsOn, Weight: 1,
+		})
+	}()
+
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			close(releaseNode)
+			t.Fatalf("concurrent SaveEdge failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		close(releaseNode)
+		t.Fatal("SaveEdge stalled while traversal was blocked in GetNode I/O")
 	}
-	close(store.releaseNode)
+
+	close(releaseNode)
 	result := <-done
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
-	if writeLockAvailable {
-		t.Fatal("mutation lock was available while cached adjacency was being traversed")
+
+	// After SaveEdge completed, both the paused traversal (which reads edges
+	// after GetNode resumes) and a subsequent traversal must observe e1.
+	if len(result.view.Edges) != 1 || result.view.Edges[0].ID != "e1" {
+		t.Fatalf("expected traversal to observe fresh edge e1 after concurrent write, got %#v", result.view.Edges)
 	}
-	if len(result.view.Edges) != 0 {
-		t.Fatalf("expected cached empty adjacency, got %#v", result.view.Edges)
-	}
-	if err := builder.versionedStore.SaveEdge(context.Background(), &models.Edge{
-		ID: "e1", FromNodeID: "n1", ToNodeID: "n1", Type: models.EdgeTypeDependsOn, Weight: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
+
 	view, err := builder.TraverseGraph(context.Background(), "n1", models.TraversalOptions{MaxDepth: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -503,7 +632,314 @@ func TestTraverseSerializesCachedAdjacencyWithSharedWrites(t *testing.T) {
 	if len(view.Edges) != 1 || view.Edges[0].ID != "e1" {
 		t.Fatalf("subsequent traversal did not observe shared-store mutation: %#v", view.Edges)
 	}
-	if store.getEdgesCalls != 1 {
-		t.Fatalf("expected mutation to refresh cached adjacency once, got %d calls", store.getEdgesCalls)
+
+	// Unaffected cached node 'other' must remain cached with zero GetEdges calls.
+	otherView, err := builder.TraverseGraph(context.Background(), "other", models.TraversalOptions{MaxDepth: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(otherView.Nodes) != 1 {
+		t.Fatalf("expected 1 node for 'other', got %d", len(otherView.Nodes))
+	}
+	store.mu.Lock()
+	n1Calls := store.getEdgesByNode["n1"]
+	otherCalls := store.getEdgesByNode["other"]
+	store.mu.Unlock()
+	if n1Calls != 1 {
+		t.Fatalf("expected targeted refresh for n1 once, got %d calls", n1Calls)
+	}
+	if otherCalls != 0 {
+		t.Fatalf("expected unaffected node 'other' to stay cached (0 GetEdges calls), got %d", otherCalls)
+	}
+}
+
+func hasEdgeID(edges []*models.Edge, id string) bool {
+	for _, edge := range edges {
+		if edge.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestOptimisticCacheSkipsStaleWriteOnConcurrentSaveEdge verifies that if a
+// reader fetches edges before a concurrent SaveEdge commits and finishes its
+// GetEdges call afterward, the optimistic revision check prevents storing the
+// stale edge slice in AdjacencyCache.
+func TestOptimisticCacheSkipsStaleWriteOnConcurrentSaveEdge(t *testing.T) {
+	ctx := context.Background()
+	getEdgesStarted := make(chan struct{})
+	releaseGetEdges := make(chan struct{})
+	store := &fakeGraphStore{
+		nodes: map[string]*models.Node{
+			"n1": {ID: "n1", Type: models.NodeTypeService, Label: "n1"},
+			"n2": {ID: "n2", Type: models.NodeTypeService, Label: "n2"},
+		},
+		edges:           map[string][]*models.Edge{},
+		bidirectional:   true,
+		getEdgesStarted: getEdgesStarted,
+		releaseGetEdges: releaseGetEdges,
+	}
+	builder := NewBuilder(store)
+
+	type res struct {
+		view *models.GraphView
+		err  error
+	}
+	done := make(chan res, 1)
+	go func() {
+		view, err := builder.TraverseGraph(ctx, "n1", models.TraversalOptions{MaxDepth: 2})
+		done <- res{view: view, err: err}
+	}()
+
+	// Wait until the reader has already read empty edges from storage and is paused.
+	<-getEdgesStarted
+
+	// Commit a concurrent SaveEdge while the reader's GetEdges call is still in flight.
+	if err := builder.versionedStore.SaveEdge(ctx, &models.Edge{
+		ID: "e1", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1,
+	}); err != nil {
+		close(releaseGetEdges)
+		t.Fatalf("concurrent SaveEdge: %v", err)
+	}
+
+	// Let the reader finish with its pre-write (stale) empty edge slice.
+	close(releaseGetEdges)
+	r := <-done
+	if r.err != nil {
+		t.Fatalf("in-flight traversal failed: %v", r.err)
+	}
+
+	// The stale empty result must NOT have been cached.
+	if _, ok := builder.adjCache.GetEdges("n1"); ok {
+		t.Fatal("optimistic revision check failed: stale pre-write edges were stored in AdjacencyCache")
+	}
+
+	// The next traversal must fetch the newly written edge and cache it.
+	fresh, err := builder.TraverseGraph(ctx, "n1", models.TraversalOptions{MaxDepth: 2})
+	if err != nil {
+		t.Fatalf("fresh traversal: %v", err)
+	}
+	if !hasEdgeID(fresh.Edges, "e1") {
+		t.Fatalf("expected fresh traversal to return e1, got %#v", fresh.Edges)
+	}
+	if cached, ok := builder.adjCache.GetEdges("n1"); !ok || len(cached) != 1 {
+		t.Fatalf("expected fresh edges to be cached, ok=%v len=%d", ok, len(cached))
+	}
+}
+
+// TestBidirectionalEndpointInvalidation verifies that SaveEdge invalidates both
+// FromNodeID and ToNodeID (matching Postgres/DuckDB bidirectional GetEdges)
+// while leaving unrelated cached nodes untouched.
+func TestBidirectionalEndpointInvalidation(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeGraphStore{
+		nodes: map[string]*models.Node{
+			"a": {ID: "a", Type: models.NodeTypeService, Label: "a"},
+			"b": {ID: "b", Type: models.NodeTypeService, Label: "b"},
+			"c": {ID: "c", Type: models.NodeTypeService, Label: "c"},
+		},
+		edges:          map[string][]*models.Edge{},
+		bidirectional:  true,
+		getEdgesByNode: map[string]int{},
+	}
+	builder := NewBuilder(store)
+
+	for _, id := range []string{"a", "b", "c"} {
+		if _, err := builder.TraverseGraph(ctx, id, models.TraversalOptions{MaxDepth: 1}); err != nil {
+			t.Fatalf("prime %s: %v", id, err)
+		}
+	}
+
+	if err := builder.versionedStore.SaveEdge(ctx, &models.Edge{
+		ID: "e-ab", FromNodeID: "a", ToNodeID: "b", Type: models.EdgeTypeDependsOn, Weight: 1,
+	}); err != nil {
+		t.Fatalf("SaveEdge: %v", err)
+	}
+
+	viewA, err := builder.TraverseGraph(ctx, "a", models.TraversalOptions{MaxDepth: 2})
+	if err != nil {
+		t.Fatalf("traverse a: %v", err)
+	}
+	if !hasEdgeID(viewA.Edges, "e-ab") {
+		t.Fatalf("expected a to observe e-ab, got %#v", viewA.Edges)
+	}
+
+	// b was also invalidated by SaveEdge(a -> b), so loading b's edges observes both edges.
+	if err := builder.versionedStore.SaveEdge(ctx, &models.Edge{
+		ID: "e-ab-2", FromNodeID: "a", ToNodeID: "b", Type: models.EdgeTypeDependsOn, Weight: 1,
+	}); err != nil {
+		t.Fatalf("SaveEdge 2: %v", err)
+	}
+	edgesB, err := builder.loadNodeEdges(ctx, "b")
+	if err != nil {
+		t.Fatalf("loadNodeEdges b: %v", err)
+	}
+	if len(edgesB) != 2 {
+		t.Fatalf("expected ToNodeID b to observe both edges, got %d", len(edgesB))
+	}
+
+	// Unaffected node c must still be served from cache without another GetEdges call.
+	if _, err := builder.TraverseGraph(ctx, "c", models.TraversalOptions{MaxDepth: 1}); err != nil {
+		t.Fatalf("traverse c: %v", err)
+	}
+	store.mu.Lock()
+	cCalls := store.getEdgesByNode["c"]
+	store.mu.Unlock()
+	if cCalls != 1 {
+		t.Fatalf("expected unaffected node c to be queried only once (during prime), got %d", cCalls)
+	}
+}
+
+// TestInvalidationHistoryOverflowFallsBackToFullReset verifies that when more
+// edge writes occur than the bounded invalidation history retains, a lagging
+// builder safely falls back to a full cache invalidation.
+func TestInvalidationHistoryOverflowFallsBackToFullReset(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeGraphStore{
+		nodes: map[string]*models.Node{
+			"n0": {ID: "n0", Type: models.NodeTypeService, Label: "n0"},
+			"n1": {ID: "n1", Type: models.NodeTypeService, Label: "n1"},
+		},
+		edges:         map[string][]*models.Edge{},
+		bidirectional: true,
+	}
+	vs := NewVersionedGraphStore(store)
+	vs.maxHistoryEntries = 4
+	builder := NewBuilder(vs)
+
+	if _, err := builder.TraverseGraph(ctx, "n0", models.TraversalOptions{MaxDepth: 2}); err != nil {
+		t.Fatalf("prime n0: %v", err)
+	}
+
+	// First edge affects n0; subsequent edges push n0's invalidation out of the history window.
+	if err := vs.SaveEdge(ctx, &models.Edge{
+		ID: "e0", FromNodeID: "n0", ToNodeID: "n1", Type: models.EdgeTypeDependsOn, Weight: 1,
+	}); err != nil {
+		t.Fatalf("SaveEdge e0: %v", err)
+	}
+	for i := 1; i <= 6; i++ {
+		if err := vs.SaveEdge(ctx, &models.Edge{
+			ID: fmt.Sprintf("e-other-%d", i), FromNodeID: "x", ToNodeID: "y", Type: models.EdgeTypeDependsOn, Weight: 1,
+		}); err != nil {
+			t.Fatalf("SaveEdge %d: %v", i, err)
+		}
+	}
+
+	view, err := builder.TraverseGraph(ctx, "n0", models.TraversalOptions{MaxDepth: 2})
+	if err != nil {
+		t.Fatalf("traverse n0 after overflow: %v", err)
+	}
+	if !hasEdgeID(view.Edges, "e0") {
+		t.Fatalf("expected full-reset fallback to observe e0, got %#v", view.Edges)
+	}
+}
+
+// TestConcurrentWritersAndTraversalNonBlocking verifies that 8 concurrent
+// writers execute storage I/O concurrently rather than serializing, and that
+// waiting writes and single-node reads do not stall behind an active 25-node
+// traversal.
+func TestConcurrentWritersAndTraversalNonBlocking(t *testing.T) {
+	ctx := context.Background()
+	const ioLatency = 5 * time.Millisecond
+
+	store := &fakeGraphStore{
+		nodes:         map[string]*models.Node{},
+		edges:         map[string][]*models.Edge{},
+		bidirectional: true,
+		ioDelay:       ioLatency,
+	}
+	for i := 0; i < 25; i++ {
+		id := fmt.Sprintf("chain-%d", i)
+		store.nodes[id] = &models.Node{ID: id, Type: models.NodeTypeService, Label: id}
+		if i > 0 {
+			prev := fmt.Sprintf("chain-%d", i-1)
+			edge := &models.Edge{
+				ID: fmt.Sprintf("chain-e-%d", i), FromNodeID: prev, ToNodeID: id,
+				Type: models.EdgeTypeDependsOn, Weight: 1,
+			}
+			store.edges[prev] = append(store.edges[prev], edge)
+			store.edges[id] = append(store.edges[id], edge)
+		}
+	}
+	store.nodes["solo"] = &models.Node{ID: "solo", Type: models.NodeTypeService, Label: "solo"}
+
+	vs := NewVersionedGraphStore(store)
+	builder := NewBuilder(vs)
+
+	// 1. Verify 8 concurrent writers execute concurrently (well under serialized 8 * 4 * ioLatency).
+	const writers = 8
+	const writesPerWriter = 4
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*writesPerWriter)
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := 0; j < writesPerWriter; j++ {
+				err := vs.SaveEdge(ctx, &models.Edge{
+					ID:         fmt.Sprintf("w-%d-%d", worker, j),
+					FromNodeID: fmt.Sprintf("w-from-%d", worker),
+					ToNodeID:   fmt.Sprintf("w-to-%d", worker),
+					Type:       models.EdgeTypeDependsOn,
+					Weight:     1,
+				})
+				if err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent SaveEdge error: %v", err)
+	}
+	parallelElapsed := time.Since(start)
+	serializedLowerBound := time.Duration(writers*writesPerWriter) * ioLatency
+	if parallelElapsed >= serializedLowerBound/2 {
+		t.Fatalf("expected 8 concurrent writers to run in parallel (< %v), took %v (serialized lower bound %v)",
+			serializedLowerBound/2, parallelElapsed, serializedLowerBound)
+	}
+
+	// 2. Start a 25-node traversal (takes ~25 * 2 * 5ms = ~250ms) and verify
+	//    that a SaveEdge and a single-node TraverseGraph complete quickly without
+	//    stalling behind the deep traversal.
+	travDone := make(chan error, 1)
+	go func() {
+		_, err := builder.TraverseGraph(ctx, "chain-0", models.TraversalOptions{MaxDepth: 25})
+		travDone <- err
+	}()
+	time.Sleep(15 * time.Millisecond) // let deep traversal get underway
+
+	writeStart := time.Now()
+	if err := vs.SaveEdge(ctx, &models.Edge{
+		ID: "concurrent-e", FromNodeID: "solo", ToNodeID: "solo", Type: models.EdgeTypeDependsOn, Weight: 1,
+	}); err != nil {
+		t.Fatalf("SaveEdge during traversal: %v", err)
+	}
+	writeDur := time.Since(writeStart)
+
+	readStart := time.Now()
+	soloView, err := builder.TraverseGraph(ctx, "solo", models.TraversalOptions{MaxDepth: 1})
+	if err != nil {
+		t.Fatalf("single-node TraverseGraph during traversal: %v", err)
+	}
+	readDur := time.Since(readStart)
+
+	if len(soloView.Edges) != 1 || soloView.Edges[0].ID != "concurrent-e" {
+		t.Fatalf("expected solo traversal to see concurrent-e, got %#v", soloView.Edges)
+	}
+
+	if err := <-travDone; err != nil {
+		t.Fatalf("25-node traversal failed: %v", err)
+	}
+
+	if writeDur > 100*time.Millisecond {
+		t.Fatalf("SaveEdge stalled behind 25-node traversal: took %v", writeDur)
+	}
+	if readDur > 100*time.Millisecond {
+		t.Fatalf("single-node TraverseGraph stalled behind 25-node traversal: took %v", readDur)
 	}
 }
