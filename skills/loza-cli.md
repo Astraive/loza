@@ -39,7 +39,7 @@ loza query --engine duckdb \
   --format table \
   --limit 100 \
   --param service=checkout \
-  -q 'from events where service = $service and level = "error" limit 100'
+  -q 'FROM events | WHERE service = $service AND level = "error" | LIMIT 100'
 ```
 
 Use a time window, service/event filter, and explicit limit. Prefer typed `--param key=value` values where supported. Use `--raw-sql` only when the selected engine and installed release explicitly support it; never concatenate untrusted user input into SQL.

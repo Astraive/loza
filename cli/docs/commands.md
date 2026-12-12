@@ -12,27 +12,54 @@
 - `loza config validate`
 - `loza schema validate`
 - `loza schema fetch`
-- `loza emit`
+- `loza schema list`
+- `loza schema diff`
+- `loza schema publish`
+- `loza schema blueprint list`
+- `loza schema blueprint add`
+- `loza emit sample`
 - `loza query`
 - `loza tail`
 - `loza watch`
 - `loza status`
 - `loza sinks`
+- `loza sinks list`
 - `loza sinks show <name>`
 - `loza sinks test <name>`
-- `loza dlq`
+- `loza dlq list`
+- `loza dlq show <id>`
+- `loza dlq delete <id>`
+- `loza dlq replay <id>`
+- `loza dlq replay-all`
+- `loza quarantine list`
+- `loza quarantine replay <id>`
+- `loza quarantine delete <id>`
+- `loza keys create`
+- `loza keys revoke <id>`
+- `loza keys rotate <id>`
 - `loza replay`
 - `loza delete tenant <tenant_id>`
 - `loza delete user <user_id>`
 - `loza delete event <event_id>`
-- `loza audit`
+- `loza audit pii`
 - `loza export`
-- `loza cortex`
-- `loza incident`
-- `loza graph`
+- `loza cortex run`
+- `loza cortex ingest`
+- `loza cortex reconstruct`
+- `loza cortex similar`
+- `loza cortex remediation`
+- `loza cortex feedback`
+- `loza cortex graph`
+- `loza cortex replay`
+- `loza incident <id>`
+- `loza graph <service|incident> <name|id>`
 - `loza signatures`
 - `loza doctor`
-- `loza debug`
+- `loza debug event <event_id>`
+- `loza debug pipeline`
+- `loza debug cortex`
 - `loza bench`
 - `loza deploy`
-- `loza dashboard`
+- `loza dashboard install`
+- `loza maturity`
+- `loza version`
