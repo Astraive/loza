@@ -246,3 +246,44 @@ it('covers alternate auth headers and sparse LQL compiler payloads', async () =>
     await stopCollector(server);
   }
 });
+
+it('defaults to Authorization: Bearer and preserves explicit authHeader overrides', async () => {
+  const seenHeaders: http.IncomingHttpHeaders[] = [];
+  const { server, url } = await startCollector((req, res) => {
+    seenHeaders.push(req.headers);
+    res.statusCode = 200;
+    res.setHeader('content-type', 'application/json');
+    if (req.method === 'POST' && req.url?.endsWith('/events')) {
+      res.end(JSON.stringify({ request_id: 'req', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }));
+      return;
+    }
+    res.end(JSON.stringify({ version: '1', ingest_api_version: 'v1', schema_version: 'v1', event_version: 'v1' }));
+  });
+  try {
+    const defaultClient = new CollectorClient({ url, apiKey: 'secret-token', enableCompression: false });
+    assert.equal((await defaultClient.sendBatch([{ event: 'default.auth' }])).accepted, 1);
+    assert.equal((await defaultClient.version()).version, '1');
+    assert.equal(seenHeaders.length, 2);
+    for (const headers of seenHeaders) {
+      assert.equal(headers.authorization, 'Bearer secret-token');
+      assert.equal(headers['x-loza-api-key'], undefined);
+    }
+
+    seenHeaders.length = 0;
+    const customHeaderClient = new CollectorClient({
+      url,
+      apiKey: 'custom-key',
+      authHeader: 'X-API-Key',
+      enableCompression: false,
+    });
+    assert.equal((await customHeaderClient.sendBatch([{ event: 'custom.auth' }])).accepted, 1);
+    assert.equal((await customHeaderClient.version()).version, '1');
+    assert.equal(seenHeaders.length, 2);
+    for (const headers of seenHeaders) {
+      assert.equal(headers['x-api-key'], 'custom-key');
+      assert.equal(headers.authorization, undefined);
+    }
+  } finally {
+    await stopCollector(server);
+  }
+});

@@ -91,7 +91,7 @@ export class CollectorClient {
       !isLocalhost(endpoint.hostname)) {
       throw new Error('invalid CollectorClient options: Basic credentials require HTTPS (HTTP is allowed only for localhost)');
     }
-    this.authHeader = opts.authHeader || 'x-loza-api-key';
+    this.authHeader = opts.authHeader || 'Authorization';
     this.timeout = opts.timeout || 5000;
     this.enableCompression = opts.enableCompression ?? true;
   }
