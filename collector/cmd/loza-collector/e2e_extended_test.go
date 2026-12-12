@@ -31,10 +31,9 @@ func TestDLQReplay(t *testing.T) {
 
 	// Phase 1: Ingest with failing sink → events go to DLQ
 	state1 := &collectorState{
-		cfg:          cfg,
-		ingestSink:   errSink{err: context.DeadlineExceeded},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  errSink{err: context.DeadlineExceeded},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state1.ready.Store(true)
 	state1.sinkHealthy.Store(true)
@@ -91,10 +90,9 @@ func TestDLQReplay(t *testing.T) {
 	cfg2.duckDBPath = filepath.Join(t.TempDir(), "replay.db")
 
 	state2 := &collectorState{
-		cfg:          cfg2,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg2,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state2.ready.Store(true)
 	state2.sinkHealthy.Store(true)
@@ -130,10 +128,9 @@ func TestGracefulShutdown(t *testing.T) {
 
 	sink := &capturedSink{}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -164,10 +161,9 @@ func TestBridgeRetryOnFailure(t *testing.T) {
 	cfg.cortexBridgeEnabled = false // disabled by default
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   &fakeSink{},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  &fakeSink{},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

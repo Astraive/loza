@@ -344,8 +344,8 @@ type collectorState struct {
 	deliveryWG          sync.WaitGroup
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
-	dedupeMu            sync.Mutex
-	dedupeSeenAt        map[string]time.Time
+	dedupeCacheOnce     sync.Once
+	dedupeCache         *processing.DedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
 	tailMu              sync.Mutex
