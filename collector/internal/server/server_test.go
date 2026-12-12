@@ -851,7 +851,8 @@ func TestGRPCServerStopHonorsDeadlineWithOpenStream(t *testing.T) {
 	assert.False(t, srv.IsReady())
 
 	select {
-	case <-startErr:
+	case err := <-startErr:
+		_ = err
 	case <-time.After(3 * time.Second):
 		t.Fatal("Start did not return after forced stop")
 	}
@@ -866,7 +867,8 @@ func TestGRPCServerStartCtxCancelStopsWithOpenStream(t *testing.T) {
 	cancelStart()
 
 	select {
-	case <-startErr:
+	case err := <-startErr:
+		_ = err
 	case <-time.After(3 * time.Second):
 		t.Fatal("Start did not return after lifecycle context cancellation with an open stream")
 	}

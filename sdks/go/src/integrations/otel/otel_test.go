@@ -9,7 +9,8 @@ import (
 )
 
 func TestTraceAttrsNilContext(t *testing.T) {
-	if attrs := TraceAttrs(nil); attrs != nil {
+	var nilCtx context.Context
+	if attrs := TraceAttrs(nilCtx); attrs != nil {
 		t.Fatalf("expected nil attrs for nil context, got %+v", attrs)
 	}
 }
@@ -37,7 +38,8 @@ func TestTraceAttrsFromSpanContext(t *testing.T) {
 }
 
 func TestBaggageAttrsHandlesNilAndTrimmedAllowlist(t *testing.T) {
-	if attrs := BaggageAttrs(nil, "tenant"); attrs != nil {
+	var nilCtx context.Context
+	if attrs := BaggageAttrs(nilCtx, "tenant"); attrs != nil {
 		t.Fatalf("expected nil attrs for nil context, got %+v", attrs)
 	}
 

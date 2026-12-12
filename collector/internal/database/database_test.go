@@ -52,7 +52,7 @@ type countConnector struct {
 }
 
 func (c countConnector) Connect(context.Context) (driver.Conn, error) {
-	return countConn{count: c.count, nextCalls: c.nextCalls}, nil
+	return countConn(c), nil
 }
 func (c countConnector) Driver() driver.Driver { return countDriver{} }
 
@@ -250,7 +250,7 @@ func (f *fakeClickHouseRows) Scan(dest ...any) error {
 	row := f.data[f.pos-1]
 	for i := range dest {
 		pointer := reflect.ValueOf(dest[i])
-		if pointer.Kind() != reflect.Ptr || pointer.IsNil() {
+		if pointer.Kind() != reflect.Pointer || pointer.IsNil() {
 			continue
 		}
 		value := reflect.ValueOf(row[i])

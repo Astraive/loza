@@ -26,7 +26,7 @@ var _ storage.SignatureStore = (*fakeSignatureStore)(nil)
 func newFakeSignatureStore(sigs ...*models.IncidentSignature) *fakeSignatureStore {
 	f := &fakeSignatureStore{sigs: make(map[string]*models.IncidentSignature)}
 	for _, sig := range sigs {
-		f.Save(context.Background(), sig)
+		_ = f.Save(context.Background(), sig)
 	}
 	return f
 }

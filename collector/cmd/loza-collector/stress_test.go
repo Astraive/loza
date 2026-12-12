@@ -179,16 +179,6 @@ func TestStressLargePayloads(t *testing.T) {
 	state.dedupeSeenAt = make(map[string]time.Time)
 
 	payloadSizes := []int{1024, 10240, 102400, 512000, 1048576} // 1KB, 10KB, 100KB, 500KB, 1MB
-	type sizeResult struct {
-		size     int
-		status   int
-		accepted int
-		rejected int
-		elapsed  time.Duration
-		oomRisk  bool
-	}
-
-	var results []sizeResult
 
 	for _, sz := range payloadSizes {
 		// Generate event with large payload field
@@ -214,15 +204,6 @@ func TestStressLargePayloads(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 
 		oomRisk := memAfter.Alloc-memBefore.Alloc > uint64(sz*10) // >10x the payload size in memory
-
-		results = append(results, sizeResult{
-			size:     sz,
-			status:   rec.Code,
-			accepted: resp.Accepted,
-			rejected: resp.Rejected,
-			elapsed:  elapsed,
-			oomRisk:  oomRisk,
-		})
 
 		t.Logf("Payload=%dKB: status=%d accepted=%d rejected=%d elapsed=%v oomRisk=%v",
 			sz/1024, rec.Code, resp.Accepted, resp.Rejected, elapsed, oomRisk)

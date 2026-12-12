@@ -1114,8 +1114,7 @@ func TestOutputIncidentContextPrintsValidSuccessRate(t *testing.T) {
 		},
 	}
 	out, err := captureStdout(t, func() error {
-		outputIncidentContext(ctx)
-		return nil
+		return outputIncidentContext(ctx)
 	})
 	if err != nil {
 		t.Fatalf("outputIncidentContext: %v", err)
@@ -1317,8 +1316,7 @@ func TestStreamLinesMissingFieldsDoNotRenderNil(t *testing.T) {
 	}, "\n")
 
 	out, err := captureStdout(t, func() error {
-		streamLines(context.Background(), strings.NewReader(input))
-		return nil
+		return streamLines(context.Background(), strings.NewReader(input))
 	})
 	if err != nil {
 		t.Fatalf("streamLines: %v", err)

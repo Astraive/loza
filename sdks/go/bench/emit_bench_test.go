@@ -44,7 +44,7 @@ func BenchmarkEmit(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.emit"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -87,7 +87,7 @@ func BenchmarkEmitWithExistingTraceContext(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := startEventWithExistingTraceContext()
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -102,7 +102,7 @@ func BenchmarkEmitWithGeneratedTraceContext(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.emit"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -117,7 +117,7 @@ func BenchmarkEmitSampledOutNoTraceGeneration(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.emit"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -133,7 +133,7 @@ func BenchmarkEmitBatch100WithTraceContext(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for j := 0; j < 100; j++ {
 			ctx := startEventWithExistingTraceContext()
-			loza.Finish(ctx, "success")
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		}
 	}

@@ -77,7 +77,7 @@ func MiddlewareWithConfig(cfg Config) func(http.Handler) http.Handler {
 
 				if rec != nil {
 					if eventStarted {
-						loza.FinishError(ctx, panicErr{value: rec},
+						_ = loza.FinishError(ctx, panicErr{value: rec},
 							loza.Int("status_code", statusCode),
 							loza.Int64("response_bytes", responseBytes),
 						)
@@ -89,7 +89,7 @@ func MiddlewareWithConfig(cfg Config) func(http.Handler) http.Handler {
 				if !eventStarted {
 					return
 				}
-				loza.Finish(ctx, outcomeFromStatus(statusCode),
+				_ = loza.Finish(ctx, outcomeFromStatus(statusCode),
 					loza.Int("status_code", statusCode),
 					loza.Int64("response_bytes", responseBytes),
 				)

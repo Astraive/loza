@@ -147,14 +147,14 @@ func scanClickHouseRows(rows clickHouseRows, columns []string, types []driver.Co
 		values := make([]any, len(pointers))
 		for i, pointer := range pointers {
 			scanned := reflect.ValueOf(pointer)
-			if !scanned.IsValid() || scanned.Kind() != reflect.Ptr || scanned.IsNil() {
+			if !scanned.IsValid() || scanned.Kind() != reflect.Pointer || scanned.IsNil() {
 				continue
 			}
 			concrete := scanned.Elem()
 			// Nullable(T) columns report *T as their ScanType, so reflect.New
 			// allocated a **T and the driver wrote the value one level deeper.
 			// Unwrap it to store a concrete T like the SQL/Postgres paths do.
-			if concrete.Kind() == reflect.Ptr {
+			if concrete.Kind() == reflect.Pointer {
 				if concrete.IsNil() {
 					continue // SQL NULL stays nil, matching collectRows.
 				}

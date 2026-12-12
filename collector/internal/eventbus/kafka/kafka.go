@@ -281,7 +281,9 @@ func (b *kafkaBus) Subscribe(ctx context.Context, topic string, group string, ha
 					}
 					return
 				}
-				consumer.CommitRecords(subCtx, rec)
+				if commitErr := consumer.CommitRecords(subCtx, rec); commitErr != nil {
+					log.Error().Err(commitErr).Str("topic", rec.Topic).Msg("failed to commit kafka record")
+				}
 			})
 		}
 	}()

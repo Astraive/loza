@@ -884,10 +884,6 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 	return nil
 }
 
-func autoMigrateBlueprintColumns(db *sql.DB, cfg collectorConfig) error {
-	return autoMigrateBlueprintColumnsContext(context.Background(), db, cfg)
-}
-
 func autoMigrateBlueprintColumnsContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {
 	rows, err := db.QueryContext(ctx, "SELECT column_name FROM information_schema.columns WHERE table_name = ?", cfg.duckDBTable)
 	if err != nil {

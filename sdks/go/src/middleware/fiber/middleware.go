@@ -53,7 +53,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 					// The panic is intentionally propagated to the caller, but the
 					// event started above must still be finished and emitted so it
 					// is not orphaned when recovery is disabled.
-					loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", fiberpkg.StatusInternalServerError))
+					_ = loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", fiberpkg.StatusInternalServerError))
 					_ = loza.Emit(ctx)
 					panic(rec)
 				}
@@ -68,7 +68,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 				status := effectiveStatus(perr)
 				_ = c.SendStatus(status)
 				enrichRoute(ctx, c, &endpointRoutes)
-				loza.FinishError(ctx, perr, loza.Int("status_code", status))
+				_ = loza.FinishError(ctx, perr, loza.Int("status_code", status))
 				_ = loza.Emit(ctx)
 				err = nil
 			}
@@ -77,7 +77,7 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 		err = c.Next()
 		matchedRoute := c.Route()
 		if !isUnmatchedRoute(matchedRoute, c.App(), &endpointRoutes) {
-			loza.Set(ctx, loza.Route(matchedRoute.Path))
+			_ = loza.Set(ctx, loza.Route(matchedRoute.Path))
 		}
 		if err != nil {
 			// Fiber invokes the configured error handler only after the entire
@@ -89,11 +89,11 @@ func MiddlewareWithConfig(cfg Config) fiberpkg.Handler {
 				c.Locals(errorEventContextKey, ctx)
 				return err
 			}
-			loza.FinishError(ctx, err, loza.Int("status_code", status))
+			_ = loza.FinishError(ctx, err, loza.Int("status_code", status))
 			_ = loza.Emit(ctx)
 			return err
 		}
-		loza.Finish(ctx, "success", loza.Int("status_code", c.Response().StatusCode()))
+		_ = loza.Finish(ctx, "success", loza.Int("status_code", c.Response().StatusCode()))
 		_ = loza.Emit(ctx)
 		return nil
 	}
@@ -115,7 +115,7 @@ func WrapErrorHandler(handler fiberpkg.ErrorHandler) fiberpkg.ErrorHandler {
 			_ = c.SendStatus(fiberpkg.StatusInternalServerError)
 		}
 		if ctx, ok := c.Locals(errorEventContextKey).(context.Context); ok {
-			loza.FinishError(ctx, err, loza.Int("status_code", c.Response().StatusCode()))
+			_ = loza.FinishError(ctx, err, loza.Int("status_code", c.Response().StatusCode()))
 			_ = loza.Emit(ctx)
 		}
 		return nil

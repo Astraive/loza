@@ -38,10 +38,10 @@ func IsPublicAccessID(id string) bool {
 	}
 	for i := range len(token) {
 		c := token[i]
-		if !((c >= 'a' && c <= 'z') ||
-			(c >= 'A' && c <= 'Z') ||
-			(c >= '0' && c <= '9') ||
-			c == '-' || c == '_') {
+		if (c < 'a' || c > 'z') &&
+			(c < 'A' || c > 'Z') &&
+			(c < '0' || c > '9') &&
+			c != '-' && c != '_' {
 			return false
 		}
 	}
@@ -74,7 +74,7 @@ func ParseKey(raw string) (*ParsedKey, error) {
 
 	parts := strings.Split(raw, "_")
 	if len(parts) < 3 {
-		return nil, fmt.Errorf("invalid api key format: expected lz_{kind}_{env}_...")
+		return nil, fmt.Errorf("invalid api key format: expected lz_{kind}_{env}_{key_id}_{secret}")
 	}
 
 	if parts[0] != "lz" {

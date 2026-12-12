@@ -6,7 +6,7 @@ bench:
 
 lint:
 	go vet ./...
-	golangci-lint run --config deploy/.golangci.yml
+	golangci-lint run --config ../.golangci.yml ./...
 
 PROTO_DIR := proto
 PROTO_FILES := \
