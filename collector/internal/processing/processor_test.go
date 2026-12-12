@@ -348,3 +348,87 @@ func TestProcessorConcurrentRetryJitter(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestValidateSchemaModeOffSkipsDecodeAndMarshal(t *testing.T) {
+	p := &Processor{
+		cfg: Config{
+			Schema: SchemaConfig{
+				Mode:          "off",
+				SchemaVersion: "v1",
+				EventVersion:  "v1",
+			},
+		},
+	}
+	raw := []byte(`{"event":"a","service":"checkout"}`)
+	got, err := p.validateSchema(raw)
+	if err != nil {
+		t.Fatalf("validateSchema failed: %v", err)
+	}
+	if string(got) != string(raw) {
+		t.Fatalf("mode=off mutated payload: got %q, want %q", got, raw)
+	}
+}
+
+func TestRedactPIISkipsMarshalWhenUnmodified(t *testing.T) {
+	p := &Processor{
+		cfg: Config{
+			Privacy: PrivacyConfig{
+				Mode:      "warn",
+				Blocklist: []string{"password", "secret", "token"},
+			},
+		},
+	}
+	// Distinct key order / whitespace ensures we detect any re-marshaling.
+	raw := []byte(`{ "z": 1, "a": "ok" }`)
+	got, err := p.redactPII(raw)
+	if err != nil {
+		t.Fatalf("redactPII failed: %v", err)
+	}
+	if string(got) != string(raw) {
+		t.Fatalf("expected unchanged payload bytes to be returned verbatim, got %q, want %q", got, raw)
+	}
+}
+
+func TestProcessParsedPreservesRawWhenCleanAndEnforcesMaxEventBytesWhenDirty(t *testing.T) {
+	sink := &capturingSink{}
+	p, err := New(Config{
+		Schema: SchemaConfig{Mode: "off", SchemaVersion: "v1", EventVersion: "v1"},
+		Privacy: PrivacyConfig{
+			Mode:      "warn",
+			Blocklist: []string{"password"},
+		},
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	// Clean event: original raw bytes delivered verbatim (no json.Marshal).
+	rawClean := []byte(`{ "z": 1, "a": "hello" }`)
+	evClean, err := ParseEventObject(rawClean)
+	if err != nil {
+		t.Fatalf("parse clean: %v", err)
+	}
+	res := p.ProcessParsed(context.Background(), evClean)
+	if !res.Accepted || res.Err != nil {
+		t.Fatalf("expected clean event accepted, got %+v", res)
+	}
+	if got := string(sink.Delivered()[0]); got != string(rawClean) {
+		t.Fatalf("clean event was re-marshaled: got %q, want %q", got, rawClean)
+	}
+
+	// Dirty event exceeding MaxEventBytes is rejected before sink delivery.
+	rawDirty := []byte(`{"password":"x"}`)
+	evDirty, err := ParseEventObject(rawDirty)
+	if err != nil {
+		t.Fatalf("parse dirty: %v", err)
+	}
+	evDirty.MaxEventBytes = int64(len(rawDirty))
+	res = p.ProcessParsed(context.Background(), evDirty)
+	if !res.Invalid || !errors.Is(res.Err, ErrEventTooLargeAfterGovernance) {
+		t.Fatalf("expected ErrEventTooLargeAfterGovernance, got %+v", res)
+	}
+	if len(sink.Delivered()) != 1 {
+		t.Fatalf("oversized dirty event should not have been delivered; got %d deliveries", len(sink.Delivered()))
+	}
+}

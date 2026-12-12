@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"mime"
 	"net/http"
 	"strings"
 
-	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -56,6 +56,10 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 		return nil, nil
 	}
 
+	if isNDJSONContentType(r.Header.Get("Content-Type")) {
+		return ParseNDJSON(payload)
+	}
+
 	switch payload[0] {
 	case '[':
 		var arr []json.RawMessage
@@ -68,27 +72,35 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 		}
 		return out, nil
 	case '{':
+		// Fast-path multi-line NDJSON of JSON objects before attempting
+		// json.Unmarshal: in valid JSON a closing '}' can never be followed
+		// directly by '{' on the next line.
+		if looksLikeNDJSONObjects(payload) {
+			return ParseNDJSON(payload)
+		}
 		// An ingest envelope is identified by its metadata keys, not by whether
 		// its "events" list happens to be non-empty. Detect it first so an empty
 		// or absent events list yields zero events instead of the envelope
 		// document falling through and being treated as a single event.
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(payload, &fields); err == nil {
-			_, hasEvents := fields["events"]
-			_, hasAPIVersion := fields["api_version"]
-			if hasEvents || hasAPIVersion {
-				var envelope speccontract.IngestEnvelope
-				if err := json.Unmarshal(payload, &envelope); err == nil {
-					out := make([][]byte, 0, len(envelope.Events))
-					for _, item := range envelope.Events {
+			if eventsRaw, hasEvents := fields["events"]; hasEvents {
+				var rawEvents []json.RawMessage
+				if err := json.Unmarshal(eventsRaw, &rawEvents); err == nil {
+					out := make([][]byte, 0, len(rawEvents))
+					for _, item := range rawEvents {
 						out = append(out, bytes.TrimSpace([]byte(item)))
 					}
 					return out, nil
 				}
+			} else if apiVerRaw, hasAPIVersion := fields["api_version"]; hasAPIVersion {
+				var apiVersion string
+				if err := json.Unmarshal(apiVerRaw, &apiVersion); err == nil {
+					return [][]byte{}, nil
+				}
 			}
-		}
-		var single json.RawMessage
-		if err := json.Unmarshal(payload, &single); err == nil {
+			// payload already unmarshaled cleanly as a JSON object; no second
+			// json.Unmarshal is needed.
 			return [][]byte{payload}, nil
 		}
 		// If object parsing failed, fall back to NDJSON handling.
@@ -105,6 +117,36 @@ func ParseEvents(r *http.Request, maxBodyBytes int64) ([][]byte, error) {
 	default:
 		return ParseNDJSON(payload)
 	}
+}
+
+func isNDJSONContentType(header string) bool {
+	value := strings.TrimSpace(header)
+	if value == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(value)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(mediaType) {
+	case "application/x-ndjson", "application/ndjson":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeNDJSONObjects(payload []byte) bool {
+	nl := bytes.IndexByte(payload, '\n')
+	if nl < 0 {
+		return false
+	}
+	firstLine := bytes.TrimSpace(payload[:nl])
+	if len(firstLine) == 0 || firstLine[len(firstLine)-1] != '}' {
+		return false
+	}
+	rest := bytes.TrimSpace(payload[nl+1:])
+	return len(rest) > 0 && rest[0] == '{'
 }
 
 // ParseNDJSON splits newline-delimited JSON payloads into individual events.

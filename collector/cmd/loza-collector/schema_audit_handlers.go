@@ -238,9 +238,10 @@ func (s *collectorState) auditPII(ctx context.Context, limit int) ([]map[string]
 	}
 	defer rows.Close()
 
-	blocked := make(map[string]struct{}, len(s.config().privacyBlocklist))
-	for _, key := range s.config().privacyBlocklist {
-		blocked[normalizeSensitiveKey(key)] = struct{}{}
+	cfg := s.config()
+	blocked := cfg.privacyBlocklistSet
+	if blocked == nil && len(cfg.privacyBlocklist) > 0 {
+		blocked = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
 	}
 
 	agg := map[piiFindingKey]int{}

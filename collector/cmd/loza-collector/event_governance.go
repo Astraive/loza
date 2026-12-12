@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	processing "github.com/astraive/loza/collector/internal/processing"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
@@ -67,7 +68,38 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 	return next, nil
 }
 
+// prepareParsedEvent runs collector-side payload limit checks, canonical alias
+// normalization, identity binding, and collector redaction directly on a shared
+// ParsedEvent without re-unmarshaling or re-marshaling.
+func (s *collectorState) prepareParsedEvent(ev *processing.ParsedEvent, aliasesNormalized bool) *governanceError {
+	cfg := s.config()
+	if s.limitsEnabled() && cfg.maxEventBytes > 0 && int64(len(ev.Raw)) > cfg.maxEventBytes {
+		return &governanceError{
+			Code:    "event_too_large",
+			Message: fmt.Sprintf("event exceeds max_event_bytes (%d > %d)", len(ev.Raw), cfg.maxEventBytes),
+		}
+	}
+
+	if err := s.enforcePayloadLimits(ev.Data); err != nil {
+		return err
+	}
+
+	if !aliasesNormalized && normalizeCanonicalAliases(ev.Data) {
+		ev.Dirty = true
+	}
+	if s.applyIdentity(ev.Data) {
+		ev.Dirty = true
+	}
+	if s.applyCollectorRedaction(ev.Data) {
+		ev.Dirty = true
+	}
+	return nil
+}
+
 func normalizeCanonicalAliases(payload map[string]any) bool {
+	if _, hasAlias := payload["event_type"]; !hasAlias {
+		return false
+	}
 	return speccontract.NormalizeEventAliasesMap(payload)
 }
 
@@ -75,28 +107,31 @@ func (s *collectorState) enforcePayloadLimits(payload map[string]any) *governanc
 	if !s.limitsEnabled() {
 		return nil
 	}
-	if s.config().maxAttrCount > 0 {
-		if count := countFields(payload); count > s.config().maxAttrCount {
-			return &governanceError{
-				Code:    "attr_count_exceeded",
-				Message: fmt.Sprintf("event field count exceeds max_attr_count (%d > %d)", count, s.config().maxAttrCount),
-			}
+	cfg := s.config()
+	if cfg.maxAttrCount <= 0 && cfg.maxAttrDepth <= 0 && cfg.maxStringLength <= 0 {
+		return nil
+	}
+	stats := inspectPayloadLimits(payload, cfg.maxStringLength)
+	if cfg.maxAttrCount > 0 && stats.fields > cfg.maxAttrCount {
+		return &governanceError{
+			Code:    "attr_count_exceeded",
+			Message: fmt.Sprintf("event field count exceeds max_attr_count (%d > %d)", stats.fields, cfg.maxAttrCount),
 		}
 	}
-	if s.config().maxAttrDepth > 0 {
-		if depth := maxDepth(payload); depth > s.config().maxAttrDepth {
-			return &governanceError{
-				Code:    "attr_depth_exceeded",
-				Message: fmt.Sprintf("event depth exceeds max_attr_depth (%d > %d)", depth, s.config().maxAttrDepth),
-			}
+	if cfg.maxAttrDepth > 0 && stats.depth > cfg.maxAttrDepth {
+		return &governanceError{
+			Code:    "attr_depth_exceeded",
+			Message: fmt.Sprintf("event depth exceeds max_attr_depth (%d > %d)", stats.depth, cfg.maxAttrDepth),
 		}
 	}
-	if s.config().maxStringLength > 0 {
-		if path, length, ok := firstStringLongerThan(payload, s.config().maxStringLength, ""); ok {
-			return &governanceError{
-				Code:    "string_too_long",
-				Message: fmt.Sprintf("field %s exceeds max_string_length (%d > %d)", path, length, s.config().maxStringLength),
-			}
+	if cfg.maxStringLength > 0 && stats.hasLongString {
+		path := stats.longStringPath
+		if path == "" {
+			path = "<root>"
+		}
+		return &governanceError{
+			Code:    "string_too_long",
+			Message: fmt.Sprintf("field %s exceeds max_string_length (%d > %d)", path, stats.longStringLen, cfg.maxStringLength),
 		}
 	}
 	return nil
@@ -145,22 +180,34 @@ func (s *collectorState) applyIdentity(payload map[string]any) bool {
 	return modified
 }
 
+func buildPrivacyBlocklistSet(blocklist []string) map[string]struct{} {
+	if len(blocklist) == 0 {
+		return nil
+	}
+	blocked := make(map[string]struct{}, len(blocklist))
+	for _, key := range blocklist {
+		blocked[normalizeSensitiveKey(key)] = struct{}{}
+	}
+	return blocked
+}
+
 func (s *collectorState) applyCollectorRedaction(payload map[string]any) bool {
 	if !s.redactionEnabled() {
 		return false
 	}
-	mode := strings.ToLower(strings.TrimSpace(s.config().privacyMode))
-	if mode == "off" || (!s.config().collectorRedaction && !s.config().emergencyRedaction) {
+	cfg := s.config()
+	mode := strings.ToLower(strings.TrimSpace(cfg.privacyMode))
+	if mode == "off" || (!cfg.collectorRedaction && !cfg.emergencyRedaction) {
 		return false
 	}
-	blocked := make(map[string]struct{}, len(s.config().privacyBlocklist))
-	for _, key := range s.config().privacyBlocklist {
-		blocked[normalizeSensitiveKey(key)] = struct{}{}
+	blocked := cfg.privacyBlocklistSet
+	if blocked == nil && len(cfg.privacyBlocklist) > 0 {
+		blocked = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
 	}
-	if len(blocked) == 0 && !s.config().secretScan {
+	if len(blocked) == 0 && !cfg.secretScan {
 		return false
 	}
-	return redactObject(payload, blocked, s.config().secretScan)
+	return redactObject(payload, blocked, cfg.secretScan)
 }
 
 func redactObject(value any, blocked map[string]struct{}, scanSecrets bool) bool {
@@ -217,74 +264,76 @@ func objectAt(payload map[string]any, key string) map[string]any {
 	return next
 }
 
-func countFields(value any) int {
-	switch typed := value.(type) {
-	case map[string]any:
-		total := len(typed)
-		for _, child := range typed {
-			total += countFields(child)
-		}
-		return total
-	case []any:
-		total := 0
-		for _, child := range typed {
-			total += countFields(child)
-		}
-		return total
-	default:
-		return 0
-	}
+type payloadLimitStats struct {
+	fields         int
+	depth          int
+	longStringPath string
+	longStringLen  int
+	hasLongString  bool
 }
 
-func maxDepth(value any) int {
+// inspectPayloadLimits computes field count, maximum nesting depth, and the
+// first string exceeding maxStringLength in a single recursive walk. Field path
+// strings are constructed only while unwinding from an offending string, so
+// valid payloads perform zero path allocations.
+func inspectPayloadLimits(value any, maxStringLength int) payloadLimitStats {
 	switch typed := value.(type) {
 	case map[string]any:
-		maxChild := 0
-		for _, child := range typed {
-			if depth := maxDepth(child); depth > maxChild {
-				maxChild = depth
-			}
-		}
-		return 1 + maxChild
-	case []any:
-		maxChild := 0
-		for _, child := range typed {
-			if depth := maxDepth(child); depth > maxChild {
-				maxChild = depth
-			}
-		}
-		return 1 + maxChild
-	default:
-		return 1
-	}
-}
-
-func firstStringLongerThan(value any, limit int, path string) (string, int, bool) {
-	switch typed := value.(type) {
-	case map[string]any:
+		stats := payloadLimitStats{fields: len(typed)}
+		maxChildDepth := 0
 		for key, child := range typed {
-			childPath := key
-			if path != "" {
-				childPath = path + "." + key
+			childStats := inspectPayloadLimits(child, maxStringLength)
+			stats.fields += childStats.fields
+			if childStats.depth > maxChildDepth {
+				maxChildDepth = childStats.depth
 			}
-			if foundPath, length, ok := firstStringLongerThan(child, limit, childPath); ok {
-				return foundPath, length, true
+			if !stats.hasLongString && childStats.hasLongString {
+				stats.hasLongString = true
+				stats.longStringLen = childStats.longStringLen
+				switch {
+				case childStats.longStringPath == "":
+					stats.longStringPath = key
+				case childStats.longStringPath[0] == '[':
+					stats.longStringPath = key + childStats.longStringPath
+				default:
+					stats.longStringPath = key + "." + childStats.longStringPath
+				}
 			}
 		}
+		stats.depth = 1 + maxChildDepth
+		return stats
 	case []any:
+		var stats payloadLimitStats
+		maxChildDepth := 0
 		for i, child := range typed {
-			childPath := fmt.Sprintf("%s[%d]", path, i)
-			if foundPath, length, ok := firstStringLongerThan(child, limit, childPath); ok {
-				return foundPath, length, true
+			childStats := inspectPayloadLimits(child, maxStringLength)
+			stats.fields += childStats.fields
+			if childStats.depth > maxChildDepth {
+				maxChildDepth = childStats.depth
+			}
+			if !stats.hasLongString && childStats.hasLongString {
+				stats.hasLongString = true
+				stats.longStringLen = childStats.longStringLen
+				switch {
+				case childStats.longStringPath == "":
+					stats.longStringPath = fmt.Sprintf("[%d]", i)
+				case childStats.longStringPath[0] == '[':
+					stats.longStringPath = fmt.Sprintf("[%d]%s", i, childStats.longStringPath)
+				default:
+					stats.longStringPath = fmt.Sprintf("[%d].%s", i, childStats.longStringPath)
+				}
 			}
 		}
+		stats.depth = 1 + maxChildDepth
+		return stats
 	case string:
-		if len(typed) > limit {
-			if path == "" {
-				path = "<root>"
-			}
-			return path, len(typed), true
+		stats := payloadLimitStats{depth: 1}
+		if maxStringLength > 0 && len(typed) > maxStringLength {
+			stats.hasLongString = true
+			stats.longStringLen = len(typed)
 		}
+		return stats
+	default:
+		return payloadLimitStats{depth: 1}
 	}
-	return "", 0, false
 }

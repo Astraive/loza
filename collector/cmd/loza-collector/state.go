@@ -21,6 +21,9 @@ func (s *collectorState) config() collectorConfig {
 
 // setConfig atomically publishes a new runtime configuration snapshot.
 func (s *collectorState) setConfig(cfg collectorConfig) {
+	if cfg.privacyBlocklistSet == nil && len(cfg.privacyBlocklist) > 0 {
+		cfg.privacyBlocklistSet = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
+	}
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfgMu.Unlock()

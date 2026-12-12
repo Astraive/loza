@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"mime"
@@ -65,24 +64,28 @@ func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bo
 	return true
 }
 
-func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
+func stampAuthorizedOwnership(ev *processing.ParsedEvent, scope publichttp.AuthorizedCollector) *governanceError {
+	if ev == nil || ev.Data == nil {
+		return &governanceError{Code: "invalid_json", Message: processing.ErrInvalidEvent.Error()}
 	}
-	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
+	payload := ev.Data
+	collectorVal, hasCollector := payload[collectorOwnershipColumn]
+	if hasCollector && collectorVal != scope.Name {
+		return &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
-	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	envVal, hasEnv := payload[environmentOwnershipColumn]
+	if hasEnv && envVal != scope.Environment {
+		return &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
 	}
-	payload[collectorOwnershipColumn] = scope.Name
-	payload[environmentOwnershipColumn] = scope.Environment
-	stamped, err := json.Marshal(payload)
-	if err != nil {
-		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
+	if !hasCollector {
+		payload[collectorOwnershipColumn] = scope.Name
+		ev.Dirty = true
 	}
-	return stamped, nil
+	if !hasEnv {
+		payload[environmentOwnershipColumn] = scope.Environment
+		ev.Dirty = true
+	}
+	return nil
 }
 
 // ingestErrorStatus maps an error from ingest.ParseEvents to an HTTP status and
@@ -178,43 +181,47 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 
+	cfg := s.config()
+	limitsEnabled := s.limitsEnabled()
+	schemaEnabled := s.schemaValidationEnabled()
+	dedupeEnabled := s.dedupeEnabled()
+
 	resp := ingest.Response{RequestID: requestID}
 	acceptedForCortex := make([][]byte, 0, len(rawEvents))
 	for i, raw := range rawEvents {
-		if !validation.IsJSONObject(raw) {
+		ev, err := processing.ParseEventObject(raw)
+		if err != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, "", "expected_json_object", "event payload must be a JSON object")
 			continue
 		}
 
-		eventID, _ := validation.ExtractStringPath(raw, "event_id")
-		if reason, ok := s.validateEventContract(raw, s.config().schemaSchemaVersion, s.config().schemaEventVersion); ok {
-			s.metrics.eventsInvalid.Add(1)
-			resp.AddInvalid(i, eventID, reason, reason)
-			continue
+		eventID, _ := validation.ExtractStringPathFromMap(ev.Data, "event_id")
+		if schemaEnabled {
+			if reason, ok := s.validateEventContract(ev, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
+				s.metrics.eventsInvalid.Add(1)
+				resp.AddInvalid(i, eventID, reason, reason)
+				continue
+			}
 		}
-		if prepared, gerr := s.prepareEvent(raw); gerr != nil {
+		if gerr := s.prepareParsedEvent(ev, schemaEnabled); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
 			continue
-		} else {
-			raw = prepared
 		}
 
 		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
-			if gerr != nil {
+			if gerr := stampAuthorizedOwnership(ev, scope); gerr != nil {
 				s.metrics.eventsInvalid.Add(1)
 				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
 				continue
 			}
-			raw = stamped
 		}
 
-		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
+		if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
-			if s.dedupeEnabled() {
-				dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
+			if dedupeEnabled {
+				dedupeValue, ok := validation.ExtractStringPathFromMap(ev.Data, cfg.dedupeKey)
 				if ok {
 					duplicate, err := s.isDuplicate(dedupeValue)
 					if err != nil {
@@ -232,6 +239,21 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
+			wasDirty := ev.Dirty
+			marshaled, err := ev.MarshalBytes()
+			if err != nil {
+				s.metrics.eventsRejected.Add(1)
+				resp.AddRejected(i, eventID, "event_rewrite_failed", err.Error(), true)
+				continue
+			}
+			if wasDirty && limitsEnabled && cfg.maxEventBytes > 0 && int64(len(marshaled)) > cfg.maxEventBytes {
+				s.metrics.eventsInvalid.Add(1)
+				resp.AddInvalid(i, eventID, "event_too_large_after_governance",
+					fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(marshaled), cfg.maxEventBytes))
+				continue
+			}
+			raw = marshaled
+
 			if err := s.appendAndEnqueueSpool(raw); err != nil {
 				s.metrics.eventsRejected.Add(1)
 				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
@@ -241,7 +263,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
 				continue
 			}
-			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
+			if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
 				if err := s.hybridQueueSink.WriteEvent(r.Context(), raw, nil); err != nil {
 					s.metrics.eventsRejected.Add(1)
 					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
@@ -257,8 +279,11 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				resp.AddRejected(i, eventID, "pipeline_not_initialized", err.Error(), true)
 				continue
 			}
+			if limitsEnabled && cfg.maxEventBytes > 0 {
+				ev.MaxEventBytes = cfg.maxEventBytes
+			}
 			s.processorMu.RLock()
-			result := s.processor.Process(r.Context(), raw)
+			result := s.processor.ProcessParsed(r.Context(), ev)
 			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
@@ -280,11 +305,15 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 			if result.Invalid {
 				s.metrics.eventsInvalid.Add(1)
+				code := "schema_invalid"
 				message := "schema validation failed"
 				if result.Err != nil {
 					message = result.Err.Error()
+					if errors.Is(result.Err, processing.ErrEventTooLargeAfterGovernance) {
+						code = "event_too_large_after_governance"
+					}
 				}
-				resp.AddInvalid(i, eventID, "schema_invalid", message)
+				resp.AddInvalid(i, eventID, code, message)
 				continue
 			}
 			if result.Err != nil {
@@ -297,7 +326,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				s.sinkHealthy.Store(false)
 				if code == "dedupe_unavailable" {
 					logJSON("error", "collector_dedupe_failed", map[string]any{"error": result.Err.Error()})
-				} else if s.config().reliabilityMode == "queue" {
+				} else if cfg.reliabilityMode == "queue" {
 					logJSON("error", "collector_kafka_enqueue_failed", map[string]any{"error": result.Err.Error()})
 				} else {
 					logJSON("error", "collector_sink_write_failed", map[string]any{"error": result.Err.Error()})
@@ -305,6 +334,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			s.sinkHealthy.Store(true)
+			raw = ev.Raw
 		}
 
 		resp.AddAccepted(i, eventID)
@@ -339,15 +369,17 @@ func ingestStatus(resp ingest.Response) int {
 	return status
 }
 
-func (s *collectorState) validateEventContract(raw []byte, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
+func (s *collectorState) validateEventContract(ev *processing.ParsedEvent, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
 	if !s.schemaValidationEnabled() {
 		return "", false
 	}
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	if ev == nil || ev.Data == nil {
 		return "invalid_json", true
 	}
-	speccontract.NormalizeEventAliasesMap(payload)
+	payload := ev.Data
+	if normalizeCanonicalAliases(payload) {
+		ev.Dirty = true
+	}
 	if schemaVersion, _ := payload["schema_version"].(string); schemaVersion != "" && schemaVersion != expectedSchemaVersion {
 		return "unsupported_schema_version", true
 	}
@@ -497,28 +529,34 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		defer release()
 	}
 
+	cfg := s.config()
+	limitsEnabled := s.limitsEnabled()
+	schemaEnabled := s.schemaValidationEnabled()
+	dedupeEnabled := s.dedupeEnabled()
+
 	for _, raw := range rawEvents {
 		if len(raw) == 0 {
 			continue
 		}
 
-		if !validation.IsJSONObject(raw) {
+		ev, err := processing.ParseEventObject(raw)
+		if err != nil {
 			s.metrics.eventsInvalid.Add(1)
 			continue
 		}
-		if _, ok := s.validateEventContract(raw, s.config().schemaSchemaVersion, s.config().schemaEventVersion); ok {
-			s.metrics.eventsInvalid.Add(1)
-			continue
+		if schemaEnabled {
+			if _, ok := s.validateEventContract(ev, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
+				s.metrics.eventsInvalid.Add(1)
+				continue
+			}
 		}
-		if prepared, gerr := s.prepareEvent(raw); gerr != nil {
+		if gerr := s.prepareParsedEvent(ev, schemaEnabled); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			continue
-		} else {
-			raw = prepared
 		}
 
-		if s.dedupeEnabled() {
-			eventID, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
+		if dedupeEnabled {
+			eventID, ok := validation.ExtractStringPathFromMap(ev.Data, cfg.dedupeKey)
 			if ok {
 				duplicate, err := s.isDuplicate(eventID)
 				if err != nil {
@@ -533,7 +571,18 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			}
 		}
 
-		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
+		if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
+			wasDirty := ev.Dirty
+			marshaled, err := ev.MarshalBytes()
+			if err != nil {
+				continue
+			}
+			if wasDirty && limitsEnabled && cfg.maxEventBytes > 0 && int64(len(marshaled)) > cfg.maxEventBytes {
+				s.metrics.eventsInvalid.Add(1)
+				continue
+			}
+			raw = marshaled
+
 			if err := s.appendAndEnqueueSpool(raw); err != nil {
 				if isDiskFullErr(err) {
 					s.diskHealthy.Store(false)
@@ -541,7 +590,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
 				continue
 			}
-			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
+			if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
 				if err := s.hybridQueueSink.WriteEvent(ctx, raw, nil); err != nil {
 					return accepted, err
 				}
@@ -552,8 +601,11 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				continue
 			}
+			if limitsEnabled && cfg.maxEventBytes > 0 {
+				ev.MaxEventBytes = cfg.maxEventBytes
+			}
 			s.processorMu.RLock()
-			result := s.processor.Process(ctx, raw)
+			result := s.processor.ProcessParsed(ctx, ev)
 			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
@@ -572,7 +624,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			}
 			if result.Err != nil {
 				s.sinkHealthy.Store(false)
-				if s.config().reliabilityMode == "queue" {
+				if cfg.reliabilityMode == "queue" {
 					logJSON("error", "collector_kafka_enqueue_failed", map[string]any{"error": result.Err.Error()})
 				} else {
 					logJSON("error", "collector_sink_write_failed", map[string]any{"error": result.Err.Error()})
@@ -580,6 +632,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				continue
 			}
 			s.sinkHealthy.Store(true)
+			raw = ev.Raw
 		}
 
 		accepted++
