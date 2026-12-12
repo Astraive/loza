@@ -78,7 +78,7 @@ func TestKeepBothUnderAttrsSingleAttrsObject(t *testing.T) {
 	sink, store := MemorySink()
 	cfg := Test()
 	cfg.Service = "canonical-service"
-	cfg.DuplicateFieldPolicy = KeepBothUnderAttrs
+	cfg.DuplicateFieldPolicy = KeepBoth
 	cfg.Sinks = []Sink{sink}
 
 	l, err := New(cfg)
@@ -126,4 +126,97 @@ func TestKeepBothUnderAttrsSingleAttrsObject(t *testing.T) {
 	if v, ok := attrsObj["attrs.service"]; ok {
 		t.Fatalf("attr key must not retain an 'attrs.' prefix in wire output; got %#v", v)
 	}
+}
+
+// TestDeprecatedDuplicateFieldPolicyCompatibility verifies that deprecated
+// DuplicateFieldPolicy constants retain their numeric values and runtime behavior.
+func TestDeprecatedDuplicateFieldPolicyCompatibility(t *testing.T) {
+	if CanonicalWins != 0 {
+		t.Fatalf("CanonicalWins = %d, want 0", CanonicalWins)
+	}
+	if UserWins != 1 {
+		t.Fatalf("UserWins = %d, want 1", UserWins)
+	}
+	if KeepBoth != 2 {
+		t.Fatalf("KeepBoth = %d, want 2", KeepBoth)
+	}
+	if AttrWins != UserWins { //nolint:staticcheck // backward compatibility test
+		t.Fatalf("AttrWins = %d, want UserWins (%d)", AttrWins, UserWins) //nolint:staticcheck // backward compatibility test
+	}
+	if AttrsWin != UserWins { //nolint:staticcheck // backward compatibility test
+		t.Fatalf("AttrsWin = %d, want UserWins (%d)", AttrsWin, UserWins) //nolint:staticcheck // backward compatibility test
+	}
+	if KeepBothUnderAttrs != KeepBoth { //nolint:staticcheck // backward compatibility test
+		t.Fatalf("KeepBothUnderAttrs = %d, want KeepBoth (%d)", KeepBothUnderAttrs, KeepBoth) //nolint:staticcheck // backward compatibility test
+	}
+	if DropDuplicateAttr != 3 { //nolint:staticcheck // backward compatibility test
+		t.Fatalf("DropDuplicateAttr = %d, want 3", DropDuplicateAttr) //nolint:staticcheck // backward compatibility test
+	}
+	if ErrorOnDuplicate != 4 {
+		t.Fatalf("ErrorOnDuplicate = %d, want 4", ErrorOnDuplicate)
+	}
+
+	t.Run("AttrWins", func(t *testing.T) {
+		ev := &Event{
+			Service: "canonical-service",
+			Attrs:   []Attr{String("service", "attr-service")},
+		}
+		if err := applyDuplicateFieldPolicy(ev, AttrWins); err != nil { //nolint:staticcheck // backward compatibility test
+			t.Fatalf("applyDuplicateFieldPolicy(AttrWins): %v", err)
+		}
+		if ev.Service != "attr-service" {
+			t.Fatalf("Service = %q, want %q", ev.Service, "attr-service")
+		}
+		if len(ev.Attrs) != 0 {
+			t.Fatalf("Attrs = %v, want empty", ev.Attrs)
+		}
+	})
+
+	t.Run("AttrsWin", func(t *testing.T) {
+		ev := &Event{
+			Service: "canonical-service",
+			Attrs:   []Attr{String("service", "attr-service")},
+		}
+		if err := applyDuplicateFieldPolicy(ev, AttrsWin); err != nil { //nolint:staticcheck // backward compatibility test
+			t.Fatalf("applyDuplicateFieldPolicy(AttrsWin): %v", err)
+		}
+		if ev.Service != "attr-service" {
+			t.Fatalf("Service = %q, want %q", ev.Service, "attr-service")
+		}
+		if len(ev.Attrs) != 0 {
+			t.Fatalf("Attrs = %v, want empty", ev.Attrs)
+		}
+	})
+
+	t.Run("KeepBothUnderAttrs", func(t *testing.T) {
+		ev := &Event{
+			Service: "canonical-service",
+			Attrs:   []Attr{String("service", "attr-service")},
+		}
+		if err := applyDuplicateFieldPolicy(ev, KeepBothUnderAttrs); err != nil { //nolint:staticcheck // backward compatibility test
+			t.Fatalf("applyDuplicateFieldPolicy(KeepBothUnderAttrs): %v", err)
+		}
+		if ev.Service != "canonical-service" {
+			t.Fatalf("Service = %q, want %q", ev.Service, "canonical-service")
+		}
+		if len(ev.Attrs) != 1 || ev.Attrs[0].Key != "service" || ev.Attrs[0].Value != "attr-service" {
+			t.Fatalf("Attrs = %v, want [service=attr-service]", ev.Attrs)
+		}
+	})
+
+	t.Run("DropDuplicateAttr", func(t *testing.T) {
+		ev := &Event{
+			Service: "canonical-service",
+			Attrs:   []Attr{String("service", "attr-service"), String("custom", "kept")},
+		}
+		if err := applyDuplicateFieldPolicy(ev, DropDuplicateAttr); err != nil { //nolint:staticcheck // backward compatibility test
+			t.Fatalf("applyDuplicateFieldPolicy(DropDuplicateAttr): %v", err)
+		}
+		if ev.Service != "canonical-service" {
+			t.Fatalf("Service = %q, want %q", ev.Service, "canonical-service")
+		}
+		if len(ev.Attrs) != 1 || ev.Attrs[0].Key != "custom" || ev.Attrs[0].Value != "kept" {
+			t.Fatalf("Attrs = %v, want [custom=kept]", ev.Attrs)
+		}
+	})
 }
