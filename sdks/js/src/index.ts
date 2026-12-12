@@ -122,7 +122,7 @@ export {
   dev as Dev, development as Development, production as Production, test as Test,
   WithService, WithAlias, WithVersion, WithEnvironment, WithSink, WithSampler,
   WithRedactor, WithSchema, WithEventSchema, WithAsync,
-  WithCollectorEndpoint, WithDuplicatePolicy, WithStatsHandler,
+  WithCollectorEndpoint, WithDuplicatePolicy, WithStatsHandler, WithSilentErrors,
   WithDeploymentID, WithIncludeHost, WithPanicRecovery,
   WithApiKey, WithBasicAuth,
   WithRelease, WithNamespace, WithOtelBridge, WithRetry, WithTimeout, WithQueueSize, WithOverflowPolicy, WithLogger,

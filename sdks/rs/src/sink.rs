@@ -604,10 +604,19 @@ fn collector_http_client(
     let mut client = CollectorHttpClient::new(endpoint.to_string()).with_insecure(insecure);
     if let Some(api_key) = api_key.filter(|value| !value.is_empty()) {
         client = client.with_api_key(api_key.to_string());
-    } else if let Ok(api_key) = env::var("LOZA_COLLECTOR_API_KEY") {
-        let api_key = api_key.trim();
-        if !api_key.is_empty() {
-            client = client.with_api_key(api_key.to_string());
+    } else if basic_username.is_none() {
+        let env_api_key = env::var("LOZA_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                env::var("LOZA_COLLECTOR_API_KEY")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+        if let Some(api_key) = env_api_key {
+            client = client.with_api_key(api_key);
         }
     }
     if let (Some(username), Some(password)) = (basic_username, basic_password) {

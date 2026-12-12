@@ -12,6 +12,7 @@ from threading import Condition, Event, Lock, RLock, Thread
 from typing import Any, Callable, Iterable, Protocol
 
 from ..version import SDK_VERSION
+from .diagnostics import StderrDiagnostics
 from .sink import (
     SinkTimeoutUnsupportedError,
     _call_until,
@@ -262,6 +263,9 @@ class Pipeline:
         offline_buffer: MemoryOfflineBuffer | DiskOfflineBuffer | None = None,
         error_handler: Callable[[Exception], None] | None = None,
         metrics: object | None = None,
+        *,
+        environment: str = "",
+        silent_errors: bool = False,
     ) -> None:
         self.sinks = list(sinks)
         self.queue: Queue[str] = Queue(maxsize=queue_size)
@@ -270,6 +274,7 @@ class Pipeline:
         self.retry_policy = retry_policy or RetryPolicy()
         self.offline_buffer = offline_buffer
         self.error_handler = error_handler
+        self._diagnostics = StderrDiagnostics(environment=environment, silent=silent_errors)
         self.stats = DeliveryStats()
         self._metrics = metrics
         self._workers: list[Thread] = []
@@ -651,6 +656,9 @@ class Pipeline:
             if self.error_handler is not None:
                 for error in errors:
                     self.error_handler(error)
+            else:
+                for error in errors:
+                    self._diagnostics.report(error)
         else:
             self.stats.increase("emitted", len(encoded_events))
         self.stats.increase("batches")

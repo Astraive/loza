@@ -63,6 +63,7 @@ impl Config {
             schema: SchemaConfig::Default,
             sinks: vec![SinkConfig::Stdout],
             stats_handler: None,
+            silent_errors: false,
             deployment_id: String::new(),
             include_host: false,
             panic_recovery: false,
@@ -89,5 +90,8 @@ fn apply_runtime_env(cfg: &mut Config) {
     }
     if let Some(max_event_bytes) = env_cfg.max_event_bytes {
         cfg.max_event_bytes = max_event_bytes;
+    }
+    if let Some(silent_errors) = env_cfg.silent_errors {
+        cfg.silent_errors = silent_errors;
     }
 }

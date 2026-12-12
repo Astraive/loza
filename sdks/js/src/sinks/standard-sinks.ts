@@ -8,6 +8,7 @@ import { parseCollectorResponse } from '../generated/spec-contract.ts';
 import type { CollectorResponse } from '../generated/spec-contract.ts';
 import { isLocalhost, isPublicDSNUsername } from '../config/dsn.ts';
 import { SDK_VERSION } from '../config/version.ts';
+import { StderrDiagnostics } from './diagnostics.ts';
 const gzipAsync = promisify(zlibGzip);
 
 /** Policy applied when the batch buffer reaches its configured capacity. */
@@ -209,6 +210,7 @@ export class HTTPBatchSink implements Sink {
   private batchSize: number;
   private flushIntervalMs: number;
   private statsHandler: StatsHandler | null;
+  private diagnostics: StderrDiagnostics;
   private _lastResponse: CollectorResponse | null = null;
 
   constructor(opts: {
@@ -237,6 +239,9 @@ export class HTTPBatchSink implements Sink {
     /** How long the block policy waits for capacity before shedding an event (ms). */
     blockTimeoutMs?: number;
     statsHandler?: StatsHandler;
+    environment?: string;
+    silentErrors?: boolean;
+    diagnostics?: StderrDiagnostics;
   }) {
     this.endpoint = opts.endpoint;
     const endpoint = new URL(this.endpoint);
@@ -274,6 +279,10 @@ export class HTTPBatchSink implements Sink {
     this.batchSize = opts.batchSize || 50;
     this.flushIntervalMs = opts.flushIntervalMs || 5000;
     this.statsHandler = opts.statsHandler || null;
+    this.diagnostics = opts.diagnostics ?? new StderrDiagnostics({
+      environment: opts.environment ?? '',
+      silent: opts.silentErrors ?? false,
+    });
   }
 
   name() { return 'httpbatch'; }
@@ -490,9 +499,18 @@ export class HTTPBatchSink implements Sink {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       void this.flush().catch(error => {
-        try {
-          (this.statsHandler as DeliveryFailureHandler | null)?.onDeliveryFailed?.(undefined, error);
-        } catch { /* stats callbacks cannot break delivery */ }
+        const handler = this.statsHandler as (DeliveryFailureHandler & { onError?: (err: unknown) => void }) | null;
+        if (handler?.onDeliveryFailed) {
+          try {
+            handler.onDeliveryFailed(undefined, error);
+          } catch { /* stats callbacks cannot break delivery */ }
+        } else if (handler?.onError) {
+          try {
+            handler.onError(error);
+          } catch { /* stats callbacks cannot break delivery */ }
+        } else {
+          this.diagnostics.report(error);
+        }
       });
     }, this.flushIntervalMs);
   }

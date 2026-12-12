@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
 import sys
 import time
 from contextvars import ContextVar
@@ -21,6 +22,7 @@ from .config import (
     UserWins,
     _collector_ingest_endpoint,
 )
+from .diagnostics import StderrDiagnostics
 from .duplicate_policy import apply_duplicate
 from .errors import EventClosedError, EventValidationError
 from .hashing import secure_hash
@@ -61,6 +63,10 @@ class Logger:
         self._pipeline: Pipeline | None = None
         self._metrics = config.metrics
         self._stats_handler = config.stats_handler
+        self._diagnostics = StderrDiagnostics(
+            environment=self._config.environment,
+            silent=bool(getattr(self._config, "silent_errors", False)),
+        )
         self._install_default_collector_sink()
         if not self._config.sinks and self._config.environment != "test":
             self._config = replace(self._config, sinks=Config.dev(config.service).sinks)
@@ -78,23 +84,35 @@ class Logger:
                 queue_size=self._config.async_config.queue_size,
                 max_batch_bytes=self._config.async_config.max_batch_bytes,
                 offline_buffer=MemoryOfflineBuffer(self._config.async_config.queue_size),
+                error_handler=self._pipeline_error_handler(),
                 metrics=self._metrics,
+                environment=self._config.environment,
+                silent_errors=bool(getattr(self._config, "silent_errors", False)),
             )
             self._pipeline.start(self._config.async_config.workers)
 
+    def _pipeline_error_handler(self) -> Callable[[Exception], None]:
+        if self._stats_handler is not None:
+            return self._notify_error
+        return self._diagnostics.report
+
     def _install_default_collector_sink(self) -> None:
         endpoint = self._config.collector_endpoint.strip()
-        if not endpoint:
+        if not endpoint or self._config.environment.strip().lower() == "test":
             return
         if any(isinstance(sink, HTTPBatchSink) for sink in self._config.sinks):
             return
         if not self._config.sinks or all(self._is_default_terminal_sink(sink) for sink in self._config.sinks):
+            api_key = self._config.api_key.strip()
+            if not api_key and not self._config.username:
+                api_key = os.getenv("LOZA_API_KEY", "").strip()
             self._config = replace(
                 self._config,
+                api_key=api_key,
                 sinks=[
                     HTTPBatchSink(
                         _collector_ingest_endpoint(endpoint, self._config.collector_name),
-                        api_key=self._config.api_key,
+                        api_key=api_key,
                         username=self._config.username,
                         password=self._config.password,
                         service=self._config.service,
@@ -124,6 +142,10 @@ class Logger:
         self._closed_sinks.clear()
         self._metrics = config.metrics
         self._stats_handler = config.stats_handler
+        self._diagnostics = StderrDiagnostics(
+            environment=self._config.environment,
+            silent=bool(getattr(self._config, "silent_errors", False)),
+        )
         self._install_default_collector_sink()
         if not self._config.sinks and self._config.environment != "test":
             self._config = replace(self._config, sinks=Config.dev(config.service).sinks)
@@ -141,7 +163,10 @@ class Logger:
                 queue_size=self._config.async_config.queue_size,
                 max_batch_bytes=self._config.async_config.max_batch_bytes,
                 offline_buffer=MemoryOfflineBuffer(self._config.async_config.queue_size),
+                error_handler=self._pipeline_error_handler(),
                 metrics=self._metrics,
+                environment=self._config.environment,
+                silent_errors=bool(getattr(self._config, "silent_errors", False)),
             )
             self._pipeline.start(self._config.async_config.workers)
 
@@ -800,6 +825,8 @@ class Logger:
                     self._stats_handler.on_delivery_failed(ctx, error)
                 except Exception:
                     pass
+        else:
+            self._diagnostics.report(error)
 
     def _target_map(self, ctx: EventContext, group: str) -> dict[str, Any]:
         if group == "user":
