@@ -67,10 +67,9 @@ func newDirectIngestBenchState(delay time.Duration) (*collectorState, *latencySi
 
 	sink := &latencySink{delay: delay}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:        cfg,
+		ingestSink: sink,
+		rng:        randSourceForTests(),
 	}
 	return state, sink
 }
@@ -291,11 +290,10 @@ func TestIngestConcurrentWithReloadAndSchemaPublish(t *testing.T) {
 
 	sink := &latencySink{delay: 50 * time.Microsecond}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Inf, 0),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
+		rng:         randSourceForTests(),
 	}
 	defer state.closeReliability()
 

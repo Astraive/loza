@@ -559,7 +559,7 @@ fn collector_ack_behavior_manifest_fixtures() {
         let handle = thread::spawn(move || {
             let started = Instant::now();
             let mut accepted = 0usize;
-            while accepted < 3 && started.elapsed() < Duration::from_secs(5) {
+            while accepted < 4 && started.elapsed() < Duration::from_secs(5) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         accepted += 1;
@@ -573,7 +573,7 @@ fn collector_ack_behavior_manifest_fixtures() {
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         if status != 429
                             && accepted > 0
-                            && started.elapsed() > Duration::from_millis(150)
+                            && started.elapsed() > Duration::from_millis(200)
                         {
                             break;
                         }
