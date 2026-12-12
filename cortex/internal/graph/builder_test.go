@@ -507,3 +507,141 @@ func TestTraverseSerializesCachedAdjacencyWithSharedWrites(t *testing.T) {
 		t.Fatalf("expected mutation to refresh cached adjacency once, got %d calls", store.getEdgesCalls)
 	}
 }
+
+type batchFakeGraphStore struct {
+	fakeGraphStore
+	saveBatchCalls int
+	batchStarted   chan struct{}
+	releaseBatch   chan struct{}
+}
+
+func (b *batchFakeGraphStore) SaveBatch(_ context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	b.saveBatchCalls++
+	if b.batchStarted != nil {
+		close(b.batchStarted)
+		<-b.releaseBatch
+	}
+	if b.saveErr != nil {
+		return b.saveErr
+	}
+	for _, n := range nodes {
+		b.savedNodes = append(b.savedNodes, n)
+		b.nodes[n.ID] = n
+	}
+	for _, e := range edges {
+		b.savedEdges = append(b.savedEdges, e)
+		b.edges[e.FromNodeID] = append(b.edges[e.FromNodeID], e)
+	}
+	return nil
+}
+
+func TestVersionedGraphStoreSaveBatchIncrementsRevisionOnce(t *testing.T) {
+	store := &batchFakeGraphStore{
+		fakeGraphStore: fakeGraphStore{
+			nodes: map[string]*models.Node{},
+			edges: map[string][]*models.Edge{},
+		},
+	}
+	vstore := NewVersionedGraphStore(store)
+	builder := NewBuilder(vstore)
+
+	nodes := []*models.Node{
+		{ID: "svc-a", Type: models.NodeTypeService, Label: "svc-a"},
+		{ID: "e1", Type: models.NodeTypeLog, Label: "log"},
+		{ID: "e2", Type: models.NodeTypeLog, Label: "log"},
+		{ID: "e3", Type: models.NodeTypeLog, Label: "log"},
+	}
+	edges := []*models.Edge{
+		{ID: "e1->e2:same_incident", FromNodeID: "e1", ToNodeID: "e2", Type: models.EdgeTypeSameIncident, Weight: 1},
+		{ID: "e2->e1:same_incident", FromNodeID: "e2", ToNodeID: "e1", Type: models.EdgeTypeSameIncident, Weight: 1},
+		{ID: "e1->e3:same_incident", FromNodeID: "e1", ToNodeID: "e3", Type: models.EdgeTypeSameIncident, Weight: 1},
+		{ID: "e3->e1:same_incident", FromNodeID: "e3", ToNodeID: "e1", Type: models.EdgeTypeSameIncident, Weight: 1},
+	}
+
+	if err := vstore.SaveBatch(context.Background(), nodes, edges); err != nil {
+		t.Fatalf("SaveBatch failed: %v", err)
+	}
+	if store.saveBatchCalls != 1 {
+		t.Fatalf("expected underlying SaveBatch to be called once, got %d", store.saveBatchCalls)
+	}
+	if got := vstore.Version(); got != 1 {
+		t.Fatalf("expected revision to increment once for the entire batch, got %d", got)
+	}
+
+	// Verify 2-hop outgoing traversal from e3 reaches e1 and e2 within fastDepth=3.
+	view, err := builder.TraverseGraph(context.Background(), "e3", models.TraversalOptions{
+		MaxDepth:  3,
+		EdgeTypes: []models.EdgeType{models.EdgeTypeSameIncident},
+	})
+	if err != nil {
+		t.Fatalf("TraverseGraph: %v", err)
+	}
+	if len(view.Nodes) != 3 {
+		t.Fatalf("expected 3 nodes reachable within depth 3, got %d", len(view.Nodes))
+	}
+}
+
+func TestVersionedGraphStoreSaveBatchFallbackIncrementsRevisionOnce(t *testing.T) {
+	// fakeGraphStore does NOT implement storage.BatchGraphStore.
+	store := &fakeGraphStore{
+		nodes: map[string]*models.Node{},
+		edges: map[string][]*models.Edge{},
+	}
+	vstore := NewVersionedGraphStore(store)
+
+	nodes := []*models.Node{
+		{ID: "n1", Type: models.NodeTypeLog, Label: "log"},
+		{ID: "n2", Type: models.NodeTypeLog, Label: "log"},
+	}
+	edges := []*models.Edge{
+		{ID: "n1->n2:same_trace", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeSameTrace, Weight: 1},
+	}
+
+	if err := vstore.SaveBatch(context.Background(), nodes, edges); err != nil {
+		t.Fatalf("SaveBatch fallback failed: %v", err)
+	}
+	if got := vstore.Version(); got != 1 {
+		t.Fatalf("expected fallback SaveBatch to increment revision once, got %d", got)
+	}
+	if len(store.savedNodes) != 2 || len(store.savedEdges) != 1 {
+		t.Fatalf("expected 2 nodes and 1 edge saved, got nodes=%d edges=%d", len(store.savedNodes), len(store.savedEdges))
+	}
+}
+
+func TestVersionedGraphStoreSaveBatchAllowsConcurrentReadLockAfterCommit(t *testing.T) {
+	store := &batchFakeGraphStore{
+		fakeGraphStore: fakeGraphStore{
+			nodes: map[string]*models.Node{},
+			edges: map[string][]*models.Edge{},
+		},
+		batchStarted: make(chan struct{}),
+		releaseBatch: make(chan struct{}),
+	}
+	vstore := NewVersionedGraphStore(store)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- vstore.SaveBatch(context.Background(),
+			[]*models.Node{{ID: "n1", Type: models.NodeTypeLog, Label: "log"}},
+			nil,
+		)
+	}()
+
+	<-store.batchStarted
+	readDone := make(chan uint64, 1)
+	go func() {
+		_ = vstore.WithReadLock(func(_ storage.GraphStore, rev uint64) error {
+			readDone <- rev
+			return nil
+		})
+	}()
+
+	// Release the single batch write lock; reader must immediately observe revision 1.
+	close(store.releaseBatch)
+	if err := <-writeDone; err != nil {
+		t.Fatalf("SaveBatch error: %v", err)
+	}
+	if rev := <-readDone; rev != 1 {
+		t.Fatalf("expected reader to observe revision 1 after batch commit, got %d", rev)
+	}
+}

@@ -14,7 +14,7 @@ import (
 
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/models"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/rs/zerolog/log"
 )
 
@@ -524,6 +524,60 @@ func (s *PostgresEventStore) FindByIncidentID(ctx context.Context, incidentID st
 	return events, nil
 }
 
+func (s *PostgresEventStore) FindTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error) {
+	unique := deduplicateNonEmptyStrings(traceIDs)
+	anchors := make(map[string]string, len(unique))
+	if len(unique) == 0 {
+		return anchors, nil
+	}
+
+	query := "SELECT DISTINCT ON (trace_id) trace_id, id FROM events WHERE trace_id = ANY($1) ORDER BY trace_id, timestamp ASC, id ASC"
+	rows, err := s.db.QueryContext(ctx, query, pq.Array(unique))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var traceID, eventID string
+		if err := rows.Scan(&traceID, &eventID); err != nil {
+			return nil, err
+		}
+		anchors[traceID] = eventID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return anchors, nil
+}
+
+func (s *PostgresEventStore) FindIncidentAnchorIDs(ctx context.Context, incidentIDs []string) (map[string]string, error) {
+	unique := deduplicateNonEmptyStrings(incidentIDs)
+	anchors := make(map[string]string, len(unique))
+	if len(unique) == 0 {
+		return anchors, nil
+	}
+
+	query := "SELECT DISTINCT ON (incident_id) incident_id, id FROM events WHERE incident_id = ANY($1) ORDER BY incident_id, timestamp ASC, id ASC"
+	rows, err := s.db.QueryContext(ctx, query, pq.Array(unique))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var incidentID, eventID string
+		if err := rows.Scan(&incidentID, &eventID); err != nil {
+			return nil, err
+		}
+		anchors[incidentID] = eventID
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return anchors, nil
+}
+
 func (s *PostgresEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
 	query := "SELECT " + pgSelectCols + " FROM events WHERE service = $1"
 	args := []interface{}{service}
@@ -920,6 +974,34 @@ func (s *PostgresTopologyStore) GetAlias(ctx context.Context, alias string, time
 	return &a, err
 }
 
+func (s *PostgresTopologyStore) GetAliasesBatch(ctx context.Context, aliases []string) (map[string][]*models.ServiceAlias, error) {
+	unique := deduplicateNonEmptyStrings(aliases)
+	result := make(map[string][]*models.ServiceAlias, len(unique))
+	if len(unique) == 0 {
+		return result, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = ANY($1) ORDER BY alias, valid_from DESC",
+		pq.Array(unique))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var a models.ServiceAlias
+		if err := rows.Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		result[a.Alias] = append(result[a.Alias], &a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (s *PostgresTopologyStore) GetHistory(ctx context.Context, service string) ([]*models.ServiceAlias, error) {
 	rows, err := s.db.QueryContext(ctx,
 		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = $1 OR canonical = $1 ORDER BY valid_from",
@@ -1009,6 +1091,79 @@ func (s *PostgresGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) er
 		"INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
 		edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, time.Now())
 	return err
+}
+
+func (s *PostgresGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	dedupNodes := deduplicateNodesByID(nodes)
+	dedupEdges := deduplicateEdgesByID(edges)
+	if len(dedupNodes) == 0 && len(dedupEdges) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now()
+	for start := 0; start < len(dedupNodes); start += graphBatchChunkSize {
+		end := start + graphBatchChunkSize
+		if end > len(dedupNodes) {
+			end = len(dedupNodes)
+		}
+		chunk := dedupNodes[start:end]
+
+		var b strings.Builder
+		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
+		args := make([]interface{}, 0, len(chunk)*6)
+		for i, node := range chunk {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			base := i * 6
+			fmt.Fprintf(&b, "($%d, $%d, $%d, $%d, $%d, $%d)", base+1, base+2, base+3, base+4, base+5, base+6)
+			attrsJSON, _ := json.Marshal(node.Attributes)
+			args = append(args, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, now)
+		}
+		b.WriteString(" ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at")
+
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+
+	for start := 0; start < len(dedupEdges); start += graphBatchChunkSize {
+		end := start + graphBatchChunkSize
+		if end > len(dedupEdges) {
+			end = len(dedupEdges)
+		}
+		chunk := dedupEdges[start:end]
+
+		var b strings.Builder
+		b.WriteString("INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ")
+		args := make([]interface{}, 0, len(chunk)*7)
+		for i, edge := range chunk {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			base := i * 7
+			fmt.Fprintf(&b, "($%d, $%d, $%d, $%d, $%d, $%d, $%d)", base+1, base+2, base+3, base+4, base+5, base+6, base+7)
+			attrsJSON, _ := json.Marshal(edge.Attributes)
+			createdAt := edge.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+			args = append(args, edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, createdAt)
+		}
+		b.WriteString(" ON CONFLICT (id) DO NOTHING")
+
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+
+	return tx.Commit()
 }
 
 func (s *PostgresGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {

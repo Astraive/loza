@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -255,5 +256,134 @@ func TestDuckDBFindSimilarSQLRetainsSubthresholdCandidate(t *testing.T) {
 	}
 	if matches[1].Similarity <= 0.2 || matches[1].Similarity >= 0.3 {
 		t.Errorf("below-cutoff similarity = %v, want between 0.2 and 0.3", matches[1].Similarity)
+	}
+}
+
+func TestDuckDBAnchorIDLookupsAndBatchAliasesAndGraphSaveBatch(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "batch-ops.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	// 1. Anchor ID lookups project earliest event ID per group (timestamp ASC, id ASC).
+	t0 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	events := []*models.Event{
+		{ID: "evt-t1-late", Timestamp: t0.Add(5 * time.Second), Kind: models.EventKindLog, Service: "svc-a", TraceID: "trace-1", IncidentID: "inc-1", Provenance: "http"},
+		{ID: "evt-t1-early-b", Timestamp: t0, Kind: models.EventKindLog, Service: "svc-a", TraceID: "trace-1", IncidentID: "inc-1", Provenance: "http"},
+		{ID: "evt-t1-early-a", Timestamp: t0, Kind: models.EventKindLog, Service: "svc-a", TraceID: "trace-1", IncidentID: "inc-1", Provenance: "http"},
+		{ID: "evt-t2-only", Timestamp: t0.Add(2 * time.Second), Kind: models.EventKindLog, Service: "svc-b", TraceID: "trace-2", IncidentID: "inc-2", Provenance: "http"},
+	}
+	if err := stor.Events().SaveBatch(ctx, events, nil); err != nil {
+		t.Fatalf("SaveBatch events: %v", err)
+	}
+
+	anchorStore, ok := stor.Events().(EventAnchorStore)
+	if !ok {
+		t.Fatal("DuckDBEventStore must implement EventAnchorStore")
+	}
+	traceAnchors, err := anchorStore.FindTraceAnchorIDs(ctx, []string{"trace-1", "trace-2", "missing"})
+	if err != nil {
+		t.Fatalf("FindTraceAnchorIDs: %v", err)
+	}
+	if traceAnchors["trace-1"] != "evt-t1-early-a" || traceAnchors["trace-2"] != "evt-t2-only" || len(traceAnchors) != 2 {
+		t.Fatalf("FindTraceAnchorIDs = %+v, want {trace-1:evt-t1-early-a, trace-2:evt-t2-only}", traceAnchors)
+	}
+	incAnchors, err := anchorStore.FindIncidentAnchorIDs(ctx, []string{"inc-1", "inc-2"})
+	if err != nil {
+		t.Fatalf("FindIncidentAnchorIDs: %v", err)
+	}
+	if incAnchors["inc-1"] != "evt-t1-early-a" || incAnchors["inc-2"] != "evt-t2-only" {
+		t.Fatalf("FindIncidentAnchorIDs = %+v, want {inc-1:evt-t1-early-a, inc-2:evt-t2-only}", incAnchors)
+	}
+
+	// 2. Batch alias resolution across overlapping time windows.
+	validTo := t0.Add(2 * time.Hour)
+	for _, alias := range []*models.ServiceAlias{
+		{ID: "a1", Alias: "legacy", Canonical: "svc-v1", ValidFrom: t0, ValidTo: &validTo},
+		{ID: "a2", Alias: "legacy", Canonical: "svc-v2", ValidFrom: t0.Add(time.Hour), ValidTo: nil},
+		{ID: "a3", Alias: "other", Canonical: "other-canon", ValidFrom: t0, ValidTo: nil},
+	} {
+		if err := stor.Topology().SaveAlias(ctx, alias); err != nil {
+			t.Fatalf("SaveAlias %s: %v", alias.ID, err)
+		}
+	}
+	batchTopo, ok := stor.Topology().(BatchTopologyStore)
+	if !ok {
+		t.Fatal("DuckDBTopologyStore must implement BatchTopologyStore")
+	}
+	aliasesMap, err := batchTopo.GetAliasesBatch(ctx, []string{"legacy", "other", "unknown"})
+	if err != nil {
+		t.Fatalf("GetAliasesBatch: %v", err)
+	}
+	if len(aliasesMap["legacy"]) != 2 || aliasesMap["legacy"][0].Canonical != "svc-v2" || aliasesMap["legacy"][1].Canonical != "svc-v1" {
+		t.Fatalf("GetAliasesBatch(legacy) = %+v, want [svc-v2, svc-v1] ordered by valid_from DESC", aliasesMap["legacy"])
+	}
+	if len(aliasesMap["other"]) != 1 || aliasesMap["other"][0].Canonical != "other-canon" {
+		t.Fatalf("GetAliasesBatch(other) = %+v, want [other-canon]", aliasesMap["other"])
+	}
+
+	// 3. Transactional GraphStore.SaveBatch persists nodes before edges and deduplicates IDs.
+	batchGraph, ok := stor.Graph().(BatchGraphStore)
+	if !ok {
+		t.Fatal("DuckDBGraphStore must implement BatchGraphStore")
+	}
+	nodes := []*models.Node{
+		{ID: "svc-v2", Type: models.NodeTypeService, Label: "svc-v2-old", CreatedAt: t0},
+		{ID: "svc-v2", Type: models.NodeTypeService, Label: "svc-v2", CreatedAt: t0}, // duplicate ID, last write wins
+		{ID: "n1", Type: models.NodeTypeLog, Label: "log", CreatedAt: t0},
+		{ID: "n2", Type: models.NodeTypeLog, Label: "log", CreatedAt: t0.Add(time.Second)},
+	}
+	edges := []*models.Edge{
+		{ID: "n1->svc-v2", FromNodeID: "n1", ToNodeID: "svc-v2", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0},
+		{ID: "n1->n2:same_incident", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeSameIncident, Weight: 1, CreatedAt: t0},
+		{ID: "n2->n1:same_incident", FromNodeID: "n2", ToNodeID: "n1", Type: models.EdgeTypeSameIncident, Weight: 1, CreatedAt: t0},
+		{ID: "n2->n1:same_incident", FromNodeID: "n2", ToNodeID: "n1", Type: models.EdgeTypeSameIncident, Weight: 1, CreatedAt: t0}, // duplicate edge ID
+	}
+	if err := batchGraph.SaveBatch(ctx, nodes, edges); err != nil {
+		t.Fatalf("SaveBatch graph: %v", err)
+	}
+
+	svcNode, err := stor.Graph().GetNode(ctx, "svc-v2")
+	if err != nil {
+		t.Fatalf("GetNode svc-v2: %v", err)
+	}
+	if svcNode.Label != "svc-v2" {
+		t.Fatalf("expected deduplicated node label svc-v2, got %q", svcNode.Label)
+	}
+
+	// Verify FK rollback: inserting a node + an edge referencing a missing node must roll back the node too.
+	badErr := batchGraph.SaveBatch(ctx,
+		[]*models.Node{{ID: "orphan-node", Type: models.NodeTypeLog, Label: "log", CreatedAt: t0}},
+		[]*models.Edge{{ID: "bad-edge", FromNodeID: "orphan-node", ToNodeID: "does-not-exist", Type: models.EdgeTypeSameTrace, Weight: 1, CreatedAt: t0}},
+	)
+	if badErr == nil {
+		t.Fatal("expected FK error for edge referencing missing node")
+	}
+	if _, err := stor.Graph().GetNode(ctx, "orphan-node"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected orphan-node to be rolled back on batch failure, got err=%v", err)
+	}
+
+	// 4. Verify 500-event SaveBatch commits cleanly.
+	nodes500 := make([]*models.Node, 0, 501)
+	edges500 := make([]*models.Edge, 0, 1498)
+	nodes500 = append(nodes500, &models.Node{ID: "svc-500", Type: models.NodeTypeService, Label: "svc-500", CreatedAt: t0})
+	for i := range 500 {
+		id := fmt.Sprintf("bulk-%04d", i)
+		nodes500 = append(nodes500, &models.Node{ID: id, Type: models.NodeTypeLog, Label: "log", CreatedAt: t0.Add(time.Duration(i) * time.Millisecond)})
+		edges500 = append(edges500, &models.Edge{ID: id + "->svc-500", FromNodeID: id, ToNodeID: "svc-500", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0})
+		if i > 0 {
+			edges500 = append(edges500,
+				&models.Edge{ID: "bulk-0000->" + id + ":same_incident", FromNodeID: "bulk-0000", ToNodeID: id, Type: models.EdgeTypeSameIncident, Weight: 1, CreatedAt: t0},
+				&models.Edge{ID: id + "->bulk-0000:same_incident", FromNodeID: id, ToNodeID: "bulk-0000", Type: models.EdgeTypeSameIncident, Weight: 1, CreatedAt: t0},
+			)
+		}
+	}
+	if err := batchGraph.SaveBatch(ctx, nodes500, edges500); err != nil {
+		t.Fatalf("SaveBatch 500 nodes / 1498 edges: %v", err)
 	}
 }
