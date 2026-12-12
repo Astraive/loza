@@ -205,12 +205,12 @@ func TestReconstructPopulatesSeverityStatusAndResolvedAt(t *testing.T) {
 		t.Fatalf("Save incident: %v", err)
 	}
 	if err := stor.Graph().SaveNode(ctx, &models.Node{
-		ID:        "inc-4082",
-		Type:      models.NodeTypeIncident,
-		Label:     "Connection pool exhaustion",
+		ID:         "inc-4082",
+		Type:       models.NodeTypeIncident,
+		Label:      "Connection pool exhaustion",
 		Attributes: map[string]any{"service": "payments-db"},
-		CreatedAt: incidentTime,
-		UpdatedAt: incidentTime,
+		CreatedAt:  incidentTime,
+		UpdatedAt:  incidentTime,
 	}); err != nil {
 		t.Fatalf("SaveNode: %v", err)
 	}
