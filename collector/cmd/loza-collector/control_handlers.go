@@ -59,6 +59,7 @@ func (s *collectorState) handleStatus(w http.ResponseWriter, r *http.Request) {
 			"max_inflight_events":   s.config().maxInflightEvents,
 			"max_queue_bytes":       s.config().maxQueueBytes,
 		},
+		"sinks": s.collectSinkStatuses(),
 	})
 }
 
@@ -67,15 +68,7 @@ func (s *collectorState) handleSinks(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	sinks := s.sinksForShutdown()
-	out := make([]map[string]any, 0, len(sinks))
-	for _, sink := range sinks {
-		out = append(out, sinkStatus(sink.Name, s.effectiveSinkHealthy(), ""))
-	}
-	if len(out) == 0 && s.ingestSink != nil {
-		out = append(out, sinkStatus(s.ingestSink.Name(), s.effectiveSinkHealthy(), ""))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"sinks": out})
+	writeJSON(w, http.StatusOK, map[string]any{"sinks": s.collectSinkStatuses()})
 }
 
 func (s *collectorState) handleSink(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +78,7 @@ func (s *collectorState) handleSink(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	if sink, ok := s.findSinkByName(name); ok {
-		writeJSON(w, http.StatusOK, sinkStatus(sink.Name, s.effectiveSinkHealthy(), ""))
+		writeJSON(w, http.StatusOK, s.sinkStatusFor(sink.Name, s.effectiveSinkHealthy(), ""))
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "sink_not_found"})
@@ -114,18 +107,21 @@ func (s *collectorState) handleSinkTest(w http.ResponseWriter, r *http.Request) 
 	if err == nil {
 		err = sink.Sink.Flush(ctx)
 	}
-	result := sinkStatus(sink.Name, err == nil, "")
-	result["latency_ms"] = time.Since(start).Milliseconds()
-	result["tested_at"] = time.Now().UTC().Format(time.RFC3339Nano)
-	result["check"] = "writeability"
 	if err != nil {
 		s.sinkHealthy.Store(false)
 		s.metrics.sinkWriteErrors.Add(1)
-		result["last_error"] = err.Error()
+		result := s.sinkStatusFor(sink.Name, false, err.Error())
+		result["latency_ms"] = time.Since(start).Milliseconds()
+		result["tested_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		result["check"] = "writeability"
 		writeJSON(w, http.StatusServiceUnavailable, result)
 		return
 	}
 	s.sinkHealthy.Store(true)
+	result := s.sinkStatusFor(sink.Name, true, "")
+	result["latency_ms"] = time.Since(start).Milliseconds()
+	result["tested_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+	result["check"] = "writeability"
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -145,15 +141,36 @@ func (s *collectorState) uptimeSeconds(now time.Time) int64 {
 	return int64(now.Sub(s.startedAt) / time.Second)
 }
 
+func (s *collectorState) sinkStatusFor(name string, healthy bool, lastErr string) map[string]any {
+	result := sinkStatus(name, healthy, lastErr)
+	result["events_written"] = s.metrics.eventsAccepted.Load()
+	result["errors"] = s.metrics.sinkWriteErrors.Load()
+	return result
+}
+
+func (s *collectorState) collectSinkStatuses() []map[string]any {
+	sinks := s.sinksForShutdown()
+	out := make([]map[string]any, 0, len(sinks))
+	for _, sink := range sinks {
+		out = append(out, s.sinkStatusFor(sink.Name, s.effectiveSinkHealthy(), ""))
+	}
+	if len(out) == 0 && s.ingestSink != nil {
+		out = append(out, s.sinkStatusFor(s.ingestSink.Name(), s.effectiveSinkHealthy(), ""))
+	}
+	return out
+}
+
 func sinkStatus(name string, healthy bool, lastErr string) map[string]any {
 	status := "healthy"
 	if !healthy {
 		status = "down"
 	}
 	result := map[string]any{
-		"name":          name,
-		"status":        status,
-		"circuit_state": "not_configured",
+		"name":           name,
+		"status":         status,
+		"circuit_state":  "not_configured",
+		"events_written": int64(0),
+		"errors":         int64(0),
 	}
 	if lastErr != "" {
 		result["last_error"] = lastErr
