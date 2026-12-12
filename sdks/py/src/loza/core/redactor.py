@@ -33,6 +33,9 @@ DEFAULT_KEYS = {
 }
 
 
+_IMMUTABLE_LEAF_TYPES = frozenset({type(None), str, int, float, bool, bytes})
+
+
 def _walk(value: Any, fn: Callable[[str, Any], tuple[bool, Any]]) -> Any:
     if isinstance(value, dict):
         out = {}
@@ -41,10 +44,13 @@ def _walk(value: Any, fn: Callable[[str, Any], tuple[bool, Any]]) -> Any:
             if keep:
                 out[key] = _walk(new_value, fn)
         return out
-    if isinstance(value, (list, tuple)):
-        rebuilt = [_walk(item, fn) for item in value]
-        return tuple(rebuilt) if isinstance(value, tuple) else rebuilt
-    return value
+    if isinstance(value, list):
+        return [_walk(item, fn) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_walk(item, fn) for item in value)
+    if value is None or type(value) in _IMMUTABLE_LEAF_TYPES:
+        return value
+    return copy.deepcopy(value)
 
 
 def _stable_text(value: Any) -> str:
@@ -89,7 +95,10 @@ def _matches_key(key: str, wanted: set[str]) -> bool:
     ``user_api_key``, ``x-api-key``, and ``db.password.reset`` match without
     substring false positives such as ``tokenizer_mode``.
     """
-    key_segments = _split_key_segments(key)
+    lowered = key.lower()
+    if lowered in wanted:
+        return True
+    key_segments = _split_key_segments(lowered)
     if not key_segments:
         return False
     for term in wanted:
@@ -99,16 +108,41 @@ def _matches_key(key: str, wanted: set[str]) -> bool:
     return False
 
 
+def _compile_key_matcher(*keys: str) -> Callable[[str], bool]:
+    """Compile a case-insensitive exact/compound key matcher for ``keys``."""
+    wanted = {key.lower() for key in keys}
+    if not wanted:
+        return lambda _key: False
+
+    segment_terms = sorted(
+        {segs for term in wanted if (segs := _split_key_segments(term))},
+        key=lambda segs: (-len(segs), -sum(len(s) for s in segs), segs),
+    )
+    if segment_terms:
+        term_patterns = (r"[_.-]+".join(re.escape(seg) for seg in segs) for segs in segment_terms)
+        pattern = re.compile(rf"(?:^|[_.-])(?:{'|'.join(term_patterns)})(?:$|[_.-])")
+    else:
+        pattern = None
+
+    def _matches(key: str) -> bool:
+        lowered = key.lower()
+        if lowered in wanted:
+            return True
+        return pattern is not None and pattern.search(lowered) is not None
+
+    return _matches
+
+
 def redact(*keys: str) -> Redactor:
     """Alias for redact_keys."""
     return redact_keys(*keys)
 
 
 def redact_keys(*keys: str) -> Redactor:
-    wanted = {key.lower() for key in keys}
+    matches = _compile_key_matcher(*keys)
     return lambda payload: _walk(
-        copy.deepcopy(payload),
-        lambda key, value: (True, REDACTED_VALUE) if _matches_key(key, wanted) else (True, value),
+        payload,
+        lambda key, value: (True, REDACTED_VALUE) if matches(key) else (True, value),
     )
 
 
@@ -122,28 +156,26 @@ def noop_redactor() -> Redactor:
 
 
 def hash_keys(*keys: str) -> Redactor:
-    wanted = {key.lower() for key in keys}
+    matches = _compile_key_matcher(*keys)
     return lambda payload: _walk(
-        copy.deepcopy(payload),
-        lambda key, value: (True, _hash(value)) if _matches_key(key, wanted) else (True, value),
+        payload,
+        lambda key, value: (True, _hash(value)) if matches(key) else (True, value),
     )
 
 
 def drop_keys(*keys: str) -> Redactor:
-    wanted = {key.lower() for key in keys}
+    matches = _compile_key_matcher(*keys)
     return lambda payload: _walk(
-        copy.deepcopy(payload),
-        lambda key, value: (False, value) if _matches_key(key, wanted) else (True, value),
+        payload,
+        lambda key, value: (False, value) if matches(key) else (True, value),
     )
 
 
 def mask_keys(*keys: str, prefix: int = 2, suffix: int = 2) -> Redactor:
-    wanted = {key.lower() for key in keys}
+    matches = _compile_key_matcher(*keys)
     return lambda payload: _walk(
-        copy.deepcopy(payload),
-        lambda key, value: (
-            (True, _mask(value, prefix=prefix, suffix=suffix)) if _matches_key(key, wanted) else (True, value)
-        ),
+        payload,
+        lambda key, value: (True, _mask(value, prefix=prefix, suffix=suffix)) if matches(key) else (True, value),
     )
 
 
@@ -158,7 +190,7 @@ def redact_key_patterns(*patterns: str) -> Redactor:
                     return True, REDACTED_VALUE
             return True, value
 
-        return _walk(copy.deepcopy(payload), _check)
+        return _walk(payload, _check)
 
     return _apply
 
@@ -175,7 +207,7 @@ def redact_value_patterns(*patterns: str) -> Redactor:
                         return True, REDACTED_VALUE
             return True, value
 
-        return _walk(copy.deepcopy(payload), _check)
+        return _walk(payload, _check)
 
     return _apply
 
