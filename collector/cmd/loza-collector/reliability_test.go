@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	collectorconfig "github.com/astraive/loza/collector/internal/config"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"golang.org/x/time/rate"
 )
@@ -750,5 +751,619 @@ func TestSpoolReplayQuarantinesDecryptionFailureDistinctly(t *testing.T) {
 	// The decryption failure must be logged instead of being silently swallowed.
 	if !strings.Contains(logs.String(), "spool_replay_decrypt_failed") {
 		t.Fatalf("expected a decryption failure log entry, got: %s", logs.String())
+	}
+}
+
+type switchableSink struct {
+	mu          sync.Mutex
+	failNext    int
+	failIDs     map[string]bool
+	failAll     bool
+	err         error
+	events      [][]byte
+	attempts    int
+	onAttemptCh chan struct{}
+}
+
+func (s *switchableSink) Name() string { return "switchable" }
+
+func (s *switchableSink) WriteEvent(_ context.Context, encoded []byte, _ *collectorevent.Event) error {
+	s.mu.Lock()
+	s.attempts++
+	notify := s.onAttemptCh
+	var ev map[string]any
+	_ = json.Unmarshal(encoded, &ev)
+	id, _ := ev["event_id"].(string)
+	shouldFail := s.failAll || (s.failIDs != nil && s.failIDs[id])
+	if !shouldFail && s.failNext > 0 {
+		s.failNext--
+		shouldFail = true
+	}
+	failErr := s.err
+	if !shouldFail {
+		cp := append([]byte(nil), encoded...)
+		s.events = append(s.events, cp)
+	}
+	s.mu.Unlock()
+	if notify != nil {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	}
+	if shouldFail {
+		if failErr == nil {
+			failErr = context.DeadlineExceeded
+		}
+		return failErr
+	}
+	return nil
+}
+
+func (s *switchableSink) Flush(_ context.Context) error { return nil }
+func (s *switchableSink) Close(_ context.Context) error { return nil }
+
+func (s *switchableSink) SetFailAll(fail bool) {
+	s.mu.Lock()
+	s.failAll = fail
+	s.mu.Unlock()
+}
+
+func (s *switchableSink) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.events)
+}
+
+func (s *switchableSink) Attempts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.attempts
+}
+
+func TestSpoolDLQAdvancesCheckpointAndCompacts(t *testing.T) {
+	for _, mode := range []string{"spool", "hybrid"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := testCollectorConfig()
+			cfg.reliabilityMode = mode
+			cfg.spoolDir = t.TempDir()
+			// Tight spool capacity: enough for 2-3 records, far smaller than 10 records.
+			cfg.maxSpoolBytes = 160
+			cfg.spoolFsync = true
+			cfg.retryEnabled = true
+			cfg.retryMaxAttempts = 2
+			cfg.retryInitialBackoff = time.Millisecond
+			cfg.retryMaxBackoff = time.Millisecond
+			cfg.dlqEnabled = true
+			cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
+
+			sink := &switchableSink{
+				failIDs: map[string]bool{"fail-1": true},
+				err:     context.DeadlineExceeded,
+			}
+			state := &collectorState{
+				cfg:          cfg,
+				ingestSink:   sink,
+				rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+				rng:          randSourceForTests(),
+				dedupeSeenAt: make(map[string]time.Time),
+			}
+			state.ready.Store(true)
+			state.sinkHealthy.Store(true)
+			state.spoolHealthy.Store(true)
+			state.diskHealthy.Store(true)
+			if err := state.initReliability(); err != nil {
+				t.Fatalf("init reliability: %v", err)
+			}
+			defer state.closeReliability()
+
+			// Ingest failing event.
+			rec := httptest.NewRecorder()
+			state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"fail-1","event":"bad"}`)))
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("failing event ingest status = %d, want 202", rec.Code)
+			}
+
+			// Wait for durable DLQ write and spool compaction.
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if state.metrics.spoolBytes.Load() == 0 && state.metrics.sinkWriteErrors.Load() >= 1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			if got := state.metrics.spoolBytes.Load(); got != 0 {
+				t.Fatalf("spoolBytes = %d after durable DLQ write, want 0", got)
+			}
+
+			// Verify exactly one DLQ entry (no duplicate between Process and processSpoolEvent).
+			rawDLQ, err := os.ReadFile(cfg.dlqPath)
+			if err != nil {
+				t.Fatalf("read dlq: %v", err)
+			}
+			dlqLines := strings.Split(strings.TrimSpace(string(rawDLQ)), "\n")
+			if len(dlqLines) != 1 || dlqLines[0] == "" {
+				t.Fatalf("DLQ entry count = %d, want 1; content: %q", len(dlqLines), string(rawDLQ))
+			}
+			var dlqEntry struct {
+				Raw string `json:"raw"`
+			}
+			if err := json.Unmarshal([]byte(dlqLines[0]), &dlqEntry); err != nil {
+				t.Fatalf("decode DLQ entry: %v", err)
+			}
+			if !strings.Contains(dlqEntry.Raw, `"event_id":"fail-1"`) {
+				t.Fatalf("unexpected DLQ entry raw: %s", dlqEntry.Raw)
+			}
+
+			// Sustained ingestion after the failed event must keep returning 202 and compacting.
+			const okCount = 10
+			for i := 0; i < okCount; i++ {
+				payload := `{"event_id":"ok-` + string(rune('a'+i)) + `","event":"good-payload"}`
+				rec := httptest.NewRecorder()
+				state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(payload)))
+				if rec.Code != http.StatusAccepted {
+					t.Fatalf("event %d ingest status = %d, want 202 (body: %s)", i, rec.Code, rec.Body.String())
+				}
+				wait := time.Now().Add(2 * time.Second)
+				for time.Now().Before(wait) {
+					if sink.Len() >= i+1 && state.metrics.spoolBytes.Load() == 0 {
+						break
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+
+			if got := sink.Len(); got != okCount {
+				t.Fatalf("delivered events = %d, want %d", got, okCount)
+			}
+			if got := state.metrics.spoolBytes.Load(); got != 0 {
+				t.Fatalf("final spoolBytes = %d, want 0", got)
+			}
+			spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+			st, err := os.Stat(spoolPath)
+			if err != nil {
+				t.Fatalf("stat spool: %v", err)
+			}
+			if st.Size() != 0 {
+				t.Fatalf("spool file size = %d, want 0", st.Size())
+			}
+		})
+	}
+}
+
+func TestSpoolDLQDisabledPreservesEventUntilRecovery(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 5 * time.Millisecond
+	cfg.retryMaxBackoff = 10 * time.Millisecond
+	cfg.dlqEnabled = false
+
+	sink := &switchableSink{
+		failAll: true,
+		err:     context.DeadlineExceeded,
+	}
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	rec := httptest.NewRecorder()
+	state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"retain-1","event":"a"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ingest status = %d, want 202", rec.Code)
+	}
+
+	// Wait for at least 2 retry attempts while sink is down.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Attempts() >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sink.Attempts() < 2 {
+		t.Fatalf("expected in-place retries while sink is down, got %d attempts", sink.Attempts())
+	}
+
+	// Checkpoint must remain pinned at 0 and spool must retain the event.
+	state.spoolMu.Lock()
+	pos := state.spoolProcessedPos
+	state.spoolMu.Unlock()
+	if pos != 0 {
+		t.Fatalf("spoolProcessedPos advanced to %d while DLQ is disabled", pos)
+	}
+	if state.metrics.spoolBytes.Load() == 0 {
+		t.Fatal("spoolBytes truncated to 0 while DLQ is disabled")
+	}
+
+	// Recover the sink; the pinned event must be delivered and the spool compacted.
+	sink.SetFailAll(false)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("delivered events after recovery = %d, want 1", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes after recovery = %d, want 0", got)
+	}
+}
+
+func TestSpoolUnwritableDLQPreservesEventUntilRecovery(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 5 * time.Millisecond
+	cfg.retryMaxBackoff = 10 * time.Millisecond
+	cfg.dlqEnabled = true
+	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	sink := &switchableSink{
+		failAll: true,
+		err:     context.DeadlineExceeded,
+	}
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	// Initialize processor and break its DLQ file handle by removing the parent
+	// directory and triggering a RewriteDLQ reopen failure.
+	if err := state.ensureProcessor(); err != nil {
+		t.Fatalf("ensure processor: %v", err)
+	}
+	dlqDir := filepath.Dir(cfg.dlqPath)
+	if err := os.RemoveAll(dlqDir); err != nil {
+		t.Fatalf("remove dlq dir: %v", err)
+	}
+	if err := state.processor.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected RewriteDLQ reopen to fail after removing DLQ directory")
+	}
+
+	rec := httptest.NewRecorder()
+	state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"unwritable-dlq-1","event":"a"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ingest status = %d, want 202", rec.Code)
+	}
+
+	// Wait for multiple attempts with unwritable DLQ.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Attempts() >= 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if sink.Attempts() < 2 {
+		t.Fatalf("expected retries when DLQ write fails, got %d attempts", sink.Attempts())
+	}
+
+	state.spoolMu.Lock()
+	pos := state.spoolProcessedPos
+	state.spoolMu.Unlock()
+	if pos != 0 {
+		t.Fatalf("spoolProcessedPos advanced to %d despite unwritable DLQ", pos)
+	}
+	if state.metrics.spoolBytes.Load() == 0 {
+		t.Fatal("spoolBytes truncated to 0 despite unwritable DLQ")
+	}
+
+	// Once sink recovers, the pinned event must be delivered and spool compacted.
+	sink.SetFailAll(false)
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("delivered events after recovery = %d, want 1", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes after recovery = %d, want 0", got)
+	}
+}
+
+func TestSpoolQuarantinedRecordAdvancesCheckpoint(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.schemaMode = "quarantine"
+	cfg.schemaSchemaVersion = "1.0"
+	cfg.schemaEventVersion = "1.0"
+	cfg.schemaQuarantinePath = filepath.Join(t.TempDir(), "quarantine.ndjson")
+	cfg.schemaRegistry = []collectorconfig.SchemaRegistryEntry{{
+		SchemaVersion:  "1.0",
+		EventVersion:   "1.0",
+		RequiredFields: []string{"event_id", "timestamp", "required_field"},
+	}}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	// Append directly to spool (bypassing HTTP schema pre-check) so the processor's
+	// quarantine path handles record 1 and delivers record 2.
+	invalidRaw := []byte(`{"event_id":"q-1","timestamp":"2026-01-01T00:00:00Z","schema_version":"1.0","event_version":"1.0"}`)
+	validRaw := []byte(`{"event_id":"q-2","timestamp":"2026-01-01T00:00:00Z","schema_version":"1.0","event_version":"1.0","required_field":"ok"}`)
+	if err := state.appendAndEnqueueSpool(invalidRaw); err != nil {
+		t.Fatalf("append invalid record: %v", err)
+	}
+	if err := state.appendAndEnqueueSpool(validRaw); err != nil {
+		t.Fatalf("append valid record: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("delivered valid events = %d, want 1", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d after quarantine + valid delivery, want 0", got)
+	}
+
+	qRaw, err := os.ReadFile(cfg.schemaQuarantinePath)
+	if err != nil {
+		t.Fatalf("read quarantine file: %v", err)
+	}
+	var qEntry struct {
+		Raw string `json:"raw"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(qRaw), &qEntry); err != nil {
+		t.Fatalf("decode quarantine entry: %v (content: %q)", err, string(qRaw))
+	}
+	if !strings.Contains(qEntry.Raw, `"event_id":"q-1"`) {
+		t.Fatalf("expected quarantined record in quarantine file, got %q", qEntry.Raw)
+	}
+}
+
+func TestSpoolShutdownDuringRetryBackoffSkipsDLQAndPreservesRecord(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.retryEnabled = true
+	cfg.retryMaxAttempts = 3
+	cfg.retryInitialBackoff = 5 * time.Second
+	cfg.retryMaxBackoff = 5 * time.Second
+	cfg.dlqEnabled = true
+	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	attemptCh := make(chan struct{}, 4)
+	sink := &switchableSink{
+		failAll:     true,
+		err:         context.DeadlineExceeded,
+		onAttemptCh: attemptCh,
+	}
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"shutdown-backoff-1","event":"a"}`)))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ingest status = %d, want 202", rec.Code)
+	}
+
+	// Wait until the first delivery attempt fails and enters the 5s retry backoff.
+	select {
+	case <-attemptCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first delivery attempt")
+	}
+
+	// Trigger shutdown cancellation during retry backoff.
+	start := time.Now()
+	state.reliabilityCancel()
+	state.closeReliability()
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("shutdown during retry backoff took %v, expected immediate exit", elapsed)
+	}
+
+	// DLQ must be empty because shutdown interrupted retry backoff.
+	rawDLQ, err := os.ReadFile(cfg.dlqPath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read dlq: %v", err)
+	}
+	if strings.TrimSpace(string(rawDLQ)) != "" {
+		t.Fatalf("unexpected DLQ write during shutdown backoff: %q", string(rawDLQ))
+	}
+
+	// Spool checkpoint must remain at 0 and spool file must still contain the record.
+	if state.spoolProcessedPos != 0 {
+		t.Fatalf("spoolProcessedPos = %d, want 0", state.spoolProcessedPos)
+	}
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	spoolData, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatalf("read spool: %v", err)
+	}
+	if !strings.Contains(string(spoolData), `"event_id":"shutdown-backoff-1"`) {
+		t.Fatalf("record lost from spool on shutdown: %q", string(spoolData))
+	}
+}
+
+func TestSpoolCrashRecoveryAfterDLQAndDeliveredRecords(t *testing.T) {
+	spoolDir := t.TempDir()
+	dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = spoolDir
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.retryEnabled = true
+	cfg.retryMaxAttempts = 1
+	cfg.retryInitialBackoff = time.Millisecond
+	cfg.retryMaxBackoff = time.Millisecond
+	cfg.dlqEnabled = true
+	cfg.dlqPath = dlqPath
+
+	// Seed spool with 3 records:
+	// 1. fail-1 (fails -> DLQ)
+	// 2. ok-2 (succeeds -> delivered)
+	// 3. pending-3 (remains unprocessed when collector stops)
+	spoolPath := filepath.Join(spoolDir, cfg.spoolFile)
+	r1 := `{"event_id":"fail-1","event":"first"}` + "\n"
+	r2 := `{"event_id":"ok-2","event":"second"}` + "\n"
+	r3 := `{"event_id":"pending-3","event":"third"}` + "\n"
+	if err := os.WriteFile(spoolPath, []byte(r1+r2+r3), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Run instance 1: open spool and process only records 1 and 2 via processSpoolEvent
+	// (simulating a crash right after record 2 completes and updates .pos, before record 3).
+	sink1 := &switchableSink{
+		failIDs: map[string]bool{"fail-1": true},
+		err:     context.DeadlineExceeded,
+	}
+	spoolFile, err := os.OpenFile(spoolPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open spool: %v", err)
+	}
+	state1 := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink1,
+		spoolFile:    spoolFile,
+		spoolPosFile: spoolPath + ".pos",
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state1.reliabilityCtx, state1.reliabilityCancel = context.WithCancel(context.Background())
+
+	item1 := spoolDelivery{
+		payload:     []byte(strings.TrimSpace(r1)),
+		startOffset: 0,
+		endOffset:   int64(len(r1)),
+	}
+	item2 := spoolDelivery{
+		payload:     []byte(strings.TrimSpace(r2)),
+		startOffset: int64(len(r1)),
+		endOffset:   int64(len(r1) + len(r2)),
+	}
+	if outcome := state1.processSpoolEvent(item1); outcome != spoolOutcomeDone {
+		t.Fatalf("record 1 outcome = %v, want spoolOutcomeDone", outcome)
+	}
+	if outcome := state1.processSpoolEvent(item2); outcome != spoolOutcomeDone {
+		t.Fatalf("record 2 outcome = %v, want spoolOutcomeDone", outcome)
+	}
+	state1.closeReliability()
+
+	if got := sink1.Len(); got != 1 {
+		t.Fatalf("instance 1 delivered = %d, want 1", got)
+	}
+	rawDLQ, err := os.ReadFile(dlqPath)
+	if err != nil {
+		t.Fatalf("read dlq: %v", err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(rawDLQ)), "\n"); len(lines) != 1 {
+		t.Fatalf("DLQ lines = %d, want 1", len(lines))
+	}
+
+	// Restart as instance 2 with a healthy sink; replaySpool must read the persisted .pos
+	// and deliver ONLY pending-3 (zero replay of fail-1 or ok-2).
+	sink2 := &capturedSink{}
+	state2 := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink2,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability on restart: %v", err)
+	}
+	defer state2.closeReliability()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink2.Len() == 1 && state2.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if got := sink2.Len(); got != 1 {
+		t.Fatalf("replayed events on restart = %d, want 1 (only pending-3)", got)
+	}
+	sink2.mu.Lock()
+	replayed := string(sink2.events[0])
+	sink2.mu.Unlock()
+	if !strings.Contains(replayed, `"event_id":"pending-3"`) {
+		t.Fatalf("unexpected replayed event: %s", replayed)
+	}
+	if got := state2.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes after restart replay = %d, want 0", got)
 	}
 }

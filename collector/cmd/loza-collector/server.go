@@ -274,6 +274,7 @@ func runCollector(cfg collectorConfig) error {
 		DLQOnSecondaryFail:      cfg.dlqOnSecondaryFail,
 		DLQOnFallbackFail:       state.config().dlqOnFallbackFail,
 		DLQOnPolicyFail:         state.config().dlqOnPolicyFail,
+		DurabilitySync:          cfg.spoolFsync,
 		DedupeEnabled:           state.dedupeEnabled(),
 		DedupeKey:               cfg.dedupeKey,
 		DedupeWindow:            cfg.dedupeWindow,

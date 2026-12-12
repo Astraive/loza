@@ -1,6 +1,7 @@
 package processing
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -187,5 +188,115 @@ func assertSingleValidRecord(t *testing.T, got []byte, raw []byte) {
 	}
 	if gotRaw, _ := entry["raw"].(string); gotRaw != string(raw) {
 		t.Fatalf("raw event mismatch: got %q, want %q", gotRaw, string(raw))
+	}
+}
+
+type syncingFile struct {
+	mu      sync.Mutex
+	data    []byte
+	syncs   int
+	syncErr error
+}
+
+func (f *syncingFile) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.data = append(f.data, p...)
+	return len(p), nil
+}
+
+func (f *syncingFile) Sync() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncs++
+	return f.syncErr
+}
+
+func (f *syncingFile) Close() error { return nil }
+
+func TestWriteDLQReturnsErrDLQDisabledWhenDisabled(t *testing.T) {
+	p := &Processor{
+		cfg: Config{DLQEnabled: false},
+	}
+	if err := p.WriteDLQ([]byte(`{"event":"a"}`), errors.New("boom")); !errors.Is(err, ErrDLQDisabled) {
+		t.Fatalf("WriteDLQ error = %v, want ErrDLQDisabled", err)
+	}
+}
+
+func TestDurabilitySyncCallsSyncOnDLQAndQuarantine(t *testing.T) {
+	dlqFile := &syncingFile{}
+	qFile := &syncingFile{}
+	p := &Processor{
+		cfg: Config{
+			DLQEnabled:     true,
+			DurabilitySync: true,
+		},
+		dlqFile:        dlqFile,
+		quarantineFile: qFile,
+	}
+
+	if err := p.WriteDLQ([]byte(`{"event":"dlq-sync"}`), errors.New("boom")); err != nil {
+		t.Fatalf("WriteDLQ error = %v", err)
+	}
+	if dlqFile.syncs != 1 {
+		t.Fatalf("DLQ syncs = %d, want 1", dlqFile.syncs)
+	}
+
+	if err := p.writeQuarantine([]byte(`{"event":"q-sync"}`), errors.New("bad schema")); err != nil {
+		t.Fatalf("writeQuarantine error = %v", err)
+	}
+	if qFile.syncs != 1 {
+		t.Fatalf("quarantine syncs = %d, want 1", qFile.syncs)
+	}
+
+	// Sync error must propagate so callers do not treat the write as durable.
+	dlqFile.syncErr = errors.New("fsync failed")
+	if err := p.WriteDLQ([]byte(`{"event":"dlq-sync-fail"}`), errors.New("boom")); err == nil {
+		t.Fatal("expected DLQ sync error to propagate")
+	}
+	qFile.syncErr = errors.New("quarantine fsync failed")
+	if err := p.writeQuarantine([]byte(`{"event":"q-sync-fail"}`), errors.New("bad schema")); err == nil {
+		t.Fatal("expected quarantine sync error to propagate")
+	}
+}
+
+func TestProcessSetsDurabilityResultFieldsAndSkipsDLQOnCanceledContext(t *testing.T) {
+	dlqFile := &syncingFile{}
+	p := &Processor{
+		cfg: Config{
+			DeliveryPolicy:      "require_primary",
+			RetryEnabled:        true,
+			RetryMaxAttempts:    2,
+			RetryInitialBackoff: time.Millisecond,
+			RetryMaxBackoff:     time.Millisecond,
+			DLQEnabled:          true,
+			DLQOnPrimaryFail:    true,
+			DurabilitySync:      true,
+		},
+		primarySink: &alwaysFailSink{err: errors.New("primary failed")},
+		dlqFile:     dlqFile,
+	}
+
+	// Normal failure writes and syncs DLQ and sets DLQWritten=true.
+	res := p.Process(context.Background(), []byte(`{"event":"normal-fail"}`))
+	if res.Err == nil || !res.DLQWritten || res.DLQErr != nil {
+		t.Fatalf("unexpected result on durable DLQ write: %+v", res)
+	}
+	if dlqFile.syncs != 1 {
+		t.Fatalf("DLQ syncs = %d, want 1", dlqFile.syncs)
+	}
+
+	// Canceled context must skip DLQ write so shutdown leaves the record in spool.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resCanceled := p.Process(ctx, []byte(`{"event":"canceled-fail"}`))
+	if resCanceled.Err == nil {
+		t.Fatal("expected error on canceled context")
+	}
+	if resCanceled.DLQWritten {
+		t.Fatalf("expected DLQWritten=false on canceled context, got %+v", resCanceled)
+	}
+	if dlqFile.syncs != 1 {
+		t.Fatalf("DLQ syncs increased to %d on canceled context, want 1", dlqFile.syncs)
 	}
 }

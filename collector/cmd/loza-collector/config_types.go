@@ -341,6 +341,7 @@ type collectorState struct {
 	spoolMu             sync.Mutex
 	deliveryQueue       chan spoolDelivery
 	deliverySpace       chan struct{}
+	deliveryStop        chan struct{}
 	deliveryWG          sync.WaitGroup
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler

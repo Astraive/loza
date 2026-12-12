@@ -87,6 +87,7 @@ func (s *collectorState) ensureProcessor() error {
 		DLQOnSecondaryFail:      cfg.dlqOnSecondaryFail,
 		DLQOnFallbackFail:       cfg.dlqOnFallbackFail,
 		DLQOnPolicyFail:         cfg.dlqOnPolicyFail,
+		DurabilitySync:          cfg.spoolFsync,
 		DedupeEnabled:           s.dedupeEnabled(),
 		DedupeKey:               cfg.dedupeKey,
 		DedupeWindow:            cfg.dedupeWindow,
