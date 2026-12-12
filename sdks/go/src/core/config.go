@@ -33,34 +33,38 @@ type DuplicateFieldPolicy int
 const (
 	// CanonicalWins keeps the canonical value and silently drops the attr (default).
 	CanonicalWins DuplicateFieldPolicy = iota
+	// UserWins lets user attrs overwrite canonical fields when possible.
+	UserWins
+	// KeepBoth keeps the canonical value and moves the conflicting
+	// attr under an "attrs" key.
+	KeepBoth
+	// Reserved for legacy DropDuplicateAttr numeric value (3).
+	_
+	// ErrorOnDuplicate returns an error when a custom attr conflicts with a canonical field.
+	ErrorOnDuplicate
+
+	// FirstWins keeps the first canonical value for duplicate canonical attrs.
+	FirstWins = CanonicalWins
+	// LastWins lets the latest duplicate attr overwrite canonical fields when possible.
+	LastWins = UserWins
+
 	// AttrWins overwrites the canonical field with the attr value.
 	//
 	// Deprecated: Use UserWins.
-	AttrWins
+	AttrWins = UserWins
+	// AttrsWin lets attrs overwrite canonical fields when possible.
+	//
+	// Deprecated: Use UserWins.
+	AttrsWin = UserWins
 	// KeepBothUnderAttrs keeps the canonical value and moves the conflicting
 	// attr under an "attrs" key.
 	//
 	// Deprecated: Use KeepBoth.
-	KeepBothUnderAttrs
+	KeepBothUnderAttrs = KeepBoth
 	// DropDuplicateAttr silently drops the attr (same as CanonicalWins).
 	//
 	// Deprecated: Use CanonicalWins.
-	DropDuplicateAttr
-	// ErrorOnDuplicate returns an error when a custom attr conflicts with a canonical field.
-	ErrorOnDuplicate
-
-	// KeepBoth is alias for KeepBothUnderAttrs.
-	KeepBoth = KeepBothUnderAttrs
-	// UserWins lets user attrs overwrite canonical fields when possible.
-	UserWins = AttrWins
-	// AttrsWin lets attrs overwrite canonical fields when possible.
-	//
-	// Deprecated: Use UserWins.
-	AttrsWin = AttrWins
-	// FirstWins keeps the first canonical value for duplicate canonical attrs.
-	FirstWins = CanonicalWins
-	// LastWins lets the latest duplicate attr overwrite canonical fields when possible.
-	LastWins = AttrWins
+	DropDuplicateAttr DuplicateFieldPolicy = 3
 )
 
 // ── Checkpoint config ─────────────────────────────────────────────────────────
