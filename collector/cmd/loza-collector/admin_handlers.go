@@ -115,6 +115,10 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	keyID, err := generateKeyID()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "token_generation_failed"})
+		return
+	}
 	scope, scoped := keyManagementScope(r)
 	if scoped && env != scope.Environment {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_mismatch"})

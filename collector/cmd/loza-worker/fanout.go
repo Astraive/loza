@@ -342,7 +342,7 @@ func validateWorkerSQLType(typ string) (string, error) {
 		}
 	}
 	for _, r := range typ {
-		if !(r >= 'A' && r <= 'Z') && !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9') &&
+		if (r < 'A' || r > 'Z') && (r < 'a' || r > 'z') && (r < '0' || r > '9') &&
 			r != '_' && r != ' ' && r != '(' && r != ')' && r != ',' {
 			return "", fmt.Errorf("invalid sql type %q", typ)
 		}

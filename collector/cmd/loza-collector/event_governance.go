@@ -41,10 +41,7 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 		return raw, err
 	}
 
-	modified := false
-	if normalizeCanonicalAliases(payload) {
-		modified = true
-	}
+	modified := normalizeCanonicalAliases(payload)
 	if s.applyIdentity(payload) {
 		modified = true
 	}

@@ -97,7 +97,7 @@ storage:
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("chdir: %v", err)
 	}
-	defer os.Chdir(origDir)
+	defer func() { _ = os.Chdir(origDir) }()
 
 	cfg, err := Default()
 	if err != nil {
@@ -133,7 +133,7 @@ func TestDefaultEnvOverridesUserFile(t *testing.T) {
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("chdir: %v", err)
 	}
-	defer os.Chdir(origDir)
+	defer func() { _ = os.Chdir(origDir) }()
 
 	// Env should win over user file
 	t.Setenv("CORTEX_SERVER_PORT", "5555")
@@ -992,7 +992,9 @@ func TestValidateProductionWithoutAuthentication(t *testing.T) {
 func TestCORTEXEnvOverride(t *testing.T) {
 	t.Setenv("CORTEX_ENV", " Production ")
 	cfg := &Config{}
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Environment != "production" {
 		t.Fatalf("Environment = %q, want production", cfg.Environment)
 	}

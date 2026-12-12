@@ -584,20 +584,6 @@ func (q *Queue) hasReadyEvent() bool {
 	return false
 }
 
-// hasReadyRetry reports whether a previously failed event has reached its
-// retry deadline and is ready to be re-attempted. Fresh events (with no
-// deadline) are excluded so normal batching behavior is preserved. The caller
-// must hold q.mu.
-func (q *Queue) hasReadyRetry() bool {
-	now := time.Now()
-	for _, e := range q.events {
-		if !e.nextAttempt.IsZero() && !e.nextAttempt.After(now) {
-			return true
-		}
-	}
-	return false
-}
-
 // earliestRetry returns the soonest future retry deadline among queued
 // events, or the zero time if there are none. The caller must hold q.mu.
 func (q *Queue) earliestRetry() time.Time {

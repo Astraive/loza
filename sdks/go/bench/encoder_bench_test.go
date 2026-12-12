@@ -15,8 +15,8 @@ func BenchmarkEncoder(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.encode"})
-		loza.Enrich(ctx, loza.String("user.id", "u-1"), loza.Int("status_code", 200))
-		loza.Finish(ctx, "success")
+		_ = loza.Enrich(ctx, loza.String("user.id", "u-1"), loza.Int("status_code", 200))
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }

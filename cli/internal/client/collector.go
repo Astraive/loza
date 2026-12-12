@@ -439,10 +439,6 @@ func WatchStream(ctx context.Context, baseURL string, filters map[string]string)
 	return resp.Body, nil
 }
 
-func expectStatus(url string, want int) error {
-	return expectStatusContext(context.Background(), url, want)
-}
-
 func expectStatusContext(ctx context.Context, url string, want int) error {
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()

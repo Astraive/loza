@@ -47,7 +47,7 @@ func MiddlewareWithConfig(cfg Config) echopkg.MiddlewareFunc {
 						// The panic is intentionally propagated to the caller, but the
 						// event started above must still be finished and emitted so it
 						// is not orphaned when recovery is disabled.
-						loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", http.StatusInternalServerError))
+						_ = loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", http.StatusInternalServerError))
 						emitEvent(ctx, eventName)
 						panic(rec)
 					}
@@ -55,7 +55,7 @@ func MiddlewareWithConfig(cfg Config) echopkg.MiddlewareFunc {
 						_ = c.NoContent(http.StatusInternalServerError)
 					}
 					err = panicErr{value: rec}
-					loza.FinishError(ctx, err, loza.Int("status_code", c.Response().Status))
+					_ = loza.FinishError(ctx, err, loza.Int("status_code", c.Response().Status))
 					emitEvent(ctx, eventName)
 				}
 			}()
@@ -66,9 +66,9 @@ func MiddlewareWithConfig(cfg Config) echopkg.MiddlewareFunc {
 				// event records it. Returning nil prevents Echo's ServeHTTP from
 				// invoking the HTTP error handler a second time for the same error.
 				c.Error(err)
-				loza.FinishError(ctx, err, loza.Int("status_code", c.Response().Status))
+				_ = loza.FinishError(ctx, err, loza.Int("status_code", c.Response().Status))
 			} else {
-				loza.Finish(ctx, "success", loza.Int("status_code", c.Response().Status))
+				_ = loza.Finish(ctx, "success", loza.Int("status_code", c.Response().Status))
 			}
 			emitEvent(ctx, eventName)
 			return nil

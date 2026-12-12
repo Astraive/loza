@@ -97,15 +97,16 @@ python conformance/verify.py
 
 | Language | Formatter        | Linter             | Config Location         |
 |----------|------------------|--------------------|-------------------------|
-| Go       | `gofmt`          | `golangci-lint`    | `collector/.golangci.yml` |
+| Go       | `gofmt`          | `golangci-lint`    | `.golangci.yml`         |
 | Python   | `ruff format`    | `ruff check`, `mypy` | `sdks/py/pyproject.toml` |
 | Rust     | `rustfmt`        | `clippy`           | `sdks/rs/rustfmt.toml`  |
 | JavaScript | `prettier`     | `eslint`           | `sdks/js/.eslintrc`     |
 
-All Go code must pass `gofmt -s` and `golangci-lint run` before submission. CI enforces both.
-Run `make fmt` to format all Go source files in place, and `make fmt-check` to verify
-formatting without modifying files. `make fmt-check` is the same check enforced by the Go CI
-workflows; it fails if any Go file is not gofmt-clean.
+All Go code must pass `gofmt -s`, `go vet ./...`, and `golangci-lint run` before submission. CI enforces all three.
+Run `make fmt` to format all Go source files in place, `make fmt-check` to verify
+formatting without modifying files, and `make lint-go` to run `go vet` and `golangci-lint`
+across every module declared in `go.work` using the root `.golangci.yml` configuration.
+`make fmt-check` and `make lint-go` are the exact checks enforced by the Go CI workflows.
 
 Python code uses `ruff` for formatting and linting with `mypy` for type checking. Configuration lives in `pyproject.toml`.
 

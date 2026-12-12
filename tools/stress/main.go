@@ -90,23 +90,23 @@ type TestResult struct {
 
 func (tr *TestResult) String() string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("\n=== %s ===\n", tr.Name))
-	sb.WriteString(fmt.Sprintf("Concurrency: %d\n", tr.Concurrency))
-	sb.WriteString(fmt.Sprintf("Duration:    %v\n", tr.Duration))
-	sb.WriteString(fmt.Sprintf("Total Reqs:  %d\n", tr.TotalReqs))
-	sb.WriteString(fmt.Sprintf("Dropped:     %d\n", tr.DroppedReqs))
-	sb.WriteString(fmt.Sprintf("Success:     %d\n", tr.SuccessReqs))
-	sb.WriteString(fmt.Sprintf("Errors:      %d\n", tr.ErrorReqs))
-	sb.WriteString(fmt.Sprintf("RPS:         %.2f\n", tr.RPS))
-	sb.WriteString(fmt.Sprintf("Avg Latency: %v\n", tr.AvgLatency))
-	sb.WriteString(fmt.Sprintf("P50 Latency: %v\n", tr.P50Latency))
-	sb.WriteString(fmt.Sprintf("P95 Latency: %v\n", tr.P95Latency))
-	sb.WriteString(fmt.Sprintf("P99 Latency: %v\n", tr.P99Latency))
-	sb.WriteString(fmt.Sprintf("Max Latency: %v\n", tr.MaxLatency))
-	sb.WriteString(fmt.Sprintf("Min Latency: %v\n", tr.MinLatency))
+	fmt.Fprintf(&sb, "\n=== %s ===\n", tr.Name)
+	fmt.Fprintf(&sb, "Concurrency: %d\n", tr.Concurrency)
+	fmt.Fprintf(&sb, "Duration:    %v\n", tr.Duration)
+	fmt.Fprintf(&sb, "Total Reqs:  %d\n", tr.TotalReqs)
+	fmt.Fprintf(&sb, "Dropped:     %d\n", tr.DroppedReqs)
+	fmt.Fprintf(&sb, "Success:     %d\n", tr.SuccessReqs)
+	fmt.Fprintf(&sb, "Errors:      %d\n", tr.ErrorReqs)
+	fmt.Fprintf(&sb, "RPS:         %.2f\n", tr.RPS)
+	fmt.Fprintf(&sb, "Avg Latency: %v\n", tr.AvgLatency)
+	fmt.Fprintf(&sb, "P50 Latency: %v\n", tr.P50Latency)
+	fmt.Fprintf(&sb, "P95 Latency: %v\n", tr.P95Latency)
+	fmt.Fprintf(&sb, "P99 Latency: %v\n", tr.P99Latency)
+	fmt.Fprintf(&sb, "Max Latency: %v\n", tr.MaxLatency)
+	fmt.Fprintf(&sb, "Min Latency: %v\n", tr.MinLatency)
 	sb.WriteString("Status Codes:\n")
 	for code, count := range tr.StatusCodes {
-		sb.WriteString(fmt.Sprintf("  %d: %d\n", code, count))
+		fmt.Fprintf(&sb, "  %d: %d\n", code, count)
 	}
 	if len(tr.Errors) > 0 {
 		sb.WriteString("Sample Errors:\n")
@@ -114,7 +114,7 @@ func (tr *TestResult) String() string {
 			if i >= 5 {
 				break
 			}
-			sb.WriteString(fmt.Sprintf("  - %s\n", e))
+			fmt.Fprintf(&sb, "  - %s\n", e)
 		}
 	}
 	return sb.String()

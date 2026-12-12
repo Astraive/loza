@@ -845,7 +845,7 @@ func (p *Processor) redactMap(data map[string]interface{}, prefix string) map[st
 
 		// Containers are never redacted based on their own key in allowlist
 		// mode; they are traversed so allowlisted descendants survive.
-		if p.shouldRedactField(fieldPath, key) && !(allowlistMode && isContainer) {
+		if p.shouldRedactField(fieldPath, key) && (!allowlistMode || !isContainer) {
 			result[key] = "[REDACTED]"
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("info", "pii_redacted", map[string]any{"field": fieldPath})

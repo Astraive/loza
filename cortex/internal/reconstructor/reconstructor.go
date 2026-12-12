@@ -478,13 +478,14 @@ func (r *IncidentReconstructor) extractSymptoms(events []*models.CausalEvent) []
 			value, _ := numericAttribute(event.Attributes, "value")
 
 			symptomType := models.SymptomTypeLatencySpike
-			if metricName == "error" || metricName == "error_rate" {
+			switch metricName {
+			case "error", "error_rate":
 				symptomType = models.SymptomTypeErrorRate
-			} else if metricName == "timeout" {
+			case "timeout":
 				symptomType = models.SymptomTypeTimeout
-			} else if metricName == "memory" {
+			case "memory":
 				symptomType = models.SymptomTypeMemoryLeak
-			} else if metricName == "cpu" {
+			case "cpu":
 				symptomType = models.SymptomTypeCPUSpike
 			}
 
@@ -533,7 +534,7 @@ func (r *IncidentReconstructor) extractSymptoms(events []*models.CausalEvent) []
 }
 
 func (r *IncidentReconstructor) computeConfidence(context *models.IncidentContext) float64 {
-	var confidence float64 = 0.5
+	confidence := 0.5
 	cw := r.confidence
 
 	if len(context.CausalChain) > 0 {
