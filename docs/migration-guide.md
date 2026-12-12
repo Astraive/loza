@@ -1,4 +1,42 @@
-# LOZA v0.0.1 Migration Guide
+# LOZA Migration Guide
+
+## SDK Configuration Loader Alignment (Unreleased)
+
+All four LOZA SDKs (Go, Python, Rust, and JavaScript) now follow the unified configuration contract in `spec/docs/SDK_CONFORMANCE_CONTRACT.md`.
+
+### Breaking Changes
+
+1. **Precedence flip: `LOZA_*` environment variables now override SDK code config**
+   - **New precedence (highest to lowest):**
+     1. `LOZA_*` environment variables (including `LOZA_DSN`)
+     2. SDK code-level configuration (`NewClient`, `new_client`, `newClient` / `fromEnv(codeConfig)`)
+     3. User config file (explicit per-SDK override -> working-directory `loza.yaml` -> `~/.loza/config.yaml`)
+     4. Built-in SDK defaults
+   - **Action required:** If your application previously set `LOZA_*` environment variables as fallbacks while expecting code-level config passed to `NewClient` / `new_client` / `fromEnv` to win, unset those `LOZA_*` environment variables or move baseline defaults into a user config file (`loza.yaml` or `~/.loza/config.yaml`).
+
+2. **JavaScript SDK: unprefixed environment variables removed**
+   - Unprefixed variables (`SERVICE`, `API_KEY`, `LOG_LEVEL`, `VERSION`, `ENVIRONMENT`, `RELEASE`, `NAMESPACE`, `COLLECTOR_URL`) are no longer read by `@astraive/loza`.
+   - **Action required:** Migrate to canonical `LOZA_*` environment variables:
+     - `SERVICE` -> `LOZA_SERVICE_NAME`
+     - `API_KEY` -> `LOZA_API_KEY`
+     - `LOG_LEVEL` -> `LOZA_LOG_LEVEL`
+     - `VERSION` -> `LOZA_SERVICE_VERSION`
+     - `ENVIRONMENT` -> `LOZA_ENVIRONMENT`
+     - `RELEASE` -> `LOZA_RELEASE`
+     - `NAMESPACE` -> `LOZA_NAMESPACE`
+     - `COLLECTOR_URL` -> `LOZA_COLLECTOR_URL`
+
+3. **Malformed `LOZA_DSN` fails fast**
+   - Go `NewClient`/`LoadFromEnvE`, Python `new_client`/`from_env`, Rust fallible loaders (`new_client`/`Config::try_from_env`), and JavaScript `fromEnv`/`newClient` now return or throw an error on malformed `LOZA_DSN` values instead of silently falling back to defaults. (Rust infallible constructors such as `Config::from_env`, `Config::dev`, `Config::production`, and `Config::test` remain panic-free.)
+
+### Additional Alignment Notes
+
+- **Home config discovery:** All four SDKs now discover `~/.loza/config.yaml` when no explicit per-SDK override (`LOZA_PY_CONFIG`, `LOZA_RS_CONFIG`, `LOZA_JS_CONFIG`) or working-directory `loza.yaml` is present.
+- **Default HTTP timeout:** Aligned to `5000ms` (`5s` / `5.0`) across Go, Python, Rust, and JavaScript.
+
+---
+
+## LOZA v0.0.1 Migration Guide
 
 ## For Existing LOZA Users
 

@@ -60,7 +60,7 @@ impl Default for HTTPClient {
 
 impl HTTPClient {
     pub fn new() -> Self {
-        Self::with_timeout_ms(2_000)
+        Self::with_timeout_ms(5_000)
     }
 
     pub fn with_timeout_ms(timeout_ms: u64) -> Self {
@@ -273,7 +273,7 @@ impl CollectorHttpClient {
             basic_password: None,
             insecure: false,
             auth_header: "Authorization".to_string(),
-            timeout_ms: 2_000,
+            timeout_ms: 5_000,
             sdk_name: "loza-rs".to_string(),
             sdk_version: crate::core::version::sdk_version().to_string(),
             service: None,

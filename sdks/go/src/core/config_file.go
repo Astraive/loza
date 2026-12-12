@@ -17,6 +17,8 @@ type FileConfig struct {
 	ServiceName       string `yaml:"service_name"`
 	ServiceVersion    string `yaml:"service_version"`
 	Environment       string `yaml:"environment"`
+	Level             string `yaml:"level"`
+	APIKey            string `yaml:"api_key"`
 	TenantID          string `yaml:"tenant_id"`
 	BatchSize         int    `yaml:"batch_size"`
 	FlushInterval     string `yaml:"flush_interval"`
@@ -31,9 +33,9 @@ type FileConfig struct {
 // ErrConfigFileNotFound is returned when no config file is found.
 var ErrConfigFileNotFound = errors.New("loza: config file not found")
 
-// LoadFromFile loads configuration from a loza.yaml file.
+// LoadFromFile loads configuration from a loza.yaml or ~/.loza/config.yaml file.
 // If path is empty, it searches for loza.yaml in the current directory,
-// then in the user's home directory (~/.loza/loza.yaml).
+// then in the user's home directory (~/.loza/config.yaml).
 //
 // Returns ErrConfigFileNotFound if no config file is found.
 // Returns a parse error if the file exists but cannot be parsed.
@@ -94,7 +96,7 @@ func findConfigFile() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("loza: resolve user home directory for config file: %w", err)
 	}
-	homePath := filepath.Join(home, ".loza", "loza.yaml")
+	homePath := filepath.Join(home, ".loza", "config.yaml")
 	if _, err := os.Stat(homePath); err == nil {
 		return homePath, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -146,6 +148,14 @@ func mergeFileConfig(base Config, fc FileConfig) Config {
 	}
 	if fc.Environment != "" && base.Environment == "" {
 		base.Environment = fc.Environment
+	}
+	if fc.Level != "" {
+		if lvl, err := parseLevelStrict(fc.Level); err == nil {
+			base.Level = lvl
+		}
+	}
+	if fc.APIKey != "" && base.APIKey == "" {
+		base.APIKey = fc.APIKey
 	}
 	if fc.TenantID != "" && base.TenantID == "" {
 		base.TenantID = fc.TenantID
@@ -200,6 +210,12 @@ func overlayFileConfig(base, override FileConfig) FileConfig {
 	}
 	if override.Environment != "" {
 		base.Environment = override.Environment
+	}
+	if override.Level != "" {
+		base.Level = override.Level
+	}
+	if override.APIKey != "" {
+		base.APIKey = override.APIKey
 	}
 	if override.TenantID != "" {
 		base.TenantID = override.TenantID
@@ -260,14 +276,21 @@ func parseSimpleYAML(content string, fc *FileConfig) error {
 		}
 
 		switch key {
-		case "collector_url":
+		case "collector_url", "collector_endpoint":
 			fc.CollectorURL = value
-		case "service_name":
+		case "service_name", "service":
 			fc.ServiceName = value
-		case "service_version":
+		case "service_version", "version":
 			fc.ServiceVersion = value
 		case "environment":
 			fc.Environment = value
+		case "level", "log_level":
+			if _, err := parseLevelStrict(value); err != nil {
+				return invalidConfigValue(key, value)
+			}
+			fc.Level = value
+		case "api_key":
+			fc.APIKey = value
 		case "tenant_id":
 			fc.TenantID = value
 		case "batch_size":

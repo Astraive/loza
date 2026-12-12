@@ -457,8 +457,8 @@ func TestNewClient_ValidConfig(t *testing.T) {
 	if cfg.MaxBackoff != 30*time.Second {
 		t.Errorf("MaxBackoff = %v, want %v (default)", cfg.MaxBackoff, 30*time.Second)
 	}
-	if cfg.Timeout != 10*time.Second {
-		t.Errorf("Timeout = %v, want %v (default)", cfg.Timeout, 10*time.Second)
+	if cfg.Timeout != 5*time.Second {
+		t.Errorf("Timeout = %v, want %v (default)", cfg.Timeout, 5*time.Second)
 	}
 	if cfg.ConnectionTimeout != 5*time.Second {
 		t.Errorf("ConnectionTimeout = %v, want %v (default)", cfg.ConnectionTimeout, 5*time.Second)
@@ -544,7 +544,7 @@ func TestNewClient_EnvOverridesDefaults(t *testing.T) {
 	}
 }
 
-func TestNewClient_CodeOverridesEnv(t *testing.T) {
+func TestNewClient_EnvOverridesCode(t *testing.T) {
 	os.Setenv("LOZA_COLLECTOR_URL", "http://env-collector:9308")
 	os.Setenv("LOZA_SERVICE_NAME", "env-service")
 	defer func() {
@@ -563,11 +563,11 @@ func TestNewClient_CodeOverridesEnv(t *testing.T) {
 	}
 
 	cfg := client.Config()
-	if cfg.CollectorURL != "http://code-collector:9308" {
-		t.Errorf("CollectorURL = %q, want code value %q", cfg.CollectorURL, "http://code-collector:9308")
+	if cfg.CollectorURL != "http://env-collector:9308" {
+		t.Errorf("CollectorURL = %q, want env value %q", cfg.CollectorURL, "http://env-collector:9308")
 	}
-	if cfg.Service != "code-service" {
-		t.Errorf("Service = %q, want code value %q", cfg.Service, "code-service")
+	if cfg.Service != "env-service" {
+		t.Errorf("Service = %q, want env value %q", cfg.Service, "env-service")
 	}
 }
 

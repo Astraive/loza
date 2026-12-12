@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestNewClient_CodeCompressionOverrideWinsOverEnv(t *testing.T) {
+func TestNewClient_EnvCompressionOverrideWinsOverCode(t *testing.T) {
 	t.Setenv("LOZA_ENABLE_COMPRESSION", "true")
 
 	logger, err := NewClient(
@@ -20,8 +20,8 @@ func TestNewClient_CodeCompressionOverrideWinsOverEnv(t *testing.T) {
 		t.Fatalf("NewClient() error = %v", err)
 	}
 
-	if logger.cfg.EnableCompression {
-		t.Fatalf("expected code-level compression=false to override env=true")
+	if !logger.cfg.EnableCompression {
+		t.Fatalf("expected env compression=true to override code-level compression=false")
 	}
 }
 

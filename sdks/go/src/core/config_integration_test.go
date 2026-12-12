@@ -162,14 +162,14 @@ func TestSDKConfigurationIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("Configuration precedence: code > environment > defaults", func(t *testing.T) {
+	t.Run("Configuration precedence: environment > code > defaults", func(t *testing.T) {
 		// Set environment values that deliberately conflict with the
 		// code-level config below so precedence is observable.
 		t.Setenv("LOZA_SERVICE_NAME", "env-service")
 		t.Setenv("LOZA_COLLECTOR_URL", "http://env-collector:9308")
 		t.Setenv("LOZA_BATCH_SIZE", "150")
 
-		// Code configuration must win over the conflicting environment values.
+		// Environment variables must win over conflicting code-level values.
 		cfg := Config{
 			CollectorURL: "http://code-collector:9308",
 			Service:      "code-service",
@@ -182,16 +182,15 @@ func TestSDKConfigurationIntegration(t *testing.T) {
 		}
 		defer func() { _ = logger.Shutdown(context.Background()) }()
 
-		// Assert on the resulting logger config instead of only checking that
-		// construction succeeded. NewClient resolves code > env > defaults.
-		if got := logger.cfg.Service; got != "code-service" {
-			t.Errorf("Service = %q, want %q (code must override environment)", got, "code-service")
+		// Assert on the resulting logger config: NewClient resolves env > code > file > defaults.
+		if got := logger.cfg.Service; got != "env-service" {
+			t.Errorf("Service = %q, want %q (environment must override code)", got, "env-service")
 		}
-		if got := logger.cfg.CollectorURL; got != "http://code-collector:9308" {
-			t.Errorf("CollectorURL = %q, want %q (code must override environment)", got, "http://code-collector:9308")
+		if got := logger.cfg.CollectorURL; got != "http://env-collector:9308" {
+			t.Errorf("CollectorURL = %q, want %q (environment must override code)", got, "http://env-collector:9308")
 		}
-		if got := logger.cfg.BatchSize; got != 250 {
-			t.Errorf("BatchSize = %d, want 250 (code must override environment)", got)
+		if got := logger.cfg.BatchSize; got != 150 {
+			t.Errorf("BatchSize = %d, want 150 (environment must override code)", got)
 		}
 	})
 

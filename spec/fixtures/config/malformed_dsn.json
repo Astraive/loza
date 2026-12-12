@@ -1,0 +1,10 @@
+{
+  "name": "malformed_dsn",
+  "description": "Verifies that malformed LOZA_DSN values return a configuration error in Go, Python, Rust fallible loaders, and JavaScript instead of silently falling back to defaults.",
+  "invalid_dsns": [
+    "https://collector.example.com/project",
+    "http://collector.example.com/project",
+    "not-a-valid-dsn",
+    "loza://"
+  ]
+}

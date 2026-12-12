@@ -127,18 +127,16 @@ export function disabled(): Config {
 }
 
 /**
- * Load config using the 4-layer precedence:
- *   1. Hardcoded defaults (defaultConfig)
- *   2. YAML files (loza-js.defaults.yaml + user override)
- *   3. Environment variables (including LOZA_DSN)
- *   4. Code-level config (via builder / withOptions)
- *
- * This function implements layers 1-3. Layer 4 is applied by the caller.
+ * Load config using the 4-layer conformance precedence (lowest to highest):
+ *   1. Built-in defaults (defaultConfig + loza-js.defaults.yaml)
+ *   2. User config file (LOZA_JS_CONFIG / .loza-js.yaml / loza.yaml / ~/.loza/config.yaml)
+ *   3. Code-level config (optional Partial<Config> passed to fromEnv/newClient)
+ *   4. LOZA_* environment variables (including LOZA_DSN)
  */
-export function fromEnv(): Config {
+export function fromEnv(codeConfig?: Partial<Config>): Config {
   const cfg = defaultConfig();
 
-  // Layer 2: YAML file config (defaults + user overlay)
+  // Layer 1 & 2: YAML file config (defaults + user overlay)
   try {
     const fileRaw = loadFileConfig();
     if (Object.keys(fileRaw).length > 0) {
@@ -149,29 +147,48 @@ export function fromEnv(): Config {
     // File loading failed silently — continue with hardcoded defaults
   }
 
-  // Layer 3: Environment variables
-  if (typeof process !== 'undefined') {
-    // Parse LOZA_DSN first. Resolved URLs never retain userinfo.
-    const dsnRaw = process.env.LOZA_DSN;
-    if (dsnRaw) {
-      try {
-        applyCollectorURL(cfg, dsnRaw);
-      } catch {
-        // Invalid DSN — fall through to individual env vars
+  // Layer 3: Code-level config overrides file and defaults
+  if (codeConfig) {
+    if (codeConfig.collectorUrl !== undefined && codeConfig.collectorUrl !== '') {
+      applyCollectorURL(cfg, codeConfig.collectorUrl);
+    }
+    const { collectorUrl: _collectorUrl, async: codeAsync, security: codeSecurity, ...rest } = codeConfig;
+    for (const [key, value] of Object.entries(rest)) {
+      if (value !== undefined) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (cfg as any)[key] = value;
       }
     }
+    if (codeAsync) {
+      cfg.async = { ...cfg.async, ...codeAsync };
+    }
+    if (codeSecurity) {
+      cfg.security = { ...cfg.security, ...codeSecurity };
+    }
+  }
 
-    // Individual env vars override DSN-derived and file-derived values.
-    // LOZA_COLLECTOR_URL intentionally overrides only the endpoint; DSN
-    // environment/service/credentials remain in effect.
-    cfg.service = process.env.LOZA_SERVICE || process.env.SERVICE || cfg.service;
-    cfg.version = process.env.LOZA_VERSION || process.env.VERSION || cfg.version;
-    cfg.environment = process.env.LOZA_ENVIRONMENT || process.env.ENVIRONMENT || cfg.environment;
-    cfg.release = process.env.LOZA_RELEASE || process.env.RELEASE || cfg.release;
-    cfg.namespace = process.env.LOZA_NAMESPACE || process.env.NAMESPACE || cfg.namespace;
-    cfg.collectorUrl = process.env.LOZA_COLLECTOR_URL || process.env.COLLECTOR_URL || cfg.collectorUrl;
-    cfg.apiKey = process.env.LOZA_API_KEY || process.env.API_KEY || cfg.apiKey;
-    cfg.level = process.env.LOZA_LEVEL || process.env.LOG_LEVEL || cfg.level;
+  // Layer 4: LOZA_* environment variables (highest precedence)
+  if (typeof process !== 'undefined') {
+    // Parse LOZA_DSN first; malformed DSNs fail fast. Resolved URLs never retain userinfo.
+    const dsnRaw = process.env.LOZA_DSN?.trim();
+    if (dsnRaw) {
+      applyDSN(cfg, parseDSN(dsnRaw));
+    }
+
+    // Individual canonical LOZA_* env vars override DSN-derived, code, and file values.
+    // Unprefixed env vars (SERVICE, API_KEY, LOG_LEVEL, etc.) are intentionally not read.
+    cfg.service = process.env.LOZA_SERVICE_NAME || process.env.LOZA_SERVICE || cfg.service;
+    cfg.version = process.env.LOZA_SERVICE_VERSION || process.env.LOZA_VERSION || cfg.version;
+    cfg.environment = process.env.LOZA_ENVIRONMENT || process.env.LOZA_ENV || cfg.environment;
+    cfg.release = process.env.LOZA_RELEASE || cfg.release;
+    cfg.namespace = process.env.LOZA_NAMESPACE || cfg.namespace;
+    cfg.collectorUrl = process.env.LOZA_COLLECTOR_URL || process.env.LOZA_COLLECTOR_ENDPOINT || cfg.collectorUrl;
+    cfg.apiKey = process.env.LOZA_API_KEY || process.env.LOZA_COLLECTOR_API_KEY || cfg.apiKey;
+    cfg.level = process.env.LOZA_LOG_LEVEL || process.env.LOZA_LEVEL || cfg.level;
+    const timeoutRaw = process.env.LOZA_TIMEOUT?.trim();
+    if (timeoutRaw && /^\d+$/.test(timeoutRaw)) {
+      cfg.timeoutMs = parseInt(timeoutRaw, 10);
+    }
   }
   return validateConfig(cfg);
 }

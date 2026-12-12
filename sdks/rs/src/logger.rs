@@ -836,9 +836,9 @@ fn install_default_collector_sink(config: &mut Config) {
         basic_username: config.basic_username.clone(),
         basic_password: config.basic_password.clone(),
         insecure: config.insecure,
-        timeout_ms: 2_000,
+        timeout_ms: config.timeout_ms,
         max_batch_bytes: 256 * 1024,
-        max_retries: 3,
+        max_retries: config.async_config.max_retries,
         enable_compression: true,
         ndjson: false,
     };

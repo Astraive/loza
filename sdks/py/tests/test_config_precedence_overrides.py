@@ -27,10 +27,40 @@ def isolated_file_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
-def test_explicit_false_code_config_disables_env_and_file_flags(module, isolated_file_config, monkeypatch) -> None:
-    """Code config is highest precedence: explicit False must override True from lower layers."""
+def test_env_overrides_explicit_false_code_config(module, isolated_file_config, monkeypatch) -> None:
+    """Env vars have highest precedence and override explicit False code config."""
     monkeypatch.setenv("LOZA_STRICT", "true")
     monkeypatch.setenv("LOZA_ASYNC_ENABLED", "true")
+
+    cfg = module.Config(
+        service="svc",
+        strict=False,
+        checkpoint_emit_immediately=False,
+        duplicate_policy=module.CanonicalWins,
+        async_config=module.AsyncConfig(enabled=False),
+    )
+
+    logger = module.new_client(cfg)
+    effective = logger._config
+
+    assert effective.strict is True
+    assert effective.checkpoint_emit_immediately is False
+    assert effective.async_config.enabled is True
+    assert effective.duplicate_policy == module.CanonicalWins
+
+
+@pytest.mark.parametrize("module", [core_config, legacy_config], ids=["core", "legacy"])
+def test_explicit_false_code_config_disables_file_flags(module, tmp_path: Path, monkeypatch) -> None:
+    """Code config overrides file config when env vars are unset."""
+    defaults = tmp_path / "defaults.yaml"
+    defaults.write_text(
+        "service: file-service\nstrict: true\ncheckpoint_emit_immediately: true\nasync_config:\n  enabled: true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LOZA_PY_DEFAULTS", str(defaults))
+    monkeypatch.setenv("LOZA_PY_CONFIG", str(tmp_path / "missing.yaml"))
+    for key in ("LOZA_STRICT", "LOZA_ASYNC_ENABLED", "LOZA_DUPLICATE_POLICY"):
+        monkeypatch.delenv(key, raising=False)
 
     cfg = module.Config(
         service="svc",

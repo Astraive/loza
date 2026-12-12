@@ -32,7 +32,7 @@ pub use crate::core::client::{
     HTTPResponse, QueryColumn, QueryLqlError, QueryResult, QueryValue,
 };
 pub use config::{
-    AsyncConfig, BackpressurePolicy, Config, DeliveryFailureHandler, MemorySinkStore,
+    new_client, AsyncConfig, BackpressurePolicy, Config, DeliveryFailureHandler, MemorySinkStore,
     RedactorConfig, SamplerConfig, SchemaConfig, SecurityConfig, SinkConfig, StatsHandler,
 };
 pub use cortex::{CortexClient, GraphView, IncidentContext, Remediation, RemediationFeedback};
@@ -1360,7 +1360,7 @@ pub fn OtlpSink(endpoint: impl Into<String>) -> SinkConfig {
         basic_username: None,
         basic_password: None,
         insecure: false,
-        timeout_ms: 2_000,
+        timeout_ms: 5_000,
         max_batch_bytes: 256 * 1024,
         max_retries: 3,
         enable_compression: true,
@@ -1717,7 +1717,7 @@ pub fn CollectorSinkWithEndpoint(endpoint: impl Into<String>) -> SinkConfig {
         basic_username: None,
         basic_password: None,
         insecure: false,
-        timeout_ms: 2_000,
+        timeout_ms: 5_000,
         max_batch_bytes: 256 * 1024,
         max_retries: 3,
         enable_compression: true,
@@ -1740,7 +1740,7 @@ pub fn KafkaSink(endpoint: impl Into<String>, _topic: impl Into<String>) -> Sink
         basic_username: None,
         basic_password: None,
         insecure: false,
-        timeout_ms: 2_000,
+        timeout_ms: 5_000,
         max_batch_bytes: 256 * 1024,
         max_retries: 3,
         enable_compression: true,
