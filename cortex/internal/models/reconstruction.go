@@ -26,6 +26,9 @@ type RemediationAction struct {
 type IncidentContext struct {
 	IncidentID       string              `json:"incident_id"`
 	Timestamp        time.Time           `json:"timestamp"`
+	Severity         string              `json:"severity,omitempty"`
+	Status           string              `json:"status,omitempty"`
+	ResolvedAt       *time.Time          `json:"resolved_at,omitempty"`
 	CausalChain      []*CausalEvent      `json:"causal_chain"`
 	RelatedServices  []string            `json:"related_services"`
 	SimilarIncidents []*SimilarIncident  `json:"similar_incidents"`
