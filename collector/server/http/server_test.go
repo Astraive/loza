@@ -61,6 +61,9 @@ func (h *routeTestHandlers) HandleDLQShow(w http.ResponseWriter, r *http.Request
 func (h *routeTestHandlers) HandleDLQReplay(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandleDLQDelete(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandleTail(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
+func (h *routeTestHandlers) HandleWebSocketTicket(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r)
+}
 func (h *routeTestHandlers) HandleDatabaseConnections(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r)
 }

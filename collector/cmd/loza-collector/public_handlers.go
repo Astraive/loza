@@ -64,6 +64,9 @@ func (s *collectorState) HandleDLQDelete(w http.ResponseWriter, r *http.Request)
 	s.handleDLQDelete(w, r)
 }
 func (s *collectorState) HandleTail(w http.ResponseWriter, r *http.Request) { s.handleTail(w, r) }
+func (s *collectorState) HandleWebSocketTicket(w http.ResponseWriter, r *http.Request) {
+	s.handleWebSocketTicket(w, r)
+}
 func (s *collectorState) HandleReplay(w http.ResponseWriter, r *http.Request) {
 	s.handleReplay(w, r)
 }

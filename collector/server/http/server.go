@@ -46,6 +46,7 @@ type PublicHandlerSet interface {
 	HandleDLQReplay(http.ResponseWriter, *http.Request)
 	HandleDLQDelete(http.ResponseWriter, *http.Request)
 	HandleTail(http.ResponseWriter, *http.Request)
+	HandleWebSocketTicket(http.ResponseWriter, *http.Request)
 	HandleReplay(http.ResponseWriter, *http.Request)
 	HandleDatabaseConnections(http.ResponseWriter, *http.Request)
 	HandleDatabaseConnectionTest(http.ResponseWriter, *http.Request)
@@ -258,7 +259,8 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("POST", "/dlq/{id}/replay", http.HandlerFunc(handlers.HandleDLQReplay), "events:write", "events:write")
 	dataRoute("DELETE", "/dlq/{id}", http.HandlerFunc(handlers.HandleDLQDelete), "events:delete", "events:delete")
 
-	// ── WebSocket tail ───────────────────────────────────────────────────
+	// ── WebSocket tail & tickets ─────────────────────────────────────────
+	dataRoute("POST", "/ws/ticket", http.HandlerFunc(handlers.HandleWebSocketTicket), "events:read", "events:read")
 	if tailWebSocketHandler != nil {
 		registerDataRoute(
 			"GET",

@@ -19,6 +19,7 @@ type TailFilters struct {
 	AfterEventID string
 	Service      string
 	Kind         string
+	Level        string
 	TraceID      string
 	IncidentID   string
 	Collector    string
@@ -93,6 +94,7 @@ func ParseTailFilters(r *http.Request) (TailFilters, error) {
 	filters.Environment = strings.TrimSpace(q.Get("environment"))
 	filters.Service = strings.TrimSpace(q.Get("service"))
 	filters.Kind = strings.TrimSpace(q.Get("kind"))
+	filters.Level = strings.TrimSpace(q.Get("level"))
 	filters.TraceID = strings.TrimSpace(q.Get("trace_id"))
 	filters.IncidentID = strings.TrimSpace(q.Get("incident_id"))
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
@@ -112,7 +114,7 @@ func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
 	upgrader := NewWebSocketUpgrader(cfg.AllowedOrigins, cfg.DevAllowLocalhostOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth.PrepareWebSocketRequest(r)
-		if cfg.AuthEnabled {
+		if cfg.AuthEnabled && auth.GetAuthContext(r.Context()) == nil {
 			provided := strings.TrimSpace(r.Header.Get(cfg.AuthHeader))
 			if credential := auth.WebSocketCredential(r); credential != "" {
 				provided = credential
@@ -128,11 +130,17 @@ func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
 			return
 		}
 
+		// Exempt long-lived WebSocket connections from the server's HTTP
+		// WriteTimeout so streams stay open past 30 seconds.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
 		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Time{})
+		_ = conn.SetWriteDeadline(time.Time{})
 		conn.SetReadLimit(1 * 1024 * 1024) // 1MB max frame
 		clientClosed := make(chan struct{})
 		go func() {
@@ -184,7 +192,7 @@ func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
 
 func RawMatchesTailFilters(raw []byte, filters TailFilters) bool {
 	if filters.Collector == "" && filters.Environment == "" && filters.Service == "" &&
-		filters.Kind == "" && filters.TraceID == "" && filters.IncidentID == "" {
+		filters.Kind == "" && filters.Level == "" && filters.TraceID == "" && filters.IncidentID == "" {
 		return true
 	}
 	var payload map[string]any
@@ -201,6 +209,9 @@ func RawMatchesTailFilters(raw []byte, filters TailFilters) bool {
 		return false
 	}
 	if filters.Kind != "" && stringValue(payload["kind"]) != filters.Kind {
+		return false
+	}
+	if filters.Level != "" && !strings.EqualFold(stringValue(payload["level"]), filters.Level) {
 		return false
 	}
 	if filters.TraceID != "" && stringValue(payload["trace_id"]) != filters.TraceID {

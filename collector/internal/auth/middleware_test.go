@@ -106,34 +106,101 @@ func TestMiddleware_ValidSecretKey(t *testing.T) {
 	}
 }
 
-func TestMiddleware_WebSocketSubprotocolCredentialAndScope(t *testing.T) {
+func TestMiddleware_WebSocketSubprotocolTicketAndScope(t *testing.T) {
 	serverSecret := []byte("test-server-secret")
 	store := newTestStore(serverSecret)
 	cache := NewMemoryKeyCache(10*time.Second, 5*time.Second)
 	defer cache.Close()
 
-	handler := Middleware(store, cache, serverSecret)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	now := time.Now()
+	tickets := NewWebSocketTicketStore(30 * time.Second)
+	tickets.now = func() time.Time { return now }
+
+	ac := &AuthContext{
+		APIKeyID:        "ksec1",
+		KeyKind:         KeyKindSecret,
+		Roles:           []Role{RoleAdmin},
+		Permissions:     ExpandRoles([]Role{RoleAdmin}),
+		AllowedEnvs:     []string{"prod"},
+		AllowedServices: []string{"checkout-api"},
+	}
+
+	handler := Middleware(store, cache, serverSecret,
+		WithWebSocketTicketStore(tickets, "default"),
+	)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("X-Loza-Env"); got != "prod" {
 			t.Errorf("X-Loza-Env = %q, want prod", got)
 		}
 		if got := r.Header.Get("X-Loza-Service"); got != "checkout-api" {
 			t.Errorf("X-Loza-Service = %q, want checkout-api", got)
 		}
+		if gotAC := GetAuthContext(r.Context()); gotAC == nil || gotAC.APIKeyID != "ksec1" {
+			t.Errorf("unexpected auth context: %+v", gotAC)
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	credential := "lz_sec_live_ksec1_testsecret"
-	protocol := WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(credential))
-	req := httptest.NewRequest("GET", "/collectors/orders/ws/tail?environment=prod&service=checkout-api", nil)
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "websocket")
-	req.Header.Set("Sec-WebSocket-Protocol", "loza.tail.v1, "+protocol)
+	newWSReq := func(target, collector, subproto string) *http.Request {
+		req := httptest.NewRequest("GET", target, nil)
+		if collector != "" {
+			req.SetPathValue("collector", collector)
+		}
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Sec-WebSocket-Protocol", "loza.tail.v1, "+subproto)
+		return req
+	}
+
+	// 1. Long-lived raw API key in Sec-WebSocket-Protocol must be rejected.
+	rawKeyProto := WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte("lz_sec_live_ksec1_testsecret"))
 	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, newWSReq("/collectors/orders/ws/tail?environment=prod&service=checkout-api", "orders", rawKeyProto))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("raw API key in subprotocol status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
 
-	handler.ServeHTTP(rec, req)
-
+	// 2. Valid short-lived ticket succeeds once.
+	ticket, _, err := tickets.Issue(ac, "orders", "prod")
+	if err != nil {
+		t.Fatalf("issue ticket: %v", err)
+	}
+	ticketProto := WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(ticket))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newWSReq("/collectors/orders/ws/tail?environment=prod&service=checkout-api", "orders", ticketProto))
 	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+		t.Fatalf("valid ticket status = %d, want %d", rec.Code, http.StatusOK)
+	}
+
+	// 3. Reusing the same ticket is rejected with 401.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newWSReq("/collectors/orders/ws/tail?environment=prod&service=checkout-api", "orders", ticketProto))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("reused ticket status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+
+	// 4. Ticket bound to a different collector is rejected with 401.
+	otherCollectorTicket, _, err := tickets.Issue(ac, "payments", "prod")
+	if err != nil {
+		t.Fatalf("issue other collector ticket: %v", err)
+	}
+	otherProto := WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(otherCollectorTicket))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newWSReq("/collectors/orders/ws/tail?environment=prod&service=checkout-api", "orders", otherProto))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("cross-collector ticket status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+
+	// 5. Expired ticket is rejected with 401.
+	expiringTicket, _, err := tickets.Issue(ac, "orders", "prod")
+	if err != nil {
+		t.Fatalf("issue expiring ticket: %v", err)
+	}
+	now = now.Add(31 * time.Second)
+	expiringProto := WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(expiringTicket))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, newWSReq("/collectors/orders/ws/tail?environment=prod&service=checkout-api", "orders", expiringProto))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired ticket status = %d, want %d", rec.Code, http.StatusUnauthorized)
 	}
 }
 

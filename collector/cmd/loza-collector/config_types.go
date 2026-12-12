@@ -368,6 +368,7 @@ type collectorState struct {
 	keyStore            adminKeyStore
 	keyCache            *auth.MemoryKeyCache
 	keyRateLimiter      *auth.KeyRateLimiter
+	wsTickets           *auth.WebSocketTicketStore
 	serverSecret        []byte
 	trustedCIDRs        []*net.IPNet
 }

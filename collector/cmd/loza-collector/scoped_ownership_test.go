@@ -174,31 +174,18 @@ func TestEnsureSchemaMigratesOwnershipProjectionColumns(t *testing.T) {
 	}
 }
 
-func TestScopedTailAndReplayAreRejected(t *testing.T) {
+func TestScopedReplayIsRejected(t *testing.T) {
 	state := &collectorState{cfg: testCollectorConfig()}
-	for _, tc := range []struct {
-		name   string
-		method string
-		path   string
-		body   string
-		handle func(http.ResponseWriter, *http.Request)
-	}{
-		{name: "tail", method: http.MethodGet, path: "/collectors/collector-a/tail", handle: state.handleTail},
-		{name: "replay", method: http.MethodPost, path: "/collectors/collector-a/replay", body: `{"events":[]}`, handle: state.handleReplay},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			tc.handle(rec, scopedRequest(tc.method, tc.path, "collector-a", "production", tc.body))
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("expected scoped operation to be rejected, got %d: %s", rec.Code, rec.Body.String())
-			}
-			var response map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-				t.Fatalf("decode response: %v", err)
-			}
-			if response["error"] != "scoped_operation_unsupported" {
-				t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
-			}
-		})
+	rec := httptest.NewRecorder()
+	state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", `{"events":[]}`))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected scoped replay to be rejected, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var response map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response["error"] != "scoped_operation_unsupported" {
+		t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
 	}
 }
