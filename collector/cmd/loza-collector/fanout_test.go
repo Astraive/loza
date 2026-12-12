@@ -221,7 +221,6 @@ func TestFanoutDLQOnSecondaryFailureInSpoolMode(t *testing.T) {
 		secondarySinks: []namedSink{{Name: "secondary", Sink: secondary}},
 		rateLimiter:    rate.NewLimiter(rate.Limit(1000), 1000),
 		rng:            randSourceForTests(),
-		dedupeSeenAt:   make(map[string]time.Time),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

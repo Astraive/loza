@@ -143,28 +143,26 @@ func (s *collectorState) convertSchemaRegistry() []processing.SchemaRegistryEntr
 	return out
 }
 
+func (s *collectorState) getDedupeCache() *processing.MemoryDedupeCache {
+	s.dedupeCacheOnce.Do(func() {
+		if s.dedupeCache == nil {
+			s.dedupeCache = processing.NewMemoryDedupeCache(processing.DefaultMaxDedupeEntries)
+		}
+	})
+	return s.dedupeCache
+}
+
 func (s *collectorState) isDuplicate(value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
+	window := s.config().dedupeWindow
 	if s.dedupeStore != nil {
-		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, s.config().dedupeWindow)
+		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, window)
 		if err != nil {
 			return false, err
 		}
 		return seen, nil
 	}
-	s.dedupeMu.Lock()
-	defer s.dedupeMu.Unlock()
-	now := time.Now()
-	for k, ts := range s.dedupeSeenAt {
-		if now.Sub(ts) > s.config().dedupeWindow {
-			delete(s.dedupeSeenAt, k)
-		}
-	}
-	if ts, ok := s.dedupeSeenAt[value]; ok && now.Sub(ts) <= s.config().dedupeWindow {
-		return true, nil
-	}
-	s.dedupeSeenAt[value] = now
-	return false, nil
+	return s.getDedupeCache().SeenBefore(value, window), nil
 }
