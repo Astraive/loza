@@ -11,9 +11,7 @@ import loza
 from loza.core.errors import EventAlreadyFinishedError, EventClosedError, EventValidationError
 from loza.core.uuidv7 import reset_id_generator, set_id_generator
 
-UUIDV7_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
-)
+UUIDV7_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 
 
 class _FailingSink:
