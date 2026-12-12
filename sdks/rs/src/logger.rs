@@ -8,10 +8,10 @@ use crate::{
 };
 use serde_json::Map;
 use serde_json::Value;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DEFAULT_ASYNC_QUEUE_SIZE: usize = 8192;
 const DEFAULT_ASYNC_MAX_BATCH_BYTES: usize = 256 * 1024;
@@ -73,12 +73,12 @@ impl Logger {
         // The metrics handle is created before the worker so the worker can report
         // asynchronous delivery failures through the same collector as the sync path.
         let metrics = Arc::new(MetricsCollector::new());
-        let async_runtime = if config.async_enabled {
+        let async_runtime = if config.async_enabled || config.async_config.enabled {
             Some(Arc::new(AsyncRuntime::new(
                 config.sinks.clone(),
                 metrics.clone(),
                 config.stats_handler.clone(),
-                DEFAULT_ASYNC_MAX_BATCH_BYTES,
+                config.async_config.clone(),
             )?))
         } else {
             None
@@ -324,12 +324,24 @@ impl Logger {
             )));
         }
         if let Some(runtime) = &self.async_runtime {
-            runtime.enqueue(encoded.clone()).map_err(|err| {
-                self.metrics.record_backpressure();
-                self.metrics.record_event_dropped("backpressure");
-                self.notify_drop("backpressure");
-                LozaError::Transport(format!("delivery_failed for {}: {err}", ctx.event_id))
-            })?;
+            match runtime.enqueue(encoded.clone()) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.metrics.record_backpressure();
+                    self.metrics.record_event_dropped("backpressure");
+                    self.notify_drop("backpressure");
+                    return Ok(String::new());
+                }
+                Err(err) => {
+                    self.metrics.record_backpressure();
+                    self.metrics.record_event_dropped("backpressure");
+                    self.notify_drop("backpressure");
+                    return Err(LozaError::Transport(format!(
+                        "delivery_failed for {}: {err}",
+                        ctx.event_id
+                    )));
+                }
+            }
         } else {
             for configured_sink in &self.config.sinks {
                 if let Err(err) = sink::write_sink(configured_sink, &encoded) {
@@ -663,6 +675,7 @@ enum AsyncCommand {
 
 struct AsyncRuntime {
     tx: SyncSender<AsyncCommand>,
+    backpressure: crate::config::BackpressurePolicy,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -671,26 +684,66 @@ impl AsyncRuntime {
         sinks: Vec<crate::SinkConfig>,
         metrics: Arc<MetricsCollector>,
         stats_handler: Option<Arc<dyn StatsHandler>>,
-        max_batch_bytes: usize,
+        async_config: crate::config::AsyncConfig,
     ) -> Result<Self, LozaError> {
-        let (tx, rx) = mpsc::sync_channel(DEFAULT_ASYNC_QUEUE_SIZE);
+        let queue_size = if async_config.queue_size == 0 {
+            DEFAULT_ASYNC_QUEUE_SIZE
+        } else {
+            async_config.queue_size
+        };
+        let max_batch_bytes = if async_config.max_batch_bytes == 0 {
+            DEFAULT_ASYNC_MAX_BATCH_BYTES
+        } else {
+            async_config.max_batch_bytes
+        };
+        let batch_size = async_config.batch_size.max(1);
+        let flush_interval = Duration::from_millis(async_config.flush_interval_ms);
+        let backpressure = async_config.backpressure.clone();
+        let (tx, rx) = mpsc::sync_channel(queue_size);
         let worker_ctx = AsyncWorker {
             sinks,
             metrics,
             stats_handler,
             max_batch_bytes,
+            batch_size,
+            flush_interval,
         };
         let worker = thread::spawn(move || run_async_worker(rx, worker_ctx));
         Ok(Self {
             tx,
+            backpressure,
             worker: Mutex::new(Some(worker)),
         })
     }
 
-    fn enqueue(&self, encoded: String) -> Result<(), String> {
-        self.tx
-            .send(AsyncCommand::Event(encoded))
-            .map_err(|err| format!("async queue send failed: {err}"))
+    /// Returns `Ok(true)` if enqueued, `Ok(false)` if dropped without blocking under DropNewest/DropOldest,
+    /// or `Err` if backpressure policy is `Error` or the worker channel disconnected.
+    fn enqueue(&self, encoded: String) -> Result<bool, String> {
+        match self.backpressure {
+            crate::config::BackpressurePolicy::Block => self
+                .tx
+                .send(AsyncCommand::Event(encoded))
+                .map(|_| true)
+                .map_err(|err| format!("async queue send failed: {err}")),
+            crate::config::BackpressurePolicy::Error => match self
+                .tx
+                .try_send(AsyncCommand::Event(encoded))
+            {
+                Ok(()) => Ok(true),
+                Err(TrySendError::Full(_)) => Err("async queue is full".to_string()),
+                Err(TrySendError::Disconnected(_)) => Err("async queue disconnected".to_string()),
+            },
+            crate::config::BackpressurePolicy::DropNewest
+            | crate::config::BackpressurePolicy::DropOldest => {
+                match self.tx.try_send(AsyncCommand::Event(encoded)) {
+                    Ok(()) => Ok(true),
+                    Err(TrySendError::Full(_)) => Ok(false),
+                    Err(TrySendError::Disconnected(_)) => {
+                        Err("async queue disconnected".to_string())
+                    }
+                }
+            }
+        }
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -726,27 +779,77 @@ struct AsyncWorker {
     metrics: Arc<MetricsCollector>,
     stats_handler: Option<Arc<dyn StatsHandler>>,
     max_batch_bytes: usize,
+    batch_size: usize,
+    flush_interval: Duration,
 }
 
 fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
-    let mut batcher = ByteBatcher::new(worker.max_batch_bytes);
-    while let Ok(command) = rx.recv() {
+    let mut batcher = ByteBatcher::with_limits(worker.max_batch_bytes, worker.batch_size);
+    let mut batch_deadline: Option<Instant> = None;
+    loop {
+        let command = if batcher.is_empty() || worker.flush_interval.is_zero() {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => {
+                    let tail = batcher.drain();
+                    if !tail.is_empty() {
+                        deliver_batch(&worker, &tail);
+                    }
+                    break;
+                }
+            }
+        } else {
+            let deadline = batch_deadline.unwrap_or_else(|| Instant::now() + worker.flush_interval);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => {
+                    let flushed = batcher.drain();
+                    batch_deadline = None;
+                    if !flushed.is_empty() {
+                        deliver_batch(&worker, &flushed);
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let tail = batcher.drain();
+                    if !tail.is_empty() {
+                        deliver_batch(&worker, &tail);
+                    }
+                    break;
+                }
+            }
+        };
+
         match command {
             AsyncCommand::Event(encoded) => {
+                if batcher.is_empty() && !worker.flush_interval.is_zero() {
+                    batch_deadline = Some(Instant::now() + worker.flush_interval);
+                }
                 if let Some(flushed) = batcher.push(encoded) {
-                    // `emit()` already acknowledged this event on enqueue, so there is
-                    // no caller waiting on this result. Report the failure here instead
-                    // of silently discarding it.
+                    deliver_batch(&worker, &flushed);
+                    batch_deadline = if !batcher.is_empty() && !worker.flush_interval.is_zero() {
+                        Some(Instant::now() + worker.flush_interval)
+                    } else {
+                        None
+                    };
+                }
+                if batcher.len() >= worker.batch_size {
+                    let flushed = batcher.drain();
+                    batch_deadline = None;
                     deliver_batch(&worker, &flushed);
                 }
             }
             AsyncCommand::Flush(reply) => {
-                let result = flush_batch_reported(&worker, &batcher.drain())
+                let flushed = batcher.drain();
+                batch_deadline = None;
+                let result = flush_batch_reported(&worker, &flushed)
                     .and_then(|_| flush_sinks(&worker.sinks));
                 let _ = reply.send(result);
             }
             AsyncCommand::Shutdown(reply) => {
-                let result = flush_batch_reported(&worker, &batcher.drain())
+                let flushed = batcher.drain();
+                let result = flush_batch_reported(&worker, &flushed)
                     .and_then(|_| flush_sinks(&worker.sinks))
                     .and_then(|_| close_sinks(&worker.sinks));
                 let _ = reply.send(result);
