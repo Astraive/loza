@@ -2,7 +2,6 @@ package main
 
 import (
 	"net/http"
-	"net/url"
 	"strings"
 
 	serverruntime "github.com/astraive/loza/collector/internal/server"
@@ -13,51 +12,36 @@ const (
 	corsAllowedHeaders = "Authorization, Content-Type, X-API-Key, X-Request-Id, X-Loza-Env, X-Loza-Collector, X-Loza-Service"
 )
 
-func isAllowedCORSOrigin(origin string, allowedOrigins []string, allowLocalhost bool) bool {
-	if origin == "" {
-		return false
-	}
-	for _, allowed := range allowedOrigins {
-		if origin == allowed {
-			return true
-		}
-	}
-	if !allowLocalhost {
-		return false
-	}
-	u, err := url.Parse(origin)
-	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) || u.User != nil {
-		return false
-	}
-	switch u.Hostname() {
-	case "localhost", "127.0.0.1", "::1":
-		return true
-	default:
-		return false
-	}
-}
-
-// withCORS handles browser CORS headers and OPTIONS preflight requests using
-// the collector's configured origin allowlist and localhost development flag.
+// withCORS enforces allowlisted CORS headers and handles OPTIONS preflight
+// requests before http.ServeMux method dispatch. It never emits
+// Access-Control-Allow-Origin: *.
 func withCORS(cfg serverruntime.HTTPConfig, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		allowed := isAllowedCORSOrigin(origin, cfg.AllowedOrigins, cfg.DevAllowLocalhostOrigins)
-		if allowed {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Add("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Methods", corsAllowedMethods)
-			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
-			w.Header().Set("Access-Control-Max-Age", "600")
+		if origin == "" {
+			next.ServeHTTP(w, r)
+			return
 		}
-		if r.Method == http.MethodOptions {
-			if !allowed {
+
+		w.Header().Add("Vary", "Origin")
+
+		if !serverruntime.IsOriginAllowed(origin, cfg.AllowedOrigins, cfg.DevAllowLocalhostOrigins) {
+			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", corsAllowedMethods)
+			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+
 		next.ServeHTTP(w, r)
 	})
 }

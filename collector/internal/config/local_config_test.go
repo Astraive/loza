@@ -9,7 +9,7 @@ import (
 // quickstart `docker run` snippet. It must be a single, strictly-parsable doc.
 func TestLocalExampleConfigIsValid(t *testing.T) {
 	path := filepath.Join("..", "..", "configs", "loza.local.yaml")
-	cfg := Default()
+	cfg := mustDefault(t)
 	if err := LoadFile(&cfg, path); err != nil {
 		t.Fatalf("load %s: %v", path, err)
 	}
@@ -38,5 +38,11 @@ func TestLocalExampleConfigIsValid(t *testing.T) {
 	}
 	if cfg.Storage.EncryptionKeyEnv != "LOZA_STORAGE_ENCRYPTION_KEY" {
 		t.Errorf("encryption_key_env = %q, want LOZA_STORAGE_ENCRYPTION_KEY", cfg.Storage.EncryptionKeyEnv)
+	}
+	if !cfg.Storage.AllowEphemeralKey {
+		t.Error("local example config must allow ephemeral encryption keys")
+	}
+	if cfg.LQL.Enabled {
+		t.Error("local example config must disable LQL by default")
 	}
 }

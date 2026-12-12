@@ -33,6 +33,30 @@ type TailState interface {
 	RemoveTailSubscriber(chan []byte)
 }
 
+// IsOriginAllowed reports whether a non-empty browser Origin header is
+// permitted by allowedOrigins or, when allowLocalhost is true, is an http://
+// loopback origin. Wildcard "*" entries are ignored so callers never emit
+// Access-Control-Allow-Origin: *.
+func IsOriginAllowed(origin string, allowedOrigins []string, allowLocalhost bool) bool {
+	if origin == "" || origin == "*" {
+		return false
+	}
+	// Explicitly configured origins are always allowed, including a
+	// localhost origin when it is intentionally listed.
+	for _, allowed := range allowedOrigins {
+		if allowed == "" || allowed == "*" {
+			continue
+		}
+		if origin == allowed {
+			return true
+		}
+	}
+	if !allowLocalhost {
+		return false
+	}
+	return isLocalhostOrigin(origin)
+}
+
 // NewWebSocketUpgrader creates a websocket upgrader with origin allowlist checking.
 // Origins in allowedOrigins are always accepted. Localhost/loopback origins and
 // requests with no Origin header are development-only affordances: they are
@@ -44,20 +68,11 @@ func NewWebSocketUpgrader(allowedOrigins []string, allowLocalhost bool) websocke
 		Subprotocols:    []string{auth.WebSocketTailProtocol},
 		CheckOrigin: func(r *http.Request) bool {
 			origin := r.Header.Get("Origin")
-			// Explicitly configured origins are always allowed, including a
-			// localhost origin when it is intentionally listed.
-			for _, allowed := range allowedOrigins {
-				if origin == allowed {
-					return true
-				}
+			if origin == "" {
+				// Development: allow Origin-less non-browser clients; production: reject.
+				return allowLocalhost
 			}
-			if !allowLocalhost {
-				// Production: reject Origin-less and unlisted origins, including
-				// loopback origins that were previously allowed unconditionally.
-				return false
-			}
-			// Development: allow Origin-less non-browser clients and loopback origins.
-			return origin == "" || isLocalhostOrigin(origin)
+			return IsOriginAllowed(origin, allowedOrigins, allowLocalhost)
 		},
 	}
 }
