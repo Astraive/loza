@@ -109,7 +109,7 @@ func TestPrintableAllowlistIsExact(t *testing.T) {
 // `config print` (marshalPrintableConfig) without pulling in the full command
 // dependency tree, so it still runs in dependency-restricted environments.
 func TestPrintableYAMLOmitsRedactedFields(t *testing.T) {
-	cfg := Default()
+	cfg := mustDefault(t)
 	secrets := []string{
 		"yaml-secret-server", "yaml-secret-value", "yaml-secret-encryption",
 		"yaml-secret-dsn", "yaml-secret-password", "yaml-secret-key",
@@ -142,7 +142,7 @@ func TestPrintableYAMLOmitsRedactedFields(t *testing.T) {
 }
 
 func TestPrintableRedactsAndDoesNotMutate(t *testing.T) {
-	cfg := Default()
+	cfg := mustDefault(t)
 	cfg.Auth.ServerSecret = "top-secret-server-value"
 	cfg.Auth.Value = "top-secret-api-value"
 	cfg.Storage.EncryptionKey = "top-secret-encryption-value"

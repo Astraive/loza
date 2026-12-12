@@ -9,7 +9,7 @@ import (
 // quickstart `docker run` snippet. It must be a single, strictly-parsable doc.
 func TestLocalExampleConfigIsValid(t *testing.T) {
 	path := filepath.Join("..", "..", "configs", "loza.local.yaml")
-	cfg := Default()
+	cfg := mustDefault(t)
 	if err := LoadFile(&cfg, path); err != nil {
 		t.Fatalf("load %s: %v", path, err)
 	}
