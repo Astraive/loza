@@ -434,7 +434,12 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) bool {
 	backoff, maxBackoff := s.spoolRetryBackoffBounds()
 
 	for {
-		if err := s.ensureProcessor(); err != nil {
+		ctx := s.reliabilityCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		result, err := s.processWithProcessor(ctx, raw)
+		if err != nil {
 			s.metrics.sinkWriteErrors.Add(1)
 			s.sinkHealthy.Store(false)
 			logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
@@ -448,23 +453,6 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) bool {
 			backoff = min(backoff*2, maxBackoff)
 			continue
 		}
-
-		ctx := s.reliabilityCtx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		s.processorMu.RLock()
-		if s.processorClosed {
-			s.processorMu.RUnlock()
-			return false
-		}
-		proc := s.processor
-		if proc == nil {
-			s.processorMu.RUnlock()
-			continue
-		}
-		result := proc.Process(ctx, raw)
-		s.processorMu.RUnlock()
 		if failures := result.Outcome.FailureCount(); failures > 0 {
 			s.metrics.sinkWriteErrors.Add(int64(failures))
 		}

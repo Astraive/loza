@@ -3,10 +3,12 @@ package duckdb
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -745,5 +747,690 @@ func TestContextWithWriteTimeoutKeepsExistingDeadline(t *testing.T) {
 	}
 	if !d1.Equal(d2) {
 		t.Fatalf("expected existing deadline to be preserved")
+	}
+}
+
+func openDuckDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("duckdb", "")
+	if err != nil {
+		t.Fatalf("open duckdb failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Close()
+	})
+	return db
+}
+
+// faultDriver is an in-memory SQL driver with transaction support and
+// configurable fault injection for testing retry atomicity and recovery.
+type faultDriver struct {
+	mu           sync.Mutex
+	rows         []string
+	failExecAt   int32 // 1-based exec call number to fail with failExecErr; 0 disables
+	failExecErr  error
+	execCalls    atomic.Int32
+	beginCount   atomic.Int32
+	commitCount  atomic.Int32
+	rollbackCnt  atomic.Int32
+	failAllExecs atomic.Bool
+}
+
+func (d *faultDriver) Open(_ string) (driver.Conn, error) {
+	return &faultConn{drv: d}, nil
+}
+
+func (d *faultDriver) committedRows() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, len(d.rows))
+	copy(out, d.rows)
+	return out
+}
+
+type faultConn struct {
+	drv   *faultDriver
+	inTx  bool
+	txBuf []string
+}
+
+func (c *faultConn) Prepare(query string) (driver.Stmt, error) {
+	return &faultStmt{conn: c, query: query}, nil
+}
+
+func (c *faultConn) Close() error { return nil }
+
+func (c *faultConn) Begin() (driver.Tx, error) {
+	return c.BeginTx(context.Background(), driver.TxOptions{})
+}
+
+func (c *faultConn) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	c.drv.beginCount.Add(1)
+	c.inTx = true
+	c.txBuf = c.txBuf[:0]
+	return &faultTx{conn: c}, nil
+}
+
+type faultTx struct {
+	conn *faultConn
+}
+
+func (tx *faultTx) Commit() error {
+	tx.conn.drv.commitCount.Add(1)
+	tx.conn.drv.mu.Lock()
+	tx.conn.drv.rows = append(tx.conn.drv.rows, tx.conn.txBuf...)
+	tx.conn.drv.mu.Unlock()
+	tx.conn.txBuf = nil
+	tx.conn.inTx = false
+	return nil
+}
+
+func (tx *faultTx) Rollback() error {
+	tx.conn.drv.rollbackCnt.Add(1)
+	tx.conn.txBuf = nil
+	tx.conn.inTx = false
+	return nil
+}
+
+type faultStmt struct {
+	conn  *faultConn
+	query string
+}
+
+func (s *faultStmt) Close() error  { return nil }
+func (s *faultStmt) NumInput() int { return -1 }
+
+func (s *faultStmt) Exec(args []driver.Value) (driver.Result, error) {
+	call := s.conn.drv.execCalls.Add(1)
+	if s.conn.drv.failAllExecs.Load() {
+		return nil, errors.New("permanent write failure")
+	}
+	if s.conn.drv.failExecAt > 0 && call == s.conn.drv.failExecAt {
+		return nil, s.conn.drv.failExecErr
+	}
+	val := ""
+	if len(args) > 0 {
+		val = fmt.Sprint(args[0])
+	}
+	if s.conn.inTx {
+		s.conn.txBuf = append(s.conn.txBuf, val)
+	} else {
+		s.conn.drv.mu.Lock()
+		s.conn.drv.rows = append(s.conn.drv.rows, val)
+		s.conn.drv.mu.Unlock()
+	}
+	return driver.RowsAffected(1), nil
+}
+
+func (s *faultStmt) Query(_ []driver.Value) (driver.Rows, error) {
+	return nil, errors.New("not implemented")
+}
+
+var faultDriverSeq atomic.Int64
+
+func openFaultDB(t *testing.T, drv *faultDriver) *sql.DB {
+	t.Helper()
+	name := fmt.Sprintf("fault_duckdb_test_%d", faultDriverSeq.Add(1))
+	sql.Register(name, drv)
+	db, err := sql.Open(name, "")
+	if err != nil {
+		t.Fatalf("open fault db: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestSyncBatchRestoredAfterExecBatchFailureInWriteEvent(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	rawSink, err := New(Config{
+		DB:        db,
+		Table:     "events",
+		BatchSize: 2,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = rawSink.Close(context.Background()) }()
+
+	ctx := context.Background()
+	if err := rawSink.WriteEvent(ctx, []byte(`{"id":"1"}`), nil); err != nil {
+		t.Fatalf("write 1: %v", err)
+	}
+	if err := rawSink.WriteEvent(ctx, []byte(`{"id":"2"}`), nil); err == nil {
+		t.Fatalf("expected execBatch error on write 2")
+	}
+
+	// Clear the failure and flush; both events must be persisted in order.
+	drv.failAllExecs.Store(false)
+	if err := rawSink.Flush(ctx); err != nil {
+		t.Fatalf("flush after recovery: %v", err)
+	}
+
+	got := drv.committedRows()
+	if len(got) != 2 || got[0] != `{"id":"1"}` || got[1] != `{"id":"2"}` {
+		t.Fatalf("unexpected rows after recovery: %v", got)
+	}
+}
+
+func TestSyncBatchRestoredAfterExecBatchFailureInFlush(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	rawSink, err := New(Config{
+		DB:        db,
+		Table:     "events",
+		BatchSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = rawSink.Close(context.Background()) }()
+
+	ctx := context.Background()
+	if err := rawSink.WriteEvent(ctx, []byte(`{"id":"a"}`), nil); err != nil {
+		t.Fatalf("write a: %v", err)
+	}
+	if err := rawSink.WriteEvent(ctx, []byte(`{"id":"b"}`), nil); err != nil {
+		t.Fatalf("write b: %v", err)
+	}
+	if err := rawSink.Flush(ctx); err == nil {
+		t.Fatalf("expected Flush error while DB is failing")
+	}
+
+	// Recover and flush again; previously failed batch must still be intact.
+	drv.failAllExecs.Store(false)
+	if err := rawSink.Flush(ctx); err != nil {
+		t.Fatalf("flush after recovery: %v", err)
+	}
+
+	got := drv.committedRows()
+	if len(got) != 2 || got[0] != `{"id":"a"}` || got[1] != `{"id":"b"}` {
+		t.Fatalf("unexpected rows after flush recovery: %v", got)
+	}
+}
+
+func TestSyncBatchRestoredAfterExecBatchFailureInPeriodicFlush(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	rawSink, err := New(Config{
+		DB:            db,
+		Table:         "events",
+		BatchSize:     10,
+		FlushInterval: 15 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	if err := s.WriteEvent(ctx, []byte(`{"id":"p1"}`), nil); err != nil {
+		t.Fatalf("write p1: %v", err)
+	}
+
+	// Wait for periodicFlush to fail at least once.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		hasErr := s.lastErr != nil
+		s.mu.Unlock()
+		if hasErr {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	s.mu.Lock()
+	hasErr := s.lastErr != nil
+	s.mu.Unlock()
+	if !hasErr {
+		t.Fatalf("expected periodicFlush to record error")
+	}
+
+	// Recover and wait for periodicFlush to persist the restored batch.
+	drv.failAllExecs.Store(false)
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if len(drv.committedRows()) == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := drv.committedRows()
+	if len(got) != 1 || got[0] != `{"id":"p1"}` {
+		t.Fatalf("expected periodicFlush to persist restored row, got: %v", got)
+	}
+}
+
+func TestSyncBatchRetentionIsBoundedOnPermanentErrors(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	rawSink, err := New(Config{
+		DB:        db,
+		Table:     "events",
+		BatchSize: 2,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+	s.maxRetained = 4
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		_ = s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"id":%d}`, i)), nil)
+	}
+
+	s.mu.Lock()
+	bufLen := len(s.buffer)
+	s.mu.Unlock()
+	if bufLen > s.maxRetained {
+		t.Fatalf("buffer exceeded maxRetained: len=%d max=%d", bufLen, s.maxRetained)
+	}
+}
+
+func TestExecBatchPreparedRetriesAtomicallyWithoutDuplicates(t *testing.T) {
+	drv := &faultDriver{
+		failExecAt:  2, // fail on 2nd row of the 3-row batch during 1st attempt
+		failExecErr: errors.New("database is locked"),
+	}
+	db := openFaultDB(t, drv)
+
+	rawSink, err := New(Config{
+		DB:            db,
+		Table:         "events",
+		BatchSize:     3,
+		WriterLoop:    true,
+		RetryAttempts: 2,
+		RetryBackoff:  1 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	ctx := context.Background()
+	for i := 1; i <= 3; i++ {
+		if err := rawSink.WriteEvent(ctx, []byte(fmt.Sprintf(`{"seq":%d}`, i)), nil); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if err := rawSink.Flush(ctx); err != nil {
+		t.Fatalf("flush failed: %v", err)
+	}
+	if err := rawSink.Close(ctx); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	got := drv.committedRows()
+	if len(got) != 3 {
+		t.Fatalf("expected exactly 3 committed rows with zero duplicates, got %d: %v", len(got), got)
+	}
+	for i := 1; i <= 3; i++ {
+		want := fmt.Sprintf(`{"seq":%d}`, i)
+		if got[i-1] != want {
+			t.Fatalf("row %d mismatch: want %s, got %s", i-1, want, got[i-1])
+		}
+	}
+	if drv.rollbackCnt.Load() < 1 {
+		t.Fatalf("expected failed mid-batch attempt to roll back transaction")
+	}
+}
+
+func TestWriterLoopRetainsFailedBatchUntilRecovery(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	rawSink, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		BatchSize:       2,
+		WriterLoop:      true,
+		WriterQueueSize: 16,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := rawSink.WriteEvent(ctx, []byte(`{"id":"w1"}`), nil); err != nil {
+		t.Fatalf("write w1: %v", err)
+	}
+	if err := rawSink.WriteEvent(ctx, []byte(`{"id":"w2"}`), nil); err != nil {
+		t.Fatalf("write w2: %v", err)
+	}
+	if err := rawSink.Flush(ctx); err == nil {
+		t.Fatalf("expected Flush error while DB is failing")
+	}
+
+	// Recover and flush; retained batch must be persisted.
+	drv.failAllExecs.Store(false)
+	if err := rawSink.Flush(ctx); err != nil {
+		t.Fatalf("flush after recovery: %v", err)
+	}
+	if err := rawSink.Close(ctx); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+
+	got := drv.committedRows()
+	if len(got) != 2 || got[0] != `{"id":"w1"}` || got[1] != `{"id":"w2"}` {
+		t.Fatalf("unexpected rows after writer-loop recovery: %v", got)
+	}
+}
+
+func TestWriterLoopFlushIsOrderedDrainBarrierPrepared(t *testing.T) {
+	db := openSQLiteDB(t)
+	mustExec(t, db, `CREATE TABLE events (raw TEXT)`)
+
+	s, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		BatchSize:       100,
+		WriterLoop:      true,
+		WriterQueueSize: 256,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	const total = 150
+	for i := 0; i < total; i++ {
+		if err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"seq":%d}`, i)), nil); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("flush failed: %v", err)
+	}
+	assertRowCount(t, db, total)
+}
+
+func TestWriterLoopFlushIsOrderedDrainBarrierAppender(t *testing.T) {
+	db := openDuckDB(t)
+	mustExec(t, db, `CREATE TABLE events (raw VARCHAR)`)
+
+	s, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		BatchSize:       100,
+		WriterLoop:      true,
+		UseAppender:     true,
+		WriterQueueSize: 256,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	const total = 150
+	for i := 0; i < total; i++ {
+		if err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"seq":%d}`, i)), nil); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("flush failed: %v", err)
+	}
+	assertRowCount(t, db, total)
+}
+
+func TestWriterLoopInitFailureFailsFastWithoutDeadlock(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) Config
+	}{
+		{
+			name: "db.Prepare fails on missing table",
+			setup: func(t *testing.T) Config {
+				db := openDuckDB(t)
+				return Config{
+					DB:              db,
+					Table:           "nonexistent_table",
+					BatchSize:       2,
+					WriterLoop:      true,
+					WriterQueueSize: 4,
+				}
+			},
+		},
+		{
+			name: "db.Conn fails on closed DB with UseAppender",
+			setup: func(t *testing.T) Config {
+				db := openDuckDB(t)
+				_ = db.Close()
+				return Config{
+					DB:              db,
+					Table:           "events",
+					BatchSize:       2,
+					WriterLoop:      true,
+					UseAppender:     true,
+					WriterQueueSize: 4,
+				}
+			},
+		},
+		{
+			name: "NewAppenderFromConn fails on missing table",
+			setup: func(t *testing.T) Config {
+				db := openDuckDB(t)
+				return Config{
+					DB:              db,
+					Table:           "nonexistent_appender_table",
+					BatchSize:       2,
+					WriterLoop:      true,
+					UseAppender:     true,
+					WriterQueueSize: 4,
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawSink, err := New(tc.setup(t))
+			if err != nil {
+				t.Fatalf("new sink: %v", err)
+			}
+			s := rawSink.(*sink)
+
+			// Wait for the worker to exit on init failure.
+			select {
+			case <-s.workerDone:
+			case <-time.After(2 * time.Second):
+				t.Fatal("worker did not exit after init failure")
+			}
+
+			// Multiple consecutive WriteEvent and Flush calls must all fail fast
+			// with the worker error and never block.
+			for i := 0; i < 5; i++ {
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				writeErr := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"i":%d}`, i)), nil)
+				cancel()
+				if writeErr == nil {
+					t.Fatalf("WriteEvent #%d unexpectedly succeeded after worker init failure", i)
+				}
+				if errors.Is(writeErr, context.DeadlineExceeded) {
+					t.Fatalf("WriteEvent #%d blocked until deadline", i)
+				}
+
+				ctx, cancel = context.WithTimeout(context.Background(), 500*time.Millisecond)
+				flushErr := s.Flush(ctx)
+				cancel()
+				if flushErr == nil {
+					t.Fatalf("Flush #%d unexpectedly succeeded after worker init failure", i)
+				}
+				if errors.Is(flushErr, context.DeadlineExceeded) {
+					t.Fatalf("Flush #%d blocked until deadline", i)
+				}
+			}
+
+			if closeErr := s.Close(context.Background()); closeErr == nil {
+				t.Fatalf("expected Close to surface worker init error")
+			}
+		})
+	}
+}
+
+func TestAppenderPreservesErrorsOnConstraintFailure(t *testing.T) {
+	db := openDuckDB(t)
+	mustExec(t, db, `CREATE TABLE events (id VARCHAR NOT NULL CHECK (id != 'bad'))`)
+
+	s, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		BatchSize:       10,
+		WriterLoop:      true,
+		UseAppender:     true,
+		WriterQueueSize: 32,
+		Schema: map[string]string{
+			"id": "id",
+		},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := s.WriteEvent(ctx, []byte(`{"id":"good"}`), nil); err != nil {
+		t.Fatalf("write good: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"id":"bad"}`), nil); err != nil {
+		t.Fatalf("write bad: %v", err)
+	}
+
+	if err := s.Flush(ctx); err == nil {
+		t.Fatalf("expected Flush to return constraint error from appender")
+	}
+
+	// Close should also surface the error from the retained unflushed batch.
+	if err := s.Close(ctx); err == nil {
+		t.Fatalf("expected Close to surface error for retained failing batch")
+	}
+}
+
+func TestConcurrentWriteEventAndCloseRaceFree(t *testing.T) {
+	modes := []struct {
+		name  string
+		setup func(t *testing.T) (*sql.DB, Config)
+	}{
+		{
+			name: "direct",
+			setup: func(t *testing.T) (*sql.DB, Config) {
+				db := openSQLiteDB(t)
+				mustExec(t, db, `CREATE TABLE events (raw TEXT)`)
+				return db, Config{
+					DB:        db,
+					Table:     "events",
+					BatchSize: 1,
+				}
+			},
+		},
+		{
+			name: "sync-batched",
+			setup: func(t *testing.T) (*sql.DB, Config) {
+				db := openSQLiteDB(t)
+				mustExec(t, db, `CREATE TABLE events (raw TEXT)`)
+				return db, Config{
+					DB:            db,
+					Table:         "events",
+					BatchSize:     8,
+					FlushInterval: 10 * time.Millisecond,
+				}
+			},
+		},
+		{
+			name: "writer-loop-prepared",
+			setup: func(t *testing.T) (*sql.DB, Config) {
+				db := openSQLiteDB(t)
+				mustExec(t, db, `CREATE TABLE events (raw TEXT)`)
+				return db, Config{
+					DB:              db,
+					Table:           "events",
+					BatchSize:       16,
+					FlushInterval:   10 * time.Millisecond,
+					WriterLoop:      true,
+					WriterQueueSize: 128,
+				}
+			},
+		},
+		{
+			name: "writer-loop-appender",
+			setup: func(t *testing.T) (*sql.DB, Config) {
+				db := openDuckDB(t)
+				mustExec(t, db, `CREATE TABLE events (raw VARCHAR)`)
+				return db, Config{
+					DB:              db,
+					Table:           "events",
+					BatchSize:       16,
+					FlushInterval:   10 * time.Millisecond,
+					WriterLoop:      true,
+					UseAppender:     true,
+					WriterQueueSize: 128,
+				}
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			db, cfg := mode.setup(t)
+			s, err := New(cfg)
+			if err != nil {
+				t.Fatalf("new sink: %v", err)
+			}
+
+			const writers = 8
+			var acked atomic.Int64
+			var unexpectedErr atomic.Value
+			var wg sync.WaitGroup
+			ctx := context.Background()
+
+			wg.Add(writers)
+			for w := 0; w < writers; w++ {
+				w := w
+				go func() {
+					defer wg.Done()
+					for i := 0; i < 100; i++ {
+						err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)), nil)
+						if err == nil {
+							acked.Add(1)
+							continue
+						}
+						if !strings.Contains(err.Error(), "duckdb sink closed") {
+							unexpectedErr.Store(err)
+						}
+						return
+					}
+				}()
+			}
+
+			// Close concurrently while writers are active.
+			time.Sleep(5 * time.Millisecond)
+			if err := s.Close(ctx); err != nil {
+				t.Fatalf("Close failed: %v", err)
+			}
+			wg.Wait()
+
+			if v := unexpectedErr.Load(); v != nil {
+				t.Fatalf("unexpected write error during concurrent Close: %v", v)
+			}
+
+			got := rowCount(t, db)
+			want := int(acked.Load())
+			if got != want {
+				t.Fatalf("dropped acknowledged events: persisted=%d acknowledged=%d", got, want)
+			}
+		})
 	}
 }

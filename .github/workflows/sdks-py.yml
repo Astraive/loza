@@ -6,18 +6,26 @@ on:
     paths:
       - "sdks/py/**"
       - "clients/python/**"
+      - "examples/quickstart/py/**"
+      - "scripts/smoke_test_py_examples.py"
       - "spec/**"
       - ".github/workflows/sdks-py.yml"
   pull_request:
     paths:
       - "clients/python/**"
       - "sdks/py/**"
+      - "examples/quickstart/py/**"
+      - "scripts/smoke_test_py_examples.py"
       - "spec/**"
       - ".github/workflows/sdks-py.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-test-conformance:
@@ -35,6 +43,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: |
+            sdks/py/pyproject.toml
+            sdks/py/requirements.txt
+            sdks/py/requirements-dev.txt
 
       - name: Install package and dev dependencies
         run: |
@@ -65,6 +78,9 @@ jobs:
 
       - name: Coverage
         run: python run_coverage.py
+
+      - name: Smoke test Python examples
+        run: python ../../scripts/smoke_test_py_examples.py
 
 
       # --- Conformance runner ---
@@ -97,6 +113,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: clients/python/pyproject.toml
 
       - name: Install client and coverage dependencies
         run: |
