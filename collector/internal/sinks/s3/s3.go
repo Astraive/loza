@@ -40,9 +40,10 @@ type Config struct {
 }
 
 type sink struct {
-	cfg     Config
-	columns []string
-	coord   *bufferedsink.Coordinator[[]byte]
+	cfg       Config
+	columns   []string
+	projector *projection.Projector
+	coord     *bufferedsink.Coordinator[[]byte]
 }
 
 // New creates an S3 sink.
@@ -88,7 +89,12 @@ func New(cfg Config) (collectorevent.Sink, error) {
 			}
 			s.cfg.Schema[col] = path
 		}
-		s.columns = projection.SortedColumns(s.cfg.Schema)
+		proj, err := projection.NewProjector(s.cfg.Schema)
+		if err != nil {
+			return nil, fmt.Errorf("s3: compile schema projector: %w", err)
+		}
+		s.projector = proj
+		s.columns = proj.Columns()
 	}
 	coord, err := bufferedsink.New(bufferedsink.Config[[]byte]{
 		Name:          "s3",
@@ -111,7 +117,13 @@ func New(cfg Config) (collectorevent.Sink, error) {
 func (s *sink) Name() string { return "s3" }
 
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
-	if len(s.columns) > 0 {
+	if s.projector != nil {
+		var err error
+		encoded, err = s.projector.ProjectEncoded(encoded)
+		if err != nil {
+			return err
+		}
+	} else if len(s.columns) > 0 {
 		var err error
 		encoded, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
 		if err != nil {

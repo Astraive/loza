@@ -67,7 +67,7 @@ fanout:
 - Events are inserted in micro-batches for throughput.
 - The database file is locked per-process. Do not run multiple collector instances against the same file.
 - Cortex opens the same database file for read queries.
-- Retention is managed by the `storage.duckdb.retention_days` config.
+- Retention is managed by the top-level `retention.days` (and `retention.enabled` / `retention.max_size`) config.
 
 ---
 
