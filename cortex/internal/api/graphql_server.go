@@ -132,24 +132,9 @@ func (s *GraphQLServer) handleGraphQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Analyse the parsed query before executing it. Counting literal braces in
-	// the request text misses alias fan-out and repeated fragment spreads, so
-	// enforce both effective depth and total field complexity on the AST.
-	cost, err := analyzeGraphQLQuery(req.Query, req.OperationName)
-	if err == nil {
-		if cost.depth > maxGraphQLDepth {
-			s.writeError(w, http.StatusBadRequest, "query exceeds maximum depth")
-			return
-		}
-		if cost.complexity > maxGraphQLComplexity {
-			s.writeError(w, http.StatusBadRequest, "query exceeds maximum complexity")
-			return
-		}
-	}
-
-	// Check query depth before executing (the WebSocket path applies the same
-	// validation inside executeQuery).
-	if err := validateGraphQLQueryDepth(req.Query); err != nil {
+	// Validate AST depth/complexity and textual brace depth before executing
+	// (the WebSocket path applies the same validation inside executeQuery).
+	if err := validateGraphQLQueryCost(req.Query, req.OperationName); err != nil {
 		s.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -172,6 +157,28 @@ func (s *GraphQLServer) writeError(w http.ResponseWriter, status int, message st
 	if err := json.NewEncoder(w).Encode(response); err != nil {
 		log.Error().Err(err).Msg("failed to encode error response")
 	}
+}
+
+// validateGraphQLQueryCost enforces both the AST-based depth/complexity limits
+// and the textual brace-depth check for every GraphQL entry point. Both
+// handleGraphQL (HTTP) and executeQuery (HTTP and GraphQL-over-WebSocket) call
+// it so no transport can bypass the checks.
+func validateGraphQLQueryCost(query, operationName string) error {
+	// Analyse the parsed query before executing it. Counting literal braces in
+	// the request text misses alias fan-out and repeated fragment spreads, so
+	// enforce both effective depth and total field complexity on the AST.
+	// Parse errors are intentionally ignored here so graphql-go reports syntax
+	// errors on malformed queries.
+	cost, err := analyzeGraphQLQuery(query, operationName)
+	if err == nil {
+		if cost.depth > maxGraphQLDepth {
+			return newGraphQLClientError("query exceeds maximum depth")
+		}
+		if cost.complexity > maxGraphQLComplexity {
+			return newGraphQLClientError("query exceeds maximum complexity")
+		}
+	}
+	return validateGraphQLQueryDepth(query)
 }
 
 // validateGraphQLQueryDepth enforces the query nesting limit for every
@@ -213,9 +220,9 @@ func (s *GraphQLServer) executeQuery(ctx context.Context, query string, vars map
 	if isIntrospectionQuery(query) {
 		return &graphql.Result{Errors: []gqlerrors.FormattedError{{Message: "introspection is not allowed"}}}
 	}
-	// Enforce the shared query-depth limit here as well, so the
-	// GraphQL-over-WebSocket path cannot bypass the HTTP-level check.
-	if err := validateGraphQLQueryDepth(query); err != nil {
+	// Enforce the shared AST complexity and query-depth limits here as well, so
+	// the GraphQL-over-WebSocket path cannot bypass the HTTP-level checks.
+	if err := validateGraphQLQueryCost(query, operationName); err != nil {
 		return &graphql.Result{Errors: []gqlerrors.FormattedError{{Message: err.Error()}}}
 	}
 	return graphql.Do(graphql.Params{
