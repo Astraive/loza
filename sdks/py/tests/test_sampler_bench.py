@@ -5,8 +5,6 @@ from __future__ import annotations
 import os
 import sys
 
-import loza
-
 # The benchmark lives in sdks/py/bench, which is not part of the installed
 # package. Add it to sys.path so the real benchmark function is exercised.
 _BENCH_DIR = os.path.join(os.path.dirname(__file__), "..", "bench")

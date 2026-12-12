@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, cast, runtime_checkable
 from urllib.parse import quote
 
 from ..sinks.stdout import StdoutSink
@@ -667,24 +667,31 @@ def _find_user_config_path() -> Path | None:
 
 
 def _config_from_mapping(data: dict[str, Any]) -> Config:
-    async_map = data.get("async_config") if isinstance(data.get("async_config"), dict) else {}
-    security_map = data.get("security") if isinstance(data.get("security"), dict) else {}
-    field_map = data.get("field_naming") if isinstance(data.get("field_naming"), dict) else {}
+    raw_async = data.get("async_config")
+    async_map: dict[str, Any] = raw_async if isinstance(raw_async, dict) else {}
+    raw_security = data.get("security")
+    security_map: dict[str, Any] = raw_security if isinstance(raw_security, dict) else {}
+    raw_field = data.get("field_naming")
+    field_map: dict[str, Any] = raw_field if isinstance(raw_field, dict) else {}
     return Config(
         service=str(data.get("service", "")),
         version=str(data.get("version", "")),
         environment=str(data.get("environment", "development")),
         region=str(data.get("region", "")),
         level=str(data.get("level", "info")),
-        strict=_UNSET_FALSE if "strict" not in data else bool(data["strict"]),
+        strict=cast(bool, _UNSET_FALSE) if "strict" not in data else bool(data["strict"]),
         collector_endpoint=str(data.get("collector_endpoint", "")),
         collector_name=str(data.get("collector_name", "")),
         api_key=str(data.get("api_key", "")),
         username=str(data.get("username", "")),
         password=str(data.get("password", "")),
-        duplicate_policy=_UNSET_CANONICAL if "duplicate_policy" not in data else str(data["duplicate_policy"]),
+        duplicate_policy=cast(str, _UNSET_CANONICAL)
+        if "duplicate_policy" not in data
+        else str(data["duplicate_policy"]),
         checkpoint_emit_immediately=(
-            _UNSET_FALSE if "checkpoint_emit_immediately" not in data else bool(data["checkpoint_emit_immediately"])
+            cast(bool, _UNSET_FALSE)
+            if "checkpoint_emit_immediately" not in data
+            else bool(data["checkpoint_emit_immediately"])
         ),
         deployment_id=str(data.get("deployment_id", "")),
         include_host=bool(data.get("include_host", False)),
@@ -698,7 +705,7 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
         retry=bool(data.get("retry", False)),
         timeout=float(data.get("timeout", 0.0)),
         async_config=AsyncConfig(
-            enabled=_UNSET_FALSE if "enabled" not in async_map else bool(async_map["enabled"]),
+            enabled=cast(bool, _UNSET_FALSE) if "enabled" not in async_map else bool(async_map["enabled"]),
             queue_size=int(async_map.get("queue_size", 8192)),
             workers=int(async_map.get("workers", 1)),
             max_batch_bytes=int(async_map.get("max_batch_bytes", 256 * 1024)),

@@ -1,2 +1,4 @@
 pytest
 coverage>=7.6,<8
+ruff==0.17.6
+mypy==2.4.1

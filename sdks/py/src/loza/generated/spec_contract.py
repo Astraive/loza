@@ -124,33 +124,37 @@ except ImportError:
         sys.modules[loader.name] = backup
         loader.exec_module(backup)
 
-        LOZA_SPEC_VERSION = backup.LOZA_SPEC_VERSION
-        LOZA_INGEST_API_VERSION = backup.LOZA_INGEST_API_VERSION
-        LOZA_EVENT_VERSION = backup.LOZA_EVENT_VERSION
-        MAX_EVENT_BYTES = getattr(backup, "MAX_EVENT_BYTES", 65536)
-        ALLOWED_TOP_LEVEL_FIELDS = backup.ALLOWED_TOP_LEVEL_FIELDS
-        CANONICAL_FIELDS = backup.CANONICAL_FIELDS
-        ALLOWED_KINDS = backup.ALLOWED_KINDS
-        ALLOWED_LEVELS = backup.ALLOWED_LEVELS
-        ALLOWED_OUTCOMES = backup.ALLOWED_OUTCOMES
-        ALLOWED_PARTIAL_REASONS = backup.ALLOWED_PARTIAL_REASONS
-        ALLOWED_EVENT_STATES = backup.ALLOWED_EVENT_STATES
-        CollectorAck = backup.CollectorAck
-        CollectorError = backup.CollectorError
-        CollectorResponse = backup.CollectorResponse
-        parse_collector_response = backup.parse_collector_response
-        looks_like_loza_event = backup.looks_like_loza_event
-        normalize_event_aliases = backup.normalize_event_aliases
-        build_ingest_envelope = backup.build_ingest_envelope
-        validate_event_payload = backup.validate_event_payload
-        validate_event_payload_detailed = getattr(
-            backup, "validate_event_payload_detailed", backup.validate_event_payload
+        globals().update(
+            {
+                "LOZA_SPEC_VERSION": backup.LOZA_SPEC_VERSION,
+                "LOZA_INGEST_API_VERSION": backup.LOZA_INGEST_API_VERSION,
+                "LOZA_EVENT_VERSION": backup.LOZA_EVENT_VERSION,
+                "MAX_EVENT_BYTES": getattr(backup, "MAX_EVENT_BYTES", 65536),
+                "ALLOWED_TOP_LEVEL_FIELDS": backup.ALLOWED_TOP_LEVEL_FIELDS,
+                "CANONICAL_FIELDS": backup.CANONICAL_FIELDS,
+                "ALLOWED_KINDS": backup.ALLOWED_KINDS,
+                "ALLOWED_LEVELS": backup.ALLOWED_LEVELS,
+                "ALLOWED_OUTCOMES": backup.ALLOWED_OUTCOMES,
+                "ALLOWED_PARTIAL_REASONS": backup.ALLOWED_PARTIAL_REASONS,
+                "ALLOWED_EVENT_STATES": backup.ALLOWED_EVENT_STATES,
+                "CollectorAck": backup.CollectorAck,
+                "CollectorError": backup.CollectorError,
+                "CollectorResponse": backup.CollectorResponse,
+                "parse_collector_response": backup.parse_collector_response,
+                "looks_like_loza_event": backup.looks_like_loza_event,
+                "normalize_event_aliases": backup.normalize_event_aliases,
+                "build_ingest_envelope": backup.build_ingest_envelope,
+                "validate_event_payload": backup.validate_event_payload,
+                "validate_event_payload_detailed": getattr(
+                    backup, "validate_event_payload_detailed", backup.validate_event_payload
+                ),
+                "validate_flexible_json_bytes": getattr(
+                    backup, "validate_flexible_json_bytes", _validate_flexible_json_bytes_unavailable
+                ),
+                "ValidationError": getattr(backup, "ValidationError", ValueError),
+                "ValidationErrors": getattr(backup, "ValidationErrors", list),
+            }
         )
-        validate_flexible_json_bytes = getattr(
-            backup, "validate_flexible_json_bytes", _validate_flexible_json_bytes_unavailable
-        )
-        ValidationError = getattr(backup, "ValidationError", ValueError)
-        ValidationErrors = getattr(backup, "ValidationErrors", list)
 
 __all__ = [
     "LOZA_SPEC_VERSION",

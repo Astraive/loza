@@ -39,7 +39,7 @@ jobs:
       - name: Install package and dev dependencies
         run: |
           pip install -e .
-          pip install pytest ruff==0.17.6 build coverage
+          pip install pytest ruff==0.17.6 mypy==2.4.1 build coverage
 
       # --- Lint ---
 
@@ -49,14 +49,10 @@ jobs:
       - name: Format check (ruff format)
         run: ruff format --check src/loza/ tests/
 
-      # --- Type check (enable when mypy is configured in pyproject.toml) ---
-      # Uncomment the steps below once [tool.mypy] is added to pyproject.toml
-      # and mypy is added to requirements-dev.txt or dev dependencies.
-      #
-      # - name: Type check (mypy)
-      #   run: |
-      #     pip install mypy
-      #     mypy src/loza
+      # --- Type check ---
+
+      - name: Type check (mypy)
+        run: mypy src/loza
 
       # --- Tests ---
 
@@ -98,10 +94,19 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install client and coverage dependencies
+      - name: Install client and dev dependencies
         run: |
           pip install -e .
-          pip install pytest coverage
+          pip install pytest coverage ruff==0.17.6 mypy==2.4.1
+
+      - name: Lint (ruff check)
+        run: ruff check lql_client/ tests/
+
+      - name: Format check (ruff format)
+        run: ruff format --check lql_client/ tests/
+
+      - name: Type check (mypy)
+        run: mypy lql_client/
 
       - name: Tests
         run: python -m pytest -q

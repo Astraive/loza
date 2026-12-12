@@ -62,7 +62,11 @@ def sample_tenants(*ids: str) -> Sampler:
 
 
 def sample_feature_flag(name: str, value: Any) -> Sampler:
-    return lambda event: isinstance(event.attrs.get("feature"), dict) and event.attrs["feature"].get(name) == value
+    def _check(event: EventContext) -> bool:
+        feature = event.attrs.get("feature")
+        return isinstance(feature, dict) and feature.get(name) == value
+
+    return _check
 
 
 def sample_by_header(header: str, value: str) -> Sampler:
