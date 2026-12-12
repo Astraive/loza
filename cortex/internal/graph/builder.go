@@ -40,6 +40,17 @@ func (c *AdjacencyCache) SetEdges(nodeID string, edges []*models.Edge) {
 	c.edges[nodeID] = edges
 }
 
+func (c *AdjacencyCache) InvalidateNodes(nodeIDs ...string) {
+	if len(nodeIDs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, nodeID := range nodeIDs {
+		delete(c.edges, nodeID)
+	}
+}
+
 func (c *AdjacencyCache) Invalidate() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -50,7 +61,7 @@ type Builder struct {
 	graphStore      storage.GraphStore
 	versionedStore  *VersionedGraphStore
 	adjCache        *AdjacencyCache
-	revisionMu      sync.Mutex
+	cacheMu         sync.RWMutex
 	cacheRevision   uint64
 	defaultMaxDepth int
 }
@@ -69,13 +80,65 @@ func NewBuilder(store storage.GraphStore) *Builder {
 	}
 }
 
-func (b *Builder) syncCacheRevision(revision uint64) {
-	b.revisionMu.Lock()
-	defer b.revisionMu.Unlock()
-	if revision != b.cacheRevision {
-		b.adjCache.Invalidate()
-		b.cacheRevision = revision
+func (b *Builder) syncCacheLocked() uint64 {
+	currentRev, invalidatedNodes, fullReset := b.versionedStore.invalidationsSince(b.cacheRevision)
+	if currentRev != b.cacheRevision {
+		if fullReset {
+			b.adjCache.Invalidate()
+		} else if len(invalidatedNodes) > 0 {
+			b.adjCache.InvalidateNodes(invalidatedNodes...)
+		}
+		b.cacheRevision = currentRev
 	}
+	return b.cacheRevision
+}
+
+func (b *Builder) syncCache() uint64 {
+	b.cacheMu.Lock()
+	defer b.cacheMu.Unlock()
+	return b.syncCacheLocked()
+}
+
+// loadNodeEdges returns edges for nodeID using targeted invalidation and an
+// optimistic revision check so no lock is held across storage I/O and stale
+// results fetched concurrently with a write are never stored in the cache.
+func (b *Builder) loadNodeEdges(ctx context.Context, nodeID string) ([]*models.Edge, error) {
+	storeRev := b.versionedStore.Version()
+
+	b.cacheMu.RLock()
+	if b.cacheRevision == storeRev {
+		edges, ok := b.adjCache.GetEdges(nodeID)
+		b.cacheMu.RUnlock()
+		if ok {
+			return edges, nil
+		}
+		return b.fetchAndCacheEdges(ctx, nodeID, storeRev)
+	}
+	b.cacheMu.RUnlock()
+
+	b.cacheMu.Lock()
+	revBefore := b.syncCacheLocked()
+	edges, ok := b.adjCache.GetEdges(nodeID)
+	b.cacheMu.Unlock()
+	if ok {
+		return edges, nil
+	}
+
+	return b.fetchAndCacheEdges(ctx, nodeID, revBefore)
+}
+
+func (b *Builder) fetchAndCacheEdges(ctx context.Context, nodeID string, revBefore uint64) ([]*models.Edge, error) {
+	edges, err := b.versionedStore.GetEdges(ctx, nodeID, "")
+	if err != nil {
+		return nil, fmt.Errorf("load graph edges for %q: %w", nodeID, err)
+	}
+
+	b.cacheMu.Lock()
+	if b.versionedStore.Version() == revBefore && b.cacheRevision == revBefore {
+		b.adjCache.SetEdges(nodeID, edges)
+	}
+	b.cacheMu.Unlock()
+	return edges, nil
 }
 
 // WithDefaultMaxDepth sets the default traversal depth.
@@ -98,7 +161,7 @@ func (b *Builder) AddNode(ctx context.Context, node *models.Node) error {
 	if err := b.graphStore.SaveNode(ctx, node); err != nil {
 		return err
 	}
-	b.adjCache.Invalidate()
+	b.syncCache()
 	return nil
 }
 
@@ -121,7 +184,7 @@ func (b *Builder) AddEdge(ctx context.Context, edge *models.Edge) error {
 	if err := b.graphStore.SaveEdge(ctx, edge); err != nil {
 		return err
 	}
-	b.adjCache.Invalidate()
+	b.syncCache()
 	return nil
 }
 
@@ -137,19 +200,10 @@ func (b *Builder) TraverseGraph(ctx context.Context, startNodeID string, opts mo
 	if opts.MaxDepth == 0 {
 		opts.MaxDepth = b.defaultMaxDepth
 	}
-
-	var view *models.GraphView
-	err := b.versionedStore.WithReadLock(func(store storage.GraphStore, revision uint64) error {
-		b.syncCacheRevision(revision)
-		var err error
-		view, err = b.traverseGraphLocked(ctx, store, startNodeID, opts)
-		return err
-	})
-	return view, err
+	return b.traverseGraph(ctx, startNodeID, opts)
 }
 
-// traverseGraphLocked reads one graph revision while the versioned store read lock is held.
-func (b *Builder) traverseGraphLocked(ctx context.Context, store storage.GraphStore, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
+func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
 	visited := make(map[string]bool)
 	var queue []string
 	queue = append(queue, startNodeID)
@@ -170,7 +224,7 @@ func (b *Builder) traverseGraphLocked(ctx context.Context, store storage.GraphSt
 			}
 			visited[nodeID] = true
 
-			node, err := store.GetNode(ctx, nodeID)
+			node, err := b.versionedStore.GetNode(ctx, nodeID)
 			if err != nil {
 				if errors.Is(err, storage.ErrNotFound) {
 					continue
@@ -187,15 +241,12 @@ func (b *Builder) traverseGraphLocked(ctx context.Context, store storage.GraphSt
 
 			allNodes = append(allNodes, node)
 
-			// Use adjacency cache for edges. The boolean load sentinel tells
-			// an unloaded node apart from one cached with zero edges.
-			edges, ok := b.adjCache.GetEdges(nodeID)
-			if !ok {
-				edges, err = store.GetEdges(ctx, nodeID, "")
-				if err != nil {
-					return nil, fmt.Errorf("load graph edges for %q: %w", nodeID, err)
-				}
-				b.adjCache.SetEdges(nodeID, edges)
+			// Use adjacency cache for edges with targeted invalidation and an
+			// optimistic revision check. The boolean load sentinel tells an
+			// unloaded node apart from one cached with zero edges.
+			edges, err := b.loadNodeEdges(ctx, nodeID)
+			if err != nil {
+				return nil, err
 			}
 
 			for _, edge := range edges {
