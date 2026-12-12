@@ -82,7 +82,7 @@ func (s *collectorState) handleSchemaPublish(w http.ResponseWriter, r *http.Requ
 	// header or a concurrently modified element, and so a failed save leaves
 	// both the in-memory registry and disk unchanged (no partial publishes).
 	s.schemaRegistryMu.Lock()
-	cfg := s.config()
+	cfg := *s.config()
 	registry := cloneSchemaRegistry(cfg.schemaRegistry)
 	updated := false
 	for i := range registry {

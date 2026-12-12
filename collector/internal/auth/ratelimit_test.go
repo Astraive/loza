@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"fmt"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,37 +118,37 @@ func TestAllowRequest_NegativeRPMReturnsTrue(t *testing.T) {
 
 func TestCleanup_EvictsOldEntries(t *testing.T) {
 	rl := &KeyRateLimiter{
-		requestLimiters: make(map[string]*rate.Limiter),
-		eventLimiters:   make(map[string]*rate.Limiter),
-		lastSeen:        make(map[string]time.Time),
+		requestEntries: make(map[string]*rateLimitEntry),
+		eventEntries:   make(map[string]*rateLimitEntry),
 	}
 
-	// Simulate old entries
-	rl.requestLimiters["old-key"] = rate.NewLimiter(rate.Inf, 0)
-	rl.eventLimiters["old-key"] = rate.NewLimiter(rate.Inf, 0)
-	rl.lastSeen["old-key"] = time.Now().Add(-31 * time.Minute)
+	oldReq := &rateLimitEntry{limiter: rate.NewLimiter(rate.Inf, 0), limit: 60}
+	oldReq.lastSeenUnixNano.Store(time.Now().Add(-31 * time.Minute).UnixNano())
+	oldEvt := &rateLimitEntry{limiter: rate.NewLimiter(rate.Inf, 0), limit: 60}
+	oldEvt.lastSeenUnixNano.Store(time.Now().Add(-31 * time.Minute).UnixNano())
+	rl.requestEntries["old-key"] = oldReq
+	rl.eventEntries["old-key"] = oldEvt
 
-	rl.requestLimiters["new-key"] = rate.NewLimiter(rate.Inf, 0)
-	rl.eventLimiters["new-key"] = rate.NewLimiter(rate.Inf, 0)
-	rl.lastSeen["new-key"] = time.Now()
+	newReq := &rateLimitEntry{limiter: rate.NewLimiter(rate.Inf, 0), limit: 60}
+	newReq.lastSeenUnixNano.Store(time.Now().UnixNano())
+	newEvt := &rateLimitEntry{limiter: rate.NewLimiter(rate.Inf, 0), limit: 60}
+	newEvt.lastSeenUnixNano.Store(time.Now().UnixNano())
+	rl.requestEntries["new-key"] = newReq
+	rl.eventEntries["new-key"] = newEvt
 
-	// Run cleanup manually
-	rl.mu.Lock()
-	cutoff := time.Now().Add(-30 * time.Minute)
-	for k, lastAccess := range rl.lastSeen {
-		if lastAccess.Before(cutoff) {
-			delete(rl.requestLimiters, k)
-			delete(rl.eventLimiters, k)
-			delete(rl.lastSeen, k)
-		}
+	rl.cleanupIdle(time.Now().Add(-30 * time.Minute))
+
+	if _, ok := rl.requestEntries["old-key"]; ok {
+		t.Error("old-key request entry should have been evicted")
 	}
-	rl.mu.Unlock()
-
-	if _, ok := rl.requestLimiters["old-key"]; ok {
-		t.Error("old-key should have been evicted")
+	if _, ok := rl.eventEntries["old-key"]; ok {
+		t.Error("old-key event entry should have been evicted")
 	}
-	if _, ok := rl.requestLimiters["new-key"]; !ok {
-		t.Error("new-key should NOT have been evicted")
+	if _, ok := rl.requestEntries["new-key"]; !ok {
+		t.Error("new-key request entry should NOT have been evicted")
+	}
+	if _, ok := rl.eventEntries["new-key"]; !ok {
+		t.Error("new-key event entry should NOT have been evicted")
 	}
 }
 
@@ -237,11 +239,11 @@ func TestLimitChange_RebuildsWithConfiguredRate(t *testing.T) {
 	rl.AllowEvents("rate-key", 30, 1)
 
 	wantReq := rate.Limit(float64(120) / 60.0)
-	if got := rl.requestLimiters["rate-key"].Limit(); got != wantReq {
+	if got := rl.requestEntries["rate-key"].limiter.Limit(); got != wantReq {
 		t.Fatalf("request limiter rate = %v, want %v after rpm change", got, wantReq)
 	}
 	wantEvt := rate.Limit(float64(30) / 60.0)
-	if got := rl.eventLimiters["rate-key"].Limit(); got != wantEvt {
+	if got := rl.eventEntries["rate-key"].limiter.Limit(); got != wantEvt {
 		t.Fatalf("event limiter rate = %v, want %v after epm change", got, wantEvt)
 	}
 }
@@ -275,4 +277,55 @@ func TestKeyRateLimiterClose_StopsBackgroundCleanup(t *testing.T) {
 
 	// Close is idempotent and must not panic on a second call.
 	rl.Close()
+}
+
+func TestKeyRateLimiter_ConcurrentAccessAndIdleCleanup(t *testing.T) {
+	rl := NewKeyRateLimiter()
+	defer rl.Close()
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				keyID := fmt.Sprintf("k-%d", (worker+i)%16)
+				rl.AllowRequest(keyID, 60000)
+				rl.AllowEvents(keyID, 60000, 2)
+			}
+		}(g)
+	}
+	// Run idle cleanup concurrently while workers update lastSeenUnixNano atomically.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			rl.cleanupIdle(time.Now().Add(-30 * time.Minute))
+		}
+	}()
+	wg.Wait()
+}
+
+func BenchmarkKeyRateLimiter_AllowParallel(b *testing.B) {
+	rl := NewKeyRateLimiter()
+	defer rl.Close()
+
+	keys := make([]string, 32)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("bench-key-%d", i)
+		rl.AllowRequest(keys[i], 600000)
+		rl.AllowEvents(keys[i], 600000, 1)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			k := keys[i&31]
+			rl.AllowRequest(k, 600000)
+			rl.AllowEvents(k, 600000, 1)
+			i++
+		}
+	})
 }

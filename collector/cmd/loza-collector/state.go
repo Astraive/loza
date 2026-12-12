@@ -9,20 +9,30 @@ import (
 	processing "github.com/astraive/loza/collector/internal/processing"
 )
 
-// config returns a consistent snapshot of the runtime configuration.
+// config returns a consistent, immutable snapshot of the runtime configuration.
 // A SIGHUP reload swaps cfg concurrently with request handling, so callers
-// must never read s.cfg directly. The returned value shares the config's
-// backing slices/maps, which are treated as immutable after publication.
-func (s *collectorState) config() collectorConfig {
+// must never read s.cfg directly. The returned pointer and its backing
+// slices/maps are treated as immutable after publication.
+func (s *collectorState) config() *collectorConfig {
+	if cfg := s.cfgPtr.Load(); cfg != nil {
+		return cfg
+	}
 	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.cfg
+	if cfg := s.cfgPtr.Load(); cfg != nil {
+		s.cfgMu.RUnlock()
+		return cfg
+	}
+	copyCfg := s.cfg
+	s.cfgMu.RUnlock()
+	return &copyCfg
 }
 
-// setConfig atomically publishes a new runtime configuration snapshot.
+// setConfig atomically publishes a new immutable runtime configuration snapshot.
 func (s *collectorState) setConfig(cfg collectorConfig) {
+	copyCfg := cfg
 	s.cfgMu.Lock()
 	s.cfg = cfg
+	s.cfgPtr.Store(&copyCfg)
 	s.cfgMu.Unlock()
 }
 
@@ -58,6 +68,17 @@ func (s *collectorState) effectiveDiskHealthy() bool {
 }
 
 func (s *collectorState) ensureProcessor() error {
+	s.processorMu.RLock()
+	if s.processorClosed {
+		s.processorMu.RUnlock()
+		return errProcessorClosed
+	}
+	if s.processor != nil {
+		s.processorMu.RUnlock()
+		return nil
+	}
+	s.processorMu.RUnlock()
+
 	s.processorMu.Lock()
 	defer s.processorMu.Unlock()
 	if s.processorClosed {
@@ -117,6 +138,29 @@ func (s *collectorState) ensureProcessor() error {
 	return nil
 }
 
+// processEventDirect runs processor.Process under processorMu.RLock, only
+// falling back to ensureProcessor on a cold start or after a concurrent
+// reload/schema-publish cleared s.processor.
+func (s *collectorState) processEventDirect(ctx context.Context, raw []byte) (processing.Result, error) {
+	for {
+		s.processorMu.RLock()
+		if s.processorClosed {
+			s.processorMu.RUnlock()
+			return processing.Result{}, errProcessorClosed
+		}
+		if s.processor != nil {
+			result := s.processor.Process(ctx, raw)
+			s.processorMu.RUnlock()
+			return result, nil
+		}
+		s.processorMu.RUnlock()
+
+		if err := s.ensureProcessor(); err != nil {
+			return processing.Result{}, err
+		}
+	}
+}
+
 func schemaModeForProcessor(s *collectorState) string {
 	if !s.schemaValidationEnabled() {
 		return "off"
@@ -147,8 +191,9 @@ func (s *collectorState) isDuplicate(value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
+	window := s.config().dedupeWindow
 	if s.dedupeStore != nil {
-		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, s.config().dedupeWindow)
+		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, window)
 		if err != nil {
 			return false, err
 		}
@@ -158,11 +203,11 @@ func (s *collectorState) isDuplicate(value string) (bool, error) {
 	defer s.dedupeMu.Unlock()
 	now := time.Now()
 	for k, ts := range s.dedupeSeenAt {
-		if now.Sub(ts) > s.config().dedupeWindow {
+		if now.Sub(ts) > window {
 			delete(s.dedupeSeenAt, k)
 		}
 	}
-	if ts, ok := s.dedupeSeenAt[value]; ok && now.Sub(ts) <= s.config().dedupeWindow {
+	if ts, ok := s.dedupeSeenAt[value]; ok && now.Sub(ts) <= window {
 		return true, nil
 	}
 	s.dedupeSeenAt[value] = now

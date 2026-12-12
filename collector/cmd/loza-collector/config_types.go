@@ -317,10 +317,12 @@ type collectorMetrics struct {
 }
 
 type collectorState struct {
-	// cfgMu guards cfg. Hot reload swaps the whole config while request
-	// handlers read individual fields, so readers must go through config().
+	// cfgPtr holds the latest immutable *collectorConfig snapshot for lock-free
+	// reads. cfgMu serializes writers (setConfig) and guards fallback reads for
+	// direct struct initializations (&collectorState{cfg: ...}) in tests.
 	cfgMu               sync.RWMutex
 	cfg                 collectorConfig
+	cfgPtr              atomic.Pointer[collectorConfig]
 	startedAt           time.Time
 	ingestSink          collectorevent.Sink
 	hybridQueueSink     collectorevent.Sink

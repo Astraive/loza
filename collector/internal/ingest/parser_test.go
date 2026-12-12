@@ -1,12 +1,16 @@
 package ingest
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -123,4 +127,168 @@ func TestParseNDJSONReaderPropagatesScanError(t *testing.T) {
 	events, err := parseNDJSONReader(r)
 	require.ErrorIs(t, err, wantErr)
 	assert.Empty(t, events, "partial results must not be returned on a scan error")
+}
+
+func TestParseNDJSON_EdgeCases(t *testing.T) {
+	// Empty and whitespace-only payloads yield zero events.
+	events, err := ParseNDJSON(nil)
+	require.NoError(t, err)
+	assert.Empty(t, events)
+
+	events, err = ParseNDJSON([]byte("   \r\n\t\n  "))
+	require.NoError(t, err)
+	assert.Empty(t, events)
+
+	// CRLF and missing trailing newline.
+	events, err = ParseNDJSON([]byte("{\"id\":\"1\"}\r\n{\"id\":\"2\"}"))
+	require.NoError(t, err)
+	assert.Equal(t, [][]byte{
+		[]byte(`{"id":"1"}`),
+		[]byte(`{"id":"2"}`),
+	}, events)
+}
+
+func compressGzipForTest(t testing.TB, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, err := gw.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, gw.Close())
+	return buf.Bytes()
+}
+
+func compressZstdForTest(t testing.TB, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	require.NoError(t, err)
+	_, err = zw.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	return buf.Bytes()
+}
+
+func TestParseEvents_PooledCompressionConcurrentAndErrorDiscard(t *testing.T) {
+	payload := []byte("{\"id\":\"1\"}\n{\"id\":\"2\"}\n")
+	gzBody := compressGzipForTest(t, payload)
+	zstdBody := compressZstdForTest(t, payload)
+
+	// Corrupt and oversized payloads must fail without poisoning the pools.
+	for _, tc := range []struct {
+		name     string
+		encoding string
+		body     []byte
+		maxBytes int64
+	}{
+		{"corrupt_gzip", "gzip", []byte("not-gzip"), 1024},
+		{"corrupt_zstd", "zstd", []byte("not-zstd"), 1024},
+		{"oversized_gzip", "gzip", gzBody, 4},
+		{"oversized_zstd", "zstd", zstdBody, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(tc.body))
+			req.Header.Set("Content-Encoding", tc.encoding)
+			_, err := ParseEvents(req, tc.maxBytes)
+			require.Error(t, err)
+		})
+	}
+
+	// Concurrent valid requests after errors must succeed cleanly.
+	var wg sync.WaitGroup
+	for _, enc := range []struct {
+		name string
+		body []byte
+	}{
+		{"gzip", gzBody},
+		{"zstd", zstdBody},
+	} {
+		enc := enc
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 50; i++ {
+					req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(enc.body))
+					req.Header.Set("Content-Encoding", enc.name)
+					events, err := ParseEvents(req, 1024)
+					if err != nil {
+						t.Errorf("%s ParseEvents failed: %v", enc.name, err)
+						return
+					}
+					if len(events) != 2 || string(events[0]) != `{"id":"1"}` || string(events[1]) != `{"id":"2"}` {
+						t.Errorf("%s unexpected events: %q", enc.name, events)
+						return
+					}
+				}
+			}()
+		}
+	}
+	wg.Wait()
+}
+
+func BenchmarkParseNDJSON(b *testing.B) {
+	var buf bytes.Buffer
+	for i := 0; i < 50; i++ {
+		buf.WriteString(`{"event_id":"evt-1","message":"hello world","level":"info"}` + "\n")
+	}
+	payload := buf.Bytes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		events, err := ParseNDJSON(payload)
+		if err != nil || len(events) != 50 {
+			b.Fatalf("ParseNDJSON: len=%d err=%v", len(events), err)
+		}
+	}
+}
+
+func BenchmarkParseNDJSONReader(b *testing.B) {
+	var buf bytes.Buffer
+	for i := 0; i < 50; i++ {
+		buf.WriteString(`{"event_id":"evt-1","message":"hello world","level":"info"}` + "\n")
+	}
+	payload := buf.Bytes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		events, err := parseNDJSONReader(bytes.NewReader(payload))
+		if err != nil || len(events) != 50 {
+			b.Fatalf("parseNDJSONReader: len=%d err=%v", len(events), err)
+		}
+	}
+}
+
+func BenchmarkParseEventsCompressed(b *testing.B) {
+	var buf bytes.Buffer
+	for i := 0; i < 20; i++ {
+		buf.WriteString(`{"event_id":"evt-1","message":"hello world","level":"info"}` + "\n")
+	}
+	gzBody := compressGzipForTest(b, buf.Bytes())
+	zstdBody := compressZstdForTest(b, buf.Bytes())
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"gzip", gzBody},
+		{"zstd", zstdBody},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(tc.body))
+					req.Header.Set("Content-Encoding", tc.name)
+					events, err := ParseEvents(req, 1024*1024)
+					if err != nil || len(events) != 20 {
+						b.Fatalf("%s ParseEvents: len=%d err=%v", tc.name, len(events), err)
+					}
+				}
+			})
+		})
+	}
 }
