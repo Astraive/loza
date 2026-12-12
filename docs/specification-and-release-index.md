@@ -9,23 +9,23 @@
 ## Quick Navigation
 
 ### For SDK Developers
-- **[SDK Conformance Contract](spec/docs/SDK_CONFORMANCE_CONTRACT.md)** - What all SDKs MUST implement
-- **[SDK Conformance Test Suite](spec/docs/SDK_CONFORMANCE_TEST_SUITE.md)** - 36 required tests with test cases
-- **[Canonical Duplicate Policy](spec/docs/CANONICAL_DUPLICATE_POLICY.md)** - Duplicate field handling specification
+- **[SDK Conformance Contract](../spec/docs/SDK_CONFORMANCE_CONTRACT.md)** - What all SDKs MUST implement
+- **[SDK Conformance Test Suite](../spec/docs/SDK_CONFORMANCE_TEST_SUITE.md)** - 36 required tests with test cases
+- **[Canonical Duplicate Policy](../spec/docs/CANONICAL_DUPLICATE_POLICY.md)** - Duplicate field handling specification
 
 ### For Users
-- **[CLI Command Maturity](README.md#cli-command-maturity)** - Use `loza maturity` to see command stability
-- **[SDK Maturity Status](README.md#current-status)** - Go, Python, Rust, JavaScript (all stable)
-- **[Quick Start Guide](README.md#quick-start)** - Get started in 5 minutes
+- **[CLI Command Maturity](../README.md#cli-command-maturity)** - Use `loza maturity` to see command stability
+- **[SDK Maturity Status](../README.md#current-status)** - Go, Python, Rust, JavaScript (all stable)
+- **[Quick Start Guide](../README.md#quick-start)** - Get started in 5 minutes
 
 ### For Operations
 - **[Collector Reference Configs](../collector/configs)** - 4 production patterns (direct/spool/queue/fanout)
-- **[Deployment Guide](docs/deployment.md)** - Docker, Helm, Kubernetes
-- **[Configuration Reference](docs/configuration.md)** - Complete config documentation
+- **[Deployment Guide](deployment.md)** - Docker, Helm, Kubernetes
+- **[Configuration Reference](configuration.md)** - Complete config documentation
 
 ### For QA/Testing
-- **[Golden Fixtures](spec/examples/golden)** - 12 valid + 5 invalid test cases
-- **[Conformance Runner](spec/conformance_runner.py)** - Run all SDK conformance tests
+- **[Golden Fixtures](../spec/examples/golden)** - 12 valid + 5 invalid test cases
+- **[Conformance Runner](../spec/conformance_runner.py)** - Run all SDK conformance tests
 - [Historical Regression Report](regression-report.md) — v0.2.4-era audit snapshot, not current test coverage.
 
 ---
@@ -225,7 +225,7 @@ After v0.2.0 P0 release, P1 focuses on **production-credible collector**:
 7. Redaction/privacy tests
 8. Loadgen + benchmark reports
 
-See [MVP_CUT.md](spec/docs/MVP_CUT.md) for full v1.0 contract.
+See [MVP_CUT.md](../spec/docs/MVP_CUT.md) for full v1.0 contract.
 
 ---
 
@@ -234,20 +234,20 @@ See [MVP_CUT.md](spec/docs/MVP_CUT.md) for full v1.0 contract.
 ### For Application Developers
 1. Choose SDK: Go (production), Python/Rust (non-critical)
 2. Read SDK README for quick start
-3. Review [Conformance Contract](spec/docs/SDK_CONFORMANCE_CONTRACT.md) to understand guarantees
+3. Review [Conformance Contract](../spec/docs/SDK_CONFORMANCE_CONTRACT.md) to understand guarantees
 4. Run conformance tests: `spec/conformance_runner.py`
 
 ### For Operations
 1. Choose deployment mode: direct/spool/queue/fanout
 2. Use appropriate reference config from `collector/configs/`
-3. See [Deployment Guide](docs/deployment.md) for setup
-4. Check [Configuration Reference](docs/configuration.md) for tuning
+3. See [Deployment Guide](deployment.md) for setup
+4. Check [Configuration Reference](configuration.md) for tuning
 5. Monitor with `loza query`, `loza tail`, `loza tail --dlq`
 
 ### For SDK Contributors
-1. Review [SDK Conformance Contract](spec/docs/SDK_CONFORMANCE_CONTRACT.md)
-2. Implement all tests from [Test Suite](spec/docs/SDK_CONFORMANCE_TEST_SUITE.md)
-3. Validate against [Golden Fixtures](spec/examples/golden/)
+1. Review [SDK Conformance Contract](../spec/docs/SDK_CONFORMANCE_CONTRACT.md)
+2. Implement all tests from [Test Suite](../spec/docs/SDK_CONFORMANCE_TEST_SUITE.md)
+3. Validate against [Golden Fixtures](../spec/examples/golden/)
 4. Run conformance runner: `python spec/conformance_runner.py`
 
 ---

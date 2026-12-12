@@ -4,37 +4,57 @@ on:
   push:
     branches: [main]
     paths:
-      - "docs/**"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "scripts/check_docs_versions.py"
-      - "scripts/tests/test_check_docs_versions.py"
+      - "**/*.md"
+      - "release.yaml"
+      - "loza.yaml"
+      - "spec/loza-spec.yaml"
+      - "collector/loza.yaml"
+      - "cortex/loza-cortex.yaml"
+      - "cli/loza-cli.yaml"
+      - "sdks/go/loza-go.yaml"
+      - "sdks/js/loza-js.yaml"
+      - "sdks/py/loza-py.yaml"
+      - "sdks/rs/loza-rs.yaml"
+      - "tools/**"
+      - "scripts/**"
       - ".github/workflows/docs-ci.yml"
   pull_request:
     branches: [main]
     paths:
-      - "docs/**"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "scripts/check_docs_versions.py"
-      - "scripts/tests/test_check_docs_versions.py"
+      - "**/*.md"
+      - "release.yaml"
+      - "loza.yaml"
+      - "spec/loza-spec.yaml"
+      - "collector/loza.yaml"
+      - "cortex/loza-cortex.yaml"
+      - "cli/loza-cli.yaml"
+      - "sdks/go/loza-go.yaml"
+      - "sdks/js/loza-js.yaml"
+      - "sdks/py/loza-py.yaml"
+      - "sdks/rs/loza-rs.yaml"
+      - "tools/**"
+      - "scripts/**"
       - ".github/workflows/docs-ci.yml"
 
 permissions:
   contents: read
 
 jobs:
-  version-drift:
-    name: Check doc version drift and historical banners
+  docs-gates:
+    name: Check doc links, naming, and version drift
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
-      - name: Check version claims and historical banners
+      - name: Run documentation lint (links and kebab-case)
+        run: ./scripts/lint-docs.sh
+      - name: Test documentation link and naming checks
+        run: python -m unittest -v tools/test_check_doc_links.py
+      - name: Check version claims, component changelogs, and historical banners
         run: python scripts/check_docs_versions.py
       - name: Install test dependencies
         run: python -m pip install --quiet pytest
-      - name: Test the docs check
+      - name: Test the docs version check
         run: python -m pytest -q scripts/tests/test_check_docs_versions.py

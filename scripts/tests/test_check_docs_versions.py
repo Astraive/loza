@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -68,6 +70,126 @@ def test_version_claims_accept_current_and_newer(tmp_path: Path):
         check_docs_versions.check_version_claims(tmp_path, "0.4.1", ("README.md",))
         == []
     )
+
+
+def test_version_claims_flag_stale_module_table_entry(tmp_path: Path):
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "| Go | `go get github.com/astraive/loza/sdks/go@v0.3.4` |\n",
+        encoding="utf-8",
+    )
+    errors = check_docs_versions.check_version_claims(tmp_path, "0.4.1", ("README.md",))
+    assert len(errors) == 1
+    assert "older than current release v0.4.1" in errors[0]
+
+
+def test_component_versions_fail_when_component_changelog_lags(tmp_path: Path):
+    (tmp_path / "release.yaml").write_text(
+        "components:\n"
+        "  loza: loza.yaml\n"
+        "  spec: spec/loza-spec.yaml\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "loza.yaml").write_text("name: loza\nversion: 0.4.1\n", encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text("## [0.4.1] - 2026-08-27\n", encoding="utf-8")
+
+    spec_dir = tmp_path / "spec"
+    spec_dir.mkdir()
+    (spec_dir / "loza-spec.yaml").write_text(
+        "name: loza-spec\nversion: 0.4.1\n", encoding="utf-8"
+    )
+    (spec_dir / "CHANGELOG.md").write_text("## [0.3.4] - 2026-08-26\n", encoding="utf-8")
+
+    errors = check_docs_versions.check_component_versions(tmp_path)
+    assert len(errors) == 1
+    assert "spec/CHANGELOG.md" in errors[0]
+    assert "v0.3.4" in errors[0]
+    assert "v0.4.1" in errors[0]
+
+
+def test_component_versions_pass_when_all_changelogs_match(tmp_path: Path):
+    (tmp_path / "release.yaml").write_text(
+        "components:\n"
+        "  loza: loza.yaml\n"
+        "  spec: spec/loza-spec.yaml\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "loza.yaml").write_text("name: loza\nversion: 0.4.1\n", encoding="utf-8")
+    (tmp_path / "CHANGELOG.md").write_text("## [0.4.1] - 2026-08-27\n", encoding="utf-8")
+
+    spec_dir = tmp_path / "spec"
+    spec_dir.mkdir()
+    (spec_dir / "loza-spec.yaml").write_text(
+        "name: loza-spec\nversion: 0.4.1\n", encoding="utf-8"
+    )
+    (spec_dir / "CHANGELOG.md").write_text("## [0.4.1] - 2026-08-27\n", encoding="utf-8")
+
+    assert check_docs_versions.check_component_versions(tmp_path) == []
+
+
+def test_component_versions_fail_when_component_changelog_missing(tmp_path: Path):
+    (tmp_path / "release.yaml").write_text(
+        "components:\n"
+        "  cli: cli/loza-cli.yaml\n",
+        encoding="utf-8",
+    )
+    cli_dir = tmp_path / "cli"
+    cli_dir.mkdir()
+    (cli_dir / "loza-cli.yaml").write_text(
+        "name: loza-cli\nversion: 0.4.1\n", encoding="utf-8"
+    )
+
+    errors = check_docs_versions.check_component_versions(tmp_path)
+    assert len(errors) == 1
+    assert "cli/CHANGELOG.md" in errors[0]
+    assert "missing" in errors[0]
+
+
+def test_release_all_aborts_without_tag_when_lint_docs_fails(tmp_path: Path):
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    shutil.copy2(SCRIPTS_DIR / "release-all.sh", scripts_dir / "release-all.sh")
+    failing_lint = scripts_dir / "lint-docs.sh"
+    failing_lint.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    failing_lint.chmod(0o755)
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.com"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test User"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+
+    result = subprocess.run(
+        ["bash", str(scripts_dir / "release-all.sh"), "v0.4.2"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    tags = subprocess.run(
+        ["git", "tag"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert tags.stdout.strip() == ""
 
 
 def test_main_passes_on_real_repository():

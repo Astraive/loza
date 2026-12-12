@@ -237,5 +237,5 @@ go run ./cmd/loza proto  # or: make proto
 
 - [Spec README](README.md)
 - [Compatibility Policy](compatibility.md)
-- [LOZA docs](spec/docs/)
+- [LOZA docs](docs/)
 - [Cortex Architecture](../cortex/docs/architecture.md)
