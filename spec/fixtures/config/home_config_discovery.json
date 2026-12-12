@@ -1,0 +1,23 @@
+{
+  "name": "home_config_discovery",
+  "description": "Verifies that every SDK discovers ~/.loza/config.yaml when no explicit config override or working-directory loza.yaml is present, and prefers working-directory loza.yaml over ~/.loza/config.yaml.",
+  "home_relative_path": ".loza/config.yaml",
+  "home_config": {
+    "service_name": "home-service",
+    "collector_url": "http://127.0.0.1:9320",
+    "environment": "local-home"
+  },
+  "cwd_config": {
+    "service_name": "cwd-service",
+    "collector_url": "http://127.0.0.1:9321"
+  },
+  "expected_home_only": {
+    "service": "home-service",
+    "collector_url": "http://127.0.0.1:9320",
+    "environment": "local-home"
+  },
+  "expected_with_cwd": {
+    "service": "cwd-service",
+    "collector_url": "http://127.0.0.1:9321"
+  }
+}

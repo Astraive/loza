@@ -37,7 +37,7 @@ impl HttpBatchSinkConfig {
             basic_username: None,
             basic_password: None,
             insecure: false,
-            timeout_ms: 2_000,
+            timeout_ms: 5_000,
             max_batch_bytes: 256 * 1024,
         }
     }

@@ -70,13 +70,14 @@ def test_load_layered_config_validates_result(tmp_path, monkeypatch):
 
 
 def test_new_client_is_exported_full_pipeline(monkeypatch):
-    """new_client is the public entry point and runs env + code precedence + validate."""
+    """new_client is the public entry point and runs env > code > file precedence + validate."""
     monkeypatch.setenv("LOZA_LOG_LEVEL", "warn")
 
     client = new_client(Config(level="fatal"))
 
-    # env var wins over file, code config wins over env.
-    assert client._config.level == "fatal"
+    # env var has highest precedence and overrides code config.
+    assert client._config.level == "warn"
 
+    monkeypatch.delenv("LOZA_LOG_LEVEL", raising=False)
     with pytest.raises(ValueError, match="unsupported level"):
         new_client(Config(level="bogus"))

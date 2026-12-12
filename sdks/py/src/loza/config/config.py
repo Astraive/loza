@@ -224,11 +224,11 @@ def _build_validated_config(code_config: Config) -> Config:
     file_cfg = _config_from_mapping(defaults_raw)
     merged = _merge_file_config(base, file_cfg)
 
-    # Step 4: Apply env vars (override file config)
-    merged = _apply_env_vars(merged)
-
-    # Step 5: Apply code config (highest precedence)
+    # Step 4: Apply code config (overrides defaults and file config)
     merged = _merge_code_config(merged, code_config)
+
+    # Step 5: Apply env vars (highest precedence per contract)
+    merged = _apply_env_vars(merged)
 
     # Step 6: Collapse unset sentinels to concrete defaults, then validate
     merged = _resolve_unset(merged)
@@ -263,8 +263,8 @@ def _apply_env_vars(cfg: Config) -> Config:
         "LOZA_ENVIRONMENT": "environment",
         "LOZA_REGION": "region",
         "LOZA_LOG_LEVEL": "level",
-        "LOZA_COLLECTOR_URL": "collector_endpoint",
         "LOZA_COLLECTOR_ENDPOINT": "collector_endpoint",
+        "LOZA_COLLECTOR_URL": "collector_endpoint",
         "LOZA_DUPLICATE_POLICY": "duplicate_policy",
     }
     for env_key, cfg_field in env_map.items():
@@ -454,7 +454,12 @@ def _find_user_config_path() -> Path | None:
     override = os.getenv("LOZA_PY_CONFIG", "").strip()
     if override:
         return Path(override)
-    for candidate in (Path.cwd() / ".loza-py.yaml", Path.cwd() / "loza.yaml"):
+    candidates: list[Path] = [Path.cwd() / ".loza-py.yaml", Path.cwd() / "loza.yaml"]
+    try:
+        candidates.append(Path.home() / ".loza" / "config.yaml")
+    except RuntimeError:
+        pass
+    for candidate in candidates:
         if candidate.exists():
             return candidate
     return None
@@ -464,14 +469,18 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
     async_map = data.get("async_config") if isinstance(data.get("async_config"), dict) else {}
     security_map = data.get("security") if isinstance(data.get("security"), dict) else {}
     field_map = data.get("field_naming") if isinstance(data.get("field_naming"), dict) else {}
+    service_val = data.get("service") or data.get("service_name") or ""
+    version_val = data.get("version") or data.get("service_version") or ""
+    level_val = data.get("level") or data.get("log_level") or "info"
+    endpoint_val = data.get("collector_endpoint") or data.get("collector_url") or ""
     return Config(
-        service=str(data.get("service", "")),
-        version=str(data.get("version", "")),
+        service=str(service_val),
+        version=str(version_val),
         environment=str(data.get("environment", "development")),
         region=str(data.get("region", "")),
-        level=str(data.get("level", "info")),
+        level=str(level_val),
         strict=_UNSET_FALSE if "strict" not in data else bool(data["strict"]),
-        collector_endpoint=str(data.get("collector_endpoint", "")),
+        collector_endpoint=str(endpoint_val),
         duplicate_policy=_UNSET_CANONICAL if "duplicate_policy" not in data else str(data["duplicate_policy"]),
         checkpoint_emit_immediately=(
             _UNSET_FALSE if "checkpoint_emit_immediately" not in data else bool(data["checkpoint_emit_immediately"])

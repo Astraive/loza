@@ -37,12 +37,12 @@ func TestNewHTTPTransport_DefaultConfig(t *testing.T) {
 	}
 	// Timeout configuration is consumed by the generated client rather than
 	// being duplicated as unused state on HTTPTransport.
-	if got := transport.Client().Timeout; got != 10*time.Second {
-		t.Errorf("expected default client timeout=10s, got %s", got)
+	if got := transport.Client().Timeout; got != 5*time.Second {
+		t.Errorf("expected default client timeout=5s, got %s", got)
 	}
 	inner := underlyingHTTPTransport(t, transport)
-	if got := inner.ResponseHeaderTimeout; got != 10*time.Second {
-		t.Errorf("expected default response header timeout=10s, got %s", got)
+	if got := inner.ResponseHeaderTimeout; got != 5*time.Second {
+		t.Errorf("expected default response header timeout=5s, got %s", got)
 	}
 	if got := inner.TLSHandshakeTimeout; got != 5*time.Second {
 		t.Errorf("expected default connection timeout=5s, got %s", got)

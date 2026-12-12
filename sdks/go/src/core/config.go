@@ -747,7 +747,7 @@ func Dev() Config {
 		MaxBufferSize:     10000,
 		MaxRetries:        3,
 		MaxBackoff:        30 * time.Second,
-		Timeout:           10 * time.Second,
+		Timeout:           5 * time.Second,
 		ConnectionTimeout: 5 * time.Second,
 		EnableCompression: true,
 		Async: AsyncConfig{
@@ -791,7 +791,7 @@ func Production() Config {
 		MaxBufferSize:     10000,
 		MaxRetries:        3,
 		MaxBackoff:        30 * time.Second,
-		Timeout:           10 * time.Second,
+		Timeout:           5 * time.Second,
 		ConnectionTimeout: 5 * time.Second,
 		EnableCompression: true,
 		Async: AsyncConfig{
@@ -838,7 +838,7 @@ func Test() Config {
 		MaxBufferSize:     10000,
 		MaxRetries:        3,
 		MaxBackoff:        30 * time.Second,
-		Timeout:           10 * time.Second,
+		Timeout:           5 * time.Second,
 		ConnectionTimeout: 5 * time.Second,
 		EnableCompression: true,
 		Async: AsyncConfig{
@@ -875,8 +875,8 @@ func envOr(key, def string) string {
 
 // LoadFromEnvE loads configuration from environment variables and applies them
 // to the provided config, returning any parse failures to the caller.
-// Environment variables take precedence over the base config but are overridden
-// by explicit code configuration.
+// Environment variables have the highest precedence per SDK_CONFORMANCE_CONTRACT.md,
+// overriding SDK code config, user config files, and built-in defaults.
 //
 // When LOZA_DSN is set, it is parsed first and sets CollectorURL, Environment,
 // Service, and Insecure. Individual env vars (LOZA_COLLECTOR_URL, etc.) override
@@ -886,16 +886,18 @@ func envOr(key, def string) string {
 // Supported environment variables:
 //   - LOZA_DSN: loza:// connection URI (sets CollectorURL, Environment, Service, Insecure)
 //   - LOZA_COLLECTOR_URL: Collector endpoint URL (overrides DSN)
+//   - LOZA_API_KEY: Collector API key
 //   - LOZA_SERVICE_NAME: Service name
 //   - LOZA_SERVICE_VERSION: Service version
 //   - LOZA_ENVIRONMENT: Deployment environment
+//   - LOZA_LOG_LEVEL: Minimum log level (debug, info, notice, warn, error, fatal)
 //   - LOZA_TENANT_ID: Tenant identifier
 //   - LOZA_BATCH_SIZE: Batch size for event buffering (integer)
 //   - LOZA_FLUSH_INTERVAL: Flush interval duration (e.g., "5s")
 //   - LOZA_MAX_BUFFER_SIZE: Maximum buffer size (integer)
 //   - LOZA_MAX_RETRIES: Maximum retry attempts (integer)
 //   - LOZA_MAX_BACKOFF: Maximum backoff duration (e.g., "30s")
-//   - LOZA_TIMEOUT: Request timeout (e.g., "10s")
+//   - LOZA_TIMEOUT: Request timeout (e.g., "5s")
 //   - LOZA_CONNECTION_TIMEOUT: Connection timeout (e.g., "5s")
 //   - LOZA_ENABLE_COMPRESSION: Enable compression (strconv.ParseBool value)
 func LoadFromEnvE(base Config) (Config, error) {
@@ -946,6 +948,13 @@ func LoadFromEnvE(base Config) (Config, error) {
 	}
 	if env := os.Getenv("LOZA_ENVIRONMENT"); env != "" {
 		cfg.Environment = env
+	}
+	if levelStr := os.Getenv("LOZA_LOG_LEVEL"); levelStr != "" {
+		if lvl, err := parseLevelStrict(levelStr); err == nil {
+			cfg.Level = lvl
+		} else {
+			record("LOZA_LOG_LEVEL", levelStr, err)
+		}
 	}
 	if tenantID := os.Getenv("LOZA_TENANT_ID"); tenantID != "" {
 		cfg.TenantID = tenantID
@@ -1086,13 +1095,14 @@ func validateSDKConfig(cfg Config) error {
 }
 
 // NewClient creates a new Logger applying the full configuration precedence:
-// code initialization > environment variables > configuration file > defaults.
+// environment variables (LOZA_*) > code initialization > configuration file > defaults.
 //
-// This implements Requirement 32.1, 32.4, 32.5, 32.6, 32.7, 32.8, 32.9.
+// This implements SDK_CONFORMANCE_CONTRACT.md section 7.1.
 //
-// The cfg parameter represents code-level configuration (highest precedence).
-// Environment variables are loaded automatically. A loza.yaml file is loaded
-// from the current directory if present.
+// Environment variables have the highest precedence so operators can override
+// service settings in containers and CI without code changes. The cfg parameter
+// represents code-level configuration. A user config file is discovered from
+// loza.yaml in the current directory or ~/.loza/config.yaml.
 func NewClient(cfg Config) (*Logger, error) {
 	base := Config{
 		Level:   LevelInfo,
@@ -1144,15 +1154,15 @@ func NewClient(cfg Config) (*Logger, error) {
 	// Step 1: Apply YAML-based defaults and user config
 	merged := mergeFileConfig(base, combinedFileCfg)
 
-	// Step 2: Apply environment variables (overrides YAML config). Surface any
-	// malformed values instead of silently misconfiguring the producer.
+	// Step 2: Apply code-level config (overrides defaults and file config)
+	merged = mergeCodeConfig(merged, cfg)
+
+	// Step 3: Apply environment variables (highest precedence per contract).
+	// Surface any malformed values instead of silently misconfiguring the producer.
 	merged, err = LoadFromEnvE(merged)
 	if err != nil {
 		return nil, fmt.Errorf("loza: invalid environment configuration: %w", err)
 	}
-
-	// Step 3: Apply code-level config (highest precedence)
-	merged = mergeCodeConfig(merged, cfg)
 
 	// Step 4: Validate the final config before sanitizing the endpoint.
 	// safeCollectorEndpoint strips URL userinfo, so validating first keeps the

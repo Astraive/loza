@@ -2,6 +2,12 @@ use super::async_config::AsyncConfig;
 use super::config::{Config, RedactorConfig, SamplerConfig, SchemaConfig, SinkConfig};
 use super::security::SecurityConfig;
 
+impl Default for Config {
+    fn default() -> Self {
+        Self::base()
+    }
+}
+
 impl Config {
     pub fn dev(service: impl Into<String>) -> Self {
         let mut cfg = super::config::load_layered_file_config_or_default().apply(Self::base());
@@ -10,6 +16,8 @@ impl Config {
         cfg.level = "debug".to_string();
         cfg.strict = false;
         cfg.async_enabled = false;
+        cfg.collector_endpoint.clear();
+        cfg.collector_name.clear();
         cfg.sinks = vec![SinkConfig::Stdout];
         apply_runtime_env(&mut cfg);
         cfg
@@ -23,6 +31,8 @@ impl Config {
         cfg.strict = true;
         cfg.async_enabled = true;
         cfg.duplicate_policy = "canonical_wins".to_string();
+        cfg.collector_endpoint.clear();
+        cfg.collector_name.clear();
         cfg.sinks = vec![SinkConfig::Stdout];
         apply_runtime_env(&mut cfg);
         cfg
@@ -35,6 +45,8 @@ impl Config {
         cfg.level = "debug".to_string();
         cfg.strict = true;
         cfg.async_enabled = false;
+        cfg.collector_endpoint.clear();
+        cfg.collector_name.clear();
         cfg.sinks = Vec::new();
         apply_runtime_env(&mut cfg);
         cfg
@@ -68,7 +80,7 @@ impl Config {
             panic_recovery: false,
             security: SecurityConfig::default(),
             async_config: AsyncConfig::default(),
-            timeout_ms: 2_000,
+            timeout_ms: 5_000,
         }
     }
 }

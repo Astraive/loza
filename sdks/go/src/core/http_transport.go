@@ -44,7 +44,7 @@ func NewHTTPTransport(cfg HTTPTransportConfig) *HTTPTransport {
 		cfg.MaxBackoff = 30 * time.Second
 	}
 	if cfg.Timeout == 0 {
-		cfg.Timeout = 10 * time.Second
+		cfg.Timeout = 5 * time.Second
 	}
 	if cfg.ConnectionTimeout == 0 {
 		cfg.ConnectionTimeout = 5 * time.Second

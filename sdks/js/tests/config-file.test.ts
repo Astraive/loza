@@ -5,12 +5,16 @@ import { defaultConfig, fromEnv } from '../src/config/config.ts';
 
 function withoutAmbientApiKey<T>(operation: () => T): T {
   const apiKey = process.env.LOZA_API_KEY;
+  const collectorApiKey = process.env.LOZA_COLLECTOR_API_KEY;
   delete process.env.LOZA_API_KEY;
+  delete process.env.LOZA_COLLECTOR_API_KEY;
   try {
     return operation();
   } finally {
     if (apiKey === undefined) delete process.env.LOZA_API_KEY;
     else process.env.LOZA_API_KEY = apiKey;
+    if (collectorApiKey === undefined) delete process.env.LOZA_COLLECTOR_API_KEY;
+    else process.env.LOZA_COLLECTOR_API_KEY = collectorApiKey;
   }
 }
 
@@ -374,14 +378,13 @@ describe('fromEnv with DSN', () => {
     }
   });
 
-  it('falls through gracefully on invalid DSN', () => {
+  it('throws on invalid LOZA_DSN', () => {
     const originalDsn = process.env.LOZA_DSN;
     const originalUrl = process.env.LOZA_COLLECTOR_URL;
     try {
       process.env.LOZA_DSN = 'not-a-valid-dsn';
       process.env.LOZA_COLLECTOR_URL = 'http://fallback:9308';
-      const cfg = withoutAmbientApiKey(() => fromEnv());
-      assert.equal(cfg.collectorUrl, 'http://fallback:9308');
+      assert.throws(() => withoutAmbientApiKey(() => fromEnv()));
     } finally {
       if (originalDsn !== undefined) {
         process.env.LOZA_DSN = originalDsn;

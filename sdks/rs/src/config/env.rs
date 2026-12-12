@@ -1,17 +1,26 @@
 use super::config::FileConfig;
 
-pub(crate) fn load_env_config() -> FileConfig {
-    let dsn = parse_dsn_env(env_string("LOZA_DSN")).unwrap_or(None);
+pub(crate) fn try_load_env_config() -> Result<FileConfig, crate::errors::LozaError> {
+    let dsn = parse_dsn_env(env_string("LOZA_DSN")).map_err(|err| {
+        crate::errors::LozaError::Validation(crate::errors::ValidationError::new(
+            Some("LOZA_DSN"),
+            "invalid_dsn",
+            format!("invalid LOZA_DSN: {err}"),
+        ))
+    })?;
     let dsn_service = dsn
         .as_ref()
         .map(|value| value.service.clone())
         .filter(|value| !value.is_empty());
-    let dsn_environment = dsn.as_ref().map(|value| value.env.clone());
+    let dsn_environment = dsn
+        .as_ref()
+        .map(|value| value.env.clone())
+        .filter(|value| value != "default");
     let dsn_collector_name = dsn.as_ref().map(|value| value.collector_name.clone());
     let dsn_username = dsn.as_ref().and_then(|value| value.username.clone());
     let dsn_password = dsn.as_ref().and_then(|value| value.password.clone());
     let dsn_insecure = dsn.as_ref().map(|value| !value.tls);
-    FileConfig {
+    Ok(FileConfig {
         service: env_string("LOZA_SERVICE_NAME").or(dsn_service),
         version: env_string("LOZA_SERVICE_VERSION"),
         environment: env_string("LOZA_ENVIRONMENT").or(dsn_environment),
@@ -19,6 +28,7 @@ pub(crate) fn load_env_config() -> FileConfig {
         level: env_string("LOZA_LOG_LEVEL"),
         strict: env_bool("LOZA_STRICT"),
         async_enabled: env_bool("LOZA_ASYNC_ENABLED"),
+        collector_url: None,
         collector_endpoint: env_string("LOZA_COLLECTOR_URL")
             .or_else(|| env_string("LOZA_COLLECTOR_ENDPOINT"))
             .or_else(|| dsn.as_ref().map(|value| value.base_url.clone())),
@@ -29,7 +39,16 @@ pub(crate) fn load_env_config() -> FileConfig {
         insecure: env_bool("LOZA_INSECURE").or(dsn_insecure),
         duplicate_policy: env_string("LOZA_DUPLICATE_POLICY"),
         max_event_bytes: env_usize("LOZA_MAX_EVENT_BYTES"),
-    }
+        batch_size: env_usize("LOZA_BATCH_SIZE"),
+        flush_interval: env_u64("LOZA_FLUSH_INTERVAL"),
+        max_buffer_size: env_usize("LOZA_MAX_BUFFER_SIZE"),
+        max_retries: env_u32("LOZA_MAX_RETRIES"),
+        timeout: env_u64("LOZA_TIMEOUT"),
+    })
+}
+
+pub(crate) fn load_env_config() -> FileConfig {
+    try_load_env_config().unwrap_or_default()
 }
 
 /// Resolve the `LOZA_DSN` environment value into a parsed DSN.
@@ -73,6 +92,14 @@ fn env_bool(name: &str) -> Option<bool> {
 
 fn env_usize(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse::<usize>().ok()
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse::<u64>().ok()
+}
+
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name).ok()?.trim().parse::<u32>().ok()
 }
 
 #[cfg(test)]
