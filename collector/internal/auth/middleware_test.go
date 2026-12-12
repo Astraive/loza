@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -557,5 +558,92 @@ func TestExtractIP_XRealIPValidatedAndCanonicalized(t *testing.T) {
 				t.Errorf("extractIP() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestKeyRecordClone_DeepCopiesAllFields(t *testing.T) {
+	var nilRecord *KeyRecord
+	if nilRecord.Clone() != nil {
+		t.Fatal("Clone of nil KeyRecord should return nil")
+	}
+
+	revokedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	expiresAt := time.Date(2027, 6, 7, 8, 9, 10, 0, time.UTC)
+	orig := &KeyRecord{
+		ID:         "id-1",
+		OrgID:      "org-1",
+		ProjectID:  "proj-1",
+		KeyID:      "k-1",
+		SecretHash: []byte{1, 2, 3, 4},
+		Kind:       KeyKindSecret,
+		Mode:       ModePrivate,
+		Roles:      []Role{RoleIngestServer},
+		CollectorGrants: []CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"live"},
+			Permissions:  map[Permission]bool{PermEventsWrite: true},
+		}},
+		AllowedEnvs:          []string{"live"},
+		AllowedServices:      []string{"checkout"},
+		AllowedOrigins:       []string{"https://app.example"},
+		AllowedIPs:           []string{"127.0.0.1/32"},
+		MaxPayloadBytes:      1024,
+		MaxRequestsPerMinute: 60,
+		MaxEventsPerMinute:   600,
+		SamplingRate:         0.25,
+		AllowPII:             true,
+		AllowAttachments:     true,
+		RevokedAt:            &revokedAt,
+		ExpiresAt:            &expiresAt,
+	}
+
+	cloned := orig.Clone()
+	if !reflect.DeepEqual(cloned, orig) {
+		t.Fatalf("Clone() = %#v, want %#v", cloned, orig)
+	}
+	if cloned.RevokedAt == orig.RevokedAt {
+		t.Fatal("RevokedAt pointer must be deep-copied")
+	}
+	if cloned.ExpiresAt == orig.ExpiresAt {
+		t.Fatal("ExpiresAt pointer must be deep-copied")
+	}
+
+	// Mutate every mutable field on orig and confirm cloned is unaffected.
+	wantRevokedAt := revokedAt
+	wantExpiresAt := expiresAt
+	orig.SecretHash[0] = 99
+	orig.Roles[0] = RoleAdmin
+	orig.CollectorGrants[0].Collector = "collector-b"
+	orig.CollectorGrants[0].Environments[0] = "dev"
+	orig.CollectorGrants[0].Permissions[PermEventsWrite] = false
+	orig.AllowedEnvs[0] = "dev"
+	orig.AllowedServices[0] = "other"
+	orig.AllowedOrigins[0] = "https://other.example"
+	orig.AllowedIPs[0] = "10.0.0.1/32"
+	*orig.RevokedAt = wantRevokedAt.Add(time.Hour)
+	*orig.ExpiresAt = wantExpiresAt.Add(time.Hour)
+
+	if cloned.SecretHash[0] != 1 {
+		t.Fatalf("SecretHash was mutated via original: %v", cloned.SecretHash)
+	}
+	if cloned.Roles[0] != RoleIngestServer {
+		t.Fatalf("Roles was mutated via original: %v", cloned.Roles)
+	}
+	if cloned.CollectorGrants[0].Collector != "collector-a" ||
+		cloned.CollectorGrants[0].Environments[0] != "live" ||
+		!cloned.CollectorGrants[0].Permissions[PermEventsWrite] {
+		t.Fatalf("CollectorGrants was mutated via original: %#v", cloned.CollectorGrants)
+	}
+	if cloned.AllowedEnvs[0] != "live" ||
+		cloned.AllowedServices[0] != "checkout" ||
+		cloned.AllowedOrigins[0] != "https://app.example" ||
+		cloned.AllowedIPs[0] != "127.0.0.1/32" {
+		t.Fatalf("allowlist slices were mutated via original: %#v", cloned)
+	}
+	if !cloned.RevokedAt.Equal(wantRevokedAt) {
+		t.Fatalf("RevokedAt was mutated via original: got %v, want %v", cloned.RevokedAt, wantRevokedAt)
+	}
+	if !cloned.ExpiresAt.Equal(wantExpiresAt) {
+		t.Fatalf("ExpiresAt was mutated via original: got %v, want %v", cloned.ExpiresAt, wantExpiresAt)
 	}
 }

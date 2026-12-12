@@ -114,7 +114,7 @@ func (b *redisBus) Publish(ctx context.Context, topic string, events []eventbus.
 }
 
 func (b *redisBus) publish(ctx context.Context, topic string, events []eventbus.Envelope) error {
-	if b.closed.Load() {
+	if b.closed.Load() || b.closing.Load() {
 		return eventbus.ErrBusClosed
 	}
 
@@ -296,7 +296,7 @@ func (b *redisBus) handleMessage(
 	msg redis.XMessage,
 	handler eventbus.Handler,
 ) bool {
-	if ctx.Err() != nil {
+	if b.closing.Load() || ctx.Err() != nil {
 		return false
 	}
 	env, ok := decodeMessage(msg)
@@ -333,12 +333,12 @@ func (b *redisBus) handleMessage(
 		return handler(handlerCtx, busMsg)
 	}()
 	if leaseLost.Load() {
-		return ctx.Err() == nil
+		return !b.closing.Load() && ctx.Err() == nil
 	}
 	if handlerErr != nil {
 		// An interrupted handler was not committed. Leave it pending so a later
 		// consumer can claim it without spending the retry budget.
-		if ctx.Err() != nil {
+		if b.closing.Load() || ctx.Err() != nil {
 			return false
 		}
 		nackCtx, nackCancel := context.WithTimeout(context.WithoutCancel(ctx), redisNackTimeout)
@@ -348,16 +348,16 @@ func (b *redisBus) handleMessage(
 			log.Error().Err(err).Str("stream", stream).Str("message_id", msg.ID).
 				Msg("failed to release Redis message; it remains pending for recovery")
 		}
-		return ctx.Err() == nil
+		return !b.closing.Load() && ctx.Err() == nil
 	}
-	if ctx.Err() != nil {
+	if b.closing.Load() || ctx.Err() != nil {
 		return false
 	}
 	if err := busMsg.Ack(ctx); err != nil {
 		log.Error().Err(err).Str("stream", stream).Str("message_id", msg.ID).
 			Msg("failed to acknowledge Redis message; it remains pending for recovery")
 	}
-	return ctx.Err() == nil
+	return !b.closing.Load() && ctx.Err() == nil
 }
 
 // keepClaimAlive refreshes an active consumer's pending-entry idle time so
@@ -426,6 +426,9 @@ func decodeMessage(msg redis.XMessage) (eventbus.Envelope, bool) {
 // to the DLQ once the retry budget is exhausted. The original pending entry is
 // always acknowledged so the consumer group's pending list does not grow.
 func (b *redisBus) failMessage(ctx context.Context, stream, group, streamID string, env eventbus.Envelope, cause error) error {
+	if b.closed.Load() || b.closing.Load() {
+		return eventbus.ErrBusClosed
+	}
 	if cause == nil {
 		cause = errNackWithoutCause
 	}
@@ -433,6 +436,8 @@ func (b *redisBus) failMessage(ctx context.Context, stream, group, streamID stri
 	if env.Attempts >= maxRedisDeliveryAttempts {
 		if dlqErr := b.publishDLQ(ctx, env, cause); dlqErr == nil {
 			return b.client.XAck(ctx, stream, group, streamID).Err()
+		} else if errors.Is(dlqErr, eventbus.ErrBusClosed) {
+			return eventbus.ErrBusClosed
 		}
 		// If the DLQ is unavailable, requeue instead of losing the message.
 	}
