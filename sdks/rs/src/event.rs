@@ -737,26 +737,6 @@ impl EventContext {
             }
         }
     }
-
-    #[allow(dead_code)]
-    pub(crate) fn apply_sensitive_flags(&mut self) {
-        for key in &self.sensitive_keys {
-            let k = key.clone();
-            redact_in_map(&mut self.attrs, &k);
-            redact_in_map(&mut self.user, &k);
-            redact_in_map(&mut self.tenant, &k);
-            redact_in_map(&mut self.http, &k);
-            redact_in_map(&mut self.resource, &k);
-        }
-        for key in &self.hash_keys {
-            let k = key.clone();
-            hash_in_map(&mut self.attrs, &k);
-            hash_in_map(&mut self.user, &k);
-            hash_in_map(&mut self.tenant, &k);
-            hash_in_map(&mut self.http, &k);
-            hash_in_map(&mut self.resource, &k);
-        }
-    }
 }
 
 fn redact_in_map(map: &mut Map<String, Value>, key: &str) {
