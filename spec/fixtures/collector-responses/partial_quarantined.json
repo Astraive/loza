@@ -3,7 +3,7 @@
   "http_status": 207,
   "response": {
     "request_id": "ing_018f7f3a-bb00-7b00-8000-000000000005",
-    "status": "quarantined",
+    "status": "partial",
     "accepted": 8,
     "rejected": 0,
     "quarantined": 2,
