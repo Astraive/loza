@@ -32,6 +32,22 @@ func GRPCWithTrustedProxies(proxies []*net.IPNet) GRPCAuthOption {
 	return func(c *grpcAuthConfig) { c.trustedProxies = proxies }
 }
 
+// isGRPCIngestMethod reports whether the given gRPC full method path performs
+// event or log ingestion and therefore requires write permissions.
+func isGRPCIngestMethod(fullMethod string) bool {
+	switch fullMethod {
+	case "/loza.core.LogIngest/Push",
+		"/loza.core.LozaIngest/Ingest",
+		"/loza.core.LozaIngest/IngestStream",
+		"/loza.core.CollectorIngest/Ingest",
+		"/loza.core.CollectorIngest/IngestStream",
+		"/opentelemetry.proto.collector.logs.v1.LogsService/Export":
+		return true
+	default:
+		return false
+	}
+}
+
 // UnaryAuthInterceptor returns a gRPC unary server interceptor that validates
 // API keys from the "authorization" metadata.
 func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []byte, opts ...GRPCAuthOption) grpc.UnaryServerInterceptor {
@@ -45,6 +61,9 @@ func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []
 		authCtx, err := grpcAuthenticate(ctx, store, cache, serverSecret, rateLimiter, ac.allowLocalDevKeys, ac.trustedProxies)
 		if err != nil {
 			return nil, err
+		}
+		if info != nil && isGRPCIngestMethod(info.FullMethod) && !HasIngestWritePermission(authCtx) {
+			return nil, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
 		}
 
 		ctx = WithAuthContext(ctx, authCtx)
@@ -65,6 +84,9 @@ func StreamAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret [
 		authCtx, err := grpcAuthenticate(ss.Context(), store, cache, serverSecret, rateLimiter, ac.allowLocalDevKeys, ac.trustedProxies)
 		if err != nil {
 			return err
+		}
+		if info != nil && isGRPCIngestMethod(info.FullMethod) && !HasIngestWritePermission(authCtx) {
+			return status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
 		}
 
 		wrapped := &authStream{ServerStream: ss, ctx: WithAuthContext(ss.Context(), authCtx)}
@@ -248,12 +270,18 @@ func extractIPFromPeer(ctx context.Context, trustedProxies []*net.IPNet) string 
 	if remoteIP != nil && isTrustedProxy(remoteIP, trustedProxies) {
 		md, ok := metadata.FromIncomingContext(ctx)
 		if ok {
-			if xff := getMetadataValue(md, "x-forwarded-for"); xff != "" {
-				parts := strings.Split(xff, ",")
-				for _, part := range parts {
-					ip := net.ParseIP(strings.TrimSpace(part))
-					if ip != nil && !isTrustedProxy(ip, trustedProxies) {
-						return ip.String()
+			if vals := md.Get("x-forwarded-for"); len(vals) > 0 {
+				// Each proxy appends the address it observed to the right (or
+				// adds another x-forwarded-for metadata entry), so scan all
+				// values and comma-separated hops from right to left and return
+				// the rightmost untrusted IP, matching HTTP extractIP.
+				for j := len(vals) - 1; j >= 0; j-- {
+					parts := strings.Split(vals[j], ",")
+					for i := len(parts) - 1; i >= 0; i-- {
+						ip := net.ParseIP(strings.TrimSpace(parts[i]))
+						if ip != nil && !isTrustedProxy(ip, trustedProxies) {
+							return ip.String()
+						}
 					}
 				}
 			}

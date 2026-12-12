@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -153,5 +154,161 @@ func TestGRPCAuthenticate_RejectedLocalDevKeyNotLogged(t *testing.T) {
 		if strings.Contains(output, leaked) {
 			t.Errorf("log output contains key material %q: %q", leaked, output)
 		}
+	}
+}
+
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (f *fakeServerStream) Context() context.Context { return f.ctx }
+
+func TestGRPCAuthInterceptors_EnforceWritePermissionsOnIngestMethods(t *testing.T) {
+	serverSecret := []byte("test-server-secret")
+	store := &testKeyStore{
+		keys: map[string]*KeyRecord{
+			"kro1": {
+				ID:         "id_ro1",
+				KeyID:      "kro1",
+				SecretHash: HashSecret("rosecret", serverSecret),
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleProjectReadonly},
+			},
+			"kw1": {
+				ID:         "id_w1",
+				KeyID:      "kw1",
+				SecretHash: HashSecret("wsecret", serverSecret),
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleIngestServer},
+			},
+			"kgrantw": {
+				ID:         "id_gw",
+				KeyID:      "kgrantw",
+				SecretHash: HashSecret("gwsecret", serverSecret),
+				Kind:       KeyKindSecret,
+				CollectorGrants: []CollectorGrant{{
+					Collector:    "orders",
+					Environments: []string{"production"},
+					Permissions:  map[Permission]bool{PermEventsWrite: true},
+				}},
+			},
+			"kgrantr": {
+				ID:         "id_gr",
+				KeyID:      "kgrantr",
+				SecretHash: HashSecret("grsecret", serverSecret),
+				Kind:       KeyKindSecret,
+				CollectorGrants: []CollectorGrant{{
+					Collector:    "orders",
+					Environments: []string{"production"},
+					Permissions:  map[Permission]bool{PermEventsRead: true},
+				}},
+			},
+		},
+	}
+
+	unary := UnaryAuthInterceptor(store, nil, serverSecret)
+	stream := StreamAuthInterceptor(store, nil, serverSecret)
+
+	unaryIngestMethods := []string{
+		"/loza.core.LogIngest/Push",
+		"/loza.core.LozaIngest/Ingest",
+		"/loza.core.CollectorIngest/Ingest",
+		"/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+	}
+	healthMethods := []string{
+		"/loza.core.CollectorService/Health",
+		"/loza.core.CollectorService/Ready",
+		"/loza.core.CollectorIngest/Ping",
+	}
+	streamIngestMethods := []string{
+		"/loza.core.LozaIngest/IngestStream",
+		"/loza.core.CollectorIngest/IngestStream",
+	}
+
+	for _, method := range unaryIngestMethods {
+		t.Run("unary readonly rejected "+method, func(t *testing.T) {
+			called := false
+			ctx := grpcAuthContext("127.0.0.1", "lz_sec_live_kro1_rosecret")
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, interface{}) (interface{}, error) {
+				called = true
+				return "ok", nil
+			})
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("method %s: code = %v, want PermissionDenied (err=%v)", method, status.Code(err), err)
+			}
+			if called {
+				t.Fatalf("method %s: handler was invoked for read-only key", method)
+			}
+		})
+
+		t.Run("unary roleless read-only grant rejected "+method, func(t *testing.T) {
+			ctx := grpcAuthContext("127.0.0.1", "lz_sec_live_kgrantr_grsecret")
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, interface{}) (interface{}, error) {
+				return "ok", nil
+			})
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("method %s: code = %v, want PermissionDenied (err=%v)", method, status.Code(err), err)
+			}
+		})
+
+		t.Run("unary write key allowed "+method, func(t *testing.T) {
+			ctx := grpcAuthContext("127.0.0.1", "lz_sec_live_kw1_wsecret")
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, interface{}) (interface{}, error) {
+				return "ok", nil
+			})
+			if err != nil {
+				t.Fatalf("method %s: unexpected error for write key: %v", method, err)
+			}
+		})
+
+		t.Run("unary roleless write grant allowed "+method, func(t *testing.T) {
+			ctx := grpcAuthContext("127.0.0.1", "lz_sec_live_kgrantw_gwsecret")
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, interface{}) (interface{}, error) {
+				return "ok", nil
+			})
+			if err != nil {
+				t.Fatalf("method %s: unexpected error for write grant key: %v", method, err)
+			}
+		})
+	}
+
+	for _, method := range healthMethods {
+		t.Run("unary readonly allowed on health/ping "+method, func(t *testing.T) {
+			ctx := grpcAuthContext("127.0.0.1", "lz_sec_live_kro1_rosecret")
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, interface{}) (interface{}, error) {
+				return "ok", nil
+			})
+			if err != nil {
+				t.Fatalf("method %s: expected health/ping to succeed for read-only key, got %v", method, err)
+			}
+		})
+	}
+
+	for _, method := range streamIngestMethods {
+		t.Run("stream readonly rejected "+method, func(t *testing.T) {
+			called := false
+			ss := &fakeServerStream{ctx: grpcAuthContext("127.0.0.1", "lz_sec_live_kro1_rosecret")}
+			err := stream(nil, ss, &grpc.StreamServerInfo{FullMethod: method}, func(interface{}, grpc.ServerStream) error {
+				called = true
+				return nil
+			})
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("method %s: code = %v, want PermissionDenied (err=%v)", method, status.Code(err), err)
+			}
+			if called {
+				t.Fatalf("method %s: stream handler was invoked for read-only key", method)
+			}
+		})
+
+		t.Run("stream write key allowed "+method, func(t *testing.T) {
+			ss := &fakeServerStream{ctx: grpcAuthContext("127.0.0.1", "lz_sec_live_kw1_wsecret")}
+			err := stream(nil, ss, &grpc.StreamServerInfo{FullMethod: method}, func(interface{}, grpc.ServerStream) error {
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("method %s: unexpected error for write key: %v", method, err)
+			}
+		})
 	}
 }
