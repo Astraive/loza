@@ -113,6 +113,7 @@ class Config:
     level: str = "info"
     strict: bool = _UNSET_FALSE  # type: ignore[assignment]
     sinks: list[Any] = field(default_factory=list)
+    fallback_sink: Any = None
     collector_endpoint: str = ""
     duplicate_policy: str = _UNSET_CANONICAL  # type: ignore[assignment]
     schema: Any = None
@@ -155,6 +156,9 @@ class Config:
 
     def with_sink(self, sink: Any) -> "Config":
         return replace(self, sinks=[*self.sinks, sink])
+
+    def with_fallback_sink(self, sink: Any) -> "Config":
+        return replace(self, fallback_sink=sink)
 
     def with_sampler(self, sampler: Any) -> "Config":
         return replace(self, sampler=sampler)

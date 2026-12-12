@@ -1,6 +1,7 @@
 import type { Logger } from '../core/logger.ts';
 import type { Sink } from '../sinks/sink.ts';
 import type { OverflowPolicy } from '../sinks/standard-sinks.ts';
+import type { MetricsCollector } from '../metrics.ts';
 import type { Redactor } from '../redaction/redactor.ts';
 import { defaultRedactor } from '../redaction/redactor.ts';
 import type { Sampler } from '../sampling/sampler.ts';
@@ -98,6 +99,7 @@ export interface Config {
   password: string;
   sink: Sink | null;
   sinks: Sink[];
+  fallbackSink?: Sink | null;
   sampler: Sampler;
   redactor: Redactor | null;
   schema: Schema;
@@ -115,6 +117,7 @@ export interface Config {
   includeRuntime: boolean;
   duplicatePolicy: string;
   logger: Logger | null;
+  metrics?: MetricsCollector | null;
   statsHandler?: unknown;
   deploymentId?: string;
   panicRecovery?: boolean;
@@ -191,6 +194,7 @@ export function defaultConfig(): Config {
     password: '',
     sink: null,
     sinks: [],
+    fallbackSink: null,
     sampler: sampleAll(),
     redactor: null,
     schema: new DefaultSchema(),
@@ -222,6 +226,7 @@ export function defaultConfig(): Config {
     includeRuntime: true,
     duplicatePolicy: 'canonical_wins',
     logger: null,
+    metrics: null,
     statsHandler: undefined,
     deploymentId: '',
     panicRecovery: false,
@@ -268,6 +273,7 @@ export interface ConfigOptions {
   username?: string;
   password?: string;
   sink?: Sink;
+  fallbackSink?: Sink | null;
   sampler?: Sampler;
   redactor?: Redactor;
   schema?: Schema;
@@ -281,6 +287,7 @@ export interface ConfigOptions {
   flushIntervalMs?: number;
   enableCompression?: boolean;
   duplicatePolicy?: string;
+  metrics?: MetricsCollector | null;
   statsHandler?: unknown;
   deploymentId?: string;
   includeHost?: boolean;
@@ -303,6 +310,7 @@ export class ConfigBuilder implements Config {
   password: string;
   sink: Sink | null;
   sinks: Sink[];
+  fallbackSink?: Sink | null;
   sampler: Sampler;
   redactor: Redactor | null;
   schema: Schema;
@@ -320,6 +328,7 @@ export class ConfigBuilder implements Config {
   includeRuntime: boolean;
   duplicatePolicy: string;
   logger: Logger | null;
+  metrics?: MetricsCollector | null;
   statsHandler?: unknown;
   deploymentId?: string;
   panicRecovery?: boolean;
@@ -338,6 +347,7 @@ export class ConfigBuilder implements Config {
     this.password = base.password;
     this.sink = base.sink;
     this.sinks = base.sinks;
+    this.fallbackSink = base.fallbackSink ?? null;
     this.sampler = base.sampler;
     this.redactor = base.redactor;
     this.schema = base.schema;
@@ -355,6 +365,7 @@ export class ConfigBuilder implements Config {
     this.includeRuntime = base.includeRuntime;
     this.duplicatePolicy = base.duplicatePolicy;
     this.logger = base.logger;
+    this.metrics = base.metrics ?? null;
     this.statsHandler = base.statsHandler;
     this.deploymentId = base.deploymentId;
     this.panicRecovery = base.panicRecovery;
@@ -377,6 +388,8 @@ export class ConfigBuilder implements Config {
   }
   withSink(sink: Sink): this { this.sink = sink; return this; }
   withSinks(...sinks: Sink[]): this { this.sinks = sinks; return this; }
+  withFallbackSink(sink: Sink): this { this.fallbackSink = sink; return this; }
+  withMetrics(metrics: MetricsCollector): this { this.metrics = metrics; return this; }
   withSampler(sampler: Sampler): this { this.sampler = sampler; return this; }
   withRedactor(redactor: Redactor): this { this.redactor = redactor; return this; }
   withSchema(schema: Schema): this { this.schema = schema; return this; }
@@ -437,6 +450,8 @@ export function withOptions(base: Config, opts: ConfigOptions): Config {
   if (opts.duplicatePolicy !== undefined) cfg.duplicatePolicy = opts.duplicatePolicy;
   if (opts.includeHost !== undefined) cfg.includeHost = opts.includeHost;
   if (opts.sink !== undefined) cfg.sink = opts.sink;
+  if (opts.fallbackSink !== undefined) cfg.fallbackSink = opts.fallbackSink;
+  if (opts.metrics !== undefined) cfg.metrics = opts.metrics;
   if (opts.logger !== undefined) cfg.logger = opts.logger;
   if (opts.statsHandler !== undefined) cfg.statsHandler = opts.statsHandler;
   if (opts.deploymentId !== undefined) cfg.deploymentId = opts.deploymentId;
@@ -451,6 +466,8 @@ export function WithAlias(alias: string): ConfigOption { return cfg => withOptio
 export function WithVersion(version: string): ConfigOption { return cfg => withOptions(cfg, { version }); }
 export function WithEnvironment(environment: string): ConfigOption { return cfg => withOptions(cfg, { environment }); }
 export function WithSink(sink: Sink): ConfigOption { return cfg => withOptions(cfg, { sink }); }
+export function WithFallbackSink(fallbackSink: Sink): ConfigOption { return cfg => withOptions(cfg, { fallbackSink }); }
+export function WithMetrics(metrics: MetricsCollector): ConfigOption { return cfg => withOptions(cfg, { metrics }); }
 export function WithSampler(sampler: Sampler): ConfigOption { return cfg => withOptions(cfg, { sampler }); }
 export function WithRedactor(redactor: Redactor): ConfigOption { return cfg => withOptions(cfg, { redactor }); }
 export function WithSchema(schema: Schema): ConfigOption { return cfg => withOptions(cfg, { schema }); }

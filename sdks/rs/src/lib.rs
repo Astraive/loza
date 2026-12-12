@@ -1878,6 +1878,10 @@ pub fn WithSink(sink: SinkConfig) -> core::options::ConfigOption {
     core::options::with_sink(sink)
 }
 
+pub fn WithFallbackSink(sink: SinkConfig) -> core::options::ConfigOption {
+    core::options::with_fallback_sink(sink)
+}
+
 pub fn WithSampler(sampler: SamplerConfig) -> core::options::ConfigOption {
     core::options::with_sampler(sampler)
 }

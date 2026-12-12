@@ -40,15 +40,16 @@ func pipelineLevel(level Level) int {
 
 // PipelineConfig carries the settings the pipeline needs.
 type PipelineConfig struct {
-	QueueSize     int
-	Workers       int
-	FlushInterval time.Duration
-	MaxBatchBytes int
-	Backpressure  BackpressurePolicy
-	Sinks         []SinkWriter
-	Fallback      SinkWriter
-	OnDrop        func(reason string)
-	OnError       func(err error)
+	QueueSize        int
+	Workers          int
+	FlushInterval    time.Duration
+	MaxBatchBytes    int
+	Backpressure     BackpressurePolicy
+	Sinks            []SinkWriter
+	Fallback         SinkWriter
+	OnDrop           func(reason string)
+	OnError          func(err error)
+	OnDeliveryFailed func(ev *Event, err error)
 }
 
 // Pipeline manages the async event emission queue.
@@ -311,17 +312,27 @@ func (p *Pipeline) writeBatch(items []PipelineItem) error {
 	}
 	var last error
 	failed := false
+	delivered := len(p.cfg.Sinks) == 0
 	for _, s := range p.cfg.Sinks {
 		if err := writeBatchToSink(ctx, s, items); err != nil {
 			failed = true
 			p.notifyError(err)
 			last = err
+		} else {
+			delivered = true
 		}
 	}
 	if failed && p.cfg.Fallback != nil {
 		if err := writeBatchToSink(ctx, p.cfg.Fallback, items); err != nil {
 			p.notifyError(err)
 			last = err
+		} else {
+			delivered = true
+		}
+	}
+	if !delivered && last != nil {
+		for _, item := range items {
+			p.notifyDeliveryFailed(item.Event, last)
 		}
 	}
 	return last
@@ -636,12 +647,25 @@ func (p *Pipeline) flushSinksLocked(ctx context.Context) error {
 
 func (p *Pipeline) notifyDrop(reason string) {
 	if p.cfg.OnDrop != nil {
-		p.cfg.OnDrop(reason)
+		safeStatsCall(func() { p.cfg.OnDrop(reason) })
 	}
 }
 
 func (p *Pipeline) notifyError(err error) {
 	if err != nil && p.cfg.OnError != nil {
-		p.cfg.OnError(err)
+		safeStatsCall(func() { p.cfg.OnError(err) })
 	}
+}
+
+func (p *Pipeline) notifyDeliveryFailed(ev *Event, err error) {
+	if err != nil && p.cfg.OnDeliveryFailed != nil {
+		safeStatsCall(func() { p.cfg.OnDeliveryFailed(ev, err) })
+	}
+}
+
+func safeStatsCall(fn func()) {
+	defer func() {
+		_ = recover()
+	}()
+	fn()
 }

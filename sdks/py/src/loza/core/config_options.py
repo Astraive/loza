@@ -22,6 +22,10 @@ def WithSink(value: Any) -> ConfigOption:
     return lambda cfg: cfg.with_sink(value)
 
 
+def WithFallbackSink(value: Any) -> ConfigOption:
+    return lambda cfg: cfg.with_fallback_sink(value)
+
+
 def WithSampler(value: Any) -> ConfigOption:
     return lambda cfg: cfg.with_sampler(value)
 
@@ -129,6 +133,7 @@ with_service = WithService
 with_version = WithVersion
 with_environment = WithEnvironment
 with_sink = WithSink
+with_fallback_sink = WithFallbackSink
 with_sampler = WithSampler
 with_redactor = WithRedactor
 with_metrics = WithMetrics

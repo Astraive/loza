@@ -37,6 +37,8 @@ function resolveSink(cfg: Config): Sink | null {
       timeout: cfg.timeoutMs,
       enableCompression: cfg.enableCompression,
       statsHandler: cfg.statsHandler as StatsHandler | undefined,
+      fallbackSink: cfg.fallbackSink ?? undefined,
+      metrics: cfg.metrics ?? undefined,
     });
   }
   return null;
@@ -50,6 +52,9 @@ export class Logger {
   constructor(cfg?: Partial<Config>) {
     this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
     this._resolvedSink = resolveSink(this.cfg);
+    if (this.cfg.metrics) {
+      this.cfg.metrics.setBufferCapacity(this.cfg.async.queueSize);
+    }
   }
 
   /** Create a child logger with modified config. */
@@ -82,6 +87,7 @@ export class Logger {
     // Custom attrs are applied by the Event constructor via applyAttr,
     // which tracks sensitive/hash/drop keys. See event.ts:500-504.
 
+    this.cfg.metrics?.onEventCreated();
     return ev;
   }
 
@@ -167,11 +173,41 @@ export class Logger {
   /** Finish the event with an outcome. */
   finish(ctx: Event, outcome: string, ...attrs: Attr[]): void {
     ctx.finish(outcome, ...attrs);
+    this.cfg.metrics?.onEventFinished();
   }
 
   /** Finish the event with an error. */
   finishError(ctx: Event, err: unknown, ...attrs: Attr[]): void {
     ctx.finishError(err, ...attrs);
+    this.cfg.metrics?.onEventFinished();
+  }
+
+  private getStatsHandler(): StatsHandler | null {
+    return (this.cfg.statsHandler as StatsHandler | undefined) ?? null;
+  }
+
+  private notifyEmit(ctx: Event): void {
+    try {
+      this.getStatsHandler()?.onEmit?.(ctx);
+    } catch { /* stats callbacks cannot break emit */ }
+  }
+
+  private notifyDrop(reason: string): void {
+    try {
+      this.getStatsHandler()?.onDrop?.(reason);
+    } catch { /* stats callbacks cannot break emit */ }
+  }
+
+  private notifyError(err: unknown): void {
+    try {
+      this.getStatsHandler()?.onError?.(err);
+    } catch { /* stats callbacks cannot break emit */ }
+  }
+
+  private notifyDeliveryFailed(ctx: Event, err: unknown): void {
+    try {
+      this.getStatsHandler()?.onDeliveryFailed?.(ctx, err);
+    } catch { /* stats callbacks cannot break emit */ }
   }
 
   /** Emit the event — sanitize, encode, apply redactor, deliver to sink. */
@@ -180,53 +216,84 @@ export class Logger {
 
     if (!ctx.markEmitted()) return null;
 
-    // Apply sampler
-    if (this.cfg.sampler && !this.cfg.sampler(ctx)) {
-      ctx.markEmittedDone();
-      return null;
-    }
-
-    // Sanitize -> encode -> redact -> serialize. `markEmitted()` has already set
-    // `_emitted`, so any failure here must transition the event to a terminal
-    // failed state; otherwise it stays stuck in `emitting` and later emit()
-    // calls short-circuit at the idempotency guard above.
-    let encoded: string;
+    const startedMs = performance.now();
     try {
-      // Sanitize: clone + apply sensitive/hash/drop
-      const sanitized = sanitizeEvent(ctx);
-
-      // Create immutable view for schema encoding
-      const view = new EventView(sanitized);
-
-      // Encode via schema
-      let payload = this.cfg.schema.encode(view);
-
-      // Apply redactor
-      if (this.cfg.redactor) {
-        payload = this.cfg.redactor(payload);
-      }
-
-      // Serialize
-      encoded = encodeJSON(payload);
-    } catch (err) {
-      ctx.markFailedValidation();
-      throw err;
-    }
-
-    // Deliver to sink
-    const sink = this._resolvedSink;
-    if (sink) {
-      try {
-        await sink.write(encoded);
-      } catch (err) {
-        ctx.markDeliveryFailed();
-        console.error('[loza] sink write failed:', err);
+      // Apply sampler
+      if (this.cfg.sampler && !this.cfg.sampler(ctx)) {
+        ctx.markEmittedDone();
+        this.cfg.metrics?.onEventDropped('sampled_out');
+        this.notifyDrop('sampled_out');
         return null;
       }
-    }
 
-    ctx.markEmittedDone();
-    return encoded;
+      // Sanitize -> encode -> redact -> serialize. `markEmitted()` has already set
+      // `_emitted`, so any failure here must transition the event to a terminal
+      // failed state; otherwise it stays stuck in `emitting` and later emit()
+      // calls short-circuit at the idempotency guard above.
+      let encoded: string;
+      try {
+        // Sanitize: clone + apply sensitive/hash/drop
+        const sanitized = sanitizeEvent(ctx);
+
+        // Create immutable view for schema encoding
+        const view = new EventView(sanitized);
+
+        // Encode via schema
+        let payload = this.cfg.schema.encode(view);
+
+        // Apply redactor
+        if (this.cfg.redactor) {
+          payload = this.cfg.redactor(payload);
+        }
+
+        // Serialize
+        encoded = encodeJSON(payload);
+      } catch (err) {
+        ctx.markFailedValidation();
+        this.cfg.metrics?.onEventDropped('validation');
+        this.cfg.metrics?.onEventEmitted(false);
+        this.notifyError(err);
+        throw err;
+      }
+
+      // Deliver to sink (with single fallback attempt if primary fails)
+      const sink = this._resolvedSink;
+      if (sink) {
+        try {
+          await sink.write(encoded);
+        } catch (primaryErr) {
+          this.notifyError(primaryErr);
+          const fallback = this.cfg.fallbackSink;
+          if (fallback) {
+            try {
+              await fallback.write(encoded);
+            } catch (fallbackErr) {
+              this.notifyError(fallbackErr);
+              ctx.markDeliveryFailed();
+              this.cfg.metrics?.onEventEmitted(false);
+              this.notifyDeliveryFailed(ctx, fallbackErr);
+              console.error('[loza] fallback sink write failed:', fallbackErr);
+              return null;
+            }
+          } else {
+            ctx.markDeliveryFailed();
+            this.cfg.metrics?.onEventEmitted(false);
+            this.notifyDeliveryFailed(ctx, primaryErr);
+            console.error('[loza] sink write failed:', primaryErr);
+            return null;
+          }
+        }
+      }
+
+      ctx.markEmittedDone();
+      this.cfg.metrics?.onEventEmitted(true);
+      this.notifyEmit(ctx);
+      return encoded;
+    } finally {
+      if (this.cfg.metrics) {
+        this.cfg.metrics.observeEmitDuration((performance.now() - startedMs) / 1000);
+      }
+    }
   }
 
   /** Start, run fn, finish, and emit in one call. */
@@ -376,16 +443,20 @@ export class Logger {
     return getDefault().runEvent({ event: name }, fn);
   }
 
-  /** Flush the sink. */
-  flush(): Promise<void> {
+  /** Flush the sink (and fallback sink if configured). */
+  async flush(): Promise<void> {
     const sink = this._resolvedSink;
-    if (sink) return Promise.resolve(sink.flush()) as Promise<void>;
-    return Promise.resolve();
+    if (sink) await Promise.resolve(sink.flush());
+    const fallback = this.cfg.fallbackSink;
+    if (fallback) await Promise.resolve(fallback.flush());
   }
 
-  /** Drain pending work, then close the sink. */
+  /** Drain pending work, then close the sink (and fallback sink if configured). */
   async close(): Promise<void> {
     await this.closeSink(this._resolvedSink);
+    if (this.cfg.fallbackSink) {
+      await this.closeSink(this.cfg.fallbackSink);
+    }
   }
 
   /** @internal Reset this logger and retire the previous sink. */
@@ -457,6 +528,9 @@ export class Logger {
   _reconfigure(cfg: Config): void {
     this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
     this._resolvedSink = resolveSink(this.cfg);
+    if (this.cfg.metrics) {
+      this.cfg.metrics.setBufferCapacity(this.cfg.async.queueSize);
+    }
   }
 }
 

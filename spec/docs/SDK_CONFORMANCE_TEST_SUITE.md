@@ -228,7 +228,7 @@ config.sampler = SampleNone()
 Start 100 events
 Emit all
 Verify 0 events received by sink
-Verify StatsHandler.OnDrop("sampled") called 100x
+Verify StatsHandler.OnDrop("sampled_out") called 100x
 ```
 **Languages**: Go, Python, Rust ✅
 

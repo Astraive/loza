@@ -62,6 +62,7 @@ impl Config {
             redactor: RedactorConfig::Default,
             schema: SchemaConfig::Default,
             sinks: vec![SinkConfig::Stdout],
+            fallback_sink: None,
             stats_handler: None,
             deployment_id: String::new(),
             include_host: false,

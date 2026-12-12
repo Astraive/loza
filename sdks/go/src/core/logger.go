@@ -154,21 +154,26 @@ func (l *Logger) makePipelineCfg() PipelineConfig {
 	}
 	var onDrop func(string)
 	var onError func(error)
+	var onDeliveryFailed func(*Event, error)
 	if l.cfg.StatsHandler != nil {
 		stats := l.cfg.StatsHandler
 		onDrop = stats.OnDrop
 		onError = stats.OnError
+		if handler, ok := stats.(DeliveryFailureHandler); ok {
+			onDeliveryFailed = handler.OnDeliveryFailed
+		}
 	}
 	return PipelineConfig{
-		QueueSize:     l.cfg.Async.QueueSize,
-		Workers:       l.cfg.Async.Workers,
-		FlushInterval: l.cfg.Async.FlushInterval,
-		MaxBatchBytes: l.cfg.Async.MaxBatchBytes,
-		Backpressure:  BackpressurePolicy(l.cfg.Async.Backpressure),
-		Sinks:         sinks,
-		Fallback:      fallback,
-		OnDrop:        onDrop,
-		OnError:       onError,
+		QueueSize:        l.cfg.Async.QueueSize,
+		Workers:          l.cfg.Async.Workers,
+		FlushInterval:    l.cfg.Async.FlushInterval,
+		MaxBatchBytes:    l.cfg.Async.MaxBatchBytes,
+		Backpressure:     BackpressurePolicy(l.cfg.Async.Backpressure),
+		Sinks:            sinks,
+		Fallback:         fallback,
+		OnDrop:           onDrop,
+		OnError:          onError,
+		OnDeliveryFailed: onDeliveryFailed,
 	}
 }
 
@@ -542,18 +547,18 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 
 	notifyDrop := func(reason string) {
 		if stats != nil {
-			stats.OnDrop(reason)
+			safeStatsCall(func() { stats.OnDrop(reason) })
 		}
 	}
 	notifyEmit := func() {
 		if stats != nil {
-			stats.OnEmit(ev)
+			safeStatsCall(func() { stats.OnEmit(ev) })
 		}
 	}
 	notifyDeliveryFailed := func(err error) {
 		if err != nil {
 			if handler, ok := stats.(DeliveryFailureHandler); ok {
-				handler.OnDeliveryFailed(ev, err)
+				safeStatsCall(func() { handler.OnDeliveryFailed(ev, err) })
 			}
 		}
 	}
@@ -562,7 +567,7 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 	}
 	notifyError := func(err error) {
 		if err != nil && stats != nil {
-			stats.OnError(err)
+			safeStatsCall(func() { stats.OnError(err) })
 		}
 	}
 
