@@ -51,6 +51,7 @@ pub struct Config {
     pub redactor: RedactorConfig,
     pub schema: SchemaConfig,
     pub sinks: Vec<SinkConfig>,
+    pub fallback_sink: Option<SinkConfig>,
     pub stats_handler: Option<Arc<dyn StatsHandler>>,
     pub deployment_id: String,
     pub include_host: bool,
@@ -83,6 +84,7 @@ impl std::fmt::Debug for Config {
             .field("duplicate_policy", &self.duplicate_policy)
             .field("max_event_bytes", &self.max_event_bytes)
             .field("sinks", &self.sinks)
+            .field("fallback_sink", &self.fallback_sink)
             .field(
                 "stats_handler",
                 &self.stats_handler.as_ref().map(|_| "Some(StatsHandler)"),
@@ -311,6 +313,11 @@ impl Config {
 
     pub fn with_sink(mut self, sink: SinkConfig) -> Self {
         self.sinks.push(sink);
+        self
+    }
+
+    pub fn with_fallback_sink(mut self, sink: SinkConfig) -> Self {
+        self.fallback_sink = Some(sink);
         self
     }
 

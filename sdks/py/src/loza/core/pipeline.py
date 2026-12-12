@@ -262,8 +262,12 @@ class Pipeline:
         offline_buffer: MemoryOfflineBuffer | DiskOfflineBuffer | None = None,
         error_handler: Callable[[Exception], None] | None = None,
         metrics: object | None = None,
+        fallback_sink: object | None = None,
+        stats_handler: Any = None,
     ) -> None:
         self.sinks = list(sinks)
+        self.fallback_sink = fallback_sink
+        self.stats_handler = stats_handler
         self.queue: Queue[str] = Queue(maxsize=queue_size)
         self.stop = Event()
         self.max_batch_bytes = max_batch_bytes
@@ -323,8 +327,14 @@ class Pipeline:
     def _has_offline_events(self) -> bool:
         return self.offline_buffer is not None and bool(self.offline_buffer.peek(limit=1))
 
+    def _all_sinks(self) -> list[object]:
+        sinks = list(self.sinks)
+        if self.fallback_sink is not None:
+            sinks.append(self.fallback_sink)
+        return sinks
+
     def _validate_timed_writes(self) -> None:
-        for sink in self.sinks:
+        for sink in self._all_sinks():
             if callable(getattr(sink, "write_batch_until", None)):
                 continue
             if callable(getattr(sink, "write_until", None)):
@@ -337,7 +347,7 @@ class Pipeline:
 
     def _timed_lifecycle_methods(self, operation: str) -> list[tuple[object, Callable[[float], None]]]:
         methods = []
-        for sink in self.sinks:
+        for sink in self._all_sinks():
             if id(sink) in self._closed_sinks:
                 continue
             method = _timeout_method(sink, operation)
@@ -363,7 +373,7 @@ class Pipeline:
 
     def _flush_sinks(self, deadline: float | None) -> None:
         if deadline is None:
-            for sink in self.sinks:
+            for sink in self._all_sinks():
                 if id(sink) in self._closed_sinks:
                     continue
                 flush = getattr(sink, "flush", None)
@@ -375,7 +385,7 @@ class Pipeline:
 
     def _close_sinks(self, deadline: float | None) -> None:
         if deadline is None:
-            for sink in self.sinks:
+            for sink in self._all_sinks():
                 sink_id = id(sink)
                 if sink_id in self._closed_sinks:
                     continue
@@ -640,21 +650,96 @@ class Pipeline:
             raise
         if no_sinks:
             errors.append(RuntimeError("no sinks configured"))
+        if errors and not no_sinks and self.fallback_sink is not None:
+            for error in errors:
+                self._notify_error(error)
+            fallback_error = self._write_sink_once(self.fallback_sink, encoded_events, deadline=deadline)
+            if fallback_error is None:
+                self.stats.increase("emitted", len(encoded_events))
+                self.stats.increase("batches")
+                return True
+            errors = [fallback_error]
         if errors:
             self.stats.increase("failed", len(encoded_events))
             self.stats.set_last_error("; ".join(str(error) for error in errors))
             if self._metrics is not None:
                 self._metrics.on_event_dropped("no_sinks" if no_sinks else "transport")
+                for _ in encoded_events:
+                    self._metrics.on_event_emitted(False)
             if buffer_on_failure and self.offline_buffer is not None:
                 for encoded in encoded_events:
                     self.offline_buffer.append(encoded)
-            if self.error_handler is not None:
-                for error in errors:
-                    self.error_handler(error)
+            for error in errors:
+                self._notify_error(error)
+            self._notify_delivery_failed(encoded_events, errors[-1])
         else:
             self.stats.increase("emitted", len(encoded_events))
         self.stats.increase("batches")
         return not errors
+
+    def _notify_error(self, error: Exception) -> None:
+        if self.error_handler is not None:
+            try:
+                self.error_handler(error)
+            except Exception:
+                pass
+        if self.stats_handler is not None:
+            on_error = getattr(self.stats_handler, "on_error", None)
+            if callable(on_error):
+                try:
+                    on_error(error)
+                except Exception:
+                    pass
+
+    def _notify_delivery_failed(self, encoded_events: list[str], error: Exception) -> None:
+        if self.stats_handler is None:
+            return
+        on_delivery_failed = getattr(self.stats_handler, "on_delivery_failed", None)
+        if not callable(on_delivery_failed):
+            return
+        for encoded in encoded_events:
+            try:
+                event: Any = json.loads(encoded)
+            except Exception:
+                event = encoded
+            try:
+                on_delivery_failed(event, error)
+            except Exception:
+                pass
+
+    def _write_sink_once(
+        self,
+        sink: object,
+        encoded_events: list[str],
+        *,
+        deadline: float | None = None,
+    ) -> Exception | None:
+        try:
+            if deadline is None:
+                write_batch = getattr(sink, "write_batch", None)
+                if callable(write_batch):
+                    write_batch(encoded_events)
+                else:
+                    for encoded in encoded_events:
+                        sink.write(encoded)
+            else:
+                write_batch = getattr(sink, "write_batch_until", None)
+                write = getattr(sink, "write_until", None)
+                if callable(write_batch):
+                    _call_until(lambda limit: write_batch(encoded_events, limit), deadline, "sink write")
+                elif callable(write):
+                    for encoded in encoded_events:
+                        _call_until(lambda limit: write(encoded, limit), deadline, "sink write")
+                else:
+                    raise SinkTimeoutUnsupportedError(
+                        f"{type(sink).__name__} does not implement write_until() or "
+                        "write_batch_until() required for a bounded write"
+                    )
+            return None
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            return exc
 
     def _write_sink_with_retry(
         self,

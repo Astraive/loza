@@ -192,7 +192,7 @@ When kind="http", http object MUST contain:
 1. StartEvent: Check if event should be sampled
 2. If NOT sampled: Set sampled=false in attrs
 3. Emit: Only serialize and deliver if sampled=true (or collector will sample)
-4. StatsHandler.OnDrop("sampled") if sampled out
+4. StatsHandler.OnDrop("sampled_out") if sampled out
 
 ### 5.3 W3C Trace Context Integration
 - If trace_id present: respect sampled bit from W3C Trace Context header
@@ -242,7 +242,7 @@ All SDKs MUST support:
 - events_created_total
 - events_finished_total
 - events_emitted_total{status="success|failure"}
-- events_dropped_total{reason="sampled|validation|capacity"}
+- events_dropped_total{reason="sampled_out|validation|capacity"}
 - emit_duration_seconds (histogram)
 - buffer_size (gauge)
 - buffer_capacity (gauge)

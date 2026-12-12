@@ -37,6 +37,7 @@ fn with_envelope_allowlist(redactor: &crate::RedactorConfig) -> crate::RedactorC
 
 pub struct Logger {
     config: Config,
+    sampler: Arc<sampling::CompiledSampler>,
     async_runtime: Option<Arc<AsyncRuntime>>,
     metrics: Arc<MetricsCollector>,
 }
@@ -45,6 +46,7 @@ impl Clone for Logger {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
+            sampler: self.sampler.clone(),
             async_runtime: self.async_runtime.clone(),
             metrics: self.metrics.clone(),
         }
@@ -73,9 +75,11 @@ impl Logger {
         // The metrics handle is created before the worker so the worker can report
         // asynchronous delivery failures through the same collector as the sync path.
         let metrics = Arc::new(MetricsCollector::new());
+        let sampler = Arc::new(sampling::CompiledSampler::compile(&config.sampler));
         let async_runtime = if config.async_enabled {
             Some(Arc::new(AsyncRuntime::new(
                 config.sinks.clone(),
+                config.fallback_sink.clone(),
                 metrics.clone(),
                 config.stats_handler.clone(),
                 DEFAULT_ASYNC_MAX_BATCH_BYTES,
@@ -85,6 +89,7 @@ impl Logger {
         };
         Ok(Self {
             config,
+            sampler,
             async_runtime,
             metrics,
         })
@@ -288,10 +293,10 @@ impl Logger {
             self.notify_drop("validation");
             return Err(err);
         }
-        if !sampling::should_sample(ctx, &self.config.sampler) {
+        if !self.sampler.should_sample(ctx) {
             ctx.mark_delivery_accepted(Some(""));
-            self.metrics.record_event_dropped("sampled");
-            self.notify_drop("sampled");
+            self.metrics.record_event_dropped("sampled_out");
+            self.notify_drop("sampled_out");
             return Ok(String::new());
         }
         ctx.begin_emit()?;
@@ -331,14 +336,40 @@ impl Logger {
                 LozaError::Transport(format!("delivery_failed for {}: {err}", ctx.event_id))
             })?;
         } else {
+            let mut primary_err: Option<String> = None;
             for configured_sink in &self.config.sinks {
                 if let Err(err) = sink::write_sink(configured_sink, &encoded) {
+                    let msg = format!("delivery_failed for {}: {err}", ctx.event_id);
+                    self.notify_error(&msg);
+                    primary_err = Some(msg);
+                    break;
+                }
+            }
+            if let Some(err_msg) = primary_err {
+                let mut recovered = false;
+                let mut final_err = err_msg;
+                if let Some(fallback) = &self.config.fallback_sink {
+                    match sink::write_sink(fallback, &encoded) {
+                        Ok(()) => {
+                            recovered = true;
+                        }
+                        Err(fallback_err) => {
+                            let fb_msg = format!(
+                                "fallback delivery_failed for {}: {fallback_err}",
+                                ctx.event_id
+                            );
+                            self.notify_error(&fb_msg);
+                            final_err = fb_msg;
+                        }
+                    }
+                }
+                if !recovered {
                     ctx.mark_delivery_failed();
+                    self.metrics.record_event_emitted(false);
                     self.metrics.record_event_dropped("transport");
                     self.notify_drop("transport");
-                    let err_msg = format!("delivery_failed for {}: {err}", ctx.event_id);
-                    self.notify_delivery_failed(ctx, &err_msg);
-                    return Err(LozaError::Transport(err_msg));
+                    self.notify_delivery_failed(ctx, &final_err);
+                    return Err(LozaError::Transport(final_err));
                 }
             }
         }
@@ -357,6 +388,10 @@ impl Logger {
             sink::flush_sink(configured_sink)
                 .map_err(|err| LozaError::Transport(format!("flush failed: {err}")))?;
         }
+        if let Some(fallback) = &self.config.fallback_sink {
+            sink::flush_sink(fallback)
+                .map_err(|err| LozaError::Transport(format!("fallback flush failed: {err}")))?;
+        }
         Ok(())
     }
 
@@ -369,6 +404,10 @@ impl Logger {
         for configured_sink in &self.config.sinks {
             sink::close_sink(configured_sink)
                 .map_err(|err| LozaError::Transport(format!("shutdown failed: {err}")))?;
+        }
+        if let Some(fallback) = &self.config.fallback_sink {
+            sink::close_sink(fallback)
+                .map_err(|err| LozaError::Transport(format!("fallback shutdown failed: {err}")))?;
         }
         Ok(())
     }
@@ -604,19 +643,33 @@ impl Logger {
 
     fn notify_emit(&self, ctx: &EventContext) {
         if let Some(handler) = &self.config.stats_handler {
-            handler.on_emit(ctx);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.on_emit(ctx);
+            }));
         }
     }
 
     fn notify_drop(&self, reason: &str) {
         if let Some(handler) = &self.config.stats_handler {
-            handler.on_drop(reason);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.on_drop(reason);
+            }));
+        }
+    }
+
+    fn notify_error(&self, error: &str) {
+        if let Some(handler) = &self.config.stats_handler {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.on_error(error);
+            }));
         }
     }
 
     fn notify_delivery_failed(&self, ctx: &EventContext, error: &str) {
         if let Some(handler) = &self.config.stats_handler {
-            handler.on_delivery_failed(ctx, error);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.on_delivery_failed(ctx, error);
+            }));
         }
     }
 }
@@ -669,6 +722,7 @@ struct AsyncRuntime {
 impl AsyncRuntime {
     fn new(
         sinks: Vec<crate::SinkConfig>,
+        fallback_sink: Option<crate::SinkConfig>,
         metrics: Arc<MetricsCollector>,
         stats_handler: Option<Arc<dyn StatsHandler>>,
         max_batch_bytes: usize,
@@ -676,6 +730,7 @@ impl AsyncRuntime {
         let (tx, rx) = mpsc::sync_channel(DEFAULT_ASYNC_QUEUE_SIZE);
         let worker_ctx = AsyncWorker {
             sinks,
+            fallback_sink,
             metrics,
             stats_handler,
             max_batch_bytes,
@@ -723,6 +778,7 @@ impl AsyncRuntime {
 /// State the async delivery worker needs in order to surface delivery failures.
 struct AsyncWorker {
     sinks: Vec<crate::SinkConfig>,
+    fallback_sink: Option<crate::SinkConfig>,
     metrics: Arc<MetricsCollector>,
     stats_handler: Option<Arc<dyn StatsHandler>>,
     max_batch_bytes: usize,
@@ -742,13 +798,13 @@ fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
             }
             AsyncCommand::Flush(reply) => {
                 let result = flush_batch_reported(&worker, &batcher.drain())
-                    .and_then(|_| flush_sinks(&worker.sinks));
+                    .and_then(|_| flush_sinks(&worker.sinks, worker.fallback_sink.as_ref()));
                 let _ = reply.send(result);
             }
             AsyncCommand::Shutdown(reply) => {
                 let result = flush_batch_reported(&worker, &batcher.drain())
-                    .and_then(|_| flush_sinks(&worker.sinks))
-                    .and_then(|_| close_sinks(&worker.sinks));
+                    .and_then(|_| flush_sinks(&worker.sinks, worker.fallback_sink.as_ref()))
+                    .and_then(|_| close_sinks(&worker.sinks, worker.fallback_sink.as_ref()));
                 let _ = reply.send(result);
                 break;
             }
@@ -759,7 +815,7 @@ fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
 /// Fire-and-forget batch delivery for the `Event` path. Sink errors are recorded
 /// in metrics and reported to the stats handler because no caller can receive them.
 fn deliver_batch(worker: &AsyncWorker, encoded_events: &[String]) {
-    if let Err(err) = flush_batch(&worker.sinks, encoded_events) {
+    if let Err(err) = flush_batch(&worker.sinks, worker.fallback_sink.as_ref(), encoded_events) {
         report_delivery_failure(worker, encoded_events, &err);
     }
 }
@@ -767,7 +823,7 @@ fn deliver_batch(worker: &AsyncWorker, encoded_events: &[String]) {
 /// Caller-facing batch delivery (`flush`/`shutdown`): report telemetry for the
 /// failure while still returning the error to the waiting caller.
 fn flush_batch_reported(worker: &AsyncWorker, encoded_events: &[String]) -> Result<(), String> {
-    let result = flush_batch(&worker.sinks, encoded_events);
+    let result = flush_batch(&worker.sinks, worker.fallback_sink.as_ref(), encoded_events);
     if let Err(err) = &result {
         report_delivery_failure(worker, encoded_events, err);
     }
@@ -784,39 +840,72 @@ fn report_delivery_failure(worker: &AsyncWorker, encoded_events: &[String], erro
         worker.metrics.record_event_emitted(false);
     }
     if let Some(handler) = &worker.stats_handler {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler.on_error(error);
+        }));
         for encoded in encoded_events {
-            handler.on_drop("transport");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.on_drop("transport");
+            }));
             // Batch payloads are serialized EventContexts for the built-in
             // schemas; custom schema payloads may not parse, in which case the
             // metrics above still capture the failure.
             if let Ok(ctx) = serde_json::from_str::<EventContext>(encoded) {
-                handler.on_delivery_failed(&ctx, error);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handler.on_delivery_failed(&ctx, error);
+                }));
             }
         }
     }
 }
 
-fn flush_batch(sinks: &[crate::SinkConfig], encoded_events: &[String]) -> Result<(), String> {
+fn flush_batch(
+    sinks: &[crate::SinkConfig],
+    fallback_sink: Option<&crate::SinkConfig>,
+    encoded_events: &[String],
+) -> Result<(), String> {
     if encoded_events.is_empty() {
         return Ok(());
     }
+    let mut primary_err: Option<String> = None;
     for configured_sink in sinks {
-        sink::write_batch_sink(configured_sink, encoded_events)
-            .map_err(|err| format!("async delivery failed: {err}"))?;
+        if let Err(err) = sink::write_batch_sink(configured_sink, encoded_events) {
+            primary_err = Some(format!("async delivery failed: {err}"));
+            break;
+        }
+    }
+    if let Some(err) = primary_err {
+        if let Some(fallback) = fallback_sink {
+            return sink::write_batch_sink(fallback, encoded_events)
+                .map_err(|fb_err| format!("async fallback delivery failed: {fb_err}"));
+        }
+        return Err(err);
     }
     Ok(())
 }
 
-fn flush_sinks(sinks: &[crate::SinkConfig]) -> Result<(), String> {
+fn flush_sinks(
+    sinks: &[crate::SinkConfig],
+    fallback_sink: Option<&crate::SinkConfig>,
+) -> Result<(), String> {
     for configured_sink in sinks {
         sink::flush_sink(configured_sink).map_err(|err| format!("flush failed: {err}"))?;
     }
+    if let Some(fallback) = fallback_sink {
+        sink::flush_sink(fallback).map_err(|err| format!("fallback flush failed: {err}"))?;
+    }
     Ok(())
 }
 
-fn close_sinks(sinks: &[crate::SinkConfig]) -> Result<(), String> {
+fn close_sinks(
+    sinks: &[crate::SinkConfig],
+    fallback_sink: Option<&crate::SinkConfig>,
+) -> Result<(), String> {
     for configured_sink in sinks {
         sink::close_sink(configured_sink).map_err(|err| format!("close failed: {err}"))?;
+    }
+    if let Some(fallback) = fallback_sink {
+        sink::close_sink(fallback).map_err(|err| format!("fallback close failed: {err}"))?;
     }
     Ok(())
 }

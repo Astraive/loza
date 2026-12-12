@@ -79,6 +79,8 @@ class Logger:
                 max_batch_bytes=self._config.async_config.max_batch_bytes,
                 offline_buffer=MemoryOfflineBuffer(self._config.async_config.queue_size),
                 metrics=self._metrics,
+                fallback_sink=getattr(self._config, "fallback_sink", None),
+                stats_handler=self._stats_handler,
             )
             self._pipeline.start(self._config.async_config.workers)
 
@@ -142,6 +144,8 @@ class Logger:
                 max_batch_bytes=self._config.async_config.max_batch_bytes,
                 offline_buffer=MemoryOfflineBuffer(self._config.async_config.queue_size),
                 metrics=self._metrics,
+                fallback_sink=getattr(self._config, "fallback_sink", None),
+                stats_handler=self._stats_handler,
             )
             self._pipeline.start(self._config.async_config.workers)
 
@@ -346,13 +350,28 @@ class Logger:
                         return ""
                 else:
                     delivery_failed = False
+                    last_error: Exception | None = None
+                    fallback_sink = getattr(self._config, "fallback_sink", None)
                     for sink in self._config.sinks:
                         try:
                             sink.write(encoded)
                         except Exception as sink_err:
                             delivery_failed = True
-                            self._notify_delivery_failed(ctx, sink_err)
+                            last_error = sink_err
+                            self._notify_error(sink_err)
+                    if delivery_failed and fallback_sink is not None:
+                        try:
+                            fallback_sink.write(encoded)
+                            delivery_failed = False
+                        except Exception as fallback_err:
+                            last_error = fallback_err
+                            self._notify_error(fallback_err)
                     if delivery_failed:
+                        self._notify_delivery_failed(
+                            ctx,
+                            last_error or RuntimeError("sink delivery failed"),
+                            notify_error=False,
+                        )
                         ctx.event_state = EVENT_DELIVERY_FAILED
                         ctx.emitted = False
                         ctx.emitted_payload = ""
@@ -389,9 +408,16 @@ class Logger:
         if remaining <= 0 or not self._lifecycle_lock.acquire(timeout=remaining):
             raise TimeoutError("logger lifecycle operation exceeded its timeout")
 
+    def _all_sinks(self) -> list[object]:
+        sinks = list(self._config.sinks)
+        fallback_sink = getattr(self._config, "fallback_sink", None)
+        if fallback_sink is not None:
+            sinks.append(fallback_sink)
+        return sinks
+
     def _timeout_methods(self, operation: str) -> list[tuple[object, Callable[[float], None]]]:
         methods = []
-        for sink in self._config.sinks:
+        for sink in self._all_sinks():
             if id(sink) in self._closed_sinks:
                 continue
             method = _timeout_method(sink, operation)
@@ -417,7 +443,7 @@ class Logger:
 
     def _flush_sinks(self, deadline: float | None) -> None:
         if deadline is None:
-            for sink in self._config.sinks:
+            for sink in self._all_sinks():
                 if id(sink) in self._closed_sinks:
                     continue
                 flush = getattr(sink, "flush", None)
@@ -455,7 +481,7 @@ class Logger:
             elif deadline is None:
                 self._flush_sinks(None)
                 self._closing = True
-                for sink in self._config.sinks:
+                for sink in self._all_sinks():
                     sink_id = id(sink)
                     if sink_id in self._closed_sinks:
                         continue
@@ -785,19 +811,25 @@ class Logger:
             except Exception:
                 pass
 
-    def _notify_delivery_failed(self, ctx: EventContext, error: Exception) -> None:
+    def _notify_error(self, error: Exception) -> None:
+        if self._stats_handler is not None:
+            on_error = getattr(self._stats_handler, "on_error", None)
+            if callable(on_error):
+                try:
+                    on_error(error)
+                except Exception:
+                    pass
+
+    def _notify_delivery_failed(self, ctx: EventContext, error: Exception, *, notify_error: bool = True) -> None:
         if self._metrics is not None:
             self._metrics.on_event_emitted(False)
         if self._stats_handler is not None:
-            try:
-                self._stats_handler.on_error(error)
-            except Exception:
-                pass
-            from .config import DeliveryFailureHandler as _DFH
-
-            if isinstance(self._stats_handler, _DFH):
+            if notify_error:
+                self._notify_error(error)
+            on_delivery_failed = getattr(self._stats_handler, "on_delivery_failed", None)
+            if callable(on_delivery_failed):
                 try:
-                    self._stats_handler.on_delivery_failed(ctx, error)
+                    on_delivery_failed(ctx, error)
                 except Exception:
                     pass
 

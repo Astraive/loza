@@ -120,7 +120,7 @@ export {
   defaultConfig, dev, development, production, test, withOptions, ConfigBuilder,
   fromEnv, disabled, validateConfig,
   dev as Dev, development as Development, production as Production, test as Test,
-  WithService, WithAlias, WithVersion, WithEnvironment, WithSink, WithSampler,
+  WithService, WithAlias, WithVersion, WithEnvironment, WithSink, WithFallbackSink, WithMetrics, WithSampler,
   WithRedactor, WithSchema, WithEventSchema, WithAsync,
   WithCollectorEndpoint, WithDuplicatePolicy, WithStatsHandler,
   WithDeploymentID, WithIncludeHost, WithPanicRecovery,
@@ -194,8 +194,8 @@ export type { Sampler } from './sampling/sampler.ts';
 export { DefaultSchema, FlatSchema, NestedSchema, OTelLogSchema, OTelSchema, ECSchema, DatadogSchema, CustomSchema } from './core/schema.ts';
 export type { Schema, SchemaFunc } from './core/schema.ts';
 
-export { MetricsCollector, RenderPrometheus } from './metrics.ts';
-export type { MetricsSnapshot } from './metrics.ts';
+export { MetricsCollector, RenderPrometheus, DEFAULT_HISTOGRAM_BUCKETS } from './metrics.ts';
+export type { MetricsSnapshot, HistogramSnapshot, MetricsCollectorOptions } from './metrics.ts';
 
 // --- Encoder ---
 export { encodeJSON, encodePrettyJSON } from './jsonenc/encoder.ts';
