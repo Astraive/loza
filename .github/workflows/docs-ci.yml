@@ -4,20 +4,32 @@ on:
   push:
     branches: [main]
     paths:
+      - "**/*.md"
       - "docs/**"
       - "README.md"
       - "CHANGELOG.md"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
+      - "scripts/lint-docs.sh"
+      - "tools/check-doc-links.sh"
+      - "tools/check-kebab-case.sh"
+      - "tools/kebab-case-legacy-allowlist.txt"
+      - "tools/test_check_doc_links.py"
       - ".github/workflows/docs-ci.yml"
   pull_request:
     branches: [main]
     paths:
+      - "**/*.md"
       - "docs/**"
       - "README.md"
       - "CHANGELOG.md"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
+      - "scripts/lint-docs.sh"
+      - "tools/check-doc-links.sh"
+      - "tools/check-kebab-case.sh"
+      - "tools/kebab-case-legacy-allowlist.txt"
+      - "tools/test_check_doc_links.py"
       - ".github/workflows/docs-ci.yml"
 
 permissions:
@@ -38,3 +50,16 @@ jobs:
         run: python -m pip install --quiet pytest
       - name: Test the docs check
         run: python -m pytest -q scripts/tests/test_check_docs_versions.py
+
+  docs-lint:
+    name: Lint docs links and kebab-case filenames
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Run docs lint
+        run: bash scripts/lint-docs.sh
+      - name: Run docs lint unit tests
+        run: python3 -m unittest -v tools/test_check_doc_links.py

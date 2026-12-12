@@ -1,0 +1,43 @@
+# Frozen legacy allowlist for existing non-kebab-case markdown files.
+# Do NOT add new entries to this file; all new markdown files must use kebab-case.
+# If a listed file is renamed or removed, delete its entry from this file.
+cortex/SECURITY.md
+docs/DSN.md
+docs/RELEASE_GUIDE.md
+docs/RELEASE_SETUP.md
+docs/api-security-v0.2.4.md
+docs/audit-v0.2.4-variable-manager-report.md
+docs/code-review-final-v0.2.4.md
+sdks/py/docs/INTEGRATIONS.md
+sdks/py/docs/MIDDLEWARE.md
+sdks/py/docs/SDK.md
+sdks/py/docs/SECURITY.md
+sdks/py/docs/TESTING.md
+sdks/rs/docs/SDK.md
+spec/DEPLOYMENT.md
+spec/MIGRATION_GUIDE.md
+spec/RELEASE_PROCESS.md
+spec/docs/BACKPRESSURE.md
+spec/docs/CANONICAL_DUPLICATE_POLICY.md
+spec/docs/COLLECTOR_CLUSTERING.md
+spec/docs/CONFIG_REGISTRY.md
+spec/docs/DELIVERY_SEMANTICS.md
+spec/docs/DUPLICATE_FIELDS.md
+spec/docs/EVENT_MODEL.md
+spec/docs/EVENT_STATE_MACHINE.md
+spec/docs/FIELD_NAMING.md
+spec/docs/IDENTITY_MODEL.md
+spec/docs/INGEST_API.md
+spec/docs/LIMITS_AND_CARDINALITY.md
+spec/docs/MIGRATION_RETENTION.md
+spec/docs/MVP_CUT.md
+spec/docs/PRIVACY_COMPLIANCE.md
+spec/docs/RAW_PRESERVATION.md
+spec/docs/RELEASE_COMPATIBILITY.md
+spec/docs/SCHEMA_EVOLUTION_POLICY.md
+spec/docs/SCHEMA_VERSIONING.md
+spec/docs/SDK_COMPLETION_MATRIX.md
+spec/docs/SDK_CONFORMANCE_CONTRACT.md
+spec/docs/SDK_CONFORMANCE_TEST_SUITE.md
+spec/docs/SDK_RELEASE_CHECKLIST.md
+spec/docs/SINK_CONFORMANCE.md
