@@ -169,14 +169,13 @@ func (s *DuckDBStorage) Init(ctx context.Context) error {
 
 	CREATE TABLE IF NOT EXISTS remediation_feedback (
 		feedback_id TEXT PRIMARY KEY,
-		remediation_id TEXT NOT NULL,
+		remediation_id TEXT,
 		incident_id TEXT NOT NULL,
 		outcome_code INTEGER NOT NULL,
 		outcome_category TEXT NOT NULL,
 		time_to_resolve_seconds BIGINT,
 		timestamp TIMESTAMP NOT NULL,
-		notes TEXT,
-		FOREIGN KEY (remediation_id) REFERENCES remediations(remediation_id)
+		notes TEXT
 	);
 	`
 
