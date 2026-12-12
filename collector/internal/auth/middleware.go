@@ -60,6 +60,8 @@ type middlewareConfig struct {
 	allowLocalDevKeys bool
 	trustedProxies    []*net.IPNet
 	rateLimiter       *KeyRateLimiter
+	wsTicketStore     *WebSocketTicketStore
+	defaultCollector  string
 }
 
 // WithAllowLocalDevKeys controls whether lz_local_dev_* keys are accepted.
@@ -77,6 +79,15 @@ func WithTrustedProxies(proxies []*net.IPNet) MiddlewareOption {
 // WithRateLimiter sets an external rate limiter to be shared with handlers.
 func WithRateLimiter(rl *KeyRateLimiter) MiddlewareOption {
 	return func(c *middlewareConfig) { c.rateLimiter = rl }
+}
+
+// WithWebSocketTicketStore enables short-lived, single-use WebSocket ticket
+// redemption for WebSocket upgrades carrying a loza.auth.v1. subprotocol.
+func WithWebSocketTicketStore(store *WebSocketTicketStore, defaultCollector string) MiddlewareOption {
+	return func(c *middlewareConfig) {
+		c.wsTicketStore = store
+		c.defaultCollector = strings.TrimSpace(defaultCollector)
+	}
 }
 
 const (
@@ -162,7 +173,7 @@ func Middleware(store KeyStore, cache *MemoryKeyCache, serverSecret []byte, opts
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			PrepareWebSocketRequest(r)
-			ac, errCode, _ := authenticate(r, store, cache, serverSecret, rateLimiter, mc.allowLocalDevKeys, mc.trustedProxies)
+			ac, errCode, _ := authenticate(r, store, cache, serverSecret, rateLimiter, mc.allowLocalDevKeys, mc.trustedProxies, mc.wsTicketStore, mc.defaultCollector)
 			if ac == nil {
 				slog.Warn("auth_failure", "code", errCode, "path", r.URL.Path, "remote", r.RemoteAddr)
 				w.Header().Set("Content-Type", "application/json")
@@ -205,7 +216,7 @@ func MakeRouteProtector() func(next http.Handler, perm string) http.Handler {
 	}
 }
 
-func authenticate(r *http.Request, store KeyStore, cache *MemoryKeyCache, serverSecret []byte, rateLimiter *KeyRateLimiter, allowLocalDevKeys bool, trustedProxies []*net.IPNet) (*AuthContext, string, string) {
+func authenticate(r *http.Request, store KeyStore, cache *MemoryKeyCache, serverSecret []byte, rateLimiter *KeyRateLimiter, allowLocalDevKeys bool, trustedProxies []*net.IPNet, wsTicketStore *WebSocketTicketStore, defaultCollector string) (*AuthContext, string, string) {
 	// 1. Parse Authorization header. Basic credentials use the username as
 	// the configured key ID and the password as the HMAC input. A public
 	// access ID is an intentionally passwordless bearer credential. Keep the
@@ -224,6 +235,25 @@ func authenticate(r *http.Request, store KeyStore, cache *MemoryKeyCache, server
 	} else {
 		raw := extractBearerToken(r)
 		if raw == "" {
+			if isWebSocketUpgrade(r) {
+				ticket := WebSocketCredential(r)
+				if ticket == "" {
+					return nil, "missing_token", "missing Authorization header"
+				}
+				if wsTicketStore == nil {
+					return nil, "invalid_ws_ticket", "websocket ticket authentication is not configured"
+				}
+				collector := strings.TrimSpace(r.PathValue("collector"))
+				if collector == "" {
+					collector = defaultCollector
+				}
+				env := strings.TrimSpace(r.Header.Get("X-Loza-Env"))
+				ac, ok := wsTicketStore.Redeem(ticket, collector, env)
+				if !ok {
+					return nil, "invalid_ws_ticket", "invalid or expired websocket ticket"
+				}
+				return verifyAuthContextRestrictions(r, ac, rateLimiter, trustedProxies)
+			}
 			return nil, "missing_token", "missing Authorization header"
 		}
 
@@ -339,6 +369,10 @@ func authenticate(r *http.Request, store KeyStore, cache *MemoryKeyCache, server
 		ac.AllowAttachments = false
 	}
 
+	return verifyAuthContextRestrictions(r, ac, rateLimiter, trustedProxies)
+}
+
+func verifyAuthContextRestrictions(r *http.Request, ac *AuthContext, rateLimiter *KeyRateLimiter, trustedProxies []*net.IPNet) (*AuthContext, string, string) {
 	// 9. Check env restriction
 	if len(ac.AllowedEnvs) > 0 {
 		env := r.Header.Get("X-Loza-Env")
@@ -407,7 +441,7 @@ func extractBearerToken(r *http.Request) string {
 	if token := strings.TrimSpace(r.Header.Get("X-API-Key")); token != "" {
 		return token
 	}
-	return WebSocketCredential(r)
+	return ""
 }
 
 func extractIP(r *http.Request, trustedProxies []*net.IPNet) string {
