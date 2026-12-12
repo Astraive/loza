@@ -19,14 +19,10 @@ func TestComputeSimilarityUsesNormalizedCosine(t *testing.T) {
 		FeatureVector: []float64{1, 1},
 	}
 
-	gotDuckDB := computeSimilarity(a, b)
-	gotPostgres := computeSimilarityPostgres(a, b)
+	got := computeSimilarity(a, b)
 
-	if math.Abs(gotDuckDB-1.0) > 0.0001 {
-		t.Fatalf("expected duckdb similarity near 1, got %v", gotDuckDB)
-	}
-	if math.Abs(gotPostgres-1.0) > 0.0001 {
-		t.Fatalf("expected postgres similarity near 1, got %v", gotPostgres)
+	if math.Abs(got-1.0) > 0.0001 {
+		t.Fatalf("expected similarity near 1, got %v", got)
 	}
 }
 
@@ -74,14 +70,9 @@ func TestComputeSimilaritySymptomUnionIntersection(t *testing.T) {
 			a := &models.IncidentSignature{Symptoms: tt.aSymptoms}
 			b := &models.IncidentSignature{Symptoms: tt.bSymptoms}
 
-			gotPostgres := computeSimilarityPostgres(a, b)
-			if math.Abs(gotPostgres-tt.want) > 1e-9 {
-				t.Errorf("computeSimilarityPostgres() = %v, want %v", gotPostgres, tt.want)
-			}
-
-			gotDuckDB := computeSimilarity(a, b)
-			if math.Abs(gotDuckDB-tt.want) > 1e-9 {
-				t.Errorf("computeSimilarity() = %v, want %v", gotDuckDB, tt.want)
+			got := computeSimilarity(a, b)
+			if math.Abs(got-tt.want) > 1e-9 {
+				t.Errorf("computeSimilarity() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -136,13 +127,9 @@ func TestComputeSimilaritySymptomOverlap(t *testing.T) {
 			a := &models.IncidentSignature{Symptoms: tt.aSymptoms}
 			b := &models.IncidentSignature{Symptoms: tt.bSymptoms}
 
-			for name, got := range map[string]float64{
-				"duckdb":   computeSimilarity(a, b),
-				"postgres": computeSimilarityPostgres(a, b),
-			} {
-				if math.Abs(got-tt.want) > 0.0001 {
-					t.Errorf("%s similarity: got %v, want %v", name, got, tt.want)
-				}
+			got := computeSimilarity(a, b)
+			if math.Abs(got-tt.want) > 0.0001 {
+				t.Errorf("computeSimilarity() = %v, want %v", got, tt.want)
 			}
 		})
 	}
