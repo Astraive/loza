@@ -3,10 +3,12 @@ package main
 import (
 	"fmt"
 	"strings"
+
+	"github.com/astraive/loza/collector/internal/fanout"
 )
 
-func applyFanoutConnection(output *collectorFanoutOutput, cfg collectorConfig) error {
-	name := strings.TrimSpace(output.connection)
+func applyFanoutConnection(output *fanout.Output, cfg collectorConfig) error {
+	name := strings.TrimSpace(output.Connection)
 	for _, connection := range cfg.databaseConnections {
 		if connection.name != name {
 			continue
@@ -15,39 +17,32 @@ func applyFanoutConnection(output *collectorFanoutOutput, cfg collectorConfig) e
 			continue
 		}
 		backend := connection.backend
-		outputType := output.sinkType
+		outputType := output.SinkType
 		if outputType == "" {
-			outputType = fanoutSinkDuckDB
+			outputType = fanout.SinkDuckDB
 		}
 		if outputType == "postgresql" {
-			outputType = fanoutSinkPostgres
+			outputType = fanout.SinkPostgres
 		}
 		if backend != outputType {
-			return fmt.Errorf("fanout output %q connection %q backend %q does not match output type %q", output.name, name, backend, outputType)
+			return fmt.Errorf("fanout output %q connection %q backend %q does not match output type %q", output.Name, name, backend, outputType)
 		}
-		switch backend {
-		case fanoutSinkDuckDB:
-			output.duckDBPath = connection.path
-			output.duckDBTable = connection.table
-			output.duckDBRawColumn = connection.rawColumn
-			output.duckDBStoreRaw = &connection.storeRaw
-		case fanoutSinkPostgres:
-			output.pgDSN = postgresDSN(connection)
-			output.pgTable = connection.table
-			output.pgRawColumn = connection.rawColumn
-			output.pgStoreRaw = connection.storeRaw
-			output.pgSchema = connection.schema
-		case fanoutSinkClickHouse:
-			output.chAddrs = append([]string(nil), connection.hosts...)
-			output.chDatabase = connection.database
-			output.chUsername = connection.username
-			output.chPassword = connection.password
-			output.chTable = connection.table
-			output.chRawColumn = connection.rawColumn
-			output.chStoreRaw = connection.storeRaw
-			output.chSchema = connection.schema
-		}
+		fanout.ApplyConnectionFields(output, fanout.DatabaseConnection{
+			Backend:   backend,
+			Path:      connection.path,
+			Host:      connection.host,
+			Port:      connection.port,
+			Hosts:     connection.hosts,
+			Database:  connection.database,
+			Username:  connection.username,
+			Password:  connection.password,
+			SSLMode:   connection.sslMode,
+			Table:     connection.table,
+			RawColumn: connection.rawColumn,
+			StoreRaw:  connection.storeRaw,
+			Schema:    connection.schema,
+		})
 		return nil
 	}
-	return fmt.Errorf("fanout output %q references unknown database connection %q", output.name, name)
+	return fmt.Errorf("fanout output %q references unknown database connection %q", output.Name, name)
 }

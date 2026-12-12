@@ -15,8 +15,8 @@ import (
 	"time"
 
 	lozacollector "github.com/astraive/loza/collector"
-	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/fanout"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	"github.com/astraive/loza/collector/internal/sinks/duckdb"
 	_ "github.com/marcboeker/go-duckdb"
@@ -304,7 +304,7 @@ func runWorker(cfg workerConfig) error {
 		logJSON("error", "worker_kafka_close_failed", map[string]any{"error": err.Error()})
 	}
 
-	for _, sink := range sinksForShutdown(primarySink, secondarySinks, fallbackSink) {
+	for _, sink := range fanout.SinksForShutdown(primarySink, secondarySinks, fallbackSink) {
 		if err := sink.Sink.Flush(shutdownCtx); err != nil {
 			logJSON("error", "worker_sink_flush_failed", map[string]any{"sink": sink.Name, "error": err.Error()})
 		}
@@ -422,27 +422,6 @@ func (s *workerState) handleRecord(ctx context.Context, record queueRecord) {
 	if err := record.commit(commitCtx); err != nil {
 		logJSON("error", "worker_offset_commit_failed", map[string]any{"error": err.Error()})
 	}
-}
-
-func sinksForShutdown(primary collectorevent.Sink, secondary []processing.NamedSink, fallback *processing.NamedSink) []processing.NamedSink {
-	sinks := []processing.NamedSink{{Name: "primary", Sink: primary}}
-	sinks = append(sinks, secondary...)
-	if fallback != nil {
-		sinks = append(sinks, *fallback)
-	}
-	seen := make(map[string]struct{}, len(sinks))
-	out := make([]processing.NamedSink, 0, len(sinks))
-	for _, sink := range sinks {
-		if sink.Sink == nil {
-			continue
-		}
-		if _, ok := seen[sink.Name]; ok {
-			continue
-		}
-		seen[sink.Name] = struct{}{}
-		out = append(out, sink)
-	}
-	return out
 }
 
 func logJSON(level, message string, fields map[string]any) {

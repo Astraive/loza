@@ -16,6 +16,7 @@ import (
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/fanout"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"golang.org/x/time/rate"
@@ -223,7 +224,7 @@ type collectorConfig struct {
 	retryJitter             bool
 	dlqEnabled              bool
 	dlqPath                 string
-	fanoutOutputs           []collectorFanoutOutput
+	fanoutOutputs           []fanout.Output
 	deliveryPolicy          string
 	fallbackEnabled         bool
 	fallbackOnPrimaryFail   bool
