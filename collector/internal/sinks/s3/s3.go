@@ -40,6 +40,7 @@ type sink struct {
 	buf       bytes.Buffer
 	batchSize int
 	columns   []string
+	projector *projection.Projector
 	count     int
 	closed    bool
 	stop      chan struct{}
@@ -108,7 +109,12 @@ func New(cfg Config) (collectorevent.Sink, error) {
 			}
 			s.cfg.Schema[col] = path
 		}
-		s.columns = projection.SortedColumns(s.cfg.Schema)
+		proj, err := projection.NewProjector(s.cfg.Schema)
+		if err != nil {
+			return nil, fmt.Errorf("s3: compile schema projector: %w", err)
+		}
+		s.projector = proj
+		s.columns = proj.Columns()
 	}
 	s.wg.Add(1)
 	go s.flushLoop()
@@ -118,7 +124,13 @@ func New(cfg Config) (collectorevent.Sink, error) {
 func (s *sink) Name() string { return "s3" }
 
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
-	if len(s.columns) > 0 {
+	if s.projector != nil {
+		var err error
+		encoded, err = s.projector.ProjectEncoded(encoded)
+		if err != nil {
+			return err
+		}
+	} else if len(s.columns) > 0 {
 		var err error
 		encoded, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
 		if err != nil {
@@ -140,10 +152,18 @@ func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 		return nil
 	}
 	prepared := events
-	if len(s.columns) > 0 {
+	if s.projector != nil || len(s.columns) > 0 {
 		prepared = make([][]byte, len(events))
 		for i, encoded := range events {
-			projected, err := projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
+			var (
+				projected []byte
+				err       error
+			)
+			if s.projector != nil {
+				projected, err = s.projector.ProjectEncoded(encoded)
+			} else {
+				projected, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
+			}
 			if err != nil {
 				return err
 			}

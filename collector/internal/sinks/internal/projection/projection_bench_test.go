@@ -33,6 +33,43 @@ func BenchmarkProjectValues(b *testing.B) {
 	}
 }
 
+// BenchmarkProjectorValues measures compiled Projector.ProjectValues.
+// Target: >1M ops/sec (<1µs per operation).
+func BenchmarkProjectorValues(b *testing.B) {
+	p, err := NewProjector(benchSchema)
+	if err != nil {
+		b.Fatalf("NewProjector: %v", err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = p.ProjectValues(benchEvent)
+	}
+}
+
+// BenchmarkProjectorEncoded measures compiled Projector.ProjectEncoded.
+func BenchmarkProjectorEncoded(b *testing.B) {
+	p, err := NewProjector(benchSchema)
+	if err != nil {
+		b.Fatalf("NewProjector: %v", err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = p.ProjectEncoded(benchEvent)
+	}
+}
+
+// BenchmarkProjectEncoded measures package-level ProjectEncoded.
+func BenchmarkProjectEncoded(b *testing.B) {
+	cols := SortedColumns(benchSchema)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = ProjectEncoded(benchEvent, benchSchema, cols)
+	}
+}
+
 // BenchmarkDecodeObject measures JSON decode only.
 func BenchmarkDecodeObject(b *testing.B) {
 	b.ResetTimer()

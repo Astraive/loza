@@ -314,14 +314,12 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		var initErr error
 		var results []processing.Result
 		if len(batch) > 0 {
-			if err := s.ensureProcessor(); err != nil {
+			var err error
+			results, err = s.processBatchWithProcessor(r.Context(), batch)
+			if err != nil {
 				initErr = err
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
-			} else {
-				s.processorMu.RLock()
-				results = s.processor.ProcessBatch(r.Context(), batch)
-				s.processorMu.RUnlock()
 			}
 		}
 
@@ -633,13 +631,11 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	}
 
 	if len(directBatch) > 0 {
-		if err := s.ensureProcessor(); err != nil {
+		results, err := s.processBatchWithProcessor(ctx, directBatch)
+		if err != nil {
 			s.sinkHealthy.Store(false)
 			logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 		} else {
-			s.processorMu.RLock()
-			results := s.processor.ProcessBatch(ctx, directBatch)
-			s.processorMu.RUnlock()
 			for i, raw := range directBatch {
 				result := results[i]
 				if failures := result.Outcome.FailureCount(); failures > 0 {
