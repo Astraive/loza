@@ -18,6 +18,8 @@ func (h *routeTestHandlers) handle(w http.ResponseWriter, r *http.Request) {
 
 func (h *routeTestHandlers) HandleIngest(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
 func (h *routeTestHandlers) HandleOTLPLogs(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
+func (h *routeTestHandlers) HandleOTLPTraces(w http.ResponseWriter, r *http.Request)  { h.handle(w, r) }
+func (h *routeTestHandlers) HandleOTLPMetrics(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandleHealth(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
 func (h *routeTestHandlers) HandleReady(w http.ResponseWriter, r *http.Request)       { h.handle(w, r) }
 func (h *routeTestHandlers) HandleVersion(w http.ResponseWriter, r *http.Request)     { h.handle(w, r) }
@@ -207,6 +209,67 @@ func TestBuildMuxUsesLogWriteScopeForCanonicalOTLPLogs(t *testing.T) {
 	mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/collectors/logs/otlp/logs", nil))
 	if requiredPermission != "logs:write" {
 		t.Fatalf("canonical OTLP log permission = %q, want logs:write", requiredPermission)
+	}
+	if response.Code != http.StatusOK {
+		t.Fatalf("canonical OTLP log status = %d, want 200", response.Code)
+	}
+}
+
+func TestBuildMuxUnifiedOTLPRoutesAndPermissions(t *testing.T) {
+	tests := []struct {
+		name           string
+		path           string
+		wantPermission string
+		wantCollector  string
+	}{
+		{name: "root logs", path: "/v1/logs", wantPermission: "logs:write", wantCollector: "default"},
+		{name: "root traces", path: "/v1/traces", wantPermission: "traces:write", wantCollector: "default"},
+		{name: "root metrics", path: "/v1/metrics", wantPermission: "metrics:write", wantCollector: "default"},
+		{name: "legacy root logs", path: "/otlp/logs", wantPermission: "logs:write", wantCollector: "default"},
+		{name: "scoped logs", path: "/collectors/payments/v1/logs", wantPermission: "logs:write", wantCollector: "payments"},
+		{name: "scoped traces", path: "/collectors/payments/v1/traces", wantPermission: "traces:write", wantCollector: "payments"},
+		{name: "scoped metrics", path: "/collectors/payments/v1/metrics", wantPermission: "metrics:write", wantCollector: "payments"},
+		{name: "scoped legacy logs", path: "/collectors/payments/otlp/logs", wantPermission: "logs:write", wantCollector: "payments"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			handlers := &routeTestHandlers{}
+			var gotRoutePerm, gotCollectorPerm string
+			protect := func(next http.Handler, perm string) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotRoutePerm = perm
+					next.ServeHTTP(w, r)
+				})
+			}
+			collectorProtect := func(next http.Handler, perm string, resolve CollectorResolver, _ CollectorRouteMode) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotCollectorPerm = perm
+					collector, ok := resolve(r)
+					if !ok {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					next.ServeHTTP(w, r.WithContext(WithAuthorizedCollector(r.Context(), collector, "prod")))
+				})
+			}
+			mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, protect, collectorProtect, "default")
+
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, tc.path, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s status = %d, want 200", tc.path, rec.Code)
+			}
+			if gotCollectorPerm != tc.wantPermission {
+				t.Fatalf("%s collector permission = %q, want %q", tc.path, gotCollectorPerm, tc.wantPermission)
+			}
+			if tc.wantCollector == "default" && gotRoutePerm != tc.wantPermission {
+				t.Fatalf("%s route permission = %q, want %q", tc.path, gotRoutePerm, tc.wantPermission)
+			}
+			if !handlers.seen || handlers.scope.Name != tc.wantCollector {
+				t.Fatalf("%s resolved collector = %q (seen=%t), want %q", tc.path, handlers.scope.Name, handlers.seen, tc.wantCollector)
+			}
+		})
 	}
 }
 

@@ -6,6 +6,12 @@ func (s *collectorState) HandleIngest(w http.ResponseWriter, r *http.Request) { 
 func (s *collectorState) HandleOTLPLogs(w http.ResponseWriter, r *http.Request) {
 	s.handleOTLPLogs(w, r)
 }
+func (s *collectorState) HandleOTLPTraces(w http.ResponseWriter, r *http.Request) {
+	s.handleOTLPTraces(w, r)
+}
+func (s *collectorState) HandleOTLPMetrics(w http.ResponseWriter, r *http.Request) {
+	s.handleOTLPMetrics(w, r)
+}
 func (s *collectorState) HandleHealth(w http.ResponseWriter, r *http.Request)  { s.handleHealth(w, r) }
 func (s *collectorState) HandleReady(w http.ResponseWriter, r *http.Request)   { s.handleReady(w, r) }
 func (s *collectorState) HandleVersion(w http.ResponseWriter, r *http.Request) { s.handleVersion(w, r) }

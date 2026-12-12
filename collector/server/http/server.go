@@ -17,6 +17,8 @@ func New(cfg internalserver.HTTPConfig, state internalserver.State) *internalser
 type PublicHandlerSet interface {
 	HandleIngest(http.ResponseWriter, *http.Request)
 	HandleOTLPLogs(http.ResponseWriter, *http.Request)
+	HandleOTLPTraces(http.ResponseWriter, *http.Request)
+	HandleOTLPMetrics(http.ResponseWriter, *http.Request)
 	HandleHealth(http.ResponseWriter, *http.Request)
 	HandleReady(http.ResponseWriter, *http.Request)
 	HandleVersion(http.ResponseWriter, *http.Request)
@@ -195,7 +197,10 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("POST", "/events/batch", http.HandlerFunc(handlers.HandleIngest), "events:write", "events:write")
 	dataRoute("POST", "/events/ndjson", http.HandlerFunc(handlers.HandleIngest), "events:write", "events:write")
 	dataRoute("POST", "/validate", http.HandlerFunc(handlers.HandleValidate), "schema:read", "events:read")
-	registerDataRoute("POST", "/otlp/logs", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
+	dataRoute("POST", "/otlp/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
+	dataRoute("POST", "/v1/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
+	dataRoute("POST", "/v1/traces", http.HandlerFunc(handlers.HandleOTLPTraces), "traces:write", "traces:write")
+	dataRoute("POST", "/v1/metrics", http.HandlerFunc(handlers.HandleOTLPMetrics), "metrics:write", "metrics:write")
 
 	// ── Public (no auth) ─────────────────────────────────────────────────
 	// Custom health/ready paths are registered at the end of BuildMux so
