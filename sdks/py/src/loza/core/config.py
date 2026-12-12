@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from ..sinks.stdout import StdoutSink
 from ..generated.spec_contract import LOZA_EVENT_VERSION, LOZA_INGEST_API_VERSION, LOZA_SPEC_VERSION
-from ..config.env import get_env, get_env_bool, get_env_int
+from .env import get_env, get_env_bool, get_env_int
 
 __all__ = [
     "CanonicalWins",
@@ -304,16 +304,6 @@ class Config:
         )
 
 
-def load_layered_config() -> Config:
-    raw: dict[str, Any] = {}
-    defaults_path = _find_defaults_path()
-    raw = _merge_dicts(raw, _parse_simple_yaml(defaults_path.read_text(encoding="utf-8")))
-    user_path = _find_user_config_path()
-    if user_path is not None and user_path.exists():
-        raw = _merge_dicts(raw, _parse_simple_yaml(user_path.read_text(encoding="utf-8")))
-    return _resolve_unset(_config_from_mapping(raw))
-
-
 def _resolve_unset(cfg: Config) -> Config:
     """Replace any still-unset sentinels with their concrete default values."""
     if cfg.strict is _UNSET_FALSE:
@@ -327,8 +317,8 @@ def _resolve_unset(cfg: Config) -> Config:
     return cfg
 
 
-def new_client(code_config: Config):  # -> Logger
-    """Create a Logger with 4-layer config precedence: defaults -> file -> env -> code."""
+def _build_validated_config(code_config: Config) -> Config:
+    """Run the full 4-layer precedence pipeline and return a validated Config."""
     # Step 1: Start with hardcoded defaults
     base = Config()
 
@@ -351,16 +341,31 @@ def new_client(code_config: Config):  # -> Logger
     # Step 5: Apply code config (highest precedence)
     merged = _merge_code_config(merged, code_config)
 
-    # Step 5b: Install the configured pseudonymization secret, when provided.
+    # Step 6: Collapse unset sentinels to concrete defaults, then validate
+    merged = _resolve_unset(merged)
+    merged.validate()
+    return merged
+
+
+def load_layered_config() -> Config:
+    """Load the full layered config: defaults -> file -> env, validated.
+
+    Uses the same pipeline as :func:`new_client` so exported callers cannot
+    receive a silently different, unvalidated configuration.
+    """
+    return _build_validated_config(Config())
+
+
+def new_client(code_config: Config):  # -> Logger
+    """Create a Logger with 4-layer config precedence: defaults -> file -> env -> code."""
+    merged = _build_validated_config(code_config)
+
+    # Install the configured pseudonymization secret, when provided.
     # Without one, pseudonymize.py keeps its random-per-process default.
     if merged.security.hash_salt:
         from .pseudonymize import configure_hash_secret
 
         configure_hash_secret(merged.security.hash_salt)
-
-    # Step 6: Collapse unset sentinels to concrete defaults, then validate
-    merged = _resolve_unset(merged)
-    merged.validate()
 
     from .logger import Logger
 

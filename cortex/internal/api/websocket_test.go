@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -266,4 +267,159 @@ func TestSendFrameOrFail_WriteErrorIsFatal(t *testing.T) {
 			t.Fatalf("expected no fatal on successful write, got %v", stub.fatals)
 		}
 	})
+}
+
+func TestWebSocket_GraphQLRejectsAliasFanOutAndNestedFragments(t *testing.T) {
+	store := &countingIncidentStore{}
+	gqlSrv := &GraphQLServer{incidents: store}
+	if err := gqlSrv.initSchema(); err != nil {
+		t.Fatalf("init schema: %v", err)
+	}
+
+	srv := &Server{
+		config:  &config.Config{Server: config.ServerConfig{}},
+		graphql: gqlSrv,
+	}
+	ts := httptest.NewServer(srv.WebSocketHandler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	sendAndRead := func(t *testing.T, query string) string {
+		t.Helper()
+		payload, err := json.Marshal(transportcontracts.WebSocketRequest{
+			Action: "graphql",
+			Query:  query,
+		})
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		sendFrameOrFail(t, conn.WriteMessage, websocket.TextMessage, payload)
+		if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatalf("set read deadline: %v", err)
+		}
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		return string(msg)
+	}
+
+	t.Run("rejects 55-alias fan-out without executing resolvers", func(t *testing.T) {
+		body := sendAndRead(t, buildAliasFanOutQuery(55))
+		if !strings.Contains(body, "query exceeds maximum complexity") {
+			t.Fatalf("response = %s, want error containing %q", body, "query exceeds maximum complexity")
+		}
+		if got := store.gets.Load(); got != 0 {
+			t.Fatalf("incident resolver called %d times, want 0", got)
+		}
+	})
+
+	t.Run("rejects nested fragment spreads exceeding max depth", func(t *testing.T) {
+		body := sendAndRead(t, buildNestedFragmentDepthQuery(11))
+		if !strings.Contains(body, "query exceeds maximum depth") {
+			t.Fatalf("response = %s, want error containing %q", body, "query exceeds maximum depth")
+		}
+	})
+
+	t.Run("allows valid query within depth and complexity limits", func(t *testing.T) {
+		body := sendAndRead(t, `{ incident(id: "missing") { id status severity } }`)
+		if strings.Contains(body, "query exceeds maximum") {
+			t.Fatalf("valid query unexpectedly rejected: %s", body)
+		}
+		if got := store.gets.Load(); got != 1 {
+			t.Fatalf("incident resolver called %d times, want 1", got)
+		}
+	})
+}
+
+func TestWebSocket_PerFrameRateLimit(t *testing.T) {
+	// Per-IP RPM = 10 -> burst = 10/10 + 1 = 2 frames.
+	rl := middleware.NewRateLimiter(1000, 10)
+	defer rl.Stop()
+
+	srv := &Server{
+		config:    &config.Config{Server: config.ServerConfig{}},
+		rateLimit: rl,
+		ready:     true,
+	}
+	ts := httptest.NewServer(srv.WebSocketHandler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	for i := range 2 {
+		sendFrameOrFail(t, conn.WriteMessage, websocket.TextMessage, []byte(`{"action":"healthz"}`))
+		var resp transportcontracts.WebSocketResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("frame %d read response: %v", i+1, err)
+		}
+		if resp.Type != "result" {
+			t.Fatalf("frame %d type = %q (error=%q), want result", i+1, resp.Type, resp.Error)
+		}
+	}
+
+	// 3rd frame exceeds the per-IP burst and must be rejected.
+	sendFrameOrFail(t, conn.WriteMessage, websocket.TextMessage, []byte(`{"action":"healthz"}`))
+	var limited transportcontracts.WebSocketResponse
+	if err := conn.ReadJSON(&limited); err != nil {
+		t.Fatalf("rate-limited frame read response: %v", err)
+	}
+	if limited.Type != "error" || limited.Error != "rate limit exceeded" {
+		t.Fatalf("rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited)
+	}
+}
+
+func TestWebSocket_PerFrameRateLimitEnforcesAPIKeyLimit(t *testing.T) {
+	// Per-API-key RPM = 10 -> burst = 2; per-IP RPM = 1000 -> burst = 101.
+	// This verifies that the API key from the upgrade request is applied per frame.
+	rl := middleware.NewRateLimiter(10, 1000)
+	defer rl.Stop()
+
+	srv := &Server{
+		config:    &config.Config{Server: config.ServerConfig{}},
+		rateLimit: rl,
+		ready:     true,
+	}
+	ts := httptest.NewServer(srv.WebSocketHandler())
+	defer ts.Close()
+
+	headers := http.Header{}
+	headers.Set("X-API-Key", "ws-test-key")
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, headers)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	for i := range 2 {
+		sendFrameOrFail(t, conn.WriteMessage, websocket.TextMessage, []byte(`{"action":"healthz"}`))
+		var resp transportcontracts.WebSocketResponse
+		if err := conn.ReadJSON(&resp); err != nil {
+			t.Fatalf("frame %d read response: %v", i+1, err)
+		}
+		if resp.Type != "result" {
+			t.Fatalf("frame %d type = %q (error=%q), want result", i+1, resp.Type, resp.Error)
+		}
+	}
+
+	sendFrameOrFail(t, conn.WriteMessage, websocket.TextMessage, []byte(`{"action":"healthz"}`))
+	var limited transportcontracts.WebSocketResponse
+	if err := conn.ReadJSON(&limited); err != nil {
+		t.Fatalf("rate-limited frame read response: %v", err)
+	}
+	if limited.Type != "error" || limited.Error != "rate limit exceeded" {
+		t.Fatalf("rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited)
+	}
 }
