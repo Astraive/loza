@@ -13,9 +13,6 @@ on:
         required: false
         type: boolean
         default: false
-    secrets:
-      NPM_TOKEN:
-        required: false
 
 
 permissions:
@@ -81,9 +78,7 @@ jobs:
 
       - name: Publish package
         if: inputs.dry_run != true
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: npm publish --provenance --access public
 
       - name: Validate package archive
         if: inputs.dry_run == true
