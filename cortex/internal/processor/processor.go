@@ -46,16 +46,16 @@ func NewEventProcessor(eventStore storage.EventStore, topology storage.TopologyS
 		graph:      graph,
 		// A no-op redactor is the safe default: redactor is never nil, and the
 		// configured redactor is always attached through NewConfiguredEventProcessor.
-		redactor: redaction.NewWithConfig(redaction.Config{}),
+		redactor: redaction.NewWithConfig(redaction.Config{Mode: redaction.ModeDisabled}),
 	}
 }
 
 // NewConfiguredEventProcessor is the single constructor for production event
 // ingestion. It always attaches a redactor derived from cfg: when redaction is
-// enabled the configured redactor is applied, and when it is disabled a no-op
-// redactor is attached so no path can silently bypass PII redaction.
+// enabled the configured redactor is applied, and when it is disabled an
+// explicit disabled (no-op) redactor is attached.
 func NewConfiguredEventProcessor(eventStore storage.EventStore, topology storage.TopologyStore, graph storage.GraphStore, piiCfg config.PIIRedactionConfig) *EventProcessor {
-	redactCfg := redaction.Config{}
+	redactCfg := redaction.Config{Mode: redaction.ModeDisabled}
 	if piiCfg.Enabled {
 		redactCfg = redaction.Config{
 			Mode:      redaction.Mode(piiCfg.Mode),
@@ -213,8 +213,159 @@ func (p *EventProcessor) normalizeEvent(event *models.Event) *models.Event {
 	}
 	if p.redactor != nil {
 		normalized.Raw = p.redactor.RedactMap(normalized.Raw)
+		if normalized.User != nil {
+			normalized.User = p.redactor.RedactMap(normalized.User)
+		}
+		if normalized.Tenant != nil {
+			normalized.Tenant = p.redactor.RedactMap(normalized.Tenant)
+		}
+		if normalized.Attrs != nil {
+			normalized.Attrs = p.redactor.RedactMap(normalized.Attrs)
+		}
+		normalized.HTTP = p.redactHTTP(normalized.HTTP)
+		normalized.Error = p.redactError(normalized.Error)
+		normalized.Checkpoints = p.redactCheckpoints(normalized.Checkpoints)
+		normalized.Processes = p.redactProcesses(normalized.Processes)
+		normalized.Groups = p.redactGroups(normalized.Groups)
+		normalized.Timers = p.redactTimers(normalized.Timers)
+		normalized.Links = p.redactLinks(normalized.Links)
 	}
 	return &normalized
+}
+
+func (p *EventProcessor) redactStringField(key, value string) string {
+	if value == "" {
+		return ""
+	}
+	return p.redactor.RedactString(key, value)
+}
+
+func (p *EventProcessor) redactHTTP(h *models.HttpContext) *models.HttpContext {
+	if h == nil {
+		return nil
+	}
+	cloned := *h
+	cloned.Method = p.redactStringField("method", cloned.Method)
+	cloned.Path = p.redactStringField("path", cloned.Path)
+	cloned.Route = p.redactStringField("route", cloned.Route)
+	cloned.ClientIP = p.redactStringField("client_ip", cloned.ClientIP)
+	cloned.UserAgent = p.redactStringField("user_agent", cloned.UserAgent)
+	cloned.URL = p.redactStringField("url", cloned.URL)
+	cloned.Host = p.redactStringField("host", cloned.Host)
+	return &cloned
+}
+
+func (p *EventProcessor) redactError(e *models.EventError) *models.EventError {
+	if e == nil {
+		return nil
+	}
+	cloned := *e
+	cloned.Type = p.redactStringField("type", cloned.Type)
+	cloned.Message = p.redactStringField("message", cloned.Message)
+	cloned.Code = p.redactStringField("code", cloned.Code)
+	cloned.Cause = p.redactStringField("cause", cloned.Cause)
+	cloned.Stack = p.redactStringField("stack", cloned.Stack)
+	return &cloned
+}
+
+func (p *EventProcessor) redactCheckpoints(checkpoints []*models.EventCheckpoint) []*models.EventCheckpoint {
+	if checkpoints == nil {
+		return nil
+	}
+	result := make([]*models.EventCheckpoint, len(checkpoints))
+	for i, cp := range checkpoints {
+		if cp == nil {
+			continue
+		}
+		cloned := *cp
+		cloned.Name = p.redactStringField("name", cloned.Name)
+		if cloned.Attrs != nil {
+			cloned.Attrs = p.redactor.RedactMap(cloned.Attrs)
+		}
+		result[i] = &cloned
+	}
+	return result
+}
+
+func (p *EventProcessor) redactProcesses(processes []*models.EventProcess) []*models.EventProcess {
+	if processes == nil {
+		return nil
+	}
+	result := make([]*models.EventProcess, len(processes))
+	for i, proc := range processes {
+		if proc == nil {
+			continue
+		}
+		cloned := *proc
+		cloned.Name = p.redactStringField("name", cloned.Name)
+		cloned.Outcome = p.redactStringField("outcome", cloned.Outcome)
+		if cloned.Attrs != nil {
+			cloned.Attrs = p.redactor.RedactMap(cloned.Attrs)
+		}
+		cloned.Error = p.redactError(cloned.Error)
+		result[i] = &cloned
+	}
+	return result
+}
+
+func (p *EventProcessor) redactGroups(groups []*models.EventGroup) []*models.EventGroup {
+	if groups == nil {
+		return nil
+	}
+	result := make([]*models.EventGroup, len(groups))
+	for i, g := range groups {
+		if g == nil {
+			continue
+		}
+		cloned := *g
+		cloned.Name = p.redactStringField("name", cloned.Name)
+		cloned.Outcome = p.redactStringField("outcome", cloned.Outcome)
+		if cloned.Attrs != nil {
+			cloned.Attrs = p.redactor.RedactMap(cloned.Attrs)
+		}
+		cloned.Error = p.redactError(cloned.Error)
+		result[i] = &cloned
+	}
+	return result
+}
+
+func (p *EventProcessor) redactTimers(timers []*models.EventTimer) []*models.EventTimer {
+	if timers == nil {
+		return nil
+	}
+	result := make([]*models.EventTimer, len(timers))
+	for i, t := range timers {
+		if t == nil {
+			continue
+		}
+		cloned := *t
+		cloned.Name = p.redactStringField("name", cloned.Name)
+		if cloned.Attrs != nil {
+			cloned.Attrs = p.redactor.RedactMap(cloned.Attrs)
+		}
+		result[i] = &cloned
+	}
+	return result
+}
+
+func (p *EventProcessor) redactLinks(links []*models.EventLink) []*models.EventLink {
+	if links == nil {
+		return nil
+	}
+	result := make([]*models.EventLink, len(links))
+	for i, l := range links {
+		if l == nil {
+			continue
+		}
+		cloned := *l
+		cloned.Type = p.redactStringField("type", cloned.Type)
+		cloned.Target = p.redactStringField("target", cloned.Target)
+		if cloned.Attrs != nil {
+			cloned.Attrs = p.redactor.RedactMap(cloned.Attrs)
+		}
+		result[i] = &cloned
+	}
+	return result
 }
 
 // extractLifecycle extracts lifecycle primitives from the event for indexing
