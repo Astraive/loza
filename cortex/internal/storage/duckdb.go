@@ -220,20 +220,9 @@ type DuckDBEventStore struct {
 	db *sql.DB
 }
 
-func (s *DuckDBEventStore) Save(ctx context.Context, event *models.Event, lifecycle *LifecycleData) error {
-	rawJSON, _ := json.Marshal(event.Raw)
-	attrsJSON, _ := json.Marshal(event.Attrs)
-	checkpoints, processes, groups, timers, links := resolveLifecycleArrays(event, lifecycle)
-	checkpointsJSON, _ := json.Marshal(checkpoints)
-	processesJSON, _ := json.Marshal(processes)
-	groupsJSON, _ := json.Marshal(groups)
-	timersJSON, _ := json.Marshal(timers)
-	linksJSON, _ := json.Marshal(links)
-	httpJSON, _ := json.Marshal(event.HTTP)
-	userJSON, _ := json.Marshal(event.User)
-	tenantJSON, _ := json.Marshal(event.Tenant)
-	errorJSON, _ := json.Marshal(event.Error)
+const duckdbSelectCols = "id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, user, tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at"
 
+func (s *DuckDBEventStore) Save(ctx context.Context, event *models.Event, lifecycle *LifecycleData) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
 			schema_version, event_version, event, kind, level, outcome, duration_ms,
@@ -243,13 +232,7 @@ func (s *DuckDBEventStore) Save(ctx context.Context, event *models.Event, lifecy
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		event.ID, event.EventID, event.Timestamp, event.Service, event.Environment, event.Release,
-		event.SchemaVersion, event.EventVersion, event.Event, event.Kind, event.Level, event.Outcome, event.DurationMs,
-		event.TraceID, event.SpanID, event.TraceFlags, event.RequestID,
-		httpJSON, userJSON, tenantJSON, attrsJSON, errorJSON,
-		checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON,
-		event.SDKName, event.SDKVersion, event.SDKLanguage,
-		rawJSON, event.Provenance, event.IncidentID, time.Now())
+		eventInsertArgs(event, lifecycle)...)
 	return err
 }
 
@@ -280,27 +263,7 @@ func (s *DuckDBEventStore) SaveBatch(ctx context.Context, events []*models.Event
 			lifecycle = lifecycles[i]
 		}
 
-		rawJSON, _ := json.Marshal(e.Raw)
-		attrsJSON, _ := json.Marshal(e.Attrs)
-		checkpoints, processes, groups, timers, links := resolveLifecycleArrays(e, lifecycle)
-		checkpointsJSON, _ := json.Marshal(checkpoints)
-		processesJSON, _ := json.Marshal(processes)
-		groupsJSON, _ := json.Marshal(groups)
-		timersJSON, _ := json.Marshal(timers)
-		linksJSON, _ := json.Marshal(links)
-		httpJSON, _ := json.Marshal(e.HTTP)
-		userJSON, _ := json.Marshal(e.User)
-		tenantJSON, _ := json.Marshal(e.Tenant)
-		errorJSON, _ := json.Marshal(e.Error)
-
-		if _, err := stmt.ExecContext(ctx,
-			e.ID, e.EventID, e.Timestamp, e.Service, e.Environment, e.Release,
-			e.SchemaVersion, e.EventVersion, e.Event, e.Kind, e.Level, e.Outcome, e.DurationMs,
-			e.TraceID, e.SpanID, e.TraceFlags, e.RequestID,
-			httpJSON, userJSON, tenantJSON, attrsJSON, errorJSON,
-			checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON,
-			e.SDKName, e.SDKVersion, e.SDKLanguage,
-			rawJSON, e.Provenance, e.IncidentID, time.Now()); err != nil {
+		if _, err := stmt.ExecContext(ctx, eventInsertArgs(e, lifecycle)...); err != nil {
 			return err
 		}
 	}
@@ -308,78 +271,8 @@ func (s *DuckDBEventStore) SaveBatch(ctx context.Context, events []*models.Event
 	return tx.Commit()
 }
 
-func scanRowEvent(scanner interface{ Scan(dest ...any) error }) (*models.Event, error) {
-	var event models.Event
-	var rawJSON, attrsJSON, httpJSON, userJSON, tenantJSON, errorJSON []byte
-	var checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON []byte
-	err := scanner.Scan(
-		&event.ID, &event.EventID, &event.Timestamp, &event.Service, &event.Environment, &event.Release,
-		&event.SchemaVersion, &event.EventVersion, &event.Event, &event.Kind, &event.Level, &event.Outcome, &event.DurationMs,
-		&event.TraceID, &event.SpanID, &event.TraceFlags, &event.RequestID,
-		&httpJSON, &userJSON, &tenantJSON, &attrsJSON, &errorJSON,
-		&checkpointsJSON, &processesJSON, &groupsJSON, &timersJSON, &linksJSON,
-		&event.SDKName, &event.SDKVersion, &event.SDKLanguage,
-		&rawJSON, &event.Provenance, &event.IncidentID, &event.CreatedAt)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(rawJSON, &event.Raw); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal raw event JSON")
-	}
-	if err := json.Unmarshal(attrsJSON, &event.Attrs); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal attrs JSON")
-	}
-	if err := json.Unmarshal(httpJSON, &event.HTTP); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal http JSON")
-	}
-	if err := json.Unmarshal(userJSON, &event.User); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal user JSON")
-	}
-	if err := json.Unmarshal(tenantJSON, &event.Tenant); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal tenant JSON")
-	}
-	if err := json.Unmarshal(errorJSON, &event.Error); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal error JSON")
-	}
-	if err := json.Unmarshal(checkpointsJSON, &event.Checkpoints); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal checkpoints JSON")
-	}
-	if err := json.Unmarshal(processesJSON, &event.Processes); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal processes JSON")
-	}
-	if err := json.Unmarshal(groupsJSON, &event.Groups); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal groups JSON")
-	}
-	if err := json.Unmarshal(timersJSON, &event.Timers); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal timers JSON")
-	}
-	if err := json.Unmarshal(linksJSON, &event.Links); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal links JSON")
-	}
-	return &event, nil
-}
-
 func queryAllEvents(ctx context.Context, db *sql.DB, query string, args ...interface{}) ([]*models.Event, error) {
-	selectCols := "id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, user, tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at"
-	fullQuery := "SELECT " + selectCols + " FROM events " + query
-	rows, err := db.QueryContext(ctx, fullQuery, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var events []*models.Event
-	for rows.Next() {
-		event, err := scanRowEvent(rows)
-		if err != nil {
-			return nil, err
-		}
-		events = append(events, event)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return events, nil
+	return queryEventRows(ctx, db, duckdbSelectCols, query, args...)
 }
 
 func (s *DuckDBEventStore) Get(ctx context.Context, id string) (*models.Event, error) {
@@ -387,8 +280,7 @@ func (s *DuckDBEventStore) Get(ctx context.Context, id string) (*models.Event, e
 }
 
 func querySingleEvent(ctx context.Context, db *sql.DB, where string, args ...interface{}) (*models.Event, error) {
-	selectCols := "id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, user, tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at"
-	query := "SELECT " + selectCols + " FROM events " + where + " LIMIT 1"
+	query := "SELECT " + duckdbSelectCols + " FROM events " + where + " LIMIT 1"
 	row := db.QueryRowContext(ctx, query, args...)
 	return scanRowEvent(row)
 }
@@ -1193,64 +1085,6 @@ func (s *DuckDBSignatureStore) FindSimilar(ctx context.Context, sig *models.Inci
 		results = results[:limit]
 	}
 	return results, nil
-}
-
-func computeSimilarity(a, b *models.IncidentSignature) float64 {
-	var shapeSim, symptomSim, vectorSim float64
-
-	if a.Shape != "" && b.Shape != "" {
-		if a.Shape == b.Shape {
-			shapeSim = 1.0
-		} else if strings.Contains(a.Shape, b.Shape) || strings.Contains(b.Shape, a.Shape) {
-			shapeSim = 0.7
-		} else {
-			shapeSim = 0.3
-		}
-	}
-
-	aSymptoms := make(map[string]bool)
-	bSymptoms := make(map[string]bool)
-	for _, s := range a.Symptoms {
-		aSymptoms[string(s)] = true
-	}
-	for _, s := range b.Symptoms {
-		bSymptoms[string(s)] = true
-	}
-
-	intersection := 0
-	unionKeys := make(map[string]struct{}, len(aSymptoms)+len(bSymptoms))
-	for k := range aSymptoms {
-		unionKeys[k] = struct{}{}
-	}
-	for k := range bSymptoms {
-		unionKeys[k] = struct{}{}
-		if aSymptoms[k] {
-			intersection++
-		}
-	}
-	if len(unionKeys) > 0 {
-		symptomSim = float64(intersection) / float64(len(unionKeys))
-	}
-
-	if len(a.FeatureVector) > 0 && len(b.FeatureVector) > 0 {
-		dotProduct := 0.0
-		aMag := 0.0
-		bMag := 0.0
-		minLen := len(a.FeatureVector)
-		if len(b.FeatureVector) < minLen {
-			minLen = len(b.FeatureVector)
-		}
-		for i := 0; i < minLen; i++ {
-			dotProduct += a.FeatureVector[i] * b.FeatureVector[i]
-			aMag += a.FeatureVector[i] * a.FeatureVector[i]
-			bMag += b.FeatureVector[i] * b.FeatureVector[i]
-		}
-		if aMag > 0 && bMag > 0 {
-			vectorSim = dotProduct / (math.Sqrt(aMag) * math.Sqrt(bMag))
-		}
-	}
-
-	return 0.4*shapeSim + 0.3*symptomSim + 0.3*vectorSim
 }
 
 // findSimilarSQL uses DuckDB array functions for SQL-based cosine similarity.
