@@ -313,28 +313,39 @@ All SDKs test against golden fixtures in:
 ```
 POST /events
 Content-Type: application/json
+Content-Encoding: gzip
 Authorization: Bearer <API_KEY>
 ```
-- MUST support JSON batch (array of events)
-- MUST support NDJSON (newline-delimited JSON)
+- MUST default to gzip-compressed JSON ingest envelopes (`Content-Type: application/json`, `Content-Encoding: gzip`)
+- MUST support opt-in uncompressed payloads and opt-in NDJSON (`Content-Type: application/x-ndjson`)
+- MUST respect canonical batching defaults: `batch_size = 100`, `flush_interval_ms = 5000`
+- MUST respect payload limits: `max_event_size_bytes = 65536`, `max_batch_events = 1000`, `max_batch_size_bytes = 1048576`
 - MUST validate against collector schema
-- MUST track accept/drop/partial/retryable responses
+- MUST track accept/drop/partial/retryable/quarantined responses
 
-### 11.2 Ingest Response Contract
+### 11.2 Retry, Backoff, and Ingest Response Contract
 ```json
 {
+  "request_id": "ing_018f7f3a-bb00-7b00-8000-000000000001",
+  "status": "accepted",
   "accepted": 100,
-  "dropped": 0,
-  "partial": 0,
-  "retryable": 0,
+  "rejected": 0,
+  "invalid": 0,
+  "quarantined": 0,
+  "duplicates": 0,
+  "retry_after_ms": 0,
+  "acks": [],
   "errors": []
 }
 ```
-- SDK MUST handle all response codes correctly
-- 2xx: All events accepted
-- 4xx: Validation errors, don't retry
-- 5xx: Server errors, retry with backoff
-- 429: Backpressure, respect Retry-After header
+- **Retry Attempts**: Default `max_retries = 3`, executing `1 + max_retries` total attempts (`4` total attempts by default).
+- **Backoff & `Retry-After` Clamping**: Default `base_delay_ms = 100`, `max_delay_ms = 30000`. Both `Retry-After` HTTP headers and JSON `retry_after_ms` MUST be clamped to `[0, max_delay_ms]`.
+- **Retryable Network Errors**: Transient network errors MUST be retried (`timeout`, `connection_refused`, `connection_reset`, `eof`, `dns`, `temporary`). Caller context cancellation MUST NOT be retried.
+- **Canonical Ack Classification**:
+  - **Retryable**: Any `errors[].retryable == true` or `acks[].retryable == true` (including on HTTP 2xx/207 responses), or HTTP status `429` or `503`.
+  - **Permanent Failure**: Non-retryable HTTP `>= 300`, malformed non-empty 2xx JSON body, `rejected > 0`, `invalid > 0`, top-level `status` in `{"rejected", "invalid"}`, any non-retryable ack in `{"rejected", "invalid"}`, or any non-retryable error not accounted for by a quarantined ack.
+  - **Quarantined-Only Partial Acks**: HTTP 2xx/207 with `status == "partial"`, `quarantined > 0`, `rejected == 0`, `invalid == 0`, no rejected/invalid acks, and all non-retryable errors correlated to distinct quarantined acks matching `quarantined` is classified as **success**.
+  - **Success**: HTTP 2xx with no retryable or permanent failure conditions.
 
 ### 11.3 Collector-Owned Exclusions
 
