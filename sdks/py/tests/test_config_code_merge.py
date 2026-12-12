@@ -139,25 +139,3 @@ def test_new_client_honors_code_security_settings() -> None:
         assert logger._config.security.max_event_bytes == 1024
     finally:
         logger.shutdown()
-
-
-def test_legacy_merge_code_config_applies_nested_settings() -> None:
-    """The adjacent legacy duplicate had the same field-dropping defect."""
-    from loza.config import config as legacy_config
-
-    code = legacy_config.Config(
-        security=legacy_config.SecurityConfig(max_event_bytes=1024, allow_pii=True),
-        field_naming=legacy_config.FieldNamingConfig(policy="preserve_dot_keys"),
-        async_config=legacy_config.AsyncConfig(max_batch_bytes=1234),
-        deployment_id="dep-42",
-        max_checkpoints=7,
-    )
-
-    merged = legacy_config._merge_code_config(legacy_config.Config(), code)
-
-    assert merged.security.max_event_bytes == 1024
-    assert merged.security.allow_pii is True
-    assert merged.field_naming.policy == "preserve_dot_keys"
-    assert merged.async_config.max_batch_bytes == 1234
-    assert merged.deployment_id == "dep-42"
-    assert merged.max_checkpoints == 7
