@@ -20,7 +20,9 @@ curl -X POST http://localhost:9308/events \
   -d '{"events":[{"event_id":"test-001","event_type":"test.hello","timestamp":"2026-01-01T00:00:00Z","service":{"name":"test","version":"0.0.2"},"deployment":{"environment":"dev"}}]}'
 
 # Query events
-curl http://localhost:9308/events?limit=10
+curl -X POST http://localhost:9308/query \
+  -H "Content-Type: application/json" \
+  -d '{"sql":"SELECT * FROM events LIMIT 10"}'
 ```
 
 ## Grafana

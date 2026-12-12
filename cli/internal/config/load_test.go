@@ -225,3 +225,29 @@ func TestLoadAllowsGenuinelyAbsentUserConfig(t *testing.T) {
 		t.Fatalf("collector url = %q, want defaults value", cfg.CollectorURL)
 	}
 }
+
+func TestLoadFallsBackToEmbeddedDefaultsOutsideSourceTree(t *testing.T) {
+	isolatedDir := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(isolatedDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Setenv("LOZA_CLI_DEFAULTS", "")
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(isolatedDir, "nonexistent.yaml"))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() outside source tree failed: %v", err)
+	}
+	if cfg.CollectorURL == "" {
+		t.Fatal("expected embedded defaults to populate collector_url")
+	}
+	if cfg.CollectorRepoPath != "collector" {
+		t.Fatalf("collector_repo_path = %q, want %q", cfg.CollectorRepoPath, "collector")
+	}
+}
