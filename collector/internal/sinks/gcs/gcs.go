@@ -42,6 +42,7 @@ type sink struct {
 	buf       bytes.Buffer
 	batchSize int
 	columns   []string
+	projector *projection.Projector
 	count     int
 	closed    bool
 	stop      chan struct{}
@@ -50,11 +51,6 @@ type sink struct {
 	// putObjectFn is the upload primitive. It is a field so tests can inject
 	// failures; production sinks always use (*sink).putObject.
 	putObjectFn func(context.Context, []byte) error
-	closeOnce   sync.Once
-	// closeErr holds the result of the final flush performed by Close. It is
-	// written exactly once inside closeOnce.Do and read after Do returns, so
-	// sync.Once's memory barriers make it safe for every Close caller.
-	closeErr error
 }
 
 // New creates a GCS sink.
@@ -99,7 +95,12 @@ func New(cfg Config) (collectorevent.Sink, error) {
 			}
 			s.cfg.Schema[col] = path
 		}
-		s.columns = projection.SortedColumns(s.cfg.Schema)
+		proj, err := projection.NewProjector(s.cfg.Schema)
+		if err != nil {
+			return nil, fmt.Errorf("gcs: compile schema projector: %w", err)
+		}
+		s.projector = proj
+		s.columns = proj.Columns()
 	}
 	s.wg.Add(1)
 	go s.flushLoop()
@@ -109,7 +110,13 @@ func New(cfg Config) (collectorevent.Sink, error) {
 func (s *sink) Name() string { return "gcs" }
 
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
-	if len(s.columns) > 0 {
+	if s.projector != nil {
+		var err error
+		encoded, err = s.projector.ProjectEncoded(encoded)
+		if err != nil {
+			return err
+		}
+	} else if len(s.columns) > 0 {
 		var err error
 		encoded, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
 		if err != nil {
@@ -150,15 +157,6 @@ func (s *sink) Close(ctx context.Context) error {
 	// buffer, so a subsequent Close retries it instead of reporting success
 	// while data is still stranded. Once the buffer is empty, Close is a no-op.
 	return s.flushBatch(ctx)
-	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		s.mu.Unlock()
-		close(s.stop)
-		s.wg.Wait()
-		s.closeErr = s.flushBatch(ctx)
-	})
-	return s.closeErr
 }
 
 func (s *sink) flushLoop() {

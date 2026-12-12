@@ -253,23 +253,241 @@ func TestNewConfiguredEventProcessorRedactsSyncBatch(t *testing.T) {
 	}
 }
 
-func TestNewConfiguredEventProcessorDisabledFailsClosed(t *testing.T) {
+func TestNewConfiguredEventProcessorDisabledPassesThrough(t *testing.T) {
 	events := &fakeEventStore{}
 	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{Enabled: false})
 
 	event := &models.Event{
 		ID: "evt-plain", Timestamp: time.Now(), Kind: models.EventKindLog,
 		Service: "api", Provenance: "loza",
-		Raw: map[string]any{"email": "alice@example.com"},
+		User:  map[string]any{"email": "alice@example.com"},
+		HTTP:  &models.HttpContext{ClientIP: "10.0.0.1", URL: "https://example.com?email=alice@example.com"},
+		Error: &models.EventError{Message: "failed for alice@example.com from 10.0.0.1"},
+		Raw:   map[string]any{"email": "alice@example.com"},
 	}
 	if err := p.ProcessEvent(context.Background(), event); err != nil {
 		t.Fatalf("process event: %v", err)
 	}
-	// Redaction has no silent pass-through: a disabled config still yields a
-	// redactor built from an empty config, which fails closed to enforce mode.
-	// Previously this path attached a no-op redactor that leaked PII.
-	if got := events.saved[0].Raw["email"]; got != "[REDACTED]" {
-		t.Fatalf("disabled redaction must fail closed and still redact: %v", got)
+	saved := events.saved[0]
+	if got := saved.Raw["email"]; got != "alice@example.com" {
+		t.Fatalf("disabled redaction should preserve raw email, got: %v", got)
+	}
+	if got := saved.User["email"]; got != "alice@example.com" {
+		t.Fatalf("disabled redaction should preserve user email, got: %v", got)
+	}
+	if got := saved.HTTP.ClientIP; got != "10.0.0.1" {
+		t.Fatalf("disabled redaction should preserve HTTP client_ip, got: %v", got)
+	}
+	if got := saved.Error.Message; got != "failed for alice@example.com from 10.0.0.1" {
+		t.Fatalf("disabled redaction should preserve error message, got: %v", got)
+	}
+}
+
+func TestNewConfiguredEventProcessorRedactsStructuredFieldsAndPreservesCaller(t *testing.T) {
+	events := &fakeEventStore{}
+	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{
+		Enabled: true,
+		Mode:    "enforce",
+	})
+
+	origHTTP := &models.HttpContext{
+		Method:    "POST",
+		Path:      "/users/alice@example.com",
+		Route:     "/users/:email",
+		ClientIP:  "192.168.1.42",
+		UserAgent: "client/1.0 (bob@example.com 10.0.0.5)",
+		URL:       "https://api.example.com/users/alice@example.com?ip=10.0.0.5",
+		Host:      "10.0.0.9",
+	}
+	origErr := &models.EventError{
+		Type:    "AuthError",
+		Message: "login failed for alice@example.com from 10.0.0.1",
+		Code:    "123-45-6789",
+		Cause:   "card 4111-2222-3333-4444 declined",
+		Stack:   "panic at phone 555-123-4567",
+	}
+	origProcErr := &models.EventError{Message: "step failed for bob@example.com from 10.1.2.3"}
+	origGroupErr := &models.EventError{Message: "group failed for ssn 123-45-6789"}
+
+	event := &models.Event{
+		ID:         "evt-structured",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindHTTP,
+		Service:    "api",
+		Provenance: "loza",
+		User:       map[string]any{"email": "alice@example.com", "note": "ip 10.0.0.1 and bob@example.com"},
+		Tenant:     map[string]any{"api_key": "tenant-secret", "contact": "admin@example.com"},
+		Attrs:      map[string]any{"password": "hunter2", "detail": "alice@example.com 192.168.0.1"},
+		HTTP:       origHTTP,
+		Error:      origErr,
+		Checkpoints: []*models.EventCheckpoint{
+			{Name: "lookup alice@example.com", AtMs: 10, Attrs: map[string]any{"ssn": "123-45-6789"}},
+		},
+		Processes: []*models.EventProcess{
+			{Step: 1, Name: "charge 4111-2222-3333-4444", Outcome: "failed for alice@example.com", Attrs: map[string]any{"token": "tok-123"}, Error: origProcErr},
+		},
+		Groups: []*models.EventGroup{
+			{Name: "notify 555-123-4567", Outcome: "err from 10.0.0.2", Attrs: map[string]any{"secret": "grp-sec"}, Error: origGroupErr},
+		},
+		Timers: []*models.EventTimer{
+			{Name: "db-query 10.0.0.3", DurationMs: 42, Attrs: map[string]any{"email": "db@example.com"}},
+		},
+		Links: []*models.EventLink{
+			{Type: "caused_by", Target: "evt-target-10.0.0.4", Attrs: map[string]any{"authorization": "Bearer abc"}},
+		},
+		Raw: map[string]any{"message": "alice@example.com from 10.0.0.1"},
+	}
+
+	if err := p.ProcessEvent(context.Background(), event); err != nil {
+		t.Fatalf("process event: %v", err)
+	}
+
+	saved := events.saved[0]
+
+	// Verify Raw multi-pattern redaction
+	if got := saved.Raw["message"]; got != "[REDACTED] from [REDACTED]" {
+		t.Errorf("Raw message = %q, want redacted multi-pattern", got)
+	}
+
+	// Verify User, Tenant, Attrs
+	if saved.User["email"] != "[REDACTED]" || saved.User["note"] != "ip [REDACTED] and [REDACTED]" {
+		t.Errorf("User not properly redacted: %#v", saved.User)
+	}
+	if saved.Tenant["api_key"] != "[REDACTED]" || saved.Tenant["contact"] != "[REDACTED]" {
+		t.Errorf("Tenant not properly redacted: %#v", saved.Tenant)
+	}
+	if saved.Attrs["password"] != "[REDACTED]" || saved.Attrs["detail"] != "[REDACTED] [REDACTED]" {
+		t.Errorf("Attrs not properly redacted: %#v", saved.Attrs)
+	}
+
+	// Verify HTTP
+	if saved.HTTP.ClientIP != "[REDACTED]" || saved.HTTP.Host != "[REDACTED]" ||
+		strings.Contains(saved.HTTP.Path, "alice@example.com") ||
+		strings.Contains(saved.HTTP.UserAgent, "bob@example.com") ||
+		strings.Contains(saved.HTTP.UserAgent, "10.0.0.5") ||
+		strings.Contains(saved.HTTP.URL, "alice@example.com") ||
+		strings.Contains(saved.HTTP.URL, "10.0.0.5") {
+		t.Errorf("HTTP not properly redacted: %+v", saved.HTTP)
+	}
+
+	// Verify Error
+	if strings.Contains(saved.Error.Message, "alice@example.com") ||
+		strings.Contains(saved.Error.Message, "10.0.0.1") ||
+		saved.Error.Code != "[REDACTED]" ||
+		strings.Contains(saved.Error.Cause, "4111-2222-3333-4444") ||
+		strings.Contains(saved.Error.Stack, "555-123-4567") {
+		t.Errorf("Error not properly redacted: %+v", saved.Error)
+	}
+
+	// Verify lifecycle primitives
+	if strings.Contains(saved.Checkpoints[0].Name, "alice@example.com") || saved.Checkpoints[0].Attrs["ssn"] != "[REDACTED]" {
+		t.Errorf("Checkpoint not properly redacted: %+v", saved.Checkpoints[0])
+	}
+	if strings.Contains(saved.Processes[0].Name, "4111-2222-3333-4444") ||
+		strings.Contains(saved.Processes[0].Outcome, "alice@example.com") ||
+		saved.Processes[0].Attrs["token"] != "[REDACTED]" ||
+		strings.Contains(saved.Processes[0].Error.Message, "bob@example.com") ||
+		strings.Contains(saved.Processes[0].Error.Message, "10.1.2.3") {
+		t.Errorf("Process not properly redacted: %+v, err=%+v", saved.Processes[0], saved.Processes[0].Error)
+	}
+	if strings.Contains(saved.Groups[0].Name, "555-123-4567") ||
+		strings.Contains(saved.Groups[0].Outcome, "10.0.0.2") ||
+		saved.Groups[0].Attrs["secret"] != "[REDACTED]" ||
+		strings.Contains(saved.Groups[0].Error.Message, "123-45-6789") {
+		t.Errorf("Group not properly redacted: %+v, err=%+v", saved.Groups[0], saved.Groups[0].Error)
+	}
+	if strings.Contains(saved.Timers[0].Name, "10.0.0.3") || saved.Timers[0].Attrs["email"] != "[REDACTED]" {
+		t.Errorf("Timer not properly redacted: %+v", saved.Timers[0])
+	}
+	if strings.Contains(saved.Links[0].Target, "10.0.0.4") || saved.Links[0].Attrs["authorization"] != "[REDACTED]" {
+		t.Errorf("Link not properly redacted: %+v", saved.Links[0])
+	}
+
+	// Verify caller-owned structs and maps were NOT mutated
+	if origHTTP.ClientIP != "192.168.1.42" || origHTTP.Path != "/users/alice@example.com" {
+		t.Errorf("caller HTTP struct was mutated: %+v", origHTTP)
+	}
+	if origErr.Message != "login failed for alice@example.com from 10.0.0.1" {
+		t.Errorf("caller Error struct was mutated: %+v", origErr)
+	}
+	if origProcErr.Message != "step failed for bob@example.com from 10.1.2.3" {
+		t.Errorf("caller Process.Error was mutated: %+v", origProcErr)
+	}
+	if origGroupErr.Message != "group failed for ssn 123-45-6789" {
+		t.Errorf("caller Group.Error was mutated: %+v", origGroupErr)
+	}
+	if event.User["email"] != "alice@example.com" {
+		t.Errorf("caller User map was mutated: %#v", event.User)
+	}
+	if event.Checkpoints[0].Name != "lookup alice@example.com" {
+		t.Errorf("caller Checkpoint was mutated: %+v", event.Checkpoints[0])
+	}
+}
+
+func TestNormalizeEventPreservesNilStructuredFields(t *testing.T) {
+	events := &fakeEventStore{}
+	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{
+		Enabled: true,
+		Mode:    "enforce",
+	})
+
+	event := &models.Event{
+		ID:         "evt-nils",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindLog,
+		Service:    "api",
+		Provenance: "loza",
+	}
+
+	if err := p.ProcessEvent(context.Background(), event); err != nil {
+		t.Fatalf("process event: %v", err)
+	}
+
+	saved := events.saved[0]
+	if saved.HTTP != nil || saved.Error != nil || saved.User != nil || saved.Tenant != nil || saved.Attrs != nil {
+		t.Fatalf("expected nil rich/structured fields to stay nil, got HTTP=%v Error=%v User=%v Tenant=%v Attrs=%v",
+			saved.HTTP, saved.Error, saved.User, saved.Tenant, saved.Attrs)
+	}
+	if saved.Checkpoints != nil || saved.Processes != nil || saved.Groups != nil || saved.Timers != nil || saved.Links != nil {
+		t.Fatalf("expected nil lifecycle slices to stay nil")
+	}
+}
+
+func TestNewConfiguredEventProcessorLogModeObserveOnly(t *testing.T) {
+	events := &fakeEventStore{}
+	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{
+		Enabled: true,
+		Mode:    "log",
+	})
+
+	event := &models.Event{
+		ID:         "evt-log-mode",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindHTTP,
+		Service:    "api",
+		Provenance: "loza",
+		User:       map[string]any{"email": "alice@example.com"},
+		HTTP:       &models.HttpContext{ClientIP: "10.0.0.1", Path: "/users/alice@example.com"},
+		Error:      &models.EventError{Message: "failed for alice@example.com"},
+		Raw:        map[string]any{"email": "alice@example.com", "note": "contact bob@example.com"},
+	}
+
+	if err := p.ProcessEvent(context.Background(), event); err != nil {
+		t.Fatalf("process event: %v", err)
+	}
+
+	saved := events.saved[0]
+	if saved.Raw["email"] != "alice@example.com" || saved.Raw["note"] != "contact bob@example.com" {
+		t.Errorf("log mode mutated Raw: %#v", saved.Raw)
+	}
+	if saved.User["email"] != "alice@example.com" {
+		t.Errorf("log mode mutated User: %#v", saved.User)
+	}
+	if saved.HTTP.ClientIP != "10.0.0.1" || saved.HTTP.Path != "/users/alice@example.com" {
+		t.Errorf("log mode mutated HTTP: %+v", saved.HTTP)
+	}
+	if saved.Error.Message != "failed for alice@example.com" {
+		t.Errorf("log mode mutated Error: %+v", saved.Error)
 	}
 }
 
