@@ -673,8 +673,8 @@ func attrsToMap(attrs []Attr, expandDot bool) map[string]any {
 			out[a.Key] = mergeAnyMap(existing, children)
 			continue
 		}
-		if expandDot && strings.Contains(a.Key, ".") {
-			setPath(out, strings.Split(a.Key, "."), value)
+		if expandDot && strings.IndexByte(a.Key, '.') >= 0 {
+			setPath(out, a.Key, value)
 			continue
 		}
 		out[a.Key] = value
@@ -695,20 +695,26 @@ func attrToAny(a Attr) any {
 	return a.Value
 }
 
-func setPath(root map[string]any, parts []string, value any) {
-	if len(parts) == 0 {
+func setPath(root map[string]any, path string, value any) {
+	if path == "" {
 		return
 	}
 	cur := root
-	for _, p := range parts[:len(parts)-1] {
-		next, ok := cur[p].(map[string]any)
+	for {
+		idx := strings.IndexByte(path, '.')
+		if idx < 0 {
+			cur[path] = value
+			return
+		}
+		part := path[:idx]
+		next, ok := cur[part].(map[string]any)
 		if !ok {
 			next = map[string]any{}
-			cur[p] = next
+			cur[part] = next
 		}
 		cur = next
+		path = path[idx+1:]
 	}
-	cur[parts[len(parts)-1]] = value
 }
 
 func lookupPath(root map[string]any, path string) (any, bool) {

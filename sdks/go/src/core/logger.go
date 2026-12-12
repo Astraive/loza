@@ -609,15 +609,27 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 	ev.ensureTraceContext()
 
 	deliverEv := ev
-	if cfg.Redactor != nil || cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII) {
-		deliverEv = ev.Clone()
-		if deliverEv != nil {
-			deliverEv.logger = nil
-			if cfg.Redactor != nil {
-				deliverEv.Attrs = applyRedactor(deliverEv.Attrs, cfg.Redactor)
-			}
-			if cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII) {
-				deliverEv.Attrs = applySecurity(deliverEv.Attrs, cfg.Security)
+	needRedact := cfg.Redactor != nil
+	needSecurity := cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII)
+	if needRedact || needSecurity {
+		ev.MuLock()
+		srcAttrs := ev.Attrs
+		ev.MuUnlock()
+
+		sanitizedAttrs := srcAttrs
+		mutated := false
+		if needRedact {
+			sanitizedAttrs, mutated = applyRedactorCOW(sanitizedAttrs, cfg.Redactor)
+		}
+		if needSecurity {
+			var secMutated bool
+			sanitizedAttrs, secMutated = applySecurityCOW(sanitizedAttrs, cfg.Security, mutated)
+			mutated = mutated || secMutated
+		}
+		if mutated {
+			deliverEv = ev.cloneWithAttrs(sanitizedAttrs)
+			if deliverEv != nil {
+				deliverEv.logger = nil
 			}
 		}
 	}
