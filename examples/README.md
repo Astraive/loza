@@ -21,7 +21,13 @@ Then run the example for your SDK:
 
 ```bash
 cd examples/quickstart/go && go run main.go
-cd examples/quickstart/py && python main.py
+pip install -e sdks/py && (cd examples/quickstart/py && python main.py)
 cd examples/quickstart/rs && cargo run
 cd examples/quickstart/js && bun src/main.ts
+```
+
+Or run the Python quickstart without installing into the environment:
+
+```bash
+cd examples/quickstart/py && PYTHONPATH=../../../sdks/py/src python main.py
 ```

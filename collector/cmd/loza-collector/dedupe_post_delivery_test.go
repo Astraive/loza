@@ -60,7 +60,6 @@ func newSpoolTestState(t *testing.T, mode string, hybridSink collectorevent.Sink
 		ingestSink:      &fakeSink{},
 		hybridQueueSink: hybridSink,
 		rateLimiter:     rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt:    make(map[string]time.Time),
 		spoolFile:       spoolFile,
 		deliveryQueue:   make(chan spoolDelivery, 16),
 	}
@@ -213,10 +212,9 @@ func TestHandleIngestBatchWriteFailureDoesNotMarkDuplicate(t *testing.T) {
 		cfg.dedupeKey = "event_id"
 		cfg.dedupeWindow = time.Minute
 		state := &collectorState{
-			cfg:          cfg,
-			ingestSink:   sink,
-			rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-			dedupeSeenAt: make(map[string]time.Time),
+			cfg:         cfg,
+			ingestSink:  sink,
+			rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 		}
 		state.ready.Store(true)
 		state.sinkHealthy.Store(true)
@@ -246,10 +244,9 @@ func TestCollectorDedupeDoesNotCollideAcrossTenants(t *testing.T) {
 		cfg.dedupeKey = "event_id"
 		cfg.dedupeWindow = time.Minute
 		state := &collectorState{
-			cfg:          cfg,
-			ingestSink:   sink,
-			rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-			dedupeSeenAt: make(map[string]time.Time),
+			cfg:         cfg,
+			ingestSink:  sink,
+			rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 		}
 		state.ready.Store(true)
 		state.sinkHealthy.Store(true)

@@ -14,15 +14,14 @@ import (
 )
 
 func DevCommand(ctx context.Context, cfg config.Config, _ []string) error {
-	collectorBin := filepath.Join(cfg.CollectorRepoPath, "cmd", "loza-collector", "main.go")
-	if _, err := os.Stat(collectorBin); err != nil {
+	collectorMain := filepath.Join(cfg.CollectorRepoPath, "cmd", "loza-collector", "main.go")
+	if _, err := os.Stat(collectorMain); err != nil {
 		return fmt.Errorf("collector not found at %s", cfg.CollectorRepoPath)
 	}
 
-	collectorCmd := exec.CommandContext(ctx, "go", "run", collectorBin, "-c", configPath(cfg, "loza.local.yaml"))
+	collectorCmd := collectorDevCmd(ctx, cfg)
 	collectorCmd.Stdout = os.Stdout
 	collectorCmd.Stderr = os.Stderr
-	collectorCmd.Dir = cfg.CollectorRepoPath
 
 	if strings.TrimSpace(cfg.CortexRepoPath) == "" {
 		fmt.Println("Starting collector...")
@@ -64,11 +63,22 @@ func DevCommand(ctx context.Context, cfg config.Config, _ []string) error {
 	}
 
 	fmt.Println("Starting cortex...")
-	cortexCmd := exec.CommandContext(ctx, "go", "run", cortexMain, "--config", filepath.Join(cfg.CortexRepoPath, "configs", "loza-cortex.defaults.yaml"))
+	cortexCmd := cortexDevCmd(ctx, cfg)
 	cortexCmd.Stdout = os.Stdout
 	cortexCmd.Stderr = os.Stderr
-	cortexCmd.Dir = cfg.CortexRepoPath
 	return superviseDev(collectorCmd, cortexCmd)
+}
+
+func collectorDevCmd(ctx context.Context, cfg config.Config) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/loza-collector", "run", "-c", filepath.Join("configs", "loza.local.yaml"))
+	cmd.Dir = cfg.CollectorRepoPath
+	return cmd
+}
+
+func cortexDevCmd(ctx context.Context, cfg config.Config) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/server", "--config", filepath.Join("configs", "loza-cortex.defaults.yaml"))
+	cmd.Dir = cfg.CortexRepoPath
+	return cmd
 }
 
 // stopCollector terminates and reaps an already-started collector exactly
@@ -103,8 +113,4 @@ func collectorHealthURL(cfg config.Config) string {
 		base = "http://localhost:9308"
 	}
 	return strings.TrimRight(base, "/") + "/health"
-}
-
-func configPath(cfg config.Config, name string) string {
-	return filepath.Join(cfg.CollectorRepoPath, "configs", name)
 }

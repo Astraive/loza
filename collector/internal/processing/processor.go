@@ -144,21 +144,21 @@ type appendWriter interface {
 }
 
 type Processor struct {
-	cfg            Config
-	primarySink    collectorevent.Sink
-	secondarySinks []NamedSink
-	fallbackSink   *NamedSink
-	rng            *rand.Rand
-	dlqFile        appendWriter
-	dlqErr         error
-	rngMu          sync.Mutex
-	dlqMu          sync.Mutex
-	quarantineFile appendWriter
-	quarantineMu   sync.Mutex
-	dedupeMu       sync.Mutex
-	dedupeSeenAt   map[string]time.Time
-	redisClient    *redis.Client
-	dedupePrefix   string
+	cfg             Config
+	primarySink     collectorevent.Sink
+	secondarySinks  []NamedSink
+	fallbackSink    *NamedSink
+	rng             *rand.Rand
+	dlqFile         appendWriter
+	dlqErr          error
+	rngMu           sync.Mutex
+	dlqMu           sync.Mutex
+	quarantineFile  appendWriter
+	quarantineMu    sync.Mutex
+	dedupeCacheOnce sync.Once
+	dedupeCache     *DedupeCache
+	redisClient     *redis.Client
+	dedupePrefix    string
 }
 
 // appendAll writes the whole buffer to an O_APPEND file, retrying failures.
@@ -214,7 +214,7 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		secondarySinks: append([]NamedSink(nil), secondary...),
 		fallbackSink:   fallback,
 		rng:            rng,
-		dedupeSeenAt:   make(map[string]time.Time),
+		dedupeCache:    NewDedupeCache(maxDedupeEntries),
 		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
 	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
@@ -767,6 +767,15 @@ func (p *Processor) redisDedupeKey(value string) string {
 	return value
 }
 
+func (p *Processor) memoryDedupeCache() *DedupeCache {
+	p.dedupeCacheOnce.Do(func() {
+		if p.dedupeCache == nil {
+			p.dedupeCache = NewDedupeCache(maxDedupeEntries)
+		}
+	})
+	return p.dedupeCache
+}
+
 func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
@@ -781,18 +790,7 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 		}
 		return exists > 0, nil
 	}
-	p.dedupeMu.Lock()
-	defer p.dedupeMu.Unlock()
-	now := time.Now()
-	for k, ts := range p.dedupeSeenAt {
-		if now.Sub(ts) > p.cfg.DedupeWindow {
-			delete(p.dedupeSeenAt, k)
-		}
-	}
-	if ts, ok := p.dedupeSeenAt[value]; ok && now.Sub(ts) <= p.cfg.DedupeWindow {
-		return true, nil
-	}
-	return false, nil
+	return p.memoryDedupeCache().Seen(value, p.cfg.DedupeWindow), nil
 }
 
 func (p *Processor) recordDuplicate(ctx context.Context, value string) error {
@@ -805,26 +803,7 @@ func (p *Processor) recordDuplicate(ctx context.Context, value string) error {
 		defer cancel()
 		return p.redisClient.Set(dedupeCtx, key, "1", p.cfg.DedupeWindow).Err()
 	}
-	p.dedupeMu.Lock()
-	defer p.dedupeMu.Unlock()
-	now := time.Now()
-	for k, ts := range p.dedupeSeenAt {
-		if now.Sub(ts) > p.cfg.DedupeWindow {
-			delete(p.dedupeSeenAt, k)
-		}
-	}
-	// Evict oldest half if the map exceeds the cap.
-	if len(p.dedupeSeenAt) >= maxDedupeEntries {
-		count := 0
-		for k := range p.dedupeSeenAt {
-			delete(p.dedupeSeenAt, k)
-			count++
-			if count >= maxDedupeEntries/2 {
-				break
-			}
-		}
-	}
-	p.dedupeSeenAt[value] = now
+	p.memoryDedupeCache().Add(value, p.cfg.DedupeWindow)
 	return nil
 }
 
