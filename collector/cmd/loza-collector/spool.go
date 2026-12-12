@@ -13,7 +13,11 @@ import (
 	"time"
 )
 
-const maxSpoolReplayRecordBytes = 16 * 1024 * 1024
+const (
+	maxSpoolReplayRecordBytes       = 16 * 1024 * 1024
+	defaultSpoolCheckpointBatchSize = 256
+	defaultSpoolCheckpointInterval  = 250 * time.Millisecond
+)
 
 var (
 	errSpoolCapacity         = errors.New("spool capacity exceeded")
@@ -32,11 +36,52 @@ func (d spoolDelivery) storedBytes() int64 {
 	return d.endOffset - d.startOffset
 }
 
+type spoolCommitRequest struct {
+	raws            [][]byte
+	stored          [][]byte
+	preErrs         []error
+	withEnqueueTurn bool
+
+	items    []spoolDelivery
+	itemErrs []error
+	err      error
+	myTurn   chan struct{}
+	nextTurn chan struct{}
+	hasTurn  bool
+
+	done chan struct{}
+}
+
+type spoolDeliveryMark struct {
+	advanced  bool
+	truncated bool
+}
+
+func (s *collectorState) enqueueContext() context.Context {
+	if s.enqueueCtx != nil {
+		return s.enqueueCtx
+	}
+	return context.Background()
+}
+
+func (s *collectorState) deliveryContext() context.Context {
+	if s.deliveryCtx != nil {
+		return s.deliveryCtx
+	}
+	return context.Background()
+}
+
 func (s *collectorState) initReliability() error {
 	if s.config().reliabilityMode != "spool" && s.config().reliabilityMode != "hybrid" {
 		return nil
 	}
-	s.reliabilityCtx, s.reliabilityCancel = context.WithCancel(context.Background())
+	s.enqueueCtx, s.enqueueCancel = context.WithCancel(context.Background())
+	s.deliveryCtx, s.deliveryCancel = context.WithCancel(context.Background())
+	closedTurn := make(chan struct{})
+	close(closedTurn)
+	s.enqueueTail = closedTurn
+	s.enqueueClosed = false
+
 	if err := os.MkdirAll(s.config().spoolDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir spool dir: %w", err)
 	}
@@ -55,6 +100,7 @@ func (s *collectorState) initReliability() error {
 	if err := s.loadSpoolPosition(); err != nil {
 		logJSON("warn", "spool_position_load_failed", map[string]any{"error": err.Error()})
 		s.spoolProcessedPos = 0
+		s.spoolPosPersisted.Store(0)
 	}
 
 	if st, err := f.Stat(); err == nil {
@@ -86,6 +132,7 @@ func (s *collectorState) loadSpoolPosition() error {
 	posData, err := os.ReadFile(s.spoolPosFile)
 	if err != nil {
 		if os.IsNotExist(err) {
+			s.spoolPosPersisted.Store(0)
 			return nil
 		}
 		return err
@@ -98,19 +145,34 @@ func (s *collectorState) loadSpoolPosition() error {
 		return err
 	}
 	s.spoolProcessedPos = pos.ProcessedPos
+	s.spoolPosPersisted.Store(pos.ProcessedPos)
 	s.metrics.spoolReplayCount.Store(pos.EventCount)
 	return nil
 }
 
 func (s *collectorState) saveSpoolPosition() error {
+	s.spoolMu.Lock()
+	pos := s.spoolProcessedPos
+	s.spoolMu.Unlock()
+	if err := s.saveSpoolPositionValue(pos); err != nil {
+		return err
+	}
+	s.spoolPosPersisted.Store(pos)
+	return nil
+}
+
+func (s *collectorState) saveSpoolPositionValue(processedPos int64) error {
 	if s.spoolPosFile == "" {
 		return nil
 	}
+	s.spoolPosMu.Lock()
+	defer s.spoolPosMu.Unlock()
+
 	pos := struct {
 		ProcessedPos int64 `json:"processed_pos"`
 		EventCount   int64 `json:"event_count"`
 	}{
-		ProcessedPos: s.spoolProcessedPos,
+		ProcessedPos: processedPos,
 		EventCount:   s.metrics.spoolReplayCount.Load(),
 	}
 	data, err := json.Marshal(pos)
@@ -136,26 +198,51 @@ func (s *collectorState) saveSpoolPosition() error {
 	return os.Rename(tmpPath, s.spoolPosFile)
 }
 
+func (s *collectorState) flushSpoolPosition() error {
+	s.spoolMu.Lock()
+	pos := s.spoolProcessedPos
+	s.spoolMu.Unlock()
+	if err := s.saveSpoolPositionValue(pos); err != nil {
+		logJSON("error", "spool_position_save_failed", map[string]any{"error": err.Error()})
+		return err
+	}
+	s.spoolPosPersisted.Store(pos)
+	return nil
+}
+
 func (s *collectorState) closeReliability() {
 	s.closeOnce.Do(func() {
+		// Unblock any ingest goroutines waiting on enqueue turns, queue bytes,
+		// or deliveryQueue capacity before closing deliveryQueue.
+		if s.enqueueCancel != nil {
+			s.enqueueCancel()
+		}
 		if s.deliveryQueue != nil {
-			s.spoolMu.Lock()
+			s.enqueueMu.Lock()
+			s.enqueueClosed = true
 			close(s.deliveryQueue)
-			s.spoolMu.Unlock()
+			s.enqueueMu.Unlock()
+
+			// Wait for deliveryWorker to drain already-enqueued items (with
+			// deliveryCtx still active) and flush the final .pos checkpoint.
 			s.deliveryWG.Wait()
+
+			s.enqueueMu.Lock()
 			s.deliveryQueue = nil
 			s.deliverySpace = nil
+			s.enqueueMu.Unlock()
 		}
-		if s.reliabilityCancel != nil {
-			s.reliabilityCancel()
-			s.reliabilityCancel = nil
+		if s.deliveryCancel != nil {
+			s.deliveryCancel()
 		}
+		s.spoolMu.Lock()
 		if s.spoolFile != nil {
 			if err := s.spoolFile.Close(); err != nil {
 				logJSON("error", "spool_close_failed", map[string]any{"error": err.Error()})
 			}
 			s.spoolFile = nil
 		}
+		s.spoolMu.Unlock()
 		// Hold the write lock for the whole teardown so it is mutually
 		// exclusive with the RLock-held Process/WriteDLQ call sites. Closing
 		// the processor while a request holds a reference to it would either
@@ -173,87 +260,322 @@ func (s *collectorState) closeReliability() {
 }
 
 func (s *collectorState) appendSpool(raw []byte) (spoolDelivery, error) {
-	s.spoolMu.Lock()
-	defer s.spoolMu.Unlock()
-	return s.appendSpoolLocked(raw)
+	req := s.commitSpoolBatch([][]byte{raw}, false)
+	if req.err != nil {
+		return spoolDelivery{}, req.err
+	}
+	if len(req.itemErrs) > 0 && req.itemErrs[0] != nil {
+		return spoolDelivery{}, req.itemErrs[0]
+	}
+	if len(req.items) == 0 {
+		return spoolDelivery{}, errors.New("spool append produced no record")
+	}
+	return req.items[0], nil
 }
 
 func (s *collectorState) appendAndEnqueueSpool(raw []byte) error {
-	if err := s.validateDeliveryPayload(raw); err != nil {
-		return err
+	errs := s.appendAndEnqueueSpoolBatch([][]byte{raw})
+	if len(errs) == 0 {
+		return nil
 	}
+	return errs[0]
+}
+
+func (s *collectorState) appendAndEnqueueSpoolBatch(raws [][]byte) []error {
+	if len(raws) == 0 {
+		return nil
+	}
+	errs := make([]error, len(raws))
+	validIndices := make([]int, 0, len(raws))
+	validRaws := make([][]byte, 0, len(raws))
+
+	for i, raw := range raws {
+		if err := s.validateDeliveryPayload(raw); err != nil {
+			errs[i] = err
+			continue
+		}
+		validIndices = append(validIndices, i)
+		validRaws = append(validRaws, raw)
+	}
+	if len(validRaws) == 0 {
+		return errs
+	}
+
+	ctx := s.enqueueContext()
+	if err := ctx.Err(); err != nil {
+		enqueueErr := fmt.Errorf("enqueue durable spool record: %w", err)
+		for _, idx := range validIndices {
+			errs[idx] = enqueueErr
+		}
+		return errs
+	}
+
+	req := s.commitSpoolBatch(validRaws, true)
+	if req.err != nil {
+		for _, idx := range validIndices {
+			errs[idx] = req.err
+		}
+		return errs
+	}
+	for j, idx := range validIndices {
+		if j < len(req.itemErrs) && req.itemErrs[j] != nil {
+			errs[idx] = req.itemErrs[j]
+		}
+	}
+	if !req.hasTurn {
+		return errs
+	}
+
+	defer close(req.nextTurn)
+
+	select {
+	case <-req.myTurn:
+	case <-ctx.Done():
+		enqueueErr := fmt.Errorf("enqueue durable spool record: %w", ctx.Err())
+		for j, idx := range validIndices {
+			if errs[idx] == nil && req.items[j].endOffset > req.items[j].startOffset {
+				errs[idx] = enqueueErr
+			}
+		}
+		return errs
+	}
+
+	if err := ctx.Err(); err != nil {
+		enqueueErr := fmt.Errorf("enqueue durable spool record: %w", err)
+		for j, idx := range validIndices {
+			if errs[idx] == nil && req.items[j].endOffset > req.items[j].startOffset {
+				errs[idx] = enqueueErr
+			}
+		}
+		return errs
+	}
+
+	s.enqueueMu.Lock()
+	defer s.enqueueMu.Unlock()
+
+	for j, idx := range validIndices {
+		if errs[idx] != nil {
+			continue
+		}
+		item := req.items[j]
+		if item.endOffset <= item.startOffset {
+			continue
+		}
+		if err := s.enqueueDeliveryLocked(item); err != nil {
+			enqueueErr := fmt.Errorf("enqueue durable spool record: %w", err)
+			for k := j; k < len(validIndices); k++ {
+				kIdx := validIndices[k]
+				if errs[kIdx] == nil && req.items[k].endOffset > req.items[k].startOffset {
+					errs[kIdx] = enqueueErr
+				}
+			}
+			break
+		}
+	}
+	return errs
+}
+
+func (s *collectorState) commitSpoolBatch(raws [][]byte, withEnqueueTurn bool) *spoolCommitRequest {
+	cfg := s.config()
+	encEnabled := encryptionEnabled(cfg.storageEncryptionKey)
+	stored := make([][]byte, len(raws))
+	preErrs := make([]error, len(raws))
+	for i, raw := range raws {
+		record := append([]byte(nil), raw...)
+		if encEnabled {
+			var err error
+			record, err = encryptBlob(record, cfg.storageEncryptionKey)
+			if err != nil {
+				preErrs[i] = err
+				continue
+			}
+		}
+		stored[i] = append(record, '\n')
+	}
+
+	req := &spoolCommitRequest{
+		raws:            raws,
+		stored:          stored,
+		preErrs:         preErrs,
+		withEnqueueTurn: withEnqueueTurn,
+		done:            make(chan struct{}),
+	}
+
+	s.spoolCommitMu.Lock()
+	s.spoolCommitQueue = append(s.spoolCommitQueue, req)
+	if s.spoolCommitActive {
+		s.spoolCommitMu.Unlock()
+		<-req.done
+		return req
+	}
+	s.spoolCommitActive = true
+	s.spoolCommitMu.Unlock()
+
+	s.runSpoolGroupCommitLeader()
+	<-req.done
+	return req
+}
+
+func (s *collectorState) runSpoolGroupCommitLeader() {
+	for {
+		s.spoolCommitMu.Lock()
+		if len(s.spoolCommitQueue) == 0 {
+			s.spoolCommitActive = false
+			s.spoolCommitMu.Unlock()
+			return
+		}
+		wave := s.spoolCommitQueue
+		s.spoolCommitQueue = nil
+		s.spoolCommitMu.Unlock()
+
+		s.commitSpoolWave(wave)
+	}
+}
+
+func (s *collectorState) commitSpoolWave(wave []*spoolCommitRequest) {
+	defer func() {
+		for _, req := range wave {
+			close(req.done)
+		}
+	}()
 
 	s.spoolMu.Lock()
 	defer s.spoolMu.Unlock()
 
-	item, err := s.appendSpoolLocked(raw)
-	if err != nil {
-		return err
-	}
-	if err := s.enqueueDelivery(item); err != nil {
-		return fmt.Errorf("enqueue durable spool record: %w", err)
-	}
-	return nil
-}
-
-func (s *collectorState) appendSpoolLocked(raw []byte) (spoolDelivery, error) {
 	if s.spoolFile == nil {
-		return spoolDelivery{}, errors.New("spool file is not initialized")
-	}
-
-	record := append([]byte(nil), raw...)
-	if encryptionEnabled(s.config().storageEncryptionKey) {
-		var err error
-		record, err = encryptBlob(record, s.config().storageEncryptionKey)
-		if err != nil {
-			return spoolDelivery{}, err
+		err := errors.New("spool file is not initialized")
+		for _, req := range wave {
+			req.err = err
 		}
+		return
 	}
-	stored := append(record, '\n')
 
 	startOffset, err := s.spoolFile.Seek(0, io.SeekEnd)
 	if err != nil {
-		return spoolDelivery{}, err
+		for _, req := range wave {
+			req.err = err
+		}
+		return
 	}
+
+	cfg := s.config()
 	unprocessedBytes := startOffset - s.spoolProcessedPos
 	if unprocessedBytes < 0 {
 		unprocessedBytes = startOffset
 	}
-	projectedBytes := unprocessedBytes + int64(len(stored))
-	if s.config().maxSpoolBytes > 0 && projectedBytes > s.config().maxSpoolBytes {
-		return spoolDelivery{}, fmt.Errorf(
-			"%w: current=%d record=%d max=%d",
-			errSpoolCapacity,
-			unprocessedBytes,
-			len(stored),
-			s.config().maxSpoolBytes,
-		)
-	}
 
-	n, err := s.spoolFile.Write(stored)
-	if err != nil {
-		_ = s.spoolFile.Truncate(startOffset)
-		return spoolDelivery{}, err
-	}
-	if n != len(stored) {
-		_ = s.spoolFile.Truncate(startOffset)
-		return spoolDelivery{}, io.ErrShortWrite
-	}
-	if s.config().spoolFsync {
-		if err := s.spoolFile.Sync(); err != nil {
-			_ = s.spoolFile.Truncate(startOffset)
-			_, _ = s.spoolFile.Seek(0, io.SeekEnd)
-			return spoolDelivery{}, err
+	totalToWrite := int64(0)
+	for _, req := range wave {
+		req.items = make([]spoolDelivery, len(req.raws))
+		req.itemErrs = make([]error, len(req.raws))
+		for i, rec := range req.stored {
+			if req.preErrs[i] != nil {
+				req.itemErrs[i] = req.preErrs[i]
+				continue
+			}
+			if len(rec) == 0 {
+				continue
+			}
+			projected := unprocessedBytes + totalToWrite + int64(len(rec))
+			if cfg.maxSpoolBytes > 0 && projected > cfg.maxSpoolBytes {
+				req.itemErrs[i] = fmt.Errorf(
+					"%w: current=%d record=%d max=%d",
+					errSpoolCapacity,
+					unprocessedBytes+totalToWrite,
+					len(rec),
+					cfg.maxSpoolBytes,
+				)
+				continue
+			}
+			totalToWrite += int64(len(rec))
 		}
 	}
 
-	s.metrics.spoolBytes.Store(projectedBytes)
+	if totalToWrite == 0 {
+		return
+	}
+
+	buf := make([]byte, 0, totalToWrite)
+	cursor := startOffset
+	for _, req := range wave {
+		for i, rec := range req.stored {
+			if len(rec) == 0 || req.itemErrs[i] != nil {
+				continue
+			}
+			recStart := cursor
+			recEnd := cursor + int64(len(rec))
+			buf = append(buf, rec...)
+			req.items[i] = spoolDelivery{
+				payload:     append([]byte(nil), req.raws[i]...),
+				startOffset: recStart,
+				endOffset:   recEnd,
+			}
+			cursor = recEnd
+		}
+	}
+
+	n, err := s.spoolFile.Write(buf)
+	if err != nil {
+		_ = s.spoolFile.Truncate(startOffset)
+		_, _ = s.spoolFile.Seek(0, io.SeekEnd)
+		for _, req := range wave {
+			req.err = err
+			req.items = nil
+		}
+		return
+	}
+	if n != len(buf) {
+		_ = s.spoolFile.Truncate(startOffset)
+		_, _ = s.spoolFile.Seek(0, io.SeekEnd)
+		for _, req := range wave {
+			req.err = io.ErrShortWrite
+			req.items = nil
+		}
+		return
+	}
+
+	if cfg.spoolFsync {
+		if err := s.spoolFile.Sync(); err != nil {
+			_ = s.spoolFile.Truncate(startOffset)
+			_, _ = s.spoolFile.Seek(0, io.SeekEnd)
+			for _, req := range wave {
+				req.err = err
+				req.items = nil
+			}
+			return
+		}
+		s.spoolFsyncs.Add(1)
+	}
+
+	s.metrics.spoolBytes.Store(unprocessedBytes + totalToWrite)
 	s.spoolHealthy.Store(true)
-	return spoolDelivery{
-		payload:     append([]byte(nil), raw...),
-		startOffset: startOffset,
-		endOffset:   startOffset + int64(n),
-	}, nil
+
+	// Assign strict offset-ordered enqueue turns while holding spoolMu so
+	// concurrent callers enqueue into deliveryQueue in exact file offset order.
+	for _, req := range wave {
+		if !req.withEnqueueTurn {
+			continue
+		}
+		hasCommitted := false
+		for _, item := range req.items {
+			if item.endOffset > item.startOffset {
+				hasCommitted = true
+				break
+			}
+		}
+		if !hasCommitted {
+			continue
+		}
+		if s.enqueueTail == nil {
+			closedTurn := make(chan struct{})
+			close(closedTurn)
+			s.enqueueTail = closedTurn
+		}
+		req.myTurn = s.enqueueTail
+		req.nextTurn = make(chan struct{})
+		s.enqueueTail = req.nextTurn
+		req.hasTurn = true
+	}
 }
 
 func (s *collectorState) validateDeliveryPayload(raw []byte) error {
@@ -273,19 +595,28 @@ func (s *collectorState) validateDeliveryPayload(raw []byte) error {
 }
 
 func (s *collectorState) enqueueDelivery(item spoolDelivery) error {
+	s.enqueueMu.Lock()
+	defer s.enqueueMu.Unlock()
+	return s.enqueueDeliveryLocked(item)
+}
+
+func (s *collectorState) enqueueDeliveryLocked(item spoolDelivery) error {
 	item.payload = append([]byte(nil), item.payload...)
 	if err := s.validateDeliveryPayloadForQueue(item); err != nil {
 		return err
+	}
+	ctx := s.enqueueContext()
+	if s.enqueueClosed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
 	}
 	if s.deliveryQueue == nil {
 		return errors.New("delivery queue is not initialized")
 	}
 
 	size := int64(len(item.payload))
-	ctx := s.reliabilityCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	for {
 		current := s.metrics.queueBytes.Load()
 		withinLimit := s.config().maxQueueBytes <= 0 ||
@@ -332,19 +663,74 @@ func (s *collectorState) releaseDeliveryBytes(size int64) {
 	}
 }
 
+func (s *collectorState) checkpointBatchSize() int {
+	if s.spoolCheckpointBatchSize > 0 {
+		return s.spoolCheckpointBatchSize
+	}
+	return defaultSpoolCheckpointBatchSize
+}
+
+func (s *collectorState) checkpointInterval() time.Duration {
+	if s.spoolCheckpointInterval > 0 {
+		return s.spoolCheckpointInterval
+	}
+	return defaultSpoolCheckpointInterval
+}
+
 func (s *collectorState) deliveryWorker() {
 	defer s.deliveryWG.Done()
-	for item := range s.deliveryQueue {
-		s.releaseDeliveryBytes(int64(len(item.payload)))
-		if item.skip {
-			s.markSpoolDelivered(item)
-			continue
+
+	batchSize := s.checkpointBatchSize()
+	ticker := time.NewTicker(s.checkpointInterval())
+	defer ticker.Stop()
+
+	pendingCheckpoints := 0
+	dirtyPos := false
+
+	for {
+		select {
+		case item, ok := <-s.deliveryQueue:
+			if !ok {
+				s.spoolMu.Lock()
+				currentPos := s.spoolProcessedPos
+				s.spoolMu.Unlock()
+				if dirtyPos || s.spoolPosPersisted.Load() != currentPos {
+					_ = s.flushSpoolPosition()
+				}
+				return
+			}
+			s.releaseDeliveryBytes(int64(len(item.payload)))
+			var outcome spoolDeliveryMark
+			if item.skip {
+				outcome = s.markSpoolDelivered(item)
+			} else {
+				outcome = s.processSpoolEvent(item)
+			}
+			if outcome.truncated {
+				pendingCheckpoints = 0
+				dirtyPos = false
+			} else if outcome.advanced {
+				pendingCheckpoints++
+				dirtyPos = true
+				if pendingCheckpoints >= batchSize {
+					if err := s.flushSpoolPosition(); err == nil {
+						pendingCheckpoints = 0
+						dirtyPos = false
+					}
+				}
+			}
+		case <-ticker.C:
+			if dirtyPos {
+				if err := s.flushSpoolPosition(); err == nil {
+					pendingCheckpoints = 0
+					dirtyPos = false
+				}
+			}
 		}
-		s.processSpoolEvent(item)
 	}
 }
 
-func (s *collectorState) processSpoolEvent(item spoolDelivery) {
+func (s *collectorState) processSpoolEvent(item spoolDelivery) spoolDeliveryMark {
 	raw := item.payload
 	if err := s.ensureProcessor(); err != nil {
 		s.metrics.sinkWriteErrors.Add(1)
@@ -352,13 +738,10 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 		// DLQ fallback for pipeline init failure
 		s.maybeWriteDLQ(raw, err)
-		return
+		return spoolDeliveryMark{}
 	}
 
-	ctx := s.reliabilityCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx := s.deliveryContext()
 	s.processorMu.RLock()
 	result := s.processor.Process(ctx, raw)
 	s.processorMu.RUnlock()
@@ -370,11 +753,11 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 		s.sinkHealthy.Store(false)
 		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
 		s.maybeWriteDLQ(raw, result.Err)
-		return
+		return spoolDeliveryMark{}
 	}
 
 	s.sinkHealthy.Store(true)
-	s.markSpoolDelivered(item)
+	return s.markSpoolDelivered(item)
 }
 
 func (s *collectorState) maybeWriteDLQ(raw []byte, err error) {
@@ -405,16 +788,15 @@ func (s *collectorState) maybeWriteDLQ(raw []byte, err error) {
 	s.processor.WriteDLQ(raw, err)
 }
 
-func (s *collectorState) markSpoolDelivered(item spoolDelivery) {
+func (s *collectorState) markSpoolDelivered(item spoolDelivery) spoolDeliveryMark {
 	if item.endOffset <= item.startOffset {
-		return
+		return spoolDeliveryMark{}
 	}
 
 	s.spoolMu.Lock()
-	defer s.spoolMu.Unlock()
-
 	if s.spoolFile == nil {
-		return
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{}
 	}
 	if item.startOffset != s.spoolProcessedPos {
 		logJSON("warn", "spool_checkpoint_gap", map[string]any{
@@ -422,44 +804,77 @@ func (s *collectorState) markSpoolDelivered(item spoolDelivery) {
 			"record_start":    item.startOffset,
 			"record_end":      item.endOffset,
 		})
-		return
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{}
 	}
 
-	currentSize, err := s.spoolFile.Seek(0, io.SeekEnd)
+	st, err := s.spoolFile.Stat()
 	if err != nil {
-		logJSON("error", "spool_truncate_seek_failed", map[string]any{"error": err.Error()})
-		return
+		logJSON("error", "spool_truncate_stat_failed", map[string]any{"error": err.Error()})
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{}
 	}
+	currentSize := st.Size()
 	if item.endOffset > currentSize {
 		logJSON("error", "spool_checkpoint_out_of_bounds", map[string]any{
 			"record_end":   item.endOffset,
 			"current_size": currentSize,
 		})
-		return
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{}
 	}
 
 	s.spoolProcessedPos = item.endOffset
 	if s.spoolProcessedPos < currentSize {
 		s.metrics.spoolBytes.Store(currentSize - s.spoolProcessedPos)
-		if err := s.saveSpoolPosition(); err != nil {
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{advanced: true}
+	}
+
+	// Spool is fully caught up (spoolProcessedPos == currentSize).
+	// If a non-zero checkpoint was previously persisted to disk, reset .pos to 0
+	// outside spoolMu BEFORE truncating so a crash can never leave .pos > fileSize.
+	if s.spoolPosPersisted.Load() > 0 {
+		s.spoolMu.Unlock()
+		if err := s.saveSpoolPositionValue(0); err != nil {
 			logJSON("error", "spool_position_save_failed", map[string]any{"error": err.Error()})
+			return spoolDeliveryMark{advanced: true}
 		}
-		return
+		s.spoolPosPersisted.Store(0)
+
+		s.spoolMu.Lock()
+		if s.spoolFile == nil {
+			s.spoolMu.Unlock()
+			return spoolDeliveryMark{advanced: true}
+		}
+		st, err = s.spoolFile.Stat()
+		if err != nil {
+			logJSON("error", "spool_truncate_stat_failed", map[string]any{"error": err.Error()})
+			s.spoolMu.Unlock()
+			return spoolDeliveryMark{advanced: true}
+		}
+		currentSize = st.Size()
+		if s.spoolProcessedPos < currentSize {
+			s.metrics.spoolBytes.Store(currentSize - s.spoolProcessedPos)
+			s.spoolMu.Unlock()
+			return spoolDeliveryMark{advanced: true}
+		}
 	}
 
 	if err := s.spoolFile.Truncate(0); err != nil {
 		logJSON("error", "spool_truncate_failed", map[string]any{"error": err.Error()})
-		return
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{advanced: true}
 	}
 	if _, err := s.spoolFile.Seek(0, io.SeekStart); err != nil {
 		logJSON("error", "spool_rewind_failed", map[string]any{"error": err.Error()})
-		return
+		s.spoolMu.Unlock()
+		return spoolDeliveryMark{advanced: true}
 	}
 	s.spoolProcessedPos = 0
 	s.metrics.spoolBytes.Store(0)
-	if err := s.saveSpoolPosition(); err != nil {
-		logJSON("error", "spool_position_save_failed", map[string]any{"error": err.Error()})
-	}
+	s.spoolMu.Unlock()
+	return spoolDeliveryMark{advanced: true, truncated: true}
 }
 
 func (s *collectorState) replaySpool() error {
@@ -476,12 +891,18 @@ func (s *collectorState) replaySpool() error {
 	if s.spoolProcessedPos >= currentSize {
 		if currentSize > 0 {
 			s.spoolMu.Lock()
+			truncated := false
 			if err := s.spoolFile.Truncate(0); err == nil {
 				_, _ = s.spoolFile.Seek(0, io.SeekStart)
 				s.spoolProcessedPos = 0
-				_ = s.saveSpoolPosition()
+				truncated = true
 			}
 			s.spoolMu.Unlock()
+			if truncated {
+				if err := s.saveSpoolPositionValue(0); err == nil {
+					s.spoolPosPersisted.Store(0)
+				}
+			}
 		}
 		s.metrics.spoolBytes.Store(0)
 		logJSON("info", "spool_already_processed", map[string]any{
@@ -580,7 +1001,11 @@ func (s *collectorState) replaySpool() error {
 		"total_count": totalReplayCount,
 	})
 
-	_, _ = s.spoolFile.Seek(0, io.SeekEnd)
+	s.spoolMu.Lock()
+	if s.spoolFile != nil {
+		_, _ = s.spoolFile.Seek(0, io.SeekEnd)
+	}
+	s.spoolMu.Unlock()
 	return nil
 }
 

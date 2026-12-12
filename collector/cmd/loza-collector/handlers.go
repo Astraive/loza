@@ -180,6 +180,17 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	resp := ingest.Response{RequestID: requestID}
 	acceptedForCortex := make([][]byte, 0, len(rawEvents))
+	mode := s.config().reliabilityMode
+	isSpoolMode := mode == "spool" || mode == "hybrid"
+	type pendingSpoolEvent struct {
+		index   int
+		eventID string
+		raw     []byte
+	}
+	var pendingSpool []pendingSpoolEvent
+	if isSpoolMode {
+		pendingSpool = make([]pendingSpoolEvent, 0, len(rawEvents))
+	}
 	for i, raw := range rawEvents {
 		if !validation.IsJSONObject(raw) {
 			s.metrics.eventsInvalid.Add(1)
@@ -211,7 +222,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			raw = stamped
 		}
 
-		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
+		if isSpoolMode {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
 			if s.dedupeEnabled() {
 				dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
@@ -231,23 +242,12 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
-
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
-				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
-				if isDiskFullErr(err) {
-					s.diskHealthy.Store(false)
-				}
-				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
-				continue
-			}
-			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
-				if err := s.hybridQueueSink.WriteEvent(r.Context(), raw, nil); err != nil {
-					s.metrics.eventsRejected.Add(1)
-					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
-					continue
-				}
-			}
+			pendingSpool = append(pendingSpool, pendingSpoolEvent{
+				index:   i,
+				eventID: eventID,
+				raw:     raw,
+			})
+			continue
 		} else {
 			// Direct mode - processor handles delivery with deduplication
 			if err := s.ensureProcessor(); err != nil {
@@ -311,6 +311,35 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		s.metrics.eventsAccepted.Add(1)
 		s.broadcastTail(raw)
 		acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
+	}
+	if len(pendingSpool) > 0 {
+		rawBatch := make([][]byte, len(pendingSpool))
+		for k, ev := range pendingSpool {
+			rawBatch[k] = ev.raw
+		}
+		batchErrs := s.appendAndEnqueueSpoolBatch(rawBatch)
+		for k, ev := range pendingSpool {
+			if err := batchErrs[k]; err != nil {
+				s.metrics.eventsRejected.Add(1)
+				resp.AddRejected(ev.index, ev.eventID, "spool_write_failed", err.Error(), true)
+				if isDiskFullErr(err) {
+					s.diskHealthy.Store(false)
+				}
+				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
+				continue
+			}
+			if mode == "hybrid" && s.hybridQueueSink != nil {
+				if err := s.hybridQueueSink.WriteEvent(r.Context(), ev.raw, nil); err != nil {
+					s.metrics.eventsRejected.Add(1)
+					resp.AddRejected(ev.index, ev.eventID, "hybrid_queue_failed", err.Error(), true)
+					continue
+				}
+			}
+			resp.AddAccepted(ev.index, ev.eventID)
+			s.metrics.eventsAccepted.Add(1)
+			s.broadcastTail(ev.raw)
+			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), ev.raw...))
+		}
 	}
 	s.forwardAcceptedToCortex(r.Context(), acceptedForCortex)
 
@@ -497,6 +526,13 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		defer release()
 	}
 
+	mode := s.config().reliabilityMode
+	isSpoolMode := mode == "spool" || mode == "hybrid"
+	var pendingSpool [][]byte
+	if isSpoolMode {
+		pendingSpool = make([][]byte, 0, len(rawEvents))
+	}
+
 	for _, raw := range rawEvents {
 		if len(raw) == 0 {
 			continue
@@ -533,19 +569,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			}
 		}
 
-		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
-				if isDiskFullErr(err) {
-					s.diskHealthy.Store(false)
-				}
-				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
-				continue
-			}
-			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
-				if err := s.hybridQueueSink.WriteEvent(ctx, raw, nil); err != nil {
-					return accepted, err
-				}
-			}
+		if isSpoolMode {
+			pendingSpool = append(pendingSpool, raw)
+			continue
 		} else {
 			if err := s.ensureProcessor(); err != nil {
 				s.sinkHealthy.Store(false)
@@ -586,6 +612,27 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		s.metrics.eventsAccepted.Add(1)
 		s.broadcastTail(raw)
 		acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
+	}
+	if len(pendingSpool) > 0 {
+		batchErrs := s.appendAndEnqueueSpoolBatch(pendingSpool)
+		for k, raw := range pendingSpool {
+			if err := batchErrs[k]; err != nil {
+				if isDiskFullErr(err) {
+					s.diskHealthy.Store(false)
+				}
+				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
+				continue
+			}
+			if mode == "hybrid" && s.hybridQueueSink != nil {
+				if err := s.hybridQueueSink.WriteEvent(ctx, raw, nil); err != nil {
+					return accepted, err
+				}
+			}
+			accepted++
+			s.metrics.eventsAccepted.Add(1)
+			s.broadcastTail(raw)
+			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
+		}
 	}
 	s.forwardAcceptedToCortex(ctx, acceptedForCortex)
 
