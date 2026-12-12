@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 pub const CONTRACT_JSON: &str = r#"{
   "product_version": "0.4.1",
   "spec_version": "v1",
@@ -282,6 +283,33 @@ pub const CONTRACT_JSON: &str = r#"{
     "jsonl",
     "protobuf"
   ],
+  "transport": {
+    "default_content_type": "application/json",
+    "default_encoding": "gzip",
+    "default_compression": true,
+    "default_ndjson": false,
+    "default_batch_size": 100,
+    "default_flush_interval_ms": 5000,
+    "default_max_retries": 3,
+    "default_total_attempts": 4,
+    "default_base_delay_ms": 100,
+    "default_max_delay_ms": 30000,
+    "default_timeout_ms": 5000,
+    "retryable_http_statuses": [
+      429,
+      503
+    ],
+    "retryable_network_errors": [
+      "timeout",
+      "connection_refused",
+      "connection_reset",
+      "eof",
+      "dns",
+      "temporary"
+    ],
+    "retry_after_clamp_min_ms": 0,
+    "quarantined_partial_policy": "success_when_only_quarantined"
+  },
   "limits": {
     "max_event_size_bytes": 65536,
     "max_batch_events": 1000,
@@ -396,11 +424,214 @@ pub const LOZA_SPEC_VERSION: &str = "v1";
 pub const LOZA_INGEST_API_VERSION: &str = "v1";
 pub const LOZA_EVENT_VERSION: &str = "v1";
 pub const MAX_EVENT_BYTES: usize = 65536;
+pub const MAX_BATCH_EVENTS: usize = 1000;
+pub const MAX_BATCH_BYTES: usize = 1048576;
+pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
+pub const DEFAULT_ENCODING: &str = "gzip";
+pub const DEFAULT_COMPRESSION: bool = true;
+pub const DEFAULT_NDJSON: bool = false;
+pub const DEFAULT_BATCH_SIZE: usize = 100;
+pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 5000;
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+pub const DEFAULT_TOTAL_ATTEMPTS: u32 = 4;
+pub const DEFAULT_BASE_DELAY_MS: u64 = 100;
+pub const DEFAULT_MAX_DELAY_MS: u64 = 30000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ValidationError { pub field: String, pub code: String, pub message: String, #[serde(default)] pub event_id: String, #[serde(default)] pub retryable: bool }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CollectorAck { #[serde(default)] pub event_id: String, #[serde(default)] pub status: String, #[serde(default)] pub retryable: bool, #[serde(default)] pub reason: String, #[serde(default)] pub message: String }
+pub struct CollectorAck { #[serde(default)] pub index: Option<u64>, #[serde(default)] pub event_id: String, #[serde(default)] pub status: String, #[serde(default)] pub retryable: bool, #[serde(default)] pub reason: String, #[serde(default)] pub code: String, #[serde(default)] pub message: String, #[serde(default)] pub duplicate: bool }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CollectorError { #[serde(default)] pub code: String, #[serde(default)] pub message: String, #[serde(default)] pub retryable: bool, #[serde(default)] pub field: String, #[serde(default)] pub event_id: String }
+pub struct CollectorError { #[serde(default)] pub index: Option<u64>, #[serde(default)] pub code: String, #[serde(default)] pub message: String, #[serde(default)] pub retryable: bool, #[serde(default)] pub field: String, #[serde(default)] pub event_id: String }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct CollectorResponse { #[serde(default)] pub request_id: String, #[serde(default)] pub status: String, #[serde(default)] pub accepted: u64, #[serde(default)] pub rejected: u64, #[serde(default)] pub invalid: u64, #[serde(default)] pub deduped: u64, #[serde(default)] pub reason: String, #[serde(default)] pub error: String, #[serde(default)] pub acks: Vec<CollectorAck>, #[serde(default)] pub errors: Vec<CollectorError> }
+pub struct CollectorResponse { #[serde(default)] pub request_id: String, #[serde(default)] pub status: String, #[serde(default)] pub accepted: u64, #[serde(default)] pub rejected: u64, #[serde(default)] pub invalid: u64, #[serde(default)] pub quarantined: u64, #[serde(default)] pub duplicates: u64, #[serde(default)] pub deduped: u64, #[serde(default)] pub retry_after_ms: Option<u64>, #[serde(default)] pub reason: String, #[serde(default)] pub error: String, #[serde(default)] pub acks: Vec<CollectorAck>, #[serde(default)] pub errors: Vec<CollectorError> }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CollectorClassification {
+    Success,
+    Retryable(String),
+    Permanent(String),
+}
+
+pub fn clamp_retry_delay_ms(delay_ms: u64, max_delay_ms: u64) -> u64 {
+    delay_ms.min(max_delay_ms)
+}
+
+impl CollectorResponse {
+    pub fn retryable_error(&self) -> Option<String> {
+        if let Some(item) = self.errors.iter().find(|item| item.retryable) {
+            return Some(if !item.message.is_empty() {
+                item.message.clone()
+            } else if !item.code.is_empty() {
+                item.code.clone()
+            } else {
+                "retryable_error".to_string()
+            });
+        }
+        if let Some(ack) = self.acks.iter().find(|ack| ack.retryable) {
+            return Some(if !ack.message.is_empty() {
+                ack.message.clone()
+            } else if !ack.reason.is_empty() {
+                ack.reason.clone()
+            } else if !ack.status.is_empty() {
+                ack.status.clone()
+            } else {
+                "retryable_ack".to_string()
+            });
+        }
+        None
+    }
+
+    fn matched_quarantined_errors(&self) -> Vec<bool> {
+        let mut matched = vec![false; self.errors.len()];
+        if self.quarantined == 0
+            || self.rejected > 0
+            || self.invalid > 0
+            || matches!(self.status.as_str(), "rejected" | "invalid")
+        {
+            return matched;
+        }
+        let mut event_indexes: HashMap<&str, HashSet<u64>> = HashMap::new();
+        for ack in &self.acks {
+            if !ack.event_id.is_empty() {
+                if let Some(idx) = ack.index {
+                    event_indexes.entry(ack.event_id.as_str()).or_default().insert(idx);
+                }
+            }
+        }
+        for item in &self.errors {
+            if !item.event_id.is_empty() {
+                if let Some(idx) = item.index {
+                    event_indexes.entry(item.event_id.as_str()).or_default().insert(idx);
+                }
+            }
+        }
+        let mut quarantine_keys: Vec<String> = vec![String::new(); self.acks.len()];
+        let mut quarantine_key_ids: HashMap<String, String> = HashMap::new();
+        let mut conflicting_keys: HashSet<String> = HashSet::new();
+        let mut ambiguous = false;
+        for (i, ack) in self.acks.iter().enumerate() {
+            if ack.status != "quarantined" || ack.retryable {
+                continue;
+            }
+            let key = if let Some(idx) = ack.index {
+                format!("index:{idx}")
+            } else if !ack.event_id.is_empty() {
+                match event_indexes.get(ack.event_id.as_str()).map(|s| s.len()).unwrap_or(0) {
+                    0 => format!("event:{}", ack.event_id),
+                    1 => {
+                        let idx = *event_indexes[ack.event_id.as_str()].iter().next().unwrap();
+                        format!("index:{idx}")
+                    }
+                    _ => {
+                        ambiguous = true;
+                        format!("ambiguous-event:{i}")
+                    }
+                }
+            } else {
+                format!("position:{i}")
+            };
+            quarantine_keys[i] = key.clone();
+            if let Some(prev) = quarantine_key_ids.get(&key) {
+                if !prev.is_empty() && !ack.event_id.is_empty() && prev != &ack.event_id {
+                    conflicting_keys.insert(key);
+                }
+            } else if !ack.event_id.is_empty() {
+                quarantine_key_ids.insert(key, ack.event_id.clone());
+            }
+        }
+        let distinct: HashSet<&str> = quarantine_keys.iter().filter(|k| !k.is_empty()).map(|s| s.as_str()).collect();
+        if !ambiguous && distinct.len() as u64 == self.quarantined {
+            for (i, ack) in self.acks.iter().enumerate() {
+                let key = &quarantine_keys[i];
+                if key.is_empty() || conflicting_keys.contains(key) {
+                    continue;
+                }
+                for (j, item) in self.errors.iter().enumerate() {
+                    if item.retryable {
+                        continue;
+                    }
+                    let ids_agree = item.event_id.is_empty() || ack.event_id.is_empty() || item.event_id == ack.event_id;
+                    let same_index = item.index.is_some() && ack.index.is_some() && item.index == ack.index;
+                    let same_event_id = !item.event_id.is_empty()
+                        && item.event_id == ack.event_id
+                        && event_indexes.get(item.event_id.as_str()).map(|s| s.len()).unwrap_or(0) <= 1
+                        && (item.index.is_none() || ack.index.is_none() || item.index == ack.index);
+                    if ids_agree && (same_index || same_event_id) {
+                        matched[j] = true;
+                    }
+                }
+            }
+        }
+        matched
+    }
+
+    pub fn permanent_failure(&self) -> Option<String> {
+        let matched = self.matched_quarantined_errors();
+        for (i, item) in self.errors.iter().enumerate() {
+            if item.retryable || matched[i] {
+                continue;
+            }
+            return Some(if !item.message.is_empty() {
+                item.message.clone()
+            } else if !item.code.is_empty() {
+                item.code.clone()
+            } else {
+                "permanent collector error".to_string()
+            });
+        }
+        if let Some(ack) = self
+            .acks
+            .iter()
+            .find(|ack| !ack.retryable && matches!(ack.status.as_str(), "rejected" | "invalid"))
+        {
+            return Some(if !ack.reason.is_empty() {
+                ack.reason.clone()
+            } else if !ack.message.is_empty() {
+                ack.message.clone()
+            } else {
+                ack.status.clone()
+            });
+        }
+        if matches!(self.status.as_str(), "rejected" | "invalid") || self.rejected > 0 || self.invalid > 0 {
+            return Some(self.summary_message());
+        }
+        if matches!(self.status.as_str(), "partial" | "quarantined") {
+            if self.quarantined > 0 && self.rejected == 0 && self.invalid == 0 {
+                return None;
+            }
+            return Some(self.summary_message());
+        }
+        None
+    }
+
+    pub fn summary_message(&self) -> String {
+        if !self.error.is_empty() {
+            self.error.clone()
+        } else if !self.reason.is_empty() {
+            self.reason.clone()
+        } else {
+            format!(
+                "accepted={} rejected={} invalid={}",
+                self.accepted, self.rejected, self.invalid
+            )
+        }
+    }
+}
+
+pub fn classify_collector_response(status_code: u16, response: &CollectorResponse) -> CollectorClassification {
+    if let Some(detail) = response.retryable_error() {
+        return CollectorClassification::Retryable(detail);
+    }
+    if status_code == 429 || status_code == 503 {
+        return CollectorClassification::Retryable(response.summary_message());
+    }
+    let perm = response.permanent_failure();
+    if status_code >= 300 {
+        return CollectorClassification::Permanent(perm.unwrap_or_else(|| response.summary_message()));
+    }
+    if let Some(detail) = perm {
+        return CollectorClassification::Permanent(detail);
+    }
+    CollectorClassification::Success
+}
