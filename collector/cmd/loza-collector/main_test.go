@@ -1173,7 +1173,7 @@ func TestHandleIngestSpoolModeAcceptsAndAsyncFailsToSink(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if state.metrics.sinkWriteErrors.Load() > 0 {
+		if state.metrics.sinkWriteErrors.Load() > 0 && state.metrics.spoolBytes.Load() == 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1181,8 +1181,15 @@ func TestHandleIngestSpoolModeAcceptsAndAsyncFailsToSink(t *testing.T) {
 	if state.metrics.sinkWriteErrors.Load() == 0 {
 		t.Fatalf("expected async sink errors to be recorded")
 	}
-	if state.metrics.spoolBytes.Load() == 0 {
-		t.Fatalf("expected spool bytes > 0")
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("expected spool bytes to compact to 0 after DLQ handoff, got %d", got)
+	}
+	rawDLQ, err := os.ReadFile(cfg.dlqPath)
+	if err != nil {
+		t.Fatalf("expected DLQ file after async sink failure: %v", err)
+	}
+	if !strings.Contains(string(rawDLQ), "evt-1") {
+		t.Fatalf("expected failed event in DLQ, got %s", string(rawDLQ))
 	}
 }
 

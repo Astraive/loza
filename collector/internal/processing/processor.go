@@ -676,13 +676,13 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *Processor) writeDLQ(raw []byte, err error) {
-	p.writeDLQWithWait(raw, err, time.Sleep)
+func (p *Processor) writeDLQ(raw []byte, err error) bool {
+	return p.writeDLQWithWait(raw, err, time.Sleep)
 }
 
-func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) bool {
 	if !p.cfg.DLQEnabled {
-		return
+		return false
 	}
 	errMsg := "delivery_failed"
 	if err != nil {
@@ -696,7 +696,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	b, mErr := json.Marshal(record)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] DLQ marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
-		return
+		return false
 	}
 	data := make([]byte, len(b)+1)
 	copy(data, b)
@@ -707,7 +707,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	if writeErr == nil {
 		if p.dlqFile == nil {
 			p.dlqMu.Unlock()
-			return
+			return false
 		}
 		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
 	}
@@ -717,11 +717,12 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}
-		return
+		return false
 	}
 	if p.cfg.OnDLQWrite != nil {
 		p.cfg.OnDLQWrite(1)
 	}
+	return true
 }
 
 // maxDedupeEntries caps the in-memory dedupe map to prevent unbounded growth.
@@ -775,17 +776,18 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 	return false, nil
 }
 
-// WriteDLQ writes a raw event to the DLQ if DLQ is enabled.
+// WriteDLQ writes a raw event to the DLQ if DLQ is enabled and reports whether
+// the record was durably persisted.
 // This is exposed so that spool delivery can fall back to DLQ on failure.
-func (p *Processor) WriteDLQ(raw []byte, err error) {
+func (p *Processor) WriteDLQ(raw []byte, err error) bool {
 	if !p.cfg.DLQEnabled {
-		return
+		return false
 	}
 	dlqErr := err
 	if dlqErr == nil {
 		dlqErr = fmt.Errorf("spool delivery error")
 	}
-	p.writeDLQ(raw, dlqErr)
+	return p.writeDLQ(raw, dlqErr)
 }
 
 // isDiskFullErr checks whether an error indicates a full disk.
