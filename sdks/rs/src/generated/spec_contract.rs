@@ -396,6 +396,7 @@ pub fn validate_event_value(
             "request_id",
             "trace_id",
             "span_id",
+            "trace_flags",
             "parent_id",
             "incident_id",
             "method",

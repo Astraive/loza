@@ -67,6 +67,9 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 	if ev.SpanID != "" {
 		w.AppendStringField("span_id", ev.SpanID)
 	}
+	if ev.TraceFlags != "" {
+		w.AppendStringField("trace_flags", ev.TraceFlags)
+	}
 	if ev.ParentID != "" {
 		w.AppendStringField("parent_id", ev.ParentID)
 	}

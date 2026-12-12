@@ -404,6 +404,9 @@ export interface Params {
   requestId?: string;
   traceId?: string;
   spanId?: string;
+  traceFlags?: string;
+  tracestate?: string;
+  traceVersion?: string;
   incidentId?: string;
   parentId?: string;
   outcome?: string;
@@ -471,6 +474,9 @@ export class Event {
   requestId: string;
   traceId: string;
   spanId: string;
+  traceFlags = '';
+  tracestate = '';
+  traceVersion = '';
   incidentId = '';
   parentId = '';
 
@@ -518,6 +524,9 @@ export class Event {
     this.requestId = params.requestId || uuidv7();
     this.traceId = params.traceId || '';
     this.spanId = params.spanId || '';
+    this.traceFlags = params.traceFlags || '';
+    this.tracestate = params.tracestate || '';
+    this.traceVersion = params.traceVersion || '';
     this.incidentId = params.incidentId || '';
     this.parentId = params.parentId || '';
 

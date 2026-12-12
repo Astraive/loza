@@ -70,6 +70,10 @@ pub struct Params {
     pub request_id: Option<String>,
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub trace_flags: Option<String>,
+    pub tracestate: Option<String>,
+    pub traceparent_version: Option<String>,
     pub incident_id: Option<String>,
 }
 
@@ -112,6 +116,10 @@ impl Params {
             request_id: None,
             trace_id: None,
             span_id: None,
+            parent_id: None,
+            trace_flags: None,
+            tracestate: None,
+            traceparent_version: None,
             incident_id: None,
         }
     }
@@ -151,6 +159,26 @@ impl Params {
         self
     }
 
+    pub fn with_parent_id(mut self, parent_id: impl Into<String>) -> Self {
+        self.parent_id = Some(parent_id.into());
+        self
+    }
+
+    pub fn with_trace_flags(mut self, trace_flags: impl Into<String>) -> Self {
+        self.trace_flags = Some(trace_flags.into());
+        self
+    }
+
+    pub fn with_tracestate(mut self, tracestate: impl Into<String>) -> Self {
+        self.tracestate = Some(tracestate.into());
+        self
+    }
+
+    pub fn with_traceparent_version(mut self, version: impl Into<String>) -> Self {
+        self.traceparent_version = Some(version.into());
+        self
+    }
+
     pub fn inherit_from(mut self, parent: &EventContext) -> Self {
         if self.service.is_none() {
             self.service = Some(parent.service.clone());
@@ -163,6 +191,15 @@ impl Params {
         }
         if self.span_id.is_none() {
             self.span_id = parent.span_id.clone();
+        }
+        if self.trace_flags.is_none() {
+            self.trace_flags = parent.effective_trace_flags();
+        }
+        if self.tracestate.is_none() {
+            self.tracestate = parent.tracestate.clone();
+        }
+        if self.traceparent_version.is_none() {
+            self.traceparent_version = parent.traceparent_version.clone();
         }
         if self.incident_id.is_none() {
             self.incident_id = parent.incident_id.clone();
@@ -179,6 +216,15 @@ impl Params {
         }
         if self.span_id.is_none() {
             self.span_id = carrier.span_id.clone();
+        }
+        if self.trace_flags.is_none() {
+            self.trace_flags = carrier.traceparent_flags.clone();
+        }
+        if self.tracestate.is_none() {
+            self.tracestate = carrier.tracestate.clone();
+        }
+        if self.traceparent_version.is_none() {
+            self.traceparent_version = carrier.traceparent_version.clone();
         }
         if self.incident_id.is_none() {
             self.incident_id = carrier.incident_id.clone();
@@ -270,31 +316,25 @@ impl ContextCarrier {
     }
 
     pub fn traceparent(&self) -> Option<String> {
-        let trace_id = self.trace_id.as_deref()?;
-        let span_id = self.span_id.as_deref()?;
-        if trace_id.len() != 32
-            || span_id.len() != 16
-            || !trace_id.chars().all(|ch| ch.is_ascii_hexdigit())
-            || !span_id.chars().all(|ch| ch.is_ascii_hexdigit())
-        {
-            return None;
+        crate::core::span::format_traceparent(
+            self.trace_id.as_deref()?,
+            self.span_id.as_deref()?,
+            self.traceparent_flags.as_deref(),
+            self.traceparent_version.as_deref(),
+        )
+    }
+
+    pub fn from_event(event: &EventContext) -> Self {
+        Self {
+            trace_id: event.trace_id.clone(),
+            span_id: event.span_id.clone(),
+            tracestate: event.tracestate.clone(),
+            request_id: Some(event.request_id.clone()),
+            incident_id: event.incident_id.clone(),
+            baggage: BTreeMap::new(),
+            traceparent_version: event.traceparent_version.clone(),
+            traceparent_flags: event.effective_trace_flags(),
         }
-        let version = self.traceparent_version.as_deref().unwrap_or("00");
-        let flags = self.traceparent_flags.as_deref().unwrap_or("01");
-        if version.len() != 2
-            || flags.len() != 2
-            || !version.chars().all(|ch| ch.is_ascii_hexdigit())
-            || !flags.chars().all(|ch| ch.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        Some(format!(
-            "{}-{}-{}-{}",
-            version.to_ascii_lowercase(),
-            trace_id.to_ascii_lowercase(),
-            span_id.to_ascii_lowercase(),
-            flags.to_ascii_lowercase()
-        ))
     }
 }
 
@@ -321,6 +361,16 @@ pub struct EventContext {
     pub trace_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub trace_flags: Option<String>,
+    #[serde(skip, default)]
+    pub parent_id: Option<String>,
+    #[serde(skip, default)]
+    pub tracestate: Option<String>,
+    #[serde(skip, default)]
+    pub traceparent_version: Option<String>,
+    #[serde(skip, default = "default_sampled_trace_flags")]
+    sampled_trace_flags: Arc<Mutex<Option<String>>>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub incident_id: Option<String>,
     pub service: String,
@@ -415,6 +465,24 @@ impl EventContext {
             request_id,
             trace_id: params.trace_id,
             span_id: params.span_id,
+            trace_flags: params.trace_flags.and_then(|flags| {
+                let trimmed = flags.trim();
+                crate::core::span::is_valid_trace_flags(trimmed)
+                    .then(|| trimmed.to_ascii_lowercase())
+            }),
+            parent_id: params.parent_id,
+            tracestate: params.tracestate.and_then(|ts| {
+                let trimmed = ts.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }),
+            traceparent_version: params.traceparent_version.and_then(|v| {
+                let trimmed = v.trim();
+                (trimmed.len() == 2
+                    && trimmed.chars().all(|ch| ch.is_ascii_hexdigit())
+                    && !trimmed.eq_ignore_ascii_case("ff"))
+                .then(|| trimmed.to_ascii_lowercase())
+            }),
+            sampled_trace_flags: default_sampled_trace_flags(),
             incident_id: params.incident_id,
             service: params.service.clone().unwrap_or_else(|| service.into()),
             version: params.version,
@@ -654,6 +722,43 @@ impl EventContext {
         self.outcome.is_some()
     }
 
+    /// Return the effective W3C `trace_flags` for this event, checking both the
+    /// explicit field and any local sampling decision recorded during `emit()`.
+    pub fn effective_trace_flags(&self) -> Option<String> {
+        if let Some(flags) = self.trace_flags.as_deref() {
+            let trimmed = flags.trim();
+            if crate::core::span::is_valid_trace_flags(trimmed) {
+                return Some(trimmed.to_ascii_lowercase());
+            }
+        }
+        self.sampled_trace_flags
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub(crate) fn set_local_trace_flags(&self, flags: &str) {
+        if self.trace_flags.is_some() {
+            return;
+        }
+        if crate::core::span::is_valid_trace_flags(flags) {
+            if let Ok(mut guard) = self.sampled_trace_flags.lock() {
+                *guard = Some(flags.trim().to_ascii_lowercase());
+            }
+        }
+    }
+
+    /// Format this event's trace context as a W3C `traceparent` header value.
+    pub fn traceparent(&self) -> Option<String> {
+        let flags = self.effective_trace_flags();
+        crate::core::span::format_traceparent(
+            self.trace_id.as_deref()?,
+            self.span_id.as_deref()?,
+            flags.as_deref(),
+            self.traceparent_version.as_deref(),
+        )
+    }
+
     pub fn lifecycle_state(&self) -> String {
         self.lifecycle
             .lock()
@@ -863,6 +968,10 @@ fn default_lifecycle() -> Arc<Mutex<LifecycleState>> {
         emit_attempted: false,
         emitted_payload: None,
     }))
+}
+
+fn default_sampled_trace_flags() -> Arc<Mutex<Option<String>>> {
+    Arc::new(Mutex::new(None))
 }
 
 fn now_unix_ms() -> u128 {
