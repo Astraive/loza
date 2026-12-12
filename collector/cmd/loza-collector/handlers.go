@@ -250,16 +250,14 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// Direct mode - processor handles delivery with deduplication
-			if err := s.ensureProcessor(); err != nil {
+			result, err := s.processWithProcessor(r.Context(), raw)
+			if err != nil {
 				s.metrics.eventsRejected.Add(1)
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				resp.AddRejected(i, eventID, "pipeline_not_initialized", err.Error(), true)
 				continue
 			}
-			s.processorMu.RLock()
-			result := s.processor.Process(r.Context(), raw)
-			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
@@ -547,14 +545,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				}
 			}
 		} else {
-			if err := s.ensureProcessor(); err != nil {
+			result, err := s.processWithProcessor(ctx, raw)
+			if err != nil {
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				continue
 			}
-			s.processorMu.RLock()
-			result := s.processor.Process(ctx, raw)
-			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
