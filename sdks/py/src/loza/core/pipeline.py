@@ -582,11 +582,7 @@ class Pipeline:
                             encoded = self.queue.get_nowait()
                         except Empty:
                             if batcher.pending:
-                                if (
-                                    self.flush_interval_ms > 0
-                                    and not self._flush_requested
-                                    and not self.stop.is_set()
-                                ):
+                                if self.flush_interval_ms > 0 and not self._flush_requested and not self.stop.is_set():
                                     if batch_deadline is None:
                                         batch_deadline = time.monotonic() + (self.flush_interval_ms / 1000.0)
                                     remaining = batch_deadline - time.monotonic()

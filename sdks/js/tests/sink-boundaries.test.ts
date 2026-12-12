@@ -275,13 +275,25 @@ describe('Sink boundaries', () => {
     const { server, endpoint } = await listenServer((_req, res) => {
       request++;
       res.statusCode = 200;
-      res.end(JSON.stringify(request === 1
-        ? { request_id: 'partial', status: 'rejected', accepted: 1, rejected: 1, invalid: 0, acks: [] }
-        : { request_id: 'invalid', status: 'invalid', accepted: 0, rejected: 1, invalid: 1, acks: [] }));
+      if (request === 1) {
+        res.end(JSON.stringify({
+          request_id: 'retryable',
+          status: 'partial',
+          accepted: 1,
+          rejected: 1,
+          invalid: 0,
+          acks: [{ event_id: 'e1', status: 'rejected', retryable: true, reason: 'try again' }],
+        }));
+      } else if (request === 2) {
+        res.end(JSON.stringify({ request_id: 'partial', status: 'rejected', accepted: 1, rejected: 1, invalid: 0, acks: [] }));
+      } else {
+        res.end(JSON.stringify({ request_id: 'invalid', status: 'invalid', accepted: 0, rejected: 1, invalid: 1, acks: [] }));
+      }
     });
     try {
       const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1, enableCompression: false });
-      await assert.rejects(() => sink.write('{"event":"partial"}'), /retryable errors/);
+      await assert.rejects(() => sink.write('{"event":"retryable"}'), /retryable errors/);
+      await assert.rejects(() => sink.write('{"event":"partial"}'), /batch failure/);
       await assert.rejects(() => sink.write('{"event":"invalid"}'), /batch failure/);
     } finally {
       await closeServer(server);
@@ -304,6 +316,9 @@ describe('Sink boundaries', () => {
         res.end(JSON.stringify({ request_id: '', status: 'accepted', accepted: 0, rejected: 0, invalid: 0 }));
       } else if (request === 2) {
         res.statusCode = 200;
+        res.end('');
+      } else if (request === 3) {
+        res.statusCode = 200;
         res.end('invalid');
       } else {
         res.statusCode = 200;
@@ -313,7 +328,7 @@ describe('Sink boundaries', () => {
     try {
       const sink = new HTTPBatchSink({ endpoint, retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, enableCompression: false });
       await sink.write('{"event":"retry-no-header"}');
-      await sink.write('{"event":"malformed-success"}');
+      await assert.rejects(() => sink.write('{"event":"malformed-200"}'), /collector response decode failed/);
       const pending = new HTTPBatchSink({ endpoint, batchSize: 10, flushIntervalMs: 10000, enableCompression: false });
       await pending.write('{"event":"pending"}');
       pending.pause();

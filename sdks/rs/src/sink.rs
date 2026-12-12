@@ -397,7 +397,11 @@ fn retry_policy(max_retries: u32) -> RetryPolicy {
     )
 }
 
-fn retry_policy_with_delays(max_retries: u32, base_delay_ms: u64, max_delay_ms: u64) -> RetryPolicy {
+fn retry_policy_with_delays(
+    max_retries: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+) -> RetryPolicy {
     RetryPolicy {
         max_attempts: max_retries.saturating_add(1),
         base_delay: Duration::from_millis(base_delay_ms),

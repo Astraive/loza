@@ -188,7 +188,9 @@ except ImportError:
         CollectorError = backup.CollectorError
         CollectorResponse = backup.CollectorResponse
         clamp_retry_delay_ms = getattr(
-            backup, "clamp_retry_delay_ms", lambda delay_ms, max_delay_ms: max(0.0, min(float(delay_ms), float(max_delay_ms)))
+            backup,
+            "clamp_retry_delay_ms",
+            lambda delay_ms, max_delay_ms: max(0.0, min(float(delay_ms), float(max_delay_ms))),
         )
         classify_collector_response = getattr(backup, "classify_collector_response", None)
         parse_collector_response = backup.parse_collector_response

@@ -725,7 +725,10 @@ impl AsyncRuntime {
                 .send(AsyncCommand::Event(encoded))
                 .map(|_| true)
                 .map_err(|err| format!("async queue send failed: {err}")),
-            crate::config::BackpressurePolicy::Error => match self.tx.try_send(AsyncCommand::Event(encoded)) {
+            crate::config::BackpressurePolicy::Error => match self
+                .tx
+                .try_send(AsyncCommand::Event(encoded))
+            {
                 Ok(()) => Ok(true),
                 Err(TrySendError::Full(_)) => Err("async queue is full".to_string()),
                 Err(TrySendError::Disconnected(_)) => Err("async queue disconnected".to_string()),

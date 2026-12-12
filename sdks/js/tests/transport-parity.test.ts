@@ -140,4 +140,32 @@ describe('HTTPBatchSink transport parity', () => {
       await srv.close();
     }
   });
+
+  it('handles non-2xx plain-text and empty error bodies', async () => {
+    let attempts = 0;
+    const srv = await startServer((_req, res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('Service Unavailable');
+        return;
+      }
+      res.writeHead(500);
+      res.end('');
+    });
+    try {
+      const sink = new HTTPBatchSink({
+        endpoint: srv.url,
+        retries: 1,
+        baseDelay: 1,
+        maxDelay: 5,
+        enableCompression: false,
+      });
+      await sink.write(JSON.stringify({ event: 'test.non2xx' }));
+      await assert.rejects(() => sink.flush(), /collector reported batch failure/);
+      assert.equal(attempts, 2);
+    } finally {
+      await srv.close();
+    }
+  });
 });

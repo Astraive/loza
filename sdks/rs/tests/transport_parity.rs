@@ -78,7 +78,10 @@ fn httpbatch_sink_buffers_and_flushes_by_size_and_timer() {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().expect("accept");
             let (headers, body) = read_http_request(&mut stream);
-            let decoded = if headers.to_ascii_lowercase().contains("content-encoding: gzip") {
+            let decoded = if headers
+                .to_ascii_lowercase()
+                .contains("content-encoding: gzip")
+            {
                 let mut dec = GzDecoder::new(&body[..]);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out).expect("gunzip");
@@ -165,7 +168,9 @@ fn httpbatch_sink_executes_four_total_attempts_for_max_retries_three() {
     let sink = HttpBatchSink::new(endpoint)
         .with_batch_size(1)
         .with_max_retries(3);
-    let err = sink.write(&sample_event("retry4")).expect_err("must fail after 4 attempts");
+    let err = sink
+        .write(&sample_event("retry4"))
+        .expect_err("must fail after 4 attempts");
     assert!(err.to_string().contains("429"));
     server.join().expect("server");
     assert_eq!(*attempts.lock().unwrap(), 4);
@@ -183,7 +188,10 @@ fn async_runtime_enforces_batch_size_flush_interval_and_drop_newest_without_bloc
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().expect("accept");
             let (headers, body) = read_http_request(&mut stream);
-            let decoded = if headers.to_ascii_lowercase().contains("content-encoding: gzip") {
+            let decoded = if headers
+                .to_ascii_lowercase()
+                .contains("content-encoding: gzip")
+            {
                 let mut dec = GzDecoder::new(&body[..]);
                 let mut out = Vec::new();
                 dec.read_to_end(&mut out).expect("gunzip");

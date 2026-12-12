@@ -426,7 +426,7 @@ export class HTTPBatchSink implements Sink {
 
           lastError = new Error(
             `collector reported ${classification.outcome === 'retryable' ? 'retryable errors' : 'batch failure'}: ` +
-            `${classification.reason || result.response.error || result.response.reason || `accepted=${result.response.accepted} rejected=${result.response.rejected}`}`
+            classification.reason
           );
 
           if (classification.outcome === 'retryable' && attempt < this.retries) {
@@ -580,11 +580,12 @@ export class HTTPBatchSink implements Sink {
           const trimmed = data.trim();
           let response: CollectorResponse;
           if (!trimmed) {
+            const is2xx = statusCode >= 200 && statusCode < 300;
             response = {
               request_id: '',
-              status: statusCode >= 200 && statusCode < 300 ? 'accepted' : 'rejected',
-              accepted: statusCode >= 200 && statusCode < 300 ? 1 : 0,
-              rejected: statusCode >= 200 && statusCode < 300 ? 0 : 1,
+              status: is2xx ? 'accepted' : 'rejected',
+              accepted: is2xx ? 1 : 0,
+              rejected: is2xx ? 0 : 1,
               invalid: 0,
               quarantined: 0,
               acks: [],

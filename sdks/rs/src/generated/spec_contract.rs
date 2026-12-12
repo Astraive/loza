@@ -362,8 +362,9 @@ impl CollectorResponse {
                     if item.retryable {
                         continue;
                     }
-                    let ids_agree =
-                        item.event_id.is_empty() || ack.event_id.is_empty() || item.event_id == ack.event_id;
+                    let ids_agree = item.event_id.is_empty()
+                        || ack.event_id.is_empty()
+                        || item.event_id == ack.event_id;
                     let same_index = item.index.is_some() && item.index == ack.index;
                     let same_event_id = !item.event_id.is_empty()
                         && item.event_id == ack.event_id

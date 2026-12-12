@@ -61,7 +61,9 @@ def test_httpbatch_sink_default_retries_executes_four_attempts_and_clamps_retry_
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            body = json.dumps({"request_id": f"r{attempts['count']}", "status": "rejected", "error": "rate_limited"}).encode()
+            body = json.dumps(
+                {"request_id": f"r{attempts['count']}", "status": "rejected", "error": "rate_limited"}
+            ).encode()
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))

@@ -376,18 +376,27 @@ func parseCollectorRequestIDs(body []byte) ([]string, error) {
 			return nil, err
 		}
 	} else {
-		decoder := json.NewDecoder(bytes.NewReader(body))
-		for {
-			var event struct {
+		var envelope struct {
+			Events []struct {
 				EventID string `json:"event_id"`
-			}
-			if err := decoder.Decode(&event); err != nil {
-				if err == io.EOF {
-					break
+			} `json:"events"`
+		}
+		if body[0] == '{' && json.Unmarshal(body, &envelope) == nil && len(envelope.Events) > 0 {
+			events = envelope.Events
+		} else {
+			decoder := json.NewDecoder(bytes.NewReader(body))
+			for {
+				var event struct {
+					EventID string `json:"event_id"`
 				}
-				return nil, err
+				if err := decoder.Decode(&event); err != nil {
+					if err == io.EOF {
+						break
+					}
+					return nil, err
+				}
+				events = append(events, event)
 			}
-			events = append(events, event)
 		}
 	}
 	if len(events) == 0 {
