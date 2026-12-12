@@ -203,9 +203,10 @@ Undeliverable events are captured with context:
 DLQ is queryable and replayable:
 ```bash
 loza dlq list              # Show DLQ entries
-loza dlq get <id>          # Get DLQ entry details
+loza dlq show <id>         # Show DLQ entry details
 loza dlq replay <id>       # Replay single entry
-loza dlq replay --all      # Replay all DLQ entries
+loza dlq replay-all        # Replay all DLQ entries
+loza dlq delete <id>       # Delete DLQ entry
 ```
 
 ### 7. Control Plane
@@ -218,7 +219,7 @@ loza dlq replay --all      # Replay all DLQ entries
 - `POST /query` - Execute SQL query against events
 - `GET /tail` - Stream events in real-time (WebSocket)
 - `GET /dlq` - List DLQ entries
-- `POST /core/dlq/{id}/replay` - Replay specific DLQ entry
+- `POST /dlq/{id}/replay` - Replay specific DLQ entry
 - `GET /metrics` - Prometheus metrics (if enabled)
 
 ### 8. Data Storage
@@ -245,11 +246,10 @@ CREATE TABLE events (
 ### 9. Monitoring & Observability
 
 **Metrics (Prometheus):**
-- `loza_collector_ingest_total` - Total events ingested
-- `loza_collector_ingest_bytes` - Total bytes ingested
-- `loza_collector_ingest_errors` - Ingest failures
-- `loza_collector_sink_write_total` - Sink writes
-- `loza_collector_sink_write_errors` - Sink write failures
+- `loza_collector_requests_total` - Total ingest requests received
+- `loza_collector_events_accepted_total` - Total events accepted
+- `loza_collector_events_rejected_total` - Total events rejected
+- `loza_collector_sink_write_errors_total` - Sink write failures
 - `loza_collector_spool_bytes` - Current spool size
 - `loza_collector_ready` - Readiness indicator (1=ready, 0=not ready)
 
