@@ -75,10 +75,18 @@ type Config struct {
 	TLSConfig *tls.Config
 }
 
+type kafkaClient interface {
+	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
+	Flush(ctx context.Context) error
+	Close()
+}
+
 type sink struct {
-	client *kgo.Client
+	client kafkaClient
 	topic  string
 }
+
+var _ collectorevent.BatchSink = (*sink)(nil)
 
 // New creates a Kafka sink.
 func New(cfg Config) (collectorevent.Sink, error) {
@@ -137,6 +145,18 @@ func (s *sink) Name() string { return "kafka" }
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
 	rec := &kgo.Record{Topic: s.topic, Value: encoded}
 	res := s.client.ProduceSync(ctx, rec)
+	return res.FirstErr()
+}
+
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	records := make([]*kgo.Record, len(events))
+	for i, encoded := range events {
+		records[i] = &kgo.Record{Topic: s.topic, Value: encoded}
+	}
+	res := s.client.ProduceSync(ctx, records...)
 	return res.FirstErr()
 }
 

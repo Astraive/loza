@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -430,5 +431,76 @@ func TestPublishDLQDoesNotShareMaps(t *testing.T) {
 	}
 	if body[0] != 'b' {
 		t.Fatalf("PublishDLQ/caller Body was mutated: %q", body)
+	}
+}
+
+func TestConcurrentPublishersAndMultiHandlerFanoutRace(t *testing.T) {
+	bus, err := New(context.Background(), eventbus.Config{
+		Memory: eventbus.MemoryConfig{BufferSize: 2048},
+	})
+	if err != nil {
+		t.Fatalf("new bus: %v", err)
+	}
+	defer bus.Close(context.Background())
+
+	const (
+		publishers  = 8
+		perPub      = 50
+		handlers    = 3
+		totalEvents = publishers * perPub
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(totalEvents * handlers)
+
+	ctx := context.Background()
+	for h := 0; h < handlers; h++ {
+		group := fmt.Sprintf("group-%d", h)
+		handlerID := h
+		if err := bus.Subscribe(ctx, "concurrent-topic", group, func(_ context.Context, msg eventbus.Message) error {
+			defer wg.Done()
+			env := msg.Envelope()
+			// Mutate Headers and Body to verify strict isolation under -race.
+			env.Headers["handler"] = fmt.Sprintf("h-%d", handlerID)
+			if len(env.Body) > 0 {
+				env.Body[0] = byte('A' + handlerID)
+			}
+			return msg.Ack(ctx)
+		}); err != nil {
+			t.Fatalf("subscribe %s: %v", group, err)
+		}
+	}
+
+	var pubWG sync.WaitGroup
+	for p := 0; p < publishers; p++ {
+		pubWG.Add(1)
+		go func(pubID int) {
+			defer pubWG.Done()
+			for i := 0; i < perPub; i++ {
+				env := eventbus.Envelope{
+					ID:        fmt.Sprintf("p%d-%d", pubID, i),
+					Event:     "concurrent.event",
+					Timestamp: time.Now(),
+					Headers:   map[string]string{"pub": fmt.Sprintf("%d", pubID)},
+					Body:      []byte(`{"ok":true}`),
+				}
+				if err := bus.Publish(ctx, "concurrent-topic", []eventbus.Envelope{env}); err != nil {
+					t.Errorf("publish failed: %v", err)
+					return
+				}
+			}
+		}(p)
+	}
+	pubWG.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for concurrent fanout deliveries")
 	}
 }

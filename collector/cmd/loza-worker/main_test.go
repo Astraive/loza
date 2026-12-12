@@ -344,3 +344,60 @@ func TestLoadWorkerConfigFromArgsQueueOverrides(t *testing.T) {
 		t.Fatalf("unexpected poll timeout: %s", cfg.workerPollTimeout)
 	}
 }
+
+type batchTestSink struct {
+	mu         sync.Mutex
+	batchCalls int
+	batchSizes []int
+	eventCalls int
+}
+
+func (s *batchTestSink) Name() string { return "batch-test" }
+
+func (s *batchTestSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.eventCalls++
+	return nil
+}
+
+func (s *batchTestSink) WriteBatch(_ context.Context, events [][]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.batchCalls++
+	s.batchSizes = append(s.batchSizes, len(events))
+	return nil
+}
+
+func (s *batchTestSink) Flush(context.Context) error { return nil }
+func (s *batchTestSink) Close(context.Context) error { return nil }
+
+func TestHandleRecordsUsesProcessBatchAndCommitsAll(t *testing.T) {
+	sink := &batchTestSink{}
+	processor, err := processing.New(processing.Config{
+		DeliveryPolicy:      "require_primary",
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	state := &workerState{processor: processor}
+	committed := 0
+	records := []queueRecord{
+		{value: []byte(`{"event":"a"}`), commit: func(context.Context) error { committed++; return nil }},
+		{value: []byte(`{"event":"b"}`), commit: func(context.Context) error { committed++; return nil }},
+		{value: []byte(`{"event":"c"}`), commit: func(context.Context) error { committed++; return nil }},
+	}
+
+	state.handleRecords(context.Background(), records)
+
+	if sink.batchCalls != 1 || len(sink.batchSizes) != 1 || sink.batchSizes[0] != 3 {
+		t.Fatalf("expected 1 WriteBatch call of 3 events, got calls=%d sizes=%v eventCalls=%d",
+			sink.batchCalls, sink.batchSizes, sink.eventCalls)
+	}
+	if committed != 3 {
+		t.Fatalf("committed = %d, want 3", committed)
+	}
+}

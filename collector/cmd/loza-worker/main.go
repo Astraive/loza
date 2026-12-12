@@ -393,34 +393,49 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 		}
 		// A successful poll clears the consecutive-failure streak.
 		backoff = workerPollErrorBackoff
-		for _, record := range records {
-			s.handleRecord(ctx, record)
+		if len(records) > 0 {
+			s.handleRecords(ctx, records)
 		}
 	}
 }
 
 func (s *workerState) handleRecord(ctx context.Context, record queueRecord) {
-	result := s.processor.Process(ctx, record.value)
-	if result.Invalid {
-		logJSON("warn", "worker_event_invalid", nil)
-	}
-	if failures := result.Outcome.FailureCount(); failures > 0 {
-		logJSON("error", "worker_sink_write_failed", map[string]any{"failures": failures})
-	}
-	if result.Deduped {
-		logJSON("info", "worker_event_deduped", nil)
-	}
-	if result.Err != nil {
-		logJSON("error", "worker_event_process_failed", map[string]any{"error": result.Err.Error()})
-	}
+	s.handleRecords(ctx, []queueRecord{record})
+}
 
-	if record.commit == nil {
+func (s *workerState) handleRecords(ctx context.Context, records []queueRecord) {
+	if len(records) == 0 {
 		return
 	}
-	commitCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
-	defer cancel()
-	if err := record.commit(commitCtx); err != nil {
-		logJSON("error", "worker_offset_commit_failed", map[string]any{"error": err.Error()})
+	rawEvents := make([][]byte, len(records))
+	for i, record := range records {
+		rawEvents[i] = record.value
+	}
+	results := s.processor.ProcessBatch(ctx, rawEvents)
+	for i, record := range records {
+		result := results[i]
+		if result.Invalid {
+			logJSON("warn", "worker_event_invalid", nil)
+		}
+		if failures := result.Outcome.FailureCount(); failures > 0 {
+			logJSON("error", "worker_sink_write_failed", map[string]any{"failures": failures})
+		}
+		if result.Deduped {
+			logJSON("info", "worker_event_deduped", nil)
+		}
+		if result.Err != nil {
+			logJSON("error", "worker_event_process_failed", map[string]any{"error": result.Err.Error()})
+		}
+
+		if record.commit == nil {
+			continue
+		}
+		commitCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
+		err := record.commit(commitCtx)
+		cancel()
+		if err != nil {
+			logJSON("error", "worker_offset_commit_failed", map[string]any{"error": err.Error()})
+		}
 	}
 }
 

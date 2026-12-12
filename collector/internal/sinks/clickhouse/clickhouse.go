@@ -46,6 +46,8 @@ type sink struct {
 	encryptKey  string
 }
 
+var _ collectorevent.BatchSink = (*sink)(nil)
+
 var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // New creates a ClickHouse sink.
@@ -188,7 +190,7 @@ func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 	}
 	// Raw-only mode
 	if len(s.columns) == 0 {
-		stmt := buildBatchInsertStmt(s.table, nil, false, s.rawColumn)
+		stmt := buildBatchInsertStmt(s.table, nil, true, s.rawColumn)
 		batch, err := s.conn.PrepareBatch(ctx, stmt)
 		if err != nil {
 			return err

@@ -35,14 +35,8 @@ type Config struct {
 
 type sink struct {
 	cfg Config
-	// mu protects buf, count and closed.
-	mu sync.Mutex
-	// uploadMu serializes a whole drain+upload+restore cycle so that a
-	// single flush owns the buffer at a time. Without it, a WriteEvent
-	// batch and a ticker/Flush batch could upload concurrently: on a
-	// partial failure restore() would prepend records ahead of entries
-	// appended in the meantime, reordering or duplicating NDJSON records.
-	uploadMu  sync.Mutex
+	// mu protects buf, count, closed, and inflight registration.
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	batchSize int
 	columns   []string
@@ -57,6 +51,13 @@ type sink struct {
 	inflight    sync.WaitGroup
 	flushCtx    context.Context
 	cancelFlush context.CancelFunc
+}
+
+var _ collectorevent.BatchSink = (*sink)(nil)
+
+type drainedBatch struct {
+	payload []byte
+	count   int
 }
 
 // New creates an S3 sink.
@@ -124,20 +125,49 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			return err
 		}
 	}
-	// Hold uploadMu across appendLocked as well: appendLocked drains a full
-	// batch, so the drain must stay under the same lock as the upload that
-	// follows it. This keeps concurrent flushes from owning the buffer at
-	// the same time.
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	payload, n, err := s.appendLocked(encoded)
+	payload, n, tracked, err := s.appendLocked(encoded)
 	if err != nil {
 		return err
 	}
-	if len(payload) == 0 {
+	if !tracked {
 		return nil
 	}
 	return s.putTracked(ctx, payload, n)
+}
+
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	prepared := events
+	if len(s.columns) > 0 {
+		prepared = make([][]byte, len(events))
+		for i, encoded := range events {
+			projected, err := projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
+			if err != nil {
+				return err
+			}
+			prepared[i] = projected
+		}
+	}
+	batches, tracked, err := s.appendBatchLocked(prepared)
+	if err != nil {
+		return err
+	}
+	if !tracked {
+		return nil
+	}
+	defer s.inflight.Done()
+	for i, b := range batches {
+		if err := s.putAndRestore(ctx, b.payload, b.count); err != nil {
+			// Restore any remaining unsent drained batches so no records are lost.
+			for j := len(batches) - 1; j > i; j-- {
+				s.restore(batches[j].payload, batches[j].count)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *sink) Flush(ctx context.Context) error { return s.flushBatch(ctx) }
@@ -189,11 +219,11 @@ func (s *sink) flushLoop() {
 	}
 }
 
-func (s *sink) appendLocked(encoded []byte) ([]byte, int, error) {
+func (s *sink) appendLocked(encoded []byte) ([]byte, int, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, 0, errors.New("s3: sink closed")
+		return nil, 0, false, errors.New("s3: sink closed")
 	}
 	s.buf.Write(encoded)
 	if len(encoded) == 0 || encoded[len(encoded)-1] != '\n' {
@@ -201,37 +231,79 @@ func (s *sink) appendLocked(encoded []byte) ([]byte, int, error) {
 	}
 	s.count++
 	if s.count < s.batchSize {
-		return nil, 0, nil
+		return nil, 0, false, nil
 	}
 	payload := append([]byte(nil), s.buf.Bytes()...)
 	n := s.count
 	s.buf.Reset()
 	s.count = 0
-	return payload, n, nil
+	s.inflight.Add(1)
+	return payload, n, true, nil
+}
+
+func (s *sink) appendBatchLocked(events [][]byte) ([]drainedBatch, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false, errors.New("s3: sink closed")
+	}
+	var batches []drainedBatch
+	for _, encoded := range events {
+		s.buf.Write(encoded)
+		if len(encoded) == 0 || encoded[len(encoded)-1] != '\n' {
+			s.buf.WriteByte('\n')
+		}
+		s.count++
+		if s.count >= s.batchSize {
+			payload := append([]byte(nil), s.buf.Bytes()...)
+			n := s.count
+			s.buf.Reset()
+			s.count = 0
+			batches = append(batches, drainedBatch{payload: payload, count: n})
+		}
+	}
+	if len(batches) == 0 {
+		return nil, false, nil
+	}
+	s.inflight.Add(1)
+	return batches, true, nil
 }
 
 func (s *sink) flushBatch(ctx context.Context) error {
-	s.uploadMu.Lock()
-	defer s.uploadMu.Unlock()
-	payload, n := s.drain()
-	if len(payload) == 0 {
+	payload, n, tracked, err := s.drainForUpload()
+	if err != nil {
+		return err
+	}
+	if !tracked {
 		return nil
 	}
 	return s.putTracked(ctx, payload, n)
 }
 
-// putTracked registers a putObject call with inflight so Close can wait for
-// it. Add and the closed check share s.mu: once Close sets closed, no new put
-// can be registered, which keeps Add strictly before Close's Wait.
-func (s *sink) putTracked(ctx context.Context, payload []byte, n int) error {
+func (s *sink) drainForUpload() ([]byte, int, bool, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
-		s.restore(payload, n)
-		return errors.New("s3: sink closed")
+		if s.count == 0 {
+			return nil, 0, false, nil
+		}
+		return nil, 0, false, errors.New("s3: sink closed")
 	}
+	if s.count == 0 {
+		return nil, 0, false, nil
+	}
+	payload := append([]byte(nil), s.buf.Bytes()...)
+	n := s.count
+	s.buf.Reset()
+	s.count = 0
 	s.inflight.Add(1)
-	s.mu.Unlock()
+	return payload, n, true, nil
+}
+
+// putTracked uploads a payload whose inflight counter was already incremented
+// under s.mu during drain/append, ensuring Close waits for any restore before
+// running finalFlush.
+func (s *sink) putTracked(ctx context.Context, payload []byte, n int) error {
 	defer s.inflight.Done()
 	return s.putAndRestore(ctx, payload, n)
 }
@@ -268,16 +340,25 @@ func (s *sink) drain() ([]byte, int) {
 }
 
 func (s *sink) restore(payload []byte, n int) {
+	if len(payload) == 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.buf.Bytes()) > 0 {
 		existing := append([]byte(nil), s.buf.Bytes()...)
 		s.buf.Reset()
 		s.buf.Write(payload)
+		if payload[len(payload)-1] != '\n' {
+			s.buf.WriteByte('\n')
+		}
 		s.buf.Write(existing)
 	} else {
 		s.buf.Reset()
 		s.buf.Write(payload)
+		if payload[len(payload)-1] != '\n' {
+			s.buf.WriteByte('\n')
+		}
 	}
 	s.count += n
 }

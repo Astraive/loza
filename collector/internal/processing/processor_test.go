@@ -348,3 +348,279 @@ func TestProcessorConcurrentRetryJitter(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+type barrierSink struct {
+	name    string
+	entered chan struct{}
+	release <-chan struct{}
+	mu      sync.Mutex
+	writes  int
+}
+
+func (s *barrierSink) Name() string { return s.name }
+
+func (s *barrierSink) WriteEvent(ctx context.Context, _ []byte, _ *collectorevent.Event) error {
+	s.mu.Lock()
+	s.writes++
+	s.mu.Unlock()
+	select {
+	case s.entered <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *barrierSink) Flush(context.Context) error { return nil }
+func (s *barrierSink) Close(context.Context) error { return nil }
+
+func TestProcessorRunsPrimaryAndSecondaryFanoutConcurrently(t *testing.T) {
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+
+	primary := &barrierSink{name: "primary", entered: entered, release: release}
+	sec1 := &barrierSink{name: "sec1", entered: entered, release: release}
+	sec2 := &barrierSink{name: "sec2", entered: entered, release: release}
+
+	p, err := New(Config{
+		DeliveryPolicy:      "require_all",
+		ValidateJSONObjects: true,
+	}, primary, []NamedSink{
+		{Name: "sec1", Sink: sec1},
+		{Name: "sec2", Sink: sec2},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	done := make(chan Result, 1)
+	go func() {
+		done <- p.Process(context.Background(), []byte(`{"event_id":"e1"}`))
+	}()
+
+	// All 3 sinks must enter WriteEvent concurrently before any is released.
+	// Sequential execution would block on primary and time out here.
+	for i := 0; i < 3; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("only %d of 3 sinks started concurrently; fanout is not parallel", i)
+		}
+	}
+	close(release)
+
+	res := <-done
+	if !res.Accepted || res.Err != nil {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.Outcome.SecondarySuccess != 2 {
+		t.Fatalf("SecondarySuccess = %d, want 2", res.Outcome.SecondarySuccess)
+	}
+}
+
+func TestProcessorRequireAllRetryDoesNotDuplicateSucceededSinks(t *testing.T) {
+	primary := &fakeSink{}
+	secOK := &fakeSink{}
+	secFlaky := &fakeSink{errs: []error{errors.New("transient kafka error"), nil}}
+	dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	p, err := New(Config{
+		DeliveryPolicy:      "require_all",
+		RetryEnabled:        true,
+		RetryMaxAttempts:    3,
+		RetryInitialBackoff: time.Millisecond,
+		RetryMaxBackoff:     time.Millisecond,
+		DLQEnabled:          true,
+		DLQPath:             dlqPath,
+		DLQOnPolicyFail:     true,
+		ValidateJSONObjects: true,
+	}, primary, []NamedSink{
+		{Name: "sec-ok", Sink: secOK},
+		{Name: "sec-flaky", Sink: secFlaky},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	res := p.Process(context.Background(), []byte(`{"event_id":"evt-1"}`))
+	if !res.Accepted || res.Err != nil {
+		t.Fatalf("expected require_all retry to succeed, got %+v", res)
+	}
+	if got := primary.Writes(); got != 1 {
+		t.Fatalf("primary writes = %d, want 1 (no duplicate writes on retry)", got)
+	}
+	if got := secOK.Writes(); got != 1 {
+		t.Fatalf("secOK writes = %d, want 1 (no duplicate writes on retry)", got)
+	}
+	if got := secFlaky.Writes(); got != 2 {
+		t.Fatalf("secFlaky writes = %d, want 2 (1 failed + 1 succeeded)", got)
+	}
+	raw, _ := os.ReadFile(dlqPath)
+	if len(strings.TrimSpace(string(raw))) != 0 {
+		t.Fatalf("expected empty DLQ on successful retry, got %q", string(raw))
+	}
+}
+
+type fakeBatchSink struct {
+	mu          sync.Mutex
+	batchCalls  int
+	batches     [][][]byte
+	eventWrites int
+	errs        []error
+}
+
+func (s *fakeBatchSink) Name() string { return "fake-batch" }
+
+func (s *fakeBatchSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.eventWrites++
+	return nil
+}
+
+func (s *fakeBatchSink) WriteBatch(_ context.Context, events [][]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := s.batchCalls
+	s.batchCalls++
+	cp := make([][]byte, len(events))
+	for i, e := range events {
+		cp[i] = append([]byte(nil), e...)
+	}
+	s.batches = append(s.batches, cp)
+	if idx < len(s.errs) {
+		return s.errs[idx]
+	}
+	return nil
+}
+
+func (s *fakeBatchSink) Flush(context.Context) error { return nil }
+func (s *fakeBatchSink) Close(context.Context) error { return nil }
+
+func TestProcessBatchFiltersEventsAndUsesBatchSink(t *testing.T) {
+	primary := &fakeBatchSink{}
+	secondary := &fakeSink{} // non-BatchSink fallback
+	fallback := &fakeBatchSink{}
+	quarantinePath := filepath.Join(t.TempDir(), "quarantine.ndjson")
+	dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	p, err := New(Config{
+		DeliveryPolicy:      "require_primary",
+		ValidateJSONObjects: true,
+		DedupeEnabled:       true,
+		DedupeKey:           "event_id",
+		DedupeWindow:        time.Minute,
+		DLQEnabled:          true,
+		DLQPath:             dlqPath,
+		DLQOnPrimaryFail:    true,
+		Schema: SchemaConfig{
+			Mode:           "quarantine",
+			SchemaVersion:  "1.0",
+			EventVersion:   "1.0",
+			QuarantinePath: quarantinePath,
+			Registry: []SchemaRegistryEntry{
+				{SchemaVersion: "1.0", EventVersion: "1.0", RequiredFields: []string{"event_id"}},
+			},
+		},
+		Privacy: PrivacyConfig{
+			Mode:      "enforce",
+			Blocklist: []string{"secret"},
+		},
+	}, primary, []NamedSink{{Name: "sec", Sink: secondary}}, &NamedSink{Name: "fb", Sink: fallback}, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	events := [][]byte{
+		[]byte(`not-json`),                               // 0: invalid JSON
+		[]byte(`{"no_event_id":true}`),                   // 1: quarantined (missing event_id)
+		[]byte(`{"event_id":"e1","secret":"topsecret"}`), // 2: valid (redacted)
+		[]byte(`{"event_id":"e1","secret":"topsecret"}`), // 3: duplicate
+		[]byte(`{"event_id":"e2","msg":"ok"}`),           // 4: valid
+	}
+
+	results := p.ProcessBatch(context.Background(), events)
+	if len(results) != len(events) {
+		t.Fatalf("results len = %d, want %d", len(results), len(events))
+	}
+	if !results[0].Invalid {
+		t.Fatalf("event 0 should be invalid: %+v", results[0])
+	}
+	if !results[1].Quarantined || !results[1].Accepted {
+		t.Fatalf("event 1 should be quarantined: %+v", results[1])
+	}
+	if !results[2].Accepted || results[2].Err != nil {
+		t.Fatalf("event 2 should be accepted: %+v", results[2])
+	}
+	if !results[3].Deduped || !results[3].Accepted {
+		t.Fatalf("event 3 should be deduped: %+v", results[3])
+	}
+	if !results[4].Accepted || results[4].Err != nil {
+		t.Fatalf("event 4 should be accepted: %+v", results[4])
+	}
+
+	// Primary BatchSink must receive exactly 1 WriteBatch call with the 2 surviving events.
+	if primary.batchCalls != 1 || primary.eventWrites != 0 {
+		t.Fatalf("primary batchCalls=%d eventWrites=%d, want 1 and 0", primary.batchCalls, primary.eventWrites)
+	}
+	if len(primary.batches[0]) != 2 {
+		t.Fatalf("primary batch len = %d, want 2", len(primary.batches[0]))
+	}
+	if strings.Contains(string(primary.batches[0][0]), "topsecret") {
+		t.Fatalf("expected secret to be redacted before sink delivery, got %s", string(primary.batches[0][0]))
+	}
+	// Non-BatchSink secondary falls back to WriteEvent for the 2 surviving events.
+	if secondary.Writes() != 2 {
+		t.Fatalf("secondary writes = %d, want 2", secondary.Writes())
+	}
+}
+
+func TestProcessBatchFallbackAndDLQOnPrimaryFailure(t *testing.T) {
+	primary := &fakeBatchSink{errs: []error{errors.New("primary down")}}
+	fallback := &fakeBatchSink{}
+	dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	p, err := New(Config{
+		DeliveryPolicy:        "require_primary",
+		FallbackEnabled:       true,
+		FallbackOnPrimaryFail: true,
+		DLQEnabled:            true,
+		DLQPath:               dlqPath,
+		DLQOnPrimaryFail:      true,
+		ValidateJSONObjects:   true,
+	}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	results := p.ProcessBatch(context.Background(), [][]byte{
+		[]byte(`{"event_id":"e1"}`),
+		[]byte(`{"event_id":"e2"}`),
+	})
+	for i, res := range results {
+		if res.Accepted || res.Err == nil || !res.Outcome.FallbackAttempted {
+			t.Fatalf("result[%d] unexpected: %+v", i, res)
+		}
+	}
+	if fallback.batchCalls != 1 || len(fallback.batches[0]) != 2 {
+		t.Fatalf("expected fallback WriteBatch with 2 events, got calls=%d", fallback.batchCalls)
+	}
+	raw, err := os.ReadFile(dlqPath)
+	if err != nil {
+		t.Fatalf("read dlq: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 DLQ entries, got %d", len(lines))
+	}
+}
