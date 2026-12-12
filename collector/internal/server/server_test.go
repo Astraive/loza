@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,15 +14,21 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	"github.com/astraive/loza/collector/internal/ingest"
 	lozav1 "github.com/astraive/loza/gen/go/loza/core"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
+	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type mockState struct {
@@ -33,8 +40,12 @@ type mockState struct {
 func (m *mockState) IsReady() bool   { return m.ready }
 func (m *mockState) IsHealthy() bool { return m.healthy }
 func (m *mockState) Ingest(ctx context.Context, events [][]byte) (int, error) {
+	res, err := m.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+func (m *mockState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
 	m.metrics.EventsAccepted += int64(len(events))
-	return len(events), nil
+	return ingest.Response{Accepted: len(events), Status: ingest.StatusAccepted}, nil
 }
 func (m *mockState) GetMetrics() Metrics { return m.metrics }
 
@@ -382,6 +393,19 @@ type partialIngestState struct {
 
 func (s *partialIngestState) Ingest(ctx context.Context, events [][]byte) (int, error) {
 	return s.accepted, nil
+}
+
+func (s *partialIngestState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
+	rejected := len(events) - s.accepted
+	if rejected < 0 {
+		rejected = 0
+	}
+	res := ingest.Response{
+		Accepted: s.accepted,
+		Rejected: rejected,
+	}
+	res.Finalize()
+	return res, nil
 }
 
 func TestGRPCIngestBatchReportsMalformedEventsAsInvalid(t *testing.T) {
@@ -768,6 +792,11 @@ type blockingIngestState struct {
 }
 
 func (s *blockingIngestState) Ingest(ctx context.Context, events [][]byte) (int, error) {
+	res, err := s.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+
+func (s *blockingIngestState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
 	select {
 	case s.entered <- struct{}{}:
 	default:
@@ -775,7 +804,7 @@ func (s *blockingIngestState) Ingest(ctx context.Context, events [][]byte) (int,
 	// Hold the RPC open until the stream is actually cancelled by a forced
 	// stop, mirroring a real long-lived client stream.
 	<-ctx.Done()
-	return len(events), nil
+	return ingest.Response{Accepted: len(events), Status: ingest.StatusAccepted}, nil
 }
 
 func newBlockingState() *blockingIngestState {
@@ -922,5 +951,256 @@ func TestMultiServerIsReady(t *testing.T) {
 		ms.servers = []Server{&stubServer{ready: true}}
 		ms.mu.Unlock()
 		assert.False(t, ms.IsReady(), "must not report ready after shutdown")
+	})
+}
+
+type structuredIngestState struct {
+	mockState
+	res ingest.Response
+	err error
+}
+
+func (s *structuredIngestState) IngestBatch(_ context.Context, _ [][]byte) (ingest.Response, error) {
+	return s.res, s.err
+}
+
+func makeOTLPLogsRequest(messages ...string) *collectorlogsv1.ExportLogsServiceRequest {
+	records := make([]*logsv1.LogRecord, 0, len(messages))
+	for _, msg := range messages {
+		records = append(records, &logsv1.LogRecord{
+			SeverityText: "INFO",
+			Body:         &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: msg}},
+		})
+	}
+	return &collectorlogsv1.ExportLogsServiceRequest{
+		ResourceLogs: []*logsv1.ResourceLogs{{
+			ScopeLogs: []*logsv1.ScopeLogs{{
+				LogRecords: records,
+			}},
+		}},
+	}
+}
+
+func TestOTLPGRPCExportStructuredOutcomes(t *testing.T) {
+	t.Run("rate limit returns ResourceExhausted", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{err: ingest.ErrRateLimited},
+		}
+		_, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1"))
+		require.Error(t, err)
+		assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+	})
+
+	t.Run("capacity exceeded returns ResourceExhausted", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{err: ingest.ErrCapacityExceeded},
+		}
+		_, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1"))
+		require.Error(t, err)
+		assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+	})
+
+	t.Run("zero accepted with transient rejections returns Unavailable without internal detail", func(t *testing.T) {
+		const secret = "internal-redis:6379 password=secret"
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{
+				res: ingest.Response{
+					Accepted: 0,
+					Rejected: 1,
+					Errors:   []ingest.EventError{{Code: "spool_write_failed", Message: secret, Retryable: true}},
+				},
+			},
+		}
+		_, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1"))
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+		assert.NotContains(t, err.Error(), secret)
+	})
+
+	t.Run("partial transient rejection returns Unavailable so exporter retries", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{
+				res: ingest.Response{Accepted: 1, Rejected: 1},
+			},
+		}
+		_, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1", "evt-2"))
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	})
+
+	t.Run("all invalid returns InvalidArgument", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{
+				res: ingest.Response{Accepted: 0, Invalid: 2},
+			},
+		}
+		_, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1", "evt-2"))
+		require.Error(t, err)
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+
+	t.Run("mixed valid and non-retryable rejections returns OK with PartialSuccess", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{
+				res: ingest.Response{Accepted: 1, Invalid: 1, Quarantined: 1},
+			},
+		}
+		resp, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1", "evt-2", "evt-3"))
+		require.NoError(t, err)
+		require.NotNil(t, resp.PartialSuccess)
+		assert.Equal(t, int64(2), resp.PartialSuccess.RejectedLogRecords)
+		assert.Equal(t, "some log records failed validation", resp.PartialSuccess.ErrorMessage)
+	})
+
+	t.Run("full success returns empty response", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{
+				res: ingest.Response{Accepted: 2},
+			},
+		}
+		resp, err := svc.Export(context.Background(), makeOTLPLogsRequest("evt-1", "evt-2"))
+		require.NoError(t, err)
+		assert.Nil(t, resp.PartialSuccess)
+	})
+
+	t.Run("empty batch returns empty response", func(t *testing.T) {
+		svc := &otlpLogsServiceServer{
+			state: &structuredIngestState{
+				res: ingest.Response{Status: ingest.StatusAccepted},
+			},
+		}
+		resp, err := svc.Export(context.Background(), &collectorlogsv1.ExportLogsServiceRequest{})
+		require.NoError(t, err)
+		assert.Nil(t, resp.PartialSuccess)
+	})
+}
+
+func TestHTTPServerIngestStructuredOutcomes(t *testing.T) {
+	body := `{"event_id":"1"}` + "\n" + `{"event_id":"2"}` + "\n"
+	cfg := HTTPConfig{
+		IngestPath:   "/ingest",
+		MaxBodyBytes: 1024 * 1024,
+	}
+
+	tests := []struct {
+		name         string
+		state        *structuredIngestState
+		wantStatus   int
+		wantAccepted int
+		wantRejected int
+		wantInvalid  int
+	}{
+		{
+			name:         "all accepted returns 200",
+			state:        &structuredIngestState{res: ingest.Response{Accepted: 2}},
+			wantStatus:   http.StatusOK,
+			wantAccepted: 2,
+		},
+		{
+			name:         "zero accepted with rejections returns 503",
+			state:        &structuredIngestState{res: ingest.Response{Accepted: 0, Rejected: 2}},
+			wantStatus:   http.StatusServiceUnavailable,
+			wantRejected: 2,
+		},
+		{
+			name:        "all invalid returns 400",
+			state:       &structuredIngestState{res: ingest.Response{Accepted: 0, Invalid: 2}},
+			wantStatus:  http.StatusBadRequest,
+			wantInvalid: 2,
+		},
+		{
+			name:         "partial failure returns 207",
+			state:        &structuredIngestState{res: ingest.Response{Accepted: 1, Rejected: 1}},
+			wantStatus:   http.StatusMultiStatus,
+			wantAccepted: 1,
+			wantRejected: 1,
+		},
+		{
+			name:         "rate limited returns 429",
+			state:        &structuredIngestState{res: ingest.Response{Rejected: 2}, err: ingest.ErrRateLimited},
+			wantStatus:   http.StatusTooManyRequests,
+			wantRejected: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewHTTPServer(cfg, tt.state)
+			req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+			rec := httptest.NewRecorder()
+			srv.handleIngest(rec, req)
+
+			require.Equal(t, tt.wantStatus, rec.Code, "body=%s", rec.Body.String())
+			var out map[string]any
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+			assert.Equal(t, float64(tt.wantAccepted), out["accepted"])
+			assert.Equal(t, float64(tt.wantRejected), out["rejected"])
+			assert.Equal(t, float64(tt.wantInvalid), out["invalid"])
+		})
+	}
+}
+
+func TestGRPCIngestStructuredCountsAndUnavailable(t *testing.T) {
+	t.Run("ingestGRPCBatch propagates exact counts including deduped", func(t *testing.T) {
+		state := &structuredIngestState{
+			res: ingest.Response{Accepted: 2, Rejected: 1, Invalid: 1, Deduped: 1},
+		}
+		svc := &logIngestSvcServer{state: state}
+		resp, err := svc.Push(context.Background(), &EventBatch{
+			Events: []*Event{
+				{RawJson: `{"id":"1"}`},
+				{RawJson: `{"id":"2"}`},
+				{RawJson: `{"id":"3"}`},
+				{RawJson: `{"id":"4"}`},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), resp.Accepted)
+		assert.Equal(t, int64(1), resp.Rejected)
+		assert.Equal(t, int64(1), resp.Invalid)
+		assert.Equal(t, int64(1), resp.Deduped)
+	})
+
+	t.Run("ingestGRPCBatch returns Unavailable when all events rejected", func(t *testing.T) {
+		state := &structuredIngestState{
+			res: ingest.Response{Accepted: 0, Rejected: 2},
+		}
+		svc := &logIngestSvcServer{state: state}
+		_, err := svc.Push(context.Background(), &EventBatch{
+			Events: []*Event{{RawJson: `{"id":"1"}`}, {RawJson: `{"id":"2"}`}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	})
+
+	t.Run("collectorIngestServer returns Unavailable when all events rejected", func(t *testing.T) {
+		state := &structuredIngestState{
+			res: ingest.Response{Accepted: 0, Rejected: 1},
+		}
+		svc := &collectorIngestServer{state: state}
+		_, err := svc.Ingest(context.Background(), &lozav1.IngestBatch{
+			Events: []*lozav1.Event{{EventId: "evt-1", Service: "checkout"}},
+		})
+		require.Error(t, err)
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	})
+
+	t.Run("collectorIngestServer propagates exact counts", func(t *testing.T) {
+		state := &structuredIngestState{
+			res: ingest.Response{Accepted: 2, Rejected: 0, Invalid: 1, Quarantined: 1, Deduped: 1},
+		}
+		svc := &collectorIngestServer{state: state}
+		resp, err := svc.Ingest(context.Background(), &lozav1.IngestBatch{
+			Events: []*lozav1.Event{
+				{EventId: "evt-1", Service: "checkout"},
+				{EventId: "evt-2", Service: "checkout"},
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), resp.Accepted)
+		assert.Equal(t, int64(0), resp.Rejected)
+		assert.Equal(t, int64(1), resp.Invalid)
+		assert.Equal(t, int64(1), resp.Quarantined)
+		assert.Equal(t, int64(1), resp.Deduped)
 	})
 }
