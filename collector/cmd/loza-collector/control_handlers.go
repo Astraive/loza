@@ -238,8 +238,18 @@ func (s *collectorState) handleScopedQuery(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	query := fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
-	rows, err := db.QueryContext(ctx, query, scope.Name, scope.Environment, req.Limit)
+	var (
+		query string
+		args  []any
+	)
+	if scope.Environment != "" {
+		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
+		args = []any{scope.Name, scope.Environment, req.Limit}
+	} else {
+		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? LIMIT ?", table, collectorOwnershipColumn)
+		args = []any{scope.Name, req.Limit}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Error().Err(err).Msg("scoped query failed")
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed"})

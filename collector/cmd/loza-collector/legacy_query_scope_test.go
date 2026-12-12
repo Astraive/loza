@@ -130,3 +130,34 @@ func TestLegacyQueryEnforcesReadPermission(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyQueryWithoutEnvironmentScopeReadsAllCollectorEnvironments(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, collector VARCHAR, environment VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	for _, row := range [][3]string{
+		{"a-prod", "collector-a", "production"},
+		{"a-empty", "collector-a", ""},
+		{"b-prod", "collector-b", "production"},
+	} {
+		if _, err := db.Exec(`INSERT INTO events VALUES (?, ?, ?)`, row[0], row[1], row[2]); err != nil {
+			t.Fatalf("insert event: %v", err)
+		}
+	}
+	state := &collectorState{cfg: collectorConfig{duckDBTable: "events"}, queryDB: db}
+
+	rec := httptest.NewRecorder()
+	state.handleQuery(rec, legacyScopedRequest("collector-a", "", `{"limit":10}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "a-prod") || !strings.Contains(body, "a-empty") || strings.Contains(body, "b-prod") {
+		t.Fatalf("unscoped-env legacy query returned unexpected rows: %s", body)
+	}
+}

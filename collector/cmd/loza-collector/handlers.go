@@ -46,15 +46,19 @@ func isCanonicalCollectorRoute(r *http.Request) bool {
 	return r.PathValue("collector") != ""
 }
 
-func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
-	if !isCanonicalCollectorRoute(r) {
-		return publichttp.AuthorizedCollector{}, false
-	}
+func authorizedCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
 	scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context())
 	if !ok || strings.TrimSpace(scope.Name) == "" {
 		return publichttp.AuthorizedCollector{}, false
 	}
 	return scope, true
+}
+
+func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
+	if !isCanonicalCollectorRoute(r) {
+		return publichttp.AuthorizedCollector{}, false
+	}
+	return authorizedCollectorScope(r)
 }
 
 func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bool {
@@ -73,11 +77,15 @@ func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) 
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
 		return raw, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
-	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	if scope.Environment != "" {
+		if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
+			return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+		}
+		payload[environmentOwnershipColumn] = scope.Environment
+	} else if value, exists := payload[environmentOwnershipColumn]; !exists || value == nil {
+		payload[environmentOwnershipColumn] = ""
 	}
 	payload[collectorOwnershipColumn] = scope.Name
-	payload[environmentOwnershipColumn] = scope.Environment
 	stamped, err := json.Marshal(payload)
 	if err != nil {
 		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
@@ -112,7 +120,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// Auth is handled by middleware (auth.Middleware + auth.RequirePermission).
 	// When auth is disabled, middleware is not applied and requests pass through.
 
-	scope, scoped := canonicalCollectorScope(r)
+	scope, scoped := authorizedCollectorScope(r)
 	if isCanonicalCollectorRoute(r) && !scoped {
 		s.metrics.eventsRejected.Add(1)
 		writeJSON(w, http.StatusForbidden, ingestRejectResponse(requestID, "collector_scope_missing", "authorized collector scope is required", false))
