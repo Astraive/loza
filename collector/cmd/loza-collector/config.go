@@ -1866,6 +1866,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		emergencyRedaction:      fc.Privacy.EmergencyRedaction,
 		privacyAllowlist:        append([]string(nil), fc.Privacy.Allowlist...),
 		privacyBlocklist:        append([]string(nil), fc.Privacy.Blocklist...),
+		privacyBlocklistSet:     buildPrivacyBlocklistSet(fc.Privacy.Blocklist),
 		secretScan:              fc.Privacy.SecretScan,
 		rightToDeleteEnabled:    fc.Privacy.RightToDeleteEnabled,
 		receiverRegistry:        append([]string(nil), fc.Components.Receivers...),

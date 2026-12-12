@@ -204,6 +204,7 @@ type collectorConfig struct {
 	emergencyRedaction      bool
 	privacyAllowlist        []string
 	privacyBlocklist        []string
+	privacyBlocklistSet     map[string]struct{}
 	secretScan              bool
 	rightToDeleteEnabled    bool
 	receiverRegistry        []string

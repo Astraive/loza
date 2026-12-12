@@ -3,11 +3,19 @@ package bench
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/ingest"
+	"github.com/astraive/loza/collector/internal/processing"
+	"github.com/astraive/loza/collector/internal/validation"
 )
 
 // sampleEvent returns a realistic JSON event payload.
@@ -171,5 +179,183 @@ func BenchmarkIngestParseLarge(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		var parsed map[string]any
 		_ = json.Unmarshal(data, &parsed)
+	}
+}
+
+type noopSink struct{}
+
+func (noopSink) Name() string                                                    { return "noop" }
+func (noopSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error { return nil }
+func (noopSink) Flush(context.Context) error                                     { return nil }
+func (noopSink) Close(context.Context) error                                     { return nil }
+
+var defaultBenchPrivacyBlocklist = []string{
+	"password", "passwd", "secret", "token", "api_key", "apikey",
+	"authorization", "cookie", "set-cookie", "private_key",
+	"access_token", "refresh_token", "session",
+}
+
+func newBenchProcessor(b *testing.B) *processing.Processor {
+	b.Helper()
+	p, err := processing.New(processing.Config{
+		Schema: processing.SchemaConfig{
+			Mode:          "off",
+			SchemaVersion: "v1",
+			EventVersion:  "v1",
+		},
+		Privacy: processing.PrivacyConfig{
+			Mode:       "warn",
+			Blocklist:  defaultBenchPrivacyBlocklist,
+			SecretScan: true,
+		},
+	}, noopSink{}, nil, nil, nil)
+	if err != nil {
+		b.Fatalf("new processor: %v", err)
+	}
+	return p
+}
+
+// BenchmarkIngestEndToEndStandard measures the shared ParsedEvent pipeline
+// (ParseEvents -> ParseEventObject -> ExtractStringPathFromMap -> ProcessParsed)
+// on a standard event under default schema_governance.mode=off and privacy.mode=warn.
+func BenchmarkIngestEndToEndStandard(b *testing.B) {
+	p := newBenchProcessor(b)
+	defer func() { _ = p.Close() }()
+
+	raw := sampleEventJSON()
+	envelope, _ := json.Marshal(map[string]any{
+		"api_version": "v1",
+		"events":      []json.RawMessage{json.RawMessage(raw)},
+	})
+	ctx := context.Background()
+
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(envelope))
+		req.Header.Set("Content-Type", "application/json")
+		events, err := ingest.ParseEvents(req, 1<<20)
+		if err != nil || len(events) != 1 {
+			b.Fatalf("parse events: len=%d err=%v", len(events), err)
+		}
+		ev, err := processing.ParseEventObject(events[0])
+		if err != nil {
+			b.Fatalf("parse object: %v", err)
+		}
+		_, _ = validation.ExtractStringPathFromMap(ev.Data, "event_id")
+		res := p.ProcessParsed(ctx, ev)
+		if !res.Accepted || res.Err != nil {
+			b.Fatalf("process parsed: %+v", res)
+		}
+	}
+}
+
+// BenchmarkIngestEndToEndLarge measures the shared ParsedEvent pipeline on a
+// large event with 50+ attributes under default collector settings.
+func BenchmarkIngestEndToEndLarge(b *testing.B) {
+	p := newBenchProcessor(b)
+	defer func() { _ = p.Close() }()
+
+	evt := sampleEvent()
+	for j := 0; j < 50; j++ {
+		evt[fmt.Sprintf("attr_%d", j)] = fmt.Sprintf("value_%d", j)
+	}
+	raw, _ := json.Marshal(evt)
+	envelope, _ := json.Marshal(map[string]any{
+		"api_version": "v1",
+		"events":      []json.RawMessage{json.RawMessage(raw)},
+	})
+	ctx := context.Background()
+
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(envelope))
+		req.Header.Set("Content-Type", "application/json")
+		events, err := ingest.ParseEvents(req, 1<<20)
+		if err != nil || len(events) != 1 {
+			b.Fatalf("parse events: len=%d err=%v", len(events), err)
+		}
+		ev, err := processing.ParseEventObject(events[0])
+		if err != nil {
+			b.Fatalf("parse object: %v", err)
+		}
+		_, _ = validation.ExtractStringPathFromMap(ev.Data, "event_id")
+		res := p.ProcessParsed(ctx, ev)
+		if !res.Accepted || res.Err != nil {
+			b.Fatalf("process parsed: %+v", res)
+		}
+	}
+}
+
+// BenchmarkIngestEndToEndNDJSON measures a 100-event NDJSON batch through
+// ParseEvents fast-path and ProcessParsed.
+func BenchmarkIngestEndToEndNDJSON(b *testing.B) {
+	p := newBenchProcessor(b)
+	defer func() { _ = p.Close() }()
+
+	raw := sampleEventJSON()
+	var buf bytes.Buffer
+	for i := 0; i < 100; i++ {
+		buf.Write(raw)
+		buf.WriteByte('\n')
+	}
+	data := buf.Bytes()
+	ctx := context.Background()
+
+	b.SetBytes(int64(len(data)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(data))
+		req.Header.Set("Content-Type", "application/x-ndjson")
+		events, err := ingest.ParseEvents(req, 4<<20)
+		if err != nil || len(events) != 100 {
+			b.Fatalf("parse ndjson: len=%d err=%v", len(events), err)
+		}
+		for _, item := range events {
+			ev, err := processing.ParseEventObject(item)
+			if err != nil {
+				b.Fatalf("parse object: %v", err)
+			}
+			_, _ = validation.ExtractStringPathFromMap(ev.Data, "event_id")
+			res := p.ProcessParsed(ctx, ev)
+			if !res.Accepted || res.Err != nil {
+				b.Fatalf("process parsed: %+v", res)
+			}
+		}
+	}
+}
+
+// BenchmarkIngestEndToEndRedacted measures the single-marshal path when a
+// sensitive field triggers processor redaction.
+func BenchmarkIngestEndToEndRedacted(b *testing.B) {
+	p := newBenchProcessor(b)
+	defer func() { _ = p.Close() }()
+
+	evt := sampleEvent()
+	evt["password"] = "super-secret-value"
+	raw, _ := json.Marshal(evt)
+	ctx := context.Background()
+
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		ev, err := processing.ParseEventObject(raw)
+		if err != nil {
+			b.Fatalf("parse object: %v", err)
+		}
+		_, _ = validation.ExtractStringPathFromMap(ev.Data, "event_id")
+		res := p.ProcessParsed(ctx, ev)
+		if !res.Accepted || res.Err != nil {
+			b.Fatalf("process parsed: %+v", res)
+		}
 	}
 }
