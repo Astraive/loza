@@ -1,13 +1,16 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/astraive/loza/collector/internal/auth"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	_ "github.com/marcboeker/go-duckdb"
 )
@@ -200,5 +203,237 @@ func TestScopedTailAndReplayAreRejected(t *testing.T) {
 				t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
 			}
 		})
+	}
+}
+
+func TestScopedKeyCannotBypassLegacyOrCrossCollectorRoutes(t *testing.T) {
+	serverSecret := []byte("test-server-secret-32bytes!!!!!")
+	store := &memoryKeyStore{keys: make(map[string]*auth.KeyRecord)}
+
+	// Seed an admin key scoped to collector-b/live to create a scoped ingest key.
+	adminSecret := "admin-secret-value-123456"
+	adminKeyID := "adminkey01"
+	adminBearer := "lz_sec_live_" + adminKeyID + "_" + adminSecret
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          adminKeyID,
+		KeyID:       adminKeyID,
+		SecretHash:  auth.HashSecret(adminSecret, serverSecret),
+		Kind:        auth.KeyKindSecret,
+		AllowedEnvs: []string{"live"},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-b",
+			Environments: []string{"live"},
+			Permissions:  map[auth.Permission]bool{auth.PermProjectAdmin: true},
+		}},
+	}); err != nil {
+		t.Fatalf("seed admin key: %v", err)
+	}
+
+	// Seed a key that has BOTH a global role AND a CollectorGrant for collector-b/live.
+	hybridSecret := "hybrid-secret-value-12345"
+	hybridKeyID := "hybridkey1"
+	hybridBearer := "lz_sec_live_" + hybridKeyID + "_" + hybridSecret
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          hybridKeyID,
+		KeyID:       hybridKeyID,
+		SecretHash:  auth.HashSecret(hybridSecret, serverSecret),
+		Kind:        auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleIngestServer},
+		AllowedEnvs: []string{"live"},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-b",
+			Environments: []string{"live"},
+			Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+		}},
+	}); err != nil {
+		t.Fatalf("seed hybrid key: %v", err)
+	}
+
+	// Seed a legacy global-role key with no CollectorGrants (must remain compatible).
+	globalSecret := "global-secret-value-12345"
+	globalKeyID := "globalkey1"
+	globalBearer := "lz_sec_live_" + globalKeyID + "_" + globalSecret
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          globalKeyID,
+		KeyID:       globalKeyID,
+		SecretHash:  auth.HashSecret(globalSecret, serverSecret),
+		Kind:        auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleIngestServer},
+		AllowedEnvs: []string{"live"},
+	}); err != nil {
+		t.Fatalf("seed global key: %v", err)
+	}
+
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authDefaultCollector = "collector-a"
+	cfg.authCollectors = []string{"collector-a", "collector-b"}
+	cfg.rateLimitEnabled = false
+
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:            cfg,
+		ingestSink:     sink,
+		keyStore:       store,
+		keyCache:       auth.NewMemoryKeyCache(time.Minute, time.Minute),
+		keyRateLimiter: auth.NewKeyRateLimiter(),
+		serverSecret:   serverSecret,
+	}
+	mux := buildMux(state)
+
+	// 1. Create a scoped key via /collectors/collector-b/keys.
+	createReq := httptest.NewRequest(http.MethodPost, "/collectors/collector-b/keys", strings.NewReader(`{"kind":"sec","env":"live"}`))
+	createReq.Header.Set("Authorization", "Bearer "+adminBearer)
+	createReq.Header.Set("X-Loza-Env", "live")
+	createReq.Header.Set("Content-Type", "application/json")
+	createRec := httptest.NewRecorder()
+	mux.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create scoped key status = %d, want 201: %s", createRec.Code, createRec.Body.String())
+	}
+	var createResp map[string]any
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create key response: %v", err)
+	}
+	scopedKey, _ := createResp["key"].(string)
+	scopedKeyID, _ := createResp["key_id"].(string)
+
+	// Verify the stored KeyRecord has no global roles.
+	stored, err := store.FindByKeyID(context.Background(), scopedKeyID)
+	if err != nil || stored == nil {
+		t.Fatalf("lookup created key: rec=%v err=%v", stored, err)
+	}
+	if len(stored.Roles) != 0 {
+		t.Fatalf("scoped key attached global roles %v, want none", stored.Roles)
+	}
+
+	doIngest := func(path, bearer, env string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"event":"ping"}`))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Content-Type", "application/json")
+		if env != "" {
+			req.Header.Set("X-Loza-Env", env)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. Scoped key must fail with 403 on legacy /events and another collector route.
+	if rec := doIngest("/events", scopedKey, "live"); rec.Code != http.StatusForbidden {
+		t.Fatalf("scoped key on legacy /events status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doIngest("/collectors/collector-a/events", scopedKey, "live"); rec.Code != http.StatusForbidden {
+		t.Fatalf("scoped key on cross-collector route status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	// Scoped key succeeds on its granted collector and environment.
+	if rec := doIngest("/collectors/collector-b/events", scopedKey, "live"); rec.Code != http.StatusAccepted {
+		t.Fatalf("scoped key on granted collector status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Hybrid key (global role + CollectorGrants for collector-b) must also fail with 403 on legacy /events (default collector-a).
+	if rec := doIngest("/events", hybridBearer, "live"); rec.Code != http.StatusForbidden {
+		t.Fatalf("grant-bearing key on legacy /events status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Legacy global key without CollectorGrants retains backward compatibility on legacy /events.
+	if rec := doIngest("/events", globalBearer, "live"); rec.Code != http.StatusAccepted {
+		t.Fatalf("global key on legacy /events status = %d, want 202: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCanonicalSchemaAndBlueprintPublishAreRejectedWithoutMutation(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, raw VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+
+	serverSecret := []byte("test-server-secret-32bytes!!!!!")
+	store := &memoryKeyStore{keys: make(map[string]*auth.KeyRecord)}
+	adminSecret := "schema-admin-secret-12345"
+	adminKeyID := "schemaadm1"
+	adminBearer := "lz_sec_live_" + adminKeyID + "_" + adminSecret
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          adminKeyID,
+		KeyID:       adminKeyID,
+		SecretHash:  auth.HashSecret(adminSecret, serverSecret),
+		Kind:        auth.KeyKindSecret,
+		AllowedEnvs: []string{"live"},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"live"},
+			Permissions:  map[auth.Permission]bool{auth.PermProjectAdmin: true},
+		}},
+	}); err != nil {
+		t.Fatalf("seed admin key: %v", err)
+	}
+
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authDefaultCollector = "collector-a"
+	cfg.duckDBTable = "events"
+	initialRegistryLen := len(cfg.schemaRegistry)
+
+	state := &collectorState{
+		cfg:            cfg,
+		queryDB:        db,
+		keyStore:       store,
+		keyCache:       auth.NewMemoryKeyCache(time.Minute, time.Minute),
+		keyRateLimiter: auth.NewKeyRateLimiter(),
+		serverSecret:   serverSecret,
+	}
+	mux := buildMux(state)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "schema_publish",
+			path: "/collectors/collector-a/schema/publish",
+			body: `{"schema_version":"v2","event_version":"2.0","required_fields":["event_id","user_id"]}`,
+		},
+		{
+			name: "blueprint_publish",
+			path: "/collectors/collector-a/schema/blueprint",
+			body: `{"name":"custom_bp","columns":[{"name":"extra_col","path":"extra_col","type":"string","duckdb_type":"TEXT"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+adminBearer)
+			req.Header.Set("X-Loza-Env", "live")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
+			}
+			var response map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if response["error"] != "scoped_operation_unsupported" {
+				t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
+			}
+		})
+	}
+
+	if got := len(state.config().schemaRegistry); got != initialRegistryLen {
+		t.Fatalf("schemaRegistry length changed from %d to %d", initialRegistryLen, got)
+	}
+	var extraColCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'events' AND column_name = 'extra_col'`).Scan(&extraColCount); err != nil {
+		t.Fatalf("query duckdb columns: %v", err)
+	}
+	if extraColCount != 0 {
+		t.Fatalf("blueprint mutation altered DuckDB columns: extra_col count = %d", extraColCount)
 	}
 }

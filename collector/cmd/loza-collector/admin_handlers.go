@@ -140,7 +140,6 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 			KeyID:       keyID,
 			SecretHash:  secretHash,
 			Kind:        keyKind,
-			Roles:       []auth.Role{auth.RoleIngestServer},
 			AllowedEnvs: []string{env},
 		}
 		if scoped {
@@ -149,6 +148,8 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 				Environments: []string{scope.Environment},
 				Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
 			}}
+		} else {
+			newKey.Roles = []auth.Role{auth.RoleIngestServer}
 		}
 		if err := s.keyStore.CreateKey(newKey); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "key_store_error"})
