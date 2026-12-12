@@ -134,7 +134,7 @@ lql:
   expected_language_version: 0.1
   startup_timeout: 5s
   compile_timeout: 5s
-  # The stdio compiler protocol is sequential: one request must pair with one response.
+  # Number of warm pooled stdio compiler worker subprocesses (>= 1).
   max_concurrent_requests: 1
 
 retention:

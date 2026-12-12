@@ -113,11 +113,17 @@ duckdb:
 	}
 }
 
-func TestValidateFileConfigRejectsConcurrentLQLStdioRequests(t *testing.T) {
+func TestValidateFileConfigLQLMaxConcurrentRequests(t *testing.T) {
 	cfg := validFileConfig()
-	cfg.LQL.MaxConcurrentRequests = 2
-	if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "must be 1") {
-		t.Fatalf("expected sequential LQL stdio validation error, got %v", err)
+	cfg.LQL.MaxConcurrentRequests = 4
+	if err := validateFileConfig(cfg); err != nil {
+		t.Fatalf("expected pooled LQL concurrency=4 to be valid, got %v", err)
+	}
+	for _, invalid := range []int{0, -1, maxLQLConcurrentRequests + 1} {
+		cfg.LQL.MaxConcurrentRequests = invalid
+		if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "lql.max_concurrent_requests") {
+			t.Fatalf("expected validation error for max_concurrent_requests=%d, got %v", invalid, err)
+		}
 	}
 }
 
