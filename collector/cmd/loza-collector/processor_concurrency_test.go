@@ -67,10 +67,9 @@ func newDirectIngestBenchState(delay time.Duration) (*collectorState, *latencySi
 
 	sink := &latencySink{delay: delay}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:        cfg,
+		ingestSink: sink,
+		rng:        randSourceForTests(),
 	}
 	return state, sink
 }
@@ -213,10 +212,7 @@ func BenchmarkHandleIngestDirectModeConcurrent(b *testing.B) {
 				go func() {
 					defer wg.Done()
 					localLat := make([]time.Duration, 0, 64)
-					for {
-						if int(nextIdx.Add(1)) > b.N {
-							break
-						}
+					for int(nextIdx.Add(1)) <= b.N {
 						req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(payload))
 						req.Header.Set("Content-Type", "application/json")
 						rec := httptest.NewRecorder()
@@ -291,11 +287,10 @@ func TestIngestConcurrentWithReloadAndSchemaPublish(t *testing.T) {
 
 	sink := &latencySink{delay: 50 * time.Microsecond}
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Inf, 0),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
+		rng:         randSourceForTests(),
 	}
 	defer state.closeReliability()
 
