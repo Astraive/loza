@@ -57,12 +57,8 @@ while IFS= read -r md_file; do
             TOTAL=$((TOTAL + 1))
 
             if [ ! -e "$resolved" ]; then
-                # Try from repo root
-                from_root="$REPO_ROOT/$link_path"
-                if [ ! -e "$from_root" ]; then
-                    echo "BROKEN: ${md_file#${REPO_ROOT}/}:${line_num} -> $link_path"
-                    BROKEN=$((BROKEN + 1))
-                fi
+                echo "BROKEN: ${md_file#${REPO_ROOT}/}:${line_num} -> $link_path"
+                BROKEN=$((BROKEN + 1))
             fi
         done <<< "$matches"
     done < "$md_file"

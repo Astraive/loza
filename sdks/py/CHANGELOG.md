@@ -63,6 +63,12 @@
   `LOZA_HASH_SECRET` to share a stable key across processes; without it a
   random per-process key is used and hashes are not stable across restarts.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the Python SDK release version with the v0.4.1 umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed

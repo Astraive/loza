@@ -497,7 +497,7 @@ python ../../spec/conformance/runner.py --sdk python --group all
 - [docs/getting-started.md](docs/getting-started.md)
 - [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md)
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)
-- [docs/security.md](docs/security.md)
+- [docs/SECURITY.md](docs/SECURITY.md)
 - [docs/TESTING.md](docs/TESTING.md)
 
 ## Cross-Language Parity

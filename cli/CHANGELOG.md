@@ -16,6 +16,12 @@ All notable changes to this project are documented in this file.
   partial batches.
 
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the CLI release version with the v0.4.1 umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed

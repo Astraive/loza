@@ -29,7 +29,17 @@ fi
 
 # Run lint checks
 echo "--- Running doc lint ---"
-"$SCRIPT_DIR/lint-docs.sh" || { echo "WARN: Doc lint failed, continuing..."; }
+if ! bash "$SCRIPT_DIR/lint-docs.sh"; then
+    echo "ERROR: Doc lint failed. Aborting release." >&2
+    exit 1
+fi
+
+# Run doc version checks
+echo "--- Running doc version checks ---"
+if ! python3 "$SCRIPT_DIR/check_docs_versions.py"; then
+    echo "ERROR: Doc version checks failed. Aborting release." >&2
+    exit 1
+fi
 
 # Run conformance tests
 echo "--- Running conformance ---"
