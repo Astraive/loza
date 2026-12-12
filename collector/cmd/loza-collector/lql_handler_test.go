@@ -146,6 +146,36 @@ func TestHandleLQLQueryLimitHandling(t *testing.T) {
 	}
 }
 
+func TestHandleLQLQueryRespectsStricterPlanLimit(t *testing.T) {
+	connection := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "analytics", Backend: "duckdb"},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled:         false,
+			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
+		},
+		databaseConnections: map[string]database.Connection{"analytics": connection},
+		lqlCompiler:         fakeLQLCompiler{planLimit: 3},
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(`{"connection":"analytics","query":"from events","limit":50}`))
+	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+	recorder := httptest.NewRecorder()
+
+	state.HandleLQLQuery(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if connection.queries != 1 {
+		t.Fatalf("connection queries = %d, want 1", connection.queries)
+	}
+	if connection.lastLimit != 3 {
+		t.Fatalf("connection limit = %d, want plan limit 3", connection.lastLimit)
+	}
+}
+
 func TestHandleLQLQueryCompileErrorMapping(t *testing.T) {
 	t.Run("diagnostics return 400", func(t *testing.T) {
 		connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "duckdb"}}
