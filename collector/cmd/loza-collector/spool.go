@@ -346,7 +346,12 @@ func (s *collectorState) deliveryWorker() {
 
 func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 	raw := item.payload
-	if err := s.ensureProcessor(); err != nil {
+	ctx := s.reliabilityCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := s.processWithProcessor(ctx, raw)
+	if err != nil {
 		s.metrics.sinkWriteErrors.Add(1)
 		s.sinkHealthy.Store(false)
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
@@ -354,14 +359,6 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 		s.maybeWriteDLQ(raw, err)
 		return
 	}
-
-	ctx := s.reliabilityCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.processorMu.RLock()
-	result := s.processor.Process(ctx, raw)
-	s.processorMu.RUnlock()
 	if failures := result.Outcome.FailureCount(); failures > 0 {
 		s.metrics.sinkWriteErrors.Add(int64(failures))
 	}

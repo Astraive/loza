@@ -16,6 +16,7 @@ import (
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/fanout"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"golang.org/x/time/rate"
@@ -224,7 +225,7 @@ type collectorConfig struct {
 	retryJitter             bool
 	dlqEnabled              bool
 	dlqPath                 string
-	fanoutOutputs           []collectorFanoutOutput
+	fanoutOutputs           []fanout.Output
 	deliveryPolicy          string
 	fallbackEnabled         bool
 	fallbackOnPrimaryFail   bool
@@ -345,8 +346,8 @@ type collectorState struct {
 	deliveryWG          sync.WaitGroup
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
-	dedupeMu            sync.Mutex
-	dedupeSeenAt        map[string]time.Time
+	dedupeCacheOnce     sync.Once
+	dedupeCache         *processing.DedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
 	tailMu              sync.Mutex
@@ -355,6 +356,8 @@ type collectorState struct {
 	processor           *processing.Processor
 	processorClosed     bool
 	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
+	schemaFieldsCacheMu sync.Mutex
+	schemaFieldsCache   map[schemaFieldsCacheKey]schemaFieldsCacheEntry
 	cortexBridge        *cortexBridgeClient
 	queryDB             *sql.DB
 	queryConnection     database.Connection

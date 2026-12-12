@@ -272,19 +272,17 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			// Direct mode - processor handles delivery with deduplication
-			if err := s.ensureProcessor(); err != nil {
+			if limitsEnabled && cfg.maxEventBytes > 0 {
+				ev.MaxEventBytes = cfg.maxEventBytes
+			}
+			result, err := s.processParsedWithProcessor(r.Context(), ev)
+			if err != nil {
 				s.metrics.eventsRejected.Add(1)
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				resp.AddRejected(i, eventID, "pipeline_not_initialized", err.Error(), true)
 				continue
 			}
-			if limitsEnabled && cfg.maxEventBytes > 0 {
-				ev.MaxEventBytes = cfg.maxEventBytes
-			}
-			s.processorMu.RLock()
-			result := s.processor.ProcessParsed(r.Context(), ev)
-			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
@@ -596,17 +594,15 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				}
 			}
 		} else {
-			if err := s.ensureProcessor(); err != nil {
+			if limitsEnabled && cfg.maxEventBytes > 0 {
+				ev.MaxEventBytes = cfg.maxEventBytes
+			}
+			result, err := s.processParsedWithProcessor(ctx, ev)
+			if err != nil {
 				s.sinkHealthy.Store(false)
 				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 				continue
 			}
-			if limitsEnabled && cfg.maxEventBytes > 0 {
-				ev.MaxEventBytes = cfg.maxEventBytes
-			}
-			s.processorMu.RLock()
-			result := s.processor.ProcessParsed(ctx, ev)
-			s.processorMu.RUnlock()
 			if failures := result.Outcome.FailureCount(); failures > 0 {
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
