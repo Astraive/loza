@@ -1,13 +1,16 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/astraive/loza/collector/internal/auth"
 	"github.com/graphql-go/graphql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -189,4 +192,224 @@ func TestGraphQLServerRejectsOversizedBody(t *testing.T) {
 		defer resp.Body.Close()
 		assert.Equal(t, http.StatusOK, resp.StatusCode)
 	})
+}
+
+type graphqlTestKeyStore struct {
+	records map[string]*auth.KeyRecord
+}
+
+func (s *graphqlTestKeyStore) FindByKeyID(_ context.Context, keyID string) (*auth.KeyRecord, error) {
+	return s.records[keyID], nil
+}
+
+func mustParseCIDR(t *testing.T, cidr string) *net.IPNet {
+	t.Helper()
+	_, ipNet, err := net.ParseCIDR(cidr)
+	require.NoError(t, err)
+	return ipNet
+}
+
+func TestGraphQLServerAuthPermissions(t *testing.T) {
+	serverSecret := []byte("graphql-test-server-secret")
+	store := &graphqlTestKeyStore{
+		records: map[string]*auth.KeyRecord{
+			"kpub01": {
+				ID:             "id_pub",
+				KeyID:          "kpub01",
+				Kind:           auth.KeyKindPublic,
+				Roles:          []auth.Role{auth.RoleIngestPublic},
+				SecretHash:     auth.HashSecret("pubsecret", serverSecret),
+				AllowedOrigins: []string{"https://app.example.test"},
+			},
+			"ksrv01": {
+				ID:         "id_srv",
+				KeyID:      "ksrv01",
+				Kind:       auth.KeyKindSecret,
+				Roles:      []auth.Role{auth.RoleIngestServer},
+				SecretHash: auth.HashSecret("srvsecret", serverSecret),
+			},
+			"kent01": {
+				ID:         "id_ent",
+				KeyID:      "kent01",
+				Kind:       auth.KeyKindSecret,
+				Roles:      []auth.Role{auth.RoleIngestEnterprise},
+				SecretHash: auth.HashSecret("entsecret", serverSecret),
+			},
+			"kro01": {
+				ID:         "id_ro",
+				KeyID:      "kro01",
+				Kind:       auth.KeyKindSecret,
+				Roles:      []auth.Role{auth.RoleProjectReadonly},
+				SecretHash: auth.HashSecret("rosecret", serverSecret),
+			},
+			"kop01": {
+				ID:         "id_op",
+				KeyID:      "kop01",
+				Kind:       auth.KeyKindSecret,
+				Roles:      []auth.Role{auth.RoleProjectOperator},
+				SecretHash: auth.HashSecret("opsecret", serverSecret),
+			},
+			"kadm01": {
+				ID:         "id_adm",
+				KeyID:      "kadm01",
+				Kind:       auth.KeyKindSecret,
+				Roles:      []auth.Role{auth.RoleProjectAdmin},
+				SecretHash: auth.HashSecret("admsecret", serverSecret),
+			},
+		},
+	}
+
+	cache := auth.NewMemoryKeyCache(10*time.Second, 5*time.Second)
+	defer cache.Close()
+
+	srv := NewGraphQLServer(GraphQLConfig{Enabled: true, Port: "127.0.0.1:0"}, &mockState{}).
+		WithAuth(store, cache, serverSecret)
+	schema := testGraphQLSchema(t)
+
+	handlers := []struct {
+		name string
+		h    http.Handler
+	}{
+		{name: "newHandler", h: srv.newHandler(schema)},
+		{name: "handler", h: srv.handler(schema)},
+	}
+
+	tests := []struct {
+		name       string
+		authHeader string
+		origin     string
+		wantStatus int
+	}{
+		{
+			name:       "unauthenticated rejected with 401",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "ingest public key rejected with 403",
+			authHeader: "Bearer lz_pub_live_kpub01_pubsecret",
+			origin:     "https://app.example.test",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "ingest server key rejected with 403",
+			authHeader: "Bearer lz_sec_live_ksrv01_srvsecret",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "ingest enterprise key rejected with 403",
+			authHeader: "Bearer lz_sec_live_kent01_entsecret",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "project readonly key permitted with 200",
+			authHeader: "Bearer lz_sec_live_kro01_rosecret",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "project operator key permitted with 200",
+			authHeader: "Bearer lz_sec_live_kop01_opsecret",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "project admin key permitted with 200",
+			authHeader: "Bearer lz_sec_live_kadm01_admsecret",
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, hb := range handlers {
+		t.Run(hb.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/graphql", strings.NewReader(`{"query":"{ health }"}`))
+					req.Header.Set("Content-Type", "application/json")
+					if tt.authHeader != "" {
+						req.Header.Set("Authorization", tt.authHeader)
+					}
+					if tt.origin != "" {
+						req.Header.Set("Origin", tt.origin)
+					}
+					rec := httptest.NewRecorder()
+					hb.h.ServeHTTP(rec, req)
+					assert.Equal(t, tt.wantStatus, rec.Code)
+				})
+			}
+		})
+	}
+}
+
+func TestGraphQLServerTrustedProxies(t *testing.T) {
+	serverSecret := []byte("graphql-test-server-secret")
+	store := &graphqlTestKeyStore{
+		records: map[string]*auth.KeyRecord{
+			"kip01": {
+				ID:         "id_ip",
+				KeyID:      "kip01",
+				Kind:       auth.KeyKindSecret,
+				Roles:      []auth.Role{auth.RoleProjectReadonly},
+				SecretHash: auth.HashSecret("ipsecret", serverSecret),
+				AllowedIPs: []string{"203.0.113.10"},
+			},
+		},
+	}
+
+	cache := auth.NewMemoryKeyCache(10*time.Second, 5*time.Second)
+	defer cache.Close()
+
+	trusted := []*net.IPNet{mustParseCIDR(t, "10.0.0.0/8")}
+	srv := NewGraphQLServer(GraphQLConfig{Enabled: true, Port: "127.0.0.1:0"}, &mockState{}).
+		WithAuth(store, cache, serverSecret).
+		WithTrustedProxies(trusted)
+	schema := testGraphQLSchema(t)
+
+	handlers := []struct {
+		name string
+		h    http.Handler
+	}{
+		{name: "newHandler", h: srv.newHandler(schema)},
+		{name: "handler", h: srv.handler(schema)},
+	}
+
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		wantStatus int
+	}{
+		{
+			name:       "trusted proxy forwards allowed client IP",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "203.0.113.10",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "trusted proxy rejects spoofed XFF when rightmost untrusted IP is disallowed",
+			remoteAddr: "10.0.0.1:1234",
+			xff:        "203.0.113.10, 198.51.100.20",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "untrusted peer cannot spoof allowed IP via XFF",
+			remoteAddr: "198.51.100.20:1234",
+			xff:        "203.0.113.10",
+			wantStatus: http.StatusUnauthorized,
+		},
+	}
+
+	for _, hb := range handlers {
+		t.Run(hb.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/graphql", strings.NewReader(`{"query":"{ health }"}`))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Authorization", "Bearer lz_sec_live_kip01_ipsecret")
+					req.RemoteAddr = tt.remoteAddr
+					req.Header.Set("X-Forwarded-For", tt.xff)
+					rec := httptest.NewRecorder()
+					hb.h.ServeHTTP(rec, req)
+					assert.Equal(t, tt.wantStatus, rec.Code)
+				})
+			}
+		})
+	}
 }

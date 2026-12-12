@@ -41,7 +41,7 @@ fn collector_ack_behavior_fixtures() {
         let handle = thread::spawn(move || {
             let started = Instant::now();
             let mut accepted = 0usize;
-            while accepted < 3 && started.elapsed() < Duration::from_secs(5) {
+            while accepted < 4 && started.elapsed() < Duration::from_secs(5) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         accepted += 1;

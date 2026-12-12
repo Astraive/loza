@@ -304,7 +304,7 @@ func printHelp() {
 	output.PrintSection("LOZA CLI v" + version.Version)
 	fmt.Println("\nData Plane (collector):")
 	fmt.Println("  emit         Emit events to collector")
-	fmt.Println("  query        Query events via SQL")
+	fmt.Println("  query        Query events via LQL (or --raw-sql for SQL)")
 	fmt.Println("  tail         Stream events from collector")
 	fmt.Println("  watch        Live event viewer with filters")
 	fmt.Println("  status       Show collector status")
