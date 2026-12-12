@@ -258,6 +258,8 @@ class Pipeline:
         sinks: Iterable[object],
         queue_size: int = 8192,
         max_batch_bytes: int = 256 * 1024,
+        batch_size: int = 100,
+        flush_interval_ms: int = 0,
         retry_policy: RetryPolicy | None = None,
         offline_buffer: MemoryOfflineBuffer | DiskOfflineBuffer | None = None,
         error_handler: Callable[[Exception], None] | None = None,
@@ -267,6 +269,8 @@ class Pipeline:
         self.queue: Queue[str] = Queue(maxsize=queue_size)
         self.stop = Event()
         self.max_batch_bytes = max_batch_bytes
+        self.batch_size = max(1, batch_size)
+        self.flush_interval_ms = max(0, flush_interval_ms)
         self.retry_policy = retry_policy or RetryPolicy()
         self.offline_buffer = offline_buffer
         self.error_handler = error_handler
@@ -432,7 +436,7 @@ class Pipeline:
             self._lock.release()
 
     def drain_once(self, deadline: float | None = None) -> int:
-        batcher = ByteBatcher(self.max_batch_bytes)
+        batcher = ByteBatcher(self.max_batch_bytes, max_events=self.batch_size)
         drained = 0
         try:
             while True:
@@ -553,7 +557,8 @@ class Pipeline:
             self._lock.release()
 
     def _run_worker(self) -> None:
-        batcher = ByteBatcher(self.max_batch_bytes)
+        batcher = ByteBatcher(self.max_batch_bytes, max_events=self.batch_size)
+        batch_deadline: float | None = None
         while True:
             events: list[str] | None = None
             write_deadline: float | None = None
@@ -561,12 +566,14 @@ class Pipeline:
                 while self._flush_requested:
                     if batcher.pending:
                         events = batcher.drain()
+                        batch_deadline = None
                         write_deadline = self._worker_deadline
                         break
                     self._work_condition.wait()
                 if events is None:
                     if self.stop.is_set() and self.queue.empty():
                         events = batcher.drain()
+                        batch_deadline = None
                         write_deadline = self._worker_deadline
                         if not events:
                             return
@@ -575,21 +582,41 @@ class Pipeline:
                             encoded = self.queue.get_nowait()
                         except Empty:
                             if batcher.pending:
+                                if (
+                                    self.flush_interval_ms > 0
+                                    and not self._flush_requested
+                                    and not self.stop.is_set()
+                                ):
+                                    if batch_deadline is None:
+                                        batch_deadline = time.monotonic() + (self.flush_interval_ms / 1000.0)
+                                    remaining = batch_deadline - time.monotonic()
+                                    if remaining > 0:
+                                        self._work_condition.wait(remaining)
+                                        continue
                                 events = batcher.drain()
+                                batch_deadline = None
                                 if self._flush_requested or self.stop.is_set():
                                     write_deadline = self._worker_deadline
                             else:
+                                batch_deadline = None
                                 self._work_condition.wait()
                                 continue
                         else:
                             had_pending = batcher.pending > 0
                             if not had_pending:
                                 self._inflight += 1
+                                if self.flush_interval_ms > 0:
+                                    batch_deadline = time.monotonic() + (self.flush_interval_ms / 1000.0)
                             flushed = batcher.push(encoded)
                             if flushed:
                                 if had_pending:
                                     self._inflight += 1
                                 events = flushed
+                                batch_deadline = (
+                                    time.monotonic() + (self.flush_interval_ms / 1000.0)
+                                    if batcher.pending and self.flush_interval_ms > 0
+                                    else None
+                                )
                                 if self._flush_requested or self.stop.is_set():
                                     write_deadline = self._worker_deadline
                                 self._work_condition.notify_all()
@@ -668,7 +695,8 @@ class Pipeline:
                 if self._flush_requested or self.stop.is_set():
                     deadline = self._worker_deadline
         last_error: Exception | None = None
-        for attempt in range(1, self.retry_policy.max_attempts + 1):
+        max_attempts = 1 if getattr(sink, "_handles_retries", False) else self.retry_policy.max_attempts
+        for attempt in range(1, max_attempts + 1):
             try:
                 if deadline is None:
                     write_batch = getattr(sink, "write_batch", None)
@@ -695,10 +723,10 @@ class Pipeline:
                 raise
             except Exception as exc:
                 last_error = exc
-                self.stats.increase("retried", int(attempt < self.retry_policy.max_attempts))
+                self.stats.increase("retried", int(attempt < max_attempts))
                 if self._metrics is not None:
                     self._metrics.on_retry(attempt)
-                if attempt < self.retry_policy.max_attempts:
+                if attempt < max_attempts:
                     delay = self.retry_policy.delay(attempt)
                     if deadline is not None:
                         remaining = _remaining_timeout(deadline, "sink write")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import gzip as gzip_mod
 import json
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -18,16 +19,17 @@ except NameError:
 from ...core.http_client import (
     _build_ingest_body,
     _collector_response_outcome,
+    _extract_retry_after_seconds,
     _open_with_redirect_guard,
     _decode_event,
     _parse_collector_response_body,
-    _parse_retry_after,
     _retry_delay,
     _validate_auth_requires_https,
     _validate_basic_auth_endpoint,
     _validate_credentialed_endpoint,
     _validate_collector_endpoint,
 )
+from ...generated.spec_contract import DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_MAX_RETRIES
 from ...version import SDK_VERSION
 
 
@@ -35,9 +37,8 @@ from ...version import SDK_VERSION
 class HTTPBatchSink:
     """Collector HTTP batch sink.
 
-    The SDK stays lightweight: this sink only serializes a batch envelope and
-    posts it to a collector endpoint. Retries, routing, fanout, and heavy
-    backend delivery remain collector responsibilities.
+    The SDK stays lightweight: this sink buffers and serializes batch envelopes
+    and posts them to a collector endpoint with contract-driven retry handling.
     """
 
     endpoint: str
@@ -49,13 +50,20 @@ class HTTPBatchSink:
     sdk_version: str = SDK_VERSION
     service: str = ""
     timeout: float = 2.0
-    retries: int = 2
+    retries: int = DEFAULT_MAX_RETRIES
     base_delay: float = 0.1
     max_delay: float = 30.0
     enable_compression: bool = True
     ndjson: bool = False
+    batch_size: int = 1
+    flush_interval_ms: int = DEFAULT_FLUSH_INTERVAL_MS
     stats_handler: Any = None
+    _handles_retries: bool = field(default=True, init=False, repr=False)
     _last_response: dict | None = field(default=None, init=False, repr=False)
+    _buffer: list[str] = field(default_factory=list, init=False, repr=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _timer: threading.Timer | None = field(default=None, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         _validate_collector_endpoint(self.endpoint)
@@ -66,6 +74,8 @@ class HTTPBatchSink:
         # A negative count makes range(retries + 1) empty, sending no request and
         # silently dropping the batch. Treat it as "no retries" instead.
         self.retries = max(0, self.retries)
+        self.batch_size = max(1, self.batch_size)
+        self.flush_interval_ms = max(0, self.flush_interval_ms)
         _validate_credentialed_endpoint(self.endpoint, self.api_key, self.username, self.password)
 
     def _auth_headers(self) -> dict[str, str]:
@@ -78,8 +88,46 @@ class HTTPBatchSink:
             return {self.auth_header: f"Basic {token}"}
         return {}
 
+    def _schedule_timer_locked(self) -> None:
+        if self._closed or self._timer is not None or self.flush_interval_ms <= 0 or not self._buffer:
+            return
+        timer = threading.Timer(self.flush_interval_ms / 1000.0, self._timer_flush)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+
+    def _cancel_timer_locked(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _timer_flush(self) -> None:
+        try:
+            self.flush()
+        except Exception as exc:
+            if self.stats_handler is not None:
+                on_delivery_failed = getattr(self.stats_handler, "on_delivery_failed", None)
+                if callable(on_delivery_failed):
+                    try:
+                        on_delivery_failed(None, exc)
+                    except Exception:
+                        pass
+
     def write(self, encoded: str) -> None:
-        self.write_batch([encoded])
+        if self.batch_size <= 1:
+            self.write_batch([encoded])
+            return
+        batch_to_send: list[str] | None = None
+        with self._lock:
+            self._buffer.append(encoded)
+            if len(self._buffer) >= self.batch_size:
+                self._cancel_timer_locked()
+                batch_to_send = self._buffer
+                self._buffer = []
+            else:
+                self._schedule_timer_locked()
+        if batch_to_send is not None:
+            self.write_batch(batch_to_send)
 
     def write_batch(self, encoded_events: Iterable[str]) -> None:
         events_list = list(encoded_events)
@@ -124,7 +172,7 @@ class HTTPBatchSink:
                 outcome, reason = _collector_response_outcome(status, parsed)
                 if outcome == "success":
                     return
-                retry_after = _parse_retry_after(headers_obj.get("Retry-After") if headers_obj else None)
+                retry_after = _extract_retry_after_seconds(headers_obj, parsed)
                 last_error = RuntimeError(
                     f"collector reported {'retryable batch errors' if outcome == 'retryable' else 'batch failure'}: {reason}"
                 )
@@ -132,7 +180,7 @@ class HTTPBatchSink:
                     time.sleep(_retry_delay(attempt, self.base_delay, self.max_delay, retry_after))
                     continue
                 raise last_error
-            except (URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            except (URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 last_error = exc
                 if attempt < self.retries:
                     time.sleep(_retry_delay(attempt, self.base_delay, self.max_delay))
@@ -162,9 +210,20 @@ class HTTPBatchSink:
         return self._last_response
 
     def flush(self) -> None:
+        with self._lock:
+            self._cancel_timer_locked()
+            if not self._buffer:
+                return None
+            batch = self._buffer
+            self._buffer = []
+        self.write_batch(batch)
         return None
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._cancel_timer_locked()
+        self.flush()
         return None
 
 

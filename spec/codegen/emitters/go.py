@@ -28,7 +28,20 @@ const (
 \tLOZAEventVersion     = "{contract["event_version"]}"
 \tLOZAIngestAPIVersion = "{contract["api_version"]}"
 \tMaxEventBytes        = {contract["limits"]["max_event_size_bytes"]}
+\tMaxBatchEvents       = {contract["limits"]["max_batch_events"]}
 \tMaxBatchBytes        = {contract["limits"]["max_batch_size_bytes"]}
+
+\tDefaultContentType     = "{contract["transport"]["default_content_type"]}"
+\tDefaultEncoding        = "{contract["transport"]["default_encoding"]}"
+\tDefaultCompression     = {str(contract["transport"]["default_compression"]).lower()}
+\tDefaultNDJSON          = {str(contract["transport"]["default_ndjson"]).lower()}
+\tDefaultBatchSize       = {contract["transport"]["default_batch_size"]}
+\tDefaultFlushIntervalMS = {contract["transport"]["default_flush_interval_ms"]}
+\tDefaultMaxRetries      = {contract["transport"]["default_max_retries"]}
+\tDefaultTotalAttempts   = {contract["transport"]["default_total_attempts"]}
+\tDefaultBaseDelayMS     = {contract["transport"]["default_base_delay_ms"]}
+\tDefaultMaxDelayMS      = {contract["transport"]["default_max_delay_ms"]}
+\tDefaultTimeoutMS       = {contract["transport"]["default_timeout_ms"]}
 )
 
 var rfc3339Pattern = regexp.MustCompile(`^(\\d{{4}}-\\d{{2}}-\\d{{2}}T\\d{{2}}:\\d{{2}}:\\d{{2}}(?:\\.\\d+)?(?:Z|[+-]\\d{{2}}:\\d{{2}}))$`)
@@ -46,14 +59,18 @@ type IngestEnvelope struct {{
 }}
 
 type EventAck struct {{
+\tIndex     *int   `json:"index,omitempty"`
 \tEventID   string `json:"event_id,omitempty"`
 \tStatus    string `json:"status,omitempty"`
 \tRetryable bool   `json:"retryable,omitempty"`
 \tReason    string `json:"reason,omitempty"`
+\tCode      string `json:"code,omitempty"`
 \tMessage   string `json:"message,omitempty"`
+\tDuplicate bool   `json:"duplicate,omitempty"`
 }}
 
 type EventError struct {{
+\tIndex     *int   `json:"index,omitempty"`
 \tCode      string `json:"code,omitempty"`
 \tMessage   string `json:"message,omitempty"`
 \tRetryable bool   `json:"retryable,omitempty"`
@@ -62,16 +79,19 @@ type EventError struct {{
 }}
 
 type CollectorResponse struct {{
-\tRequestID string       `json:"request_id,omitempty"`
-\tStatus    string       `json:"status,omitempty"`
-\tAccepted  int          `json:"accepted,omitempty"`
-\tRejected  int          `json:"rejected,omitempty"`
-\tInvalid   int          `json:"invalid,omitempty"`
-\tDeduped   int          `json:"deduped,omitempty"`
-\tReason    string       `json:"reason,omitempty"`
-\tError     string       `json:"error,omitempty"`
-\tAcks      []EventAck   `json:"acks,omitempty"`
-\tErrors    []EventError `json:"errors,omitempty"`
+\tRequestID    string       `json:"request_id,omitempty"`
+\tStatus       string       `json:"status,omitempty"`
+\tAccepted     int          `json:"accepted,omitempty"`
+\tRejected     int          `json:"rejected,omitempty"`
+\tInvalid      int          `json:"invalid,omitempty"`
+\tQuarantined  int          `json:"quarantined,omitempty"`
+\tDuplicates   int          `json:"duplicates,omitempty"`
+\tDeduped      int          `json:"deduped,omitempty"`
+\tRetryAfterMS *int         `json:"retry_after_ms,omitempty"`
+\tReason       string       `json:"reason,omitempty"`
+\tError        string       `json:"error,omitempty"`
+\tAcks         []EventAck   `json:"acks,omitempty"`
+\tErrors       []EventError `json:"errors,omitempty"`
 }}
 
 type ValidationError struct {{
@@ -173,39 +193,159 @@ func ParseCollectorResponse(raw []byte) (CollectorResponse, error) {{
 \treturn payload, err
 }}
 
+func ClampRetryDelayMS(delayMS, maxDelayMS int) int {{
+\tif maxDelayMS <= 0 || delayMS <= 0 {{
+\t\treturn 0
+\t}}
+\tif delayMS > maxDelayMS {{
+\t\treturn maxDelayMS
+\t}}
+\treturn delayMS
+}}
+
 func (r CollectorResponse) RetryableError() (bool, string) {{
 \tfor _, item := range r.Errors {{
 \t\tif item.Retryable {{
-\t\t\treturn true, firstNonEmpty(item.Message, item.Code)
+\t\t\treturn true, firstNonEmpty(item.Message, item.Code, "retryable_error")
 \t\t}}
 \t}}
 \tfor _, ack := range r.Acks {{
 \t\tif ack.Retryable {{
-\t\t\treturn true, firstNonEmpty(ack.Message, ack.Reason, ack.Status)
+\t\t\treturn true, firstNonEmpty(ack.Message, ack.Reason, ack.Status, "retryable_ack")
 \t\t}}
 \t}}
 \treturn false, ""
 }}
 
-func (r CollectorResponse) PermanentFailure() (bool, string) {{
-\tif r.Rejected <= 0 && r.Invalid <= 0 && r.Status != "partial" && r.Status != "rejected" && r.Status != "invalid" {{
-\t\treturn false, ""
+func (r CollectorResponse) matchedQuarantinedErrors() []bool {{
+\tmatched := make([]bool, len(r.Errors))
+\tif r.Quarantined <= 0 || r.Rejected > 0 || r.Invalid > 0 || r.Status == "rejected" || r.Status == "invalid" {{
+\t\treturn matched
+\t}}
+\teventIndexes := make(map[string]map[int]struct{{}})
+\taddEventIndex := func(eventID string, index *int) {{
+\t\tif eventID == "" || index == nil {{
+\t\t\treturn
+\t\t}}
+\t\tif eventIndexes[eventID] == nil {{
+\t\t\teventIndexes[eventID] = make(map[int]struct{{}})
+\t\t}}
+\t\teventIndexes[eventID][*index] = struct{{}}{{}}
 \t}}
 \tfor _, ack := range r.Acks {{
-\t\tif ack.Retryable {{
+\t\taddEventIndex(ack.EventID, ack.Index)
+\t}}
+\tfor _, item := range r.Errors {{
+\t\taddEventIndex(item.EventID, item.Index)
+\t}}
+\tquarantineKeys := make([]string, len(r.Acks))
+\tquarantineKeyIDs := make(map[string]string)
+\tconflictingKeys := make(map[string]bool)
+\tambiguous := false
+\tfor i, ack := range r.Acks {{
+\t\tif ack.Status != "quarantined" || ack.Retryable {{
 \t\t\tcontinue
 \t\t}}
-\t\tif ack.Status == "rejected" || ack.Status == "invalid" {{
+\t\tkey := ""
+\t\tswitch {{
+\t\tcase ack.Index != nil:
+\t\t\tkey = fmt.Sprintf("index:%d", *ack.Index)
+\t\tcase ack.EventID != "":
+\t\t\tswitch indexes := eventIndexes[ack.EventID]; len(indexes) {{
+\t\t\tcase 0:
+\t\t\t\tkey = "event:" + ack.EventID
+\t\t\tcase 1:
+\t\t\t\tfor idx := range indexes {{
+\t\t\t\t\tkey = fmt.Sprintf("index:%d", idx)
+\t\t\t\t}}
+\t\t\tdefault:
+\t\t\t\tambiguous = true
+\t\t\t\tkey = fmt.Sprintf("ambiguous-event:%d", i)
+\t\t\t}}
+\t\tdefault:
+\t\t\tkey = fmt.Sprintf("position:%d", i)
+\t\t}}
+\t\tquarantineKeys[i] = key
+\t\tif prevID := quarantineKeyIDs[key]; prevID != "" && ack.EventID != "" && prevID != ack.EventID {{
+\t\t\tconflictingKeys[key] = true
+\t\t}} else if ack.EventID != "" {{
+\t\t\tquarantineKeyIDs[key] = ack.EventID
+\t\t}}
+\t}}
+\tdistinct := make(map[string]struct{{}})
+\tfor _, key := range quarantineKeys {{
+\t\tif key != "" {{
+\t\t\tdistinct[key] = struct{{}}{{}}
+\t\t}}
+\t}}
+\tif !ambiguous && len(distinct) == r.Quarantined {{
+\t\tfor i, ack := range r.Acks {{
+\t\t\tkey := quarantineKeys[i]
+\t\t\tif key == "" || conflictingKeys[key] {{
+\t\t\t\tcontinue
+\t\t\t}}
+\t\t\tfor j, item := range r.Errors {{
+\t\t\t\tif item.Retryable {{
+\t\t\t\t\tcontinue
+\t\t\t\t}}
+\t\t\t\tidentifiersAgree := item.EventID == "" || ack.EventID == "" || item.EventID == ack.EventID
+\t\t\t\tsameIndex := item.Index != nil && ack.Index != nil && *item.Index == *ack.Index
+\t\t\t\tsameEventID := item.EventID != "" && item.EventID == ack.EventID &&
+\t\t\t\t\tlen(eventIndexes[item.EventID]) <= 1 &&
+\t\t\t\t\t(item.Index == nil || ack.Index == nil || *item.Index == *ack.Index)
+\t\t\t\tif identifiersAgree && (sameIndex || sameEventID) {{
+\t\t\t\t\tmatched[j] = true
+\t\t\t\t}}
+\t\t\t}}
+\t\t}}
+\t}}
+\treturn matched
+}}
+
+func (r CollectorResponse) SummaryMessage() string {{
+\treturn firstNonEmpty(r.Error, r.Reason, fmt.Sprintf("accepted=%d rejected=%d invalid=%d", r.Accepted, r.Rejected, r.Invalid))
+}}
+
+func (r CollectorResponse) PermanentFailure() (bool, string) {{
+\tmatched := r.matchedQuarantinedErrors()
+\tfor i, item := range r.Errors {{
+\t\tif item.Retryable || matched[i] {{
+\t\t\tcontinue
+\t\t}}
+\t\treturn true, firstNonEmpty(item.Message, item.Code, "permanent collector error")
+\t}}
+\tfor _, ack := range r.Acks {{
+\t\tif !ack.Retryable && (ack.Status == "rejected" || ack.Status == "invalid") {{
 \t\t\treturn true, firstNonEmpty(ack.Message, ack.Reason, ack.Status)
 \t\t}}
 \t}}
-\tfor _, item := range r.Errors {{
-\t\tif item.Retryable {{
-\t\t\tcontinue
-\t\t}}
-\t\treturn true, firstNonEmpty(item.Message, item.Code)
+\tif r.Status == "rejected" || r.Status == "invalid" || r.Rejected > 0 || r.Invalid > 0 {{
+\t\treturn true, r.SummaryMessage()
 \t}}
-\treturn true, firstNonEmpty(r.Error, r.Reason, fmt.Sprintf("accepted=%d rejected=%d invalid=%d", r.Accepted, r.Rejected, r.Invalid))
+\tif r.Status == "partial" || r.Status == "quarantined" {{
+\t\tif r.Quarantined > 0 && r.Rejected == 0 && r.Invalid == 0 {{
+\t\t\treturn false, ""
+\t\t}}
+\t\treturn true, r.SummaryMessage()
+\t}}
+\treturn false, ""
+}}
+
+func ClassifyCollectorResponse(statusCode int, r CollectorResponse) (string, string) {{
+\tif retryable, msg := r.RetryableError(); retryable {{
+\t\treturn "retryable", firstNonEmpty(msg, r.SummaryMessage())
+\t}}
+\tif statusCode == 429 || statusCode == 503 {{
+\t\treturn "retryable", r.SummaryMessage()
+\t}}
+\tfailed, permMsg := r.PermanentFailure()
+\tif statusCode >= 300 {{
+\t\treturn "permanent", firstNonEmpty(permMsg, r.SummaryMessage())
+\t}}
+\tif failed {{
+\t\treturn "permanent", firstNonEmpty(permMsg, r.SummaryMessage())
+\t}}
+\treturn "success", ""
 }}
 
 func ValidateFlexibleJSONBytes(raw []byte, strict bool) error {{

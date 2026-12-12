@@ -179,7 +179,7 @@ fn configured_max_retries_controls_delivery_attempts() {
         .recv_timeout(Duration::from_secs(5))
         .expect("attempt count");
     server.join().expect("server thread");
-    assert_eq!(attempts, 2);
+    assert_eq!(attempts, 3);
 }
 
 #[test]

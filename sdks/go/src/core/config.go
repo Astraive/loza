@@ -1195,15 +1195,17 @@ func NewClient(cfg Config) (*Logger, error) {
 		})
 
 		batchSink, err := HTTPBatchSink(HTTPBatchSinkConfig{
-			Endpoint:      collectorRouteURL(merged.CollectorURL, merged.CollectorName, "/events"),
-			Headers:       headers,
-			BatchSize:     merged.BatchSize,
-			FlushInterval: merged.Async.FlushInterval,
-			MaxBufferSize: merged.MaxBufferSize,
-			Gzip:          merged.EnableCompression,
-			Insecure:      merged.Insecure,
-			Client:        transport.Client(),
-			Transport:     transport,
+			Endpoint:           collectorRouteURL(merged.CollectorURL, merged.CollectorName, "/events"),
+			Headers:            headers,
+			BatchSize:          merged.BatchSize,
+			FlushInterval:      merged.Async.FlushInterval,
+			MaxBufferSize:      merged.MaxBufferSize,
+			Gzip:               merged.EnableCompression,
+			DisableCompression: !merged.EnableCompression,
+			Service:            merged.Service,
+			Insecure:           merged.Insecure,
+			Client:             transport.Client(),
+			Transport:          transport,
 			OnError: func(err error) {
 				if merged.StatsHandler != nil {
 					merged.StatsHandler.OnError(err)

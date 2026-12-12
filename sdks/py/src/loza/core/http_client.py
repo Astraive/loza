@@ -16,8 +16,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from ..generated.spec_contract import (
     CollectorResponse,
+    DEFAULT_MAX_RETRIES,
     LOZA_INGEST_API_VERSION,
     build_ingest_envelope,
+    clamp_retry_delay_ms,
+    classify_collector_response,
     parse_collector_response,
     validate_event_payload,
 )
@@ -66,6 +69,8 @@ def _collector_response_summary(response: CollectorResponse) -> str:
 
 
 def _collector_response_outcome(status: int, response: CollectorResponse) -> tuple[str, str]:
+    if classify_collector_response is not None:
+        return classify_collector_response(status, response)
     retryable, reason = response.retryable_error()
     if retryable:
         return "retryable", reason or _collector_response_summary(response)
@@ -105,7 +110,8 @@ def _parse_retry_after(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return float(int(value))
+        seconds = float(value)
+        return max(0.0, seconds)
     except ValueError:
         pass
     try:
@@ -115,12 +121,19 @@ def _parse_retry_after(value: str | None) -> float | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     delay = (parsed - datetime.now(timezone.utc)).total_seconds()
-    return delay if delay > 0 else None
+    return delay if delay > 0 else 0.0
+
+
+def _extract_retry_after_seconds(headers_obj: Any, parsed: CollectorResponse) -> float | None:
+    retry_after_ms = getattr(parsed, "retry_after_ms", None)
+    if isinstance(retry_after_ms, (int, float)):
+        return float(retry_after_ms) / 1000.0
+    return _parse_retry_after(headers_obj.get("Retry-After") if headers_obj else None)
 
 
 def _retry_delay(attempt: int, base_delay: float, max_delay: float, retry_after: float | None = None) -> float:
     if retry_after is not None:
-        return min(max_delay, max(0.0, retry_after))
+        return clamp_retry_delay_ms(retry_after * 1000.0, max_delay * 1000.0) / 1000.0
     return min(max_delay, base_delay * (2**attempt))
 
 
@@ -131,7 +144,7 @@ class CollectorClient:
         api_key: str = "",
         auth_header: str = "Authorization",
         timeout: float = 2.0,
-        retries: int = 2,
+        retries: int = DEFAULT_MAX_RETRIES,
         sdk_name: str = "loza-py",
         sdk_version: str = SDK_VERSION,
         service: str = "",
@@ -206,7 +219,7 @@ class CollectorClient:
                 outcome, reason = _collector_response_outcome(status, parsed)
                 if outcome == "success":
                     return parsed
-                retry_after = _parse_retry_after(headers_obj.get("Retry-After") if headers_obj else None)
+                retry_after = _extract_retry_after_seconds(headers_obj, parsed)
                 last_error = RuntimeError(
                     f"collector reported {'retryable batch errors' if outcome == 'retryable' else 'batch failure'}: {reason}"
                 )
@@ -214,7 +227,7 @@ class CollectorClient:
                     time.sleep(_retry_delay(attempt, 0.05, 1.0, retry_after))
                     continue
                 raise last_error
-            except (URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            except (URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
                 last_error = exc
                 if attempt >= self.retries:
                     break

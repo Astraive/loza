@@ -12,6 +12,7 @@ from emitters.cortex_contract import render_cortex_contract_json
 from emitters.go import render_go_contract
 from emitters.python import render_python_contract
 from emitters.rust import render_rust_contract
+from emitters.typescript import render_typescript_contract
 from model import build_contract, build_cortex_contract
 
 
@@ -41,6 +42,7 @@ def main() -> int:
     cortex_contract = build_cortex_contract(spec_root)
 
     python_contract = render_python_contract(loza_contract)
+    typescript_contract = render_typescript_contract(loza_contract)
     # spec/conformance/manifest.json is the canonical hand-maintained input for
     # fixtures (see model.build_contract). Never emit to it here: doing so makes
     # the generator overwrite its own source of truth, destroys direct edits,
@@ -55,10 +57,14 @@ def main() -> int:
         ),
         spec_root / "generated" / "python" / "loza_contract.py": python_contract,
         spec_root / "generated" / "rust" / "contract.rs": render_rust_contract(loza_contract),
+        spec_root / "generated" / "typescript" / "spec-contract.ts": typescript_contract,
     }
     sdk_contract = spec_root.parent / "sdks" / "py" / "src" / "loza_contract.py"
     if sdk_contract.parent.is_dir():
         outputs[sdk_contract] = python_contract
+    js_sdk_contract = spec_root.parent / "sdks" / "js" / "src" / "generated" / "spec-contract.ts"
+    if js_sdk_contract.parent.is_dir():
+        outputs[js_sdk_contract] = typescript_contract
 
     failed = False
     stale_count = 0
