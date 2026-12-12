@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Fail CI on unpinned GitHub Actions or broad top-level workflow permissions.
+"""Fail CI on unpinned GitHub Actions, broad permissions, or unverified archives.
 
-This is a small, dependency-free enforcement check for the two rules that
+This is a small, dependency-free enforcement check for the three rules that
 matter most for supply-chain safety in GitHub Actions:
 
 1. Every external ``uses:`` reference must have the form
@@ -10,6 +10,9 @@ matter most for supply-chain safety in GitHub Actions:
 2. Every workflow must declare a top-level ``permissions:`` block, and that
    block must not grant any ``write`` scope. Jobs that need write access must
    opt in explicitly with a job-level ``permissions:`` block.
+3. Any ``run:`` block that downloads an archive with ``curl`` or ``wget`` and
+   extracts it with ``unzip``, ``sudo unzip``, or ``tar`` must verify the
+   archive with ``sha256sum -c`` or ``shasum -a 256 -c`` before extraction.
 
 Run from anywhere:
 
@@ -30,6 +33,63 @@ PINNED_ACTION_RE = re.compile(
 )
 SCOPE_RE = re.compile(r"^\s+([A-Za-z][A-Za-z0-9_-]*):\s*(\S+)")
 WRITE_VALUES = {"write", "all"}
+
+RUN_RE = re.compile(r"^(?P<indent>\s*)(?P<dash>-\s*)?(?P<key>run):\s*(?P<value>.*)$")
+BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
+YAML_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*:\s*")
+DOWNLOAD_RE = re.compile(r"(?:^|[\s;|&(`])(?:curl|wget)(?=\s|$|[;|&)`])")
+EXTRACT_RE = re.compile(
+    r"(?:^|[\s;|&(`])(?:(?:sudo\s+)?unzip|(?:sudo\s+)?tar)(?=\s|$|[;|&)`])"
+)
+CHECKSUM_RE = re.compile(
+    r"(?:^|[\s;|&(`])(?:sha256sum\s+(?:--?[A-Za-z0-9_-]+\s+)*(?:-c|--check)"
+    r"|shasum\s+(?:--?[A-Za-z0-9_-]+\s+)*-a\s*256\s+(?:--?[A-Za-z0-9_-]+\s+)*(?:-c|--check))(?=\s|$|[;|&)`])"
+)
+
+
+def _iter_run_blocks(lines: list[str]) -> list[tuple[int, str]]:
+    """Return ``(lineno, script_text)`` pairs for every ``run:`` block."""
+    blocks: list[tuple[int, str]] = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        match = RUN_RE.match(lines[index])
+        if match is None:
+            index += 1
+            continue
+
+        lineno = index + 1
+        parent_indent = len(match.group("indent"))
+        has_dash = bool(match.group("dash"))
+        key_indent = match.start("key")
+        value = match.group("value").strip()
+
+        if BLOCK_SCALAR_RE.match(value):
+            body_lines: list[str] = []
+            index += 1
+            while index < total:
+                body_line = lines[index]
+                if not body_line.strip():
+                    body_lines.append("")
+                    index += 1
+                    continue
+                body_indent = len(body_line) - len(body_line.lstrip())
+                if body_indent <= parent_indent:
+                    break
+                if (
+                    has_dash
+                    and body_indent == key_indent
+                    and YAML_KEY_RE.match(body_line.lstrip())
+                ):
+                    break
+                body_lines.append(body_line)
+                index += 1
+            blocks.append((lineno, "\n".join(body_lines)))
+        else:
+            blocks.append((lineno, value))
+            index += 1
+
+    return blocks
 
 
 def check_file(text: str, name: str = "<workflow>") -> list[str]:
@@ -60,29 +120,49 @@ def check_file(text: str, name: str = "<workflow>") -> list[str]:
 
     if top_level_index is None:
         findings.append(f"{name}: missing top-level 'permissions:' block")
-        return findings
-
-    header = lines[top_level_index].split(":", 1)[1].strip().lower()
-    if header in WRITE_VALUES | {"write-all"}:
-        findings.append(
-            f"{name}:{top_level_index + 1}: top-level permissions grant "
-            f"'{header}'; use read-only defaults and per-job escalation"
-        )
-
-    for offset, line in enumerate(lines[top_level_index + 1 :], start=top_level_index + 2):
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip())
-        if indent == 0:
-            break  # end of the top-level permissions block
-        scope_match = SCOPE_RE.match(line)
-        if scope_match is None:
-            continue
-        scope, value = scope_match.group(1), scope_match.group(2).strip().lower()
-        if value in WRITE_VALUES:
+    else:
+        header = lines[top_level_index].split(":", 1)[1].strip().lower()
+        if header in WRITE_VALUES | {"write-all"}:
             findings.append(
-                f"{name}:{offset}: top-level permission '{scope}: {value}' is "
-                "too broad; move it to the job that needs it"
+                f"{name}:{top_level_index + 1}: top-level permissions grant "
+                f"'{header}'; use read-only defaults and per-job escalation"
+            )
+
+        for offset, line in enumerate(
+            lines[top_level_index + 1 :], start=top_level_index + 2
+        ):
+            if not line.strip():
+                continue
+            indent = len(line) - len(line.lstrip())
+            if indent == 0:
+                break  # end of the top-level permissions block
+            scope_match = SCOPE_RE.match(line)
+            if scope_match is None:
+                continue
+            scope, value = scope_match.group(1), scope_match.group(2).strip().lower()
+            if value in WRITE_VALUES:
+                findings.append(
+                    f"{name}:{offset}: top-level permission '{scope}: {value}' is "
+                    "too broad; move it to the job that needs it"
+                )
+
+    # Rule 3: archive downloads in run: blocks must verify SHA-256 before extraction.
+    for lineno, script in _iter_run_blocks(lines):
+        active_lines = [
+            line for line in script.splitlines() if not line.lstrip().startswith("#")
+        ]
+        active_script = "\n".join(active_lines)
+        if DOWNLOAD_RE.search(active_script) is None:
+            continue
+        extract_match = EXTRACT_RE.search(active_script)
+        if extract_match is None:
+            continue
+        checksum_match = CHECKSUM_RE.search(active_script)
+        if checksum_match is None or checksum_match.start() > extract_match.start():
+            findings.append(
+                f"{name}:{lineno}: run block downloads and extracts an archive "
+                "without SHA-256 verification (sha256sum -c or shasum -a 256 -c) "
+                "before extraction"
             )
 
     return findings
@@ -107,7 +187,10 @@ def main(argv: list[str] | None = None) -> int:
         for finding in findings:
             print(f"  - {finding}", file=sys.stderr)
         return 1
-    print("Workflow security check passed: actions pinned, permissions scoped.")
+    print(
+        "Workflow security check passed: actions pinned, permissions scoped, "
+        "archive downloads verified."
+    )
     return 0
 
 

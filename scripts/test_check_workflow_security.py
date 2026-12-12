@@ -179,6 +179,124 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
         findings = check_file("jobs:\n  build:\n    steps:\n")
         self.assertTrue(any("missing top-level" in f for f in findings), findings)
 
+    def test_unverified_curl_unzip_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.zip -o /tmp/tool.zip\n"
+            "          unzip -o /tmp/tool.zip -d /tmp/tool\n"
+        )
+        findings = check_file(workflow, "unverified.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_unverified_curl_sudo_unzip_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install protoc\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/protoc.zip -o /tmp/protoc.zip\n"
+            "          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc\n"
+        )
+        findings = check_file(workflow, "protoc.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_unverified_wget_tar_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          wget -q https://example.com/tool.tar.gz -O /tmp/tool.tar.gz\n"
+            "          tar -xzf /tmp/tool.tar.gz -C /tmp\n"
+        )
+        findings = check_file(workflow, "wget.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_single_line_unverified_curl_pipe_tar_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - run: curl -fsSL https://example.com/tool.tar.gz | tar -xz\n"
+        )
+        findings = check_file(workflow, "pipe.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_checksum_after_extraction_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.zip -o /tmp/tool.zip\n"
+            "          unzip -o /tmp/tool.zip -d /tmp/tool\n"
+            "          echo 'deadbeef  /tmp/tool.zip' | sha256sum -c -\n"
+        )
+        findings = check_file(workflow, "order.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_commented_checksum_does_not_bypass_check(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.zip -o /tmp/tool.zip\n"
+            "          # echo 'deadbeef  /tmp/tool.zip' | sha256sum -c -\n"
+            "          unzip -o /tmp/tool.zip -d /tmp/tool\n"
+        )
+        findings = check_file(workflow, "comment.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_verified_curl_sha256sum_unzip_is_accepted(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install protoc\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/protoc.zip -o /tmp/protoc.zip\n"
+            "          echo 'deadbeef  /tmp/protoc.zip' | sha256sum -c -\n"
+            "          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc\n"
+        )
+        self.assertEqual(check_file(workflow, "verified.yml"), [])
+
+    def test_verified_curl_shasum_tar_is_accepted(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.tar.gz -o /tmp/tool.tar.gz\n"
+            "          echo 'deadbeef  /tmp/tool.tar.gz' | shasum -a 256 -c -\n"
+            "          tar -xzf /tmp/tool.tar.gz -C /tmp\n"
+        )
+        self.assertEqual(check_file(workflow, "shasum.yml"), [])
+
     def test_real_workflows_pass(self) -> None:
         directory = Path(__file__).resolve().parent.parent / ".github" / "workflows"
         findings = check_directory(directory)
