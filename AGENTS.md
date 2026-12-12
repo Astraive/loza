@@ -1,6 +1,6 @@
-# Repository Agent & Contributor Guidelines
+# Repository Agent & Developer Testing Guide
 
-This document lists the canonical local verification commands for Go modules and GitHub Actions workflows in this repository so local development, coding agents, and CI run the same checks.
+Use the commands below to run the same automated test suites and verification checks locally that GitHub Actions enforces on pull requests and `main` pushes.
 
 ## Go Module Unit Tests
 
@@ -23,7 +23,7 @@ Run unit tests from the respective module directory:
   cd spec && go test ./...
   ```
 
-## Additional Module & Workflow Checks
+### Additional Go Module Checks
 
 - **CLI standalone build** (ensures `cli` builds without `go.work`, matching `.github/workflows/cli-ci.yml` and `.github/workflows/publish-cli.yml`):
   ```bash
@@ -37,7 +37,43 @@ Run unit tests from the respective module directory:
   ```bash
   bash scripts/fmt-check.sh
   ```
-- **Workflow security check** (enforces 40-character SHA-pinned GitHub Actions and read-only top-level `permissions:`):
-  ```bash
-  python scripts/check-workflow-security.py
-  ```
+
+## Rust SDK (`sdks/rs`)
+
+Runs all library, integration, and example test targets automatically (matches `.github/workflows/sdks-rs.yml`):
+
+```bash
+cd sdks/rs
+cargo test --all-features --all-targets
+```
+
+- All 50 test files in `sdks/rs/tests/` are discovered automatically.
+- The 10 live collector tests in `sdks/rs/tests/collector_e2e.rs` are marked with `#[ignore]` and skipped by default unless explicitly invoked with `-- --ignored` and the required collector environment variables (`LOZA_TEST_COLLECTOR_URL`, `LOZA_API_KEY`).
+
+## Spec Python Unit Tests (`spec/tests`)
+
+Runs all Python unit tests under `spec/tests/` automatically (matches the `spec-unit-tests` job in `.github/workflows/spec-ci.yml`):
+
+```bash
+python -m pip install pytest jsonschema
+cd spec
+python -m pytest -q tests
+```
+
+## Repository Scripts (`scripts`)
+
+Runs all Python tests under `scripts/` automatically, including `scripts/test_ci_wrappers.py` and `scripts/tests/test_bump_version_lockfile.py` (matches `.github/workflows/scripts-ci.yml`):
+
+```bash
+python -m pip install pytest pyyaml
+python -m pytest -q scripts/
+```
+
+## Workflow Security Guardrail
+
+Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs and declare read-only top-level permissions (matches `.github/workflows/workflow-security.yml`):
+
+```bash
+python scripts/test_check_workflow_security.py -v
+python scripts/check-workflow-security.py
+```
