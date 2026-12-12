@@ -70,6 +70,9 @@ func (s *collectorState) handleSchemaPublish(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
+	if rejectUnsupportedScopedOperation(w, r) {
+		return
+	}
 	entry, ok := decodeSchemaEntryRequest(w, r)
 	if !ok {
 		return
@@ -373,6 +376,9 @@ type BlueprintColumn struct {
 func (s *collectorState) handleBlueprintPublish(w http.ResponseWriter, r *http.Request) {
 	if !s.isAuthorized(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
+		return
+	}
+	if rejectUnsupportedScopedOperation(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {

@@ -17,13 +17,14 @@ func (s *collectorState) config() *collectorConfig {
 	if cfg := s.cfgPtr.Load(); cfg != nil {
 		return cfg
 	}
-	s.cfgMu.RLock()
+	s.cfgMu.Lock()
 	if cfg := s.cfgPtr.Load(); cfg != nil {
-		s.cfgMu.RUnlock()
+		s.cfgMu.Unlock()
 		return cfg
 	}
 	copyCfg := s.cfg
-	s.cfgMu.RUnlock()
+	s.cfgPtr.Store(&copyCfg)
+	s.cfgMu.Unlock()
 	return &copyCfg
 }
 
@@ -138,27 +139,36 @@ func (s *collectorState) ensureProcessor() error {
 	return nil
 }
 
-// processEventDirect runs processor.Process under processorMu.RLock, only
-// falling back to ensureProcessor on a cold start or after a concurrent
-// reload/schema-publish cleared s.processor.
-func (s *collectorState) processEventDirect(ctx context.Context, raw []byte) (processing.Result, error) {
+// processWithProcessor processes a single event under a shared processorMu read
+// lock on the steady-state path. If the processor has not yet been initialized
+// (or was cleared by a concurrent reload or schema publish), it initializes the
+// processor and retries until either processing runs or teardown marks the
+// processor closed.
+func (s *collectorState) processWithProcessor(ctx context.Context, raw []byte) (processing.Result, error) {
 	for {
-		s.processorMu.RLock()
-		if s.processorClosed {
-			s.processorMu.RUnlock()
-			return processing.Result{}, errProcessorClosed
+		result, ok, err := s.tryProcessWithProcessor(ctx, raw)
+		if err != nil {
+			return processing.Result{}, err
 		}
-		if s.processor != nil {
-			result := s.processor.Process(ctx, raw)
-			s.processorMu.RUnlock()
+		if ok {
 			return result, nil
 		}
-		s.processorMu.RUnlock()
-
 		if err := s.ensureProcessor(); err != nil {
 			return processing.Result{}, err
 		}
 	}
+}
+
+func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte) (processing.Result, bool, error) {
+	s.processorMu.RLock()
+	defer s.processorMu.RUnlock()
+	if s.processorClosed {
+		return processing.Result{}, false, errProcessorClosed
+	}
+	if s.processor == nil {
+		return processing.Result{}, false, nil
+	}
+	return s.processor.Process(ctx, raw), true, nil
 }
 
 func schemaModeForProcessor(s *collectorState) string {
@@ -187,6 +197,15 @@ func (s *collectorState) convertSchemaRegistry() []processing.SchemaRegistryEntr
 	return out
 }
 
+func (s *collectorState) memoryDedupeCache() *processing.DedupeCache {
+	s.dedupeCacheOnce.Do(func() {
+		if s.dedupeCache == nil {
+			s.dedupeCache = processing.NewDedupeCache(processing.DefaultMaxDedupeEntries)
+		}
+	})
+	return s.dedupeCache
+}
+
 func (s *collectorState) isDuplicate(value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
@@ -199,17 +218,5 @@ func (s *collectorState) isDuplicate(value string) (bool, error) {
 		}
 		return seen, nil
 	}
-	s.dedupeMu.Lock()
-	defer s.dedupeMu.Unlock()
-	now := time.Now()
-	for k, ts := range s.dedupeSeenAt {
-		if now.Sub(ts) > window {
-			delete(s.dedupeSeenAt, k)
-		}
-	}
-	if ts, ok := s.dedupeSeenAt[value]; ok && now.Sub(ts) <= window {
-		return true, nil
-	}
-	s.dedupeSeenAt[value] = now
-	return false, nil
+	return s.memoryDedupeCache().SeenOrAdd(value, window), nil
 }
