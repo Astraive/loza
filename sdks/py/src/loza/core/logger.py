@@ -66,7 +66,11 @@ class Logger:
             self._config = replace(self._config, sinks=Config.dev(config.service).sinks)
         if self._config.sampler is None:
             self._config.sampler = lambda event: True
-        if self._config.redactor is None:
+        if (
+            self._config.redactor is None
+            and self._config.security.redact_by_default
+            and not self._config.security.allow_pii
+        ):
             self._config.redactor = default_redactor()
         if self._config.schema is None:
             self._config.schema = DefaultSchema()
@@ -129,7 +133,11 @@ class Logger:
             self._config = replace(self._config, sinks=Config.dev(config.service).sinks)
         if self._config.sampler is None:
             self._config.sampler = lambda event: True
-        if self._config.redactor is None:
+        if (
+            self._config.redactor is None
+            and self._config.security.redact_by_default
+            and not self._config.security.allow_pii
+        ):
             self._config.redactor = default_redactor()
         if self._config.schema is None:
             self._config.schema = DefaultSchema()
@@ -319,7 +327,8 @@ class Logger:
             safe_ctx = self._sanitize_event(ctx)
             view = EventView(safe_ctx)
             payload = self._config.schema.encode(view)
-            payload = self._config.redactor(payload)
+            if self._config.redactor is not None:
+                payload = self._config.redactor(payload)
             encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
             if len(encoded.encode("utf-8")) > self._config.security.max_event_bytes:
                 if self._config.security.drop_oversized_events:

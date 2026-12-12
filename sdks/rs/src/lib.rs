@@ -1949,6 +1949,60 @@ pub fn WithApiKey(api_key: impl Into<String>) -> core::options::ConfigOption {
     core::options::with_api_key(api_key)
 }
 
+/// Compile case-insensitive regex patterns matched against field keys.
+pub fn TryRedactKeyPatterns(patterns: &[&str]) -> Result<RedactorConfig, LozaError> {
+    let mut compiled = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let re = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| {
+                LozaError::Validation(errors::ValidationError::new(
+                    Some("redactor"),
+                    "invalid_redaction_pattern",
+                    format!("invalid redaction key pattern {pattern:?}: {err}"),
+                ))
+            })?;
+        compiled.push(re);
+    }
+    Ok(RedactorConfig::KeyPatterns(compiled))
+}
+
+/// Build a key-pattern redactor (case-insensitive regex on field keys).
+/// Invalid regex syntax is surfaced during `Config::validate_result()` / `Logger::try_new()`.
+pub fn RedactKeyPatterns(patterns: &[&str]) -> RedactorConfig {
+    match TryRedactKeyPatterns(patterns) {
+        Ok(cfg) => cfg,
+        Err(err) => RedactorConfig::InvalidPattern(err.to_string()),
+    }
+}
+
+/// Compile case-sensitive regex patterns matched against string values.
+pub fn TryRedactValuePatterns(patterns: &[&str]) -> Result<RedactorConfig, LozaError> {
+    let mut compiled = Vec::with_capacity(patterns.len());
+    for pattern in patterns {
+        let re = regex::Regex::new(pattern).map_err(|err| {
+            LozaError::Validation(errors::ValidationError::new(
+                Some("redactor"),
+                "invalid_redaction_pattern",
+                format!("invalid redaction value pattern {pattern:?}: {err}"),
+            ))
+        })?;
+        compiled.push(re);
+    }
+    Ok(RedactorConfig::ValuePatterns(compiled))
+}
+
+/// Build a value-pattern redactor (case-sensitive regex on string values).
+/// Invalid regex syntax is surfaced during `Config::validate_result()` / `Logger::try_new()`.
+pub fn RedactValuePatterns(patterns: &[&str]) -> RedactorConfig {
+    match TryRedactValuePatterns(patterns) {
+        Ok(cfg) => cfg,
+        Err(err) => RedactorConfig::InvalidPattern(err.to_string()),
+    }
+}
+
+#[deprecated(note = "use RedactKeyPatterns or RedactValuePatterns instead")]
 pub fn RedactPatterns(patterns: &[&str]) -> RedactorConfig {
     RedactorConfig::Patterns(patterns.iter().map(|p| p.to_string()).collect())
 }
@@ -2464,6 +2518,24 @@ pub fn compose_redactors(redactors: &[RedactorConfig]) -> RedactorConfig {
     ComposeRedactors(redactors)
 }
 
+pub fn try_redact_key_patterns(patterns: &[&str]) -> Result<RedactorConfig, LozaError> {
+    TryRedactKeyPatterns(patterns)
+}
+
+pub fn redact_key_patterns(patterns: &[&str]) -> RedactorConfig {
+    RedactKeyPatterns(patterns)
+}
+
+pub fn try_redact_value_patterns(patterns: &[&str]) -> Result<RedactorConfig, LozaError> {
+    TryRedactValuePatterns(patterns)
+}
+
+pub fn redact_value_patterns(patterns: &[&str]) -> RedactorConfig {
+    RedactValuePatterns(patterns)
+}
+
+#[deprecated(note = "use redact_key_patterns or redact_value_patterns instead")]
+#[allow(deprecated)]
 pub fn redact_patterns(patterns: &[&str]) -> RedactorConfig {
     RedactPatterns(patterns)
 }

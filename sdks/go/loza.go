@@ -1345,13 +1345,34 @@ func ComposeRedactors(redactors ...Redactor) Redactor {
 	return core.ComposeRedactors(redactors...)
 }
 
-func DefaultRedactor() Redactor                  { return core.DefaultRedactor() }
-func MaskKeys(keys ...string) Redactor           { return core.MaskKeys(keys...) }
-func HashKeys(keys ...string) Redactor           { return core.HashKeys(keys...) }
-func Redact(keys ...string) Redactor             { return core.RedactKeys(keys...) }
-func RedactKeys(keys ...string) Redactor         { return core.RedactKeys(keys...) }
-func DropKeys(keys ...string) Redactor           { return core.DropKeys(keys...) }
-func RedactPatterns(patterns ...string) Redactor { return core.RedactPatterns(patterns...) }
+func DefaultRedactor() Redactor          { return core.DefaultRedactor() }
+func MaskKeys(keys ...string) Redactor   { return core.MaskKeys(keys...) }
+func HashKeys(keys ...string) Redactor   { return core.HashKeys(keys...) }
+func Redact(keys ...string) Redactor     { return core.RedactKeys(keys...) }
+func RedactKeys(keys ...string) Redactor { return core.RedactKeys(keys...) }
+func DropKeys(keys ...string) Redactor   { return core.DropKeys(keys...) }
+
+// RedactKeyPatterns redacts values for keys matching case-insensitive regex patterns.
+func RedactKeyPatterns(patterns ...string) Redactor { return core.RedactKeyPatterns(patterns...) }
+
+// TryRedactKeyPatterns is like RedactKeyPatterns but returns an error on invalid regex syntax.
+func TryRedactKeyPatterns(patterns ...string) (Redactor, error) {
+	return core.TryRedactKeyPatterns(patterns...)
+}
+
+// RedactValuePatterns redacts string values matching case-sensitive regex patterns.
+func RedactValuePatterns(patterns ...string) Redactor { return core.RedactValuePatterns(patterns...) }
+
+// TryRedactValuePatterns is like RedactValuePatterns but returns an error on invalid regex syntax.
+func TryRedactValuePatterns(patterns ...string) (Redactor, error) {
+	return core.TryRedactValuePatterns(patterns...)
+}
+
+// Deprecated: Use RedactKeyPatterns or RedactValuePatterns instead.
+func RedactPatterns(patterns ...string) Redactor {
+	//nolint:staticcheck
+	return core.RedactPatterns(patterns...)
+}
 
 func HashKeysWithSecret(secret []byte, keys ...string) Redactor {
 	return core.HashKeysWithSecret(secret, keys...)
@@ -1359,7 +1380,10 @@ func HashKeysWithSecret(secret []byte, keys ...string) Redactor {
 
 // TryRedactPatterns is like RedactPatterns but returns an error instead of
 // warning and skipping when a pattern is invalid.
+//
+// Deprecated: Use TryRedactKeyPatterns or TryRedactValuePatterns instead.
 func TryRedactPatterns(patterns ...string) (Redactor, error) {
+	//nolint:staticcheck
 	return core.TryRedactPatterns(patterns...)
 }
 

@@ -1,0 +1,128 @@
+{
+  "version": "1.0",
+  "description": "Canonical cross-SDK redaction contract conformance fixtures",
+  "redacted_value": "[REDACTED]",
+  "default_keys": [
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "auth",
+    "authorization",
+    "credential",
+    "private_key",
+    "client_secret"
+  ],
+  "key_matching": {
+    "default_redactor_positive": [
+      "password",
+      "passwd",
+      "pwd",
+      "secret",
+      "token",
+      "access_token",
+      "refresh_token",
+      "api_key",
+      "apikey",
+      "auth",
+      "authorization",
+      "credential",
+      "private_key",
+      "client_secret",
+      "PASSWORD",
+      "user_api_key",
+      "x-api-key",
+      "user.password",
+      "db.password.reset",
+      "auth-token",
+      "req.auth_token.value",
+      "my_private_key_backup",
+      "client_secret_ciphertext",
+      "password_confirmation",
+      "access_token_claims"
+    ],
+    "default_redactor_negative": [
+      "tokenizer_mode",
+      "username",
+      "oauth_provider",
+      "user_id",
+      "timing_ms",
+      "request.id",
+      "account_notes",
+      "public_label",
+      "service"
+    ],
+    "custom_key_cases": [
+      {
+        "wanted": ["api_key"],
+        "match": [
+          "api_key",
+          "API_KEY",
+          "user_api_key",
+          "x-api-key",
+          "service.api.key",
+          "api-key-id"
+        ],
+        "no_match": [
+          "apikey",
+          "api_keyboard",
+          "key_api",
+          "my_key"
+        ]
+      }
+    ]
+  },
+  "key_patterns": {
+    "patterns": ["^secret_", "card_num$"],
+    "input": {
+      "SECRET_KEY": "top-secret",
+      "secret_value": "hidden",
+      "user_card_num": "4111-1111",
+      "USER_CARD_NUM": "4222-2222",
+      "public_secret": "visible",
+      "note": "hello"
+    },
+    "expected": {
+      "SECRET_KEY": "[REDACTED]",
+      "secret_value": "[REDACTED]",
+      "user_card_num": "[REDACTED]",
+      "USER_CARD_NUM": "[REDACTED]",
+      "public_secret": "visible",
+      "note": "hello"
+    },
+    "invalid_patterns": ["[unclosed", "("]
+  },
+  "value_patterns": {
+    "patterns": ["SSN-[0-9]{3}-[0-9]{2}-[0-9]{4}", "SECRET_TOKEN_[A-Z]+"],
+    "input": {
+      "note": "customer SSN-123-45-6789 on file",
+      "lowercase_note": "customer ssn-123-45-6789 on file",
+      "header": "Bearer SECRET_TOKEN_ABC",
+      "safe": "normal value",
+      "count": 42,
+      "enabled": true
+    },
+    "expected": {
+      "note": "[REDACTED]",
+      "lowercase_note": "customer ssn-123-45-6789 on file",
+      "header": "[REDACTED]",
+      "safe": "normal value",
+      "count": 42,
+      "enabled": true
+    },
+    "invalid_patterns": ["[unclosed", "("]
+  },
+  "hashing": {
+    "env_var": "LOZA_HASH_SECRET",
+    "secret": "test-secret",
+    "key": "email",
+    "value": "alice@example.com",
+    "expected_hmac_sha256": "7c5f765698391e23ebffa5431fab5767cb6f040b0826810839a4b383a1f74319",
+    "bare_sha256": "ff8d9819fc0e12bf0d24892e45987e249a28dce836a85cad60e28eaaa8c6d976"
+  }
+}

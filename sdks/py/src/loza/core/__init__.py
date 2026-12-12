@@ -289,12 +289,15 @@ from .level import (
 # redactor — PII redaction
 from .redactor import (
     default_redactor,
+    noop_redactor,
     redact,
     redact_keys,
     hash_keys,
     mask_keys,
     drop_keys,
     redact_patterns,
+    redact_key_patterns,
+    redact_value_patterns,
     compose_redactors,
     REDACTED_VALUE,
     sensitive_attrs_redactor,

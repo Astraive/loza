@@ -18,12 +18,15 @@ pub const DEFAULT_KEYS: &[&str] = &[
 ];
 
 fn segments(value: &str) -> Vec<&str> {
-    value.split(['.', '_']).collect()
+    value
+        .split(['.', '_', '-'])
+        .filter(|segment| !segment.is_empty())
+        .collect()
 }
 
 /// Returns true when `needle` appears as a contiguous run of segments in
-/// `haystack`. Both sides are split on `.` and `_`, so a sensitive key is
-/// matched wherever it occurs in a dotted/underscored field name.
+/// `haystack`. Both sides are lowercased and split on `.`, `_`, and `-`, so a
+/// sensitive key is matched wherever it occurs in a compound field name.
 fn contains_segments(haystack: &[&str], needle: &[&str]) -> bool {
     !needle.is_empty()
         && haystack
@@ -34,8 +37,13 @@ fn contains_segments(haystack: &[&str], needle: &[&str]) -> bool {
 pub fn matches_key(key: &str, keys: &[&str]) -> bool {
     let lowered = key.to_ascii_lowercase();
     let key_segments = segments(&lowered);
-    keys.iter()
-        .any(|wanted| contains_segments(&key_segments, &segments(wanted)))
+    if key_segments.is_empty() {
+        return false;
+    }
+    keys.iter().any(|wanted| {
+        let wanted_lower = wanted.to_ascii_lowercase();
+        contains_segments(&key_segments, &segments(&wanted_lower))
+    })
 }
 
 pub fn hash_input(value: &serde_json::Value) -> String {
