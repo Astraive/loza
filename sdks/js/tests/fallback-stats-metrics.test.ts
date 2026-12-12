@@ -315,6 +315,12 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
         .withRedactor(() => { throw new Error('redactor boom'); })
         .build(),
     );
+    valLogger._reconfigure(
+      testConfig('js-val-metrics')
+        .withMetrics(valMetrics)
+        .withRedactor(() => { throw new Error('redactor boom'); })
+        .build(),
+    );
     const valCtx = valLogger.startEvent({ event: 'val.err' });
     valLogger.finishError(valCtx, new Error('op failed'));
     await assert.rejects(() => valLogger.emit(valCtx), /redactor boom/);
@@ -379,5 +385,43 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
     await assert.rejects(() => netSink.write('{"event":"net.err"}'), /collector send failed/);
     assert.equal(netMetrics.snapshot().labeledCounters?.retry_total?.['1'], 1);
     await netSink.close().catch(() => undefined);
+
+    // HTTP 429 retryable response records backpressure and retry metrics and clamps Retry-After
+    let attempts429 = 0;
+    const retryServer = http.createServer((_req, res) => {
+      attempts429 += 1;
+      res.setHeader('Content-Type', 'application/json');
+      if (attempts429 === 1) {
+        res.statusCode = 429;
+        res.setHeader('Retry-After', '1');
+        res.end(JSON.stringify({ request_id: 'r1', status: 'rejected', error: 'rate_limited' }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ request_id: 'r2', status: 'accepted', accepted: 1, acks: [] }));
+    });
+    await new Promise<void>(resolve => retryServer.listen(0, '127.0.0.1', resolve));
+    const retryAddr = retryServer.address();
+    assert.ok(retryAddr && typeof retryAddr === 'object');
+    try {
+      const retryMetrics = new MetricsCollector();
+      const retrySink = new HTTPBatchSink({
+        endpoint: `http://127.0.0.1:${retryAddr.port}/events`,
+        batchSize: 1,
+        retries: 1,
+        baseDelay: 1,
+        maxDelay: 5,
+        enableCompression: false,
+        metrics: retryMetrics,
+      });
+      await retrySink.write('{"event":"retry.429"}');
+      const retrySnap = retryMetrics.snapshot();
+      assert.equal(attempts429, 2);
+      assert.equal(retrySnap.counters.backpressure_total, 1);
+      assert.equal(retrySnap.labeledCounters?.retry_total?.['1'], 1);
+      await retrySink.close();
+    } finally {
+      await new Promise<void>(resolve => retryServer.close(() => resolve()));
+    }
   });
 });
