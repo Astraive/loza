@@ -1,0 +1,94 @@
+package middleware
+
+import (
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+const (
+	corsAllowedMethods = "GET, POST, OPTIONS"
+	corsAllowedHeaders = "Authorization, Content-Type, X-Request-Id"
+)
+
+// IsDevelopmentLoopbackOrigin reports whether origin is a plain http Origin for
+// a loopback host, optionally followed by a numeric port. The origin is parsed
+// instead of prefix-matched so that crafted values such as
+// "http://localhost:80@evil.com" (userinfo) or "http://localhost:evil.com"
+// (non-numeric port) cannot bypass the allowlist.
+func IsDevelopmentLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.User != nil ||
+		u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+
+	host := strings.ToLower(u.Hostname())
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return false
+	}
+
+	if port := u.Port(); port != "" {
+		if _, err := strconv.Atoi(port); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// IsAllowedOrigin reports whether origin is explicitly listed in allowedOrigins
+// (ignoring wildcard "*") or is a validated development loopback origin.
+func IsAllowedOrigin(origin string, allowedOrigins []string) bool {
+	if origin == "" {
+		return false
+	}
+	for _, allowed := range allowedOrigins {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" || allowed == "*" {
+			continue
+		}
+		if origin == allowed {
+			return true
+		}
+	}
+	return IsDevelopmentLoopbackOrigin(origin)
+}
+
+// CORS returns HTTP middleware enforcing an explicit origin allowlist plus
+// validated development loopback origins. Untrusted cross-origin requests are
+// rejected with 403 Forbidden and wildcard origins are never echoed.
+func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
+	origins := make([]string, len(allowedOrigins))
+	copy(origins, allowedOrigins)
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Add("Vary", "Origin")
+
+			origin := r.Header.Get("Origin")
+			if origin == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			if !IsAllowedOrigin(origin, origins) {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", corsAllowedMethods)
+			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
+
+			if r.Method == http.MethodOptions {
+				w.Header().Add("Vary", "Access-Control-Request-Method")
+				w.Header().Add("Vary", "Access-Control-Request-Headers")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+
+			next.ServeHTTP(w, r)
+		})
+	}
+}

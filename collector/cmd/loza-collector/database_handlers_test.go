@@ -282,6 +282,100 @@ func TestDatabaseConnectionTestGivesProbeFreshTimeoutBudget(t *testing.T) {
 	}
 }
 
+type failingPingConnection struct {
+	fakeDatabaseConnection
+	pingErr error
+}
+
+func (f *failingPingConnection) Ping(context.Context) error { return f.pingErr }
+
+func TestDatabasePrimaryConnectionResolvesForTestAndQuery(t *testing.T) {
+	legacy := &fakeDatabaseConnection{info: database.Metadata{Name: "primary", Backend: "duckdb"}}
+	state := &collectorState{
+		cfg:         collectorConfig{authEnabled: false},
+		lqlCompiler: fakeLQLCompiler{},
+		// queryConnection is synthesized as "primary" by HandleDatabaseConnections.
+		queryConnection: legacy,
+	}
+
+	// 1. POST /database/connections/primary/test must resolve s.queryConnection
+	testReq := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/connections/primary/test", nil)
+	testReq.SetPathValue("name", "primary")
+	testReq = testReq.WithContext(publichttp.WithAuthorizedCollector(testReq.Context(), "acme", "prod"))
+	testRec := httptest.NewRecorder()
+	state.HandleDatabaseConnectionTest(testRec, testReq)
+	if testRec.Code != http.StatusOK {
+		t.Fatalf("primary test status = %d, want 200; body=%s", testRec.Code, testRec.Body.String())
+	}
+	var testPayload map[string]any
+	if err := json.Unmarshal(testRec.Body.Bytes(), &testPayload); err != nil {
+		t.Fatalf("decode primary test response: %v", err)
+	}
+	if testPayload["connection"] != "primary" || testPayload["backend"] != "duckdb" || testPayload["healthy"] != true {
+		t.Fatalf("unexpected primary test payload: %#v", testPayload)
+	}
+
+	// 2. POST /database/query with connection: "primary" must resolve s.queryConnection
+	queryReq := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/query", strings.NewReader(`{"connection":"primary","query":"from events | take 1","limit":1}`))
+	queryReq = queryReq.WithContext(publichttp.WithAuthorizedCollector(queryReq.Context(), "acme", "prod"))
+	queryRec := httptest.NewRecorder()
+	state.HandleDatabaseQuery(queryRec, queryReq)
+	if queryRec.Code != http.StatusOK {
+		t.Fatalf("primary query status = %d, want 200; body=%s", queryRec.Code, queryRec.Body.String())
+	}
+	if !strings.Contains(queryRec.Body.String(), `"backend":"duckdb"`) {
+		t.Fatalf("primary query did not target duckdb queryConnection: %s", queryRec.Body.String())
+	}
+}
+
+func TestDatabaseConnectionTestReturnsStructuredUnhealthyResponse(t *testing.T) {
+	unhealthy := &failingPingConnection{
+		fakeDatabaseConnection: fakeDatabaseConnection{
+			info: database.Metadata{Name: "analytics", Backend: "postgres"},
+		},
+		pingErr: context.DeadlineExceeded,
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled:         false,
+			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
+		},
+		databaseConnections: map[string]database.Connection{"analytics": unhealthy},
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/connections/analytics/test", nil)
+	req.SetPathValue("name", "analytics")
+	req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), "acme", "prod"))
+	rec := httptest.NewRecorder()
+	state.HandleDatabaseConnectionTest(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unhealthy probe status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if payload["connection"] != "analytics" {
+		t.Fatalf("connection = %v, want analytics", payload["connection"])
+	}
+	if payload["backend"] != "postgres" {
+		t.Fatalf("backend = %v, want postgres", payload["backend"])
+	}
+	if payload["healthy"] != false {
+		t.Fatalf("healthy = %v, want false", payload["healthy"])
+	}
+	if _, ok := payload["duration_ms"].(float64); !ok {
+		t.Fatalf("duration_ms missing or non-numeric: %#v", payload["duration_ms"])
+	}
+	if payload["error"] != "connection_test_failed" {
+		t.Fatalf("error = %v, want connection_test_failed", payload["error"])
+	}
+	if strings.Contains(rec.Body.String(), "deadline") {
+		t.Fatalf("unhealthy response leaked internal error string: %s", rec.Body.String())
+	}
+}
+
 func containsSecretField(body string) bool {
 	return stringContains(body, "password") || stringContains(body, "username") || stringContains(body, "dsn")
 }
