@@ -207,9 +207,8 @@ func TestProcessorRedisDedupeHonorsCanceledContext(t *testing.T) {
 			DedupeKey:     "event_id",
 			DedupeWindow:  time.Minute,
 		},
-		primarySink:  &fakeSink{},
-		redisClient:  client,
-		dedupeSeenAt: make(map[string]time.Time),
+		primarySink: &fakeSink{},
+		redisClient: client,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -267,9 +266,8 @@ func TestProcessorRedisDedupeUsesCallerDeadline(t *testing.T) {
 			DedupeKey:     "event_id",
 			DedupeWindow:  time.Minute,
 		},
-		primarySink:  &fakeSink{},
-		redisClient:  client,
-		dedupeSeenAt: make(map[string]time.Time),
+		primarySink: &fakeSink{},
+		redisClient: client,
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)

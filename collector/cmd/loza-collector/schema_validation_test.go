@@ -54,7 +54,6 @@ func TestSchemaValidationModeOff(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Send event missing required fields (no schema_version, event_version, timestamp)
 	invalidEvent := `{"event":"test","service":"checkout","event_id":"evt_1"}`
@@ -113,7 +112,6 @@ func TestSchemaValidationModeEnforce(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Send event with wrong schema_version
 	invalidEvent := `{"schema_version":"v99","event_version":"v1","event":"test","service":"checkout","event_id":"evt_1","timestamp":"2026-01-01T00:00:00Z"}`
@@ -173,7 +171,6 @@ func TestSchemaValidationModeWarn(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Send a valid event — warn mode should accept it
 	validEvent := `{"schema_version":"v1","event_version":"v1","event_id":"evt-warn","event":"test","service":"checkout","kind":"event","timestamp":"2026-01-01T00:00:00Z"}`
@@ -233,7 +230,6 @@ func TestFullPipelineIngestToQuery(t *testing.T) {
 	state.spoolHealthy.Store(true)
 	state.ingestSink = sink
 	state.rateLimiter = rate.NewLimiter(rate.Inf, 0)
-	state.dedupeSeenAt = make(map[string]time.Time)
 
 	// Send a valid event through the full pipeline
 	validEvent := `{"schema_version":"v1","event_version":"v1","event_id":"pipeline-1","event":"payment.completed","service":"checkout","kind":"event","timestamp":"2026-01-01T00:00:00Z","level":"info","outcome":"success"}`
