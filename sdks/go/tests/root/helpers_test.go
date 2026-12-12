@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/astraive/loza/sdks/go"
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 )
 
 type closeFailSink struct{}
@@ -164,14 +162,8 @@ func TestHTTPContextHeaderCarrierHelpers(t *testing.T) {
 }
 
 func TestExtractHTTPHeaderAttrsTraceparentFallback(t *testing.T) {
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
-		TraceFlags: trace.FlagsSampled,
-	})
-	ctx := trace.ContextWithSpanContext(context.Background(), sc)
 	header := make(http.Header)
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(header))
+	header.Set("traceparent", "00-0102030405060708090a0b0c0d0e0f10-0102030405060708-01")
 
 	attrs := loza.ExtractHTTPHeaderAttrs(header)
 	if len(attrs) != 2 {

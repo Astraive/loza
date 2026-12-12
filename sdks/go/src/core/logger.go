@@ -223,7 +223,7 @@ func (l *Logger) StartEvent(ctx context.Context, params Params) context.Context 
 	// the ~50-100ns context.Value lookup on every StartEvent.
 	// Requirements: 39.2, 39.8
 	if cfg.OTelBridge && (params.TraceID == "" || params.SpanID == "") {
-		otelTraceID, otelSpanID := TraceFromOTel(ctx)
+		otelTraceID, otelSpanID := ExtractTraceFromContext(ctx)
 		if params.TraceID == "" && otelTraceID != "" {
 			params.TraceID = otelTraceID
 		}

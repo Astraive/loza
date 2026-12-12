@@ -5,9 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
 )
 
 func TestInjectAndExtractHTTPHeaders(t *testing.T) {
@@ -48,43 +45,32 @@ func TestInjectHTTPHeaderCarrierCreatesHeader(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new logger: %v", err)
 	}
-	spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    trace.TraceID{3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3},
-		SpanID:     trace.SpanID{4, 4, 4, 4, 4, 4, 4, 4},
-		TraceFlags: trace.FlagsSampled,
-	})
-	baseCtx := trace.ContextWithSpanContext(context.Background(), spanCtx)
-	ctx := l.StartEvent(baseCtx, Params{
+	ctx := l.StartEvent(context.Background(), Params{
 		Event:     "http.request",
 		RequestID: "req-1",
-		TraceID:   "trace-1",
-		SpanID:    "span-1",
+		TraceID:   "03030303030303030303030303030303",
+		SpanID:    "0404040404040404",
 	})
 
 	header := InjectHTTPHeaderCarrier(ctx, nil)
 	if got := header.Get("X-Request-ID"); got != "req-1" {
 		t.Fatalf("request id mismatch: %q", got)
 	}
-	if got := header.Get("X-Trace-ID"); got != "trace-1" {
+	if got := header.Get("X-Trace-ID"); got != "03030303030303030303030303030303" {
 		t.Fatalf("trace id mismatch: %q", got)
 	}
-	if got := header.Get("X-Span-ID"); got != "span-1" {
+	if got := header.Get("X-Span-ID"); got != "0404040404040404" {
 		t.Fatalf("span id mismatch: %q", got)
 	}
-	if got := header.Get("traceparent"); got == "" {
-		t.Fatalf("expected traceparent header to be injected")
+	wantTraceparent := "00-03030303030303030303030303030303-0404040404040404-01"
+	if got := header.Get("traceparent"); got != wantTraceparent {
+		t.Fatalf("traceparent = %q, want %q", got, wantTraceparent)
 	}
 }
 
 func TestExtractHTTPHeaderAttrsTraceparentFallback(t *testing.T) {
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    trace.TraceID{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-		SpanID:     trace.SpanID{2, 2, 2, 2, 2, 2, 2, 2},
-		TraceFlags: trace.FlagsSampled,
-	})
-	ctx := trace.ContextWithSpanContext(context.Background(), sc)
 	header := make(http.Header)
-	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(header))
+	header.Set("traceparent", "00-01010101010101010101010101010101-0202020202020202-01")
 
 	attrs := ExtractHTTPHeaderAttrs(header)
 	if len(attrs) != 2 {
@@ -101,20 +87,31 @@ func TestExtractHTTPHeaderAttrsTraceparentFallback(t *testing.T) {
 			gotSpan = a.Value.(string)
 		}
 	}
-	if gotTrace == "" || gotSpan == "" {
+	if gotTrace != "01010101010101010101010101010101" || gotSpan != "0202020202020202" {
 		t.Fatalf("expected trace_id and span_id attrs, got trace=%q span=%q", gotTrace, gotSpan)
 	}
 }
 
-func TestTraceFromOTel(t *testing.T) {
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
-		TraceFlags: trace.FlagsSampled,
+func TestParseTraceparentValidation(t *testing.T) {
+	if _, _, _, ok := ParseTraceparent("00-00000000000000000000000000000000-0202020202020202-01"); ok {
+		t.Fatal("expected all-zero trace id to be rejected")
+	}
+	if _, _, _, ok := ParseTraceparent("ff-01010101010101010101010101010101-0202020202020202-01"); ok {
+		t.Fatal("expected version ff to be rejected")
+	}
+	if _, _, _, ok := ParseTraceparent("invalid"); ok {
+		t.Fatal("expected malformed traceparent to be rejected")
+	}
+}
+
+func TestRegisterTraceExtractorHook(t *testing.T) {
+	t.Cleanup(func() { RegisterTraceExtractor(nil) })
+	RegisterTraceExtractor(func(_ context.Context) (string, string) {
+		return "0102030405060708090a0b0c0d0e0f10", "0102030405060708"
 	})
-	ctx := trace.ContextWithSpanContext(context.Background(), sc)
-	traceID, spanID := TraceFromOTel(ctx)
-	if traceID == "" || spanID == "" {
-		t.Fatalf("expected non-empty trace/span ids")
+
+	traceID, spanID := ExtractTraceFromContext(context.Background())
+	if traceID != "0102030405060708090a0b0c0d0e0f10" || spanID != "0102030405060708" {
+		t.Fatalf("ExtractTraceFromContext() = (%q, %q)", traceID, spanID)
 	}
 }

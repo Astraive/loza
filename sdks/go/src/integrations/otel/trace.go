@@ -2,24 +2,61 @@ package otel
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/astraive/loza/sdks/go"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
+func init() {
+	RegisterBridge()
+}
+
+// RegisterBridge registers the OpenTelemetry span context extractor and W3C
+// traceparent/tracestate injector with the core LOZA SDK.
+//
+// It is called automatically when this package is imported.
+func RegisterBridge() {
+	loza.RegisterTraceExtractor(TraceFromOTel)
+	loza.RegisterTraceInjector(InjectOTelHeaders)
+}
+
+// TraceFromOTel returns trace and span IDs from the current OpenTelemetry span context.
+func TraceFromOTel(ctx context.Context) (traceID string, spanID string) {
+	if ctx == nil {
+		return "", ""
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return "", ""
+	}
+	return sc.TraceID().String(), sc.SpanID().String()
+}
+
+// InjectOTelHeaders injects W3C traceparent/tracestate headers from the active
+// OpenTelemetry span context in ctx into header.
+func InjectOTelHeaders(ctx context.Context, header http.Header) bool {
+	if ctx == nil || header == nil {
+		return false
+	}
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		return false
+	}
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(header))
+	return true
+}
+
 // TraceAttrs extracts trace context identifiers from ctx as loza attrs.
 func TraceAttrs(ctx context.Context) []loza.Attr {
-	if ctx == nil {
-		return nil
-	}
-	span := trace.SpanFromContext(ctx)
-	sc := span.SpanContext()
-	if !sc.IsValid() {
+	traceID, spanID := TraceFromOTel(ctx)
+	if traceID == "" || spanID == "" {
 		return nil
 	}
 	return []loza.Attr{
-		loza.TraceID(sc.TraceID().String()),
-		loza.SpanID(sc.SpanID().String()),
+		loza.TraceID(traceID),
+		loza.SpanID(spanID),
 	}
 }
 

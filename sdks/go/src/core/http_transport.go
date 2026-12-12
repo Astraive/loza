@@ -21,7 +21,7 @@ type HTTPTransport struct {
 	client     *http.Client
 	maxRetries int
 	maxBackoff time.Duration
-	metrics    *MetricsCollector
+	metrics    MetricsRecorder
 }
 
 // HTTPTransportConfig configures the HTTP transport.
@@ -31,7 +31,7 @@ type HTTPTransportConfig struct {
 	Timeout           time.Duration
 	ConnectionTimeout time.Duration
 	Client            *http.Client
-	Metrics           *MetricsCollector
+	Metrics           MetricsRecorder
 }
 
 // NewHTTPTransport creates a new HTTP transport with retry logic.

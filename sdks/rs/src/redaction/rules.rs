@@ -82,6 +82,7 @@ fn walk_allowlist(value: &mut Value, keys: &[&str]) {
     }
 }
 
+#[cfg(feature = "regex")]
 fn redact_patterns(value: &mut Value, patterns: &[String]) {
     // An invalid redaction pattern must never be silently dropped: doing so
     // would emit data the caller believed was being scrubbed. Fail loudly with
@@ -97,6 +98,14 @@ fn redact_patterns(value: &mut Value, patterns: &[String]) {
     walk_patterns(value, &compiled);
 }
 
+#[cfg(not(feature = "regex"))]
+fn redact_patterns(_value: &mut Value, patterns: &[String]) {
+    if !patterns.is_empty() {
+        panic!("regex pattern redaction requires the `regex` Cargo feature");
+    }
+}
+
+#[cfg(feature = "regex")]
 fn walk_patterns(value: &mut Value, patterns: &[regex::Regex]) {
     match value {
         Value::Object(map) => {
@@ -205,6 +214,7 @@ mod tests {
         assert_eq!(redacted["token"], "[REDACTED]");
     }
 
+    #[cfg(feature = "regex")]
     #[test]
     fn valid_patterns_still_redact_matching_strings() {
         let value = json!({
@@ -219,6 +229,7 @@ mod tests {
         assert_eq!(redacted["nested"]["detail"], "[REDACTED]");
     }
 
+    #[cfg(feature = "regex")]
     #[test]
     #[should_panic(expected = "invalid redaction pattern")]
     fn invalid_pattern_is_not_silently_dropped() {
@@ -231,6 +242,7 @@ mod tests {
         let _ = redact(value, &redactor);
     }
 
+    #[cfg(feature = "regex")]
     #[test]
     #[should_panic(expected = "invalid redaction pattern")]
     fn invalid_pattern_is_not_silently_dropped_within_compose() {
@@ -239,6 +251,16 @@ mod tests {
             RedactorConfig::Default,
             RedactorConfig::Patterns(vec!["(".to_string()]),
         ]);
+
+        let _ = redact(value, &redactor);
+    }
+
+    #[cfg(not(feature = "regex"))]
+    #[test]
+    #[should_panic(expected = "requires the `regex` Cargo feature")]
+    fn patterns_fail_loudly_without_regex_feature() {
+        let value = json!({ "message": "sensitive data" });
+        let redactor = RedactorConfig::Patterns(vec![r"[\w.]+@[\w.]+".to_string()]);
 
         let _ = redact(value, &redactor);
     }

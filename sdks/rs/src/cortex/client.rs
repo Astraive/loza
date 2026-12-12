@@ -1,8 +1,6 @@
 use std::io;
 use std::time::Duration;
 
-use url::Url;
-
 use super::schema::{GraphView, IncidentContext, Remediation, RemediationFeedback};
 
 /// Client for the Cortex incident intelligence API.
@@ -48,26 +46,28 @@ impl CortexClient {
     /// or traverse the path (e.g. via `../`). Query values are encoded with the
     /// standard form encoder. The returned string always starts with `/`.
     fn encoded_path(segments: &[&str], query: &[(&str, &str)]) -> String {
-        // A constant, absolute base lets `url` apply correct path-segment
-        // quoting (including the special handling of "." and ".." segments).
-        let mut url = Url::parse("http://cortex.invalid/").expect("constant base URL is valid");
-        {
-            let mut path = url
-                .path_segments_mut()
-                .expect("http base URL always has path segments");
-            path.pop_if_empty(); // drop the base's trailing-slash empty segment
-            for segment in segments {
-                path.push(segment);
+        let mut path = String::new();
+        for segment in segments {
+            path.push('/');
+            match *segment {
+                "." => path.push_str("%2E"),
+                ".." => path.push_str("%2E%2E"),
+                _ => path.push_str(&crate::config::percent_encode_path_segment(segment)),
             }
         }
-        for (key, value) in query {
-            url.query_pairs_mut().append_pair(key, value);
+        if path.is_empty() {
+            path.push('/');
         }
-
-        let mut path = url.path().to_string();
-        if let Some(query) = url.query() {
+        if !query.is_empty() {
             path.push('?');
-            path.push_str(query);
+            for (i, (key, value)) in query.iter().enumerate() {
+                if i > 0 {
+                    path.push('&');
+                }
+                path.push_str(&form_urlencode(key));
+                path.push('=');
+                path.push_str(&form_urlencode(value));
+            }
         }
         path
     }
@@ -214,6 +214,25 @@ impl CortexClient {
         self.post("/events/batch", &body)?;
         Ok(())
     }
+}
+
+fn form_urlencode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut encoded = String::with_capacity(value.len());
+    for &byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'*' => {
+                encoded.push(byte as char);
+            }
+            b' ' => encoded.push('+'),
+            _ => {
+                encoded.push('%');
+                encoded.push(HEX[(byte >> 4) as usize] as char);
+                encoded.push(HEX[(byte & 0x0F) as usize] as char);
+            }
+        }
+    }
+    encoded
 }
 
 fn io_err<E: std::fmt::Display>(err: E) -> io::Error {

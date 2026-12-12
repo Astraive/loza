@@ -8,15 +8,13 @@ const FALLBACK_VERSION: &str = "0.4.1";
 /// Deserializing into a struct keeps unrelated (for example nested) `version:`
 /// keys from being mistaken for the SDK version.
 fn parse_version(content: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct VersionMetadata {
-        version: Option<serde_yaml::Value>,
-    }
-
-    let metadata: VersionMetadata = serde_yaml::from_str(content).ok()?;
-    let raw = match metadata.version? {
-        serde_yaml::Value::String(value) => value,
-        serde_yaml::Value::Number(value) => value.to_string(),
+    let mapping = crate::internal::yaml::parse_top_level_mapping(content).ok()?;
+    let raw = match mapping.get("version")? {
+        crate::internal::yaml::YamlValue::Scalar {
+            value,
+            quoted: false,
+        } if matches!(value.as_str(), "true" | "false") => return None,
+        crate::internal::yaml::YamlValue::Scalar { value, .. } => value.as_str(),
         _ => return None,
     };
 

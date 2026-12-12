@@ -19,6 +19,7 @@ fn http_sink(
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers: std::collections::BTreeMap::new(),
         insecure: false,
         timeout_ms: 2_000,
         max_batch_bytes,

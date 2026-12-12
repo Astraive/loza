@@ -8,8 +8,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-
-	"go.opentelemetry.io/otel/trace"
 )
 
 type captureRoundTripper struct {
@@ -260,31 +258,40 @@ func TestSanitizeClientErrorRedactsBareEmbeddedURL(t *testing.T) {
 	}
 }
 
+type testTraceContextKey struct{}
+
+type testTraceContext struct {
+	traceID    string
+	spanID     string
+	tracestate string
+}
+
 func traceContextWithState(t *testing.T, tracestate string) context.Context {
 	t.Helper()
 
-	traceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
-	if err != nil {
-		t.Fatalf("trace id: %v", err)
-	}
-	spanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
-	if err != nil {
-		t.Fatalf("span id: %v", err)
-	}
-
-	cfg := trace.SpanContextConfig{
-		TraceID:    traceID,
-		SpanID:     spanID,
-		TraceFlags: trace.FlagsSampled,
-	}
-	if tracestate != "" {
-		state, err := trace.ParseTraceState(tracestate)
-		if err != nil {
-			t.Fatalf("parse tracestate: %v", err)
+	RegisterTraceInjector(func(ctx context.Context, header http.Header) bool {
+		tc, ok := ctx.Value(testTraceContextKey{}).(testTraceContext)
+		if !ok {
+			return false
 		}
-		cfg.TraceState = state
-	}
-	return trace.ContextWithSpanContext(context.Background(), trace.NewSpanContext(cfg))
+		if tp := FormatTraceparent(tc.traceID, tc.spanID, true); tp != "" {
+			header.Set("traceparent", tp)
+			if tc.tracestate != "" {
+				header.Set("tracestate", tc.tracestate)
+			}
+			return true
+		}
+		return false
+	})
+	t.Cleanup(func() {
+		RegisterTraceInjector(nil)
+	})
+
+	return context.WithValue(context.Background(), testTraceContextKey{}, testTraceContext{
+		traceID:    "4bf92f3577b34da6a3ce929d0e0e4736",
+		spanID:     "00f067aa0ba902b7",
+		tracestate: tracestate,
+	})
 }
 
 func mustCheckpointByName(t *testing.T, ctx context.Context, name string) EventCheckpoint {
