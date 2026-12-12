@@ -15,26 +15,25 @@ on:
         default: false
     secrets:
       DOCKERHUB_USERNAME:
-        required: true
+        required: false
       DOCKERHUB_TOKEN:
-        required: true
+        required: false
 
 permissions:
   contents: read
 
 jobs:
-  publish:
+  verify:
     if: inputs.component == 'collector' || inputs.component == 'cortex'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      packages: write
-      id-token: write
-      security-events: write
-      actions: read
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      contents: read
+    outputs:
+      dockerfile: ${{ steps.manifest.outputs.dockerfile }}
+      context: ${{ steps.manifest.outputs.context }}
+      primary_tag: ${{ steps.manifest.outputs.primary_tag }}
+      tags: ${{ steps.manifest.outputs.tags }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -85,10 +84,13 @@ jobs:
         run: go test ./...
         working-directory: ${{ inputs.component }}
 
-      - name: Check component tag is available
+      - id: tag
+        name: Check component tag is available
         env:
           RELEASE_COMPONENT: ${{ inputs.component }}
-        run: python scripts/release/tag-component.py "$RELEASE_COMPONENT" --dry-run
+        run: |
+          tag="$(python scripts/release/tag-component.py "$RELEASE_COMPONENT" --dry-run)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
       - id: manifest
         name: Read Docker publish metadata
@@ -121,31 +123,16 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Login to Docker Hub
-        if: inputs.dry_run != true
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ env.DOCKERHUB_USERNAME }}
-          password: ${{ env.DOCKERHUB_TOKEN }}
-
-      - name: Login to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Build and publish image
-        id: build
+      - name: Build image locally
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ${{ steps.manifest.outputs.context }}
           file: ${{ steps.manifest.outputs.dockerfile }}
-          push: ${{ inputs.dry_run != true }}
-          load: ${{ inputs.dry_run == true }}
+          push: false
+          load: true
           tags: ${{ steps.manifest.outputs.tags }}
-          provenance: ${{ inputs.dry_run != true }}
-          sbom: ${{ inputs.dry_run != true }}
+          provenance: false
+          sbom: false
 
       - name: Smoke test bundled LQL handshake
         if: inputs.component == 'collector'
@@ -159,12 +146,54 @@ jobs:
               docker run --rm -i --entrypoint /usr/local/bin/lql "$IMAGE" serve --stdio
           )"
           LQL_HANDSHAKE="$response" python -c 'import json, os; result=json.loads(os.environ["LQL_HANDSHAKE"]); assert result["result"]["compiler_version"] == "0.5.1", result'
+
+  publish:
+    needs: verify
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      security-events: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish image
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ needs.verify.outputs.context }}
+          file: ${{ needs.verify.outputs.dockerfile }}
+          push: true
+          load: false
+          tags: ${{ needs.verify.outputs.tags }}
+          provenance: true
+          sbom: true
+
       - name: Scan image for vulnerabilities
         id: scan
-        if: inputs.dry_run != true
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          image-ref: ${{ steps.manifest.outputs.primary_tag }}
+          image-ref: ${{ needs.verify.outputs.primary_tag }}
           format: sarif
           output: trivy-results.sarif
           severity: CRITICAL,HIGH
@@ -172,20 +201,18 @@ jobs:
           exit-code: "1"
 
       - name: Upload vulnerability scan
-        if: ${{ inputs.dry_run != true && always() && steps.scan.outcome != 'skipped' }}
+        if: ${{ always() && steps.scan.outcome != 'skipped' }}
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: trivy-results.sarif
 
       - name: Install cosign
-        if: inputs.dry_run != true
         uses: sigstore/cosign-installer@3454372f43399081ed03b604cb2d021dabca52bb # v3.8.2
 
       - name: Sign published image digest
-        if: inputs.dry_run != true
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS: ${{ steps.manifest.outputs.tags }}
+          TAGS: ${{ needs.verify.outputs.tags }}
         run: |
           set -euo pipefail
           IFS=',' read -ra image_tags <<< "$TAGS"
@@ -195,10 +222,8 @@ jobs:
           done
 
       - name: Create component tag
-        if: inputs.dry_run != true
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_COMPONENT: ${{ inputs.component }}
+          COMPONENT_TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          tag="$(python scripts/release/tag-component.py "$RELEASE_COMPONENT" --dry-run)"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${GITHUB_SHA}"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${COMPONENT_TAG}" -f "sha=${GITHUB_SHA}"

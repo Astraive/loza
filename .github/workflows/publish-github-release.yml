@@ -18,11 +18,13 @@ permissions:
   contents: read
 
 jobs:
-  publish:
+  verify:
     if: inputs.component == 'loza'
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,19 +45,31 @@ jobs:
       - name: Validate umbrella manifest
         run: python scripts/release/validate-manifests.py --component loza
 
-      - name: Check umbrella tag is available
-        run: python scripts/release/tag-component.py loza --dry-run
-
-      - name: Create umbrella tag
-        if: inputs.dry_run != true
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - id: tag
+        name: Check umbrella tag is available
         run: |
           tag="$(python scripts/release/tag-component.py loza --dry-run)"
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${GITHUB_SHA}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: verify
+    if: inputs.dry_run != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Create umbrella tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPONENT_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${COMPONENT_TAG}" -f "sha=${GITHUB_SHA}"
 
       - name: Create GitHub Release
-        if: inputs.dry_run != true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
