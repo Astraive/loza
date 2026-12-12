@@ -42,7 +42,7 @@ Current HTTP endpoints:
 - `GET /healthz`
 - `GET /readyz`
 - `GET /metrics`
-- `GET /core/status`
+- `GET /status`
 
 ## Authentication
 
@@ -73,6 +73,7 @@ gRPC listener. When `tls.enabled: true`, both listeners use TLS with the same
 settings; an incomplete or invalid configuration fails startup instead of
 silently falling back to plaintext.
 
+<!-- non-collector-yaml: cortex-tls -->
 ```yaml
 tls:
   enabled: true
