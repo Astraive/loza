@@ -22,14 +22,33 @@ var benchSchema = map[string]string{
 }
 
 // BenchmarkProjectValues measures the core enrich operation:
-// decode JSON + extract canonical columns from nested paths.
+// scan JSON + extract canonical columns from nested paths with a compiled Projector.
 // Target: >1M ops/sec (<1µs per operation).
 func BenchmarkProjectValues(b *testing.B) {
 	cols := SortedColumns(benchSchema)
+	projector, err := Compile(benchSchema, cols)
+	if err != nil {
+		b.Fatalf("compile projector: %v", err)
+	}
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, _ = ProjectValues(benchEvent, benchSchema, cols)
+		_, _ = projector.ProjectValues(benchEvent)
+	}
+}
+
+// BenchmarkProjectEncoded measures projecting encoded JSON into NDJSON
+// using a compiled Projector.
+func BenchmarkProjectEncoded(b *testing.B) {
+	cols := SortedColumns(benchSchema)
+	projector, err := Compile(benchSchema, cols)
+	if err != nil {
+		b.Fatalf("compile projector: %v", err)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_, _ = projector.ProjectEncoded(benchEvent)
 	}
 }
 

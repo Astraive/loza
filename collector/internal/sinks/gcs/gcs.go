@@ -42,6 +42,7 @@ type sink struct {
 	buf       bytes.Buffer
 	batchSize int
 	columns   []string
+	projector *projection.Projector
 	count     int
 	closed    bool
 	stop      chan struct{}
@@ -100,6 +101,11 @@ func New(cfg Config) (collectorevent.Sink, error) {
 			s.cfg.Schema[col] = path
 		}
 		s.columns = projection.SortedColumns(s.cfg.Schema)
+		var err error
+		s.projector, err = projection.Compile(s.cfg.Schema, s.columns)
+		if err != nil {
+			return nil, fmt.Errorf("gcs: compile schema projector: %w", err)
+		}
 	}
 	s.wg.Add(1)
 	go s.flushLoop()
@@ -111,7 +117,11 @@ func (s *sink) Name() string { return "gcs" }
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
 	if len(s.columns) > 0 {
 		var err error
-		encoded, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
+		if s.projector != nil {
+			encoded, err = s.projector.ProjectEncoded(encoded)
+		} else {
+			encoded, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
+		}
 		if err != nil {
 			return err
 		}
