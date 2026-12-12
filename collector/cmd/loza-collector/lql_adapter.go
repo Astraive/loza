@@ -176,7 +176,25 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		if len(response.Error.Diagnostics) > 0 {
 			return ParameterizedPlan{}, &LQLCompileError{Diagnostics: response.Error.Diagnostics}
 		}
-		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
+		code := strings.TrimSpace(response.Error.Code)
+		message := strings.TrimSpace(response.Error.Message)
+		if isLQLClientRPCErrorCode(code) {
+			if message == "" {
+				message = code
+			}
+			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
+				Code:     code,
+				Severity: "error",
+				Message:  message,
+			})
+		}
+		if message == "" {
+			message = code
+		}
+		if message == "" {
+			message = "lql compiler error"
+		}
+		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(message))
 	}
 	var body struct {
 		Plan struct {
@@ -246,6 +264,21 @@ func (c *lqlStdioCompiler) ensureStartedLocked(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func isLQLClientRPCErrorCode(code string) bool {
+	switch code {
+	case "invalid_params",
+		"invalid_target",
+		"invalid_policy",
+		"invalid_schema",
+		"invalid_request",
+		"line_too_long",
+		"compile_failed":
+		return true
+	default:
+		return false
+	}
 }
 
 func lqlRestartBackoff(failures uint) time.Duration {

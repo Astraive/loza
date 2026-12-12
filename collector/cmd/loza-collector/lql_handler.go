@@ -146,90 +146,89 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.Limit <= 0 || req.Limit > 1000 {
 		req.Limit = 1000
-		connection, queryTimeout, err := s.databaseConnection(req.Connection)
-		if err != nil {
-			writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
-			return
-		}
-		ctx, cancel := database.BoundedContext(r.Context(), queryTimeout)
-		defer cancel()
-		if s.lqlCompiler == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
-			return
-		}
-		plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
-			Source:     query,
-			Parameters: req.Parameters,
-			Limit:      req.Limit,
-			Target:     connection.Backend(),
-			Scope: LQLScope{
-				Collector:   scope.Name,
-				Environment: scope.Environment,
-			},
-		})
-		if err != nil {
-			var compileErr *LQLCompileError
-			if errors.As(err, &compileErr) && !compileErr.Unavailable {
-				writeJSON(w, http.StatusBadRequest, map[string]any{
-					"error":       "lql_compile_failed",
-					"diagnostics": compileErr.Diagnostics,
-				})
-			} else {
-				log.Error().Err(err).Str("request_id", requestID).Msg("lql compiler unavailable")
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
-			}
-			return
-		}
-		if strings.TrimSpace(plan.SQL) == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error": "lql_compile_failed",
-				"diagnostics": []LQLDiagnostic{{
-					Code:     "empty_plan",
-					Severity: "error",
-					Message:  "compiler returned an empty parameterized plan",
-				}},
-			})
-			return
-		}
-		if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error": "lql_compile_failed",
-				"diagnostics": []LQLDiagnostic{{
-					Code:     "invalid_plan",
-					Severity: "error",
-					Message:  "compiler returned a query that violates the parameterized-query contract",
-				}},
-			})
-			return
-		}
-		start := time.Now()
-		queryResult, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, plan.Args...)
-		if err != nil {
-			log.Error().Err(err).Str("request_id", requestID).Msg("lql query failed")
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed", "request_id": requestID})
-			return
-		}
-		if len(queryResult.Rows) > req.Limit {
-			queryResult.Rows = queryResult.Rows[:req.Limit]
-		}
-		result := make([]map[string]any, 0, len(queryResult.Rows))
-		for _, values := range queryResult.Rows {
-			row := make(map[string]any, len(queryResult.Columns))
-			for i, column := range queryResult.Columns {
-				if i < len(values) {
-					row[column] = values[i]
-				}
-			}
-			result = append(result, row)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"connection":  connection.Metadata().Name,
-			"backend":     connection.Backend(),
-			"columns":     queryResult.Columns,
-			"rows":        result,
-			"duration_ms": time.Since(start).Milliseconds(),
-			"row_count":   len(result),
-		})
-
 	}
+	connection, queryTimeout, err := s.databaseConnection(req.Connection)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
+		return
+	}
+	ctx, cancel := database.BoundedContext(r.Context(), queryTimeout)
+	defer cancel()
+	if s.lqlCompiler == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+		return
+	}
+	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
+		Source:     query,
+		Parameters: req.Parameters,
+		Limit:      req.Limit,
+		Target:     connection.Backend(),
+		Scope: LQLScope{
+			Collector:   scope.Name,
+			Environment: scope.Environment,
+		},
+	})
+	if err != nil {
+		var compileErr *LQLCompileError
+		if errors.As(err, &compileErr) && !compileErr.Unavailable {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":       "lql_compile_failed",
+				"diagnostics": compileErr.Diagnostics,
+			})
+		} else {
+			log.Error().Err(err).Str("request_id", requestID).Msg("lql compiler unavailable")
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+		}
+		return
+	}
+	if strings.TrimSpace(plan.SQL) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "lql_compile_failed",
+			"diagnostics": []LQLDiagnostic{{
+				Code:     "empty_plan",
+				Severity: "error",
+				Message:  "compiler returned an empty parameterized plan",
+			}},
+		})
+		return
+	}
+	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "lql_compile_failed",
+			"diagnostics": []LQLDiagnostic{{
+				Code:     "invalid_plan",
+				Severity: "error",
+				Message:  "compiler returned a query that violates the parameterized-query contract",
+			}},
+		})
+		return
+	}
+	start := time.Now()
+	queryResult, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, plan.Args...)
+	if err != nil {
+		log.Error().Err(err).Str("request_id", requestID).Msg("lql query failed")
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed", "request_id": requestID})
+		return
+	}
+	if len(queryResult.Rows) > req.Limit {
+		queryResult.Rows = queryResult.Rows[:req.Limit]
+	}
+	result := make([]map[string]any, 0, len(queryResult.Rows))
+	for _, values := range queryResult.Rows {
+		row := make(map[string]any, len(queryResult.Columns))
+		for i, column := range queryResult.Columns {
+			if i < len(values) {
+				row[column] = values[i]
+			}
+		}
+		result = append(result, row)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connection":  connection.Metadata().Name,
+		"backend":     connection.Backend(),
+		"columns":     queryResult.Columns,
+		"rows":        result,
+		"duration_ms": time.Since(start).Milliseconds(),
+		"row_count":   len(result),
+	})
 }

@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -602,5 +603,138 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 		if want := "SELECT '" + query + "'"; body.Plan.SQL != want {
 			t.Fatalf("request %q got SQL %q, want %q (protocol desync)", query, body.Plan.SQL, want)
 		}
+	}
+}
+
+func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompiler {
+	t.Helper()
+	compiler, _ := newFramedTestCompiler(t, []string{reply}, 0)
+	compiler.cmd = &exec.Cmd{}
+	compiler.sem = make(chan struct{}, 1)
+	compiler.timeout = time.Second
+	compiler.protocol = 1
+	compiler.language = "0.1"
+	return compiler
+}
+
+func TestLQLStdioCompilerCompileDiagnosticRPCError(t *testing.T) {
+	reply := `{"id":1,"error":{"code":"compile_failed","message":"LQL compilation failed","diagnostics":[{"code":"LQL101","severity":"error","message":"unexpected token"}]}}`
+	compiler := newCompileRPCErrorTestCompiler(t, reply)
+
+	_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | bad",
+		Target: "duckdb",
+		Limit:  10,
+	})
+	var compileErr *LQLCompileError
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+	}
+	if compileErr.Unavailable {
+		t.Fatalf("expected Unavailable=false for diagnostic RPC error, got true")
+	}
+	if len(compileErr.Diagnostics) != 1 || compileErr.Diagnostics[0].Code != "LQL101" || compileErr.Diagnostics[0].Message != "unexpected token" {
+		t.Fatalf("unexpected diagnostics: %+v", compileErr.Diagnostics)
+	}
+}
+
+func TestLQLStdioCompilerCompileClientRPCErrors(t *testing.T) {
+	cases := []struct {
+		code        string
+		message     string
+		wantMessage string
+	}{
+		{code: "invalid_params", message: "missing field", wantMessage: "missing field"},
+		{code: "invalid_target", message: "unsupported target", wantMessage: "unsupported target"},
+		{code: "invalid_policy", message: "policy rejected", wantMessage: "policy rejected"},
+		{code: "invalid_schema", message: "unknown table", wantMessage: "unknown table"},
+		{code: "invalid_request", message: "invalid json", wantMessage: "invalid json"},
+		{code: "line_too_long", message: "request line exceeds limit", wantMessage: "request line exceeds limit"},
+		{code: "compile_failed", message: "LQL compilation failed", wantMessage: "LQL compilation failed"},
+		{code: "invalid_target", message: "", wantMessage: "invalid_target"},
+	}
+
+	for _, tc := range cases {
+		name := tc.code
+		if tc.message == "" {
+			name += "_empty_message"
+		}
+		t.Run(name, func(t *testing.T) {
+			replyBytes, err := json.Marshal(map[string]any{
+				"id": 1,
+				"error": map[string]any{
+					"code":    tc.code,
+					"message": tc.message,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiler := newCompileRPCErrorTestCompiler(t, string(replyBytes))
+
+			_, err = compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "from events | take 5",
+				Target: "unsupported",
+				Limit:  5,
+			})
+			var compileErr *LQLCompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+			}
+			if compileErr.Unavailable {
+				t.Fatalf("code %q: expected Unavailable=false, got true", tc.code)
+			}
+			if len(compileErr.Diagnostics) != 1 {
+				t.Fatalf("code %q: expected 1 diagnostic, got %+v", tc.code, compileErr.Diagnostics)
+			}
+			diag := compileErr.Diagnostics[0]
+			if diag.Code != tc.code || diag.Severity != "error" || diag.Message != tc.wantMessage {
+				t.Fatalf("code %q: got diagnostic %+v, want code=%q severity=%q message=%q", tc.code, diag, tc.code, "error", tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestLQLStdioCompilerCompileUnavailableRPCErrors(t *testing.T) {
+	cases := []struct {
+		code    string
+		message string
+	}{
+		{code: "version_mismatch", message: "protocol or language version mismatch"},
+		{code: "method_not_found", message: "unsupported protocol method"},
+		{code: "unknown_internal_error", message: "unexpected compiler failure"},
+		{code: "unknown_empty_message", message: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			replyBytes, err := json.Marshal(map[string]any{
+				"id": 1,
+				"error": map[string]any{
+					"code":    tc.code,
+					"message": tc.message,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiler := newCompileRPCErrorTestCompiler(t, string(replyBytes))
+
+			_, err = compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "from events | take 5",
+				Target: "duckdb",
+				Limit:  5,
+			})
+			var compileErr *LQLCompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+			}
+			if !compileErr.Unavailable {
+				t.Fatalf("code %q: expected Unavailable=true, got false", tc.code)
+			}
+			if compileErr.Error() == "" {
+				t.Fatalf("code %q: expected non-empty error message", tc.code)
+			}
+		})
 	}
 }
