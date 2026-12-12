@@ -235,13 +235,35 @@ class TestRunCheckTimeout(unittest.TestCase):
             )
 
     def test_non_lql_check_keeps_inherited_environment(self):
-        check = _check(sys.executable, "-c", "pass")
+        py_check = _check(sys.executable, "-c", "pass")
         with (
             mock.patch.dict(runner.os.environ, {"LOZA_API_KEY": "ambient-token"}, clear=True),
             mock.patch.object(runner.subprocess, "run") as run,
         ):
             run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
-            runner._run_check(check, verbose=False, timeout=1.0)
+            runner._run_check(py_check, verbose=False, timeout=1.0)
+
+        self.assertEqual(
+            run.call_args.kwargs["env"],
+            {
+                "LOZA_API_KEY": "ambient-token",
+                "PYTHONPATH": str(runner.WORKSPACE_ROOT / "sdks" / "py" / "src"),
+            },
+        )
+
+        rust_check = runner.Check(
+            sdk="rust",
+            group="timeout_probe",
+            command=("cargo", "test"),
+            cwd=Path("/tmp"),
+            description="Rust check",
+        )
+        with (
+            mock.patch.dict(runner.os.environ, {"LOZA_API_KEY": "ambient-token"}, clear=True),
+            mock.patch.object(runner.subprocess, "run") as run,
+        ):
+            run.return_value = subprocess.CompletedProcess(args=(), returncode=0, stdout="", stderr="")
+            runner._run_check(rust_check, verbose=False, timeout=1.0)
 
         self.assertIsNone(run.call_args.kwargs["env"])
 
