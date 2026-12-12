@@ -138,16 +138,27 @@ func (rl *RateLimiter) Allow(apiKey, ip string) bool {
 	return true
 }
 
+// ClientIdentity extracts the rate-limiting API key and real client IP from an
+// HTTP request, matching the identity rules used by Middleware.
+func (rl *RateLimiter) ClientIdentity(r *http.Request) (apiKey, clientIP string) {
+	apiKey = r.Header.Get("X-API-Key")
+	if apiKey == "" {
+		apiKey = r.Header.Get("Authorization")
+	}
+	return apiKey, rl.extractClientIP(r)
+}
+
+// ExtractClientIP determines the real client IP for r, respecting trusted proxies.
+func (rl *RateLimiter) ExtractClientIP(r *http.Request) string {
+	return rl.extractClientIP(r)
+}
+
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Rate limit by API key first
-		apiKey := r.Header.Get("X-API-Key")
-		if apiKey == "" {
-			apiKey = r.Header.Get("Authorization")
-		}
+		apiKey, clientIP := rl.ClientIdentity(r)
 
-		// Rate limit by IP — use trusted proxy headers when applicable
-		if !rl.Allow(apiKey, rl.extractClientIP(r)) {
+		// Rate limit by API key and IP — use trusted proxy headers when applicable
+		if !rl.Allow(apiKey, clientIP) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, `{"error":"rate limit exceeded","retry_after":1}`, http.StatusTooManyRequests)
 			return

@@ -1,11 +1,16 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/astraive/loza/cortex/internal/models"
+	"github.com/astraive/loza/cortex/internal/storage"
 )
 
 func TestAnalyzeGraphQLQuerySimple(t *testing.T) {
@@ -138,6 +143,101 @@ func TestGraphQLHandlerRejectsFanOut(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "maximum complexity") {
 		t.Fatalf("body does not report the complexity limit: %s", rec.Body.String())
+	}
+}
+
+type countingIncidentStore struct {
+	storage.IncidentStore
+	gets atomic.Int32
+}
+
+func (c *countingIncidentStore) Get(_ context.Context, _ string) (*models.Incident, error) {
+	c.gets.Add(1)
+	return nil, storage.ErrNotFound
+}
+
+func buildAliasFanOutQuery(count int) string {
+	var q strings.Builder
+	q.WriteString("{ ")
+	for i := range count {
+		if i > 0 {
+			q.WriteString(" ")
+		}
+		q.WriteString("a" + itoa(i) + `: incident(id: "missing") { id status severity }`)
+	}
+	q.WriteString(" }")
+	return q.String()
+}
+
+func buildNestedFragmentDepthQuery(levels int) string {
+	var q strings.Builder
+	q.WriteString("query { ...F0 }\n")
+	for i := range levels {
+		q.WriteString(fmt.Sprintf("fragment F%d on Query { f%d { ", i, i))
+		if i+1 < levels {
+			q.WriteString(fmt.Sprintf("...F%d", i+1))
+		} else {
+			q.WriteString("id")
+		}
+		q.WriteString(" } }\n")
+	}
+	return q.String()
+}
+
+func TestGraphQLExecuteQueryRejectsAliasFanOut(t *testing.T) {
+	store := &countingIncidentStore{}
+	srv := &GraphQLServer{incidents: store}
+	if err := srv.initSchema(); err != nil {
+		t.Fatalf("init schema: %v", err)
+	}
+
+	// 55 aliases x 4 fields = 220 complexity (> 200), brace depth = 2.
+	query := buildAliasFanOutQuery(55)
+	result := srv.executeQuery(context.Background(), query, nil, "")
+	if !result.HasErrors() {
+		t.Fatal("executeQuery accepted 55-alias fan-out query, want complexity error")
+	}
+	if !strings.Contains(result.Errors[0].Message, "query exceeds maximum complexity") {
+		t.Fatalf("error = %q, want %q", result.Errors[0].Message, "query exceeds maximum complexity")
+	}
+	if got := store.gets.Load(); got != 0 {
+		t.Fatalf("incident resolver called %d times, want 0", got)
+	}
+}
+
+func TestGraphQLExecuteQueryRejectsNestedFragmentSpreads(t *testing.T) {
+	srv := &GraphQLServer{}
+	if err := srv.initSchema(); err != nil {
+		t.Fatalf("init schema: %v", err)
+	}
+
+	// Each fragment has brace depth 2, but expanded AST depth is 12 (> 10).
+	query := buildNestedFragmentDepthQuery(11)
+	if d := queryDepth(query); d > maxGraphQLDepth {
+		t.Fatalf("test fixture brace depth = %d, want <= %d so test exercises AST expansion", d, maxGraphQLDepth)
+	}
+
+	result := srv.executeQuery(context.Background(), query, nil, "")
+	if !result.HasErrors() {
+		t.Fatal("executeQuery accepted deeply nested fragment spreads, want depth error")
+	}
+	if !strings.Contains(result.Errors[0].Message, "query exceeds maximum depth") {
+		t.Fatalf("error = %q, want %q", result.Errors[0].Message, "query exceeds maximum depth")
+	}
+}
+
+func TestGraphQLExecuteQueryPreservesSyntaxError(t *testing.T) {
+	srv := &GraphQLServer{}
+	if err := srv.initSchema(); err != nil {
+		t.Fatalf("init schema: %v", err)
+	}
+
+	result := srv.executeQuery(context.Background(), "query { incident(", nil, "")
+	if !result.HasErrors() {
+		t.Fatal("executeQuery accepted malformed query, want syntax error")
+	}
+	if !strings.Contains(result.Errors[0].Message, "Syntax Error") {
+		t.Fatalf("error = %q, want graphql-go syntax error", result.Errors[0].Message)
 	}
 }
 
