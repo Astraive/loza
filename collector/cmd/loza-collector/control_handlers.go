@@ -174,16 +174,20 @@ func (s *collectorState) handleQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// isAuthorized only proves authentication; require the read permission here
-	// as defense in depth for direct handler calls. Router authorization differs
-	// by route family: legacy routes use RequirePermission (role-based), while
-	// canonical routes use AuthorizesCollector, which intentionally supports
-	// roleless collector grants. Accept either form so neither is broken.
+	// as defense in depth for direct handler calls. Collector-scoped credentials
+	// must satisfy AuthorizesCollector for the resolved scope rather than
+	// short-circuiting on role permissions, while unscoped legacy role
+	// credentials continue to use HasPermission.
 	if s.config().authEnabled {
 		ac := auth.GetAuthContext(r.Context())
 		scope, hasScope := publichttp.AuthorizedCollectorFromContext(r.Context())
-		allowed := ac != nil && ac.HasPermission(auth.PermEventsRead)
-		if !allowed && ac != nil && hasScope {
-			allowed = ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsRead)
+		var allowed bool
+		if ac != nil {
+			if len(ac.CollectorGrants) > 0 {
+				allowed = hasScope && ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsRead)
+			} else {
+				allowed = ac.HasPermission(auth.PermEventsRead)
+			}
 		}
 		if !allowed {
 			writeJSON(w, http.StatusForbidden, map[string]any{"error": "query_permission_required"})
