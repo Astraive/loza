@@ -5,7 +5,15 @@ import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import type { StatsHandler } from '../src/sinks/standard-sinks.ts';
 import { String as AttrString } from '../src/core/event.ts';
 import { EventValidationError } from '../src/core/errors.ts';
-import { dev, fromEnv, production } from '../src/config/config.ts';
+import {
+  dev,
+  fromEnv,
+  production,
+  validateConfig,
+  withOptions,
+  WithStrictMode,
+  defaultConfig,
+} from '../src/config/config.ts';
 
 describe('strictMode collision handling', () => {
   it('warn (default) preserves canonical field, drops colliding attr, and logs warning', async () => {
@@ -149,5 +157,65 @@ describe('strictMode collision handling', () => {
 
     // Production preset defaults strictMode to 'warn'
     assert.equal(production('payments').build().strictMode, 'warn');
+  });
+
+  it('covers env legacy adapters, builder precedence, WithStrictMode, and validateConfig', () => {
+    const prevMode = process.env.LOZA_STRICT_MODE;
+    const prevPolicy = process.env.LOZA_DUPLICATE_POLICY;
+    const prevStrict = process.env.LOZA_STRICT;
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+      delete process.env.LOZA_STRICT_MODE;
+      delete process.env.LOZA_STRICT;
+      process.env.LOZA_DUPLICATE_POLICY = 'error_on_duplicate';
+      assert.equal(fromEnv().strictMode, 'enforce');
+
+      process.env.LOZA_DUPLICATE_POLICY = 'canonical_wins';
+      assert.equal(fromEnv().strictMode, 'warn');
+
+      delete process.env.LOZA_DUPLICATE_POLICY;
+      process.env.LOZA_STRICT = 'true';
+      assert.equal(fromEnv().strictMode, 'enforce');
+
+      process.env.LOZA_STRICT = 'false';
+      assert.equal(fromEnv().strictMode, 'warn');
+
+      process.env.LOZA_STRICT = 'not_a_bool';
+      assert.throws(() => fromEnv(), /invalid LOZA_STRICT/i);
+
+      // Builder explicit strictMode wins over legacy withStrict and withDuplicatePolicy
+      const built = dev('payments')
+        .withStrictMode('off')
+        .withStrict(true)
+        .withDuplicatePolicy('error_on_duplicate')
+        .build();
+      assert.equal(built.strictMode, 'off');
+
+      // Functional option WithStrictMode and explicit strictMode precedence in withOptions
+      const opted = WithStrictMode('enforce')(defaultConfig());
+      assert.equal(opted.strictMode, 'enforce');
+
+      const merged = withOptions(defaultConfig(), {
+        strictMode: 'off',
+        strict: true,
+        duplicatePolicy: 'error_on_duplicate',
+      });
+      assert.equal(merged.strictMode, 'off');
+
+      // validateConfig rejects invalid duplicatePolicy directly
+      assert.throws(
+        () => validateConfig({ ...defaultConfig(), duplicatePolicy: 'unknown_policy' }),
+        /unknown duplicatePolicy/i,
+      );
+    } finally {
+      console.warn = origWarn;
+      if (prevMode === undefined) delete process.env.LOZA_STRICT_MODE;
+      else process.env.LOZA_STRICT_MODE = prevMode;
+      if (prevPolicy === undefined) delete process.env.LOZA_DUPLICATE_POLICY;
+      else process.env.LOZA_DUPLICATE_POLICY = prevPolicy;
+      if (prevStrict === undefined) delete process.env.LOZA_STRICT;
+      else process.env.LOZA_STRICT = prevStrict;
+    }
   });
 });

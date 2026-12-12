@@ -181,7 +181,9 @@ def test_env_loza_strict_mode_overrides_defaults(monkeypatch: pytest.MonkeyPatch
 def test_explicit_strict_mode_beats_env_and_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOZA_STRICT_MODE", "enforce")
     sink = MemorySink()
-    cfg = WithStrictMode(StrictModeOff)(Config.test("orders-api").with_duplicate_policy(ErrorOnDuplicate).with_sink(sink))
+    cfg = WithStrictMode(StrictModeOff)(
+        Config.test("orders-api").with_duplicate_policy(ErrorOnDuplicate).with_sink(sink)
+    )
     logger = loza.new(cfg)
 
     ctx = logger.start_event(Params(event="http.request", kind="http"))
