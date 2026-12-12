@@ -23,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,6 +116,11 @@ jobs:
         env:
           RELEASE_COMPONENT: ${{ inputs.component }}
         run: python scripts/release/tag-component.py "$RELEASE_COMPONENT" --dry-run
+      - name: Generate spec release checksums
+        if: inputs.component == 'spec'
+        run: |
+          (cd spec && sha256sum loza-spec.yaml > loza-spec.yaml.sha256 && sha256sum -c loza-spec.yaml.sha256)
+          (cd spec/v1 && sha256sum event.schema.json > event.schema.json.sha256 && sha256sum -c event.schema.json.sha256)
       - name: Create component tag
         if: inputs.dry_run != true
         env:
@@ -122,12 +129,24 @@ jobs:
         run: |
           tag="$(python scripts/release/tag-component.py "$RELEASE_COMPONENT" --dry-run)"
           gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${tag}" -f "sha=${GITHUB_SHA}"
+      - name: Attest spec release files
+        if: inputs.component == 'spec' && inputs.dry_run != true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            spec/loza-spec.yaml
+            spec/v1/event.schema.json
       - name: Create spec GitHub Release
         if: inputs.component == 'spec' && inputs.dry_run != true
         env:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ inputs.version }}
-        run: gh release create "spec/v${RELEASE_VERSION}" spec/loza-spec.yaml spec/v1/event.schema.json --title "LOZA Spec ${RELEASE_VERSION}" --notes "LOZA spec release ${RELEASE_VERSION}"
+        run: |
+          gh release create "spec/v${RELEASE_VERSION}" \
+            spec/loza-spec.yaml spec/loza-spec.yaml.sha256 \
+            spec/v1/event.schema.json spec/v1/event.schema.json.sha256 \
+            --title "LOZA Spec ${RELEASE_VERSION}" \
+            --notes "LOZA spec release ${RELEASE_VERSION}"
       - name: Verify module resolution
         if: inputs.dry_run != true
         shell: bash
