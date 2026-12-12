@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -49,6 +50,7 @@ type shutdownOrderSink struct {
 	closed              bool
 	wroteAfterClose     bool
 	canceledBeforeDrain bool
+	delivered           int
 }
 
 func newShutdownOrderSink() *shutdownOrderSink {
@@ -71,7 +73,10 @@ func (s *shutdownOrderSink) WriteEvent(ctx context.Context, _ []byte, _ *collect
 		return ctx.Err()
 	}
 	s.mu.Lock()
-	s.wroteAfterClose = s.closed
+	if s.closed {
+		s.wroteAfterClose = true
+	}
+	s.delivered++
 	s.mu.Unlock()
 	return nil
 }
@@ -101,6 +106,12 @@ func (s *shutdownOrderSink) deliveryCanceledBeforeDrain() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.canceledBeforeDrain
+}
+
+func (s *shutdownOrderSink) deliveredCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.delivered
 }
 func TestHandleIngestDedupeWindowExpiry(t *testing.T) {
 	sink := &fakeSink{}
@@ -750,5 +761,398 @@ func TestSpoolReplayQuarantinesDecryptionFailureDistinctly(t *testing.T) {
 	// The decryption failure must be logged instead of being silently swallowed.
 	if !strings.Contains(logs.String(), "spool_replay_decrypt_failed") {
 		t.Fatalf("expected a decryption failure log entry, got: %s", logs.String())
+	}
+}
+
+func TestSpoolBackpressureDoesNotDeadlockDeliveryWorker(t *testing.T) {
+	t.Run("concurrent_handle_ingest_exceeds_queue_slots", func(t *testing.T) {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.deliveryQueueSize = 1
+
+		sink := newShutdownOrderSink()
+		state := &collectorState{
+			cfg:          cfg,
+			ingestSink:   sink,
+			rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+			rng:          randSourceForTests(),
+			dedupeSeenAt: make(map[string]time.Time),
+		}
+		state.ready.Store(true)
+		state.sinkHealthy.Store(true)
+		state.spoolHealthy.Store(true)
+		state.diskHealthy.Store(true)
+		if err := state.initReliability(); err != nil {
+			t.Fatalf("initialize reliability: %v", err)
+		}
+		defer state.closeReliability()
+
+		var logs bytes.Buffer
+		origLogOutput := log.Writer()
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+		// First event enters the blocking sink so deliveryWorker is paused.
+		firstRec := httptest.NewRecorder()
+		firstReq := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"bp-init","event":"backpressure-init"}`))
+		state.handleIngest(firstRec, firstReq)
+		if firstRec.Code != http.StatusAccepted {
+			t.Fatalf("initial ingest status = %d, want 202", firstRec.Code)
+		}
+		select {
+		case <-sink.started:
+		case <-time.After(time.Second):
+			t.Fatal("initial queued delivery did not start")
+		}
+
+		const concurrent = 6
+		codes := make([]int, concurrent)
+		var wg sync.WaitGroup
+		for i := 0; i < concurrent; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				body := fmt.Sprintf(`{"event_id":"bp-%d","event":"backpressure-item"}`, idx)
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+				state.handleIngest(rec, req)
+				codes[idx] = rec.Code
+			}(i)
+		}
+
+		// Give concurrent producers time to block on full deliverySlots.
+		time.Sleep(50 * time.Millisecond)
+		close(sink.release)
+
+		allDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(allDone)
+		}()
+		select {
+		case <-allDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent ingest deadlocked under spool backpressure")
+		}
+
+		for i, code := range codes {
+			if code != http.StatusAccepted {
+				t.Fatalf("concurrent ingest[%d] status = %d, want 202", i, code)
+			}
+		}
+
+		wantDelivered := 1 + concurrent
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if sink.deliveredCount() == wantDelivered && state.metrics.spoolBytes.Load() == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := sink.deliveredCount(); got != wantDelivered {
+			t.Fatalf("delivered = %d, want %d", got, wantDelivered)
+		}
+		if got := state.metrics.spoolBytes.Load(); got != 0 {
+			t.Fatalf("spoolBytes = %d, want 0 after truncation", got)
+		}
+
+		state.spoolMu.Lock()
+		processedPos := state.spoolProcessedPos
+		state.spoolMu.Unlock()
+		if processedPos != 0 {
+			t.Fatalf("spoolProcessedPos = %d, want 0 after truncation", processedPos)
+		}
+		if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+			t.Fatalf("unexpected spool_checkpoint_gap warning in logs: %s", logs.String())
+		}
+	})
+
+	t.Run("concurrent_append_exceeds_queue_bytes_and_slots", func(t *testing.T) {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.deliveryQueueSize = 1
+		// Each payload is ~50 bytes, so maxQueueBytes=64 forces producers to wait
+		// on deliverySpace as well as deliverySlots while deliveryWorker is paused.
+		cfg.maxQueueBytes = 64
+
+		sink := newShutdownOrderSink()
+		state := &collectorState{
+			cfg:          cfg,
+			ingestSink:   sink,
+			rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+			rng:          randSourceForTests(),
+			dedupeSeenAt: make(map[string]time.Time),
+		}
+		state.ready.Store(true)
+		state.sinkHealthy.Store(true)
+		state.spoolHealthy.Store(true)
+		state.diskHealthy.Store(true)
+		if err := state.initReliability(); err != nil {
+			t.Fatalf("initialize reliability: %v", err)
+		}
+		defer state.closeReliability()
+
+		var logs bytes.Buffer
+		origLogOutput := log.Writer()
+		log.SetOutput(&logs)
+		t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+		if err := state.appendAndEnqueueSpool(context.Background(), []byte(`{"event_id":"qb-init","event":"backpressure-init"}`)); err != nil {
+			t.Fatalf("initial appendAndEnqueueSpool: %v", err)
+		}
+		select {
+		case <-sink.started:
+		case <-time.After(time.Second):
+			t.Fatal("initial queued delivery did not start")
+		}
+
+		const concurrent = 6
+		errs := make([]error, concurrent)
+		var wg sync.WaitGroup
+		for i := 0; i < concurrent; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				payload := []byte(fmt.Sprintf(`{"event_id":"qb-%d","event":"backpressure-item"}`, idx))
+				errs[idx] = state.appendAndEnqueueSpool(context.Background(), payload)
+			}(i)
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		close(sink.release)
+
+		allDone := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(allDone)
+		}()
+		select {
+		case <-allDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent appendAndEnqueueSpool deadlocked under maxQueueBytes backpressure")
+		}
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent appendAndEnqueueSpool[%d]: %v", i, err)
+			}
+		}
+
+		wantDelivered := 1 + concurrent
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if sink.deliveredCount() == wantDelivered && state.metrics.spoolBytes.Load() == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := sink.deliveredCount(); got != wantDelivered {
+			t.Fatalf("delivered = %d, want %d", got, wantDelivered)
+		}
+		if got := state.metrics.spoolBytes.Load(); got != 0 {
+			t.Fatalf("spoolBytes = %d, want 0 after truncation", got)
+		}
+
+		state.spoolMu.Lock()
+		processedPos := state.spoolProcessedPos
+		state.spoolMu.Unlock()
+		if processedPos != 0 {
+			t.Fatalf("spoolProcessedPos = %d, want 0 after truncation", processedPos)
+		}
+		if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+			t.Fatalf("unexpected spool_checkpoint_gap warning in logs: %s", logs.String())
+		}
+	})
+}
+
+func TestSpoolBackpressureShutdownCompletesCleanly(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 1
+	cfg.shutdownTimeout = 3 * time.Second
+
+	sink := newShutdownOrderSink()
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("initialize reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	// 1st event enters the sink and blocks deliveryWorker.
+	rec1 := httptest.NewRecorder()
+	state.handleIngest(rec1, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"sd-1","event":"inflight"}`)))
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("first ingest status = %d, want 202", rec1.Code)
+	}
+	select {
+	case <-sink.started:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight delivery did not start")
+	}
+
+	// 2nd event fills the single deliveryQueue slot.
+	rec2 := httptest.NewRecorder()
+	state.handleIngest(rec2, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"sd-2","event":"queued"}`)))
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("second ingest status = %d, want 202", rec2.Code)
+	}
+
+	// 3rd event blocks on full deliveryQueue / deliverySlots.
+	blockedRec := httptest.NewRecorder()
+	blockedDone := make(chan struct{})
+	go func() {
+		defer close(blockedDone)
+		state.handleIngest(blockedRec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"sd-3","event":"blocked"}`)))
+	}()
+
+	select {
+	case <-blockedDone:
+		t.Fatalf("third ingest returned early with status %d while queue was full", blockedRec.Code)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	shutdownStart := time.Now()
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		shutdownCollector(&http.Server{}, nil, state, nil, cfg, nil, &sync.WaitGroup{})
+	}()
+
+	// Blocked ingest must unblock immediately with 503 even before sink release.
+	select {
+	case <-blockedDone:
+	case <-time.After(time.Second):
+		t.Fatal("blocked ingest did not unblock when shutdown started")
+	}
+	if blockedRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("blocked ingest status = %d, want 503", blockedRec.Code)
+	}
+
+	closedBeforeDrain := sink.isClosed()
+	close(sink.release)
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(cfg.shutdownTimeout):
+		t.Fatal("shutdownCollector did not complete before shutdownTimeout")
+	}
+	if elapsed := time.Since(shutdownStart); elapsed >= cfg.shutdownTimeout/2 {
+		t.Fatalf("shutdownCollector took %v, expected well below shutdownTimeout %v", elapsed, cfg.shutdownTimeout)
+	}
+	if closedBeforeDrain || sink.deliveredAfterClose() || sink.deliveryCanceledBeforeDrain() {
+		t.Fatal("queued spool delivery was canceled or its sink closed before draining")
+	}
+	if got := sink.deliveredCount(); got != 2 {
+		t.Fatalf("delivered = %d, want 2 (in-flight + queued)", got)
+	}
+}
+
+func TestSpoolBackpressureRespectsRequestContextCancel(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 1
+
+	sink := newShutdownOrderSink()
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:          randSourceForTests(),
+		dedupeSeenAt: make(map[string]time.Time),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("initialize reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	// 1st event blocks in sink; 2nd event fills the single deliveryQueue slot.
+	rec1 := httptest.NewRecorder()
+	state.handleIngest(rec1, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"ctx-1","event":"inflight"}`)))
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("first ingest status = %d, want 202", rec1.Code)
+	}
+	select {
+	case <-sink.started:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight delivery did not start")
+	}
+
+	rec2 := httptest.NewRecorder()
+	state.handleIngest(rec2, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"ctx-2","event":"queued"}`)))
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("second ingest status = %d, want 202", rec2.Code)
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	beforeCancel, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatalf("read spool before cancel: %v", err)
+	}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	req3 := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event_id":"ctx-orphaned","event":"should-not-spool"}`)).WithContext(reqCtx)
+	rec3 := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		state.handleIngest(rec3, req3)
+	}()
+
+	select {
+	case <-done:
+		t.Fatalf("third ingest returned early with status %d while queue was full", rec3.Code)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("blocked ingest did not return promptly after request context cancellation")
+	}
+	if rec3.Code != http.StatusServiceUnavailable {
+		t.Fatalf("canceled ingest status = %d, want 503", rec3.Code)
+	}
+
+	afterCancel, err := os.ReadFile(spoolPath)
+	if err != nil {
+		t.Fatalf("read spool after cancel: %v", err)
+	}
+	if len(afterCancel) != len(beforeCancel) || strings.Contains(string(afterCancel), "ctx-orphaned") {
+		t.Fatalf("canceled request wrote an orphaned record to spool: before=%d after=%d", len(beforeCancel), len(afterCancel))
+	}
+
+	close(sink.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.deliveredCount() == 2 && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sink.deliveredCount(); got != 2 {
+		t.Fatalf("delivered = %d, want 2", got)
 	}
 }

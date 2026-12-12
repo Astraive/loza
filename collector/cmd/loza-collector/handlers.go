@@ -232,7 +232,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
+			if err := s.appendAndEnqueueSpool(r.Context(), raw); err != nil {
 				s.metrics.eventsRejected.Add(1)
 				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
 				if isDiskFullErr(err) {
@@ -534,7 +534,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
+			if err := s.appendAndEnqueueSpool(ctx, raw); err != nil {
 				if isDiskFullErr(err) {
 					s.diskHealthy.Store(false)
 				}
