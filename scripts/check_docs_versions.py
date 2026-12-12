@@ -39,6 +39,15 @@ CURRENT_FACING_DOCS = (
     "docs/security.md",
 )
 
+LQL_SKILL_DOC = "skills/loza-lql.md"
+MIN_LQL_CRATE_VERSION = "0.5.1"
+DEPRECATED_ENGINE_FLAG_RE = re.compile(r"(?<![\w-])--engine\b")
+LQL_CRATE_VERSION_RE = re.compile(
+    r"(?:LQL\s+crate[^`\n]*|version\s+)`?v?(?P<version>\d+\.\d+\.\d+)`?",
+    re.IGNORECASE,
+)
+REQUIRED_LQL_TARGETS = ("DuckDB", "ClickHouse", "PostgreSQL")
+
 CHANGELOG_VERSION_RE = re.compile(r"^##\s*\[(?P<version>\d+\.\d+\.\d+)\]", re.MULTILINE)
 
 # A shields.io version badge (version-vX.Y.Z) or an explicit, machine-readable
@@ -103,6 +112,48 @@ def check_version_claims(
     return errors
 
 
+def check_lql_skill_doc(
+    root: Path,
+    rel: str = LQL_SKILL_DOC,
+    min_lql_version: str = MIN_LQL_CRATE_VERSION,
+) -> list[str]:
+    """Verify skills/loza-lql.md has no deprecated --engine flag or stale LQL version."""
+    errors: list[str] = []
+    path = root / rel
+    if not path.is_file():
+        return [f"{rel}: LQL reference doc is missing"]
+
+    text = path.read_text(encoding="utf-8")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if DEPRECATED_ENGINE_FLAG_RE.search(line):
+            errors.append(
+                f"{rel}:{lineno}: deprecated '--engine' flag found; use '--database-connection'"
+            )
+
+    if "--database-connection" not in text:
+        errors.append(f"{rel}: missing required '--database-connection' CLI flag")
+
+    for target in REQUIRED_LQL_TARGETS:
+        if target not in text:
+            errors.append(f"{rel}: missing supported target '{target}'")
+
+    version_matches = list(LQL_CRATE_VERSION_RE.finditer(text))
+    if not version_matches:
+        errors.append(
+            f"{rel}: missing LQL crate version claim (expected >= {min_lql_version})"
+        )
+    else:
+        minimum = parse_version(min_lql_version)
+        for match in version_matches:
+            found = match.group("version")
+            if parse_version(found) < minimum:
+                errors.append(
+                    f"{rel}: stale LQL crate version {found} (expected >= {min_lql_version})"
+                )
+
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -125,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
 
     errors = check_historical_banners(args.root)
     errors += check_version_claims(args.root, version)
+    errors += check_lql_skill_doc(args.root)
     if errors:
         print("FAIL: docs version-drift check")
         for error in errors:
