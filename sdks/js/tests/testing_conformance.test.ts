@@ -15,7 +15,7 @@ const FIXED_ID = '00000000-0000-7000-8000-000000000001';
 // Canonical snapshot for the deterministic event captured below. Ids and
 // timestamps are pinned via setIdGenerator/setClock, so this literal is stable.
 const EXPECTED_CAPTURE_EVENT =
-  '{"schema_version":"v1","event_version":"v1","event_id":"00000000-0000-7000-8000-000000000001","request_id":"00000000-0000-7000-8000-000000000001","timestamp":"2023-11-14T22:13:20.000Z","service":"test","event":"capture.event","kind":"event","level":"info","event_state":"finished","outcome":"success","environment":"test","runtime":"node","finished_at":"2023-11-14T22:13:20.000Z","attrs":{"family":"testkit"},"checkpoints":[{"name":"captured","at_ms":0}]}';
+  '{"schema_version":"v1","event_version":"v1","event_id":"00000000-0000-7000-8000-000000000001","request_id":"00000000-0000-7000-8000-000000000001","timestamp":"2023-11-14T22:13:20.000Z","service":"test","event":"capture.event","kind":"event","level":"info","event_state":"finished","outcome":"success","environment":"test","runtime":"node","duration_ms":0,"finished_at":"2023-11-14T22:13:20.000Z","attrs":{"family":"testkit"},"checkpoints":[{"name":"captured","at_ms":0}]}';
 
 function useDeterministicTestkit(): void {
   loza.setClock(() => FIXED_NOW);
