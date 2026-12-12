@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"golang.org/x/time/rate"
 )
@@ -21,10 +20,9 @@ func TestMaybeWriteDLQAfterTeardownDoesNotResurrectProcessor(t *testing.T) {
 	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   &fakeSink{},
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:        cfg,
+		ingestSink: &fakeSink{},
+		rng:        randSourceForTests(),
 	}
 	if err := state.ensureProcessor(); err != nil {
 		t.Fatalf("initialize processor: %v", err)
@@ -67,11 +65,10 @@ func TestMaybeWriteDLQConcurrentWithTeardown(t *testing.T) {
 	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   &fakeSink{},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  &fakeSink{},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	if err := state.ensureProcessor(); err != nil {
 		t.Fatalf("initialize processor: %v", err)
