@@ -232,6 +232,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
+          cache: false
 
       - name: Build loza-collector from PR branch (DuckDB / CGO)
         run: |
@@ -240,16 +241,26 @@ jobs:
 
       - name: Install pinned LQL compiler (v0.5.1)
         run: |
-          curl -fsSL "https://github.com/Astraive/lql/releases/download/v0.5.1/lql-linux-x86_64.tar.gz" -o /tmp/lql.tar.gz
-          echo "3e8eb6d42ea3cf864ca9af50dab37834ba8363e4a89253898e214746d047bd89  /tmp/lql.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/lql.tar.gz -C /tmp lql
+          curl -fsSL "https://github.com/Astraive/lql/releases/download/v0.5.1/lql-linux-x64" -o /tmp/lql
+          echo "3e8eb6d42ea3cf864ca9af50dab37834ba8363e4a89253898e214746d047bd89  /tmp/lql" | sha256sum -c -
           chmod +x /tmp/lql
-          rm -f /tmp/lql.tar.gz
+
+      - name: Resolve Astraive/lozana ref
+        id: lozana-ref
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          if [ -n "$HEAD_REF" ] && git ls-remote --exit-code --heads https://github.com/Astraive/lozana.git "$HEAD_REF" >/dev/null 2>&1; then
+            echo "ref=$HEAD_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=main" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Checkout Astraive/lozana
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Astraive/lozana
+          ref: ${{ steps.lozana-ref.outputs.ref }}
           path: lozana-ui
 
       - name: Set up Bun
