@@ -56,10 +56,9 @@ func (s *integrationQueueSink) writeAttempts() int {
 
 func newQueueIntegrationState(cfg collectorConfig, sink *integrationQueueSink) *collectorState {
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

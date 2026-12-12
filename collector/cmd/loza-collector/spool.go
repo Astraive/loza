@@ -436,7 +436,12 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) spoolProcessOutco
 	if s.reliabilityCtx != nil && s.reliabilityCtx.Err() != nil {
 		return spoolOutcomeShutdown
 	}
-	if err := s.ensureProcessor(); err != nil {
+	ctx := s.reliabilityCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := s.processWithProcessor(ctx, raw)
+	if err != nil {
 		if errors.Is(err, errProcessorClosed) || (s.reliabilityCtx != nil && s.reliabilityCtx.Err() != nil) {
 			return spoolOutcomeShutdown
 		}
@@ -445,18 +450,6 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) spoolProcessOutco
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
 		return spoolOutcomeRetry
 	}
-
-	ctx := s.reliabilityCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	s.processorMu.RLock()
-	if s.processorClosed || s.processor == nil {
-		s.processorMu.RUnlock()
-		return spoolOutcomeShutdown
-	}
-	result := s.processor.Process(ctx, raw)
-	s.processorMu.RUnlock()
 	if failures := result.Outcome.FailureCount(); failures > 0 {
 		s.metrics.sinkWriteErrors.Add(int64(failures))
 	}
