@@ -5,7 +5,10 @@ import { redact, hashKeys, maskKeys, redactPatterns } from '../src/redaction/red
 
 describe('Redaction boundaries', () => {
   it('supports alias redaction and recursive arrays', () => {
-    const result = redact('secret', 'password')({
+    const result = redact(
+      'secret',
+      'password',
+    )({
       secret: 'top-secret',
       nested: { user_password: 'hidden', visible: 'ok' },
       values: [{ token: 'one' }, 'plain'],

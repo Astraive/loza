@@ -3,15 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  createLoza, production, noopSink, memorySink, sampleAll,
-} from '../src';
+import { createLoza, production, noopSink, memorySink, sampleAll } from '../src';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const benchSource = fs.readFileSync(
-  path.resolve(here, '..', 'bench', 'sampler.bench.ts'),
-  'utf8'
-);
+const benchSource = fs.readFileSync(path.resolve(here, '..', 'bench', 'sampler.bench.ts'), 'utf8');
 
 describe('sampler benchmark sink', () => {
   it('throughput benches do not retain emitted events in memory', () => {
@@ -19,13 +14,10 @@ describe('sampler benchmark sink', () => {
     // with memorySink(), whose write() pushes every event into an uncapped
     // events[] array that the bench never clears. Guard the bench source so an
     // accumulating sink cannot be reintroduced at this location.
-    assert.ok(
-      benchSource.includes('noopSink()'),
-      'sampler.bench.ts must use noopSink() for throughput benches'
-    );
+    assert.ok(benchSource.includes('noopSink()'), 'sampler.bench.ts must use noopSink() for throughput benches');
     assert.ok(
       !benchSource.includes('memorySink()'),
-      'sampler.bench.ts must not use memorySink() (unbounded event accumulation)'
+      'sampler.bench.ts must not use memorySink() (unbounded event accumulation)',
     );
   });
 
@@ -35,12 +27,8 @@ describe('sampler benchmark sink', () => {
     const accumulating = memorySink();
     const discarding = noopSink();
 
-    const accumulatingLogger = createLoza(
-      production('bench').withSink(accumulating).withSampler(sampleAll())
-    );
-    const discardingLogger = createLoza(
-      production('bench').withSink(discarding).withSampler(sampleAll())
-    );
+    const accumulatingLogger = createLoza(production('bench').withSink(accumulating).withSampler(sampleAll()));
+    const discardingLogger = createLoza(production('bench').withSink(discarding).withSampler(sampleAll()));
 
     for (let i = 0; i < 1000; i++) {
       const ctxA = accumulatingLogger.startEvent({ event: 'bench.accumulate' });

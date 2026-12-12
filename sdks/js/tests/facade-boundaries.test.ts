@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as facade from '../src/loza.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
+// biome-ignore lint/suspicious/noShadowRestrictedNames: LOZA String Attr constructor API
 import { String, Int } from '../src/core/event.ts';
 import { runWithEvent } from '../src/core/context.ts';
 
@@ -37,7 +38,10 @@ describe('Loza facade boundaries', () => {
     facade.stopTimer(timerAlias);
     facade.finish(event, 'success');
     assert.ok(await facade.emit(event));
-    assert.equal(runWithEvent(event, () => facade.currentEvent()), event);
+    assert.equal(
+      runWithEvent(event, () => facade.currentEvent()),
+      event,
+    );
     assert.equal(facade.queueSize(), 0);
     assert.equal(await facade.health(), true);
     await facade.flush();
@@ -90,7 +94,9 @@ describe('Loza facade boundaries', () => {
     const runContext = facade.startEvent({ event: 'run' });
     await facade.run(runContext, () => {});
     const errorContext = facade.startEvent({ event: 'run-error' });
-    await facade.run(errorContext, () => { throw new Error('run error'); });
+    await facade.run(errorContext, () => {
+      throw new Error('run error');
+    });
     assert.ok(facade.sanitizeEvent(source));
     assert.ok(facade.SecurityLimiter);
   });

@@ -1,10 +1,23 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  sampleRandom, sampleRate, shouldSample, sampleSlowRequests,
-  sampleUsers, sampleTenants, sampleFeatureFlag, sampleRateLimited,
-  sampleByHeader, sampleByEvent, sampleByOutcome, allowFields, blockFields,
-  maxAttrLength, maxEventBytes, maxAttrs, cardinalityPolicy,
+  sampleRandom,
+  sampleRate,
+  shouldSample,
+  sampleSlowRequests,
+  sampleUsers,
+  sampleTenants,
+  sampleFeatureFlag,
+  sampleRateLimited,
+  sampleByHeader,
+  sampleByEvent,
+  sampleByOutcome,
+  allowFields,
+  blockFields,
+  maxAttrLength,
+  maxEventBytes,
+  maxAttrs,
+  cardinalityPolicy,
 } from '../src/sampling/sampler.ts';
 import { Event } from '../src/core/event.ts';
 
@@ -23,7 +36,10 @@ describe('Sampler boundaries', () => {
       Math.random = originalRandom;
     }
     const event = makeEvent();
-    assert.equal(shouldSample(() => true, event), true);
+    assert.equal(
+      shouldSample(() => true, event),
+      true,
+    );
   });
 
   it('matches event properties and fields', () => {
@@ -39,7 +55,7 @@ describe('Sampler boundaries', () => {
         'tenant.id': 't-1',
         'feature.beta': true,
         'http.header.x-request-id': 'req-1',
-        'custom': 'present',
+        custom: 'present',
       },
     });
     assert.equal(sampleSlowRequests(100)(event), true);

@@ -53,7 +53,9 @@ export function validateConfig(cfg: Config): Config {
     throw new Error('invalid Loza config: Basic password requires a username');
   }
   if (cfg.username && !cfg.password && !isPublicDSNUsername(cfg.username)) {
-    throw new Error('invalid Loza config: Basic credentials require a password unless username is an lz_pub_ capability');
+    throw new Error(
+      'invalid Loza config: Basic credentials require a password unless username is an lz_pub_ capability',
+    );
   }
   if (hasCredentials(cfg) && endpoint.protocol === 'http:' && !isLocalhost(endpoint.hostname)) {
     throw new Error('invalid Loza config: credentials require HTTPS (HTTP is allowed only for localhost)');
@@ -360,51 +362,144 @@ export class ConfigBuilder implements Config {
     this.panicRecovery = base.panicRecovery;
   }
 
-  withService(service: string): this { this.service = service; return this; }
-  withAlias(alias: string): this { this.alias = alias; return this; }
-  withVersion(version: string): this { this.version = version; return this; }
-  withEnvironment(environment: string): this { this.environment = environment; return this; }
+  withService(service: string): this {
+    this.service = service;
+    return this;
+  }
+  withAlias(alias: string): this {
+    this.alias = alias;
+    return this;
+  }
+  withVersion(version: string): this {
+    this.version = version;
+    return this;
+  }
+  withEnvironment(environment: string): this {
+    this.environment = environment;
+    return this;
+  }
   withCollectorUrl(url: string): this {
     Object.assign(this, withOptions(this, { collectorUrl: url }));
     return this;
   }
-  withCollectorName(collectorName: string): this { this.collectorName = collectorName; return this; }
-  withApiKey(apiKey: string): this { this.apiKey = apiKey.trim(); return this; }
+  withCollectorName(collectorName: string): this {
+    this.collectorName = collectorName;
+    return this;
+  }
+  withApiKey(apiKey: string): this {
+    this.apiKey = apiKey.trim();
+    return this;
+  }
   withBasicAuth(username: string, password: string): this {
     this.username = username;
     this.password = password;
     return this;
   }
-  withSink(sink: Sink): this { this.sink = sink; return this; }
-  withSinks(...sinks: Sink[]): this { this.sinks = sinks; return this; }
-  withSampler(sampler: Sampler): this { this.sampler = sampler; return this; }
-  withRedactor(redactor: Redactor): this { this.redactor = redactor; return this; }
-  withSchema(schema: Schema): this { this.schema = schema; return this; }
-  withLevel(level: string): this { this.level = level; return this; }
-  withStrict(strict: boolean): this { this.strict = strict; return this; }
-  withDuplicatePolicy(policy: string): this { this.duplicatePolicy = policy; return this; }
-  withAsync(enabled: boolean): this { this.async.enabled = enabled; return this; }
-  withCollectorEndpoint(url: string): this { return this.withCollectorUrl(url); }
-  withStatsHandler(statsHandler: unknown): this { this.statsHandler = statsHandler; return this; }
-  withDeploymentID(deploymentId: string): this { this.deploymentId = deploymentId; return this; }
-  withIncludeHost(includeHost: boolean): this { this.includeHost = includeHost; return this; }
-  withPanicRecovery(panicRecovery: boolean): this { this.panicRecovery = panicRecovery; return this; }
-  withBatchSize(n: number): this { this.batchSize = n; return this; }
-  withFlushInterval(ms: number): this { this.flushIntervalMs = ms; return this; }
-  withEnableCompression(enabled: boolean): this { this.enableCompression = enabled; return this; }
-  withRelease(release: string): this { this.release = release; return this; }
-  withNamespace(ns: string): this { this.namespace = ns; return this; }
+  withSink(sink: Sink): this {
+    this.sink = sink;
+    return this;
+  }
+  withSinks(...sinks: Sink[]): this {
+    this.sinks = sinks;
+    return this;
+  }
+  withSampler(sampler: Sampler): this {
+    this.sampler = sampler;
+    return this;
+  }
+  withRedactor(redactor: Redactor): this {
+    this.redactor = redactor;
+    return this;
+  }
+  withSchema(schema: Schema): this {
+    this.schema = schema;
+    return this;
+  }
+  withLevel(level: string): this {
+    this.level = level;
+    return this;
+  }
+  withStrict(strict: boolean): this {
+    this.strict = strict;
+    return this;
+  }
+  withDuplicatePolicy(policy: string): this {
+    this.duplicatePolicy = policy;
+    return this;
+  }
+  withAsync(enabled: boolean): this {
+    this.async.enabled = enabled;
+    return this;
+  }
+  withCollectorEndpoint(url: string): this {
+    return this.withCollectorUrl(url);
+  }
+  withStatsHandler(statsHandler: unknown): this {
+    this.statsHandler = statsHandler;
+    return this;
+  }
+  withDeploymentID(deploymentId: string): this {
+    this.deploymentId = deploymentId;
+    return this;
+  }
+  withIncludeHost(includeHost: boolean): this {
+    this.includeHost = includeHost;
+    return this;
+  }
+  withPanicRecovery(panicRecovery: boolean): this {
+    this.panicRecovery = panicRecovery;
+    return this;
+  }
+  withBatchSize(n: number): this {
+    this.batchSize = n;
+    return this;
+  }
+  withFlushInterval(ms: number): this {
+    this.flushIntervalMs = ms;
+    return this;
+  }
+  withEnableCompression(enabled: boolean): this {
+    this.enableCompression = enabled;
+    return this;
+  }
+  withRelease(release: string): this {
+    this.release = release;
+    return this;
+  }
+  withNamespace(ns: string): this {
+    this.namespace = ns;
+    return this;
+  }
   withOtelBridge(enabled: boolean): this {
     if (enabled) this.async.enabled = true;
     return this;
   }
-  withRetry(retries: number): this { this.maxRetries = retries; return this; }
-  withTimeout(ms: number): this { this.timeoutMs = ms; return this; }
-  withQueueSize(size: number): this { this.async.queueSize = size; return this; }
-  withOverflowPolicy(policy: OverflowPolicy): this { this.async.overflowPolicy = policy; return this; }
-  withLogger(logger: Logger): this { this.logger = logger; return this; }
-  disabled(): Config { return { ...this, sink: null, sampler: sampleNone() }; }
-  build(): Config { return validateConfig({ ...this }); }
+  withRetry(retries: number): this {
+    this.maxRetries = retries;
+    return this;
+  }
+  withTimeout(ms: number): this {
+    this.timeoutMs = ms;
+    return this;
+  }
+  withQueueSize(size: number): this {
+    this.async.queueSize = size;
+    return this;
+  }
+  withOverflowPolicy(policy: OverflowPolicy): this {
+    this.async.overflowPolicy = policy;
+    return this;
+  }
+  withLogger(logger: Logger): this {
+    this.logger = logger;
+    return this;
+  }
+  disabled(): Config {
+    return { ...this, sink: null, sampler: sampleNone() };
+  }
+  build(): Config {
+    return validateConfig({ ...this });
+  }
 }
 
 /** Create a config from a base config and options. */
@@ -446,34 +541,94 @@ export function withOptions(base: Config, opts: ConfigOptions): Config {
 
 export type ConfigOption = (cfg: Config) => Config;
 
-export function WithService(service: string): ConfigOption { return cfg => withOptions(cfg, { service }); }
-export function WithAlias(alias: string): ConfigOption { return cfg => withOptions(cfg, { alias }); }
-export function WithVersion(version: string): ConfigOption { return cfg => withOptions(cfg, { version }); }
-export function WithEnvironment(environment: string): ConfigOption { return cfg => withOptions(cfg, { environment }); }
-export function WithSink(sink: Sink): ConfigOption { return cfg => withOptions(cfg, { sink }); }
-export function WithSampler(sampler: Sampler): ConfigOption { return cfg => withOptions(cfg, { sampler }); }
-export function WithRedactor(redactor: Redactor): ConfigOption { return cfg => withOptions(cfg, { redactor }); }
-export function WithSchema(schema: Schema): ConfigOption { return cfg => withOptions(cfg, { schema }); }
-export function WithEventSchema(schema: Schema): ConfigOption { return WithSchema(schema); }
-export function WithAsync(enabled: boolean): ConfigOption { return cfg => withOptions(cfg, { async: enabled }); }
-export function WithCollectorEndpoint(collectorUrl: string): ConfigOption { return cfg => withOptions(cfg, { collectorUrl }); }
-export function WithDuplicatePolicy(duplicatePolicy: string): ConfigOption { return cfg => withOptions(cfg, { duplicatePolicy }); }
+export function WithService(service: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { service });
+}
+export function WithAlias(alias: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { alias });
+}
+export function WithVersion(version: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { version });
+}
+export function WithEnvironment(environment: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { environment });
+}
+export function WithSink(sink: Sink): ConfigOption {
+  return (cfg) => withOptions(cfg, { sink });
+}
+export function WithSampler(sampler: Sampler): ConfigOption {
+  return (cfg) => withOptions(cfg, { sampler });
+}
+export function WithRedactor(redactor: Redactor): ConfigOption {
+  return (cfg) => withOptions(cfg, { redactor });
+}
+export function WithSchema(schema: Schema): ConfigOption {
+  return (cfg) => withOptions(cfg, { schema });
+}
+export function WithEventSchema(schema: Schema): ConfigOption {
+  return WithSchema(schema);
+}
+export function WithAsync(enabled: boolean): ConfigOption {
+  return (cfg) => withOptions(cfg, { async: enabled });
+}
+export function WithCollectorEndpoint(collectorUrl: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { collectorUrl });
+}
+export function WithDuplicatePolicy(duplicatePolicy: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { duplicatePolicy });
+}
 
 export function WithBasicAuth(username: string, password: string): ConfigOption {
-  return cfg => withOptions(cfg, { username, password });
+  return (cfg) => withOptions(cfg, { username, password });
 }
-export function WithStatsHandler(statsHandler: unknown): ConfigOption { return cfg => withOptions(cfg, { statsHandler }); }
-export function WithDeploymentID(deploymentId: string): ConfigOption { return cfg => withOptions(cfg, { deploymentId }); }
-export function WithIncludeHost(includeHost: boolean): ConfigOption { return cfg => withOptions(cfg, { includeHost }); }
-export function WithPanicRecovery(panicRecovery: boolean): ConfigOption { return cfg => withOptions(cfg, { panicRecovery }); }
-export function WithApiKey(apiKey: string): ConfigOption { return cfg => { cfg.apiKey = apiKey.trim(); return cfg; }; }
-export function WithRelease(release: string): ConfigOption { return cfg => withOptions(cfg, { release }); }
-export function WithNamespace(ns: string): ConfigOption { return cfg => withOptions(cfg, { namespace: ns }); }
+export function WithStatsHandler(statsHandler: unknown): ConfigOption {
+  return (cfg) => withOptions(cfg, { statsHandler });
+}
+export function WithDeploymentID(deploymentId: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { deploymentId });
+}
+export function WithIncludeHost(includeHost: boolean): ConfigOption {
+  return (cfg) => withOptions(cfg, { includeHost });
+}
+export function WithPanicRecovery(panicRecovery: boolean): ConfigOption {
+  return (cfg) => withOptions(cfg, { panicRecovery });
+}
+export function WithApiKey(apiKey: string): ConfigOption {
+  return (cfg) => {
+    cfg.apiKey = apiKey.trim();
+    return cfg;
+  };
+}
+export function WithRelease(release: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { release });
+}
+export function WithNamespace(ns: string): ConfigOption {
+  return (cfg) => withOptions(cfg, { namespace: ns });
+}
 export function WithOtelBridge(enabled: boolean): ConfigOption {
-  return cfg => enabled ? { ...cfg, async: { ...cfg.async, enabled: true } } : cfg;
+  return (cfg) => (enabled ? { ...cfg, async: { ...cfg.async, enabled: true } } : cfg);
 }
-export function WithRetry(retries: number): ConfigOption { return cfg => { cfg.maxRetries = retries; return cfg; }; }
-export function WithTimeout(ms: number): ConfigOption { return cfg => { cfg.timeoutMs = ms; return cfg; }; }
-export function WithQueueSize(size: number): ConfigOption { return cfg => { cfg.async.queueSize = size; return cfg; }; }
-export function WithLogger(logger: Logger): ConfigOption { return cfg => withOptions(cfg, { logger }); }
-export function WithOverflowPolicy(policy: OverflowPolicy): ConfigOption { return cfg => withOptions(cfg, { overflowPolicy: policy }); }
+export function WithRetry(retries: number): ConfigOption {
+  return (cfg) => {
+    cfg.maxRetries = retries;
+    return cfg;
+  };
+}
+export function WithTimeout(ms: number): ConfigOption {
+  return (cfg) => {
+    cfg.timeoutMs = ms;
+    return cfg;
+  };
+}
+export function WithQueueSize(size: number): ConfigOption {
+  return (cfg) => {
+    cfg.async.queueSize = size;
+    return cfg;
+  };
+}
+export function WithLogger(logger: Logger): ConfigOption {
+  return (cfg) => withOptions(cfg, { logger });
+}
+export function WithOverflowPolicy(policy: OverflowPolicy): ConfigOption {
+  return (cfg) => withOptions(cfg, { overflowPolicy: policy });
+}

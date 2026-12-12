@@ -3,22 +3,51 @@ import assert from 'node:assert/strict';
 import { Event } from '../src/core/event.ts';
 import { EventView } from '../src/core/event-view.ts';
 import {
-  DefaultSchema, NestedSchema, OTelLogSchema, OTelSchema, ECSchema,
-  DatadogSchema, CustomSchema, FlatSchema,
+  DefaultSchema,
+  NestedSchema,
+  OTelLogSchema,
+  OTelSchema,
+  ECSchema,
+  DatadogSchema,
+  CustomSchema,
+  FlatSchema,
 } from '../src/core/schema.ts';
 
 describe('Schema boundaries', () => {
   it('routes default fields, groups, nested attrs, and collections', () => {
-    const event = new Event({
-      event: 'checkout.completed', service: 'checkout', kind: 'http', level: 'debug',
-      message: 'ok', version: '1.2.3', environment: 'production', deploymentId: 'dep',
-      region: 'us-east', host: 'host-1', runtime: 'node', method: 'POST', path: '/checkout',
-      route: '/checkout', statusCode: 201, durationMs: 12,
-      requestId: 'req', traceId: 'trace', spanId: 'span', incidentId: 'incident', parentId: 'parent',
-    }, 'checkout', 'development');
+    const event = new Event(
+      {
+        event: 'checkout.completed',
+        service: 'checkout',
+        kind: 'http',
+        level: 'debug',
+        message: 'ok',
+        version: '1.2.3',
+        environment: 'production',
+        deploymentId: 'dep',
+        region: 'us-east',
+        host: 'host-1',
+        runtime: 'node',
+        method: 'POST',
+        path: '/checkout',
+        route: '/checkout',
+        statusCode: 201,
+        durationMs: 12,
+        requestId: 'req',
+        traceId: 'trace',
+        spanId: 'span',
+        incidentId: 'incident',
+        parentId: 'parent',
+      },
+      'checkout',
+      'development',
+    );
     event.attrs = {
-      'user.id': 'u1', 'http.user_agent': 'ua', 'resource.name': 'checkout',
-      'custom.deep.value': 42, 'simple': true,
+      'user.id': 'u1',
+      'http.user_agent': 'ua',
+      'resource.name': 'checkout',
+      'custom.deep.value': 42,
+      simple: true,
     };
     event.checkpoints = [{ name: 'db', at_ms: 2 }];
     event.processes = [{ step: 1, name: 'worker', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1 }];
@@ -29,7 +58,13 @@ describe('Schema boundaries', () => {
     const view = new EventView(event);
     const encoded = new DefaultSchema().encode(view);
     assert.equal(encoded.event_state, 'created');
-    assert.deepEqual(encoded.http, { user_agent: 'ua', method: 'POST', path: '/checkout', route: '/checkout', status_code: 201 });
+    assert.deepEqual(encoded.http, {
+      user_agent: 'ua',
+      method: 'POST',
+      path: '/checkout',
+      route: '/checkout',
+      status_code: 201,
+    });
     assert.deepEqual(encoded.user, { id: 'u1' });
     assert.deepEqual(encoded.resource, { name: 'checkout' });
     assert.deepEqual(encoded.attrs, { custom: { deep: { value: 42 } }, simple: true });
@@ -51,7 +86,11 @@ describe('Schema boundaries', () => {
   });
 
   it('encodes OTel, ECS, Datadog, flat, nested, and custom schemas', () => {
-    const event = new Event({ event: 'query', service: 'svc', requestId: 'req', level: 'warn', durationMs: 3 }, 'svc', 'test');
+    const event = new Event(
+      { event: 'query', service: 'svc', requestId: 'req', level: 'warn', durationMs: 3 },
+      'svc',
+      'test',
+    );
     event.attrs = { plain: 'value', nested: { object: true } };
     event.error = { type: 'Error', message: 'bad', stack: 'stack', code: 'E_BAD', retryable: false };
     const view = new EventView(event);
@@ -79,7 +118,7 @@ describe('Schema boundaries', () => {
     assert.deepEqual(flat['nested.object'], true);
     assert.deepEqual(flat.error, { type: 'Error', message: 'bad', code: 'E_BAD', stack: 'stack', retryable: false });
 
-    const custom = CustomSchema(input => ({ name: input.event, attrs: input.attrs })).encode(view);
+    const custom = CustomSchema((input) => ({ name: input.event, attrs: input.attrs })).encode(view);
     assert.deepEqual(custom, { name: 'query', attrs: event.attrs });
     assert.equal(new NestedSchema().encode(view).event, 'query');
   });

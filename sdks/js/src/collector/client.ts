@@ -74,7 +74,9 @@ export class CollectorClient {
       throw new Error('invalid CollectorClient options: Basic password requires a username');
     }
     if (this.username && !this.password && !isPublicDSNUsername(this.username)) {
-      throw new Error('invalid CollectorClient options: Basic credentials require a password unless username is an lz_pub_ capability');
+      throw new Error(
+        'invalid CollectorClient options: Basic credentials require a password unless username is an lz_pub_ capability',
+      );
     }
     // Every credential (API key, Basic pair, or lz_pub_ capability) travels in
     // a request header. Sending any of them over plain HTTP to a non-loopback
@@ -84,12 +86,14 @@ export class CollectorClient {
     const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
     const hasCredentials = Boolean(this.apiKey) || Boolean(this.username);
     if (hasCredentials && endpoint.protocol === 'http:' && !isLoopback) {
-      throw new Error('invalid CollectorClient options: credentials require HTTPS (HTTP is allowed only for localhost)');
+      throw new Error(
+        'invalid CollectorClient options: credentials require HTTPS (HTTP is allowed only for localhost)',
+      );
     }
-    if (!this.apiKey && this.username &&
-      endpoint.protocol === 'http:' &&
-      !isLocalhost(endpoint.hostname)) {
-      throw new Error('invalid CollectorClient options: Basic credentials require HTTPS (HTTP is allowed only for localhost)');
+    if (!this.apiKey && this.username && endpoint.protocol === 'http:' && !isLocalhost(endpoint.hostname)) {
+      throw new Error(
+        'invalid CollectorClient options: Basic credentials require HTTPS (HTTP is allowed only for localhost)',
+      );
     }
     this.authHeader = opts.authHeader || 'x-loza-api-key';
     this.timeout = opts.timeout || 5000;
@@ -137,27 +141,18 @@ export class CollectorClient {
     }
 
     if (this.apiKey) {
-      headers[this.authHeader] = this.authHeader.toLowerCase() === 'authorization'
-        ? `Bearer ${this.apiKey}`
-        : this.apiKey;
+      headers[this.authHeader] =
+        this.authHeader.toLowerCase() === 'authorization' ? `Bearer ${this.apiKey}` : this.apiKey;
     }
-
 
     const res = await this.request('POST', this.collectorPath('/events'), body, headers);
     return parseCollectorResponse(res.body);
   }
 
-
   /** Execute LQL source through the collector's server-side compiler. */
-  async queryLql(
-    query: string,
-    parameters: Record<string, LqlQueryValue> = {},
-    limit = 1000,
-  ): Promise<LqlQueryResult> {
+  async queryLql(query: string, parameters: Record<string, LqlQueryValue> = {}, limit = 1000): Promise<LqlQueryResult> {
     const truncatedLimit = Math.trunc(limit);
-    const normalizedLimit = Number.isNaN(truncatedLimit)
-      ? 1
-      : Math.min(Math.max(truncatedLimit, 1), 1000);
+    const normalizedLimit = Number.isNaN(truncatedLimit) ? 1 : Math.min(Math.max(truncatedLimit, 1), 1000);
     const res = await this.request(
       'POST',
       this.collectorPath('/lql/query'),
@@ -169,15 +164,19 @@ export class CollectorClient {
     } catch {
       throw new LqlCompilationError(res.statusCode, 'invalid LQL compiler response');
     }
-    const body = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+    const body = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
     if (res.statusCode >= 400) {
       const message = typeof body.error === 'string' ? body.error : 'LQL compilation failed';
       const diagnostics = Array.isArray(body.diagnostics) ? body.diagnostics : [];
       throw new LqlCompilationError(res.statusCode, message, diagnostics);
     }
     return {
-      columns: Array.isArray(body.columns) ? body.columns.filter((column): column is string => typeof column === 'string') : [],
-      rows: Array.isArray(body.rows) ? body.rows.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object') : [],
+      columns: Array.isArray(body.columns)
+        ? body.columns.filter((column): column is string => typeof column === 'string')
+        : [],
+      rows: Array.isArray(body.rows)
+        ? body.rows.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object')
+        : [],
       duration_ms: typeof body.duration_ms === 'number' ? body.duration_ms : undefined,
     };
   }
@@ -185,7 +184,11 @@ export class CollectorClient {
 
   /** Validate an event against the collector schema. */
   async validate(event: Record<string, any>): Promise<any> {
-    const res = await this.request('POST', this.collectorPath('/validate'), Buffer.from(JSON.stringify(event), 'utf-8'));
+    const res = await this.request(
+      'POST',
+      this.collectorPath('/validate'),
+      Buffer.from(JSON.stringify(event), 'utf-8'),
+    );
     return JSON.parse(res.body);
   }
 
@@ -211,7 +214,11 @@ export class CollectorClient {
 
   /** Delete events from the collector. */
   async delete(query: Record<string, any>): Promise<any> {
-    const res = await this.request('DELETE', this.collectorPath('/events'), Buffer.from(JSON.stringify(query), 'utf-8'));
+    const res = await this.request(
+      'DELETE',
+      this.collectorPath('/events'),
+      Buffer.from(JSON.stringify(query), 'utf-8'),
+    );
     return JSON.parse(res.body);
   }
 
@@ -295,46 +302,63 @@ export class CollectorClient {
   }
 
   private collectorPath(path: string): string {
-    return this.collectorName
-      ? `/collectors/${encodeURIComponent(this.collectorName)}${path}`
-      : path;
+    return this.collectorName ? `/collectors/${encodeURIComponent(this.collectorName)}${path}` : path;
   }
 
   private get(path: string): Promise<{ statusCode: number; body: string }> {
     return this.request('GET', path);
   }
 
-  private request(method: string, path: string, body?: Buffer, extraHeaders?: Record<string, string>): Promise<{ statusCode: number; body: string }> {
+  private request(
+    method: string,
+    path: string,
+    body?: Buffer,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ statusCode: number; body: string }> {
     return new Promise((resolve, reject) => {
       const url = new URL(`${this.url}${path}`);
       const isHttps = url.protocol === 'https:';
       const mod = isHttps ? https : http;
 
       const headers: Record<string, string> = { ...extraHeaders };
-      if (this.apiKey && !headers[this.authHeader]) headers[this.authHeader] =
-        this.authHeader.toLowerCase() === 'authorization' ? `Bearer ${this.apiKey}` : this.apiKey;
-      if (!this.apiKey && this.username && (this.password || isPublicDSNUsername(this.username)) && !headers.Authorization) {
+      if (this.apiKey && !headers[this.authHeader])
+        headers[this.authHeader] =
+          this.authHeader.toLowerCase() === 'authorization' ? `Bearer ${this.apiKey}` : this.apiKey;
+      if (
+        !this.apiKey &&
+        this.username &&
+        (this.password || isPublicDSNUsername(this.username)) &&
+        !headers.Authorization
+      ) {
         headers.Authorization = `Basic ${Buffer.from(`${this.username}:${this.password}`, 'utf8').toString('base64')}`;
       }
       if (body) headers['Content-Length'] = body.length.toString();
 
-      const req = mod.request({
-        hostname: url.hostname,
-        port: url.port || (isHttps ? 443 : 80),
-        path: url.pathname + url.search,
-        method,
-        headers,
-        timeout: this.timeout,
-      }, (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (chunk: Buffer) => { chunks.push(chunk); });
-        res.on('end', () => {
-          resolve({ statusCode: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') });
-        });
-      });
+      const req = mod.request(
+        {
+          hostname: url.hostname,
+          port: url.port || (isHttps ? 443 : 80),
+          path: url.pathname + url.search,
+          method,
+          headers,
+          timeout: this.timeout,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => {
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            resolve({ statusCode: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') });
+          });
+        },
+      );
 
       req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('timeout'));
+      });
       if (body) req.write(body);
       req.end();
     });

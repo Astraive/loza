@@ -13,10 +13,7 @@ it('covers client creation, configuration, and aliasing', async () => {
   const logger = loza.createLoza({ service: 'catalog-child', sink: new loza.MemorySink() });
   assert.equal(logger.getConfig().service, 'catalog-child');
 
-  const builder = loza
-    .test('cfg')
-    .withRelease('2026.05.24')
-    .withNamespace('payments');
+  const builder = loza.test('cfg').withRelease('2026.05.24').withNamespace('payments');
   const built = builder.build();
   assert.equal(built.release, '2026.05.24');
   assert.equal(built.namespace, 'payments');

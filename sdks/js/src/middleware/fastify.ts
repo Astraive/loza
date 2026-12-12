@@ -31,7 +31,8 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
       service: opts.service,
     });
 
-    loza.enrich(ev,
+    loza.enrich(
+      ev,
       AttrString('http.user_agent', request.headers?.['user-agent'] || ''),
       AttrString('http.remote_ip', request.ip || request.socket?.remoteAddress || ''),
     );
@@ -40,10 +41,7 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
       () => {
         const durationMs = Date.now() - startedAt;
         const outcome = reply.statusCode >= 500 ? 'error' : 'success';
-        loza.finish(ev, outcome,
-          AttrInt('status_code', reply.statusCode),
-          AttrInt('duration_ms', durationMs),
-        );
+        loza.finish(ev, outcome, AttrInt('status_code', reply.statusCode), AttrInt('duration_ms', durationMs));
         loza.emit(ev).catch(() => {});
       },
       (err: any) => {

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { CollectorClient, LqlCompilationError } from '../src/collector/client.ts';
 
-async function startCollector(handler: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<{ server: http.Server; url: string }> {
+async function startCollector(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+): Promise<{ server: http.Server; url: string }> {
   const server = http.createServer(handler);
   const gate = Promise.withResolvers<void>();
   server.once('error', gate.reject);
@@ -16,7 +18,7 @@ async function startCollector(handler: (req: http.IncomingMessage, res: http.Ser
 
 async function stopCollector(server: http.Server): Promise<void> {
   const gate = Promise.withResolvers<void>();
-  server.close(error => error ? gate.reject(error) : gate.resolve());
+  server.close((error) => (error ? gate.reject(error) : gate.resolve()));
   await gate.promise;
 }
 
@@ -25,15 +27,24 @@ describe('CollectorClient boundaries', () => {
     assert.throws(() => new CollectorClient({ url: 'https://user:pass@example.com' }), /credentials/);
     assert.throws(() => new CollectorClient({ url: 'https://example.com', password: 'secret' }), /password requires/);
     assert.throws(() => new CollectorClient({ url: 'https://example.com', username: 'private' }), /require a password/);
-    assert.throws(() => new CollectorClient({ url: 'http://example.com', username: 'u', password: 'p' }), /require HTTPS/);
+    assert.throws(
+      () => new CollectorClient({ url: 'http://example.com', username: 'u', password: 'p' }),
+      /require HTTPS/,
+    );
     // Regression: API keys must not be sent over cleartext HTTP to non-local hosts.
     assert.throws(() => new CollectorClient({ url: 'http://example.com', apiKey: 'secret-key' }), /require HTTPS/);
-    assert.throws(() => new CollectorClient({ url: 'http://example.com', apiKey: 'secret-key', authHeader: 'Authorization' }), /require HTTPS/);
+    assert.throws(
+      () => new CollectorClient({ url: 'http://example.com', apiKey: 'secret-key', authHeader: 'Authorization' }),
+      /require HTTPS/,
+    );
     assert.doesNotThrow(() => new CollectorClient({ url: 'http://127.0.0.1:9308', apiKey: 'secret-key' }));
     assert.doesNotThrow(() => new CollectorClient({ url: 'https://example.com', apiKey: 'secret-key' }));
     // URL.hostname keeps IPv6 brackets, so IPv6 loopback must still be allowed.
     assert.doesNotThrow(() => new CollectorClient({ url: 'http://[::1]:3000', username: 'u', password: 'p' }));
-    assert.throws(() => new CollectorClient({ url: 'http://[::2]:3000', username: 'u', password: 'p' }), /require HTTPS/);
+    assert.throws(
+      () => new CollectorClient({ url: 'http://[::2]:3000', username: 'u', password: 'p' }),
+      /require HTTPS/,
+    );
     let requests = 0;
     const { server, url } = await startCollector((req, res) => {
       requests++;
@@ -41,13 +52,28 @@ describe('CollectorClient boundaries', () => {
       else if (req.url?.endsWith('/ready')) res.statusCode = 503;
       else res.statusCode = 200;
       res.setHeader('content-type', 'application/json');
-      res.end(req.url?.endsWith('/version') ? JSON.stringify({ version: '1', ingest_api_version: 'v1', schema_version: 'v1', event_version: 'v1' }) : '{}');
+      res.end(
+        req.url?.endsWith('/version')
+          ? JSON.stringify({ version: '1', ingest_api_version: 'v1', schema_version: 'v1', event_version: 'v1' })
+          : '{}',
+      );
     });
     try {
-      const client = new CollectorClient({ url: `${url}/`, apiKey: 'key', authHeader: 'Authorization', collectorName: 'tenant one', enableCompression: false });
+      const client = new CollectorClient({
+        url: `${url}/`,
+        apiKey: 'key',
+        authHeader: 'Authorization',
+        collectorName: 'tenant one',
+        enableCompression: false,
+      });
       assert.equal(await client.health(), true);
       assert.equal(await client.ready(), false);
-      assert.deepEqual(await client.version(), { version: '1', ingest_api_version: 'v1', schema_version: 'v1', event_version: 'v1' });
+      assert.deepEqual(await client.version(), {
+        version: '1',
+        ingest_api_version: 'v1',
+        schema_version: 'v1',
+        event_version: 'v1',
+      });
       assert.equal(requests, 3);
       const unreachable = new CollectorClient({ url: 'http://127.0.0.1:1', timeout: 10 });
       assert.equal(await unreachable.health(), false);
@@ -66,7 +92,12 @@ describe('CollectorClient boundaries', () => {
       /require HTTPS/,
     );
     assert.throws(
-      () => new CollectorClient({ url: 'http://collector.example.com', apiKey: 'super-secret', authHeader: 'Authorization' }),
+      () =>
+        new CollectorClient({
+          url: 'http://collector.example.com',
+          apiKey: 'super-secret',
+          authHeader: 'Authorization',
+        }),
       /require HTTPS/,
     );
     assert.throws(
@@ -102,7 +133,14 @@ describe('CollectorClient boundaries', () => {
     try {
       const client = new CollectorClient({ url, collectorName: 'tenant one', apiKey: 'key' });
       assert.equal((await client.sendBatch([{ event: 'one' }])).status, 'accepted');
-      assert.deepEqual(await client.ingest([{ event: 'two' }]), { request_id: 'req', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] });
+      assert.deepEqual(await client.ingest([{ event: 'two' }]), {
+        request_id: 'req',
+        status: 'accepted',
+        accepted: 1,
+        rejected: 0,
+        invalid: 0,
+        acks: [],
+      });
       assert.deepEqual(await client.validate({ event: 'one' }), { ok: true });
       assert.deepEqual(await client.query({ event: 'one' }), { ok: true });
       assert.deepEqual(await client.tail({ service: 'svc', limit: 2 }), { ok: true });
@@ -124,8 +162,8 @@ describe('CollectorClient boundaries', () => {
       assert.deepEqual(await client.schemaPublish({}), { ok: true });
       assert.deepEqual(await client.retentionApply(), { ok: true });
       assert.deepEqual(await client.retentionApply({ days: 7 }), { ok: true });
-      assert.ok(paths.some(path => path.includes('/collectors/tenant%20one/events')));
-      assert.ok(paths.some(path => path.includes('/dlq/id%20with%20space')));
+      assert.ok(paths.some((path) => path.includes('/collectors/tenant%20one/events')));
+      assert.ok(paths.some((path) => path.includes('/dlq/id%20with%20space')));
     } finally {
       await stopCollector(server);
     }
@@ -138,7 +176,8 @@ describe('CollectorClient boundaries', () => {
         queryCalls++;
         res.statusCode = queryCalls === 1 ? 200 : 400;
         res.setHeader('content-type', 'application/json');
-        if (queryCalls === 1) res.end(JSON.stringify({ columns: ['event', 4], rows: [{ event: 'ok' }, null], duration_ms: 10 }));
+        if (queryCalls === 1)
+          res.end(JSON.stringify({ columns: ['event', 4], rows: [{ event: 'ok' }, null], duration_ms: 10 }));
         else res.end(JSON.stringify({ error: 'syntax error', diagnostics: [{ line: 1 }] }));
         return;
       }
@@ -147,14 +186,21 @@ describe('CollectorClient boundaries', () => {
     });
     try {
       const client = new CollectorClient({ url, enableCompression: false });
-      assert.deepEqual(await client.queryLql('select', {}, 0), { columns: ['event'], rows: [{ event: 'ok' }], duration_ms: 10 });
-      await assert.rejects(() => client.queryLql('bad', {}, 1001), (error: unknown) => {
-        assert.ok(error instanceof LqlCompilationError);
-        assert.equal(error.status, 400);
-        assert.equal(error.message, 'syntax error');
-        assert.deepEqual(error.diagnostics, [{ line: 1 }]);
-        return true;
+      assert.deepEqual(await client.queryLql('select', {}, 0), {
+        columns: ['event'],
+        rows: [{ event: 'ok' }],
+        duration_ms: 10,
       });
+      await assert.rejects(
+        () => client.queryLql('bad', {}, 1001),
+        (error: unknown) => {
+          assert.ok(error instanceof LqlCompilationError);
+          assert.equal(error.status, 400);
+          assert.equal(error.message, 'syntax error');
+          assert.deepEqual(error.diagnostics, [{ line: 1 }]);
+          return true;
+        },
+      );
     } finally {
       await stopCollector(server);
     }
@@ -165,7 +211,10 @@ describe('CollectorClient boundaries', () => {
     });
     try {
       const client = new CollectorClient({ url: malformedUrl });
-      await assert.rejects(() => client.queryLql('bad'), (error: unknown) => error instanceof LqlCompilationError && error.status === 200);
+      await assert.rejects(
+        () => client.queryLql('bad'),
+        (error: unknown) => error instanceof LqlCompilationError && error.status === 200,
+      );
     } finally {
       await stopCollector(malformedServer);
     }
@@ -176,7 +225,9 @@ describe('CollectorClient boundaries', () => {
     try {
       const client = new CollectorClient({ url: emptyUrl });
       assert.deepEqual(await client.queryLql('empty', undefined, Number.NaN), {
-        columns: [], rows: [], duration_ms: undefined,
+        columns: [],
+        rows: [],
+        duration_ms: undefined,
       });
     } finally {
       await stopCollector(emptyServer);
@@ -196,7 +247,7 @@ describe('CollectorClient boundaries', () => {
     // split lands in the middle of a multi-byte UTF-8 sequence.
     let split = -1;
     for (let i = 0; i < payload.length - 1; i++) {
-      if (payload[i]! >= 0xC2 && payload[i]! <= 0xF4 && (payload[i + 1]! & 0xC0) === 0x80) {
+      if (payload[i]! >= 0xc2 && payload[i]! <= 0xf4 && (payload[i + 1]! & 0xc0) === 0x80) {
         split = i + 1;
         break;
       }
@@ -229,9 +280,11 @@ it('covers alternate auth headers and sparse LQL compiler payloads', async () =>
       lqlCalls++;
       res.statusCode = lqlCalls === 1 ? 400 : 200;
       res.setHeader('content-type', 'application/json');
-      res.end(lqlCalls === 1
-        ? JSON.stringify({ diagnostics: 'not-an-array' })
-        : JSON.stringify({ columns: 'not-an-array', rows: 'not-an-array', duration_ms: 'not-a-number' }));
+      res.end(
+        lqlCalls === 1
+          ? JSON.stringify({ diagnostics: 'not-an-array' })
+          : JSON.stringify({ columns: 'not-an-array', rows: 'not-an-array', duration_ms: 'not-a-number' }),
+      );
       return;
     }
     res.statusCode = 200;

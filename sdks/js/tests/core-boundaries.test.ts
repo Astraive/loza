@@ -1,14 +1,36 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  LevelDebug, LevelInfo, LevelNotice, LevelWarn, LevelError, LevelFatal,
-  parseLevel, levelName,
+  LevelDebug,
+  LevelInfo,
+  LevelNotice,
+  LevelWarn,
+  LevelError,
+  LevelFatal,
+  parseLevel,
+  levelName,
 } from '../src/core/level.ts';
-import { LozaError, DuplicateEmitError, EventClosedError, EventAlreadyFinishedError, EventValidationError, extractError } from '../src/core/errors.ts';
+import {
+  LozaError,
+  DuplicateEmitError,
+  EventClosedError,
+  EventAlreadyFinishedError,
+  EventValidationError,
+  extractError,
+} from '../src/core/errors.ts';
+// biome-ignore lint/suspicious/noShadowRestrictedNames: LOZA String Attr constructor API
 import { Event, String, SensitiveString, HashString, resetClock, setClock } from '../src/core/event.ts';
 import { sanitizeEvent } from '../src/core/sanitize.ts';
 import { setPath, getPath, deletePath } from '../src/core/paths.ts';
-import { getEvent, hasEvent, eventId, runWithEvent, withoutEvent, requestIdFromContext, traceIdFromContext } from '../src/core/context.ts';
+import {
+  getEvent,
+  hasEvent,
+  eventId,
+  runWithEvent,
+  withoutEvent,
+  requestIdFromContext,
+  traceIdFromContext,
+} from '../src/core/context.ts';
 import { encodeJSON, encodePrettyJSON } from '../src/jsonenc/encoder.ts';
 import { MetricsCollector, RenderPrometheus } from '../src/metrics.ts';
 import { SecurityLimiter } from '../src/config/security.ts';
@@ -76,7 +98,10 @@ describe('Core boundaries', () => {
       assert.equal(traceIdFromContext(), 'trace');
     });
     assert.equal(hasEvent(), false);
-    assert.equal(runWithEvent(event, () => getEvent()), event);
+    assert.equal(
+      runWithEvent(event, () => getEvent()),
+      event,
+    );
   });
 
   it('sets, gets, and deletes nested paths across object and array boundaries', () => {
@@ -126,8 +151,14 @@ describe('Core boundaries', () => {
     metrics.inc('events', 2);
     metrics.setGauge('queue', 4);
     assert.deepEqual(metrics.snapshot(), { counters: { events: 3 }, gauges: { queue: 4 } });
-    assert.equal(RenderPrometheus(metrics), '# TYPE loza_sdk_events counter\nloza_sdk_events 3\n# TYPE loza_sdk_queue gauge\nloza_sdk_queue 4\n');
-    assert.equal(metrics.renderPrometheus('custom'), '# TYPE custom_events counter\ncustom_events 3\n# TYPE custom_queue gauge\ncustom_queue 4\n');
+    assert.equal(
+      RenderPrometheus(metrics),
+      '# TYPE loza_sdk_events counter\nloza_sdk_events 3\n# TYPE loza_sdk_queue gauge\nloza_sdk_queue 4\n',
+    );
+    assert.equal(
+      metrics.renderPrometheus('custom'),
+      '# TYPE custom_events counter\ncustom_events 3\n# TYPE custom_queue gauge\ncustom_queue 4\n',
+    );
   });
 
   it('enforces security limits and returns defensive config snapshots', () => {

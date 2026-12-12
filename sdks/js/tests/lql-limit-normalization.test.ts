@@ -25,14 +25,14 @@ async function startCollector(onBody: (body: unknown) => void): Promise<{ server
 
 async function stopCollector(server: http.Server): Promise<void> {
   const gate = Promise.withResolvers<void>();
-  server.close(error => error ? gate.reject(error) : gate.resolve());
+  server.close((error) => (error ? gate.reject(error) : gate.resolve()));
   await gate.promise;
 }
 
 describe('CollectorClient.queryLql limit normalization', () => {
   it('clamps zero, fractional, NaN, and negative limits to the minimum of 1', async () => {
     const sentLimits: unknown[] = [];
-    const { server, url } = await startCollector(body => {
+    const { server, url } = await startCollector((body) => {
       sentLimits.push((body as { limit: unknown }).limit);
     });
     try {
@@ -49,7 +49,7 @@ describe('CollectorClient.queryLql limit normalization', () => {
 
   it('truncates fractional limits and clamps large limits to 1000', async () => {
     const sentLimits: unknown[] = [];
-    const { server, url } = await startCollector(body => {
+    const { server, url } = await startCollector((body) => {
       sentLimits.push((body as { limit: unknown }).limit);
     });
     try {

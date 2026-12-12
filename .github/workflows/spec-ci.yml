@@ -59,6 +59,14 @@ jobs:
       - name: Check spec contract
         working-directory: spec
         run: python scripts/check_spec_contract.py
+      - name: Set up Buf
+        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          setup_only: true
+          version: "1.76.0"
+      - name: Lint spec protobuf definitions
+        working-directory: spec
+        run: buf lint
 
   conformance-check:
     name: Verify grouped SDK conformance

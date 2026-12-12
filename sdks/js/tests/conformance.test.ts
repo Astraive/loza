@@ -3,8 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  LOZA_SPEC_VERSION, LOZA_EVENT_VERSION, ALLOWED_KINDS, ALLOWED_LEVELS,
-  buildIngestEnvelope, isCanonical,
+  LOZA_SPEC_VERSION,
+  LOZA_EVENT_VERSION,
+  ALLOWED_KINDS,
+  ALLOWED_LEVELS,
+  buildIngestEnvelope,
+  isCanonical,
 } from '../src/generated/spec-contract.ts';
 import { Logger } from '../src/core/logger.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
@@ -38,9 +42,7 @@ describe('Spec Conformance', () => {
   });
 
   it('buildIngestEnvelope creates valid envelope', () => {
-    const envelope = buildIngestEnvelope('loza-js', '0.2.0', 'checkout', [
-      { event_id: 'evt_1', event: 'test' },
-    ]);
+    const envelope = buildIngestEnvelope('loza-js', '0.2.0', 'checkout', [{ event_id: 'evt_1', event: 'test' }]);
     assert.equal(envelope.api_version, 'v1');
     assert.equal(envelope.source.sdk, 'loza-js');
     assert.equal(envelope.source.version, '0.2.0');

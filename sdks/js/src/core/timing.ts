@@ -1,4 +1,4 @@
-import { EventClosedError } from "./errors.ts";
+import { EventClosedError } from './errors.ts';
 /** Timing primitives: Process, Timer, Group, Stopwatch. */
 
 export interface ProcessEntry {
@@ -28,9 +28,9 @@ export interface TimerEntry {
 }
 
 function ensureEventMutable(event: unknown): void {
-  if (event && typeof event === "object" && "ensureMutable" in event) {
+  if (event && typeof event === 'object' && 'ensureMutable' in event) {
     const guard = event.ensureMutable;
-    if (typeof guard === "function") guard.call(event);
+    if (typeof guard === 'function') guard.call(event);
   }
 }
 
@@ -46,7 +46,7 @@ function extractStatusCode(attrs: any[]): {
   const extra: Record<string, any> = {};
   for (const a of attrs) {
     if (a && a.key) {
-      if (a.key === "status_code" && typeof a.value === "number") {
+      if (a.key === 'status_code' && typeof a.value === 'number') {
         code = a.value;
       } else {
         extra[a.key] = a.value;
@@ -65,13 +65,7 @@ export class ProcessHandle {
   private _startedAtMs: number;
   private _attrs: any[];
 
-  constructor(
-    event: any,
-    name: string,
-    step: number,
-    startedAt: number,
-    attrs: any[] = [],
-  ) {
+  constructor(event: any, name: string, step: number, startedAt: number, attrs: any[] = []) {
     this._event = event;
     this._name = name;
     this._step = step;
@@ -84,10 +78,7 @@ export class ProcessHandle {
     ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
-    const { code: statusCode, extra } = extractStatusCode([
-      ...this._attrs,
-      ...attrs,
-    ]);
+    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
     ensureEventMutable(this._event);
     const entry: ProcessEntry = {
       step: this._step,
@@ -110,7 +101,7 @@ export class ProcessHandle {
 
   finishError(err: unknown, ...attrs: any[]): void {
     ensureEventMutable(this._event);
-    this.finish({ key: "error_message", value: String(err) }, ...attrs);
+    this.finish({ key: 'error_message', value: String(err) }, ...attrs);
   }
 
   duration(): number {
@@ -135,10 +126,7 @@ export class TimerHandle {
   stop(...attrs: any[]): void {
     ensureEventMutable(this._event);
     const durationMs = Date.now() - this._startedAt;
-    const { code: statusCode, extra } = extractStatusCode([
-      ...this._attrs,
-      ...attrs,
-    ]);
+    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
     ensureEventMutable(this._event);
     const entry: TimerEntry = {
       name: this._name,
@@ -161,7 +149,7 @@ export class TimerHandle {
 
   stopError(err: unknown, ...attrs: any[]): void {
     ensureEventMutable(this._event);
-    this.stop({ key: "error_message", value: String(err) }, ...attrs);
+    this.stop({ key: 'error_message', value: String(err) }, ...attrs);
   }
 
   duration(): number {
@@ -170,12 +158,7 @@ export class TimerHandle {
 }
 
 /** withProcess wraps fn inside a named process step. */
-export function withProcess(
-  event: any,
-  name: string,
-  fn: () => void,
-  ...attrs: any[]
-): void {
+export function withProcess(event: any, name: string, fn: () => void, ...attrs: any[]): void {
   const h = event.startProcess(name, ...attrs);
   try {
     fn();
@@ -191,12 +174,7 @@ export function withProcess(
 }
 
 /** withGroup wraps fn inside a named group phase. */
-export function withGroup(
-  event: any,
-  name: string,
-  fn: () => void,
-  ...attrs: any[]
-): void {
+export function withGroup(event: any, name: string, fn: () => void, ...attrs: any[]): void {
   const h = event.startGroup(name, ...attrs);
   try {
     fn();
@@ -212,12 +190,7 @@ export function withGroup(
 }
 
 /** withTimer wraps fn inside a named timer. */
-export function withTimer(
-  event: any,
-  name: string,
-  fn: () => void,
-  ...attrs: any[]
-): void {
+export function withTimer(event: any, name: string, fn: () => void, ...attrs: any[]): void {
   const h = event.startTimer(name, ...attrs);
   try {
     fn();
@@ -252,10 +225,7 @@ export class GroupHandle {
     ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
-    const { code: statusCode, extra } = extractStatusCode([
-      ...this._attrs,
-      ...attrs,
-    ]);
+    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
     ensureEventMutable(this._event);
     const entry: GroupEntry = {
       name: this._name,
@@ -277,7 +247,7 @@ export class GroupHandle {
 
   finishError(err: unknown, ...attrs: any[]): void {
     ensureEventMutable(this._event);
-    this.finish({ key: "error_message", value: String(err) }, ...attrs);
+    this.finish({ key: 'error_message', value: String(err) }, ...attrs);
   }
 
   finishGroupError(err: unknown, ...attrs: any[]): void {

@@ -10,12 +10,8 @@ function makeEvent(): Event {
     list: [1, 2, { inside: true }],
   };
   event.checkpoints = [{ name: 'db', at_ms: 2, attrs: { query: 'select 1' } }];
-  event.processes = [
-    { step: 1, name: 'worker', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1, attrs: { code: 0 } },
-  ];
-  event.groups = [
-    { name: 'group', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1, attrs: { phase: 'init' } },
-  ];
+  event.processes = [{ step: 1, name: 'worker', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1, attrs: { code: 0 } }];
+  event.groups = [{ name: 'group', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1, attrs: { phase: 'init' } }];
   event.timers = [{ name: 'timer', duration_ms: 1, attrs: { tick: 1 } }];
   event.error = { type: 'Error', message: 'boom', stack: 'stack', retryable: true };
   return event;
@@ -30,8 +26,12 @@ describe('EventView immutability', () => {
     assert.equal(Object.isFrozen(view.attrs.nested.deep), true);
     assert.equal(Object.isFrozen(view.attrs.list), true);
     assert.equal(Object.isFrozen((view.attrs.list as any)[2]), true);
-    assert.throws(() => { view.attrs.nested.deep.value = 99; }, TypeError);
-    assert.throws(() => { (view.attrs.list as any).push(3); }, TypeError);
+    assert.throws(() => {
+      view.attrs.nested.deep.value = 99;
+    }, TypeError);
+    assert.throws(() => {
+      (view.attrs.list as any).push(3);
+    }, TypeError);
   });
 
   it('deep-freezes checkpoint entries and their attrs', () => {
@@ -40,8 +40,12 @@ describe('EventView immutability', () => {
     assert.equal(Object.isFrozen(view.checkpoints), true);
     assert.equal(Object.isFrozen(view.checkpoints[0]), true);
     assert.equal(Object.isFrozen(view.checkpoints[0].attrs), true);
-    assert.throws(() => { view.checkpoints[0].name = 'mutated'; }, TypeError);
-    assert.throws(() => { view.checkpoints[0].attrs!.query = 'mutated'; }, TypeError);
+    assert.throws(() => {
+      view.checkpoints[0].name = 'mutated';
+    }, TypeError);
+    assert.throws(() => {
+      view.checkpoints[0].attrs!.query = 'mutated';
+    }, TypeError);
   });
 
   it('deep-freezes process, group, and timer entries and their attrs', () => {
@@ -51,9 +55,15 @@ describe('EventView immutability', () => {
       assert.equal(Object.isFrozen(entry), true);
       assert.equal(Object.isFrozen(entry.attrs), true);
     }
-    assert.throws(() => { view.processes[0].attrs!.code = 1; }, TypeError);
-    assert.throws(() => { view.groups[0].attrs!.phase = 'done'; }, TypeError);
-    assert.throws(() => { view.timers[0].attrs!.tick = 2; }, TypeError);
+    assert.throws(() => {
+      view.processes[0].attrs!.code = 1;
+    }, TypeError);
+    assert.throws(() => {
+      view.groups[0].attrs!.phase = 'done';
+    }, TypeError);
+    assert.throws(() => {
+      view.timers[0].attrs!.tick = 2;
+    }, TypeError);
   });
 
   it('freezes the error object and keeps it a defensive copy', () => {
@@ -62,7 +72,9 @@ describe('EventView immutability', () => {
 
     assert.notEqual(view.error, event.error);
     assert.equal(Object.isFrozen(view.error), true);
-    assert.throws(() => { view.error!.message = 'mutated'; }, TypeError);
+    assert.throws(() => {
+      view.error!.message = 'mutated';
+    }, TypeError);
     assert.equal(view.error!.message, 'boom');
     assert.equal(event.error!.message, 'boom');
   });

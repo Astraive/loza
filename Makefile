@@ -1,7 +1,9 @@
 # Generated protobuf files are committed under gen/go/loza/core.
-.PHONY: bootstrap proto-tools proto lint clean check-proto fmt fmt-check
+.PHONY: bootstrap proto-tools proto lint clean check-proto fmt fmt-check \
+	hooks-install lint-go lint-py lint-rs lint-js lint-proto lint-docs lint-workflows lint-all fmt-all
 
 PROTO_DIR := proto
+SPEC_DIR := spec
 GEN_DIR := gen/go
 GOBIN_DIR := $(shell go env GOPATH)/bin
 GOPATH_INCLUDE := $(shell go env GOPATH)/include
@@ -85,8 +87,46 @@ fmt:
 fmt-check:
 	bash scripts/fmt-check.sh
 
-lint:
+fmt-all:
+	gofmt -w .
+	cd sdks/py && ruff format src/loza/ tests/
+	cd sdks/rs && cargo fmt
+	cd sdks/js && bun run format
+	cd clients/javascript && bun run format
+
+hooks-install:
+	pre-commit install
+
+lint: lint-proto
+
+lint-go:
+	bash scripts/fmt-check.sh
+	cd sdks/go && golangci-lint run
+
+lint-py:
+	cd sdks/py && ruff check src/loza/ tests/
+	cd sdks/py && ruff format --check src/loza/ tests/
+
+lint-rs:
+	cd sdks/rs && cargo fmt --check
+	cd sdks/rs && cargo clippy --all-targets --all-features -- -D warnings
+
+lint-js:
+	cd sdks/js && bun run lint && bun run format:check && bun run typecheck
+	cd clients/javascript && bun run lint && bun run format:check && bun run typecheck
+
+lint-proto:
 	cd $(PROTO_DIR) && buf lint
+	cd $(SPEC_DIR) && buf lint
+
+lint-docs:
+	python3 scripts/check_docs_versions.py
+	bash scripts/lint-docs.sh
+
+lint-workflows:
+	python3 scripts/check-workflow-security.py
+
+lint-all: lint-go lint-py lint-rs lint-js lint-proto lint-docs lint-workflows
 
 clean:
 	rm -f $(GEN_DIR)/loza/core/*.pb.go $(GEN_DIR)/loza/core/*_grpc.pb.go

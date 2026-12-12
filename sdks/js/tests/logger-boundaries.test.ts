@@ -1,9 +1,18 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import {
-  Logger, New, bindEvent, wrap, fromRequest, run, TryNew, Default,
-  configure, reset,
+  Logger,
+  New,
+  bindEvent,
+  wrap,
+  fromRequest,
+  run,
+  TryNew,
+  Default,
+  configure,
+  reset,
 } from '../src/core/logger.ts';
+// biome-ignore lint/suspicious/noShadowRestrictedNames: LOZA String Attr constructor API
 import { Event, String, Int } from '../src/core/event.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import { sampleNone } from '../src/sampling/sampler.ts';
@@ -13,32 +22,51 @@ import { runWithEvent } from '../src/core/context.ts';
 class FullSink {
   events: string[] = [];
   paused = false;
-  name() { return 'full'; }
-  write(encoded: string) { this.events.push(encoded); }
+  name() {
+    return 'full';
+  }
+  write(encoded: string) {
+    this.events.push(encoded);
+  }
   flush() {}
   close() {}
   drain() {}
-  pause() { this.paused = true; }
-  resume() { this.paused = false; }
-  queueSize() { return this.events.length; }
-  health() { return this.events.length >= 0; }
+  pause() {
+    this.paused = true;
+  }
+  resume() {
+    this.paused = false;
+  }
+  queueSize() {
+    return this.events.length;
+  }
+  health() {
+    return this.events.length >= 0;
+  }
 }
 
 class FailingSink {
-  name() { return 'failing'; }
-  write() { throw new Error('write failed'); }
+  name() {
+    return 'failing';
+  }
+  write() {
+    throw new Error('write failed');
+  }
   flush() {}
   close() {}
 }
-
 
 class FailingCloseDrainSink {
   closeAttempts = 0;
   constructor(private readonly drainError: Error) {}
-  name() { return 'failing-close-drain'; }
+  name() {
+    return 'failing-close-drain';
+  }
   write() {}
   flush() {}
-  drain() { throw this.drainError; }
+  drain() {
+    throw this.drainError;
+  }
   close() {
     this.closeAttempts++;
     throw new Error('close failed');
@@ -47,9 +75,13 @@ class FailingCloseDrainSink {
 
 class FailingCloseFlushSink {
   closeAttempts = 0;
-  name() { return 'failing-close-flush'; }
+  name() {
+    return 'failing-close-flush';
+  }
   write() {}
-  flush() { throw this.flushError; }
+  flush() {
+    throw this.flushError;
+  }
   constructor(private readonly flushError: Error) {}
   close() {
     this.closeAttempts++;
@@ -81,7 +113,9 @@ describe('Logger close failures', () => {
       write: () => {},
       flush: () => {},
       drain: () => {},
-      close: () => { throw closeError; },
+      close: () => {
+        throw closeError;
+      },
     };
     const logger = new Logger({ service: 'svc', sink });
     await assert.rejects(logger.close(), (error) => error === closeError);
@@ -113,7 +147,10 @@ describe('Logger boundaries', () => {
     const encoded = await logger.emit(ctx);
     assert.ok(encoded);
     assert.equal(sink.events.length, 1);
-    assert.equal(runWithEvent(ctx, () => logger.currentEvent()), ctx);
+    assert.equal(
+      runWithEvent(ctx, () => logger.currentEvent()),
+      ctx,
+    );
     await logger.flush();
     await logger.drain();
     logger.pause();
@@ -145,14 +182,22 @@ describe('Logger boundaries', () => {
     await logger.histogram('histogram', 4);
     await logger.breadcrumb('breadcrumb');
 
-    await logger.runEvent({ event: 'success' }, event => { event.enrich(String('secret', 'value')); });
-    await logger.runEvent({ event: 'failure' }, () => { throw new Error('failure'); });
+    await logger.runEvent({ event: 'success' }, (event) => {
+      event.enrich(String('secret', 'value'));
+    });
+    await logger.runEvent({ event: 'failure' }, () => {
+      throw new Error('failure');
+    });
     const finished = logger.startEvent({ event: 'finished' });
     finished.finish('success');
-    await logger.runEvent({ event: 'already' }, event => { event.finish('success'); });
+    await logger.runEvent({ event: 'already' }, (event) => {
+      event.finish('success');
+    });
     await logger.run(finished, () => {});
     const existingError = logger.startEvent({ event: 'existing-error' });
-    await logger.run(existingError, () => { throw new Error('run failure'); });
+    await logger.run(existingError, () => {
+      throw new Error('run failure');
+    });
 
     const source = logger.startEvent({ event: 'source', traceId: 'trace' });
     const cloned = logger.cloneEvent(source);
@@ -171,18 +216,31 @@ describe('Logger boundaries', () => {
     await reset();
     const sink = new MemorySink();
     const logger = new Logger({ service: 'svc', sink });
-    const requestEvent = fromRequest({
-      method: 'post', path: '/checkout', route: { path: '/checkout/:id' },
-      headers: {
-        'x-request-id': 'req', 'traceparent': 'trace', 'user-agent': 'ua', 'referer': '/from?x=1',
+    const requestEvent = fromRequest(
+      {
+        method: 'post',
+        path: '/checkout',
+        route: { path: '/checkout/:id' },
+        headers: {
+          'x-request-id': 'req',
+          traceparent: 'trace',
+          'user-agent': 'ua',
+          referer: '/from?x=1',
+        },
       },
-    }, logger);
+      logger,
+    );
     assert.equal(requestEvent.method, 'POST');
     assert.equal(requestEvent.route, '/checkout/:id');
-    const fallbackEvent = fromRequest({ httpMethod: 'get', url: '/fallback', headers: { referrer: '/ref?x=1' } }, logger);
+    const fallbackEvent = fromRequest(
+      { httpMethod: 'get', url: '/fallback', headers: { referrer: '/ref?x=1' } },
+      logger,
+    );
     assert.equal(fallbackEvent.path, '/fallback');
     await run(requestEvent, () => {});
-    await run(fallbackEvent, () => { throw 'primitive'; });
+    await run(fallbackEvent, () => {
+      throw 'primitive';
+    });
     await Logger.bindEvent({ event: 'bound' }, () => {});
     await Logger.wrap('wrapped', () => {});
     await bindEvent({ event: 'bound-function' }, () => {});
@@ -193,11 +251,15 @@ describe('Logger boundaries', () => {
     const defaultLogger = Default();
     assert.ok(defaultLogger instanceof Logger);
     const currentConfig = defaultLogger.getConfig();
-    assert.throws(() => configure({
-      ...currentConfig,
-      collectorUrl: 'http://collector',
-      apiKey: 'secret',
-    }), /credentials require HTTPS/);
+    assert.throws(
+      () =>
+        configure({
+          ...currentConfig,
+          collectorUrl: 'http://collector',
+          apiKey: 'secret',
+        }),
+      /credentials require HTTPS/,
+    );
     assert.equal(Default(), defaultLogger);
     assert.equal(defaultLogger.getConfig().service, currentConfig.service);
     await reset();

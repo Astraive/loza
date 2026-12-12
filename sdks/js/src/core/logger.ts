@@ -1,10 +1,14 @@
-import {
-  Event, EventStateEmitting, EventStateEmitted,
-  Float64, Int64,
-  String as StringAttr,
-} from './event.ts';
+import { Event, EventStateEmitting, EventStateEmitted, Float64, Int64, String as StringAttr } from './event.ts';
 import type { Attr, Params } from './event.ts';
-import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
+import {
+  collectorRouteURL,
+  defaultConfig,
+  withOptions,
+  dev,
+  production,
+  test,
+  validateConfig,
+} from '../config/config.ts';
 import type { Config, ConfigOptions } from '../config/config.ts';
 import type { Sink } from '../sinks/sink.ts';
 import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
@@ -63,7 +67,9 @@ export class Logger {
   }
 
   /** Get the current config. */
-  getConfig(): Config { return { ...this.cfg }; }
+  getConfig(): Config {
+    return { ...this.cfg };
+  }
 
   // --- Event lifecycle ---
 
@@ -230,7 +236,11 @@ export class Logger {
   }
 
   /** Start, run fn, finish, and emit in one call. */
-  async runEvent(params: Params, fn: (ctx: Event) => void | Promise<void>, finishAttrs: Attr[] = []): Promise<string | null> {
+  async runEvent(
+    params: Params,
+    fn: (ctx: Event) => void | Promise<void>,
+    finishAttrs: Attr[] = [],
+  ): Promise<string | null> {
     const ctx = this.startEvent(params);
     try {
       // Scope the event to the callback with run(); the context is restored
@@ -293,16 +303,32 @@ export class Logger {
     await this.emit(ctx);
   }
 
-  debug(message: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelDebug, message, attrs); }
-  info(message: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelInfo, message, attrs); }
-  notice(message: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelNotice, message, attrs); }
-  warn(message: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelWarn, message, attrs); }
-  error(message: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelError, message, attrs); }
-  fatal(message: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelFatal, message, attrs); }
+  debug(message: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelDebug, message, attrs);
+  }
+  info(message: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelInfo, message, attrs);
+  }
+  notice(message: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelNotice, message, attrs);
+  }
+  warn(message: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelWarn, message, attrs);
+  }
+  error(message: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelError, message, attrs);
+  }
+  fatal(message: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelFatal, message, attrs);
+  }
 
   // Logging helpers
-  async event(name: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelInfo, name, attrs); }
-  async track(name: string, ...attrs: Attr[]): Promise<void> { return this.event(name, ...attrs); }
+  async event(name: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelInfo, name, attrs);
+  }
+  async track(name: string, ...attrs: Attr[]): Promise<void> {
+    return this.event(name, ...attrs);
+  }
   async audit(name: string, ...attrs: Attr[]): Promise<void> {
     const all: Attr[] = [StringAttr('audit.name', name), ...attrs];
     return this.immediate(LevelInfo, name, all);
@@ -327,7 +353,9 @@ export class Logger {
     const all: Attr[] = [Float64('observation', value), ...attrs];
     return this.immediate(LevelInfo, `metric.${name}`, all);
   }
-  async breadcrumb(name: string, ...attrs: Attr[]): Promise<void> { return this.immediate(LevelDebug, name, attrs); }
+  async breadcrumb(name: string, ...attrs: Attr[]): Promise<void> {
+    return this.immediate(LevelDebug, name, attrs);
+  }
 
   // Lifecycle outcome helpers
   async drop(ctx: Event, reason: string, ...attrs: Attr[]): Promise<string | null> {
@@ -356,20 +384,28 @@ export class Logger {
     return ctx.clone();
   }
   linkEvent(ctx: Event, target: string, ...attrs: Attr[]): Event {
-    const ev = new Event({
-      event: target,
-      kind: ctx.kind,
-      traceId: ctx.traceId,
-      spanId: ctx.spanId,
-      service: ctx.service,
-    }, ctx.service, ctx.environment);
+    const ev = new Event(
+      {
+        event: target,
+        kind: ctx.kind,
+        traceId: ctx.traceId,
+        spanId: ctx.spanId,
+        service: ctx.service,
+      },
+      ctx.service,
+      ctx.environment,
+    );
     if (attrs.length > 0) ev.enrich(...attrs);
     return ev;
   }
   currentEvent(): Event | undefined {
     return getEvent();
   }
-  static bindEvent(params: Params, fn: (ctx: Event) => void | Promise<void>, finishAttrs: Attr[] = []): Promise<string | null> {
+  static bindEvent(
+    params: Params,
+    fn: (ctx: Event) => void | Promise<void>,
+    finishAttrs: Attr[] = [],
+  ): Promise<string | null> {
     return getDefault().runEvent(params, fn, finishAttrs);
   }
   static wrap(name: string, fn: () => void | Promise<void>): Promise<string | null> {
@@ -464,7 +500,11 @@ export function New(cfg?: Partial<Config>): Logger {
   return new Logger(cfg);
 }
 
-export function bindEvent(params: Params, fn: (ctx: Event) => void | Promise<void>, finishAttrs: Attr[] = []): Promise<string | null> {
+export function bindEvent(
+  params: Params,
+  fn: (ctx: Event) => void | Promise<void>,
+  finishAttrs: Attr[] = [],
+): Promise<string | null> {
   return Logger.bindEvent(params, fn, finishAttrs);
 }
 

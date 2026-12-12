@@ -15,7 +15,11 @@ it('covers sink, queue, flush, and shutdown helpers', async () => {
   await logger.flush();
   assert.ok(sink.getLength() >= 1);
 
-  const batchSink = loza.httpBatchSink({ endpoint: 'http://127.0.0.1:65535/events', batchSize: 10, flushIntervalMs: 1000 });
+  const batchSink = loza.httpBatchSink({
+    endpoint: 'http://127.0.0.1:65535/events',
+    batchSize: 10,
+    flushIntervalMs: 1000,
+  });
   batchSink.pause();
   batchSink.resume();
   assert.equal(batchSink.queueSize(), 0);

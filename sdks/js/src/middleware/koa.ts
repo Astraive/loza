@@ -22,7 +22,8 @@ export function lozaKoaMiddleware(opts: KoaMiddlewareOptions = {}) {
       service: opts.service,
     });
 
-    loza.enrich(ev,
+    loza.enrich(
+      ev,
       AttrString('http.user_agent', ctx.headers?.['user-agent'] || ''),
       AttrString('http.remote_ip', ctx.ip || ctx.socket?.remoteAddress || ''),
     );
@@ -34,19 +35,13 @@ export function lozaKoaMiddleware(opts: KoaMiddlewareOptions = {}) {
       await runWithEvent(ev, () => next());
       const durationMs = Date.now() - startedAt;
       const outcome = ctx.status >= 500 ? 'error' : 'success';
-      loza.finish(ev, outcome,
-        AttrInt('status_code', ctx.status),
-        AttrInt('duration_ms', durationMs),
-      );
+      loza.finish(ev, outcome, AttrInt('status_code', ctx.status), AttrInt('duration_ms', durationMs));
     } catch (err: unknown) {
       routeFailed = true;
       routeError = err;
       const durationMs = Date.now() - startedAt;
       try {
-        loza.finishError(ev, err,
-          AttrInt('status_code', ctx.status || 500),
-          AttrInt('duration_ms', durationMs),
-        );
+        loza.finishError(ev, err, AttrInt('status_code', ctx.status || 500), AttrInt('duration_ms', durationMs));
       } catch {
         // A telemetry finalization failure must not replace the route error.
       }

@@ -202,15 +202,17 @@ describe('Logger', () => {
     const server = createServer((request, response) => {
       contentEncoding = request.headers['content-encoding'];
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({
-        request_id: 'request-1',
-        status: 'accepted',
-        accepted: 1,
-        rejected: 0,
-        acks: [{ event_id: 'event-1', status: 'accepted', retryable: false }],
-      }));
+      response.end(
+        JSON.stringify({
+          request_id: 'request-1',
+          status: 'accepted',
+          accepted: 1,
+          rejected: 0,
+          acks: [{ event_id: 'event-1', status: 'accepted', retryable: false }],
+        }),
+      );
     });
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const address = server.address();
     assert.ok(address && typeof address !== 'string');
 
@@ -219,7 +221,7 @@ describe('Logger', () => {
       service: 'checkout',
       collectorUrl: `http://127.0.0.1:${address.port}`,
       enableCompression: false,
-      statsHandler: { onCollectorAck: data => acknowledgements.push(data) },
+      statsHandler: { onCollectorAck: (data) => acknowledgements.push(data) },
     });
     try {
       await loza.info('checkout.completed');
@@ -237,7 +239,7 @@ describe('Logger', () => {
         await loza.close();
       } finally {
         await new Promise<void>((resolve, reject) => {
-          server.close(error => error ? reject(error) : resolve());
+          server.close((error) => (error ? reject(error) : resolve()));
         });
       }
     }

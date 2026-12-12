@@ -19,7 +19,9 @@
     "build": "tsc",
     "test": "bun test tests",
     "typecheck": "tsc --noEmit",
-    "lint": "tsc --noEmit",
+    "lint": "biome lint .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
     "coverage": "vitest run --coverage"
   },
   "keywords": [
@@ -37,6 +39,7 @@
     "README.md"
   ],
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^26.2.0",
     "@vitest/coverage-v8": "4.1.10",
     "koa": "3.3.0",

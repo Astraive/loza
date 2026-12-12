@@ -1,9 +1,5 @@
 import { uuidv7 } from './uuidv7.ts';
-import {
-  EventClosedError,
-  EventAlreadyFinishedError,
-  extractError,
-} from './errors.ts';
+import { EventClosedError, EventAlreadyFinishedError, extractError } from './errors.ts';
 import type { ErrorInfo } from './errors.ts';
 import { LevelInfo, levelName, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
@@ -14,7 +10,9 @@ import type { ProcessEntry, GroupEntry, TimerEntry } from './timing.ts';
 let _clock: () => number = Date.now;
 
 /** Returns the current time in ms. Uses injected clock if set, otherwise Date.now(). */
-export function _now(): number { return _clock(); }
+export function _now(): number {
+  return _clock();
+}
 
 /** Set a custom clock function for deterministic testing. Returns the previous clock. */
 export function setClock(clock: () => number): () => number {
@@ -41,6 +39,7 @@ export interface Attr {
   drop?: boolean;
 }
 
+// biome-ignore lint/suspicious/noShadowRestrictedNames: public LOZA Attr constructor API
 export function String(key: string, value: string): Attr {
   return { key, kind: 'string', value };
 }
@@ -106,35 +105,89 @@ export const time = Time;
 export const duration = Duration;
 
 // Semantic shortcuts (canonical keys)
-export function UserID(id: string): Attr { return String('user.id', id); }
-export function TenantID(id: string): Attr { return String('tenant.id', id); }
-export function WorkspaceID(id: string): Attr { return String('workspace.id', id); }
-export function OrganizationID(id: string): Attr { return String('organization.id', id); }
-export function SessionID(id: string): Attr { return String('session.id', id); }
-export function RequestID(id: string): Attr { return String('request_id', id); }
-export function TraceID(id: string): Attr { return String('trace_id', id); }
-export function SpanID(id: string): Attr { return String('span_id', id); }
-export function IncidentID(id: string): Attr { return String('incident_id', id); }
-export function FeatureFlag(name: string, value: any): Attr { return Any(`feature.${name}`, value); }
-export function FeatureFlagBool(name: string, value: boolean): Attr { return Bool(`feature.${name}`, value); }
-export function Experiment(name: string, variant: string): Attr { return String(`experiment.${name}`, variant); }
-export function OrderID(id: string): Attr { return String('order.id', id); }
-export function CartID(id: string): Attr { return String('cart.id', id); }
-export function ProductID(id: string): Attr { return String('product.id', id); }
-export function CustomerID(id: string): Attr { return String('customer.id', id); }
-export function Plan(plan: string): Attr { return String('customer.plan', plan); }
-export function Currency(currency: string): Attr { return String('payment.currency', currency); }
-export function Amount(amount: number): Attr { return Float64('payment.amount', amount); }
+export function UserID(id: string): Attr {
+  return String('user.id', id);
+}
+export function TenantID(id: string): Attr {
+  return String('tenant.id', id);
+}
+export function WorkspaceID(id: string): Attr {
+  return String('workspace.id', id);
+}
+export function OrganizationID(id: string): Attr {
+  return String('organization.id', id);
+}
+export function SessionID(id: string): Attr {
+  return String('session.id', id);
+}
+export function RequestID(id: string): Attr {
+  return String('request_id', id);
+}
+export function TraceID(id: string): Attr {
+  return String('trace_id', id);
+}
+export function SpanID(id: string): Attr {
+  return String('span_id', id);
+}
+export function IncidentID(id: string): Attr {
+  return String('incident_id', id);
+}
+export function FeatureFlag(name: string, value: any): Attr {
+  return Any(`feature.${name}`, value);
+}
+export function FeatureFlagBool(name: string, value: boolean): Attr {
+  return Bool(`feature.${name}`, value);
+}
+export function Experiment(name: string, variant: string): Attr {
+  return String(`experiment.${name}`, variant);
+}
+export function OrderID(id: string): Attr {
+  return String('order.id', id);
+}
+export function CartID(id: string): Attr {
+  return String('cart.id', id);
+}
+export function ProductID(id: string): Attr {
+  return String('product.id', id);
+}
+export function CustomerID(id: string): Attr {
+  return String('customer.id', id);
+}
+export function Plan(plan: string): Attr {
+  return String('customer.plan', plan);
+}
+export function Currency(currency: string): Attr {
+  return String('payment.currency', currency);
+}
+export function Amount(amount: number): Attr {
+  return Float64('payment.amount', amount);
+}
 
 // Domain helper pack — ID fields
-export function PaymentID(id: string): Attr { return String('payment.id', id); }
-export function SubscriptionID(id: string): Attr { return String('subscription.id', id); }
-export function InvoiceID(id: string): Attr { return String('invoice.id', id); }
-export function JobID(id: string): Attr { return String('job.id', id); }
-export function MessageID(id: string): Attr { return String('message.id', id); }
-export function CorrelationID(id: string): Attr { return String('correlation.id', id); }
-export function CommitSha(sha: string): Attr { return String('deployment.commit_sha', sha); }
-export function Release(ver: string): Attr { return String('release', ver); }
+export function PaymentID(id: string): Attr {
+  return String('payment.id', id);
+}
+export function SubscriptionID(id: string): Attr {
+  return String('subscription.id', id);
+}
+export function InvoiceID(id: string): Attr {
+  return String('invoice.id', id);
+}
+export function JobID(id: string): Attr {
+  return String('job.id', id);
+}
+export function MessageID(id: string): Attr {
+  return String('message.id', id);
+}
+export function CorrelationID(id: string): Attr {
+  return String('correlation.id', id);
+}
+export function CommitSha(sha: string): Attr {
+  return String('deployment.commit_sha', sha);
+}
+export function Release(ver: string): Attr {
+  return String('release', ver);
+}
 
 // Money helper — stores {key.amount_cents, key.currency}
 export function Money(key: string, amountCents: number, currency: string): Attr {
@@ -142,8 +195,12 @@ export function Money(key: string, amountCents: number, currency: string): Attr 
 }
 
 // Percent/bytes helpers
-export function Percent(key: string, value: number): Attr { return Float64(key, value); }
-export function Bytes(key: string, value: number): Attr { return Int64(key, value); }
+export function Percent(key: string, value: number): Attr {
+  return Float64(key, value);
+}
+export function Bytes(key: string, value: number): Attr {
+  return Int64(key, value);
+}
 
 // HTTP/status helpers
 export function HttpStatus(code: number): Attr;
@@ -158,22 +215,50 @@ export function StatusCode(keyOrCode: string | number, code?: number): Attr {
   if (typeof keyOrCode === 'number') return Int('status_code', keyOrCode);
   return Int(keyOrCode, code ?? 0);
 }
-export function ErrorCodeExt(key: string, code: string): Attr { return String(key, code); }
+export function ErrorCodeExt(key: string, code: string): Attr {
+  return String(key, code);
+}
 
 // Generic typed attr constructors
-export function List(key: string, ...values: any[]): Attr { return Any(key, values); }
-export function MapAttr(key: string, value: Record<string, any>): Attr { return Any(key, value); }
-export function Enum(key: string, value: string, ...allowed: string[]): Attr { return String(key, value); }
-export function ID(key: string, value: string): Attr { return String(key, value); }
-export function Hash(key: string, value: string): Attr { return HashString(key, value); }
-export function Redacted(key: string): Attr { return String(key, '[REDACTED]'); }
-export function AccountID(id: string): Attr { return String('account.id', id); }
-export function DeploymentID(id: string): Attr { return String('deployment.id', id); }
-export function HttpRoute(route: string): Attr { return String('http.route', route); }
-export function HttpMethod(method: string): Attr { return String('http.method', method.toUpperCase()); }
-export function HttpPath(path: string): Attr { return String('http.path', path); }
-export function HttpUserAgent(ua: string): Attr { return String('http.user_agent', ua.slice(0, 512)); }
-export function HttpReferer(ref: string): Attr { return String('http.referer', ref.split('?')[0]); }
+export function List(key: string, ...values: any[]): Attr {
+  return Any(key, values);
+}
+export function MapAttr(key: string, value: Record<string, any>): Attr {
+  return Any(key, value);
+}
+export function Enum(key: string, value: string, ...allowed: string[]): Attr {
+  return String(key, value);
+}
+export function ID(key: string, value: string): Attr {
+  return String(key, value);
+}
+export function Hash(key: string, value: string): Attr {
+  return HashString(key, value);
+}
+export function Redacted(key: string): Attr {
+  return String(key, '[REDACTED]');
+}
+export function AccountID(id: string): Attr {
+  return String('account.id', id);
+}
+export function DeploymentID(id: string): Attr {
+  return String('deployment.id', id);
+}
+export function HttpRoute(route: string): Attr {
+  return String('http.route', route);
+}
+export function HttpMethod(method: string): Attr {
+  return String('http.method', method.toUpperCase());
+}
+export function HttpPath(path: string): Attr {
+  return String('http.path', path);
+}
+export function HttpUserAgent(ua: string): Attr {
+  return String('http.user_agent', ua.slice(0, 512));
+}
+export function HttpReferer(ref: string): Attr {
+  return String('http.referer', ref.split('?')[0]);
+}
 export function HttpRequest(req: any): Attr {
   return MapAttr('http.request', {
     method: req?.method ?? '',
@@ -188,65 +273,157 @@ export function HttpResponse(res: any): Attr {
 }
 
 // Bucket / tags / masked / url / hash helpers
-export function Bucket(key: string, bucket: string): Attr { return String(key, bucket); }
-export function Tags(key: string, ...values: string[]): Attr { return Any(key, values); }
-export function Masked(key: string, value: string): Attr { return String(key, value); } // sensitive via callers
-export function Url(key: string, value: string): Attr { return HashString(key, value); }
-export function EmailHash(key: string, value: string): Attr { return HashString(key, value); }
-export function IpHash(key: string, value: string): Attr { return HashString(key, value); }
+export function Bucket(key: string, bucket: string): Attr {
+  return String(key, bucket);
+}
+export function Tags(key: string, ...values: string[]): Attr {
+  return Any(key, values);
+}
+export function Masked(key: string, value: string): Attr {
+  return String(key, value);
+} // sensitive via callers
+export function Url(key: string, value: string): Attr {
+  return HashString(key, value);
+}
+export function EmailHash(key: string, value: string): Attr {
+  return HashString(key, value);
+}
+export function IpHash(key: string, value: string): Attr {
+  return HashString(key, value);
+}
 
 // Additional canonical field
-export function RegionEx(region: string): Attr { return String('region', region); }
+export function RegionEx(region: string): Attr {
+  return String('region', region);
+}
 
 // Checkout domain pack
-export function CheckoutCartItemCount(count: number): Attr { return Int('checkout.cart_item_count', count); }
-export function CheckoutCartTotal(totalCents: number): Attr { return Int64('checkout.cart_total_cents', totalCents); }
-export function CheckoutPaymentMethod(method: string): Attr { return String('checkout.payment_method', method); }
-export function CheckoutStatus(status: string): Attr { return String('checkout.status', status); }
+export function CheckoutCartItemCount(count: number): Attr {
+  return Int('checkout.cart_item_count', count);
+}
+export function CheckoutCartTotal(totalCents: number): Attr {
+  return Int64('checkout.cart_total_cents', totalCents);
+}
+export function CheckoutPaymentMethod(method: string): Attr {
+  return String('checkout.payment_method', method);
+}
+export function CheckoutStatus(status: string): Attr {
+  return String('checkout.status', status);
+}
 
 // Payment domain pack
-export function PaymentProvider(provider: string): Attr { return String('payment.provider', provider); }
-export function PaymentMethod(method: string): Attr { return String('payment.method', method); }
-export function PaymentIntentId(id: string): Attr { return String('payment.intent_id', id); }
-export function PaymentFailureCode(code: string): Attr { return String('payment.failure_code', code); }
-export function PaymentRetryAttempt(attempt: number): Attr { return Int('payment.retry_attempt', attempt); }
+export function PaymentProvider(provider: string): Attr {
+  return String('payment.provider', provider);
+}
+export function PaymentMethod(method: string): Attr {
+  return String('payment.method', method);
+}
+export function PaymentIntentId(id: string): Attr {
+  return String('payment.intent_id', id);
+}
+export function PaymentFailureCode(code: string): Attr {
+  return String('payment.failure_code', code);
+}
+export function PaymentRetryAttempt(attempt: number): Attr {
+  return Int('payment.retry_attempt', attempt);
+}
 
 // Billing domain pack
-export function BillingPlan(plan: string): Attr { return String('billing.plan', plan); }
-export function BillingSubscriptionId(id: string): Attr { return String('billing.subscription_id', id); }
-export function BillingInvoiceId(id: string): Attr { return String('billing.invoice_id', id); }
-export function BillingAmount(cents: number): Attr { return Int64('billing.amount_cents', cents); }
-export function BillingInterval(interval: string): Attr { return String('billing.interval', interval); }
+export function BillingPlan(plan: string): Attr {
+  return String('billing.plan', plan);
+}
+export function BillingSubscriptionId(id: string): Attr {
+  return String('billing.subscription_id', id);
+}
+export function BillingInvoiceId(id: string): Attr {
+  return String('billing.invoice_id', id);
+}
+export function BillingAmount(cents: number): Attr {
+  return Int64('billing.amount_cents', cents);
+}
+export function BillingInterval(interval: string): Attr {
+  return String('billing.interval', interval);
+}
 
 // Agent/AI domain pack
-export function AgentName(name: string): Attr { return String('agent.name', name); }
-export function AgentProvider(provider: string): Attr { return String('agent.provider', provider); }
-export function AgentModel(model: string): Attr { return String('agent.model', model); }
-export function AgentRunType(runType: string): Attr { return String('agent.run_type', runType); }
-export function AgentToolName(name: string): Attr { return String('agent.tool_name', name); }
-export function AgentToolOutcome(outcome: string): Attr { return String('agent.tool_outcome', outcome); }
-export function AgentInputTokens(count: number): Attr { return Int64('agent.input_tokens', count); }
-export function AgentOutputTokens(count: number): Attr { return Int64('agent.output_tokens', count); }
-export function AgentCost(cents: number): Attr { return Int64('agent.cost_micros', cents); }
+export function AgentName(name: string): Attr {
+  return String('agent.name', name);
+}
+export function AgentProvider(provider: string): Attr {
+  return String('agent.provider', provider);
+}
+export function AgentModel(model: string): Attr {
+  return String('agent.model', model);
+}
+export function AgentRunType(runType: string): Attr {
+  return String('agent.run_type', runType);
+}
+export function AgentToolName(name: string): Attr {
+  return String('agent.tool_name', name);
+}
+export function AgentToolOutcome(outcome: string): Attr {
+  return String('agent.tool_outcome', outcome);
+}
+export function AgentInputTokens(count: number): Attr {
+  return Int64('agent.input_tokens', count);
+}
+export function AgentOutputTokens(count: number): Attr {
+  return Int64('agent.output_tokens', count);
+}
+export function AgentCost(cents: number): Attr {
+  return Int64('agent.cost_micros', cents);
+}
 
 // RAG domain pack
-export function RagIndex(index: string): Attr { return String('rag.index', index); }
-export function RagEmbeddingModel(model: string): Attr { return String('rag.embedding_model', model); }
-export function RagChunksRetrieved(count: number): Attr { return Int('rag.chunks_retrieved', count); }
-export function RagTopScore(score: number): Attr { return Float64('rag.top_score', score); }
-export function RagQueryHash(hash: string): Attr { return String('rag.query_hash', hash); }
-export function RagCitationCount(count: number): Attr { return Int('rag.citation_count', count); }
-export function RagRetrievalLatency(ms: number): Attr { return Float64('rag.retrieval_latency_ms', ms); }
+export function RagIndex(index: string): Attr {
+  return String('rag.index', index);
+}
+export function RagEmbeddingModel(model: string): Attr {
+  return String('rag.embedding_model', model);
+}
+export function RagChunksRetrieved(count: number): Attr {
+  return Int('rag.chunks_retrieved', count);
+}
+export function RagTopScore(score: number): Attr {
+  return Float64('rag.top_score', score);
+}
+export function RagQueryHash(hash: string): Attr {
+  return String('rag.query_hash', hash);
+}
+export function RagCitationCount(count: number): Attr {
+  return Int('rag.citation_count', count);
+}
+export function RagRetrievalLatency(ms: number): Attr {
+  return Float64('rag.retrieval_latency_ms', ms);
+}
 
-export function Country(country: string): Attr { return String('geo.country', country); }
-export function Device(device: string): Attr { return String('device.name', device); }
-export function Platform(platform: string): Attr { return String('device.platform', platform); }
-export function AppVersion(version: string): Attr { return String('app.version', version); }
-export function ErrorType(type: string): Attr { return String('error.type', type); }
-export function ErrorCode(code: string): Attr { return String('error.code', code); }
-export function ErrorMessage(msg: string): Attr { return String('error.message', msg); }
-export function ErrorStack(stack: string): Attr { return String('error.stack', stack); }
-export function Retryable(value: boolean): Attr { return Bool('error.retryable', value); }
+export function Country(country: string): Attr {
+  return String('geo.country', country);
+}
+export function Device(device: string): Attr {
+  return String('device.name', device);
+}
+export function Platform(platform: string): Attr {
+  return String('device.platform', platform);
+}
+export function AppVersion(version: string): Attr {
+  return String('app.version', version);
+}
+export function ErrorType(type: string): Attr {
+  return String('error.type', type);
+}
+export function ErrorCode(code: string): Attr {
+  return String('error.code', code);
+}
+export function ErrorMessage(msg: string): Attr {
+  return String('error.message', msg);
+}
+export function ErrorStack(stack: string): Attr {
+  return String('error.stack', stack);
+}
+export function Retryable(value: boolean): Attr {
+  return Bool('error.retryable', value);
+}
 
 // camelCase aliases for semantic shortcuts
 export const userId = UserID;
@@ -421,12 +598,12 @@ function isPlainObject(value: object): boolean {
   const prototype = Object.getPrototypeOf(value);
   if (prototype === null || prototype === Object.prototype) return true;
 
-  const constructor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
+  const ctor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
   return (
     Object.getPrototypeOf(prototype) === null &&
-    typeof constructor === 'function' &&
-    Reflect.get(constructor, 'prototype') === prototype &&
-    Function.prototype.toString.call(constructor) === Function.prototype.toString.call(Object)
+    typeof ctor === 'function' &&
+    Reflect.get(ctor, 'prototype') === prototype &&
+    Function.prototype.toString.call(ctor) === Function.prototype.toString.call(Object)
   );
 }
 
@@ -446,9 +623,7 @@ function deepCloneValue<T>(value: T, seen: WeakMap<object, unknown> = new WeakMa
 
   if (isPlainObject(value as object)) {
     const prototype = Object.getPrototypeOf(value);
-    const out: Record<string, unknown> = Object.create(
-      prototype === null ? null : Object.prototype,
-    );
+    const out: Record<string, unknown> = Object.create(prototype === null ? null : Object.prototype);
     const source = value as unknown as Record<string, unknown>;
     seen.set(value as object, out);
     for (const key of Object.keys(source)) {
@@ -558,11 +733,21 @@ export class Event {
     if (params.outcome) this.outcome = params.outcome;
   }
 
-  get state(): EventState { return this._state; }
-  get emitted(): boolean { return this._emitted; }
-  get sensitiveKeys(): ReadonlySet<string> { return this._sensitiveKeys; }
-  get hashKeys(): ReadonlySet<string> { return this._hashKeys; }
-  get droppedKeys(): ReadonlySet<string> { return this._droppedKeys; }
+  get state(): EventState {
+    return this._state;
+  }
+  get emitted(): boolean {
+    return this._emitted;
+  }
+  get sensitiveKeys(): ReadonlySet<string> {
+    return this._sensitiveKeys;
+  }
+  get hashKeys(): ReadonlySet<string> {
+    return this._hashKeys;
+  }
+  get droppedKeys(): ReadonlySet<string> {
+    return this._droppedKeys;
+  }
 
   /** Ensure the event can be mutated. */
   private ensureMutable(): void {

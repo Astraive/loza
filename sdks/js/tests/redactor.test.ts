@@ -1,7 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  defaultRedactor, redactKeys, dropKeys, maskKeys, composeRedactors, hashKeys,
+  defaultRedactor,
+  redactKeys,
+  dropKeys,
+  maskKeys,
+  composeRedactors,
+  hashKeys,
 } from '../src/redaction/redactor.ts';
 
 describe('Redactor', () => {
@@ -66,10 +71,7 @@ describe('Redactor', () => {
   });
 
   it('composeRedactors chains redactors', () => {
-    const r = composeRedactors(
-      redactKeys('password'),
-      dropKeys('secret'),
-    );
+    const r = composeRedactors(redactKeys('password'), dropKeys('secret'));
     const result = r({ attrs: { password: 'abc', secret: 'xyz', name: 'test' } });
     assert.equal(result.attrs.password, '[REDACTED]');
     assert.equal(result.attrs.secret, undefined);
@@ -80,29 +82,34 @@ describe('Redactor', () => {
     const payload = { attrs: { secret: 'abcdef12345', name: 'test' } };
 
     // Redact first, then hash: the later redactor transforms the already-redacted value.
-    const redactThenHash = composeRedactors(
-      redactKeys('secret'),
-      hashKeys('secret'),
-    );
+    const redactThenHash = composeRedactors(redactKeys('secret'), hashKeys('secret'));
     const hashed = redactThenHash(payload);
     assert.match(hashed.attrs.secret, /^sha256:[a-f0-9]{64}$/);
     assert.equal(hashed.attrs.name, 'test');
 
     // Reversing the order changes the result, proving application is sequential
     // and order-dependent rather than "first match wins".
-    const hashThenRedact = composeRedactors(
-      hashKeys('secret'),
-      redactKeys('secret'),
-    );
+    const hashThenRedact = composeRedactors(hashKeys('secret'), redactKeys('secret'));
     assert.equal(hashThenRedact(payload).attrs.secret, '[REDACTED]');
   });
 
   it('default redactor uses 14 safety-net keys', () => {
     const r = defaultRedactor();
     const sensitiveKeys = [
-      'password', 'passwd', 'pwd', 'secret', 'token', 'access_token',
-      'refresh_token', 'api_key', 'apikey', 'auth', 'authorization',
-      'credential', 'private_key', 'client_secret',
+      'password',
+      'passwd',
+      'pwd',
+      'secret',
+      'token',
+      'access_token',
+      'refresh_token',
+      'api_key',
+      'apikey',
+      'auth',
+      'authorization',
+      'credential',
+      'private_key',
+      'client_secret',
     ];
     for (const key of sensitiveKeys) {
       const result = r({ attrs: { [key]: 'value' } });
@@ -113,8 +120,14 @@ describe('Redactor', () => {
   it('defaultRedactor redacts delimiter-free compound keys', () => {
     const r = defaultRedactor();
     const compoundKeys = [
-      'accesstoken', 'refreshtoken', 'privatekey', 'clientsecret',
-      'accessToken', 'refreshToken', 'privateKey', 'clientSecret',
+      'accesstoken',
+      'refreshtoken',
+      'privatekey',
+      'clientsecret',
+      'accessToken',
+      'refreshToken',
+      'privateKey',
+      'clientSecret',
     ];
     for (const key of compoundKeys) {
       const result = r({ attrs: { [key]: 'value' } });

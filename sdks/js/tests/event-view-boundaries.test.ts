@@ -5,15 +5,12 @@ import { EventView } from '../src/core/event-view.ts';
 
 function makeEventWithRedactionKeys(): Event {
   const event = new Event({ event: 'view.redaction', service: 'svc' }, 'svc', 'test');
-  event.enrich(
-    SensitiveString('password', 'hunter2'),
-    HashString('token', 'abc123'),
-  );
+  event.enrich(SensitiveString('password', 'hunter2'), HashString('token', 'abc123'));
   return event;
 }
 
 describe('EventView redaction set boundaries', () => {
-  it('copies sensitive and hash key sets instead of exposing the event\'s live sets', () => {
+  it("copies sensitive and hash key sets instead of exposing the event's live sets", () => {
     const event = makeEventWithRedactionKeys();
     const view = new EventView(event);
 

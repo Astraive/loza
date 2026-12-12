@@ -15,9 +15,7 @@ function setNestedValue(obj: Record<string, any>, key: string, value: any): void
 }
 
 /** Known group prefixes for routing attrs to top-level objects. */
-const GROUP_PREFIXES = new Set([
-  'user', 'tenant', 'http', 'resource',
-]);
+const GROUP_PREFIXES = new Set(['user', 'tenant', 'http', 'resource']);
 
 /** Default schema — emits all event fields with group routing. */
 export class DefaultSchema implements Schema {
@@ -102,13 +100,13 @@ export class DefaultSchema implements Schema {
       out.checkpoints = [...view.checkpoints];
     }
     if (view.processes && view.processes.length > 0) {
-      out.processes = view.processes.map(p => ({ ...p }));
+      out.processes = view.processes.map((p) => ({ ...p }));
     }
     if (view.groups && view.groups.length > 0) {
-      out.groups = view.groups.map(g => ({ ...g }));
+      out.groups = view.groups.map((g) => ({ ...g }));
     }
     if (view.timers && view.timers.length > 0) {
-      out.timers = view.timers.map(t => ({ ...t }));
+      out.timers = view.timers.map((t) => ({ ...t }));
     }
     if (view.error) {
       out.error = { ...view.error };
