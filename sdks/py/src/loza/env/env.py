@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from ..config.config import Config, _apply_env_vars
+from ..core.config import Config, _apply_env_vars
 
 
 def get(key: str, default: str = "") -> str:

@@ -7,10 +7,11 @@
 | `/healthz` | GET | Liveness probe. Returns 200 if the process is running. | `{"status":"ok"}` |
 | `/readyz` | GET | Readiness probe. Returns 200 only when all sinks are connected and the collector can accept traffic. | `{"status":"ready"}` or `{"status":"not_ready","reason":"..."}` |
 | `/metrics` | GET | Prometheus-compatible metrics endpoint. | Text exposition format |
-| `/core/status` | GET | Detailed operational status including queue depth, sink health, and uptime. | JSON object |
+| `/status` | GET | Detailed operational status including queue depth, sink health, and uptime. | JSON object |
 
 ### Kubernetes Probes
 
+<!-- non-collector-yaml: kubernetes-probes -->
 ```yaml
 livenessProbe:
   httpGet:
@@ -103,6 +104,7 @@ The collector exposes the following Prometheus metrics at `/metrics`:
 
 Add the collector to your Prometheus scrape targets:
 
+<!-- non-collector-yaml: prometheus-scrape-config -->
 ```yaml
 # prometheus.yml
 scrape_configs:
@@ -155,28 +157,28 @@ loza_collector_dlq_writes_total - loza_collector_retry_successes_total
 loza_collector_queue_bytes
 ```
 
-**Request Latency (p99)**
+**In-Flight Requests**
 
 ```promql
-histogram_quantile(0.99, rate(loza_collector_request_duration_seconds_bucket[5m]))
+loza_collector_inflight_requests
 ```
 
 ### Dashboard JSON
 
-A provisioned Grafana dashboard JSON is available at `collector/deploy/observability/grafana-dashboard.json`. Import it via Grafana UI or provision it in your Grafana instance.
+A provisioned Grafana dashboard JSON is available at `collector/deploy/observability/grafana/provisioning/dashboards/loza-collector.json`. Import it via Grafana UI or provision it in your Grafana instance.
 
 ## DLQ Management
 
 ### List DLQ Entries
 
 ```bash
-loza dlq list --limit 50
+loza dlq list
 ```
 
-### Inspect a DLQ Entry
+### Show a DLQ Entry
 
 ```bash
-loza dlq inspect <entry-id>
+loza dlq show <id>
 ```
 
 ### Replay DLQ Entries
@@ -184,82 +186,85 @@ loza dlq inspect <entry-id>
 Replay all failed events back through the collector pipeline:
 
 ```bash
-loza dlq replay --all
+loza dlq replay-all
 ```
 
 Replay a specific entry:
 
 ```bash
-loza dlq replay <entry-id>
+loza dlq replay <id>
 ```
 
-### Purge DLQ
+### Delete a DLQ Entry
 
 ```bash
-loza dlq purge --older-than 7d
+loza dlq delete <id>
 ```
 
-### DLQ Retention
+### Dead-Letter Configuration
 
-The DLQ retention period is configured in the collector config:
+Enable and configure the dead-letter queue file in the collector config:
 
 ```yaml
-dlq:
+dead_letter:
   enabled: true
-  max_entries: 10000
-  retention: 168h  # 7 days
+  path: loza-dlq.ndjson
 ```
 
 ## Retention Tuning
 
-### DuckDB Sink Retention
+### DuckDB Retention
 
 ```yaml
-sinks:
-  duckdb:
-    enabled: true
-    path: ./loza.db
-    retention:
+duckdb:
+  path: ./loza.db
+
+retention:
+  enabled: true
+  days: 30
+  max_size: 10737418240  # 10 GB
+```
+
+### Kafka Event Bus
+
+Kafka topic retention is managed on the Kafka broker; configure the collector's Kafka producer settings under the top-level `kafka` block:
+
+```yaml
+kafka:
+  brokers:
+    - kafka:9092
+  topic: loza-events
+  acks: all
+  enable_idempotence: true
+```
+
+### ClickHouse Fanout Output
+
+ClickHouse TTL is set at the table level in ClickHouse; configure the ClickHouse fanout output under `fanout.outputs`:
+
+```yaml
+fanout:
+  outputs:
+    - name: analytics
+      role: secondary
+      type: clickhouse
       enabled: true
-      max_age: 720h    # 30 days
-      max_rows: 50000000
-      cleanup_interval: 1h
-```
-
-### Kafka Sink Retention
-
-Kafka retention is managed via topic configuration:
-
-```yaml
-sinks:
-  kafka:
-    enabled: true
-    brokers: ["kafka:9092"]
-    topic: loza-events
-    retention_ms: 604800000  # 7 days
-```
-
-### ClickHouse Sink Retention
-
-ClickHouse TTL is set at the table level:
-
-```yaml
-sinks:
-  clickhouse:
-    enabled: true
-    dsn: "clickhouse://localhost:9000/loza"
-    ttl_days: 90
+      clickhouse:
+        addrs:
+          - 127.0.0.1:9000
+        database: loza
+        table: events
 ```
 
 ### Spool Retention
 
 ```yaml
-delivery:
+reliability:
   mode: spool
-  spool:
-    dir: ./spool
-    max_bytes: 1073741824  # 1 GB
-    max_age: 24h
+  spool_dir: ./spool
+  spool_file: spool.ndjson
+  max_spool_bytes: 1073741824  # 1 GB
+  fsync: true
 ```
 
 ## Scaling Guidance
@@ -269,16 +274,21 @@ delivery:
 Queue mode decouples ingest from sink writes, allowing independent scaling:
 
 ```yaml
-delivery:
+reliability:
   mode: queue
-  queue:
-    dir: ./queue
-    workers: 4
-    max_bytes: 1073741824  # 1 GB
-    retry:
-      max_attempts: 5
-      initial_backoff: 1s
-      max_backoff: 60s
+  queue_dir: ./queue
+  queue_batch_size: 100
+  queue_batch_timeout: 5s
+  queue_flush_interval: 1s
+  queue_circuit_threshold: 10
+  queue_circuit_timeout: 30s
+
+retry:
+  enabled: true
+  max_attempts: 5
+  initial_backoff: 1s
+  max_backoff: 60s
+  jitter: true
 ```
 
 Deploy multiple collector instances behind a load balancer. Each instance processes its own queue independently.
@@ -301,13 +311,15 @@ graph LR
 Increase batch sizes to improve throughput on a single instance:
 
 ```yaml
-sinks:
-  duckdb:
-    batch_size: 5000
-    flush_interval: 2s
-  kafka:
-    batch_size: 10000
-    flush_interval: 1s
+duckdb:
+  batch_size: 5000
+  flush_interval: 2s
+  writer_loop: true
+  writer_queue_size: 4096
+
+reliability:
+  queue_batch_size: 1000
+  queue_flush_interval: 1s
 ```
 
 ### Resource Recommendations
