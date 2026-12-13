@@ -4,7 +4,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 pub const EVENT_CREATED: &str = "created";
@@ -449,9 +448,17 @@ pub struct EventContext {
 impl EventContext {
     pub fn new(service: impl Into<String>, params: Params) -> Self {
         let started_unix_ms = now_unix_ms();
-        let timestamp = OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let now_utc = OffsetDateTime::now_utc();
+        let timestamp = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            now_utc.year(),
+            u8::from(now_utc.month()),
+            now_utc.day(),
+            now_utc.hour(),
+            now_utc.minute(),
+            now_utc.second(),
+            now_utc.millisecond(),
+        );
         let event_id = crate::internal::core::uuidv7::new_event_id();
         let request_id = params
             .request_id

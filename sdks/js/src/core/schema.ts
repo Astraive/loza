@@ -74,13 +74,33 @@ export class DefaultSchema implements Schema {
       setNestedValue(leftover, k, v);
     }
 
-    // Merge HTTP fields from event params into http group (matching Go behavior)
+    // Merge HTTP fields from event params into http group and emit top-level HTTP fields
     if (view.method || view.path || view.route || view.statusCode || groups.http) {
       const httpOut: Record<string, any> = { ...(groups.http || {}) };
-      if (view.method) httpOut.method = view.method;
-      if (view.path) httpOut.path = view.path;
-      if (view.route) httpOut.route = view.route;
-      if (view.statusCode) httpOut.status_code = view.statusCode;
+      if (view.method) {
+        httpOut.method = view.method;
+        out.method = view.method;
+      } else if (httpOut.method) {
+        out.method = httpOut.method;
+      }
+      if (view.path) {
+        httpOut.path = view.path;
+        out.path = view.path;
+      } else if (httpOut.path) {
+        out.path = httpOut.path;
+      }
+      if (view.route) {
+        httpOut.route = view.route;
+        out.route = view.route;
+      } else if (httpOut.route) {
+        out.route = httpOut.route;
+      }
+      if (view.statusCode) {
+        httpOut.status_code = view.statusCode;
+        out.status_code = view.statusCode;
+      } else if (httpOut.status_code) {
+        out.status_code = httpOut.status_code;
+      }
       if (Object.keys(httpOut).length > 0) {
         out.http = httpOut;
       }

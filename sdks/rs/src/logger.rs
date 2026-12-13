@@ -308,7 +308,7 @@ impl Logger {
             return Ok(String::new());
         }
         ctx.begin_emit()?;
-        let payload = match &self.config.schema {
+        let mut payload = match &self.config.schema {
             crate::SchemaConfig::Custom(schema) => {
                 let encoded = schema.encode(ctx);
                 let encoded = crate::event::apply_sensitive_to_value(encoded, ctx);
@@ -322,11 +322,18 @@ impl Logger {
                 schema::encode_schema_from_value(redacted, other)
             }
         };
+        apply_security_limits_to_payload(&mut payload, &self.config.security);
         if self.config.strict && schema_supports_strict_validation(&self.config.schema) {
             spec_contract::validate_event_value(&payload, true).map_err(LozaError::Validation)?;
         }
         let encoded = serde_json::to_string(&payload)?;
-        if encoded.len() > self.config.max_event_bytes {
+        if self.config.max_event_bytes > 0 && encoded.len() > self.config.max_event_bytes {
+            if self.config.security.drop_oversized_events {
+                ctx.mark_delivery_accepted(Some(""));
+                self.metrics.record_event_dropped("oversized_event");
+                self.notify_drop("oversized_event");
+                return Ok(String::new());
+            }
             ctx.mark_validation_failed();
             self.metrics.record_event_dropped("max_event_bytes");
             self.notify_drop("max_event_bytes");
@@ -1020,4 +1027,95 @@ fn is_http_batch_sink(sink: &crate::SinkConfig) -> bool {
 
 fn is_default_terminal_sink(sink: &crate::SinkConfig) -> bool {
     matches!(sink, crate::SinkConfig::Stdout | crate::SinkConfig::Stderr)
+}
+
+fn truncate_str_utf8(s: &mut String, max_bytes: usize) {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn sanitize_json_value(
+    value: &mut Value,
+    max_field_bytes: usize,
+    max_attrs_depth: usize,
+    depth: usize,
+) {
+    match value {
+        Value::String(s) => truncate_str_utf8(s, max_field_bytes),
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_json_value(item, max_field_bytes, max_attrs_depth, depth);
+            }
+        }
+        Value::Object(map) => {
+            let mut drop_keys: Vec<String> = Vec::new();
+            for (k, v) in map.iter_mut() {
+                if v.is_object() {
+                    if max_attrs_depth > 0 && depth >= max_attrs_depth {
+                        drop_keys.push(k.clone());
+                        continue;
+                    }
+                    sanitize_json_value(v, max_field_bytes, max_attrs_depth, depth + 1);
+                    if v.as_object().map(|m| m.is_empty()).unwrap_or(false) {
+                        drop_keys.push(k.clone());
+                    }
+                } else {
+                    sanitize_json_value(v, max_field_bytes, max_attrs_depth, depth);
+                }
+            }
+            for k in drop_keys {
+                map.remove(&k);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_security_limits_to_payload(payload: &mut Value, security: &crate::config::SecurityConfig) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if security.max_attr_count > 0 {
+        if let Some(Value::Object(attrs)) = obj.get_mut("attrs") {
+            if attrs.len() > security.max_attr_count {
+                let drop_keys: Vec<String> = attrs
+                    .keys()
+                    .skip(security.max_attr_count)
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    attrs.remove(&k);
+                }
+                attrs.insert("_truncated".to_string(), Value::Bool(true));
+            }
+        }
+    }
+    if security.max_field_bytes > 0 || security.max_attrs_depth > 0 {
+        for key in ["attrs", "user", "tenant", "resource", "http"] {
+            if let Some(section) = obj.get_mut(key) {
+                sanitize_json_value(
+                    section,
+                    security.max_field_bytes,
+                    security.max_attrs_depth,
+                    1,
+                );
+            }
+        }
+        for key in ["checkpoints", "processes", "groups", "timers"] {
+            if let Some(section) = obj.get_mut(key) {
+                sanitize_json_value(
+                    section,
+                    security.max_field_bytes,
+                    security.max_attrs_depth,
+                    1,
+                );
+            }
+        }
+    }
 }
