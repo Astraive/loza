@@ -16,7 +16,7 @@ func BenchmarkSampler(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.sample"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }

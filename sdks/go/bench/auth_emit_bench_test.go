@@ -20,7 +20,7 @@ func BenchmarkEmitWithAuth(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.auth.emit"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -38,12 +38,12 @@ func BenchmarkEmitWithAuthAndAttrs(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.auth.attrs"})
-		loza.Set(ctx, loza.String("http.method", "POST"))
-		loza.Set(ctx, loza.String("http.path", "/api/payments"))
-		loza.Set(ctx, loza.Int("http.status", 200))
-		loza.Set(ctx, loza.Float64("payment.amount", 99.99))
-		loza.Set(ctx, loza.Bool("payment.success", true))
-		loza.Finish(ctx, "success")
+		_ = loza.Set(ctx, loza.String("http.method", "POST"))
+		_ = loza.Set(ctx, loza.String("http.path", "/api/payments"))
+		_ = loza.Set(ctx, loza.Int("http.status", 200))
+		_ = loza.Set(ctx, loza.Float64("payment.amount", 99.99))
+		_ = loza.Set(ctx, loza.Bool("payment.success", true))
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -59,7 +59,7 @@ func BenchmarkEmitNoAuthBaseline(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.baseline"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -78,7 +78,7 @@ func BenchmarkEmitWithSamplerAuth(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.sampler.auth"})
-		loza.Finish(ctx, "success")
+		_ = loza.Finish(ctx, "success")
 		_ = loza.Emit(ctx)
 	}
 }
@@ -97,8 +97,8 @@ func BenchmarkEmitBatch10(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for j := 0; j < 10; j++ {
 			ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.batch"})
-			loza.Set(ctx, loza.Int("batch.index", j))
-			loza.Finish(ctx, "success")
+			_ = loza.Set(ctx, loza.Int("batch.index", j))
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		}
 	}
@@ -118,8 +118,8 @@ func BenchmarkEmitBatch100(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		for j := 0; j < 100; j++ {
 			ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.batch100"})
-			loza.Set(ctx, loza.Int("batch.index", j))
-			loza.Finish(ctx, "success")
+			_ = loza.Set(ctx, loza.Int("batch.index", j))
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		}
 	}
