@@ -10,6 +10,8 @@ import (
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/sinks/internal/atrest"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -28,8 +30,14 @@ type Config struct {
 	EncryptKey string
 }
 
+type pgxPool interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+	Close()
+}
+
 type sink struct {
-	pool        *pgxpool.Pool
+	pool        pgxPool
 	rawColumn   string
 	schema      map[string]string
 	columns     []string
@@ -40,6 +48,8 @@ type sink struct {
 	encryptRaw  bool
 	cipher      *atrest.Cipher
 }
+
+var _ collectorevent.BatchSink = (*sink)(nil)
 
 var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
@@ -138,18 +148,17 @@ func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
 
 func (s *sink) Name() string { return "postgres" }
 
-func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
+func (s *sink) prepareInsert(encoded []byte) (string, []any, error) {
 	if len(s.columns) == 0 {
 		value := string(encoded)
 		if s.encryptRaw {
 			enc, err := s.cipher.EncryptString(encoded)
 			if err != nil {
-				return err
+				return "", nil, err
 			}
 			value = enc
 		}
-		_, err := s.pool.Exec(ctx, s.rawQuery, value)
-		return err
+		return s.rawQuery, []any{value}, nil
 	}
 
 	var (
@@ -162,21 +171,52 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		values, err = projection.ProjectValues(encoded, s.schema, s.columns)
 	}
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if s.storeRaw {
 		if s.encryptRaw {
 			enc, err := s.cipher.EncryptString(encoded)
 			if err != nil {
-				return err
+				return "", nil, err
 			}
 			values = append(values, enc)
 		} else {
 			values = append(values, string(encoded))
 		}
 	}
-	_, err = s.pool.Exec(ctx, s.schemaQuery, values...)
+	return s.schemaQuery, values, nil
+}
+
+func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
+	query, args, err := s.prepareInsert(encoded)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, query, args...)
 	return err
+}
+
+// WriteBatch sends all events in a single pgx.Batch round-trip.
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	batch := &pgx.Batch{}
+	for _, encoded := range events {
+		query, args, err := s.prepareInsert(encoded)
+		if err != nil {
+			return err
+		}
+		batch.Queue(query, args...)
+	}
+	br := s.pool.SendBatch(ctx, batch)
+	for range events {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return err
+		}
+	}
+	return br.Close()
 }
 
 func (s *sink) Flush(_ context.Context) error { return nil }

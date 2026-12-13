@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -15,100 +14,7 @@ import (
 	serverruntime "github.com/astraive/loza/collector/internal/server"
 	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
-	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
-	"github.com/gorilla/websocket"
 )
-
-// The tail WebSocket feature is not yet wired into the router.
-// Keeping the implementation for future use.
-
-// tailWebSocketUpgrader builds the tail WebSocket upgrader from the configured
-// HTTP settings so that allowed_origins and the development flag are honored.
-func tailWebSocketUpgrader(cfg serverruntime.HTTPConfig) websocket.Upgrader {
-	return serverruntime.NewWebSocketUpgrader(cfg.AllowedOrigins, cfg.DevAllowLocalhostOrigins)
-}
-
-//nolint:unused
-func (s *collectorState) handleTailWebSocket(w http.ResponseWriter, r *http.Request) {
-	if !s.isAuthorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
-		return
-	}
-	filters, err := serverruntime.ParseTailFilters(r)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
-		return
-	}
-
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-
-	upgrader := tailWebSocketUpgrader(s.cfg.serverConfig.HTTP)
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		return
-	}
-	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Time{})
-	_ = conn.SetWriteDeadline(time.Time{})
-	conn.SetReadLimit(1 * 1024 * 1024) // 1MB max frame
-
-	// The connection is hijacked, so r.Context() is not reliably cancelled when
-	// the client disconnects. Read from the connection to observe close frames
-	// and read errors, and signal the main loop to release its subscriber.
-	clientClosed := make(chan struct{})
-	go func() {
-		defer close(clientClosed)
-		for {
-			if _, _, err := conn.NextReader(); err != nil {
-				return
-			}
-		}
-	}()
-
-	if err := s.streamHistoricalTail(r.Context(), filters, func(raw []byte) error {
-		return s.writeTailWebSocketEvent(conn, raw)
-	}); err != nil {
-		_ = conn.WriteJSON(transportcontracts.WebSocketResponse{Type: "error", Error: err.Error()})
-		return
-	}
-
-	ch := make(chan []byte, 128)
-	s.addTailSubscriber(ch)
-	defer s.removeTailSubscriber(ch)
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-clientClosed:
-			return
-		case raw, ok := <-ch:
-			if !ok {
-				return
-			}
-			if !s.TailMatches(r.Context(), raw, filters) {
-				continue
-			}
-			if err := s.writeTailWebSocketEvent(conn, raw); err != nil {
-				return
-			}
-		}
-	}
-}
-
-//nolint:unused
-func (s *collectorState) streamHistoricalTail(ctx context.Context, filters serverruntime.TailFilters, write func([]byte) error) error {
-	rows, err := s.queryTailHistory(ctx, filters)
-	if err != nil {
-		return err
-	}
-	for _, raw := range rows {
-		if err := write(raw); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 func (s *collectorState) queryTailHistory(ctx context.Context, filters serverruntime.TailFilters) ([][]byte, error) {
 	filters = tailFiltersWithAuthorizedScope(ctx, filters)
@@ -349,16 +255,4 @@ func (s *collectorState) AddTailSubscriber(ch chan []byte) {
 
 func (s *collectorState) RemoveTailSubscriber(ch chan []byte) {
 	s.removeTailSubscriber(ch)
-}
-
-//nolint:unused
-func (s *collectorState) writeTailWebSocketEvent(conn *websocket.Conn, raw []byte) error {
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return conn.WriteMessage(websocket.TextMessage, raw)
-	}
-	return conn.WriteJSON(transportcontracts.WebSocketResponse{
-		Type: "event",
-		Data: payload,
-	})
 }

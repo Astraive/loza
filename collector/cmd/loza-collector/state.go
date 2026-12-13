@@ -207,6 +207,39 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 	return s.processor.Process(ctx, raw), true, nil
 }
 
+// processBatchWithProcessor processes a batch of events under a shared
+// processorMu read lock on the steady-state path, initializing the processor if
+// needed and stopping cleanly if teardown has closed it.
+func (s *collectorState) processBatchWithProcessor(ctx context.Context, raws [][]byte) ([]processing.Result, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
+	for {
+		results, ok, err := s.tryProcessBatchWithProcessor(ctx, raws)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return results, nil
+		}
+		if err := s.ensureProcessor(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (s *collectorState) tryProcessBatchWithProcessor(ctx context.Context, raws [][]byte) ([]processing.Result, bool, error) {
+	s.processorMu.RLock()
+	defer s.processorMu.RUnlock()
+	if s.processorClosed {
+		return nil, false, errProcessorClosed
+	}
+	if s.processor == nil {
+		return nil, false, nil
+	}
+	return s.processor.ProcessBatch(ctx, raws), true, nil
+}
+
 func schemaModeForProcessor(s *collectorState) string {
 	if !s.schemaValidationEnabled() {
 		return "off"
