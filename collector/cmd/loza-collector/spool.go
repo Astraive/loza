@@ -28,10 +28,6 @@ type spoolDelivery struct {
 	skip        bool
 }
 
-func (d spoolDelivery) storedBytes() int64 {
-	return d.endOffset - d.startOffset
-}
-
 func (s *collectorState) initReliability() error {
 	if s.config().reliabilityMode != "spool" && s.config().reliabilityMode != "hybrid" {
 		return nil
