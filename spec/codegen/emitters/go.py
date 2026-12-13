@@ -30,6 +30,10 @@ const (
 \tMaxEventBytes        = {contract["limits"]["max_event_size_bytes"]}
 \tMaxBatchEvents       = {contract["limits"]["max_batch_events"]}
 \tMaxBatchBytes        = {contract["limits"]["max_batch_size_bytes"]}
+\tMaxAttrsDepth        = {contract["limits"]["max_attrs_depth"]}
+\tMaxAttrKeyLength     = {contract["limits"]["max_attr_key_length"]}
+\tMaxAttrValueLength   = {contract["limits"]["max_attr_value_length"]}
+\tMaxErrorStackLength  = {contract["limits"]["max_error_stack_length"]}
 
 \tDefaultContentType     = "{contract["transport"]["default_content_type"]}"
 \tDefaultEncoding        = "{contract["transport"]["default_encoding"]}"

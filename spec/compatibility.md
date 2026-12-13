@@ -4,17 +4,18 @@ This document provides an overview of schema compatibility policies across all v
 
 ## Current Version
 
-- **Active Schema Version**: v0.0.2
+- **Active Schema Version**: `v1`
 - **Status**: Stable
 - **Location**: `v1/`
+- **Current Release Line**: `loza` `0.4.1`, `lql` `0.5.1`, `lozana` `0.3.1` (see `compatibility-matrix.json`)
 
 ## Versioning Policy
 
 LOZA schemas follow [Semantic Versioning](https://semver.org/):
 
-- **MAJOR** version (v1 → v2): Breaking changes
-- **MINOR** version (v0.0.1): Backward-compatible additions
-- **PATCH** version (v0.0.1 → v0.0.1): Documentation updates
+- **MAJOR** version (`v1` → `v2`): Breaking changes
+- **MINOR** version (`v1.0` → `v1.1`): Backward-compatible additions
+- **PATCH** version (`v1.0.0` → `v1.0.1`): Documentation updates
 
 ## Version-Specific Compatibility
 
@@ -153,17 +154,19 @@ Example:
   "old_field": {
     "type": "string",
     "x-loza-deprecated": "use new_field instead",
-    "x-loza-deprecated-since": "v0.0.1",
-    "x-loza-removed-in": "v0.0.1"
+    "x-loza-deprecated-since": "v1.1.0",
+    "x-loza-removed-in": "v2.0.0"
   }
 }
 ```
 
 ## Support Status
 
-| Version | Status | Released | Support Ends | Notes |
-|---------|--------|----------|--------------|-------|
-| v0.0.2  | Active | 2026-05-21 | N/A | Current stable |
+<!-- BEGIN:COMPATIBILITY_SUPPORT_STATUS -->
+| Schema | Loza | LQL | Lozana | Status | Support Ends | Notes |
+|--------|------|-----|--------|--------|--------------|-------|
+| `v1` | `0.4.1` | `0.5.1` | `0.3.1` | Active | N/A | Current stable cross-repository release line |
+<!-- END:COMPATIBILITY_SUPPORT_STATUS -->
 
 ## Resources
 

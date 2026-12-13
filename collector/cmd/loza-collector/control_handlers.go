@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	"github.com/astraive/loza/collector/internal/ingest"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
 )
@@ -179,10 +181,11 @@ func sinkStatus(name string, healthy bool, lastErr string) map[string]any {
 }
 
 type queryRequest struct {
-	Engine string `json:"engine"`
-	Query  string `json:"query"`
-	SQL    string `json:"sql"`
-	Limit  int    `json:"limit"`
+	Engine  string `json:"engine"`
+	Query   string `json:"query"`
+	SQL     string `json:"sql"`
+	EventID string `json:"event_id"`
+	Limit   int    `json:"limit"`
 }
 
 func (s *collectorState) handleQuery(w http.ResponseWriter, r *http.Request) {
@@ -259,8 +262,19 @@ func (s *collectorState) handleScopedQuery(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	query := fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
-	rows, err := db.QueryContext(ctx, query, scope.Name, scope.Environment, req.Limit)
+	eventID := strings.TrimSpace(req.EventID)
+	var (
+		query string
+		args  []any
+	)
+	if eventID != "" {
+		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? AND event_id = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
+		args = []any{scope.Name, scope.Environment, eventID, req.Limit}
+	} else {
+		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
+		args = []any{scope.Name, scope.Environment, req.Limit}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Error().Err(err).Msg("scoped query failed")
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed"})
@@ -329,12 +343,33 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty_events", "message": "events array required"})
 		return
 	}
-	accepted, err := s.handleIngestBatch(r.Context(), req.Events)
+	res, err := s.handleIngestBatch(r.Context(), req.Events)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
+		statusCode := http.StatusServiceUnavailable
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"error":    "replay_failed",
+			"message":  err.Error(),
+			"accepted": res.Accepted,
+			"rejected": res.Rejected,
+			"invalid":  res.Invalid,
+			"replayed": len(req.Events),
+		})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": accepted, "replayed": len(req.Events)})
+	writeJSON(w, ingestStatus(res), map[string]any{
+		"accepted": res.Accepted,
+		"rejected": res.Rejected,
+		"invalid":  res.Invalid,
+		"replayed": len(req.Events),
+	})
 }
 
 func (s *collectorState) handleDLQList(w http.ResponseWriter, r *http.Request) {
@@ -396,12 +431,33 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 			if !ok {
 				raw, _ = event["raw"].(string)
 			}
-			accepted, err := s.handleIngestBatch(r.Context(), [][]byte{[]byte(raw)})
+			res, err := s.handleIngestBatch(r.Context(), [][]byte{[]byte(raw)})
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
+				var gerr *governanceError
+				if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+					return
+				}
+				statusCode := http.StatusServiceUnavailable
+				if ingest.IsThrottledError(err) {
+					statusCode = http.StatusTooManyRequests
+				}
+				writeJSON(w, statusCode, map[string]any{
+					"error":    "replay_failed",
+					"message":  err.Error(),
+					"accepted": res.Accepted,
+					"rejected": res.Rejected,
+					"invalid":  res.Invalid,
+					"replayed": 1,
+				})
 				return
 			}
-			writeJSON(w, http.StatusAccepted, map[string]any{"accepted": accepted, "replayed": 1})
+			writeJSON(w, ingestStatus(res), map[string]any{
+				"accepted": res.Accepted,
+				"rejected": res.Rejected,
+				"invalid":  res.Invalid,
+				"replayed": 1,
+			})
 			return
 		}
 	}
@@ -431,12 +487,33 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 			rawEvents = append(rawEvents, []byte(raw))
 		}
 	}
-	accepted, err := s.handleIngestBatch(r.Context(), rawEvents)
+	res, err := s.handleIngestBatch(r.Context(), rawEvents)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
+		statusCode := http.StatusServiceUnavailable
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"error":    "replay_failed",
+			"message":  err.Error(),
+			"accepted": res.Accepted,
+			"rejected": res.Rejected,
+			"invalid":  res.Invalid,
+			"replayed": len(rawEvents),
+		})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": accepted, "replayed": len(rawEvents)})
+	writeJSON(w, ingestStatus(res), map[string]any{
+		"accepted": res.Accepted,
+		"rejected": res.Rejected,
+		"invalid":  res.Invalid,
+		"replayed": len(rawEvents),
+	})
 }
 
 func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request) {

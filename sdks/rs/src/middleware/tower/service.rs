@@ -15,7 +15,7 @@ fn finish_request(
 }
 
 #[cfg(feature = "tower")]
-use crate::{Append, Int, String as AttrString};
+use crate::{EventHandle, Int, String as AttrString};
 #[cfg(feature = "tower")]
 use futures_util::future::BoxFuture;
 #[cfg(feature = "tower")]
@@ -197,7 +197,7 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request<B>) -> Self::Future {
+    fn call(&mut self, mut req: Request<B>) -> Self::Future {
         let method = req.method().to_string();
         let path = req.uri().path().to_string();
         let user_agent = req
@@ -210,29 +210,42 @@ where
 
         let config = self.config.clone();
         let logger = self.logger.clone();
+
+        let mut params = Params::new("http.request").with_kind("http");
+        params.method = Some(method);
+        params.path = Some(path.clone());
+        params.route = Some(config.route.clone().unwrap_or(path));
+        if !config.service.is_empty() {
+            params.service = Some(config.service.clone());
+        }
+        let mut ctx = logger.start_event(params);
+        logger.append(&mut ctx, AttrString("http.user_agent", user_agent));
+
+        let handle = EventHandle::new(ctx);
+        req.extensions_mut().insert(handle.clone());
+
         let fut = if config.recover_panics {
-            match std::panic::catch_unwind(AssertUnwindSafe(|| self.inner.call(req))) {
+            match std::panic::catch_unwind(AssertUnwindSafe(|| {
+                crate::with_current_event(handle.clone(), || self.inner.call(req))
+            })) {
                 Ok(fut) => Ok(fut),
                 Err(_) => Err(()),
             }
         } else {
-            Ok(self.inner.call(req))
+            Ok(crate::with_current_event(handle.clone(), || {
+                self.inner.call(req)
+            }))
         };
 
         Box::pin(async move {
             let result = match fut {
                 Err(()) => {
-                    emit_http_event(
+                    finalize_and_emit_event(
                         &logger,
-                        &config,
-                        HttpEvent {
-                            method: &method,
-                            path: &path,
-                            user_agent: &user_agent,
-                            status_code: 500,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            outcome: "error",
-                        },
+                        &handle,
+                        500,
+                        started.elapsed().as_millis() as u64,
+                        "error",
                     );
                     return Ok(Response::builder()
                         .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -242,21 +255,27 @@ where
                 Ok(fut) => fut,
             };
 
+            let scoped = async {
+                #[cfg(feature = "tokio")]
+                {
+                    crate::scope_event(handle.clone(), result).await
+                }
+                #[cfg(not(feature = "tokio"))]
+                {
+                    result.await
+                }
+            };
+
             let result = if config.recover_panics {
-                match AssertUnwindSafe(result).catch_unwind().await {
+                match AssertUnwindSafe(scoped).catch_unwind().await {
                     Ok(result) => result,
                     Err(_) => {
-                        emit_http_event(
+                        finalize_and_emit_event(
                             &logger,
-                            &config,
-                            HttpEvent {
-                                method: &method,
-                                path: &path,
-                                user_agent: &user_agent,
-                                status_code: 500,
-                                duration_ms: started.elapsed().as_millis() as u64,
-                                outcome: "error",
-                            },
+                            &handle,
+                            500,
+                            started.elapsed().as_millis() as u64,
+                            "error",
                         );
                         return Ok(Response::builder()
                             .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -265,38 +284,28 @@ where
                     }
                 }
             } else {
-                result.await
+                scoped.await
             };
 
             match result {
                 Ok(res) => {
                     let status = res.status().as_u16();
-                    emit_http_event(
+                    finalize_and_emit_event(
                         &logger,
-                        &config,
-                        HttpEvent {
-                            method: &method,
-                            path: &path,
-                            user_agent: &user_agent,
-                            status_code: status,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            outcome: if status >= 500 { "error" } else { "success" },
-                        },
+                        &handle,
+                        status,
+                        started.elapsed().as_millis() as u64,
+                        if status >= 500 { "error" } else { "success" },
                     );
                     Ok(res)
                 }
                 Err(err) => {
-                    emit_http_event(
+                    finalize_and_emit_event(
                         &logger,
-                        &config,
-                        HttpEvent {
-                            method: &method,
-                            path: &path,
-                            user_agent: &user_agent,
-                            status_code: 500,
-                            duration_ms: started.elapsed().as_millis() as u64,
-                            outcome: "error",
-                        },
+                        &handle,
+                        500,
+                        started.elapsed().as_millis() as u64,
+                        "error",
                     );
                     Err(err)
                 }
@@ -306,40 +315,17 @@ where
 }
 
 #[cfg(feature = "tower")]
-struct HttpEvent<'a> {
-    method: &'a str,
-    path: &'a str,
-    user_agent: &'a str,
+fn finalize_and_emit_event(
+    logger: &Logger,
+    handle: &EventHandle,
     status_code: u16,
     duration_ms: u64,
-    outcome: &'a str,
-}
-
-#[cfg(feature = "tower")]
-fn emit_http_event(logger: &Logger, config: &MiddlewareConfig, event: HttpEvent<'_>) {
-    let HttpEvent {
-        method,
-        path,
-        user_agent,
-        status_code,
-        duration_ms,
-        outcome,
-    } = event;
-    let mut params = Params::new("http.request").with_kind("http");
-    params.method = Some(method.to_string());
-    params.path = Some(path.to_string());
-    params.route = Some(config.route.clone().unwrap_or_else(|| path.to_string()));
-    if !config.service.is_empty() {
-        params.service = Some(config.service.clone());
-    }
-    params.status_code = Some(status_code);
-
-    let mut ctx = logger.start_event(params);
-    Append(
-        &mut ctx,
-        AttrString("http.user_agent", user_agent.to_string()),
-    );
-    Append(&mut ctx, Int("duration_ms", duration_ms as i64));
-    let _ = logger.finish(&mut ctx, outcome);
-    let _ = logger.emit(&ctx);
+    outcome: &str,
+) {
+    handle.with_mut(|ctx| {
+        crate::middleware::record_status_code(ctx, status_code);
+        logger.append(ctx, Int("duration_ms", duration_ms as i64));
+        let _ = logger.finish(ctx, outcome);
+        let _ = logger.emit(ctx);
+    });
 }

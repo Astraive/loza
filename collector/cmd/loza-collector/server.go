@@ -275,10 +275,13 @@ func runCollector(cfg collectorConfig) error {
 	state.spoolHealthy.Store(true)
 	state.diskHealthy.Store(true)
 
-	if err := state.initReliability(); err != nil {
+	if err := state.ensureProcessor(); err != nil {
 		return err
 	}
 	defer state.closeReliability()
+	if err := state.initReliability(); err != nil {
+		return err
+	}
 	if state.cortexBridge, err = newCortexBridgeClient(cfg, &state.metrics); err != nil {
 		return fmt.Errorf("failed to initialize cortex bridge: %w", err)
 	}
@@ -289,52 +292,6 @@ func runCollector(cfg collectorConfig) error {
 	}()
 
 	state.initRetention()
-
-	state.processor, err = processing.New(processing.Config{
-		DeliveryPolicy:          cfg.deliveryPolicy,
-		RetryEnabled:            cfg.retryEnabled,
-		RetryMaxAttempts:        cfg.retryMaxAttempts,
-		RetryInitialBackoff:     cfg.retryInitialBackoff,
-		RetryMaxBackoff:         cfg.retryMaxBackoff,
-		RetryJitter:             cfg.retryJitter,
-		FallbackEnabled:         cfg.fallbackEnabled,
-		FallbackOnPrimaryFail:   cfg.fallbackOnPrimaryFail,
-		FallbackOnSecondaryFail: cfg.fallbackOnSecondaryFail,
-		FallbackOnPolicyFail:    cfg.fallbackOnPolicyFail,
-		DLQEnabled:              cfg.dlqEnabled,
-		DLQPath:                 cfg.dlqPath,
-		DLQOnPrimaryFail:        cfg.dlqOnPrimaryFail,
-		DLQOnSecondaryFail:      cfg.dlqOnSecondaryFail,
-		DLQOnFallbackFail:       state.config().dlqOnFallbackFail,
-		DLQOnPolicyFail:         state.config().dlqOnPolicyFail,
-		DedupeEnabled:           state.dedupeEnabled(),
-		DedupeKey:               cfg.dedupeKey,
-		DedupeWindow:            cfg.dedupeWindow,
-		DedupeBackend:           cfg.dedupeBackend,
-		DedupeRedisAddr:         cfg.dedupeRedisAddr,
-		DedupeRedisPassword:     cfg.dedupeRedisPassword,
-		DedupeRedisDB:           cfg.dedupeRedisDB,
-		DedupeRedisPrefix:       cfg.dedupeRedisPrefix,
-		OnDiskFull: func() {
-			state.diskHealthy.Store(false)
-		},
-		OnDLQWriteFail: func(n int64) {
-			state.metrics.sinkWriteErrors.Add(n)
-		},
-		OnSchemaWarn: func(err error) {
-			logJSON("warn", "schema_validation_warning", map[string]any{"error": err.Error()})
-		},
-		Schema: processing.SchemaConfig{
-			Mode:           schemaModeForProcessor(state),
-			SchemaVersion:  state.config().schemaSchemaVersion,
-			EventVersion:   state.config().schemaEventVersion,
-			QuarantinePath: state.config().schemaQuarantinePath,
-			Registry:       state.convertSchemaRegistry(),
-		},
-	}, sink, secondarySinks, fallbackSink, state.rng)
-	if err != nil {
-		return err
-	}
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)
@@ -363,6 +320,8 @@ func runCollector(cfg collectorConfig) error {
 			grpcSrv.WithAuth(state.keyStore, state.keyCache, state.serverSecret)
 			grpcSrv.WithAllowLocalDevKeys(cfg.authAllowLocalDevKeys)
 			grpcSrv.WithTrustedProxies(trustedCIDRs)
+			grpcSrv.WithDefaultCollector(cfg.authDefaultCollector)
+			grpcSrv.WithCollectors(cfg.authCollectors)
 		}
 		auxServers = append(auxServers, grpcSrv)
 	}
@@ -531,6 +490,9 @@ type collectorStartupAuthPolicy struct {
 	apiKey            string
 	trustedProxies    []string
 	identityMode      string
+	jwtIssuer         string
+	jwtAudience       []string
+	jwtSubject        string
 	mtlsAllowedCNs    []string
 	mtlsAllowedDNS    []string
 	mtlsAllowedEmails []string
@@ -552,6 +514,9 @@ func startupAuthPolicy(cfg collectorConfig) collectorStartupAuthPolicy {
 		apiKey:            cfg.apiKey,
 		trustedProxies:    cfg.trustedProxies,
 		identityMode:      cfg.identityMode,
+		jwtIssuer:         cfg.jwtIssuer,
+		jwtAudience:       cfg.jwtAudience,
+		jwtSubject:        cfg.jwtSubject,
 		mtlsAllowedCNs:    cfg.mtlsAllowedCNs,
 		mtlsAllowedDNS:    cfg.mtlsAllowedDNS,
 		mtlsAllowedEmails: cfg.mtlsAllowedEmails,
@@ -577,6 +542,7 @@ func reloadCollectorState(state *collectorState) error {
 	next.duckDBTable = current.duckDBTable
 	next.duckDBRawColumn = current.duckDBRawColumn
 	next.duckDBStoreRaw = current.duckDBStoreRaw
+	next.errorTriageFile = current.errorTriageFile
 	next.reliabilityMode = current.reliabilityMode
 	next.spoolDir = current.spoolDir
 	next.spoolFile = current.spoolFile
@@ -947,10 +913,6 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 	}
 
 	return nil
-}
-
-func autoMigrateBlueprintColumns(db *sql.DB, cfg collectorConfig) error {
-	return autoMigrateBlueprintColumnsContext(context.Background(), db, cfg)
 }
 
 func autoMigrateBlueprintColumnsContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {

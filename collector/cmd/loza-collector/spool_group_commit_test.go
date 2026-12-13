@@ -132,12 +132,12 @@ func TestSpoolGroupCommitCoalescesBatchAndConcurrentFsync(t *testing.T) {
 			events[i] = []byte(fmt.Sprintf(`{"event_id":"batch-%d","event":"test"}`, i))
 		}
 
-		accepted, err := state.handleIngestBatch(context.Background(), events)
+		resp, err := state.handleIngestBatch(context.Background(), events)
 		if err != nil {
 			t.Fatalf("handleIngestBatch: %v", err)
 		}
-		if accepted != eventCount {
-			t.Fatalf("accepted = %d, want %d", accepted, eventCount)
+		if resp.Accepted != eventCount {
+			t.Fatalf("accepted = %d, want %d", resp.Accepted, eventCount)
 		}
 		if got := state.spoolFileSyncs.Load(); got != 1 {
 			t.Fatalf("spoolFileSyncs = %d, want 1 for %d-event handleIngestBatch", got, eventCount)
@@ -181,13 +181,13 @@ func TestSpoolGroupCommitCoalescesBatchAndConcurrentFsync(t *testing.T) {
 					events[i] = []byte(fmt.Sprintf(`{"event_id":"conc-%d-%d","event":"ok"}`, workerID, i))
 				}
 				<-start
-				accepted, err := state.handleIngestBatch(context.Background(), events)
+				resp, err := state.handleIngestBatch(context.Background(), events)
 				if err != nil {
 					errCh <- err
 					return
 				}
-				if accepted != eventsPerWorker {
-					errCh <- fmt.Errorf("worker %d accepted %d, want %d", workerID, accepted, eventsPerWorker)
+				if resp.Accepted != eventsPerWorker {
+					errCh <- fmt.Errorf("worker %d accepted %d, want %d", workerID, resp.Accepted, eventsPerWorker)
 				}
 			}(w)
 		}
@@ -523,9 +523,9 @@ func TestSpoolEncryptedGroupCommitAndCrashReplay(t *testing.T) {
 		[]byte(`{"event_id":"enc-2","event":"secret-2"}`),
 		[]byte(`{"event_id":"enc-3","event":"secret-3"}`),
 	}
-	accepted, err := state1.handleIngestBatch(context.Background(), events)
-	if err != nil || accepted != 3 {
-		t.Fatalf("handleIngestBatch = (%d, %v), want (3, nil)", accepted, err)
+	resp, err := state1.handleIngestBatch(context.Background(), events)
+	if err != nil || resp.Accepted != 3 {
+		t.Fatalf("handleIngestBatch = (%d, %v), want (3, nil)", resp.Accepted, err)
 	}
 	if got := state1.spoolFileSyncs.Load(); got != 1 {
 		t.Fatalf("expected 1 fsync for 3-event encrypted batch, got %d", got)

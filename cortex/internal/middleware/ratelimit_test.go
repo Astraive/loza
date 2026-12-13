@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/cortex/internal/config"
 )
 
 func mustCIDR(t *testing.T, s string) *net.IPNet {
@@ -173,5 +175,213 @@ func TestRateLimiterStopIsIdempotent(t *testing.T) {
 	case <-rl.done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("cleanup goroutine did not exit after Stop")
+	}
+}
+
+func TestClientIdentityUsesAuthenticatedKeyNameOnly(t *testing.T) {
+	rl := NewRateLimiter(60, 60)
+	defer rl.Stop()
+
+	t.Run("authenticated context returns canonical KeyName", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+		req.RemoteAddr = "198.51.100.10:1234"
+		req.Header.Set("X-API-Key", "raw-secret-value")
+		req.Header.Set("Authorization", "Bearer raw-secret-value")
+		req = req.WithContext(WithAuthResult(req.Context(), &AuthResult{
+			Authorized: true,
+			KeyName:    "reader-key",
+			Role:       "reader",
+		}))
+
+		key, ip := rl.ClientIdentity(req)
+		if key != "reader-key" {
+			t.Fatalf("ClientIdentity() key = %q, want %q", key, "reader-key")
+		}
+		if ip != "198.51.100.10" {
+			t.Fatalf("ClientIdentity() ip = %q, want %q", ip, "198.51.100.10")
+		}
+	})
+
+	t.Run("unauthenticated request ignores raw headers", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+		req.RemoteAddr = "198.51.100.10:1234"
+		req.Header.Set("X-API-Key", "forged-key")
+		req.Header.Set("Authorization", "Bearer forged-token")
+
+		key, _ := rl.ClientIdentity(req)
+		if key != "" {
+			t.Fatalf("ClientIdentity() key = %q, want empty string", key)
+		}
+	})
+
+	t.Run("unauthorized AuthResult returns empty key", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+		req.RemoteAddr = "198.51.100.10:1234"
+		req.Header.Set("X-API-Key", "forged-key")
+		req = req.WithContext(WithAuthResult(req.Context(), &AuthResult{
+			Authorized: false,
+			KeyName:    "reader-key",
+		}))
+
+		key, _ := rl.ClientIdentity(req)
+		if key != "" {
+			t.Fatalf("ClientIdentity() key = %q, want empty string", key)
+		}
+	})
+}
+
+func TestRateLimiterCanonicalizesAuthHeaderVariants(t *testing.T) {
+	auth := NewAuth(&config.AuthenticationConfig{
+		Enabled: true,
+		APIKeys: []config.APIKey{
+			{Name: "reader-key", Key: "test-reader-key-1234", Role: "reader"},
+		},
+	})
+	rl := NewRateLimiter(1, 1000)
+	defer rl.Stop()
+
+	handler := auth.Middleware(rl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	variants := []struct {
+		name       string
+		headerName string
+		headerVal  string
+		wantCode   int
+	}{
+		{name: "standard bearer first request", headerName: "Authorization", headerVal: "Bearer test-reader-key-1234", wantCode: http.StatusOK},
+		{name: "standard bearer second request", headerName: "Authorization", headerVal: "Bearer test-reader-key-1234", wantCode: http.StatusTooManyRequests},
+		{name: "lowercase bearer double space", headerName: "Authorization", headerVal: "bearer  test-reader-key-1234", wantCode: http.StatusTooManyRequests},
+		{name: "mixed bearer triple space", headerName: "Authorization", headerVal: "Bearer   test-reader-key-1234", wantCode: http.StatusTooManyRequests},
+		{name: "uppercase bearer quad space", headerName: "Authorization", headerVal: "BEARER    test-reader-key-1234", wantCode: http.StatusTooManyRequests},
+		{name: "x-api-key header", headerName: "X-API-Key", headerVal: "test-reader-key-1234", wantCode: http.StatusTooManyRequests},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+			req.RemoteAddr = "198.51.100.20:54321"
+			req.Header.Set(tc.headerName, tc.headerVal)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantCode)
+			}
+		})
+	}
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.apiKeys) != 1 {
+		t.Fatalf("expected 1 canonical API key bucket, got %d", len(rl.apiKeys))
+	}
+	if _, ok := rl.apiKeys["reader-key"]; !ok {
+		t.Fatalf("expected bucket keyed by canonical KeyName %q", "reader-key")
+	}
+	if _, hasRaw := rl.apiKeys["test-reader-key-1234"]; hasRaw {
+		t.Fatal("raw API key secret must not be stored in rl.apiKeys")
+	}
+}
+
+func TestRateLimiterUnauthenticatedIgnoresRawAuthHeaders(t *testing.T) {
+	auth := NewAuth(&config.AuthenticationConfig{Enabled: false})
+	rl := NewRateLimiter(1, 1000)
+	defer rl.Stop()
+
+	handler := auth.Middleware(rl.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	for i := range 5 {
+		req := httptest.NewRequest(http.MethodGet, "/incidents", nil)
+		req.RemoteAddr = "198.51.100.30:40000"
+		req.Header.Set("X-API-Key", fmt.Sprintf("arbitrary-key-%d", i))
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer arbitrary-token-%d", i))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d, want %d", i, rec.Code, http.StatusOK)
+		}
+	}
+
+	rl.mu.Lock()
+	apiKeyCount := len(rl.apiKeys)
+	ipCount := len(rl.ips)
+	rl.mu.Unlock()
+	if apiKeyCount != 0 {
+		t.Fatalf("expected rl.apiKeys to remain empty when auth is disabled, got %d entries", apiKeyCount)
+	}
+	if ipCount != 1 {
+		t.Fatalf("expected 1 per-IP entry, got %d", ipCount)
+	}
+}
+
+func TestRateLimiterBoundsMapSizesAndEvictsOldest(t *testing.T) {
+	rl := NewRateLimiter(1000, 1000, WithMaxEntries(3))
+	defer rl.Stop()
+
+	for i := range 10 {
+		key := fmt.Sprintf("key-%d", i)
+		ip := fmt.Sprintf("198.51.100.%d", i+1)
+		if !rl.Allow(key, ip) {
+			t.Fatalf("Allow(%q, %q) unexpectedly rejected", key, ip)
+		}
+		rl.mu.Lock()
+		apiKeyLen := len(rl.apiKeys)
+		ipLen := len(rl.ips)
+		rl.mu.Unlock()
+		if apiKeyLen > 3 {
+			t.Fatalf("len(rl.apiKeys) = %d, exceeds cap 3", apiKeyLen)
+		}
+		if ipLen > 3 {
+			t.Fatalf("len(rl.ips) = %d, exceeds cap 3", ipLen)
+		}
+	}
+
+	// Verify LRU eviction order: populate a, b, c; touch a; insert d -> b is evicted.
+	lruRL := NewRateLimiter(1000, 1000, WithMaxEntries(3))
+	defer lruRL.Stop()
+	lruRL.Allow("key-a", "10.0.0.1")
+	lruRL.Allow("key-b", "10.0.0.2")
+	lruRL.Allow("key-c", "10.0.0.3")
+	lruRL.Allow("key-a", "10.0.0.1") // refresh key-a and 10.0.0.1
+	lruRL.Allow("key-d", "10.0.0.4")
+
+	lruRL.mu.Lock()
+	_, hasA := lruRL.apiKeys["key-a"]
+	_, hasB := lruRL.apiKeys["key-b"]
+	_, hasC := lruRL.apiKeys["key-c"]
+	_, hasD := lruRL.apiKeys["key-d"]
+	_, hasIP1 := lruRL.ips["10.0.0.1"]
+	_, hasIP2 := lruRL.ips["10.0.0.2"]
+	lruRL.mu.Unlock()
+	if !hasA || hasB || !hasC || !hasD {
+		t.Fatalf("unexpected apiKeys LRU state: a=%t b=%t c=%t d=%t (want a,c,d)", hasA, hasB, hasC, hasD)
+	}
+	if !hasIP1 || hasIP2 {
+		t.Fatalf("unexpected ips LRU state: 10.0.0.1=%t 10.0.0.2=%t", hasIP1, hasIP2)
+	}
+
+	// Verify expired entries are evicted on insert even when below capacity.
+	lruRL.mu.Lock()
+	lruRL.apiKeys["key-c"].lastSeen = time.Now().Add(-20 * time.Minute)
+	lruRL.mu.Unlock()
+	lruRL.Allow("key-e", "10.0.0.5")
+
+	lruRL.mu.Lock()
+	_, hasC = lruRL.apiKeys["key-c"]
+	_, hasE := lruRL.apiKeys["key-e"]
+	apiLen := len(lruRL.apiKeys)
+	lruRL.mu.Unlock()
+	if hasC || !hasE || apiLen > 3 {
+		t.Fatalf("expected expired key-c evicted and key-e inserted within cap: hasC=%t hasE=%t len=%d", hasC, hasE, apiLen)
+	}
+
+	// Non-positive WithMaxEntries values fall back to defaultMaxEntries.
+	defRL := NewRateLimiter(60, 60, WithMaxEntries(0), WithMaxEntries(-5))
+	defer defRL.Stop()
+	if defRL.maxEntries != defaultMaxEntries {
+		t.Fatalf("maxEntries = %d, want default %d", defRL.maxEntries, defaultMaxEntries)
 	}
 }

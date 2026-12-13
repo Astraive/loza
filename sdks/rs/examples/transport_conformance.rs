@@ -1,4 +1,5 @@
 use loza::sinks::httpbatch::HttpBatchSink;
+use loza::BackpressurePolicy;
 use serde_json::{json, Map, Value};
 use std::env;
 use std::thread;
@@ -125,13 +126,13 @@ fn main() {
         }),
     );
 
-    // 8. Malformed 202 response fails
+    // 8. Malformed 202 response fails without retrying
     results.insert(
         "malformed_202_failure".to_string(),
         run_scenario(|| {
             let sink = HttpBatchSink::new(format!("{base_url}/v1/events/malformed-202"))
                 .with_batch_size(1)
-                .with_max_retries(1);
+                .with_max_retries(2);
             sink.write(&sample_event("malformed.202"))
         }),
     );
@@ -147,6 +148,96 @@ fn main() {
                 sink.write(&sample_event(name))?;
             }
             thread::sleep(Duration::from_millis(200));
+            sink.close()
+        }),
+    );
+
+    // 10. Canonical defaults
+    let default_sink = HttpBatchSink::new(format!("{base_url}/v1/events/default"));
+    results.insert(
+        "canonical_defaults".to_string(),
+        json!({
+            "ok": true,
+            "duration_ms": 0,
+            "batch_size": default_sink.batch_size(),
+            "flush_interval_ms": default_sink.flush_interval_ms(),
+            "timeout_ms": default_sink.timeout_ms(),
+            "base_delay_ms": default_sink.base_delay_ms(),
+            "max_delay_ms": default_sink.max_delay_ms(),
+            "max_retries": default_sink.max_retries(),
+        }),
+    );
+    let _ = default_sink.close();
+
+    // 11. Timeout enforcement
+    results.insert(
+        "timeout_enforcement".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/slow"))
+                .with_batch_size(1)
+                .with_max_retries(0)
+                .with_timeout_ms(100);
+            sink.write(&sample_event("slow.timeout"))
+        }),
+    );
+
+    // 12. Default base backoff timing
+    results.insert(
+        "default_base_backoff".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/retry-backoff"))
+                .with_batch_size(1)
+                .with_max_retries(1);
+            sink.write(&sample_event("backoff.default"))
+        }),
+    );
+
+    // 13. DropOldest eviction
+    results.insert(
+        "drop_oldest_eviction".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/drop-oldest"))
+                .with_batch_size(10)
+                .with_flush_interval_ms(0)
+                .with_max_queue_size(2)
+                .with_overflow_policy(BackpressurePolicy::DropOldest);
+            for name in ["d1", "d2", "d3"] {
+                sink.write(&sample_event(name))?;
+            }
+            sink.close()
+        }),
+    );
+
+    // 14. Bounded failed-batch requeuing
+    results.insert(
+        "bounded_requeue".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/fail-then-ok"))
+                .with_batch_size(10)
+                .with_flush_interval_ms(0)
+                .with_max_queue_size(2)
+                .with_overflow_policy(BackpressurePolicy::DropOldest)
+                .with_max_retries(0);
+            for name in ["r1", "r2", "r3"] {
+                sink.write(&sample_event(name))?;
+            }
+            let _ = sink.flush(); // expected initial 500 failure; requeues boundedly
+            if sink.queue_size() > 2 {
+                return Err(std::io::Error::other(format!(
+                    "requeue exceeded capacity: {}",
+                    sink.queue_size()
+                )));
+            }
+            sink.close()
+        }),
+    );
+
+    // 15. Non-empty source.service
+    results.insert(
+        "non_empty_source_service".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/empty-service"));
+            sink.write(&sample_event("empty.svc"))?;
             sink.close()
         }),
     );

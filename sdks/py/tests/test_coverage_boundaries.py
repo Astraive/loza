@@ -610,7 +610,7 @@ def test_http_batch_auth_and_response_paths(monkeypatch: pytest.MonkeyPatch) -> 
         httpbatch_module, "_open_with_redirect_guard", lambda *_args, **_kwargs: (_ for _ in ()).throw(URLError("down"))
     )
     with pytest.raises(RuntimeError, match="collector send failed"):
-        HTTPBatchSink("https://collector/events", retries=0).write(
+        HTTPBatchSink("https://collector/events", retries=0, batch_size=1).write(
             '{"timestamp":"2025-01-01T00:00:00Z","schema_version":"v1","event_version":"v1","event_id":"e","service":"s","event":"x","kind":"event"}'
         )
 
@@ -1200,7 +1200,9 @@ def test_active_logger_error_and_pipeline_lifecycle() -> None:
     failing = Logger(loza.Config.test("failed").with_sink(bad_sink))
     failed_ctx = failing.start_event(loza.Params(event="failed"))
     failing.finish(failed_ctx, "success")
-    assert failing.emit(failed_ctx) == "" and bad_sink.calls == 1
+    with pytest.raises(loza.DeliveryError):
+        failing.emit(failed_ctx)
+    assert bad_sink.calls == 1
     assert not failed_ctx.emitted and failed_ctx.event_state == "delivery_failed"
 
 

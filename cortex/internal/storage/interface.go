@@ -46,6 +46,7 @@ type Storage interface {
 	Signatures() SignatureStore
 	Remediations() RemediationStore
 	Feedback() FeedbackStore
+	Alerts() AlertStore
 }
 
 type EventStore interface {
@@ -123,8 +124,10 @@ type BatchTopologyStore interface {
 
 type GraphStore interface {
 	SaveNode(ctx context.Context, node *models.Node) error
+	EnsureNode(ctx context.Context, node *models.Node) error
 	GetNode(ctx context.Context, id string) (*models.Node, error)
 	ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error)
+	NodesExist(ctx context.Context, ids []string) (map[string]bool, error)
 
 	SaveEdge(ctx context.Context, edge *models.Edge) error
 	GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error)
@@ -175,4 +178,27 @@ type FeedbackStore interface {
 	GetByRemediation(ctx context.Context, remediationID string) ([]*models.RemediationFeedback, error)
 	GetSuccessRate(ctx context.Context, action string, signatureID string) (float64, error)
 	GetAverageTimeToResolve(ctx context.Context, action string, signatureID string) (int64, error)
+}
+
+type AlertStore interface {
+	SaveMonitor(ctx context.Context, monitor *models.AlertMonitor) error
+	GetMonitor(ctx context.Context, id string) (*models.AlertMonitor, error)
+	ListMonitors(ctx context.Context) ([]*models.AlertMonitor, error)
+	DeleteMonitor(ctx context.Context, id string) error
+
+	SaveChannel(ctx context.Context, channel *models.NotificationChannel) error
+	GetChannel(ctx context.Context, id string) (*models.NotificationChannel, error)
+	ListChannels(ctx context.Context) ([]*models.NotificationChannel, error)
+	DeleteChannel(ctx context.Context, id string) error
+
+	SaveSilence(ctx context.Context, silence *models.AlertSilence) error
+	GetActiveSilence(ctx context.Context, monitorID string, now time.Time) (*models.AlertSilence, error)
+	ListSilences(ctx context.Context, monitorID string) ([]*models.AlertSilence, error)
+	DeleteSilencesForMonitor(ctx context.Context, monitorID string) error
+
+	SaveEvaluation(ctx context.Context, eval *models.AlertEvaluation) error
+	ListEvaluations(ctx context.Context, monitorID string, onlyTransitions bool, limit, offset int) ([]*models.AlertEvaluation, error)
+
+	SaveDelivery(ctx context.Context, delivery *models.NotificationDelivery) error
+	ListDeliveries(ctx context.Context, monitorID string, limit int) ([]*models.NotificationDelivery, error)
 }
