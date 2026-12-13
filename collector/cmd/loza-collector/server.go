@@ -217,7 +217,7 @@ func runCollector(cfg collectorConfig) error {
 		fallbackSink:        fallbackSink,
 		rateLimiter:         rateLimiter,
 		rng:                 rand.New(rand.NewSource(time.Now().UnixNano())),
-		dedupeCache:         processing.NewDedupeCache(processing.DefaultMaxDedupeEntries),
+		dedupeCache:         processing.NewMemoryDedupeCache(processing.DefaultMaxDedupeEntries),
 		dedupeStore:         dedupeStore,
 		queryDB:             db,
 		queryConnection:     queryConnection,
@@ -413,6 +413,7 @@ func parseTrustedCIDRs(cidrs []string) ([]*net.IPNet, error) {
 func shutdownCollector(server *http.Server, auxServers []serverruntime.Server, state *collectorState, db *sql.DB, cfg collectorConfig, schedulersStop chan struct{}, schedWG *sync.WaitGroup) {
 	logJSON("info", "collector_shutdown_begin", nil)
 	state.ready.Store(false)
+	state.cancelIngest()
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
 	defer cancel()
