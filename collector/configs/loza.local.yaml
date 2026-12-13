@@ -78,6 +78,7 @@ reliability:
 
 lql:
   enabled: false
+  optional: true
 
 metrics:
   prometheus: true
