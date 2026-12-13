@@ -43,10 +43,7 @@ func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, 
 		return raw, err
 	}
 
-	modified := false
-	if normalizeCanonicalAliases(payload) {
-		modified = true
-	}
+	modified := normalizeCanonicalAliases(payload)
 	if s.applyIdentity(payload) {
 		modified = true
 	}

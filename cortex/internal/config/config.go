@@ -36,6 +36,7 @@ type Config struct {
 	PIIRedaction   PIIRedactionConfig   `yaml:"pii_redaction"`
 	Logging        LoggingConfig        `yaml:"logging"`
 	Collector      CollectorConfig      `yaml:"collector"`
+	Alerts         AlertsConfig         `yaml:"alerts"`
 }
 
 // MatcherConfig controls the incident matching engine. The Cortex service
@@ -294,6 +295,16 @@ type CollectorConfig struct {
 	RawColumn            string        `yaml:"raw_column"`       // retained for config compatibility; LQL result rows must include raw
 	TimestampColumn      string        `yaml:"timestamp_column"` // retained for config compatibility
 	CursorPath           string        `yaml:"cursor_path"`
+}
+
+// AlertsConfig contains server-side alert evaluation and notification settings.
+type AlertsConfig struct {
+	Enabled              bool          `yaml:"enabled"`
+	TickInterval         time.Duration `yaml:"tick_interval"`
+	QueryTimeout         time.Duration `yaml:"query_timeout"`
+	MaxConcurrency       int           `yaml:"max_concurrency"`
+	AllowPrivateWebhooks bool          `yaml:"allow_private_webhooks"`
+	MaxRetries           int           `yaml:"max_retries"`
 }
 
 // Load loads the bundled defaults, overlays a named YAML configuration file,
@@ -590,6 +601,26 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("CORTEX_COLLECTOR_CURSOR_PATH"); v != "" {
 		cfg.Collector.CursorPath = v
 	}
+
+	// Alerts overrides
+	if err := setBool("CORTEX_ALERTS_ENABLED", &cfg.Alerts.Enabled); err != nil {
+		return err
+	}
+	if err := setDuration("CORTEX_ALERTS_TICK_INTERVAL", &cfg.Alerts.TickInterval); err != nil {
+		return err
+	}
+	if err := setDuration("CORTEX_ALERTS_QUERY_TIMEOUT", &cfg.Alerts.QueryTimeout); err != nil {
+		return err
+	}
+	if err := setInt("CORTEX_ALERTS_MAX_CONCURRENCY", &cfg.Alerts.MaxConcurrency); err != nil {
+		return err
+	}
+	if err := setBool("CORTEX_ALERTS_ALLOW_PRIVATE_WEBHOOKS", &cfg.Alerts.AllowPrivateWebhooks); err != nil {
+		return err
+	}
+	if err := setInt("CORTEX_ALERTS_MAX_RETRIES", &cfg.Alerts.MaxRetries); err != nil {
+		return err
+	}
 	return apiKeysErr
 }
 
@@ -829,6 +860,16 @@ func (c *Config) Validate() error {
 		if c.Collector.TailFlushInterval < 0 || c.Collector.TailReconnectBackoff < 0 {
 			return fmt.Errorf("collector tail durations must be >= 0")
 		}
+	}
+
+	if c.Alerts.TickInterval < 0 || c.Alerts.QueryTimeout < 0 {
+		return fmt.Errorf("alerts durations must be >= 0")
+	}
+	if c.Alerts.MaxConcurrency < 0 {
+		return fmt.Errorf("alerts max_concurrency must be >= 0")
+	}
+	if c.Alerts.MaxRetries < 0 {
+		return fmt.Errorf("alerts max_retries must be >= 0")
 	}
 
 	return nil
@@ -1079,6 +1120,14 @@ func defaultConfig() *Config {
 			RawColumn:            "raw",
 			TimestampColumn:      "timestamp",
 			CursorPath:           "./cortex-collector.cursor",
+		},
+		Alerts: AlertsConfig{
+			Enabled:              true,
+			TickInterval:         5 * time.Second,
+			QueryTimeout:         10 * time.Second,
+			MaxConcurrency:       4,
+			AllowPrivateWebhooks: false,
+			MaxRetries:           3,
 		},
 	}
 }

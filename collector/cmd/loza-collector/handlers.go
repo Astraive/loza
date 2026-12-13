@@ -855,25 +855,22 @@ func (s *collectorState) removeTailSubscriber(ch chan []byte) {
 	if s.tailSubscribers == nil {
 		return
 	}
+	if _, ok := s.tailSubscribers[ch]; !ok {
+		return
+	}
 	delete(s.tailSubscribers, ch)
 	close(ch)
 }
 
 func (s *collectorState) broadcastTail(raw []byte) {
-	s.tailMu.Lock()
+	s.tailMu.RLock()
+	defer s.tailMu.RUnlock()
 	if len(s.tailSubscribers) == 0 {
-		s.tailMu.Unlock()
 		return
 	}
-	// Copy subscriber list under lock, then release before fanning out.
-	subs := make([]chan []byte, 0, len(s.tailSubscribers))
-	for ch := range s.tailSubscribers {
-		subs = append(subs, ch)
-	}
-	s.tailMu.Unlock()
 
 	cp := append([]byte(nil), raw...)
-	for _, ch := range subs {
+	for ch := range s.tailSubscribers {
 		select {
 		case ch <- cp:
 		default:
