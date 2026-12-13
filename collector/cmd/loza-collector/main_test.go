@@ -664,8 +664,8 @@ func TestHandleOTLPLogs(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/otlp/logs", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	state.handleOTLPLogs(rec, req)
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	if len(sink.events) != 1 {
 		t.Fatalf("expected 1 converted event, got %d", len(sink.events))
@@ -686,8 +686,8 @@ func TestHandleOTLPLogsIgnoresUnknownFields(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	state.handleOTLPLogs(rec, req)
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 for valid record with an unknown field, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid record with an unknown field, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	if len(sink.events) != 1 {
 		t.Fatalf("expected known log record to be accepted, got %d events", len(sink.events))
@@ -754,8 +754,8 @@ func TestHandleOTLPLogsProtobuf(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	rec := httptest.NewRecorder()
 	state.handleOTLPLogs(rec, req)
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("expected 202, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	if len(sink.events) != 1 {
 		t.Fatalf("expected 1 converted event, got %d", len(sink.events))

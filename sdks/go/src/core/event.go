@@ -41,6 +41,9 @@ type Event struct {
 	TraceID       string
 	SpanID        string
 	ParentID      string
+	TraceFlags    string
+	TraceState    string
+	TraceVersion  string
 	IncidentID    string
 
 	// ── Classification ───────────────────────────────────────────────────────
@@ -562,6 +565,8 @@ func (e *Event) Get(key string) (any, bool) {
 		return e.TraceID, e.TraceID != ""
 	case "span_id":
 		return e.SpanID, e.SpanID != ""
+	case "trace_flags":
+		return e.TraceFlags, e.TraceFlags != ""
 	case "incident_id":
 		return e.IncidentID, e.IncidentID != ""
 	case "service":
@@ -742,6 +747,17 @@ func (e *Event) Trace() string {
 	return e.TraceID
 }
 
+// Traceparent formats the event's trace context as a W3C traceparent header value.
+func (e *Event) Traceparent() (string, bool) {
+	e.mu.Lock()
+	tid := e.TraceID
+	sid := e.SpanID
+	flags := e.TraceFlags
+	version := e.TraceVersion
+	e.mu.Unlock()
+	return FormatTraceparent(tid, sid, flags, version)
+}
+
 // StartTime returns start time.
 func (e *Event) StartTime() time.Time {
 	e.mu.Lock()
@@ -786,6 +802,24 @@ func (e *Event) Clone() *Event {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	return e.cloneLocked(cloneAttrs(e.Attrs))
+}
+
+// cloneWithAttrs returns a copy of the event using the provided attrs slice
+// directly, avoiding a redundant cloneAttrs when attrs have already been
+// copy-on-write cloned during sanitization.
+func (e *Event) cloneWithAttrs(attrs []Attr) *Event {
+	if e == nil {
+		return nil
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return e.cloneLocked(attrs)
+}
+
+func (e *Event) cloneLocked(attrs []Attr) *Event {
 	// An emitted event is closed for further mutation. Clone's contract is to
 	// reset that state so the copy stays usable, so derive the clone state once
 	// and keep the atomic emitted flag in sync with it. Copying raw state while
@@ -805,6 +839,9 @@ func (e *Event) Clone() *Event {
 		TraceID:       e.TraceID,
 		SpanID:        e.SpanID,
 		ParentID:      e.ParentID,
+		TraceFlags:    e.TraceFlags,
+		TraceState:    e.TraceState,
+		TraceVersion:  e.TraceVersion,
 		IncidentID:    e.IncidentID,
 		Level:         e.Level,
 		Event:         e.Event,
@@ -825,7 +862,7 @@ func (e *Event) Clone() *Event {
 		DurationMS:    e.DurationMS,
 		StartedAt:     e.StartedAt,
 		FinishedAt:    e.FinishedAt,
-		Attrs:         cloneAttrs(e.Attrs),
+		Attrs:         attrs,
 		Checkpoints:   cloneCheckpoints(e.Checkpoints),
 		Processes:     cloneProcesses(e.Processes),
 		Groups:        cloneGroups(e.Groups),
