@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	"github.com/astraive/loza/collector/internal/ingest"
 	"github.com/astraive/loza/collector/internal/otlpconv"
 	"github.com/astraive/loza/collector/internal/version"
 	lozav1 "github.com/astraive/loza/gen/go/loza/core"
+	"github.com/rs/zerolog/log"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
@@ -40,6 +42,7 @@ type GRPCServer struct {
 	allowLocalDevKeys bool
 	trustedProxies    []*net.IPNet
 	defaultCollector  string
+	collectors        []string
 	keyStore          auth.KeyStore
 	keyCache          *auth.MemoryKeyCache
 	serverSecret      []byte
@@ -86,10 +89,17 @@ func (s *GRPCServer) WithTrustedProxies(proxies []*net.IPNet) *GRPCServer {
 	return s
 }
 
-// WithDefaultCollector sets the default collector slug used when gRPC callers
-// do not pass x-loza-collector metadata.
-func (s *GRPCServer) WithDefaultCollector(name string) *GRPCServer {
-	s.defaultCollector = strings.TrimSpace(name)
+// WithDefaultCollector configures the fallback collector used when incoming
+// gRPC requests omit x-loza-collector metadata.
+func (s *GRPCServer) WithDefaultCollector(collector string) *GRPCServer {
+	s.defaultCollector = strings.TrimSpace(collector)
+	return s
+}
+
+// WithCollectors configures the valid collector names for collector-scoped
+// gRPC authorization.
+func (s *GRPCServer) WithCollectors(collectors []string) *GRPCServer {
+	s.collectors = append([]string(nil), collectors...)
 	return s
 }
 
@@ -137,6 +147,12 @@ func (s *GRPCServer) Start(ctx context.Context) error {
 		grpcOpts := []auth.GRPCAuthOption{auth.GRPCWithAllowLocalDevKeys(s.allowLocalDevKeys)}
 		if len(s.trustedProxies) > 0 {
 			grpcOpts = append(grpcOpts, auth.GRPCWithTrustedProxies(s.trustedProxies))
+		}
+		if s.defaultCollector != "" {
+			grpcOpts = append(grpcOpts, auth.GRPCWithDefaultCollector(s.defaultCollector))
+		}
+		if len(s.collectors) > 0 {
+			grpcOpts = append(grpcOpts, auth.GRPCWithCollectors(s.collectors))
 		}
 		opts = append(opts,
 			grpc.ChainUnaryInterceptor(auth.UnaryAuthInterceptor(s.keyStore, s.keyCache, s.serverSecret, grpcOpts...)),
@@ -280,13 +296,6 @@ func authorizeGRPCIngest(ctx context.Context, defaultCollector string) (context.
 	return ctx, nil
 }
 
-func grpcIngestError(err error) error {
-	if _, ok := status.FromError(err); ok {
-		return err
-	}
-	return status.Errorf(codes.Internal, "ingest failed: %v", err)
-}
-
 type otlpTraceServiceServer struct {
 	collectortracev1.UnimplementedTraceServiceServer
 	state            State
@@ -374,15 +383,24 @@ func ingestGRPCBatch(ctx context.Context, state State, defaultCollector string, 
 		return resp, nil
 	}
 
-	accepted, err := state.Ingest(ctx, events)
+	res, err := state.IngestBatch(ctx, events)
 	if err != nil {
-		return nil, grpcIngestError(err)
+		if _, ok := status.FromError(err); ok {
+			return nil, err
+		}
+		if ingest.IsThrottledError(err) {
+			return nil, status.Error(codes.ResourceExhausted, "ingest rate limit exceeded")
+		}
+		return nil, status.Errorf(codes.Unavailable, "ingest failed: %v", err)
+	}
+	if res.Accepted == 0 && res.Rejected > 0 {
+		return nil, status.Error(codes.Unavailable, "ingest temporarily unavailable")
 	}
 
-	resp.Accepted = int64(accepted)
-	resp.Rejected = int64(len(events)) - resp.Accepted
-	// Deduped stays zero: State.Ingest reports only the accepted count and the
-	// cumulative metrics are not attributable to a single batch.
+	resp.Accepted = int64(res.Accepted)
+	resp.Rejected = int64(res.Rejected)
+	resp.Invalid += int64(res.Invalid + res.Quarantined)
+	resp.Deduped = int64(res.Deduped)
 	return resp, nil
 }
 
@@ -398,21 +416,25 @@ func ingestOTLPGRPC(ctx context.Context, state State, events [][]byte) (int64, e
 	if len(events) == 0 {
 		return 0, nil
 	}
-	accepted, err := state.Ingest(ctx, events)
+	res, err := state.IngestBatch(ctx, events)
 	if err != nil {
 		if _, ok := status.FromError(err); ok {
 			return 0, err
 		}
-		if strings.HasPrefix(err.Error(), "rate_limited:") {
-			return 0, status.Error(codes.ResourceExhausted, "rate limit exceeded")
+		if ingest.IsThrottledError(err) {
+			log.Warn().Err(err).Msg("otlp grpc ingest throttled")
+			return 0, status.Error(codes.ResourceExhausted, "OTLP ingestion rate limit exceeded")
 		}
-		return 0, status.Error(codes.Internal, "otlp ingest failed")
 	}
-	rejected := int64(len(events) - accepted)
-	if rejected < 0 {
-		rejected = 0
+	if err != nil || res.Rejected > 0 {
+		log.Error().Err(err).Int("accepted", res.Accepted).Int("rejected", res.Rejected).Msg("otlp grpc ingest failed")
+		return 0, status.Error(codes.Unavailable, "OTLP ingestion temporarily unavailable")
 	}
-	return rejected, nil
+	nonRetryable := res.Invalid + res.Quarantined
+	if res.Accepted == 0 && nonRetryable > 0 {
+		return 0, status.Error(codes.InvalidArgument, "all records failed validation")
+	}
+	return int64(nonRetryable), nil
 }
 
 func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1.ExportLogsServiceRequest) (*collectorlogsv1.ExportLogsServiceResponse, error) {
@@ -430,7 +452,10 @@ func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1
 	}
 	resp := &collectorlogsv1.ExportLogsServiceResponse{}
 	if rejected > 0 {
-		resp.PartialSuccess = &collectorlogsv1.ExportLogsPartialSuccess{RejectedLogRecords: rejected}
+		resp.PartialSuccess = &collectorlogsv1.ExportLogsPartialSuccess{
+			RejectedLogRecords: rejected,
+			ErrorMessage:       "some log records failed validation",
+		}
 	}
 	return resp, nil
 }
@@ -450,7 +475,10 @@ func (s *otlpTraceServiceServer) Export(ctx context.Context, req *collectortrace
 	}
 	resp := &collectortracev1.ExportTraceServiceResponse{}
 	if rejected > 0 {
-		resp.PartialSuccess = &collectortracev1.ExportTracePartialSuccess{RejectedSpans: rejected}
+		resp.PartialSuccess = &collectortracev1.ExportTracePartialSuccess{
+			RejectedSpans: rejected,
+			ErrorMessage:  "some spans failed validation",
+		}
 	}
 	return resp, nil
 }
@@ -470,7 +498,10 @@ func (s *otlpMetricsServiceServer) Export(ctx context.Context, req *collectormet
 	}
 	resp := &collectormetricsv1.ExportMetricsServiceResponse{}
 	if rejected > 0 {
-		resp.PartialSuccess = &collectormetricsv1.ExportMetricsPartialSuccess{RejectedDataPoints: rejected}
+		resp.PartialSuccess = &collectormetricsv1.ExportMetricsPartialSuccess{
+			RejectedDataPoints: rejected,
+			ErrorMessage:       "some metric data points failed validation",
+		}
 	}
 	return resp, nil
 }
@@ -495,6 +526,8 @@ func (s *collectorIngestServer) Ingest(ctx context.Context, batch *lozav1.Ingest
 	accepted := int64(0)
 	rejected := int64(0)
 	invalid := int64(0)
+	quarantined := int64(0)
+	deduped := int64(0)
 	acks := make([]*lozav1.EventAck, 0, len(batch.Events))
 
 	for _, event := range batch.Events {
@@ -526,19 +559,33 @@ func (s *collectorIngestServer) Ingest(ctx context.Context, batch *lozav1.Ingest
 	}
 
 	if len(rawEvents) > 0 {
-		n, err := s.state.Ingest(ctx, rawEvents)
+		res, err := s.state.IngestBatch(ctx, rawEvents)
 		if err != nil {
-			return nil, grpcIngestError(err)
+			if _, ok := status.FromError(err); ok {
+				return nil, err
+			}
+			if ingest.IsThrottledError(err) {
+				return nil, status.Error(codes.ResourceExhausted, "ingest rate limit exceeded")
+			}
+			return nil, status.Error(codes.Unavailable, "ingest temporarily unavailable")
 		}
-		accepted = int64(n)
-		rejected = int64(len(rawEvents)) - accepted
+		if res.Accepted == 0 && res.Rejected > 0 {
+			return nil, status.Error(codes.Unavailable, "ingest temporarily unavailable")
+		}
+		accepted = int64(res.Accepted)
+		rejected = int64(res.Rejected)
+		invalid += int64(res.Invalid)
+		quarantined = int64(res.Quarantined)
+		deduped = int64(res.Deduped)
 	}
 
 	return &lozav1.IngestResponse{
-		Accepted: accepted,
-		Rejected: rejected,
-		Invalid:  invalid,
-		Acks:     acks,
+		Accepted:    accepted,
+		Rejected:    rejected,
+		Invalid:     invalid,
+		Quarantined: quarantined,
+		Deduped:     deduped,
+		Acks:        acks,
 	}, nil
 }
 
@@ -551,6 +598,8 @@ func (s *collectorIngestServer) IngestStream(stream lozav1.CollectorIngest_Inges
 	var totalAccepted int64
 	var totalRejected int64
 	var totalInvalid int64
+	var totalQuarantined int64
+	var totalDeduped int64
 	var allAcks []*lozav1.EventAck
 
 	for {
@@ -558,10 +607,12 @@ func (s *collectorIngestServer) IngestStream(stream lozav1.CollectorIngest_Inges
 		if err != nil {
 			if err == io.EOF {
 				return stream.SendAndClose(&lozav1.IngestResponse{
-					Accepted: totalAccepted,
-					Rejected: totalRejected,
-					Invalid:  totalInvalid,
-					Acks:     allAcks,
+					Accepted:    totalAccepted,
+					Rejected:    totalRejected,
+					Invalid:     totalInvalid,
+					Quarantined: totalQuarantined,
+					Deduped:     totalDeduped,
+					Acks:        allAcks,
 				})
 			}
 			return status.Errorf(codes.Internal, "stream recv failed: %v", err)
@@ -575,6 +626,8 @@ func (s *collectorIngestServer) IngestStream(stream lozav1.CollectorIngest_Inges
 		totalAccepted += resp.Accepted
 		totalRejected += resp.Rejected
 		totalInvalid += resp.Invalid
+		totalQuarantined += resp.Quarantined
+		totalDeduped += resp.Deduped
 		allAcks = append(allAcks, resp.Acks...)
 	}
 }

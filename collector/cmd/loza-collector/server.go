@@ -364,6 +364,7 @@ func runCollector(cfg collectorConfig) error {
 			grpcSrv.WithAllowLocalDevKeys(cfg.authAllowLocalDevKeys)
 			grpcSrv.WithTrustedProxies(trustedCIDRs)
 			grpcSrv.WithDefaultCollector(cfg.authDefaultCollector)
+			grpcSrv.WithCollectors(cfg.authCollectors)
 		}
 		auxServers = append(auxServers, grpcSrv)
 	}

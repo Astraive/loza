@@ -211,7 +211,7 @@ func TestGRPCInterceptors_AllowedIPsRejectsSpoofedXFF(t *testing.T) {
 	for _, tt := range tests {
 		t.Run("unary/"+tt.name, func(t *testing.T) {
 			called := false
-			_, err := unary(buildCtx(tt.xff...), nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+			_, err := unary(buildCtx(tt.xff...), nil, &grpc.UnaryServerInfo{FullMethod: "/loza.core.LozaIngest/Ingest"}, func(context.Context, any) (any, error) {
 				called = true
 				return "ok", nil
 			})
@@ -225,8 +225,8 @@ func TestGRPCInterceptors_AllowedIPsRejectsSpoofedXFF(t *testing.T) {
 
 		t.Run("stream/"+tt.name, func(t *testing.T) {
 			called := false
-			ss := &fakeServerStream{ctx: buildCtx(tt.xff...)}
-			err := stream(nil, ss, &grpc.StreamServerInfo{}, func(any, grpc.ServerStream) error {
+			ss := &stubServerStream{ctx: buildCtx(tt.xff...)}
+			err := stream(nil, ss, &grpc.StreamServerInfo{FullMethod: "/loza.core.LozaIngest/IngestStream"}, func(any, grpc.ServerStream) error {
 				called = true
 				return nil
 			})

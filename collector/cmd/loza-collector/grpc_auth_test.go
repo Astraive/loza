@@ -47,6 +47,7 @@ func startTestAuthGRPCServer(t *testing.T, state *collectorState) (*grpc.ClientC
 	}, state)
 	grpcSrv.WithAuth(state.keyStore, state.keyCache, state.serverSecret)
 	grpcSrv.WithDefaultCollector(state.config().authDefaultCollector)
+	grpcSrv.WithCollectors(state.config().authCollectors)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
@@ -259,8 +260,8 @@ func TestGRPCAuthEnforcesRBACScopeAndOwnershipStamping(t *testing.T) {
 		if err != nil {
 			t.Fatalf("LogIngest.Push authorized: %v", err)
 		}
-		if resp.Accepted != 1 || resp.Rejected != 2 {
-			t.Fatalf("LogIngest.Push accepted=%d rejected=%d, want 1 and 2", resp.Accepted, resp.Rejected)
+		if resp.Accepted != 1 || resp.Invalid != 2 || resp.Rejected != 0 {
+			t.Fatalf("LogIngest.Push accepted=%d invalid=%d rejected=%d, want 1, 2, 0", resp.Accepted, resp.Invalid, resp.Rejected)
 		}
 
 		if _, err := lozaIngest.Ingest(ctx, &lozav1.RawEventBatch{
@@ -282,8 +283,8 @@ func TestGRPCAuthEnforcesRBACScopeAndOwnershipStamping(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CollectorIngest.Ingest authorized: %v", err)
 		}
-		if ciResp.Accepted != 1 || ciResp.Rejected != 1 {
-			t.Fatalf("CollectorIngest.Ingest accepted=%d rejected=%d, want 1 and 1", ciResp.Accepted, ciResp.Rejected)
+		if ciResp.Accepted != 1 || ciResp.Invalid != 1 || ciResp.Rejected != 0 {
+			t.Fatalf("CollectorIngest.Ingest accepted=%d invalid=%d rejected=%d, want 1, 1, 0", ciResp.Accepted, ciResp.Invalid, ciResp.Rejected)
 		}
 
 		if len(sink.events) != 4 {
