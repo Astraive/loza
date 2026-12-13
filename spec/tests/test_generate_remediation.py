@@ -22,6 +22,7 @@ STUBS = (
     "render_go_contract",
     "render_python_contract",
     "render_rust_contract",
+    "render_typescript_contract",
 )
 
 
