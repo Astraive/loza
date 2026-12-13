@@ -3,14 +3,14 @@ services:
     build:
       context: ../..
       dockerfile: collector/deploy/Dockerfile.collector
-    command: ["./loza-collector", "run", "-c", "/app/configs/loza.local.yaml"]
+    command: ["loza-collector", "run", "-c", "/app/configs/loza.local.yaml"]
     environment:
       LOZA_LQL_BINARY: /usr/local/bin/lql
       LOZA_STORAGE_ENCRYPTION_KEY: dev-only-not-for-production
     ports:
       - "9308:9308"
     volumes:
-      - ../:/app
+      - ../configs/loza.local.yaml:/app/configs/loza.local.yaml:ro
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9308/health"]
       interval: 10s

@@ -34,6 +34,30 @@ import (
 func runCollector(cfg collectorConfig) error {
 	cfg = withOwnershipProjections(cfg)
 
+	if cfg.devMode {
+		encStatus := "DISABLED (plaintext)"
+		if encryptionEnabled(cfg.storageEncryptionKey) {
+			encStatus = "ENABLED"
+		}
+		fmt.Fprintf(os.Stderr, "\n"+
+			"======================================================================\n"+
+			"WARNING: LOZA COLLECTOR RUNNING IN DEV MODE (--dev)\n"+
+			"  - Listen address:     %s\n"+
+			"  - Authentication:     DISABLED\n"+
+			"  - Storage encryption: %s\n"+
+			"  - LQL compiler:       OPTIONAL (graceful degradation if unavailable)\n"+
+			"DO NOT USE --dev IN PRODUCTION.\n"+
+			"======================================================================\n\n",
+			cfg.addr, encStatus,
+		)
+		logJSON("warn", "dev_mode_enabled", map[string]any{
+			"addr":               cfg.addr,
+			"auth_enabled":       cfg.authEnabled,
+			"encryption_enabled": encryptionEnabled(cfg.storageEncryptionKey),
+			"lql_optional":       cfg.lqlOptional,
+		})
+	}
+
 	var (
 		db               *sql.DB
 		err              error
@@ -145,7 +169,7 @@ func runCollector(cfg collectorConfig) error {
 			FlushInterval:   cfg.duckDBFlushInterval,
 			WriterLoop:      cfg.duckDBWriterLoop,
 			WriterQueueSize: cfg.duckDBWriterQueueSize,
-			EncryptRaw:      true,
+			EncryptRaw:      encryptionEnabled(cfg.storageEncryptionKey),
 			EncryptKey:      cfg.storageEncryptionKey,
 		})
 		if err != nil {
@@ -217,7 +241,7 @@ func runCollector(cfg collectorConfig) error {
 		fallbackSink:        fallbackSink,
 		rateLimiter:         rateLimiter,
 		rng:                 rand.New(rand.NewSource(time.Now().UnixNano())),
-		dedupeCache:         processing.NewDedupeCache(processing.DefaultMaxDedupeEntries),
+		dedupeCache:         processing.NewMemoryDedupeCache(processing.DefaultMaxDedupeEntries),
 		dedupeStore:         dedupeStore,
 		queryDB:             db,
 		queryConnection:     queryConnection,
@@ -232,10 +256,19 @@ func runCollector(cfg collectorConfig) error {
 	if cfg.lqlEnabled {
 		compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 		if err != nil {
-			return fmt.Errorf("failed to initialize lql compiler: %w", err)
+			if cfg.devMode || cfg.lqlOptional {
+				logJSON("warn", "lql_compiler_unavailable", map[string]any{
+					"binary": cfg.lqlBinary,
+					"error":  err.Error(),
+					"hint":   fmt.Sprintf("LQL compiler unavailable; continuing with LQL disabled (POST /lql/query will return HTTP 503). Install the LQL compiler binary at %s or configure lql.binary to enable LQL.", cfg.lqlBinary),
+				})
+			} else {
+				return fmt.Errorf("failed to initialize lql compiler: %w", err)
+			}
+		} else {
+			state.lqlCompiler = compiler
+			defer func() { _ = compiler.Close(context.Background()) }()
 		}
-		state.lqlCompiler = compiler
-		defer func() { _ = compiler.Close(context.Background()) }()
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -414,6 +447,7 @@ func parseTrustedCIDRs(cidrs []string) ([]*net.IPNet, error) {
 func shutdownCollector(server *http.Server, auxServers []serverruntime.Server, state *collectorState, db *sql.DB, cfg collectorConfig, schedulersStop chan struct{}, schedWG *sync.WaitGroup) {
 	logJSON("info", "collector_shutdown_begin", nil)
 	state.ready.Store(false)
+	state.cancelIngest()
 
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
 	defer cancel()
@@ -592,6 +626,7 @@ func buildMux(state *collectorState) *http.ServeMux {
 	var authMW func(http.Handler) http.Handler
 	collectorProtector := func(next http.Handler, permission string, resolve publichttp.CollectorResolver, mode publichttp.CollectorRouteMode) http.Handler {
 		guard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth.PrepareWebSocketRequest(r)
 			collector, ok := resolve(r)
 			if !ok {
 				http.NotFound(w, r)
@@ -616,7 +651,11 @@ func buildMux(state *collectorState) *http.ServeMux {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 		if state.config().authEnabled && mode == publichttp.CanonicalCollectorRoute {
-			return authMW(guard)
+			protected := authMW(guard)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth.PrepareWebSocketRequest(r)
+				protected.ServeHTTP(w, r)
+			})
 		}
 		return guard
 	}
@@ -626,10 +665,14 @@ func buildMux(state *collectorState) *http.ServeMux {
 				log.Fatal().Err(err).Msg("invalid collector authentication configuration")
 			}
 		}
+		if state.wsTickets == nil {
+			state.wsTickets = auth.NewWebSocketTicketStore(0)
+		}
 		authMW = auth.Middleware(state.keyStore, state.keyCache, state.serverSecret,
 			auth.WithAllowLocalDevKeys(state.config().authAllowLocalDevKeys),
 			auth.WithTrustedProxies(state.trustedCIDRs),
 			auth.WithRateLimiter(state.keyRateLimiter),
+			auth.WithWebSocketTicketStore(state.wsTickets, state.config().authDefaultCollector),
 		)
 		protector = func(next http.Handler, perm string) http.Handler {
 			return authMW(auth.RequirePermission(next, auth.Permission(perm)))
@@ -668,6 +711,7 @@ func initializeAuthState(state *collectorState) error {
 	state.keyStore = newMemoryKeyStoreFromConfig(state.cfg, state.serverSecret)
 	state.keyCache = auth.NewMemoryKeyCache(state.config().authCacheTTL, state.config().authNegativeCacheTTL)
 	state.keyRateLimiter = auth.NewKeyRateLimiter()
+	state.wsTickets = auth.NewWebSocketTicketStore(0)
 	return nil
 }
 
@@ -893,6 +937,20 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 	// Auto-migrate: add any missing blueprint columns via ALTER TABLE
 	if err := autoMigrateBlueprintColumnsContext(ctx, db, cfg); err != nil {
 		return err
+	}
+
+	if _, hasUserID := cfg.duckDBSchema["user_id"]; hasUserID {
+		idxIdent, err := quoteSQLIdent("idx_" + cfg.duckDBTable + "_user_id")
+		if err != nil {
+			return err
+		}
+		userIDIdent, err := quoteSQLIdent("user_id")
+		if err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s(%s)", idxIdent, tableIdent, userIDIdent)); err != nil {
+			return err
+		}
 	}
 
 	return nil
