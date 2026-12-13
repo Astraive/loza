@@ -40,12 +40,16 @@ func (s *collectorState) handleTailWebSocket(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 	upgrader := tailWebSocketUpgrader(s.cfg.serverConfig.HTTP)
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Time{})
+	_ = conn.SetWriteDeadline(time.Time{})
 	conn.SetReadLimit(1 * 1024 * 1024) // 1MB max frame
 
 	// The connection is hijacked, so r.Context() is not reliably cancelled when
@@ -153,6 +157,9 @@ func (s *collectorState) queryTailHistory(ctx context.Context, filters serverrun
 	}
 	if filters.Kind != "" {
 		conds = append(conds, fmt.Sprintf("json_extract_string(%s, '$.kind') = %s", rawIdent, quoteSQLString(filters.Kind)))
+	}
+	if filters.Level != "" {
+		conds = append(conds, fmt.Sprintf("lower(json_extract_string(%s, '$.level')) = %s", rawIdent, quoteSQLString(strings.ToLower(filters.Level))))
 	}
 	if filters.TraceID != "" {
 		conds = append(conds, fmt.Sprintf("json_extract_string(%s, '$.trace_id') = %s", rawIdent, quoteSQLString(filters.TraceID)))

@@ -379,7 +379,11 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	if s.writerLoop {
 		s.mu.Lock()
 		if s.closed {
+			err := s.workerErr
 			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
 			return errors.New("duckdb sink closed")
 		}
 		if s.workerErr != nil {
@@ -389,10 +393,11 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		}
 		pendingErr := s.lastErr
 		s.lastErr = nil
-		s.mu.Unlock()
 		if pendingErr != nil {
+			s.mu.Unlock()
 			return pendingErr
 		}
+		s.mu.Unlock()
 
 		select {
 		case <-s.workerDone:
@@ -406,7 +411,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		case <-s.workerDone:
 			return s.getWorkerErr()
 		case <-s.stopCh:
-			return errors.New("duckdb sink closed")
+			return s.getWorkerErr()
 		case s.writerCh <- cloneArgs(args):
 			return nil
 		}
@@ -494,7 +499,7 @@ func (s *sink) Flush(ctx context.Context) error {
 		case <-s.workerDone:
 			return s.getWorkerErr()
 		case <-s.stopCh:
-			return errors.New("duckdb sink closed")
+			return s.getWorkerErr()
 		case s.flushCh <- ack:
 		}
 
@@ -560,9 +565,10 @@ func (s *sink) Close(ctx context.Context) error {
 	s.writeMu.Lock()
 	s.mu.Lock()
 	if s.closed {
+		workerErr := s.workerErr
 		s.mu.Unlock()
 		s.writeMu.Unlock()
-		return nil
+		return workerErr
 	}
 	s.closed = true
 	s.mu.Unlock()
@@ -653,7 +659,7 @@ func (s *sink) writerWorker() {
 		if err != nil {
 			batch = capRetained(batch, s.maxRetained)
 			s.mu.Lock()
-			s.lastErr = err
+			s.lastErr = errors.Join(s.lastErr, err)
 			s.mu.Unlock()
 			return err
 		}
@@ -814,7 +820,7 @@ func (s *sink) writerWorkerAppender() {
 		}
 		if err := appender.AppendRow(toDriverValues(args)...); err != nil {
 			s.mu.Lock()
-			s.lastErr = err
+			s.lastErr = errors.Join(s.lastErr, err)
 			s.mu.Unlock()
 			pending = capRetained(pending, s.maxRetained)
 			count = len(pending)
@@ -839,7 +845,7 @@ func (s *sink) writerWorkerAppender() {
 				return nil
 			}
 			s.mu.Lock()
-			s.lastErr = err
+			s.lastErr = errors.Join(s.lastErr, err)
 			s.mu.Unlock()
 			pending = capRetained(pending, s.maxRetained)
 			count = len(pending)
@@ -882,7 +888,7 @@ func (s *sink) writerWorkerAppender() {
 			pending = capRetained(pending, s.maxRetained)
 			count = len(pending)
 			s.mu.Lock()
-			s.lastErr = err
+			s.lastErr = errors.Join(s.lastErr, err)
 			s.mu.Unlock()
 			return err
 		}

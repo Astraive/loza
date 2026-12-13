@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/sdks/go"
+	"github.com/astraive/loza/sdks/go/src/core"
 )
 
 // Config controls HTTP batch sink behavior.
@@ -46,6 +47,9 @@ type sink struct {
 func New(cfg Config) (loza.Sink, error) {
 	if cfg.URL == "" {
 		return nil, fmt.Errorf("httpbatch: URL is required")
+	}
+	if err := core.ValidateCredentialedEndpoint(cfg.URL, cfg.Headers); err != nil {
+		return nil, err
 	}
 	if cfg.Method == "" {
 		cfg.Method = http.MethodPost
