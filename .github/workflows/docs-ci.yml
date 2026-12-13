@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths:
+      - "cli/internal/**"
+      - "cli/docs/**"
       - "docs/**"
       - "spec/**"
       - "skills/**"
@@ -20,6 +22,12 @@ on:
       - "**/CHANGELOG.md"
       - "release.yaml"
       - "**/Chart.yaml"
+      - "cortex/README.md"
+      - "cortex/docs/**"
+      - "cortex/loza-cortex.yaml"
+      - "cortex/internal/models/**"
+      - "cortex/internal/api/websocket.go"
+      - "spec/transport/contracts/**"
       - "examples/README.md"
       - "sdks/py/README.md"
       - "sdks/py/pyproject.toml"
@@ -28,10 +36,14 @@ on:
       - "spec/docs/SDK_COMPLETION_MATRIX.md"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
+      - "scripts/check_cli_docs.py"
+      - "scripts/tests/test_check_cli_docs.py"
       - ".github/workflows/docs-ci.yml"
   pull_request:
     branches: [main]
     paths:
+      - "cli/internal/**"
+      - "cli/docs/**"
       - "docs/**"
       - "spec/**"
       - "skills/**"
@@ -48,6 +60,12 @@ on:
       - "**/CHANGELOG.md"
       - "release.yaml"
       - "**/Chart.yaml"
+      - "cortex/README.md"
+      - "cortex/docs/**"
+      - "cortex/loza-cortex.yaml"
+      - "cortex/internal/models/**"
+      - "cortex/internal/api/websocket.go"
+      - "spec/transport/contracts/**"
       - "examples/README.md"
       - "sdks/py/README.md"
       - "sdks/py/pyproject.toml"
@@ -56,6 +74,8 @@ on:
       - "spec/docs/SDK_COMPLETION_MATRIX.md"
       - "scripts/check_docs_versions.py"
       - "scripts/tests/test_check_docs_versions.py"
+      - "scripts/check_cli_docs.py"
+      - "scripts/tests/test_check_cli_docs.py"
       - ".github/workflows/docs-ci.yml"
 
 permissions:
@@ -87,6 +107,21 @@ jobs:
         run: python -m pip install --quiet pytest
       - name: Test the docs check
         run: python -m pytest -q scripts/tests/test_check_docs_versions.py
+
+  cli-docs-drift:
+    name: Check CLI docs drift against Go source and LQL
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Check CLI documentation against Go source and LQL
+        run: python scripts/check_cli_docs.py
+      - name: Install test dependencies
+        run: python -m pip install --quiet pytest
+      - name: Test the CLI docs drift check
+        run: python -m pytest -q scripts/tests/test_check_cli_docs.py
 
   collector-docs-validation:
     name: Validate collector docs against runtime schema

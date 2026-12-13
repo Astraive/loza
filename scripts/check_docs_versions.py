@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check documentation for version drift, required historical banners, and broken links.
+"""Check documentation for version drift, historical banners, links, and Cortex API contracts.
 
-The check verifies seven invariants:
+The check verifies ten invariants:
 
 1. Every report or legacy release doc listed in ``HISTORICAL_DOCS`` must carry a
    ``Status: HISTORICAL`` banner so readers cannot mistake stale findings or
@@ -16,10 +16,20 @@ The check verifies seven invariants:
    matching the current release version.
 5. Compatibility docs in ``COMPATIBILITY_DOCS`` must not contain corrupted
    ``v0.0.1``/``v0.0.2`` or unshipped ``1.0.x`` version claims.
-6. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
+6. ``cortex/README.md`` must match the version declared in
+   ``cortex/loza-cortex.yaml``.
+7. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
+   removed/deprecated contract tokens (``"type": "subscribe"``,
+   ``suggested_remediations``, ``CORTEX_WS_PORT``, ``CORTEX_GRPC_PORT``, or
+   port ``9314``).
+8. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
+   JSON keys defined on the corresponding Go contract structs, and every
+   WebSocket action dispatched in ``cortex/internal/api/websocket.go`` must be
+   documented in ``### GET /ws``.
+9. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
    declared package version (for example ``sdks/py/pyproject.toml``).
-7. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
-   files or directories with exact case sensitivity.
+10. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
+    files or directories with exact case sensitivity.
 
 Historical reports, migration guides and release notes intentionally mention
 old versions, so they are deliberately excluded from the claim scan.
@@ -30,10 +40,12 @@ Exit status is 0 when all checks pass, 1 otherwise. No third-party deps.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 try:
     import tomllib  # type: ignore[import-not-found]
@@ -72,6 +84,15 @@ COMPATIBILITY_DOCS = (
     "spec/docs/compatibility.md",
 )
 
+CORTEX_CONTRACT_DOCS = (
+    "cortex/README.md",
+    "cortex/docs/api-reference.md",
+    "cortex/docs/pce-overview.md",
+    "cortex/docs/architecture.md",
+    "skills/loza-cortex.md",
+    "docs/ports.md",
+)
+
 SDK_VERSION_SOURCES = (
     ("sdks/py/README.md", "sdks/py/pyproject.toml"),
 )
@@ -85,6 +106,7 @@ LINK_CHECKED_DOCS = (
 )
 
 CHANGELOG_VERSION_RE = re.compile(r"^##\s*\[(?P<version>\d+\.\d+\.\d+)\]", re.MULTILINE)
+MANIFEST_VERSION_RE = re.compile(r"^version:\s*v?(?P<version>\d+\.\d+\.\d+)\s*$", re.MULTILINE)
 
 # A shields.io version badge (version-vX.Y.Z) or an explicit, machine-readable
 # declaration (<!-- current-release: X.Y.Z -->) is treated as a current-version claim.
@@ -101,6 +123,22 @@ FORBIDDEN_COMPATIBILITY_PATTERNS = (
     re.compile(r"\b1\.0\.x\b"),
 )
 
+CORTEX_VERSION_CLAIM_PATTERNS = VERSION_CLAIM_PATTERNS + (
+    re.compile(r"Status:\s*v(?P<version>\d+\.\d+\.\d+)", re.IGNORECASE),
+)
+
+FORBIDDEN_TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('"type": "subscribe"', re.compile(r'["\']type["\']\s*:\s*["\']subscribe["\']')),
+    ("suggested_remediations", re.compile(r"\bsuggested_remediations\b")),
+    ("CORTEX_WS_PORT", re.compile(r"\bCORTEX_WS_PORT\b")),
+    ("CORTEX_GRPC_PORT", re.compile(r"\bCORTEX_GRPC_PORT\b")),
+    ("port 9314", re.compile(r"\b9314\b")),
+)
+
+GO_STRUCT_START_RE = re.compile(r"^type\s+(?P<name>\w+)\s+struct\s*\{", re.MULTILINE)
+GO_JSON_TAG_RE = re.compile(r'json:"(?P<tag>[^"]+)"')
+WS_ACTION_CASE_RE = re.compile(r'case\s+"(?P<action>[a-z0-9_]+)"\s*:')
+JSON_FENCE_RE = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
 SDK_STATUS_VERSION_RE = re.compile(
     r"\*\*Status\*\*:[^\n]*\(v(?P<version>\d+\.\d+\.\d+)\)"
 )
@@ -153,6 +191,14 @@ def parse_yaml_version_field(text: str, field: str) -> str | None:
     )
     match = pattern.search(text)
     return match.group("version") if match else None
+
+
+def cortex_manifest_version(manifest_text: str) -> str:
+    """Extract the version string from cortex/loza-cortex.yaml."""
+    match = MANIFEST_VERSION_RE.search(manifest_text)
+    if match is None:
+        raise ValueError("could not find a 'version: X.Y.Z' field in cortex/loza-cortex.yaml")
+    return match.group("version")
 
 
 def pyproject_version(pyproject_text: str) -> str:
@@ -315,6 +361,275 @@ def check_compatibility_docs(
     return errors
 
 
+def check_cortex_version(
+    root: Path,
+    manifest_rel: str = "cortex/loza-cortex.yaml",
+    readme_rel: str = "cortex/README.md",
+) -> list[str]:
+    """Verify cortex/README.md version claims match cortex/loza-cortex.yaml."""
+    manifest_path = root / manifest_rel
+    if not manifest_path.is_file():
+        return [f"{manifest_rel}: Cortex manifest is missing"]
+    try:
+        expected = cortex_manifest_version(manifest_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        return [f"{manifest_rel}: {exc}"]
+
+    readme_path = root / readme_rel
+    if not readme_path.is_file():
+        return [f"{readme_rel}: Cortex README is missing"]
+
+    errors: list[str] = []
+    found_any = False
+    for lineno, line in enumerate(readme_path.read_text(encoding="utf-8").splitlines(), 1):
+        for pattern in CORTEX_VERSION_CLAIM_PATTERNS:
+            for match in pattern.finditer(line):
+                found_any = True
+                found = match.group("version")
+                if found != expected:
+                    errors.append(
+                        f"{readme_rel}:{lineno}: Cortex version v{found} does not match "
+                        f"{manifest_rel} version v{expected}"
+                    )
+    if not found_any:
+        errors.append(
+            f"{readme_rel}: missing Cortex version claim matching {manifest_rel} v{expected}"
+        )
+    return errors
+
+
+def check_forbidden_tokens(
+    root: Path,
+    docs: tuple[str, ...] = CORTEX_CONTRACT_DOCS,
+) -> list[str]:
+    """Reject deprecated/removed Cortex tokens in monitored docs."""
+    errors: list[str] = []
+    for rel in docs:
+        path = root / rel
+        if not path.is_file():
+            errors.append(f"{rel}: monitored doc is missing")
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for label, pattern in FORBIDDEN_TOKENS:
+                if pattern.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: contains removed/deprecated token {label}"
+                    )
+    return errors
+
+
+def parse_go_struct_json_keys(go_source: str) -> dict[str, set[str]]:
+    """Extract JSON tag keys for every Go ``type X struct { ... }`` in ``go_source``."""
+    structs: dict[str, set[str]] = {}
+    lines = go_source.splitlines()
+    idx = 0
+    while idx < len(lines):
+        match = GO_STRUCT_START_RE.match(lines[idx].strip())
+        if not match:
+            idx += 1
+            continue
+        name = match.group("name")
+        keys: set[str] = set()
+        depth = lines[idx].count("{") - lines[idx].count("}")
+        idx += 1
+        while idx < len(lines) and depth > 0:
+            line = lines[idx]
+            depth += line.count("{") - line.count("}")
+            tag_match = GO_JSON_TAG_RE.search(line)
+            if tag_match:
+                key = tag_match.group("tag").split(",", 1)[0]
+                if key and key != "-":
+                    keys.add(key)
+            idx += 1
+        structs[name] = keys
+    return structs
+
+
+def parse_ws_actions(go_source: str) -> set[str]:
+    """Extract WebSocket action names handled in executeWebSocketAction."""
+    start = go_source.find("func (s *Server) executeWebSocketAction")
+    if start < 0:
+        return set()
+    return {m.group("action") for m in WS_ACTION_CASE_RE.finditer(go_source[start:])}
+
+
+def extract_markdown_section(doc_text: str, heading: str) -> str:
+    """Return the markdown section starting at ``heading`` up to the next ``### ``."""
+    start = doc_text.find(heading)
+    if start < 0:
+        return ""
+    section = doc_text[start:]
+    end = section.find("\n### ", len(heading))
+    return section if end < 0 else section[:end]
+
+
+def _validate_object_keys(
+    obj: Any,
+    allowed_keys: set[str],
+    context: str,
+    errors: list[str],
+) -> None:
+    if not isinstance(obj, dict):
+        errors.append(f"{context}: expected JSON object, got {type(obj).__name__}")
+        return
+    unknown = sorted(set(obj.keys()) - allowed_keys)
+    if unknown:
+        errors.append(
+            f"{context}: unknown JSON key(s) {', '.join(unknown)} "
+            f"(allowed: {', '.join(sorted(allowed_keys))})"
+        )
+
+
+def check_go_contract_keys(root: Path) -> list[str]:
+    """Verify documented JSON keys in cortex/docs/api-reference.md against Go structs."""
+    errors: list[str] = []
+
+    go_files = (
+        "cortex/internal/models/reconstruction.go",
+        "cortex/internal/models/incident.go",
+        "cortex/internal/models/signature.go",
+        "cortex/internal/models/remediation.go",
+        "spec/transport/contracts/contracts.go",
+    )
+    structs: dict[str, set[str]] = {}
+    for rel in go_files:
+        path = root / rel
+        if not path.is_file():
+            errors.append(f"{rel}: Go contract file is missing")
+            continue
+        structs.update(parse_go_struct_json_keys(path.read_text(encoding="utf-8")))
+
+    api_ref_rel = "cortex/docs/api-reference.md"
+    api_ref_path = root / api_ref_rel
+    if not api_ref_path.is_file():
+        return errors + [f"{api_ref_rel}: API reference is missing"]
+    api_ref = api_ref_path.read_text(encoding="utf-8")
+
+    # 1. POST /reconstruct response schema
+    reconstruct_sec = extract_markdown_section(api_ref, "### POST /reconstruct")
+    if not reconstruct_sec:
+        errors.append(f"{api_ref_rel}: missing '### POST /reconstruct' section")
+    else:
+        resp_pos = reconstruct_sec.find("**Response**")
+        if resp_pos < 0:
+            errors.append(f"{api_ref_rel}: '### POST /reconstruct' missing **Response** block")
+        else:
+            blocks = JSON_FENCE_RE.findall(reconstruct_sec[resp_pos:])
+            if not blocks:
+                errors.append(f"{api_ref_rel}: '### POST /reconstruct' missing JSON response example")
+            else:
+                try:
+                    payload = json.loads(blocks[0])
+                except json.JSONDecodeError as exc:
+                    errors.append(f"{api_ref_rel}: invalid JSON in POST /reconstruct response: {exc}")
+                else:
+                    if "IncidentContext" in structs:
+                        _validate_object_keys(
+                            payload, structs["IncidentContext"], f"{api_ref_rel} POST /reconstruct", errors
+                        )
+                    nested_list_checks = (
+                        ("causal_chain", "CausalEvent"),
+                        ("similar_incidents", "SimilarIncident"),
+                        ("symptoms", "Symptom"),
+                        ("suggested_actions", "RemediationAction"),
+                    )
+                    for field, struct_name in nested_list_checks:
+                        if field in payload and struct_name in structs:
+                            if not isinstance(payload[field], list):
+                                errors.append(f"{api_ref_rel} POST /reconstruct.{field}: expected list")
+                            else:
+                                for idx, item in enumerate(payload[field]):
+                                    _validate_object_keys(
+                                        item,
+                                        structs[struct_name],
+                                        f"{api_ref_rel} POST /reconstruct.{field}[{idx}]",
+                                        errors,
+                                    )
+                    if "explain_report" in payload and "ExplainReport" in structs:
+                        _validate_object_keys(
+                            payload["explain_report"],
+                            structs["ExplainReport"],
+                            f"{api_ref_rel} POST /reconstruct.explain_report",
+                            errors,
+                        )
+                        if (
+                            isinstance(payload["explain_report"], dict)
+                            and "confidence_breakdown" in payload["explain_report"]
+                            and "ConfidenceBreakdown" in structs
+                        ):
+                            _validate_object_keys(
+                                payload["explain_report"]["confidence_breakdown"],
+                                structs["ConfidenceBreakdown"],
+                                f"{api_ref_rel} POST /reconstruct.explain_report.confidence_breakdown",
+                                errors,
+                            )
+
+    # 2. POST /feedback/remediation and POST /feedback/incident request schemas
+    feedback_checks = (
+        ("### POST /feedback/remediation", "Remediation"),
+        ("### POST /feedback/incident", "RemediationFeedback"),
+    )
+    for heading, struct_name in feedback_checks:
+        sec = extract_markdown_section(api_ref, heading)
+        if not sec:
+            errors.append(f"{api_ref_rel}: missing '{heading}' section")
+            continue
+        req_pos = sec.find("**Request Body")
+        blocks = JSON_FENCE_RE.findall(sec[req_pos:]) if req_pos >= 0 else []
+        if not blocks:
+            errors.append(f"{api_ref_rel}: '{heading}' missing JSON request body example")
+            continue
+        try:
+            payload = json.loads(blocks[0])
+        except json.JSONDecodeError as exc:
+            errors.append(f"{api_ref_rel}: invalid JSON in {heading}: {exc}")
+            continue
+        if struct_name in structs:
+            _validate_object_keys(payload, structs[struct_name], f"{api_ref_rel} {heading}", errors)
+
+    # 3. GET /ws request & response frames + action coverage
+    ws_sec = extract_markdown_section(api_ref, "### GET /ws")
+    if not ws_sec:
+        errors.append(f"{api_ref_rel}: missing '### GET /ws' section")
+    else:
+        ws_blocks = JSON_FENCE_RE.findall(ws_sec)
+        if not ws_blocks:
+            errors.append(f"{api_ref_rel}: '### GET /ws' missing JSON examples")
+        for idx, raw_block in enumerate(ws_blocks):
+            try:
+                payload = json.loads(raw_block)
+            except json.JSONDecodeError as exc:
+                errors.append(f"{api_ref_rel} GET /ws block[{idx}]: invalid JSON: {exc}")
+                continue
+            if not isinstance(payload, dict):
+                errors.append(f"{api_ref_rel} GET /ws block[{idx}]: expected JSON object")
+                continue
+            if "action" in payload and "WebSocketRequest" in structs:
+                _validate_object_keys(
+                    payload, structs["WebSocketRequest"], f"{api_ref_rel} GET /ws request[{idx}]", errors
+                )
+            elif "type" in payload and "WebSocketResponse" in structs:
+                _validate_object_keys(
+                    payload, structs["WebSocketResponse"], f"{api_ref_rel} GET /ws response[{idx}]", errors
+                )
+            else:
+                errors.append(
+                    f"{api_ref_rel} GET /ws block[{idx}]: JSON frame must contain 'action' "
+                    f"(WebSocketRequest) or 'type' (WebSocketResponse)"
+                )
+
+        ws_go_path = root / "cortex/internal/api/websocket.go"
+        if ws_go_path.is_file():
+            actions = parse_ws_actions(ws_go_path.read_text(encoding="utf-8"))
+            for action in sorted(actions):
+                if f"`{action}`" not in ws_sec and f'"{action}"' not in ws_sec:
+                    errors.append(
+                        f"{api_ref_rel}: '### GET /ws' does not document WebSocket action '{action}'"
+                    )
+
+    return errors
+
+
 def check_sdk_readme_versions(
     root: Path,
     sources: tuple[tuple[str, str], ...] = SDK_VERSION_SOURCES,
@@ -452,10 +767,13 @@ def main(argv: list[str] | None = None) -> int:
     errors += check_release_manifests_and_changelogs(args.root, version)
     errors += check_helm_charts(args.root, version)
     errors += check_compatibility_docs(args.root)
+    errors += check_cortex_version(args.root)
+    errors += check_forbidden_tokens(args.root)
+    errors += check_go_contract_keys(args.root)
     errors += check_sdk_readme_versions(args.root)
     errors += check_relative_links(args.root)
     if errors:
-        print("FAIL: docs version-drift and link check")
+        print("FAIL: docs version-drift, link, and contract check")
         for error in errors:
             print(f"  - {error}")
         return 1
@@ -463,7 +781,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"OK: historical banners, release manifests, changelogs, Helm charts, "
         f"compatibility docs, version claims (v{version}), SDK README versions, "
-        "and relative links verified"
+        "relative links, and Cortex API contracts verified"
     )
     return 0
 
