@@ -860,3 +860,52 @@ func TestStandardSinks_AllowCredentialedLoopbackWithoutInsecure(t *testing.T) {
 		_ = hs.Close(context.Background())
 	}
 }
+
+func TestHTTPBatchSink_MethodDefaultsToPostAndSupportsCustomMethod(t *testing.T) {
+	var mu sync.Mutex
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		methods = append(methods, r.Method)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	defaultSink, err := HTTPBatchSink(HTTPBatchSinkConfig{
+		Endpoint:      server.URL,
+		BatchSize:     1,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("HTTPBatchSink default method: %v", err)
+	}
+	if err := defaultSink.WriteEvent(context.Background(), []byte(`{"msg":"default"}`), nil); err != nil {
+		t.Fatalf("WriteEvent default method: %v", err)
+	}
+	if err := defaultSink.Close(context.Background()); err != nil {
+		t.Fatalf("Close default method: %v", err)
+	}
+
+	putSink, err := HTTPBatchSink(HTTPBatchSinkConfig{
+		Endpoint:      server.URL,
+		Method:        http.MethodPut,
+		BatchSize:     1,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("HTTPBatchSink custom method: %v", err)
+	}
+	if err := putSink.WriteEvent(context.Background(), []byte(`{"msg":"put"}`), nil); err != nil {
+		t.Fatalf("WriteEvent custom method: %v", err)
+	}
+	if err := putSink.Close(context.Background()); err != nil {
+		t.Fatalf("Close custom method: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(methods) != 2 || methods[0] != http.MethodPost || methods[1] != http.MethodPut {
+		t.Fatalf("methods = %v, want [%s %s]", methods, http.MethodPost, http.MethodPut)
+	}
+}

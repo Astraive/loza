@@ -127,17 +127,15 @@ func grpcCredential(ctx context.Context) string {
 	return ""
 }
 
-// grpcRateLimitKey matches the HTTP rate limiter, which keys on X-API-Key or
-// falls back to the raw Authorization header value.
+// grpcRateLimitKey returns the canonical authenticated API key name from ctx,
+// matching the HTTP and WebSocket rate limiter. When no authenticated
+// AuthResult is present, it returns an empty string so unauthenticated callers
+// cannot inject arbitrary map keys.
 func grpcRateLimitKey(ctx context.Context) string {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return ""
+	if result := GetAuthResult(ctx); result != nil && result.Authorized && result.KeyName != "" {
+		return result.KeyName
 	}
-	if key := firstMetadataValue(md, "x-api-key"); key != "" {
-		return key
-	}
-	return firstMetadataValue(md, "authorization")
+	return ""
 }
 
 func firstMetadataValue(md metadata.MD, key string) string {

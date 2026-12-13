@@ -146,7 +146,7 @@ pub mod axum_impl {
     async fn run_with_telemetry<F, Fut, E>(
         logger: Arc<Logger>,
         service_name: String,
-        req: Request,
+        mut req: Request,
         call: F,
     ) -> Result<Response, E>
     where
@@ -213,7 +213,13 @@ pub mod axum_impl {
 
         append_request_attrs(&logger, &mut ctx, &user_agent, &remote_ip);
 
-        let res = call(req).await;
+        let handle = crate::EventHandle::new(ctx);
+        req.extensions_mut().insert(handle.clone());
+
+        #[cfg(feature = "tokio")]
+        let res = crate::scope_event(handle.clone(), async move { call(req).await }).await;
+        #[cfg(not(feature = "tokio"))]
+        let res = crate::with_current_event(handle.clone(), || call(req)).await;
 
         let capture = res.as_ref().ok().map(ResponseCapture::from_response);
         let status = match &res {
@@ -222,14 +228,14 @@ pub mod axum_impl {
         };
         let elapsed = started.elapsed().as_millis() as u64;
         let outcome = if status >= 500 { "error" } else { "success" };
-        append_response_attrs(&logger, &mut ctx, status, elapsed as i64);
-        if let Some(capture) = capture {
-            logger.append(
-                &mut ctx,
-                crate::Int("response_bytes", capture.bytes() as i64),
-            );
-        }
-        if let Err(err) = finish_and_emit(&logger, &mut ctx, outcome) {
+        let emit_result = handle.with_mut(|ctx| {
+            append_response_attrs(&logger, ctx, status, elapsed as i64);
+            if let Some(capture) = capture {
+                logger.append(ctx, crate::Int("response_bytes", capture.bytes() as i64));
+            }
+            finish_and_emit(&logger, ctx, outcome)
+        });
+        if let Err(err) = emit_result {
             tracing::warn!(error = %err, "loza-axum: failed to record http.request event");
         }
 
