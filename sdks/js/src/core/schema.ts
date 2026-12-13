@@ -1,4 +1,5 @@
 import type { EventView } from './event-view.ts';
+import { normalizeErrorInfo, truncateErrorStack } from './errors.ts';
 import { levelName } from './level.ts';
 import { setSafePath } from './prototype-safe.ts';
 
@@ -112,7 +113,7 @@ export class DefaultSchema implements Schema {
       out.timers = view.timers.map(t => ({ ...t }));
     }
     if (view.error) {
-      out.error = { ...view.error };
+      out.error = normalizeErrorInfo(view.error);
     }
 
     return out;
@@ -134,11 +135,12 @@ export class OTelLogSchema implements Schema {
     if (view.requestId) out.request_id = view.requestId;
     if (view.service) out['service.name'] = view.service;
     if (view.error) {
+      const normalized = normalizeErrorInfo(view.error);
       out.error = {
-        type: view.error.type,
-        message: view.error.message,
-        code: (view.error as any).code,
-        retryable: view.error.retryable,
+        type: normalized.type,
+        message: normalized.message,
+        code: normalized.code,
+        retriable: normalized.retriable,
       };
     }
     return out;
@@ -174,8 +176,8 @@ export class ECSchema implements Schema {
       out.error = {
         type: view.error.type,
         message: view.error.message,
-        code: (view.error as any).code,
-        stack: view.error.stack,
+        code: view.error.code,
+        stack: truncateErrorStack(view.error.stack),
       };
     }
     return out;

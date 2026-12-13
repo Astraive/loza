@@ -117,6 +117,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "error_conformance",
+            ("bun", "test", "tests/error-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "javascript",
             "config_precedence",
             ("bun", "test", "tests/facade.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
@@ -163,6 +170,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("bun", "test", "tests/w3c-trace-conformance.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
+        ),
+        Check(
+            "javascript",
+            "async_context",
+            ("bun", "test", "tests/async-context-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "async event context propagation and concurrency isolation",
         ),
         Check(
             "javascript",
@@ -241,6 +255,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "go",
+            "error_conformance",
+            ("go", "test", "./src/core", "-run", "TestErrorConformance"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "go",
             "config_precedence",
             ("go", "test", "./src/core", "-run", "Test.*Config.*"),
             WORKSPACE_ROOT / "sdks" / "go",
@@ -300,6 +321,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("go", "test", "./nethttp", "-run", "TestNetHTTPMiddlewareW3CTraceExtraction"),
             WORKSPACE_ROOT / "sdks" / "go" / "src" / "middleware",
             "W3C Trace Context net/http middleware extraction",
+        ),
+        Check(
+            "go",
+            "async_context",
+            ("go", "test", "./nethttp", "-run", "TestAsyncContextConformance"),
+            WORKSPACE_ROOT / "sdks" / "go" / "src" / "middleware",
+            "async event context propagation and concurrency isolation",
         ),
         Check(
             "go",
@@ -382,6 +410,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "python",
+            "error_conformance",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_error_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "python",
             "config_precedence",
             (sys.executable, "-m", "pytest", "-q", "tests/test_config_loader.py"),
             WORKSPACE_ROOT / "sdks" / "py",
@@ -448,6 +483,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             (sys.executable, "-m", "pytest", "-q", "tests/test_w3c_trace_conformance.py"),
             WORKSPACE_ROOT / "sdks" / "py",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
+        ),
+        Check(
+            "python",
+            "async_context",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_async_context_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "async event context propagation and concurrency isolation",
         ),
         Check(
             "python",
@@ -524,6 +566,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "rust",
+            "error_conformance",
+            ("cargo", "test", "-q", "--test", "error_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "rust",
             "config_precedence",
             ("cargo", "test", "-q", "--test", "config_defaults"),
             WORKSPACE_ROOT / "sdks" / "rs",
@@ -586,6 +635,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--all-features", "--test", "w3c_trace_conformance"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
+        ),
+        Check(
+            "rust",
+            "async_context",
+            ("cargo", "test", "-q", "--all-features", "--test", "async_context_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "async event context propagation and concurrency isolation",
         ),
         Check(
             "rust",

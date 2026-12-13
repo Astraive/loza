@@ -2,6 +2,7 @@ package event
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -13,6 +14,13 @@ type Sink interface {
 	WriteEvent(ctx context.Context, encoded []byte, ev *Event) error
 	Flush(ctx context.Context) error
 	Close(ctx context.Context) error
+}
+
+// BatchSink is an optional delivery contract implemented by sinks that can
+// write multiple encoded wide events in a single round-trip.
+type BatchSink interface {
+	Sink
+	WriteBatch(ctx context.Context, events [][]byte) error
 }
 
 // Level represents collector-side event severity.
@@ -65,8 +73,30 @@ type ErrorInfo struct {
 	Type      string `json:"type,omitempty"`
 	Message   string `json:"message,omitempty"`
 	Code      string `json:"code,omitempty"`
-	Retryable bool   `json:"retryable,omitempty"`
+	Retriable bool   `json:"retriable,omitempty"`
+	Cause     string `json:"cause,omitempty"`
 	Stack     string `json:"stack,omitempty"`
+}
+
+// UnmarshalJSON decodes canonical "retriable" and accepts the legacy "retryable"
+// alias during rollout so older SDK clients ingest cleanly.
+func (e *ErrorInfo) UnmarshalJSON(data []byte) error {
+	type alias ErrorInfo
+	var raw struct {
+		alias
+		RetriableExplicit *bool `json:"retriable"`
+		RetryableAlias    *bool `json:"retryable"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*e = ErrorInfo(raw.alias)
+	if raw.RetriableExplicit != nil {
+		e.Retriable = *raw.RetriableExplicit
+	} else if raw.RetryableAlias != nil {
+		e.Retriable = *raw.RetryableAlias
+	}
+	return nil
 }
 
 // Event is the collector's optional typed view for sinks that benefit from

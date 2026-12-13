@@ -10,7 +10,7 @@ readme = "README.md"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+serde_yaml_ng = "0.10"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 fastrand = "2"
 flate2 = "1"
@@ -28,14 +28,16 @@ tower = { version = "0.4", optional = true }
 http = { version = "1", optional = true }
 hyper = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]
 default = []
+tokio = ["dep:tokio"]
 actix = ["dep:actix-web", "dep:futures-util"]
 axum = ["dep:axum", "dep:tower", "dep:hyper", "dep:tracing"]
 tower = ["dep:tower", "dep:http", "dep:futures-util"]

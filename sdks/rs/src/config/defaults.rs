@@ -65,7 +65,7 @@ impl Config {
             stats_handler: None,
             deployment_id: String::new(),
             include_host: false,
-            panic_recovery: false,
+            panic_recovery: true,
             security: SecurityConfig::default(),
             async_config: AsyncConfig::default(),
             timeout_ms: 2_000,

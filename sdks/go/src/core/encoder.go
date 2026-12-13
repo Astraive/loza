@@ -191,7 +191,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			w.AppendStringField("cause", ev.Error.Cause)
 		}
 		if ev.Error.Stack != "" {
-			w.AppendStringField("stack", ev.Error.Stack)
+			w.AppendStringField("stack", truncateErrorStack(ev.Error.Stack))
 		}
 		w.EndObject()
 	}

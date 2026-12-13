@@ -251,8 +251,8 @@ describe('Canonical key parity', () => {
     assert.equal(Platform('ios').key, 'device.platform');
   });
 
-  it('Retryable uses error.retryable', () => {
-    assert.equal(Retryable(true).key, 'error.retryable');
+  it('Retryable uses error.retriable', () => {
+    assert.equal(Retryable(true).key, 'error.retriable');
   });
 });
 
