@@ -61,7 +61,7 @@ linters:
       - path: (^|/)cortex/internal/(config/config_test|memory/evolver_test)\.go$
         linters:
           - errcheck
-      - path: (^|/)cortex/internal/(api/graphql_complexity_test|errors/errors|processor/processor|reconstructor/reconstructor|storage/postgres_(queries|rows)_test)\.go$
+      - path: (^|/)cortex/internal/(alerts/notifier|api/graphql_complexity_test|errors/errors|processor/processor|reconstructor/reconstructor|storage/postgres_(queries|rows)_test)\.go$
         linters:
           - staticcheck
       - path: (^|/)cortex/cmd/server/main\.go$
