@@ -16,6 +16,8 @@ import (
 	lozav1 "github.com/astraive/loza/gen/go/loza/core"
 	"github.com/rs/zerolog/log"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -141,6 +143,8 @@ func (s *GRPCServer) Start(ctx context.Context) error {
 	lozav1.RegisterLozaIngestServer(s.srv, &lozaIngestSvcServer{state: s.state})
 	lozav1.RegisterCollectorIngestServer(s.srv, &collectorIngestServer{state: s.state})
 	collectorlogsv1.RegisterLogsServiceServer(s.srv, &otlpLogsServiceServer{state: s.state})
+	collectortracev1.RegisterTraceServiceServer(s.srv, &otlpTraceServiceServer{state: s.state})
+	collectormetricsv1.RegisterMetricsServiceServer(s.srv, &otlpMetricsServiceServer{state: s.state})
 
 	var err error
 	s.lis, err = net.Listen("tcp", s.cfg.Port)
@@ -228,6 +232,16 @@ type otlpLogsServiceServer struct {
 	state State
 }
 
+type otlpTraceServiceServer struct {
+	collectortracev1.UnimplementedTraceServiceServer
+	state State
+}
+
+type otlpMetricsServiceServer struct {
+	collectormetricsv1.UnimplementedMetricsServiceServer
+	state State
+}
+
 func (s *logIngestSvcServer) Push(ctx context.Context, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
 	return ingestGRPCBatch(ctx, s.state, batch)
 }
@@ -311,37 +325,89 @@ func ingestGRPCBatch(ctx context.Context, state State, batch *lozav1.RawEventBat
 	return resp, nil
 }
 
-func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1.ExportLogsServiceRequest) (*collectorlogsv1.ExportLogsServiceResponse, error) {
-	events, err := otlpconv.ConvertExportLogsRequest(req, otlpconv.Config{
+func otlpGRPCConfig() otlpconv.Config {
+	return otlpconv.Config{
 		SchemaVersion:  "v1",
 		EventVersion:   "v1",
 		DefaultService: "otlp",
-	})
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "otlp conversion failed: %v", err)
 	}
-	res, err := s.state.IngestBatch(ctx, events)
+}
+
+func ingestOTLPGRPC(ctx context.Context, state State, events [][]byte) (int64, error) {
+	if len(events) == 0 {
+		return 0, nil
+	}
+	res, err := state.IngestBatch(ctx, events)
 	if ingest.IsThrottledError(err) {
 		log.Warn().Err(err).Msg("otlp grpc ingest throttled")
-		return nil, status.Error(codes.ResourceExhausted, "OTLP ingestion rate limit exceeded")
+		return 0, status.Error(codes.ResourceExhausted, "OTLP ingestion rate limit exceeded")
 	}
 	if err != nil || res.Rejected > 0 {
 		log.Error().Err(err).Int("accepted", res.Accepted).Int("rejected", res.Rejected).Msg("otlp grpc ingest failed")
-		return nil, status.Error(codes.Unavailable, "OTLP ingestion temporarily unavailable")
+		return 0, status.Error(codes.Unavailable, "OTLP ingestion temporarily unavailable")
 	}
 	nonRetryable := res.Invalid + res.Quarantined
 	if res.Accepted == 0 && nonRetryable > 0 {
-		return nil, status.Error(codes.InvalidArgument, "all log records failed validation")
+		return 0, status.Error(codes.InvalidArgument, "all records failed validation")
 	}
-	if res.Accepted > 0 && nonRetryable > 0 {
-		return &collectorlogsv1.ExportLogsServiceResponse{
-			PartialSuccess: &collectorlogsv1.ExportLogsPartialSuccess{
-				RejectedLogRecords: int64(nonRetryable),
-				ErrorMessage:       "some log records failed validation",
-			},
-		}, nil
+	return int64(nonRetryable), nil
+}
+
+func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1.ExportLogsServiceRequest) (*collectorlogsv1.ExportLogsServiceResponse, error) {
+	events, err := otlpconv.ConvertExportLogsRequest(req, otlpGRPCConfig())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "otlp conversion failed")
 	}
-	return &collectorlogsv1.ExportLogsServiceResponse{}, nil
+	rejected, err := ingestOTLPGRPC(ctx, s.state, events)
+	if err != nil {
+		return nil, err
+	}
+	resp := &collectorlogsv1.ExportLogsServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &collectorlogsv1.ExportLogsPartialSuccess{
+			RejectedLogRecords: rejected,
+			ErrorMessage:       "some log records failed validation",
+		}
+	}
+	return resp, nil
+}
+
+func (s *otlpTraceServiceServer) Export(ctx context.Context, req *collectortracev1.ExportTraceServiceRequest) (*collectortracev1.ExportTraceServiceResponse, error) {
+	events, err := otlpconv.ConvertExportTraceRequest(req, otlpGRPCConfig())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "otlp conversion failed")
+	}
+	rejected, err := ingestOTLPGRPC(ctx, s.state, events)
+	if err != nil {
+		return nil, err
+	}
+	resp := &collectortracev1.ExportTraceServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &collectortracev1.ExportTracePartialSuccess{
+			RejectedSpans: rejected,
+			ErrorMessage:  "some spans failed validation",
+		}
+	}
+	return resp, nil
+}
+
+func (s *otlpMetricsServiceServer) Export(ctx context.Context, req *collectormetricsv1.ExportMetricsServiceRequest) (*collectormetricsv1.ExportMetricsServiceResponse, error) {
+	events, err := otlpconv.ConvertExportMetricsRequest(req, otlpGRPCConfig())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, "otlp conversion failed")
+	}
+	rejected, err := ingestOTLPGRPC(ctx, s.state, events)
+	if err != nil {
+		return nil, err
+	}
+	resp := &collectormetricsv1.ExportMetricsServiceResponse{}
+	if rejected > 0 {
+		resp.PartialSuccess = &collectormetricsv1.ExportMetricsPartialSuccess{
+			RejectedDataPoints: rejected,
+			ErrorMessage:       "some metric data points failed validation",
+		}
+	}
+	return resp, nil
 }
 
 // collectorIngestServer implements the CollectorIngest gRPC service for SDK lightweight connectors.

@@ -107,6 +107,20 @@ type TopologyStore interface {
 	GetHistory(ctx context.Context, service string) ([]*models.ServiceAlias, error)
 }
 
+// EventAnchorStore is an optional EventStore extension that returns the
+// earliest persisted event ID for each trace or incident without decoding
+// full event rows.
+type EventAnchorStore interface {
+	FindTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error)
+	FindIncidentAnchorIDs(ctx context.Context, incidentIDs []string) (map[string]string, error)
+}
+
+// BatchTopologyStore is an optional TopologyStore extension that fetches all
+// alias records for a set of service aliases in a single query.
+type BatchTopologyStore interface {
+	GetAliasesBatch(ctx context.Context, aliases []string) (map[string][]*models.ServiceAlias, error)
+}
+
 type GraphStore interface {
 	SaveNode(ctx context.Context, node *models.Node) error
 	GetNode(ctx context.Context, id string) (*models.Node, error)
@@ -115,6 +129,13 @@ type GraphStore interface {
 	SaveEdge(ctx context.Context, edge *models.Edge) error
 	GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error)
 	Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error)
+}
+
+// BatchGraphStore is an optional GraphStore extension that persists a batch of
+// nodes and edges atomically in a single transaction, upserting all nodes
+// before inserting any edges to preserve foreign-key integrity.
+type BatchGraphStore interface {
+	SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error
 }
 
 type IncidentStore interface {
