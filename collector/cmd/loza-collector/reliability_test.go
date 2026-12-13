@@ -45,6 +45,18 @@ func (s *capturedSink) Len() int {
 	return len(s.events)
 }
 
+func (s *capturedSink) Events() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]byte, len(s.events))
+	for i, ev := range s.events {
+		cp := make([]byte, len(ev))
+		copy(cp, ev)
+		out[i] = cp
+	}
+	return out
+}
+
 type shutdownOrderSink struct {
 	started             chan struct{}
 	release             chan struct{}
@@ -825,6 +837,220 @@ func (s *failFirstNSink) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.events)
+}
+
+func TestSpoolLargeReplayConcurrentDeliveryInOrder(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 16 * 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.spoolFsync = false
+
+	const totalEvents = 300
+	padding := strings.Repeat("x", 8100)
+	var spoolBuf bytes.Buffer
+	for i := 0; i < totalEvents; i++ {
+		line := fmt.Sprintf(`{"event_id":"large-replay-%05d","event":"batch","timestamp":"2026-12-12T00:00:00Z","pad":"%s"}`+"\n", i, padding)
+		spoolBuf.WriteString(line)
+	}
+	if spoolBuf.Len() <= 2*1024*1024 {
+		t.Fatalf("seeded spool size = %d, want > 2 MiB", spoolBuf.Len())
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, spoolBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("seed large spool: %v", err)
+	}
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	sink := &capturedSink{}
+	var state collectorState
+	state.setConfig(cfg)
+	state.ingestSink = sink
+	state.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state.rng = randSourceForTests()
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == totalEvents && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state.closeReliability()
+
+	events := sink.Events()
+	if len(events) != totalEvents {
+		t.Fatalf("delivered events = %d, want %d (spool_bytes=%d)", len(events), totalEvents, state.metrics.spoolBytes.Load())
+	}
+	for i, raw := range events {
+		var payload struct {
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("decode delivered event %d: %v", i, err)
+		}
+		wantID := fmt.Sprintf("large-replay-%05d", i)
+		if payload.EventID != wantID {
+			t.Fatalf("event[%d].event_id = %q, want %q", i, payload.EventID, wantID)
+		}
+	}
+
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap warning during large replay: %s", logs.String())
+	}
+
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat compacted spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("compacted spool size = %d, want 0", st.Size())
+	}
+
+	posData, err := os.ReadFile(spoolPath + ".pos")
+	if err != nil {
+		t.Fatalf("read spool pos file: %v", err)
+	}
+	var pos struct {
+		ProcessedPos int64 `json:"processed_pos"`
+	}
+	if err := json.Unmarshal(posData, &pos); err != nil {
+		t.Fatalf("decode spool pos file: %v", err)
+	}
+	if pos.ProcessedPos != 0 {
+		t.Fatalf("persisted processed_pos = %d, want 0", pos.ProcessedPos)
+	}
+}
+
+func TestSpoolRestartRecoversFromZeroByteSpoolWithStalePos(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	posPath := spoolPath + ".pos"
+	if err := os.WriteFile(spoolPath, nil, 0o600); err != nil {
+		t.Fatalf("seed empty spool: %v", err)
+	}
+	if err := os.WriteFile(posPath, []byte(`{"processed_pos":4096,"event_count":10}`), 0o600); err != nil {
+		t.Fatalf("seed stale pos file: %v", err)
+	}
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	// First restart: 0-byte spool with stale non-zero .pos must reset checkpoint to 0
+	// and persist it so newly ingested events survive a second restart.
+	var state1 collectorState
+	state1.setConfig(cfg)
+	state1.ingestSink = errSink{err: context.DeadlineExceeded}
+	state1.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state1.rng = randSourceForTests()
+	state1.ready.Store(true)
+	state1.sinkHealthy.Store(true)
+	state1.spoolHealthy.Store(true)
+	state1.diskHealthy.Store(true)
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability (restart 1): %v", err)
+	}
+
+	state1.spoolMu.Lock()
+	resetPos := state1.spoolProcessedPos
+	state1.spoolMu.Unlock()
+	if resetPos != 0 {
+		state1.closeReliability()
+		t.Fatalf("spoolProcessedPos after recovery = %d, want 0", resetPos)
+	}
+
+	posData, err := os.ReadFile(posPath)
+	if err != nil {
+		state1.closeReliability()
+		t.Fatalf("read reset pos file: %v", err)
+	}
+	var pos struct {
+		ProcessedPos int64 `json:"processed_pos"`
+	}
+	if err := json.Unmarshal(posData, &pos); err != nil {
+		state1.closeReliability()
+		t.Fatalf("decode reset pos file: %v", err)
+	}
+	if pos.ProcessedPos != 0 {
+		state1.closeReliability()
+		t.Fatalf("persisted processed_pos after recovery = %d, want 0", pos.ProcessedPos)
+	}
+
+	for _, id := range []string{"stale-recover-1", "stale-recover-2"} {
+		rec := httptest.NewRecorder()
+		body := fmt.Sprintf(`{"event_id":%q,"event":"after-reset"}`, id)
+		state1.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body)))
+		if rec.Code != http.StatusAccepted {
+			state1.closeReliability()
+			t.Fatalf("ingest %s status = %d, want 202", id, rec.Code)
+		}
+	}
+	state1.closeReliability()
+
+	// Second restart with a healthy sink must deliver all newly ingested events.
+	sink := &capturedSink{}
+	var state2 collectorState
+	state2.setConfig(cfg)
+	state2.ingestSink = sink
+	state2.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state2.rng = randSourceForTests()
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability (restart 2): %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 2 && state2.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state2.closeReliability()
+
+	events := sink.Events()
+	if len(events) != 2 {
+		t.Fatalf("delivered events after second restart = %d, want 2", len(events))
+	}
+	wantIDs := []string{"stale-recover-1", "stale-recover-2"}
+	for i, raw := range events {
+		var payload struct {
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			t.Fatalf("decode event %d: %v", i, err)
+		}
+		if payload.EventID != wantIDs[i] {
+			t.Fatalf("event[%d].event_id = %q, want %q", i, payload.EventID, wantIDs[i])
+		}
+	}
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap warning: %s", logs.String())
+	}
 }
 
 func TestSpoolBackpressureDoesNotDeadlockDeliveryWorker(t *testing.T) {

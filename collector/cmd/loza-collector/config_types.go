@@ -343,7 +343,7 @@ type collectorState struct {
 	spoolPosFile        string
 	spoolBadFile        string
 	spoolProcessedPos   int64
-	spoolReplayActive   bool
+	spoolReplaying      bool
 	spoolMu             sync.Mutex
 	enqueueMu           sync.Mutex
 	deliveryQueue       chan spoolDelivery
@@ -357,7 +357,7 @@ type collectorState struct {
 	dedupeCache         *processing.MemoryDedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
-	tailMu              sync.Mutex
+	tailMu              sync.RWMutex
 	tailSubscribers     map[chan []byte]struct{}
 	processorMu         sync.RWMutex
 	processor           *processing.Processor

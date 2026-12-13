@@ -70,13 +70,41 @@ cd cortex
 go build -o cortex.exe ./cmd/server
 ```
 
-### Run
+### Run (Local Development)
+
+For local development without PostgreSQL or API keys, use `--dev` or the local DuckDB config (`configs/local/config.yaml`). Both bind to `127.0.0.1:9312`, store data in `./cortex.local.db`, disable authentication, and log a non-production warning:
 
 ```bash
+./cortex.exe --dev
+```
+
+Or with the explicit local config file:
+
+```bash
+./cortex.exe -config configs/local/config.yaml
+```
+
+From the monorepo root, you can also use the LOZA CLI:
+
+```bash
+loza dev          # Starts Collector (:9308) + Cortex (127.0.0.1:9312) with local DuckDB configs
+loza cortex run   # Starts Cortex standalone with configs/local/config.yaml
+```
+
+> **Note:** `--dev` is rejected when `CORTEX_ENV=production` (or `prod`).
+
+### Run (Production)
+
+The default configuration (`configs/loza-cortex.defaults.yaml`) enforces PostgreSQL with TLS (`ssl_mode: require`) and API key authentication (`authentication.enabled: true`):
+
+```bash
+export CORTEX_API_KEYS="ops:your-secret-key:admin"
+export CORTEX_HMAC_SECRET="your-random-hmac-secret"
 ./cortex.exe -config configs/loza-cortex.defaults.yaml
 ```
 
-Or omit `-config` to load the built-in default configuration:
+Omitting `-config` also loads `configs/loza-cortex.defaults.yaml` (plus any runtime override file and environment variables):
+
 ```bash
 ./cortex.exe
 ```
