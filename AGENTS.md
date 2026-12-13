@@ -55,6 +55,24 @@ for mod in . src/middleware src/integrations bench tests/integration examples/ht
 done
 ```
 
+## Protobuf Tooling and Code Generation
+
+Use the pinned `Makefile` targets instead of downloading `protoc` manually:
+
+```bash
+# Install pinned protoc (verified via SHA-256 into GOPATH without sudo) and Go protoc plugins
+make proto-tools
+
+# Regenerate Go protobuf code under gen/go/loza/core
+make proto
+
+# Verify committed protobuf outputs match proto sources
+make check-proto
+
+# Full bootstrap (regenerate protobufs and verify gen/go builds)
+make bootstrap
+```
+
 ## Rust SDK (`sdks/rs`)
 
 Runs all library, integration, and example test targets automatically (matches `.github/workflows/sdks-rs.yml`):
@@ -88,9 +106,9 @@ python -m pytest -q scripts/
 
 ## Workflow Security Guardrail
 
-Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs and declare read-only top-level permissions (matches `.github/workflows/workflow-security.yml`):
+Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs, declare read-only top-level permissions, and verify downloaded archives with `sha256sum -c` or `shasum -a 256 -c` before extracting them (matches `.github/workflows/workflow-security.yml`):
 
 ```bash
-python scripts/test_check_workflow_security.py -v
-python scripts/check-workflow-security.py
+python3 scripts/test_check_workflow_security.py -v
+python3 scripts/check-workflow-security.py
 ```
