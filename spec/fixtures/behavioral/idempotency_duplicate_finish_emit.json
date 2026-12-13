@@ -1,0 +1,29 @@
+{
+  "schema_version": "v1",
+  "name": "idempotency_duplicate_finish_emit",
+  "domain": "idempotency",
+  "description": "Duplicate finish and duplicate emit calls on an event do not overwrite the original outcome or emit a second payload.",
+  "params": {
+    "service": "checkout",
+    "event": "order.submit",
+    "kind": "event"
+  },
+  "attrs": {
+    "order.id": "ord_idem_1"
+  },
+  "finish": {
+    "outcome": "success"
+  },
+  "duplicate_finish": {
+    "outcome": "error"
+  },
+  "duplicate_emit": true,
+  "expected": {
+    "emitted_count": 1,
+    "equals": {
+      "service": "checkout",
+      "event": "order.submit",
+      "outcome": "success"
+    }
+  }
+}
