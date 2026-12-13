@@ -80,7 +80,7 @@ func TestBackgroundFlushErrorIsSurfaced(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
 	// Buffer a record so the background flush has a batch to upload.
-	if _, _, err := s.appendLocked([]byte(`{"id":"e1"}`)); err != nil {
+	if err := s.WriteEvent(context.Background(), []byte(`{"id":"e1"}`), nil); err != nil {
 		t.Fatalf("buffer event: %v", err)
 	}
 
@@ -117,7 +117,7 @@ func TestBackgroundFlushErrorIsLoggedWhenNoHandler(t *testing.T) {
 	s := gotSink.(*sink)
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	if _, _, err := s.appendLocked([]byte(`{"id":"e1"}`)); err != nil {
+	if err := s.WriteEvent(context.Background(), []byte(`{"id":"e1"}`), nil); err != nil {
 		t.Fatalf("buffer event: %v", err)
 	}
 
