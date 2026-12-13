@@ -2,7 +2,10 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -50,4 +53,58 @@ func TestCollectorBackedEventStoreWritesAreNotSilentlyDiscarded(t *testing.T) {
 			t.Fatalf("SaveBatch error %q does not report the dropped event count", err)
 		}
 	})
+}
+
+func TestCollectorBackedEventStoreAnchorLookupsUseLimitOne(t *testing.T) {
+	var queries []string
+	var limits []int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		queries = append(queries, req.Query)
+		limits = append(limits, req.Limit)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"columns":["raw","ts"],"rows":[{"raw":"{\"event_id\":\"anchor-evt-1\",\"timestamp\":\"2026-05-01T10:00:00Z\",\"service\":\"checkout\",\"event\":\"checkout.request\"}","ts":"2026-05-01T10:00:00Z"}],"row_count":1}`))
+	}))
+	defer server.Close()
+
+	store := newCollectorBackedEventStore(config.CollectorConfig{URL: server.URL, Collector: "test-collector"})
+	anchorStore, ok := store.(EventAnchorStore)
+	if !ok {
+		t.Fatal("collectorBackedEventStore must implement EventAnchorStore")
+	}
+
+	traceAnchors, err := anchorStore.FindTraceAnchorIDs(context.Background(), []string{"trace-1"})
+	if err != nil {
+		t.Fatalf("FindTraceAnchorIDs: %v", err)
+	}
+	if traceAnchors["trace-1"] != "anchor-evt-1" {
+		t.Fatalf("FindTraceAnchorIDs = %+v, want anchor-evt-1", traceAnchors)
+	}
+
+	incAnchors, err := anchorStore.FindIncidentAnchorIDs(context.Background(), []string{"inc-1"})
+	if err != nil {
+		t.Fatalf("FindIncidentAnchorIDs: %v", err)
+	}
+	if incAnchors["inc-1"] != "anchor-evt-1" {
+		t.Fatalf("FindIncidentAnchorIDs = %+v, want anchor-evt-1", incAnchors)
+	}
+
+	if len(queries) != 2 {
+		t.Fatalf("expected 2 collector queries, got %d", len(queries))
+	}
+	for i, q := range queries {
+		if limits[i] != 1 && !strings.Contains(q, "limit 1") {
+			t.Fatalf("query[%d] = %q (limit=%d), want limit 1 (not 1000)", i, q, limits[i])
+		}
+		if limits[i] == 1000 || strings.Contains(q, "limit 1000") {
+			t.Fatalf("query[%d] = %q (limit=%d) must not use limit 1000", i, q, limits[i])
+		}
+	}
 }
