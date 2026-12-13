@@ -412,3 +412,175 @@ func TestDuckDBSingleRowLookupsMapErrNoRowsToErrNotFound(t *testing.T) {
 		t.Errorf("Signatures().Get() error = %v, want ErrNotFound", err)
 	}
 }
+
+func TestDuckDBEventStoreSaveAndSaveBatchAreIdempotent(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "idempotent-events.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	evt1 := &models.Event{
+		ID:         "evt-1",
+		Timestamp:  now,
+		Kind:       models.EventKindLog,
+		Service:    "api",
+		Provenance: "http",
+		CreatedAt:  now,
+	}
+	evt2 := &models.Event{
+		ID:         "evt-2",
+		Timestamp:  now.Add(time.Second),
+		Kind:       models.EventKindMetric,
+		Service:    "db",
+		Provenance: "http",
+		CreatedAt:  now,
+	}
+
+	if err := stor.Events().Save(ctx, evt1, nil); err != nil {
+		t.Fatalf("first Save: %v", err)
+	}
+	if err := stor.Events().Save(ctx, evt1, nil); err != nil {
+		t.Fatalf("duplicate Save should be idempotent, got: %v", err)
+	}
+
+	if err := stor.Events().SaveBatch(ctx, []*models.Event{evt1, evt2}, nil); err != nil {
+		t.Fatalf("SaveBatch with duplicate + new event: %v", err)
+	}
+	if err := stor.Events().SaveBatch(ctx, []*models.Event{evt1, evt2}, nil); err != nil {
+		t.Fatalf("duplicate SaveBatch should be idempotent, got: %v", err)
+	}
+
+	all, err := stor.Events().List(ctx, 10, 0)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("expected 2 events after duplicate saves, got %d", len(all))
+	}
+}
+
+func TestDuckDBGraphStoreNodesExistEnsureNodeAndStubUpgradeWithEdges(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "graph-stubs.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	graph := stor.Graph()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Empty lookup returns empty map without error.
+	empty, err := graph.NodesExist(ctx, nil)
+	if err != nil {
+		t.Fatalf("NodesExist(nil): %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("NodesExist(nil) = %v, want empty", empty)
+	}
+
+	// Save source event node and ensure a placeholder target node.
+	srcNode := &models.Node{
+		ID:        "evt-src",
+		Type:      models.NodeTypeLog,
+		Label:     "log",
+		CreatedAt: now,
+	}
+	if err := graph.SaveNode(ctx, srcNode); err != nil {
+		t.Fatalf("SaveNode(src): %v", err)
+	}
+
+	stubNode := &models.Node{
+		ID:    "evt-target",
+		Type:  models.NodeTypeLog,
+		Label: "evt-target",
+		Attributes: map[string]any{
+			"placeholder": true,
+			"link_type":   "depends_on",
+		},
+		CreatedAt: now,
+	}
+	if err := stubNode.Validate(); err != nil {
+		t.Fatalf("stub node failed Validate(): %v", err)
+	}
+	if err := graph.EnsureNode(ctx, stubNode); err != nil {
+		t.Fatalf("EnsureNode(stub): %v", err)
+	}
+
+	// NodesExist returns both existing nodes and omits missing ones.
+	exists, err := graph.NodesExist(ctx, []string{"evt-src", "evt-target", "evt-missing", "evt-src", ""})
+	if err != nil {
+		t.Fatalf("NodesExist: %v", err)
+	}
+	if !exists["evt-src"] || !exists["evt-target"] || exists["evt-missing"] {
+		t.Fatalf("NodesExist = %v, want evt-src=true, evt-target=true, evt-missing=false", exists)
+	}
+
+	// Save an edge referencing the stub node (enforcing DuckDB FK constraints).
+	edge := &models.Edge{
+		ID:         "evt-src->evt-target:depends_on",
+		FromNodeID: "evt-src",
+		ToNodeID:   "evt-target",
+		Type:       models.EdgeTypeDependsOn,
+		Weight:     1.0,
+		CreatedAt:  now,
+	}
+	if err := graph.SaveEdge(ctx, edge); err != nil {
+		t.Fatalf("SaveEdge to stub node: %v", err)
+	}
+
+	// Now upgrade the stub node with a real metric event node via SaveNode.
+	upgraded := &models.Node{
+		ID:    "evt-target",
+		Type:  models.NodeTypeMetric,
+		Label: "metric",
+		Attributes: map[string]any{
+			"service":     "payments",
+			"metric_name": "latency_ms",
+		},
+		CreatedAt: now,
+	}
+	if err := graph.SaveNode(ctx, upgraded); err != nil {
+		t.Fatalf("SaveNode(upgrade stub): %v", err)
+	}
+
+	// Calling EnsureNode afterwards must NOT overwrite the upgraded real node.
+	if err := graph.EnsureNode(ctx, stubNode); err != nil {
+		t.Fatalf("EnsureNode after upgrade: %v", err)
+	}
+
+	gotNode, err := graph.GetNode(ctx, "evt-target")
+	if err != nil {
+		t.Fatalf("GetNode(evt-target): %v", err)
+	}
+	if gotNode.Type != models.NodeTypeMetric {
+		t.Errorf("upgraded node type = %q, want %q", gotNode.Type, models.NodeTypeMetric)
+	}
+	if gotNode.Label != "metric" {
+		t.Errorf("upgraded node label = %q, want %q", gotNode.Label, "metric")
+	}
+	if gotNode.Attributes["service"] != "payments" {
+		t.Errorf("upgraded node attributes = %v, want service=payments", gotNode.Attributes)
+	}
+	if _, hasPlaceholder := gotNode.Attributes["placeholder"]; hasPlaceholder {
+		t.Errorf("upgraded node should no longer have placeholder attribute: %v", gotNode.Attributes)
+	}
+
+	// Existing edge must still be intact.
+	edges, err := graph.GetEdges(ctx, "evt-target", "")
+	if err != nil {
+		t.Fatalf("GetEdges(evt-target): %v", err)
+	}
+	if len(edges) != 1 || edges[0].ID != edge.ID {
+		t.Fatalf("GetEdges(evt-target) = %+v, want [%s]", edges, edge.ID)
+	}
+}

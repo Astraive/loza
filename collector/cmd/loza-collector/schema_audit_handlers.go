@@ -198,6 +198,9 @@ func (s *collectorState) handlePIIAudit(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
+	if rejectUnsupportedScopedOperation(w, r) {
+		return
+	}
 
 	var req piiAuditRequest
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req)
@@ -518,7 +521,7 @@ func (s *collectorState) applyBlueprint(bp Blueprint) error {
 		if params != "" {
 			safeParams := true
 			for _, c := range params {
-				if !((c >= '0' && c <= '9') || c == '(' || c == ')' || c == ',' || c == ' ') {
+				if (c < '0' || c > '9') && c != '(' && c != ')' && c != ',' && c != ' ' {
 					safeParams = false
 					break
 				}

@@ -3,11 +3,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, cast, runtime_checkable
 from urllib.parse import quote
 
 from ..sinks.stdout import StdoutSink
-from ..generated.spec_contract import LOZA_EVENT_VERSION, LOZA_INGEST_API_VERSION, LOZA_SPEC_VERSION
+from ..generated.spec_contract import (
+    LOZA_EVENT_VERSION,
+    LOZA_INGEST_API_VERSION,
+    LOZA_SPEC_VERSION,
+    MAX_ATTRS_DEPTH,
+    MAX_ATTR_VALUE_LENGTH,
+    MAX_EVENT_BYTES,
+)
 from .env import get_env, get_env_bool, get_env_int
 
 __all__ = [
@@ -120,9 +127,10 @@ class AsyncConfig:
 class SecurityConfig:
     redact_by_default: bool = True
     allow_pii: bool = False
-    max_field_bytes: int = 4096
-    max_event_bytes: int = 256 * 1024
+    max_field_bytes: int = MAX_ATTR_VALUE_LENGTH
+    max_event_bytes: int = MAX_EVENT_BYTES
     max_attr_count: int = 512
+    max_attrs_depth: int = MAX_ATTRS_DEPTH
     drop_oversized_events: bool = True
     # Secret salt for keyed pseudonymization of sensitive values. Kept out of
     # repr() so it is never leaked by logging the config.
@@ -625,12 +633,14 @@ def _merge_code_config(base: Config, code: Config) -> Config:
         base.security.redact_by_default = code.security.redact_by_default
     if code.security.allow_pii:
         base.security.allow_pii = code.security.allow_pii
-    if code.security.max_field_bytes != 4096:
+    if code.security.max_field_bytes != MAX_ATTR_VALUE_LENGTH:
         base.security.max_field_bytes = code.security.max_field_bytes
-    if code.security.max_event_bytes != 256 * 1024:
+    if code.security.max_event_bytes != MAX_EVENT_BYTES:
         base.security.max_event_bytes = code.security.max_event_bytes
     if code.security.max_attr_count != 512:
         base.security.max_attr_count = code.security.max_attr_count
+    if code.security.max_attrs_depth != MAX_ATTRS_DEPTH:
+        base.security.max_attrs_depth = code.security.max_attrs_depth
     if not code.security.drop_oversized_events:
         base.security.drop_oversized_events = code.security.drop_oversized_events
     if code.security.hash_salt:
@@ -672,24 +682,31 @@ def _find_user_config_path() -> Path | None:
 
 
 def _config_from_mapping(data: dict[str, Any]) -> Config:
-    async_map = data.get("async_config") if isinstance(data.get("async_config"), dict) else {}
-    security_map = data.get("security") if isinstance(data.get("security"), dict) else {}
-    field_map = data.get("field_naming") if isinstance(data.get("field_naming"), dict) else {}
+    raw_async = data.get("async_config")
+    async_map: dict[str, Any] = raw_async if isinstance(raw_async, dict) else {}
+    raw_security = data.get("security")
+    security_map: dict[str, Any] = raw_security if isinstance(raw_security, dict) else {}
+    raw_field = data.get("field_naming")
+    field_map: dict[str, Any] = raw_field if isinstance(raw_field, dict) else {}
     return Config(
         service=str(data.get("service", "")),
         version=str(data.get("version", "")),
         environment=str(data.get("environment", "development")),
         region=str(data.get("region", "")),
         level=str(data.get("level", "info")),
-        strict=_UNSET_FALSE if "strict" not in data else bool(data["strict"]),
+        strict=cast(bool, _UNSET_FALSE) if "strict" not in data else bool(data["strict"]),
         collector_endpoint=str(data.get("collector_endpoint", "")),
         collector_name=str(data.get("collector_name", "")),
         api_key=str(data.get("api_key", "")),
         username=str(data.get("username", "")),
         password=str(data.get("password", "")),
-        duplicate_policy=_UNSET_CANONICAL if "duplicate_policy" not in data else str(data["duplicate_policy"]),
+        duplicate_policy=cast(str, _UNSET_CANONICAL)
+        if "duplicate_policy" not in data
+        else str(data["duplicate_policy"]),
         checkpoint_emit_immediately=(
-            _UNSET_FALSE if "checkpoint_emit_immediately" not in data else bool(data["checkpoint_emit_immediately"])
+            cast(bool, _UNSET_FALSE)
+            if "checkpoint_emit_immediately" not in data
+            else bool(data["checkpoint_emit_immediately"])
         ),
         deployment_id=str(data.get("deployment_id", "")),
         include_host=bool(data.get("include_host", False)),
@@ -703,7 +720,7 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
         retry=bool(data.get("retry", False)),
         timeout=float(data.get("timeout", 0.0)),
         async_config=AsyncConfig(
-            enabled=_UNSET_FALSE if "enabled" not in async_map else bool(async_map["enabled"]),
+            enabled=cast(bool, _UNSET_FALSE) if "enabled" not in async_map else bool(async_map["enabled"]),
             queue_size=int(async_map.get("queue_size", 8192)),
             workers=int(async_map.get("workers", 1)),
             max_batch_bytes=int(async_map.get("max_batch_bytes", 256 * 1024)),
@@ -713,9 +730,10 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
         security=SecurityConfig(
             redact_by_default=bool(security_map.get("redact_by_default", True)),
             allow_pii=bool(security_map.get("allow_pii", False)),
-            max_field_bytes=int(security_map.get("max_field_bytes", 4096)),
-            max_event_bytes=int(security_map.get("max_event_bytes", 256 * 1024)),
+            max_field_bytes=int(security_map.get("max_field_bytes", MAX_ATTR_VALUE_LENGTH)),
+            max_event_bytes=int(security_map.get("max_event_bytes", MAX_EVENT_BYTES)),
             max_attr_count=int(security_map.get("max_attr_count", 512)),
+            max_attrs_depth=int(security_map.get("max_attrs_depth", MAX_ATTRS_DEPTH)),
             drop_oversized_events=bool(security_map.get("drop_oversized_events", True)),
             hash_salt=str(security_map.get("hash_salt", "")),
         ),

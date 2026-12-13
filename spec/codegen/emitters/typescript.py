@@ -236,6 +236,10 @@ export const LOZA_INGEST_API_VERSION = {json.dumps(contract["api_version"])};
 export const MAX_EVENT_BYTES = {limits["max_event_size_bytes"]};
 export const MAX_BATCH_EVENTS = {limits["max_batch_events"]};
 export const MAX_BATCH_BYTES = {limits["max_batch_size_bytes"]};
+export const MAX_ATTRS_DEPTH = {limits["max_attrs_depth"]};
+export const MAX_ATTR_KEY_LENGTH = {limits["max_attr_key_length"]};
+export const MAX_ATTR_VALUE_LENGTH = {limits["max_attr_value_length"]};
+export const MAX_ERROR_STACK_LENGTH = {limits["max_error_stack_length"]};
 
 export const TRANSPORT_DEFAULTS = {{
   defaultContentType: {json.dumps(transport["default_content_type"])},
