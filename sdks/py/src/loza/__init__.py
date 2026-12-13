@@ -254,12 +254,15 @@ from .core import (  # noqa: F403
     RAGCitationCount,
     RAGRetrievalLatency,
     default_redactor,
+    noop_redactor,
     redact,
     redact_keys,
     hash_keys,
     mask_keys,
     drop_keys,
     redact_patterns,
+    redact_key_patterns,
+    redact_value_patterns,
     compose_redactors,
     sample_all,
     sample_none,
@@ -471,6 +474,12 @@ def start_event_from(parent: EventContext | None, params: Params) -> EventContex
             params.trace_id = parent.params.trace_id or parent.trace_id
         if not params.span_id:
             params.span_id = parent.params.span_id or parent.span_id
+        if not params.trace_flags:
+            params.trace_flags = parent.trace_flags or parent.params.trace_flags
+        if not params.tracestate:
+            params.tracestate = parent.tracestate or parent.params.tracestate
+        if not params.trace_version:
+            params.trace_version = parent.trace_version or parent.params.trace_version
         if not params.service:
             params.service = parent.service
     return _default.start_event(params)
@@ -888,6 +897,9 @@ def from_request(req: Any, logger: Optional[Logger] = None) -> EventContext:
     Extracts method, path, route, headers, and creates an HTTP event.
     Cross-SDK parity with Go's StartHTTPEventFromRequest.
     """
+    from .core.http_context import extract_headers
+    from .core.w3c_trace import generate_span_id
+
     log = logger or _default
     method = getattr(req, "method", None) or (req.get("method", "GET") if isinstance(req, dict) else "GET")
     path = (
@@ -898,19 +910,41 @@ def from_request(req: Any, logger: Optional[Logger] = None) -> EventContext:
     route = getattr(req, "route", None) or path or (req.get("route", path) if isinstance(req, dict) else path)
     request_id = ""
     trace_id = ""
+    span_id = ""
+    parent_id = ""
+    trace_flags = ""
+    tracestate = ""
+    trace_version = ""
     user_agent = ""
     referer = ""
     headers = getattr(req, "headers", None) or (req.get("headers", {}) if isinstance(req, dict) else {})
     if isinstance(headers, dict):
-        request_id = headers.get("x-request-id", headers.get("X-Request-Id", ""))
-        trace_id = headers.get("traceparent", headers.get("x-trace-id", headers.get("X-Trace-Id", "")))
-        user_agent = headers.get("user-agent", headers.get("User-Agent", ""))
-        referer = headers.get("referer", headers.get("referrer", ""))
+        extracted = extract_headers(headers)
+        request_id = extracted.get("request_id", "")
+        trace_id = extracted.get("trace_id", "")
+        trace_flags = extracted.get("trace_flags", "")
+        tracestate = extracted.get("tracestate", "")
+        trace_version = extracted.get("trace_version", "")
+        if trace_flags:
+            parent_id = extracted.get("span_id", "")
+            span_id = generate_span_id()
+        elif trace_id:
+            span_id = extracted.get("span_id", "") or generate_span_id()
+        lower = {k.lower(): v for k, v in headers.items() if isinstance(k, str)}
+        user_agent = str(lower.get("user-agent", ""))
+        referer = str(lower.get("referer", lower.get("referrer", "")))
     ctx = log.start_event(
         Params(
             event="http.request",
             kind="http",
             level="info",
+            request_id=request_id,
+            trace_id=trace_id,
+            span_id=span_id,
+            parent_id=parent_id,
+            trace_flags=trace_flags,
+            tracestate=tracestate,
+            trace_version=trace_version,
         )
     )
     log.set(ctx, "http.method", str(method).upper())
@@ -1226,6 +1260,10 @@ def DefaultRedactor():
     return default_redactor()
 
 
+def NoopRedactor():
+    return noop_redactor()
+
+
 def RedactKeys(*keys: str):
     return redact_keys(*keys)
 
@@ -1240,6 +1278,14 @@ def MaskKeys(*keys: str, prefix: int = 2, suffix: int = 2):
 
 def DropKeys(*keys: str):
     return drop_keys(*keys)
+
+
+def RedactKeyPatterns(*patterns: str):
+    return redact_key_patterns(*patterns)
+
+
+def RedactValuePatterns(*patterns: str):
+    return redact_value_patterns(*patterns)
 
 
 def RedactPatterns(*patterns: str):
@@ -1655,8 +1701,14 @@ __all__ = [
     "block_fields",
     # Redactor
     "DefaultRedactor",
+    "NoopRedactor",
+    "noop_redactor",
     "Redact",
     "RedactKeys",
+    "RedactKeyPatterns",
+    "RedactValuePatterns",
+    "redact_key_patterns",
+    "redact_value_patterns",
     "RedactPatterns",
     "HashKeys",
     "MaskKeys",
