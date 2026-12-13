@@ -153,16 +153,21 @@ export type { StatsHandler, DeliveryFailureHandler, HTTPBatchSinkOptions, KafkaS
 
 // --- Redactor ---
 export {
-  defaultRedactor, redactKeys, redact, dropKeys, maskKeys, composeRedactors, redactPatterns,
-  hashKeys,
+  defaultRedactor, noopRedactor, redactKeys, redact, dropKeys, maskKeys, composeRedactors,
+  redactPatterns, redactKeyPatterns, redactValuePatterns,
+  hashKeys, hashKeysWithSecret,
   defaultRedactor as DefaultRedactor,
+  noopRedactor as NoopRedactor,
   redactKeys as RedactKeys,
   redact as Redact,
   hashKeys as HashKeys,
+  hashKeysWithSecret as HashKeysWithSecret,
   dropKeys as DropKeys,
   maskKeys as MaskKeys,
   composeRedactors as ComposeRedactors,
   redactPatterns as RedactPatterns,
+  redactKeyPatterns as RedactKeyPatterns,
+  redactValuePatterns as RedactValuePatterns,
 } from './redaction/redactor.ts';
 export type { Redactor } from './redaction/redactor.ts';
 
