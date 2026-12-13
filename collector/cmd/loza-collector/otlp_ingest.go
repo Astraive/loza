@@ -26,6 +26,9 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
+	if rejectUnsupportedScopedOperation(w, r) {
+		return
+	}
 	cfg := s.config()
 	body, err := io.ReadAll(io.LimitReader(r.Body, cfg.maxBodyBytes))
 	if err != nil {

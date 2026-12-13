@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -280,6 +282,160 @@ func TestLegacyDeletionFiltersByAuthorizedCollectorAndEnvironment(t *testing.T) 
 			if remainingAProd != 0 || remainingBProd != 1 || remainingAStaging != 1 {
 				t.Fatalf("remaining shared-event rows a/prod=%d b/prod=%d a/staging=%d, want 0, 1, 1",
 					remainingAProd, remainingBProd, remainingAStaging)
+			}
+		})
+	}
+}
+
+func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
+	db := newLegacyGrantTestDB(t)
+	state := newLegacyGrantTestState(t, db)
+	tmpDir := t.TempDir()
+	dlqPath := filepath.Join(tmpDir, "dlq.ndjson")
+	dlqRecord := `{"id":"dlq-b-1","collector":"collector-b","error":"sink_failed","event":{"event_id":"b-secret","collector":"collector-b","user_id":"secret-user"}}` + "\n"
+	if err := os.WriteFile(dlqPath, []byte(dlqRecord), 0o600); err != nil {
+		t.Fatalf("write dlq file: %v", err)
+	}
+	state.cfg.dlqPath = dlqPath
+	state.cfg.schemaRegistryFile = filepath.Join(tmpDir, "registry.json")
+	state.cfg.authTokens = append(state.cfg.authTokens,
+		collectorAuthToken{
+			name:      "token-a-all-perms",
+			token:     "tok-a-all-perms",
+			mode:      auth.ModePrivate,
+			roles:     []auth.Role{auth.RoleProjectAdmin, auth.RoleIngestServer},
+			collector: "collector-a",
+			permissions: []auth.Permission{
+				auth.PermEventsRead,
+				auth.PermEventsWrite,
+				auth.PermEventsDelete,
+				auth.PermProjectAdmin,
+				auth.PermLogsWrite,
+			},
+			allowedEnvs: []string{"prod"},
+		},
+		collectorAuthToken{
+			name:  "token-legacy-admin",
+			token: "tok-legacy-admin",
+			mode:  auth.ModePrivate,
+			roles: []auth.Role{auth.RoleProjectAdmin},
+		},
+	)
+
+	mux := buildMux(state)
+
+	doReq := func(method, path, token, env, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if env != "" {
+			req.Header.Set("X-Loza-Env", env)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	globalEndpoints := []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{name: "dlq_list", method: http.MethodGet, path: "/dlq"},
+		{name: "dlq_show", method: http.MethodGet, path: "/dlq/dlq-b-1"},
+		{name: "dlq_replay_all", method: http.MethodPost, path: "/dlq/replay"},
+		{name: "dlq_replay_one", method: http.MethodPost, path: "/dlq/dlq-b-1/replay"},
+		{name: "dlq_delete", method: http.MethodDelete, path: "/dlq/dlq-b-1"},
+		{name: "audit_pii", method: http.MethodPost, path: "/audit/pii", body: `{"limit":10}`},
+		{name: "retention_apply", method: http.MethodPost, path: "/retention/apply"},
+		{name: "schema_publish", method: http.MethodPost, path: "/schema/publish", body: `{"schema_version":"v2","event_version":"v1","required_fields":["event_id"]}`},
+		{name: "schema_blueprint", method: http.MethodPost, path: "/schema/blueprint", body: `{"name":"a-bp","columns":{"a_col":{"json_path":"a","duckdb_type":"TEXT"}}}`},
+		{name: "tail", method: http.MethodGet, path: "/tail"},
+		{name: "replay", method: http.MethodPost, path: "/replay", body: `{"events":[]}`},
+		{name: "sink_test", method: http.MethodPost, path: "/sinks/stdout/test"},
+		{name: "otlp_logs", method: http.MethodPost, path: "/otlp/logs", body: `{"resourceLogs":[]}`},
+	}
+
+	for _, tc := range globalEndpoints {
+		for _, route := range []struct {
+			kind string
+			path string
+		}{
+			{kind: "legacy", path: tc.path},
+			{kind: "canonical", path: "/collectors/collector-a" + tc.path},
+		} {
+			t.Run(tc.name+"_"+route.kind, func(t *testing.T) {
+				rec := doReq(tc.method, route.path, "tok-a-all-perms", "prod", tc.body)
+				if rec.Code != http.StatusBadRequest {
+					t.Fatalf("%s %s status = %d, want 400 (body=%s)", tc.method, route.path, rec.Code, rec.Body.String())
+				}
+				var resp map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+					t.Fatalf("decode response for %s %s: %v", tc.method, route.path, err)
+				}
+				if resp["error"] != "scoped_operation_unsupported" {
+					t.Fatalf("%s %s error = %#v, want scoped_operation_unsupported", tc.method, route.path, resp["error"])
+				}
+				if strings.Contains(rec.Body.String(), "collector-b") || strings.Contains(rec.Body.String(), "secret-user") {
+					t.Fatalf("%s %s leaked collector-b data: %s", tc.method, route.path, rec.Body.String())
+				}
+			})
+		}
+	}
+
+	// Unscoped global admin continues to work on legacy global endpoints.
+	if rec := doReq(http.MethodGet, "/dlq", "tok-legacy-admin", "", ""); rec.Code != http.StatusOK {
+		t.Fatalf("legacy GET /dlq with unscoped admin status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	} else if !strings.Contains(rec.Body.String(), "dlq-b-1") {
+		t.Fatalf("legacy GET /dlq with unscoped admin did not return DLQ entry: %s", rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/audit/pii", "tok-legacy-admin", "", `{"limit":10}`); rec.Code != http.StatusOK {
+		t.Fatalf("legacy POST /audit/pii with unscoped admin status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/schema/publish", "tok-legacy-admin", "", `{"schema_version":"v2","event_version":"v1","required_fields":["event_id"]}`); rec.Code != http.StatusOK {
+		t.Fatalf("legacy POST /schema/publish with unscoped admin status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Direct handler invocations must also reject collector-scoped principals.
+	scopedAC := &auth.AuthContext{
+		Roles: []auth.Role{auth.RoleProjectAdmin},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"prod"},
+			Permissions:  map[auth.Permission]bool{auth.PermProjectAdmin: true, auth.PermLogsWrite: true},
+		}},
+	}
+	for _, tc := range []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{name: "direct_pii_audit", method: http.MethodPost, path: "/audit/pii", body: `{"limit":5}`, handler: state.handlePIIAudit},
+		{name: "direct_retention_apply", method: http.MethodPost, path: "/retention/apply", handler: state.handleRetentionApply},
+		{name: "direct_otlp_logs", method: http.MethodPost, path: "/otlp/logs", body: `{"resourceLogs":[]}`, handler: state.handleOTLPLogs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req = req.WithContext(auth.WithAuthContext(req.Context(), scopedAC))
+			rec := httptest.NewRecorder()
+			tc.handler(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+			var resp map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response for %s: %v", tc.name, err)
+			}
+			if resp["error"] != "scoped_operation_unsupported" {
+				t.Fatalf("%s error = %#v, want scoped_operation_unsupported", tc.name, resp["error"])
 			}
 		})
 	}

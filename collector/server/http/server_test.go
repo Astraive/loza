@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/astraive/loza/collector/internal/auth"
 )
 
 type routeTestHandlers struct {
@@ -384,6 +386,83 @@ func TestBuildMuxRejectsCanonicalScopedSchemaAndBlueprintWrites(t *testing.T) {
 			}
 			if !handlers.seen {
 				t.Fatalf("legacy %s did not invoke publish handler", tc.legacyPath)
+			}
+		})
+	}
+}
+
+func TestBuildMuxRejectsScopedPrincipalsOnGlobalLegacyRoutes(t *testing.T) {
+	globalRoutes := []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/otlp/logs"},
+		{method: http.MethodPost, path: "/sinks/stdout/test"},
+		{method: http.MethodGet, path: "/tail"},
+		{method: http.MethodPost, path: "/schema/publish"},
+		{method: http.MethodPost, path: "/schema/blueprint"},
+		{method: http.MethodPost, path: "/replay"},
+		{method: http.MethodPost, path: "/audit/pii"},
+		{method: http.MethodPost, path: "/retention/apply"},
+		{method: http.MethodGet, path: "/dlq"},
+		{method: http.MethodPost, path: "/dlq/replay"},
+		{method: http.MethodGet, path: "/dlq/rec-1"},
+		{method: http.MethodPost, path: "/dlq/rec-1/replay"},
+		{method: http.MethodDelete, path: "/dlq/rec-1"},
+	}
+
+	scopedAC := &auth.AuthContext{
+		Roles: []auth.Role{auth.RoleProjectAdmin},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"prod"},
+			Permissions:  map[auth.Permission]bool{auth.PermProjectAdmin: true, auth.PermEventsRead: true, auth.PermEventsWrite: true, auth.PermEventsDelete: true, auth.PermLogsWrite: true},
+		}},
+	}
+	unscopedAC := &auth.AuthContext{
+		Roles: []auth.Role{auth.RoleProjectAdmin},
+	}
+
+	for _, tc := range globalRoutes {
+		t.Run(tc.method+"_"+tc.path, func(t *testing.T) {
+			handlers := &routeTestHandlers{}
+			mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, nil, nil, "collector-a")
+
+			// Canonical route must return 400 scoped_operation_unsupported even when auth is disabled.
+			canonicalRec := httptest.NewRecorder()
+			mux.ServeHTTP(canonicalRec, httptest.NewRequest(tc.method, "/collectors/collector-a"+tc.path, nil))
+			if canonicalRec.Code != http.StatusBadRequest {
+				t.Fatalf("canonical %s %s status = %d, want %d (body=%s)", tc.method, tc.path, canonicalRec.Code, http.StatusBadRequest, canonicalRec.Body.String())
+			}
+			if canonicalRec.Body.String() != "{\"error\":\"scoped_operation_unsupported\"}\n" {
+				t.Fatalf("canonical %s %s body = %q, want scoped_operation_unsupported", tc.method, tc.path, canonicalRec.Body.String())
+			}
+			if handlers.seen {
+				t.Fatalf("canonical %s %s unexpectedly invoked handler", tc.method, tc.path)
+			}
+
+			// Legacy route with collector-scoped principal must return 400 scoped_operation_unsupported.
+			scopedReq := httptest.NewRequest(tc.method, tc.path, nil)
+			scopedReq = scopedReq.WithContext(auth.WithAuthContext(scopedReq.Context(), scopedAC))
+			scopedRec := httptest.NewRecorder()
+			mux.ServeHTTP(scopedRec, scopedReq)
+			if scopedRec.Code != http.StatusBadRequest {
+				t.Fatalf("legacy scoped %s %s status = %d, want %d (body=%s)", tc.method, tc.path, scopedRec.Code, http.StatusBadRequest, scopedRec.Body.String())
+			}
+			if scopedRec.Body.String() != "{\"error\":\"scoped_operation_unsupported\"}\n" {
+				t.Fatalf("legacy scoped %s %s body = %q, want scoped_operation_unsupported", tc.method, tc.path, scopedRec.Body.String())
+			}
+			if handlers.seen {
+				t.Fatalf("legacy scoped %s %s unexpectedly invoked handler", tc.method, tc.path)
+			}
+
+			// Legacy route with unscoped principal must reach the handler.
+			unscopedReq := httptest.NewRequest(tc.method, tc.path, nil)
+			unscopedReq = unscopedReq.WithContext(auth.WithAuthContext(unscopedReq.Context(), unscopedAC))
+			unscopedRec := httptest.NewRecorder()
+			mux.ServeHTTP(unscopedRec, unscopedReq)
+			if unscopedRec.Code != http.StatusOK {
+				t.Fatalf("legacy unscoped %s %s status = %d, want %d", tc.method, tc.path, unscopedRec.Code, http.StatusOK)
 			}
 		})
 	}
