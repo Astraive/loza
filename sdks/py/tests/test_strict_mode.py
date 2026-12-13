@@ -16,7 +16,6 @@ from loza import (
     Params,
     StrictModeEnforce,
     StrictModeOff,
-    StrictModeWarn,
     UserWins,
     WithStrictMode,
 )

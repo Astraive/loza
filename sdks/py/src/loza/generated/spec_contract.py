@@ -166,58 +166,62 @@ except ImportError:
         sys.modules[loader.name] = backup
         loader.exec_module(backup)
 
-        LOZA_SPEC_VERSION = backup.LOZA_SPEC_VERSION
-        LOZA_INGEST_API_VERSION = backup.LOZA_INGEST_API_VERSION
-        LOZA_EVENT_VERSION = backup.LOZA_EVENT_VERSION
-        MAX_EVENT_BYTES = getattr(backup, "MAX_EVENT_BYTES", 65536)
-        MAX_BATCH_EVENTS = getattr(backup, "MAX_BATCH_EVENTS", 1000)
-        MAX_BATCH_BYTES = getattr(backup, "MAX_BATCH_BYTES", 1048576)
-        MAX_ATTRS_DEPTH = getattr(backup, "MAX_ATTRS_DEPTH", 8)
-        MAX_ATTR_KEY_LENGTH = getattr(backup, "MAX_ATTR_KEY_LENGTH", 128)
-        MAX_ATTR_VALUE_LENGTH = getattr(backup, "MAX_ATTR_VALUE_LENGTH", 4096)
-        MAX_ERROR_STACK_LENGTH = getattr(backup, "MAX_ERROR_STACK_LENGTH", 16384)
-        TRANSPORT_DEFAULTS = getattr(backup, "TRANSPORT_DEFAULTS", {})
-        DEFAULT_CONTENT_TYPE = getattr(backup, "DEFAULT_CONTENT_TYPE", "application/json")
-        DEFAULT_ENCODING = getattr(backup, "DEFAULT_ENCODING", "gzip")
-        DEFAULT_COMPRESSION = getattr(backup, "DEFAULT_COMPRESSION", True)
-        DEFAULT_NDJSON = getattr(backup, "DEFAULT_NDJSON", False)
-        DEFAULT_BATCH_SIZE = getattr(backup, "DEFAULT_BATCH_SIZE", 100)
-        DEFAULT_FLUSH_INTERVAL_MS = getattr(backup, "DEFAULT_FLUSH_INTERVAL_MS", 5000)
-        DEFAULT_MAX_RETRIES = getattr(backup, "DEFAULT_MAX_RETRIES", 3)
-        DEFAULT_TOTAL_ATTEMPTS = getattr(backup, "DEFAULT_TOTAL_ATTEMPTS", 4)
-        DEFAULT_BASE_DELAY_MS = getattr(backup, "DEFAULT_BASE_DELAY_MS", 100)
-        DEFAULT_MAX_DELAY_MS = getattr(backup, "DEFAULT_MAX_DELAY_MS", 30000)
-        DEFAULT_TIMEOUT_MS = getattr(backup, "DEFAULT_TIMEOUT_MS", 5000)
-        RETRYABLE_HTTP_STATUSES = getattr(backup, "RETRYABLE_HTTP_STATUSES", frozenset({429, 503}))
-        ALLOWED_TOP_LEVEL_FIELDS = backup.ALLOWED_TOP_LEVEL_FIELDS
-        CANONICAL_FIELDS = backup.CANONICAL_FIELDS
-        ALLOWED_KINDS = backup.ALLOWED_KINDS
-        ALLOWED_LEVELS = backup.ALLOWED_LEVELS
-        ALLOWED_OUTCOMES = backup.ALLOWED_OUTCOMES
-        ALLOWED_PARTIAL_REASONS = backup.ALLOWED_PARTIAL_REASONS
-        ALLOWED_EVENT_STATES = backup.ALLOWED_EVENT_STATES
-        CollectorAck = backup.CollectorAck
-        CollectorError = backup.CollectorError
-        CollectorResponse = backup.CollectorResponse
-        clamp_retry_delay_ms = getattr(
-            backup,
-            "clamp_retry_delay_ms",
-            lambda delay_ms, max_delay_ms: max(0.0, min(float(delay_ms), float(max_delay_ms))),
+        globals().update(
+            {
+                "LOZA_SPEC_VERSION": backup.LOZA_SPEC_VERSION,
+                "LOZA_INGEST_API_VERSION": backup.LOZA_INGEST_API_VERSION,
+                "LOZA_EVENT_VERSION": backup.LOZA_EVENT_VERSION,
+                "MAX_EVENT_BYTES": getattr(backup, "MAX_EVENT_BYTES", 65536),
+                "MAX_BATCH_EVENTS": getattr(backup, "MAX_BATCH_EVENTS", 1000),
+                "MAX_BATCH_BYTES": getattr(backup, "MAX_BATCH_BYTES", 1048576),
+                "MAX_ATTRS_DEPTH": getattr(backup, "MAX_ATTRS_DEPTH", 8),
+                "MAX_ATTR_KEY_LENGTH": getattr(backup, "MAX_ATTR_KEY_LENGTH", 128),
+                "MAX_ATTR_VALUE_LENGTH": getattr(backup, "MAX_ATTR_VALUE_LENGTH", 4096),
+                "MAX_ERROR_STACK_LENGTH": getattr(backup, "MAX_ERROR_STACK_LENGTH", 16384),
+                "TRANSPORT_DEFAULTS": getattr(backup, "TRANSPORT_DEFAULTS", {}),
+                "DEFAULT_CONTENT_TYPE": getattr(backup, "DEFAULT_CONTENT_TYPE", "application/json"),
+                "DEFAULT_ENCODING": getattr(backup, "DEFAULT_ENCODING", "gzip"),
+                "DEFAULT_COMPRESSION": getattr(backup, "DEFAULT_COMPRESSION", True),
+                "DEFAULT_NDJSON": getattr(backup, "DEFAULT_NDJSON", False),
+                "DEFAULT_BATCH_SIZE": getattr(backup, "DEFAULT_BATCH_SIZE", 100),
+                "DEFAULT_FLUSH_INTERVAL_MS": getattr(backup, "DEFAULT_FLUSH_INTERVAL_MS", 5000),
+                "DEFAULT_MAX_RETRIES": getattr(backup, "DEFAULT_MAX_RETRIES", 3),
+                "DEFAULT_TOTAL_ATTEMPTS": getattr(backup, "DEFAULT_TOTAL_ATTEMPTS", 4),
+                "DEFAULT_BASE_DELAY_MS": getattr(backup, "DEFAULT_BASE_DELAY_MS", 100),
+                "DEFAULT_MAX_DELAY_MS": getattr(backup, "DEFAULT_MAX_DELAY_MS", 30000),
+                "DEFAULT_TIMEOUT_MS": getattr(backup, "DEFAULT_TIMEOUT_MS", 5000),
+                "RETRYABLE_HTTP_STATUSES": getattr(backup, "RETRYABLE_HTTP_STATUSES", frozenset({429, 503})),
+                "ALLOWED_TOP_LEVEL_FIELDS": backup.ALLOWED_TOP_LEVEL_FIELDS,
+                "CANONICAL_FIELDS": backup.CANONICAL_FIELDS,
+                "ALLOWED_KINDS": backup.ALLOWED_KINDS,
+                "ALLOWED_LEVELS": backup.ALLOWED_LEVELS,
+                "ALLOWED_OUTCOMES": backup.ALLOWED_OUTCOMES,
+                "ALLOWED_PARTIAL_REASONS": backup.ALLOWED_PARTIAL_REASONS,
+                "ALLOWED_EVENT_STATES": backup.ALLOWED_EVENT_STATES,
+                "CollectorAck": backup.CollectorAck,
+                "CollectorError": backup.CollectorError,
+                "CollectorResponse": backup.CollectorResponse,
+                "clamp_retry_delay_ms": getattr(
+                    backup,
+                    "clamp_retry_delay_ms",
+                    lambda delay_ms, max_delay_ms: max(0.0, min(float(delay_ms), float(max_delay_ms))),
+                ),
+                "classify_collector_response": getattr(backup, "classify_collector_response", None),
+                "parse_collector_response": backup.parse_collector_response,
+                "looks_like_loza_event": backup.looks_like_loza_event,
+                "normalize_event_aliases": backup.normalize_event_aliases,
+                "build_ingest_envelope": backup.build_ingest_envelope,
+                "validate_event_payload": backup.validate_event_payload,
+                "validate_event_payload_detailed": getattr(
+                    backup, "validate_event_payload_detailed", backup.validate_event_payload
+                ),
+                "validate_flexible_json_bytes": getattr(
+                    backup, "validate_flexible_json_bytes", _validate_flexible_json_bytes_unavailable
+                ),
+                "ValidationError": getattr(backup, "ValidationError", ValueError),
+                "ValidationErrors": getattr(backup, "ValidationErrors", list),
+            }
         )
-        classify_collector_response = getattr(backup, "classify_collector_response", None)
-        parse_collector_response = backup.parse_collector_response
-        looks_like_loza_event = backup.looks_like_loza_event
-        normalize_event_aliases = backup.normalize_event_aliases
-        build_ingest_envelope = backup.build_ingest_envelope
-        validate_event_payload = backup.validate_event_payload
-        validate_event_payload_detailed = getattr(
-            backup, "validate_event_payload_detailed", backup.validate_event_payload
-        )
-        validate_flexible_json_bytes = getattr(
-            backup, "validate_flexible_json_bytes", _validate_flexible_json_bytes_unavailable
-        )
-        ValidationError = getattr(backup, "ValidationError", ValueError)
-        ValidationErrors = getattr(backup, "ValidationErrors", list)
 
 __all__ = [
     "LOZA_SPEC_VERSION",

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import builtins
 import copy
-import hashlib
 import json
 import sys
 import time
@@ -16,11 +16,7 @@ from typing import Any, Callable
 from .config import (
     CanonicalWins,
     Config,
-    ErrorOnDuplicate,
-    FirstWins,
-    KeepBoth,
     LastWins,
-    UserWins,
     _collector_ingest_endpoint,
 )
 from .duplicate_policy import apply_duplicate
@@ -162,7 +158,7 @@ class Logger:
         config.validate()
         # Shut down existing pipeline if any
         if self._pipeline is not None:
-            self._pipeline.stop()
+            self._pipeline.close()
             self._pipeline = None
         with self._lifecycle_cond:
             self._config = config
@@ -296,9 +292,14 @@ class Logger:
         if attrs and all(isinstance(item, str) for item in attrs):
             if len(attrs) % 2:
                 raise TypeError("set string attributes must be key/value pairs")
-            named = {**dict(zip(attrs[::2], attrs[1::2])), **named}
-            attrs = ()
-        self.enrich(ctx, *attrs, **named)
+            str_attrs = [item for item in attrs if isinstance(item, str)]
+            named = {**dict(zip(str_attrs[::2], str_attrs[1::2])), **named}
+            self.enrich(ctx, **named)
+            return
+        attr_items = [item for item in attrs if isinstance(item, Attr)]
+        if len(attr_items) != len(attrs):
+            raise TypeError("set attributes must be Attr instances or string key/value pairs")
+        self.enrich(ctx, *attr_items, **named)
 
     def merge(self, ctx: EventContext, group: str, *attrs: Attr, **named: Any) -> None:
         ctx._ensure_mutable()
@@ -344,7 +345,7 @@ class Logger:
         if self._metrics is not None:
             self._metrics.on_event_finished()
 
-    def finish_error(self, ctx: EventContext, error: Exception, *attrs: Attr, **named: Any) -> None:
+    def finish_error(self, ctx: EventContext, error: BaseException, *attrs: Attr, **named: Any) -> None:
         if attrs or named:
             self.enrich(ctx, *attrs, **named)
         ctx.finish_error(error)
@@ -507,7 +508,7 @@ class Logger:
         deadline: float,
         operation: str,
         *,
-        completed: set[int] | None = None,
+        completed: builtins.set[int] | None = None,
     ) -> None:
         for sink, method in methods:
             sink_id = id(sink)
@@ -627,8 +628,6 @@ class Logger:
 
     def drain(self, timeout: float | None = None) -> list:
         """Drain the pipeline — stop accepting new events and flush pending."""
-        if self._pipeline is not None:
-            return self._pipeline.drain()
         self.flush(timeout=timeout)
         return []
 

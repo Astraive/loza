@@ -6,7 +6,6 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from .hashing import hash_sensitive_text
 from .hashing import secure_hash
 
 REDACTED_VALUE = "[REDACTED]"
