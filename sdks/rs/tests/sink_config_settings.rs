@@ -209,3 +209,154 @@ fn configured_max_batch_bytes_splits_batched_delivery() {
     server.join().expect("server thread");
     assert_eq!(requests, 3);
 }
+
+#[test]
+fn direct_sink_writes_and_health_enforce_credential_tls_policy() {
+    use loza::StatsHandler;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Default)]
+    struct RecordingFailures {
+        messages: Mutex<Vec<String>>,
+    }
+
+    impl StatsHandler for RecordingFailures {
+        fn on_emit(&self, _event: &loza::EventContext) {}
+        fn on_drop(&self, _reason: &str) {}
+        fn on_error(&self, error: &str) {
+            self.messages.lock().unwrap().push(error.to_string());
+        }
+        fn on_delivery_failed(&self, _event: &loza::EventContext, error: &str) {
+            self.messages.lock().unwrap().push(error.to_string());
+        }
+    }
+
+    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let _guard = ENV_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Config validation and health checks reject remote plaintext HTTP even with insecure=true.
+    for (endpoint, ndjson) in [
+        ("http://collector.example.com/events", false),
+        ("HTTP://collector.example.com/events", false),
+        ("http://collector.example.com/events", true),
+    ] {
+        let sink = SinkConfig::HttpBatch {
+            endpoint: endpoint.to_string(),
+            api_key: Some("lz_sec_live_secret".to_string()),
+            basic_username: None,
+            basic_password: None,
+            insecure: true,
+            timeout_ms: 500,
+            max_batch_bytes: 256 * 1024,
+            max_retries: 1,
+            enable_compression: false,
+            ndjson,
+        };
+        assert!(
+            !loza::health(&sink),
+            "sink_health must reject remote plaintext credentials for {endpoint}"
+        );
+        let err = match loza::TryNew(Config::test("checkout").with_sink(sink)) {
+            Ok(_) => panic!("TryNew must reject remote plaintext credentials for {endpoint}"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("credentialed HTTP requires TLS"),
+            "expected TLS rejection for {endpoint}, got: {err}"
+        );
+    }
+
+    // Embedded userinfo is rejected even when no separate credential fields are set.
+    for endpoint in [
+        "http://user:pass@localhost:9308/events",
+        "https://user:pass@collector.example.com/events",
+    ] {
+        let handler = Arc::new(RecordingFailures::default());
+        let sink = http_sink(endpoint.to_string(), 1, false, 256 * 1024);
+        assert!(!loza::health(&sink));
+        let logger = New(Config::test("checkout")
+            .with_sink(sink)
+            .with_stats_handler(handler.clone()));
+        let mut ctx = logger.start_event(Params::new("checkout.paid").with_kind("cli"));
+        logger.finish(&mut ctx, "success").expect("finish event");
+        let _ = logger.emit(&ctx);
+        let recorded = handler.messages.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|msg| msg.contains("credentials must not be embedded")),
+            "expected embedded userinfo rejection for {endpoint}, got: {recorded:?}"
+        );
+    }
+
+    // Credentials sourced from LOZA_COLLECTOR_API_KEY are also subject to TLS validation.
+    let previous = std::env::var_os("LOZA_COLLECTOR_API_KEY");
+    std::env::set_var("LOZA_COLLECTOR_API_KEY", "lz_sec_env_secret");
+    let handler = Arc::new(RecordingFailures::default());
+    let env_sink = http_sink(
+        "http://collector.example.com/events".to_string(),
+        1,
+        false,
+        256 * 1024,
+    );
+    let health_ok = loza::health(&env_sink);
+    let logger = New(Config::test("checkout")
+        .with_sink(env_sink)
+        .with_stats_handler(handler.clone()));
+    let mut ctx = logger.start_event(Params::new("checkout.paid").with_kind("cli"));
+    logger.finish(&mut ctx, "success").expect("finish event");
+    let _ = logger.emit(&ctx);
+    match previous {
+        Some(val) => std::env::set_var("LOZA_COLLECTOR_API_KEY", val),
+        None => std::env::remove_var("LOZA_COLLECTOR_API_KEY"),
+    }
+    let recorded = handler.messages.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|msg| msg.contains("credentialed HTTP requires TLS")),
+        "expected env API key TLS rejection, got: {recorded:?}"
+    );
+    assert!(
+        !health_ok,
+        "sink_health must reject env API key over remote plaintext HTTP"
+    );
+}
+
+#[test]
+fn direct_sink_writes_allow_credentialed_loopback_http_without_insecure() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let addr = listener.local_addr().expect("listener addr");
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set timeout");
+        let _ = read_request(&mut stream);
+        write_response(&mut stream, 202, "Accepted", SUCCESS);
+    });
+
+    let sink = SinkConfig::HttpBatch {
+        endpoint: format!("http://{addr}/events"),
+        api_key: Some("local-secret".to_string()),
+        basic_username: None,
+        basic_password: None,
+        insecure: false,
+        timeout_ms: 2_000,
+        max_batch_bytes: 256 * 1024,
+        max_retries: 1,
+        enable_compression: false,
+        ndjson: false,
+    };
+    let logger = New(Config::test("checkout").with_sink(sink));
+    let mut ctx = logger.start_event(Params::new("checkout.paid").with_kind("cli"));
+    logger.finish(&mut ctx, "success").expect("finish event");
+    logger
+        .emit(&ctx)
+        .expect("loopback credentialed sink write must succeed without insecure");
+    server.join().expect("server thread");
+}

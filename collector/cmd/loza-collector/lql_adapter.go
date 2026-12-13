@@ -11,30 +11,140 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
 )
 
+const (
+	lqlMaxStderrBytes       = 8 * 1024
+	lqlMaxStdoutLineBytes   = 8 * 1024 * 1024
+	lqlDefaultMaxComplexity = 64
+	lqlDefaultMaxParameters = 64
+)
+
+var errLQLLineTooLong = errors.New("lql stdout line exceeds maximum size")
+
+type boundedBuffer struct {
+	mu        sync.Mutex
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func newBoundedBuffer(limit int) *boundedBuffer {
+	return &boundedBuffer{limit: limit}
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	remaining := b.limit - len(b.buf)
+	if remaining > 0 {
+		if len(p) <= remaining {
+			b.buf = append(b.buf, p...)
+		} else {
+			b.buf = append(b.buf, p[:remaining]...)
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := strings.TrimSpace(string(b.buf))
+	if out == "" {
+		return ""
+	}
+	if b.truncated {
+		return out + " (truncated)"
+	}
+	return out
+}
+
+func wrapLQLStderr(err error, stderr *boundedBuffer) error {
+	if err == nil || stderr == nil {
+		return err
+	}
+	if msg := stderr.String(); msg != "" {
+		return fmt.Errorf("%w (stderr: %s)", err, msg)
+	}
+	return err
+}
+
+func isLQLClientRPCErrorCode(code string) bool {
+	switch code {
+	case "line_too_long", "invalid_params", "invalid_target", "invalid_policy", "invalid_schema":
+		return true
+	default:
+		return false
+	}
+}
+
+func readLineBounded(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	var line []byte
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if err == nil {
+			payload := fragment
+			if len(payload) > 0 && payload[len(payload)-1] == '\n' {
+				payload = payload[:len(payload)-1]
+			}
+			if len(line)+len(payload) > maxBytes {
+				return nil, errLQLLineTooLong
+			}
+			if len(line) == 0 {
+				out := make([]byte, len(payload))
+				copy(out, payload)
+				return out, nil
+			}
+			return append(line, payload...), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(line)+len(fragment) > maxBytes {
+				return nil, errLQLLineTooLong
+			}
+			line = append(line, fragment...)
+			continue
+		}
+		return nil, err
+	}
+}
+
 type lqlStdioCompiler struct {
-	mu               sync.Mutex
-	cmd              *exec.Cmd
-	stdin            io.WriteCloser
-	stdout           *bufio.Reader
-	binary           string
-	protocol         int
-	compiler         string
-	language         string
-	timeout          time.Duration
-	startupTimeout   time.Duration
-	schemaDoc        map[string]any
-	sem              chan struct{}
-	nextID           int64
-	restartFailures  uint
-	restartNotBefore time.Time
-	lastRestartError error
+	mu                 sync.Mutex
+	cmd                *exec.Cmd
+	stdin              io.WriteCloser
+	stdout             *bufio.Reader
+	stderr             *boundedBuffer
+	binary             string
+	protocol           int
+	compiler           string
+	language           string
+	timeout            time.Duration
+	startupTimeout     time.Duration
+	sem                chan struct{}
+	nextID             int64
+	restartFailures    uint
+	restartNotBefore   time.Time
+	lastRestartError   error
+	maxStdoutLineBytes int
 
 	// A single reader goroutine owns the stdout pipe for the lifetime of the
 	// subprocess. It dispatches each response to the request waiting on it, so
@@ -46,6 +156,7 @@ type lqlStdioCompiler struct {
 	// responses in order and discard the reply to a cancelled request.
 	outstanding   []int64
 	readerDone    chan struct{}
+	readerErr     error
 	activeReaders atomic.Int64
 }
 
@@ -92,8 +203,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 		binary: resolvedBinary, protocol: cfg.lqlExpectedProtocol,
 		compiler: cfg.lqlExpectedCompiler, language: cfg.lqlExpectedLanguage,
 		timeout: compileTimeout, startupTimeout: startup,
-		schemaDoc: buildLQLSchemaDocument(cfg),
-		sem:       make(chan struct{}, maxConcurrent),
+		sem: make(chan struct{}, maxConcurrent),
 	}
 	if compiler.protocol == 0 {
 		compiler.protocol = 1
@@ -117,6 +227,8 @@ func (c *lqlStdioCompiler) start(ctx context.Context) error {
 
 func (c *lqlStdioCompiler) startLocked(ctx context.Context) error {
 	cmd := exec.Command(c.binary, "serve", "--stdio")
+	stderr := newBoundedBuffer(lqlMaxStderrBytes)
+	cmd.Stderr = stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -128,14 +240,14 @@ func (c *lqlStdioCompiler) startLocked(ctx context.Context) error {
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
-		return err
+		return wrapLQLStderr(err, stderr)
 	}
-	c.cmd, c.stdin, c.stdout = cmd, stdin, bufio.NewReader(stdout)
+	c.cmd, c.stdin, c.stdout, c.stderr = cmd, stdin, bufio.NewReader(stdout), stderr
 	c.startReaderLocked()
 	response, err := c.requestLocked(ctx, "handshake", map[string]any{})
 	if err != nil {
 		_ = c.killLocked()
-		return fmt.Errorf("lql handshake failed: %w", err)
+		return fmt.Errorf("lql handshake failed: %w", wrapLQLStderr(err, stderr))
 	}
 	var result struct {
 		CompilerVersion string `json:"compiler_version"`
@@ -144,15 +256,12 @@ func (c *lqlStdioCompiler) startLocked(ctx context.Context) error {
 	}
 	if err := json.Unmarshal(response.Result, &result); err != nil {
 		_ = c.killLocked()
-		return fmt.Errorf("invalid lql handshake: %w", err)
+		return fmt.Errorf("invalid lql handshake: %w", wrapLQLStderr(err, stderr))
 	}
 	if result.ProtocolVersion != c.protocol || (c.compiler != "" && result.CompilerVersion != c.compiler) || result.LanguageVersion != c.language {
 		_ = c.killLocked()
-		return fmt.Errorf("lql version mismatch: protocol=%d compiler=%s language=%s", result.ProtocolVersion, result.CompilerVersion, result.LanguageVersion)
+		return wrapLQLStderr(fmt.Errorf("lql version mismatch: protocol=%d compiler=%s language=%s", result.ProtocolVersion, result.CompilerVersion, result.LanguageVersion), stderr)
 	}
-	c.restartFailures = 0
-	c.restartNotBefore = time.Time{}
-	c.lastRestartError = nil
 	return nil
 }
 
@@ -188,23 +297,36 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     c.schemaDoc,
+		"schema":     req.Schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
+			"max_complexity":  lqlDefaultMaxComplexity,
+			"max_parameters":  lqlDefaultMaxParameters,
 		},
 		"scope": req.Scope,
 	})
 	if err != nil {
+		stderr := c.stderr
 		_ = c.killLocked()
-		c.restartFailures = 0
-		c.restartNotBefore = time.Time{}
-		c.lastRestartError = err
+		err = wrapLQLStderr(err, stderr)
+		c.recordFailureLocked(err)
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
 	if response.Error != nil {
 		if len(response.Error.Diagnostics) > 0 {
 			return ParameterizedPlan{}, &LQLCompileError{Diagnostics: response.Error.Diagnostics}
+		}
+		if isLQLClientRPCErrorCode(response.Error.Code) {
+			msg := strings.TrimSpace(response.Error.Message)
+			if msg == "" {
+				msg = response.Error.Code
+			}
+			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
+				Code:     response.Error.Code,
+				Severity: "error",
+				Message:  msg,
+			})
 		}
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
 	}
@@ -219,10 +341,10 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		} `json:"plan"`
 	}
 	if err := json.Unmarshal(response.Result, &body); err != nil {
+		stderr := c.stderr
 		_ = c.killLocked()
-		c.restartFailures = 0
-		c.restartNotBefore = time.Time{}
-		c.lastRestartError = err
+		err = wrapLQLStderr(err, stderr)
+		c.recordFailureLocked(err)
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
 	for index := range body.Plan.OutputSchema {
@@ -231,19 +353,29 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		}
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
-	for _, parameter := range body.Plan.Parameters {
-		args = append(args, coerceLQLBoundValue(parameter.LogicalType, parameter.Value))
+	isClickHouse := strings.EqualFold(strings.TrimSpace(req.Target), "clickhouse")
+	for index, parameter := range body.Plan.Parameters {
+		value := normalizeCompiledParameterValue(parameter.LogicalType, parameter.Value)
+		if isClickHouse {
+			args = append(args, clickhouse.Named(fmt.Sprintf("p%d", index), value))
+		} else {
+			args = append(args, value)
+		}
 	}
+	c.restartFailures = 0
+	c.restartNotBefore = time.Time{}
+	c.lastRestartError = nil
 	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
 }
 
-func coerceLQLBoundValue(logicalType string, value any) any {
-	if value == nil {
-		return nil
-	}
+// normalizeCompiledParameterValue converts JSON-decoded whole numbers into
+// int64 when the LQL compiler declares an integer or duration binding, so
+// strict typed drivers (such as ClickHouse Int64 placeholders and DuckDB
+// interval arithmetic) bind natively.
+func normalizeCompiledParameterValue(logicalType string, value any) any {
 	switch strings.ToLower(strings.TrimSpace(logicalType)) {
 	case "int", "integer", "duration":
-		if num, ok := value.(float64); ok && num == math.Trunc(num) {
+		if num, ok := value.(float64); ok && !math.IsNaN(num) && !math.IsInf(num, 0) && math.Trunc(num) == num {
 			return int64(num)
 		}
 	}
@@ -258,7 +390,7 @@ func (c *lqlStdioCompiler) Close(context.Context) error {
 
 func (c *lqlStdioCompiler) killLocked() error {
 	stdin, cmd := c.stdin, c.cmd
-	c.cmd, c.stdin, c.stdout = nil, nil, nil
+	c.cmd, c.stdin, c.stdout, c.stderr = nil, nil, nil, nil
 	if stdin != nil {
 		_ = stdin.Close()
 	}
@@ -267,6 +399,12 @@ func (c *lqlStdioCompiler) killLocked() error {
 	}
 	_ = cmd.Process.Kill()
 	return cmd.Wait()
+}
+
+func (c *lqlStdioCompiler) recordFailureLocked(err error) {
+	c.restartFailures++
+	c.lastRestartError = err
+	c.restartNotBefore = time.Now().Add(lqlRestartBackoff(c.restartFailures))
 }
 
 func (c *lqlStdioCompiler) ensureStartedLocked(ctx context.Context) error {
@@ -283,9 +421,7 @@ func (c *lqlStdioCompiler) ensureStartedLocked(ctx context.Context) error {
 	}
 	defer cancel()
 	if err := c.startLocked(startCtx); err != nil {
-		c.restartFailures++
-		c.lastRestartError = err
-		c.restartNotBefore = time.Now().Add(lqlRestartBackoff(c.restartFailures))
+		c.recordFailureLocked(err)
 		return err
 	}
 	return nil
@@ -324,21 +460,29 @@ func (c *lqlStdioCompiler) startReaderLocked() {
 	c.readerDone = done
 	c.pendingMu.Lock()
 	c.outstanding = nil
+	c.readerErr = nil
 	c.pendingMu.Unlock()
 	reader := c.stdout
-	go c.readLoop(reader, done)
+	maxLineBytes := c.maxStdoutLineBytes
+	if maxLineBytes <= 0 {
+		maxLineBytes = lqlMaxStdoutLineBytes
+	}
+	go c.readLoop(reader, done, maxLineBytes)
 }
 
 // readLoop continuously drains stdout and routes each response to the request
 // waiting for it. It never stops on cancellation: a response for a request
 // that has already returned simply has no pending channel and is discarded.
-func (c *lqlStdioCompiler) readLoop(reader *bufio.Reader, done chan struct{}) {
+func (c *lqlStdioCompiler) readLoop(reader *bufio.Reader, done chan struct{}, maxLineBytes int) {
 	c.activeReaders.Add(1)
 	defer c.activeReaders.Add(-1)
 	defer close(done)
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readLineBounded(reader, maxLineBytes)
 		if err != nil {
+			c.pendingMu.Lock()
+			c.readerErr = err
+			c.pendingMu.Unlock()
 			// readerDone unblocks every waiter for this subprocess generation.
 			return
 		}
@@ -420,230 +564,14 @@ func (c *lqlStdioCompiler) requestLocked(ctx context.Context, method string, par
 	case <-ctx.Done():
 		return lqlRPCResponse{}, ctx.Err()
 	case <-readerDone:
+		c.pendingMu.Lock()
+		readerErr := c.readerErr
+		c.pendingMu.Unlock()
+		if readerErr != nil && !errors.Is(readerErr, io.EOF) {
+			return lqlRPCResponse{}, fmt.Errorf("lql stdio reader stopped: %w", readerErr)
+		}
 		return lqlRPCResponse{}, errors.New("lql stdio reader stopped")
 	case res := <-resultCh:
 		return res.response, res.err
-	}
-}
-
-type lqlCanonicalField struct {
-	name       string
-	fieldType  string
-	nullable   bool
-	structured bool
-}
-
-var canonicalLozaEventFields = []lqlCanonicalField{
-	{name: "attrs", fieldType: "object", nullable: true, structured: true},
-	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true},
-	{name: "collector", fieldType: "string", nullable: true},
-	{name: "delivery_attempts", fieldType: "int", nullable: true},
-	{name: "deployment", fieldType: "object", nullable: true, structured: true},
-	{name: "deployment.environment", fieldType: "string", nullable: true},
-	{name: "deployment.region", fieldType: "string", nullable: true},
-	{name: "duration_ms", fieldType: "float", nullable: true},
-	{name: "environment", fieldType: "string", nullable: true},
-	{name: "error", fieldType: "object", nullable: true, structured: true},
-	{name: "error.cause", fieldType: "string", nullable: true},
-	{name: "error.code", fieldType: "string", nullable: true},
-	{name: "error.message", fieldType: "string", nullable: true},
-	{name: "error.retriable", fieldType: "bool", nullable: true},
-	{name: "error.stack", fieldType: "string", nullable: true},
-	{name: "error.type", fieldType: "string", nullable: true},
-	{name: "errors", fieldType: "array<dynamic>", nullable: true},
-	{name: "event", fieldType: "string", nullable: false},
-	{name: "event_id", fieldType: "string", nullable: false},
-	{name: "event_state", fieldType: "string", nullable: true},
-	{name: "event_version", fieldType: "string", nullable: false},
-	{name: "finished_at", fieldType: "string", nullable: true},
-	{name: "groups", fieldType: "array<dynamic>", nullable: true},
-	{name: "http", fieldType: "object", nullable: true, structured: true},
-	{name: "http.client_ip", fieldType: "string", nullable: true},
-	{name: "http.host", fieldType: "string", nullable: true},
-	{name: "http.method", fieldType: "string", nullable: true},
-	{name: "http.path", fieldType: "string", nullable: true},
-	{name: "http.route", fieldType: "string", nullable: true},
-	{name: "http.status_code", fieldType: "int", nullable: true},
-	{name: "http.url", fieldType: "string", nullable: true},
-	{name: "http.user_agent", fieldType: "string", nullable: true},
-	{name: "incident_id", fieldType: "string", nullable: true},
-	{name: "kind", fieldType: "string", nullable: false},
-	{name: "level", fieldType: "string", nullable: true},
-	{name: "links", fieldType: "array<dynamic>", nullable: true},
-	{name: "message", fieldType: "string", nullable: true},
-	{name: "method", fieldType: "string", nullable: true},
-	{name: "organization", fieldType: "object", nullable: true, structured: true},
-	{name: "organization.id", fieldType: "string", nullable: true},
-	{name: "outcome", fieldType: "string", nullable: true},
-	{name: "partial", fieldType: "bool", nullable: true},
-	{name: "partial_reason", fieldType: "string", nullable: true},
-	{name: "path", fieldType: "string", nullable: true},
-	{name: "pii", fieldType: "object", nullable: true, structured: true},
-	{name: "pii.classification", fieldType: "string", nullable: true},
-	{name: "pii.redacted", fieldType: "bool", nullable: true},
-	{name: "pii.redaction_policy", fieldType: "string", nullable: true},
-	{name: "processes", fieldType: "array<dynamic>", nullable: true},
-	{name: "redaction", fieldType: "object", nullable: true, structured: true},
-	{name: "release", fieldType: "string", nullable: true},
-	{name: "request_id", fieldType: "string", nullable: true},
-	{name: "resource", fieldType: "object", nullable: true, structured: true},
-	{name: "route", fieldType: "string", nullable: true},
-	{name: "sampling", fieldType: "object", nullable: true, structured: true},
-	{name: "schema_version", fieldType: "string", nullable: false},
-	{name: "sdk", fieldType: "object", nullable: true, structured: true},
-	{name: "sdk.language", fieldType: "string", nullable: true},
-	{name: "sdk.name", fieldType: "string", nullable: true},
-	{name: "sdk.version", fieldType: "string", nullable: true},
-	{name: "service", fieldType: "string", nullable: false},
-	{name: "source", fieldType: "object", nullable: true, structured: true},
-	{name: "source.instance_id", fieldType: "string", nullable: true},
-	{name: "source.sdk", fieldType: "dynamic", nullable: true},
-	{name: "span_id", fieldType: "string", nullable: true},
-	{name: "started_at", fieldType: "string", nullable: true},
-	{name: "status_code", fieldType: "int", nullable: true},
-	{name: "tenant", fieldType: "object", nullable: true, structured: true},
-	{name: "tenant.id", fieldType: "string", nullable: true},
-	{name: "timers", fieldType: "array<dynamic>", nullable: true},
-	{name: "timestamp", fieldType: "timestamp", nullable: false},
-	{name: "trace_flags", fieldType: "string", nullable: true},
-	{name: "trace_id", fieldType: "string", nullable: true},
-	{name: "user", fieldType: "object", nullable: true, structured: true},
-	{name: "user.email", fieldType: "string", nullable: true},
-	{name: "user.id", fieldType: "string", nullable: true},
-	{name: "user.plan", fieldType: "string", nullable: true},
-	{name: "version", fieldType: "string", nullable: true},
-	{name: "workspace", fieldType: "object", nullable: true, structured: true},
-	{name: "workspace.id", fieldType: "string", nullable: true},
-}
-
-func lqlFieldTypeFromSQL(sqlType, fallback string) string {
-	upper := strings.ToUpper(strings.TrimSpace(sqlType))
-	switch {
-	case strings.Contains(upper, "TIMESTAMP") || strings.Contains(upper, "DATETIME"):
-		return "timestamp"
-	case strings.Contains(upper, "INT"):
-		return "int"
-	case strings.Contains(upper, "DOUBLE") || strings.Contains(upper, "FLOAT") || strings.Contains(upper, "REAL"):
-		return "float"
-	case strings.Contains(upper, "DECIMAL") || strings.Contains(upper, "NUMERIC"):
-		return "decimal"
-	case strings.Contains(upper, "BOOL"):
-		return "bool"
-	case upper != "":
-		return "string"
-	case fallback != "":
-		return fallback
-	default:
-		return "string"
-	}
-}
-
-// buildLQLSchemaDocument constructs a v1 LQL schema document from the
-// collector's active DuckDB schema configuration, mapping projected columns
-// (including timestamp, collector, and environment) to storage "projection"
-// and unprojected canonical fields to storage "raw".
-func buildLQLSchemaDocument(cfg collectorConfig) map[string]any {
-	effective := withOwnershipProjections(cfg)
-	table := strings.TrimSpace(effective.duckDBTable)
-	if table == "" {
-		table = "events"
-	}
-	rawColumn := strings.TrimSpace(effective.duckDBRawColumn)
-	if rawColumn == "" {
-		rawColumn = "raw"
-	}
-	storeRaw := effective.duckDBStoreRaw || strings.TrimSpace(cfg.duckDBRawColumn) != ""
-	bareConfig := len(cfg.duckDBSchema) == 0 && !storeRaw
-
-	fieldMap := make(map[string]map[string]any, len(canonicalLozaEventFields)+len(effective.duckDBSchema))
-	canonicalTypes := make(map[string]string, len(canonicalLozaEventFields))
-	for _, field := range canonicalLozaEventFields {
-		canonicalTypes[field.name] = field.fieldType
-		if storeRaw {
-			fieldMap[field.name] = map[string]any{
-				"name":        field.name,
-				"field_type":  field.fieldType,
-				"nullable":    field.nullable,
-				"sensitivity": "public",
-				"structured":  field.structured,
-				"description": "",
-				"physical": map[string]any{
-					"source":  table,
-					"column":  rawColumn,
-					"storage": "raw",
-				},
-			}
-		} else if bareConfig && !strings.Contains(field.name, ".") {
-			fieldMap[field.name] = map[string]any{
-				"name":        field.name,
-				"field_type":  field.fieldType,
-				"nullable":    field.nullable,
-				"sensitivity": "public",
-				"structured":  field.structured,
-				"description": "",
-				"physical": map[string]any{
-					"source":  table,
-					"column":  field.name,
-					"storage": "projection",
-				},
-			}
-		}
-	}
-
-	projectedCols := make([]string, 0, len(effective.duckDBSchema))
-	for col := range effective.duckDBSchema {
-		projectedCols = append(projectedCols, col)
-	}
-	sort.Strings(projectedCols)
-	for _, physCol := range projectedCols {
-		logicalPath := strings.TrimSpace(effective.duckDBSchema[physCol])
-		physCol = strings.TrimSpace(physCol)
-		if logicalPath == "" || physCol == "" {
-			continue
-		}
-		fieldType := lqlFieldTypeFromSQL(effective.duckDBColumnTypes[logicalPath], canonicalTypes[logicalPath])
-		nullable := true
-		if existing, ok := fieldMap[logicalPath]; ok {
-			if existingNullable, ok := existing["nullable"].(bool); ok {
-				nullable = existingNullable
-			}
-		}
-		fieldMap[logicalPath] = map[string]any{
-			"name":        logicalPath,
-			"field_type":  fieldType,
-			"nullable":    nullable,
-			"sensitivity": "public",
-			"structured":  false,
-			"description": "",
-			"physical": map[string]any{
-				"source":  table,
-				"column":  physCol,
-				"storage": "projection",
-			},
-		}
-	}
-
-	names := make([]string, 0, len(fieldMap))
-	for name := range fieldMap {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	fields := make([]map[string]any, 0, len(names))
-	for _, name := range names {
-		fields = append(fields, fieldMap[name])
-	}
-
-	sourceDef := map[string]any{
-		"physical": table,
-		"fields":   fields,
-	}
-	if _, hasTimestamp := fieldMap["timestamp"]; hasTimestamp {
-		sourceDef["ts_column"] = "timestamp"
-	}
-	return map[string]any{
-		"schema_version": "v1",
-		"sources": map[string]any{
-			"events": sourceDef,
-		},
 	}
 }
