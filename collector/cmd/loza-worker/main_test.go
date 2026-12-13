@@ -778,3 +778,93 @@ func TestKafkaQueueReaderAbortsBatchRewindsOffsetsAndBacksOffOnFailure(t *testin
 		}
 	}
 }
+
+type batchTestSink struct {
+	mu           sync.Mutex
+	eventCalls   int
+	batchCalls   int
+	totalEvents  int
+	onWriteBatch func()
+}
+
+func (s *batchTestSink) Name() string { return "batch-test" }
+func (s *batchTestSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
+	s.mu.Lock()
+	s.eventCalls++
+	s.mu.Unlock()
+	return nil
+}
+func (s *batchTestSink) WriteBatch(_ context.Context, events [][]byte) error {
+	s.mu.Lock()
+	s.batchCalls++
+	s.totalEvents += len(events)
+	fn := s.onWriteBatch
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return nil
+}
+func (s *batchTestSink) Flush(context.Context) error { return nil }
+func (s *batchTestSink) Close(context.Context) error { return nil }
+
+func TestRunDeliversPolledBatchViaWriteBatchBeforeCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var committedBeforeBatch bool
+	var commits int
+	sink := &batchTestSink{
+		onWriteBatch: func() {
+			if commits > 0 {
+				committedBeforeBatch = true
+			}
+		},
+	}
+
+	processor, err := processing.New(processing.Config{
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	batch := make([]queueRecord, 5)
+	for i := range batch {
+		batch[i] = queueRecord{
+			value: []byte(`{"event":"batch-item"}`),
+			commit: func(context.Context) error {
+				commits++
+				return nil
+			},
+		}
+	}
+
+	reader := &stubQueueReader{
+		poll: func(call int) ([]queueRecord, error) {
+			if call == 1 {
+				return batch, nil
+			}
+			cancel()
+			return nil, context.Canceled
+		},
+	}
+
+	state := &workerState{processor: processor}
+	if err := state.run(ctx, reader); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run error = %v, want context.Canceled", err)
+	}
+	if committedBeforeBatch {
+		t.Fatal("offsets were committed before WriteBatch completed")
+	}
+	if sink.eventCalls != 0 {
+		t.Fatalf("expected 0 WriteEvent calls on BatchSink, got %d", sink.eventCalls)
+	}
+	if sink.batchCalls != 1 || sink.totalEvents != 5 {
+		t.Fatalf("expected 1 WriteBatch call with 5 events, got calls=%d events=%d", sink.batchCalls, sink.totalEvents)
+	}
+	if commits != 5 {
+		t.Fatalf("commits = %d, want 5", commits)
+	}
+}

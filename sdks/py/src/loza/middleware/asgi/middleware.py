@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable
 
 from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
 from ...core.http_context import extract_headers
-from ...core.logger import _current_event
+from ...core.logger import reset_current_event, set_current_event
 from ...core.w3c_trace import generate_span_id
 from .response import ResponseCapture
 
@@ -80,7 +80,7 @@ class Middleware:
 
         try:
             ctx = self.wrap_scope(scope)
-            token = _current_event.set(ctx)
+            token = set_current_event(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", _header(scope, b"user-agent")),
@@ -112,7 +112,10 @@ class Middleware:
             raise
         finally:
             if token is not None:
-                _current_event.reset(token)
+                try:
+                    reset_current_event(token)
+                except BaseException:
+                    pass
             if ctx is not None:
                 try:
                     Emit(ctx)

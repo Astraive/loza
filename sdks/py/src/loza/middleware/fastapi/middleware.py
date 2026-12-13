@@ -5,6 +5,7 @@ import time
 from typing import Callable
 
 from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.logger import reset_current_event, set_current_event
 
 
 class Middleware:
@@ -39,6 +40,7 @@ class Middleware:
         response_bytes = 0
         started = time.perf_counter()
         ctx = self.wrap_scope(scope)
+        token = None
 
         async def capture_send(message):
             nonlocal status_code, response_bytes
@@ -49,6 +51,7 @@ class Middleware:
             await send(message)
 
         try:
+            token = set_current_event(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", _header(scope, b"user-agent")),
@@ -68,6 +71,11 @@ class Middleware:
             FinishError(ctx, exc, Bool("panic", True))
             raise
         finally:
+            if token is not None:
+                try:
+                    reset_current_event(token)
+                except BaseException:
+                    pass
             # Telemetry delivery must never change application behaviour. If
             # Emit fails while an application exception is propagating, an
             # exception raised here would supersede and hide the real error.
