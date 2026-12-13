@@ -1134,12 +1134,19 @@ func TestConformanceFixtures(t *testing.T) {
 				} `json:"params"`
 				Attrs  map[string]any `json:"attrs"`
 				Finish struct {
-					Outcome      string `json:"outcome"`
-					ErrorMessage string `json:"error_message"`
+					Outcome          string `json:"outcome"`
+					ErrorType        string `json:"error_type"`
+					ErrorMessage     string `json:"error_message"`
+					ErrorCode        string `json:"error_code"`
+					ErrorRetriable   bool   `json:"error_retriable"`
+					ErrorCause       string `json:"error_cause"`
+					ErrorStackRepeat int    `json:"error_stack_repeat"`
 				} `json:"finish"`
 				Expected struct {
 					Present              []string       `json:"present"`
+					Absent               []string       `json:"absent"`
 					Equals               map[string]any `json:"equals"`
+					MaxStackLength       int            `json:"max_stack_length"`
 					ErrorMessageContains string         `json:"error_message_contains"`
 				} `json:"expected"`
 			}
@@ -1147,7 +1154,11 @@ func TestConformanceFixtures(t *testing.T) {
 				t.Fatalf("unmarshal %s: %v", path, err)
 			}
 			sink, store := loza.MemorySink()
-			logger, err := loza.New(loza.Test().WithService(fx.Params.Service).WithSink(sink).WithAsync(false))
+			cfg := loza.Test().WithService(fx.Params.Service).WithSink(sink).WithAsync(false)
+			if fx.Finish.ErrorStackRepeat > 0 {
+				cfg.IncludeSource = true
+			}
+			logger, err := loza.New(cfg)
 			if err != nil {
 				t.Fatalf("new logger: %v", err)
 			}
@@ -1157,7 +1168,25 @@ func TestConformanceFixtures(t *testing.T) {
 				Kind:    fx.Params.Kind,
 			})
 			_ = logger.Enrich(ctx, makeAttrs(fx.Attrs)...)
-			_ = logger.FinishError(ctx, errors.New(fx.Finish.ErrorMessage))
+			finishErr := errors.New(fx.Finish.ErrorMessage)
+			if fx.Finish.ErrorCode != "" || fx.Finish.ErrorRetriable || fx.Finish.ErrorCause != "" || fx.Finish.ErrorStackRepeat > 0 {
+				var cause error
+				if fx.Finish.ErrorCause != "" {
+					cause = errors.New(fx.Finish.ErrorCause)
+				}
+				var stack string
+				if fx.Finish.ErrorStackRepeat > 0 {
+					stack = strings.Repeat("frame\n", fx.Finish.ErrorStackRepeat)
+				}
+				finishErr = &conformanceRichError{
+					msg:       fx.Finish.ErrorMessage,
+					code:      fx.Finish.ErrorCode,
+					retriable: fx.Finish.ErrorRetriable,
+					cause:     cause,
+					stack:     stack,
+				}
+			}
+			_ = logger.FinishError(ctx, finishErr)
 			_ = logger.Emit(ctx)
 
 			encoded := string(store.Raw()[0])
@@ -1170,13 +1199,28 @@ func TestConformanceFixtures(t *testing.T) {
 			}
 			for _, fieldPath := range fx.Expected.Present {
 				if _, ok := lookupDotPath(payload, fieldPath); !ok {
-					t.Fatalf("missing expected field %q", fieldPath)
+					t.Fatalf("missing expected field %q in %s", fieldPath, encoded)
+				}
+			}
+			for _, fieldPath := range fx.Expected.Absent {
+				if v, ok := lookupDotPath(payload, fieldPath); ok {
+					t.Fatalf("unexpected field %q=%v present in %s", fieldPath, v, encoded)
 				}
 			}
 			for key, want := range fx.Expected.Equals {
 				got, ok := lookupPayloadAttr(payload, key)
 				if !ok || fmt.Sprint(got) != fmt.Sprint(want) {
 					t.Fatalf("expected %q=%v, got %v (present=%t)", key, want, got, ok)
+				}
+			}
+			if fx.Expected.MaxStackLength > 0 {
+				rawStack, ok := lookupDotPath(payload, "error.stack")
+				if !ok {
+					t.Fatalf("expected error.stack to be present in %s", encoded)
+				}
+				stackStr, ok := rawStack.(string)
+				if !ok || len(stackStr) == 0 || len(stackStr) > fx.Expected.MaxStackLength {
+					t.Fatalf("expected error.stack length in (0, %d], got %d", fx.Expected.MaxStackLength, len(stackStr))
 				}
 			}
 			if !strings.Contains(encoded, fx.Expected.ErrorMessageContains) {
@@ -1356,3 +1400,17 @@ func TestFixtureMismatchDetectsWrongPayload(t *testing.T) {
 		})
 	}
 }
+
+type conformanceRichError struct {
+	msg       string
+	code      string
+	retriable bool
+	cause     error
+	stack     string
+}
+
+func (e *conformanceRichError) Error() string      { return e.msg }
+func (e *conformanceRichError) Code() string       { return e.code }
+func (e *conformanceRichError) Retriable() bool    { return e.retriable }
+func (e *conformanceRichError) StackTrace() string { return e.stack }
+func (e *conformanceRichError) Unwrap() error      { return e.cause }

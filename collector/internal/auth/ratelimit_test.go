@@ -63,11 +63,8 @@ func TestAllowEvents_NoPartialConsumption(t *testing.T) {
 		t.Fatal("batch of 5 should fail after draining burst")
 	}
 
-	// A single event should still fail — confirming no partial consumption
-	// (bucket is empty, needs time to refill)
-	if rl.AllowEvents("key-partial", 60, 1) {
-		// May succeed if enough time passed, that's OK
-	}
+	// A single event may fail immediately or succeed if enough time passed to refill.
+	_ = rl.AllowEvents("key-partial", 60, 1)
 }
 
 func TestAllowEvents_ZeroCountDefaultsToOne(t *testing.T) {
