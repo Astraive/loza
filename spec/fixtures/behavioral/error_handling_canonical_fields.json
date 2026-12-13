@@ -1,0 +1,54 @@
+{
+  "schema_version": "v1",
+  "name": "error_handling_canonical_fields",
+  "domain": "error_handling",
+  "description": "Finishing an event with a structured error sets level=error, emits canonical error fields with retriable (never retryable), truncates stack to 16384, and rejects closed-event mutation.",
+  "params": {
+    "service": "checkout",
+    "event": "payment.charge",
+    "kind": "event"
+  },
+  "attrs": {
+    "order.id": "ord_err_2"
+  },
+  "finish": {
+    "outcome": "error",
+    "error_type": "PaymentError",
+    "error_message": "payment gateway timeout",
+    "error_code": "PAYMENT_TIMEOUT",
+    "error_retriable": true,
+    "error_cause": "tcp dial timeout",
+    "error_stack_repeat": 4000
+  },
+  "expected": {
+    "present": [
+      "event_id",
+      "timestamp",
+      "outcome",
+      "event_state",
+      "level",
+      "error.type",
+      "error.message",
+      "error.code",
+      "error.retriable",
+      "error.cause",
+      "error.stack"
+    ],
+    "equals": {
+      "service": "checkout",
+      "event": "payment.charge",
+      "outcome": "error",
+      "level": "error",
+      "event_state": "finished",
+      "error.message": "payment gateway timeout",
+      "error.code": "PAYMENT_TIMEOUT",
+      "error.retriable": true,
+      "error.cause": "tcp dial timeout"
+    },
+    "absent": [
+      "error.retryable"
+    ],
+    "max_stack_length": 16384,
+    "error_message_contains": "payment gateway timeout"
+  }
+}

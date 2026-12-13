@@ -18,6 +18,8 @@ import (
 	"github.com/astraive/loza/cortex/internal/collectorbridge"
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/models"
+	"github.com/astraive/loza/cortex/internal/processor"
+	"github.com/astraive/loza/cortex/internal/storage"
 )
 
 type fakeBatchProcessor struct {
@@ -474,4 +476,128 @@ func TestSortAndDedupeEventsStillCollapsesExactDuplicates(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected exact duplicates to collapse to one event, got %d: %+v", len(got), got)
 	}
+}
+
+type aheadOfGraphEventStore struct {
+	storage.EventStore
+	all []*models.Event
+}
+
+func (s *aheadOfGraphEventStore) FindByTraceID(_ context.Context, traceID string) ([]*models.Event, error) {
+	var out []*models.Event
+	for _, e := range s.all {
+		if e.TraceID == traceID {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (s *aheadOfGraphEventStore) FindByIncidentID(_ context.Context, incidentID string) ([]*models.Event, error) {
+	var out []*models.Event
+	for _, e := range s.all {
+		if e.IncidentID == incidentID {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func TestMultiBatchCollectorSyncWithRealDuckDBCrossBatchTraceAndIncident(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	stor, err := storage.NewDuckDBStorage(filepath.Join(dir, "sync-multibatch.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	ts1 := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	ts2 := ts1.Add(time.Second)
+	ts3 := ts1.Add(2 * time.Second)
+	ts4 := ts1.Add(3 * time.Second)
+
+	// Collector already contains all 4 events: trace-split (evt-t1, evt-t2) and
+	// incident-split (evt-i1, evt-i2) each span across batch 1 and batch 2.
+	evtT1 := &models.Event{ID: "evt-t1", EventID: "evt-t1", Timestamp: ts1, Kind: models.EventKindLog, Service: "api", TraceID: "trace-split", Provenance: "collector"}
+	evtI1 := &models.Event{ID: "evt-i1", EventID: "evt-i1", Timestamp: ts2, Kind: models.EventKindLog, Service: "api", IncidentID: "inc-split", Provenance: "collector"}
+	evtT2 := &models.Event{ID: "evt-t2", EventID: "evt-t2", Timestamp: ts3, Kind: models.EventKindLog, Service: "db", TraceID: "trace-split", Provenance: "collector"}
+	evtI2 := &models.Event{ID: "evt-i2", EventID: "evt-i2", Timestamp: ts4, Kind: models.EventKindLog, Service: "db", IncidentID: "inc-split", Provenance: "collector"}
+
+	collectorEvents := &aheadOfGraphEventStore{
+		EventStore: stor.Events(),
+		all:        []*models.Event{evtT1, evtI1, evtT2, evtI2},
+	}
+
+	eventProc := processor.NewEventProcessor(collectorEvents, stor.Topology(), stor.Graph())
+	batchProc := &fetchedBatchAdapter{proc: eventProc}
+
+	cfg := config.CollectorConfig{
+		Collector:       "test",
+		SourceOfTruth:   true,
+		CursorPath:      filepath.Join(dir, "collector.cursor"),
+		BatchSize:       2,
+		QueryTable:      "events",
+		RawColumn:       "raw",
+		TimestampColumn: "timestamp",
+	}
+	client := collectorbridge.NewClient(cfg)
+	state := &cursorState{}
+
+	// Batch 1 contains evt-t1 and evt-i1 while evt-t2 and evt-i2 are not yet in graph_nodes.
+	if err := flushBatch(ctx, client, batchProc, state, []*models.Event{evtT1, evtI1}); err != nil {
+		t.Fatalf("flushBatch(batch 1) failed: %v", err)
+	}
+	cur1 := state.Current()
+	if cur1.EventID != "evt-i1" || !cur1.Timestamp.Equal(ts2) {
+		t.Fatalf("cursor after batch 1 = %+v, want evt-i1 @ %s", cur1, ts2)
+	}
+
+	// Batch 2 delivers evt-t2 and evt-i2; cursor advances and cross-batch edges are created.
+	if err := flushBatch(ctx, client, batchProc, state, []*models.Event{evtT2, evtI2}); err != nil {
+		t.Fatalf("flushBatch(batch 2) failed: %v", err)
+	}
+	cur2 := state.Current()
+	if cur2.EventID != "evt-i2" || !cur2.Timestamp.Equal(ts4) {
+		t.Fatalf("cursor after batch 2 = %+v, want evt-i2 @ %s", cur2, ts4)
+	}
+
+	traceEdges, err := stor.Graph().GetEdges(ctx, "evt-t2", string(models.EdgeTypeSameTrace))
+	if err != nil {
+		t.Fatalf("GetEdges(same_trace): %v", err)
+	}
+	var foundTraceEdge bool
+	for _, e := range traceEdges {
+		if (e.FromNodeID == "evt-t2" && e.ToNodeID == "evt-t1") || (e.FromNodeID == "evt-t1" && e.ToNodeID == "evt-t2") {
+			foundTraceEdge = true
+		}
+	}
+	if !foundTraceEdge {
+		t.Fatalf("expected cross-batch same_trace edge between evt-t1 and evt-t2, got %+v", traceEdges)
+	}
+
+	incidentEdges, err := stor.Graph().GetEdges(ctx, "evt-i2", string(models.EdgeTypeSameIncident))
+	if err != nil {
+		t.Fatalf("GetEdges(same_incident): %v", err)
+	}
+	var foundIncidentEdge bool
+	for _, e := range incidentEdges {
+		if (e.FromNodeID == "evt-i2" && e.ToNodeID == "evt-i1") || (e.FromNodeID == "evt-i1" && e.ToNodeID == "evt-i2") {
+			foundIncidentEdge = true
+		}
+	}
+	if !foundIncidentEdge {
+		t.Fatalf("expected cross-batch same_incident edge between evt-i1 and evt-i2, got %+v", incidentEdges)
+	}
+}
+
+type fetchedBatchAdapter struct {
+	proc *processor.EventProcessor
+}
+
+func (a *fetchedBatchAdapter) ProcessBatch(ctx context.Context, events []*models.Event) error {
+	return a.proc.ProcessFetchedBatch(ctx, events)
 }

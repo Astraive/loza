@@ -357,16 +357,16 @@ func TestHTTPTransport_ExponentialBackoff(t *testing.T) {
 		MaxBackoff: 30 * time.Second,
 	})
 
-	// Test backoff calculation for different attempts
+	// Test backoff calculation for different attempts (canonical 100ms base delay ± 25% jitter)
 	testCases := []struct {
 		attempt     int
 		minExpected time.Duration
 		maxExpected time.Duration
 	}{
-		{0, 750 * time.Millisecond, 1250 * time.Millisecond},  // ~1s ± 25%
-		{1, 1500 * time.Millisecond, 2500 * time.Millisecond}, // ~2s ± 25%
-		{2, 3000 * time.Millisecond, 5000 * time.Millisecond}, // ~4s ± 25%
-		{3, 6000 * time.Millisecond, 10 * time.Second},        // ~8s ± 25%
+		{0, 75 * time.Millisecond, 125 * time.Millisecond},   // ~100ms ± 25%
+		{1, 150 * time.Millisecond, 250 * time.Millisecond},  // ~200ms ± 25%
+		{2, 300 * time.Millisecond, 500 * time.Millisecond},  // ~400ms ± 25%
+		{3, 600 * time.Millisecond, 1000 * time.Millisecond}, // ~800ms ± 25%
 	}
 
 	for _, tc := range testCases {
@@ -375,6 +375,32 @@ func TestHTTPTransport_ExponentialBackoff(t *testing.T) {
 			t.Errorf("attempt %d: expected backoff between %s and %s, got %s",
 				tc.attempt, tc.minExpected, tc.maxExpected, backoff)
 		}
+	}
+}
+
+func TestNewClientDefaultCollectorSinkUsesCanonicalFlushIntervalAndBaseBackoff(t *testing.T) {
+	logger, err := NewClient(Config{
+		Service:      "checkout",
+		CollectorURL: "http://127.0.0.1:19999",
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	defer func() { _ = logger.Shutdown(context.Background()) }()
+
+	sink, ok := logger.cfg.Sink.(*httpBatchSink)
+	if !ok {
+		t.Fatalf("expected default collector sink to be *httpBatchSink, got %T", logger.cfg.Sink)
+	}
+	if sink.cfg.FlushInterval != 5*time.Second {
+		t.Fatalf("expected default collector sink FlushInterval=5s, got %s", sink.cfg.FlushInterval)
+	}
+	if sink.cfg.BatchSize != 100 {
+		t.Fatalf("expected default collector sink BatchSize=100, got %d", sink.cfg.BatchSize)
+	}
+	backoff := sink.cfg.Transport.calculateBackoff(0, 0)
+	if backoff < 75*time.Millisecond || backoff > 125*time.Millisecond {
+		t.Fatalf("expected attempt 0 backoff in [75ms, 125ms], got %s", backoff)
 	}
 }
 

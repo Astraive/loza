@@ -47,9 +47,9 @@ func parseQueryParameter(raw string) (string, any, error) {
 
 func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
-	engine := fs.String("engine", "duckdb", "query engine (used only with --raw-sql)")
+	_ = fs.String("engine", "duckdb", "deprecated: raw SQL engines are unsupported; collector queries use LQL")
 	lqlQuery := fs.String("q", "", "LQL query")
-	rawSQL := fs.Bool("raw-sql", false, "send -q as explicit raw SQL to /query")
+	rawSQL := fs.Bool("raw-sql", false, "deprecated: raw SQL is unsupported; use LQL with -q")
 	format := fs.String("format", "", "output format: table, json, csv")
 	rowLimit := fs.Int("limit", 0, "limit rows (0 = collector default)")
 	parameters := map[string]any{}
@@ -64,19 +64,14 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *rawSQL {
+		return fmt.Errorf("--raw-sql is deprecated and unsupported: Collector queries use LQL to enforce collector and environment scope isolation; run an LQL query instead, e.g. `loza query -q \"FROM events\" --limit 10 --format json`")
+	}
 	if *lqlQuery == "" {
 		return fmt.Errorf("-q flag is required")
 	}
 
-	var (
-		result []byte
-		err    error
-	)
-	if *rawSQL {
-		result, err = client.Query(cfg.CollectorURL, *engine, *lqlQuery)
-	} else {
-		result, err = client.QueryLQL(cfg.CollectorURL, *lqlQuery, parameters, *rowLimit)
-	}
+	result, err := client.QueryLQL(cfg.CollectorURL, *lqlQuery, parameters, *rowLimit)
 	if err != nil {
 		return err
 	}

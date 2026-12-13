@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -187,17 +189,17 @@ func TestScopedReplayEnforcesOwnership(t *testing.T) {
 	state := &collectorState{cfg: testCollectorConfig(), ingestSink: sink}
 
 	t.Run("replay filters and stamps authorized ownership", func(t *testing.T) {
-		body := `{"events":[{"event_id":"a1","service":"checkout","event":"order.created"},{"event_id":"b1","service":"checkout","collector":"collector-b","environment":"production"},{"event_id":"a2","service":"billing"}],"filter":"service=checkout"}`
+		body := `{"events":[{"event_id":"a1","service":"checkout","event":"order.created"},{"event_id":"a2","service":"billing"}],"filter":"service=checkout"}`
 		rec := httptest.NewRecorder()
 		state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", body))
-		if rec.Code != http.StatusMultiStatus {
-			t.Fatalf("expected scoped replay partial batch to return 207, got %d: %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected scoped replay valid batch to return 202, got %d: %s", rec.Code, rec.Body.String())
 		}
 		var resp map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("decode response: %v", err)
 		}
-		if resp["accepted"] != float64(1) || resp["invalid"] != float64(1) || resp["matched"] != float64(2) {
+		if resp["accepted"] != float64(1) || resp["invalid"] != float64(0) || resp["matched"] != float64(1) {
 			t.Fatalf("unexpected scoped replay counts: %#v", resp)
 		}
 		if len(sink.events) != 1 {
@@ -209,6 +211,22 @@ func TestScopedReplayEnforcesOwnership(t *testing.T) {
 		}
 		if stored[collectorOwnershipColumn] != "collector-a" || stored[environmentOwnershipColumn] != "production" {
 			t.Fatalf("expected stamped ownership collector-a/production, got %#v", stored)
+		}
+	})
+
+	t.Run("replay rejects forged ownership", func(t *testing.T) {
+		countBefore := len(sink.events)
+		body := `{"events":[{"event_id":"b1","service":"checkout","collector":"collector-b","environment":"production"}],"filter":"service=checkout"}`
+		rec := httptest.NewRecorder()
+		state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", body))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected forged scoped replay to return 400, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"ownership_conflict"`) {
+			t.Fatalf("expected ownership_conflict error, got %s", rec.Body.String())
+		}
+		if len(sink.events) != countBefore {
+			t.Fatalf("expected forged event not to be stored, got %d events", len(sink.events)-countBefore)
 		}
 	})
 }
@@ -802,5 +820,235 @@ func TestScopedSchemaAndBlueprintHTTPIntegration(t *testing.T) {
 	}
 	if !columnExists(t, db, "legacy_marker_col") {
 		t.Fatal("legacy_marker_col was not added by legacy blueprint publish")
+	}
+}
+
+func TestPrepareEventOwnershipStampingAndUnscopedSafety(t *testing.T) {
+	state := &collectorState{cfg: testCollectorConfig()}
+	raw := []byte(`{"event":"checkout.created","service":"checkout"}`)
+
+	// Unscoped context (e.g. unit tests or auth disabled) passes through without stamping.
+	unscoped, gerr := state.prepareEvent(context.Background(), raw)
+	if gerr != nil {
+		t.Fatalf("unscoped prepareEvent error: %v", gerr)
+	}
+	if string(unscoped) != string(raw) {
+		t.Fatalf("unscoped prepareEvent modified payload: got %s, want %s", unscoped, raw)
+	}
+
+	// Nil context is also safe.
+	nilCtxOut, gerr := state.prepareEvent(context.TODO(), raw)
+	if gerr != nil {
+		t.Fatalf("TODO context prepareEvent error: %v", gerr)
+	}
+	if string(nilCtxOut) != string(raw) {
+		t.Fatalf("TODO context prepareEvent modified payload: got %s, want %s", nilCtxOut, raw)
+	}
+
+	// Scoped context stamps collector and environment.
+	scopedCtx := publichttp.WithAuthorizedCollector(context.Background(), "collector-a", "staging")
+	stamped, gerr := state.prepareEvent(scopedCtx, raw)
+	if gerr != nil {
+		t.Fatalf("scoped prepareEvent error: %v", gerr)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(stamped, &payload); err != nil {
+		t.Fatalf("decode stamped event: %v", err)
+	}
+	if payload[collectorOwnershipColumn] != "collector-a" || payload[environmentOwnershipColumn] != "staging" {
+		t.Fatalf("stamped ownership = %#v, want collector-a/staging", payload)
+	}
+
+	// Forged collector or environment returns ownership_conflict.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "forged collector", raw: `{"event":"forged","collector":"collector-b","environment":"staging"}`},
+		{name: "forged environment", raw: `{"event":"forged","collector":"collector-a","environment":"prod"}`},
+		{name: "forged both", raw: `{"event":"forged","collector":"collector-b","environment":"prod"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, gerr := state.prepareEvent(scopedCtx, []byte(tc.raw)); gerr == nil || gerr.Code != "ownership_conflict" {
+				t.Fatalf("prepareEvent(%s) err = %#v, want ownership_conflict", tc.name, gerr)
+			}
+		})
+	}
+}
+
+func TestCanonicalIngestStillRejectsMissingScope(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.rateLimitEnabled = false
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:        cfg,
+		ingestSink: sink,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/collectors/collector-a/events", strings.NewReader(`{"event":"missing.scope"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.SetPathValue("collector", "collector-a")
+	rec := httptest.NewRecorder()
+	state.handleIngest(rec, req)
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusForbidden, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"collector_scope_missing"`) {
+		t.Fatalf("body = %s, want collector_scope_missing", rec.Body.String())
+	}
+	if len(sink.events) != 0 {
+		t.Fatalf("expected 0 stored events, got %d", len(sink.events))
+	}
+}
+
+func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authServerSecret = "test-auth-server-secret-for-ownership"
+	cfg.authCacheTTL = time.Minute
+	cfg.authNegativeCacheTTL = time.Second
+	cfg.authDefaultCollector = "collector-a"
+	cfg.authCollectors = []string{"collector-a", "collector-b"}
+	cfg.authKeys = []collectorAuthKey{
+		{
+			name:        "writer-a",
+			keyID:       "kwritera",
+			secret:      "writerasecret",
+			kind:        auth.KeyKindSecret,
+			roles:       []auth.Role{auth.RoleIngestServer, auth.RoleProjectAdmin},
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermEventsWrite, auth.PermEventsRead, auth.PermLogsWrite},
+			allowedEnvs: []string{"staging"},
+		},
+	}
+
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+
+	srv := httptest.NewServer(buildMux(state))
+	defer srv.Close()
+
+	keyA := "lz_sec_live_kwritera_writerasecret"
+
+	doReq := func(path, env, body string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request %s: %v", path, err)
+		}
+		req.Header.Set("X-API-Key", keyA)
+		req.Header.Set("X-Loza-Env", env)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("do request %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response %s: %v", path, err)
+		}
+		return resp.StatusCode, string(raw)
+	}
+
+	assertLastStoredOwnership := func(wantCollector, wantEnv string) {
+		t.Helper()
+		if len(sink.events) == 0 {
+			t.Fatal("expected at least one stored event")
+		}
+		var stored map[string]any
+		if err := json.Unmarshal(sink.events[len(sink.events)-1], &stored); err != nil {
+			t.Fatalf("decode stored event: %v", err)
+		}
+		if stored[collectorOwnershipColumn] != wantCollector || stored[environmentOwnershipColumn] != wantEnv {
+			t.Fatalf("stored ownership = (%#v, %#v), want (%q, %q)", stored[collectorOwnershipColumn], stored[environmentOwnershipColumn], wantCollector, wantEnv)
+		}
+	}
+
+	// 1. Canonical /collectors/collector-a/events stamps ownership and rejects forged ownership.
+	status, body := doReq("/collectors/collector-a/events", "staging", `{"event":"canonical.ok","service":"svc"}`)
+	if status != http.StatusAccepted {
+		t.Fatalf("canonical valid ingest status = %d, want 202 (body=%s)", status, body)
+	}
+	assertLastStoredOwnership("collector-a", "staging")
+
+	countBefore := len(sink.events)
+	status, body = doReq("/collectors/collector-a/events", "staging", `{"event":"canonical.forged","service":"svc","collector":"collector-b","environment":"prod"}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"ownership_conflict"`) {
+		t.Fatalf("canonical forged ingest = (%d, %s), want 400 ownership_conflict", status, body)
+	}
+	if len(sink.events) != countBefore {
+		t.Fatalf("forged canonical event was stored")
+	}
+
+	// 2. Legacy /events stamps ownership and rejects forged collector/environment with 400 ownership_conflict.
+	status, body = doReq("/events", "staging", `{"event":"legacy.ok","service":"svc"}`)
+	if status != http.StatusAccepted {
+		t.Fatalf("legacy valid ingest status = %d, want 202 (body=%s)", status, body)
+	}
+	assertLastStoredOwnership("collector-a", "staging")
+
+	countBefore = len(sink.events)
+	status, body = doReq("/events", "staging", `{"event":"legacy.forged","service":"svc","collector":"collector-b","environment":"prod"}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"ownership_conflict"`) {
+		t.Fatalf("legacy forged ingest = (%d, %s), want 400 ownership_conflict", status, body)
+	}
+	if len(sink.events) != countBefore {
+		t.Fatalf("forged legacy event was stored")
+	}
+
+	// 3. Legacy /replay stamps ownership and rejects forged collector/environment with 400 ownership_conflict.
+	validReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.ok","service":"svc"}`))
+	status, body = doReq("/replay", "staging", `{"events":["`+validReplayB64+`"]}`)
+	if status != http.StatusAccepted {
+		t.Fatalf("legacy valid replay status = %d, want 202 (body=%s)", status, body)
+	}
+	assertLastStoredOwnership("collector-a", "staging")
+
+	countBefore = len(sink.events)
+	forgedReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.forged","service":"svc","collector":"collector-b","environment":"prod"}`))
+	status, body = doReq("/replay", "staging", `{"events":["`+forgedReplayB64+`"]}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"ownership_conflict"`) {
+		t.Fatalf("legacy forged replay = (%d, %s), want 400 ownership_conflict", status, body)
+	}
+	if len(sink.events) != countBefore {
+		t.Fatalf("forged replay event was stored")
+	}
+
+	// 4. Legacy /otlp/logs stamps authorized ownership onto converted OTLP events.
+	otlpBody := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"checkout"}}]},"scopeLogs":[{"logRecords":[{"severityText":"INFO","body":{"stringValue":"otlp.ok"}}]}]}]}`
+	status, body = doReq("/otlp/logs", "staging", otlpBody)
+	if status != http.StatusOK {
+		t.Fatalf("legacy otlp ingest status = %d, want 200 (body=%s)", status, body)
+	}
+	assertLastStoredOwnership("collector-a", "staging")
+}
+
+func TestHandleIngestBatchPropagatesOwnershipConflict(t *testing.T) {
+	cfg := testCollectorConfig()
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:        cfg,
+		ingestSink: sink,
+	}
+
+	ctx := publichttp.WithAuthorizedCollector(context.Background(), "collector-a", "staging")
+	forged := []byte(`{"event":"batch.forged","service":"svc","collector":"collector-b","environment":"prod"}`)
+	res, err := state.handleIngestBatch(ctx, [][]byte{forged})
+	if err == nil {
+		t.Fatalf("expected ownership_conflict error from handleIngestBatch, got nil (accepted=%d)", res.Accepted)
+	}
+	var gerr *governanceError
+	if !errors.As(err, &gerr) || gerr.Code != "ownership_conflict" {
+		t.Fatalf("expected ownership_conflict governanceError, got %T (%v)", err, err)
+	}
+	if res.Accepted != 0 || len(sink.events) != 0 {
+		t.Fatalf("forged batch event was accepted/stored: accepted=%d stored=%d", res.Accepted, len(sink.events))
 	}
 }

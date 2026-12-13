@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -181,10 +182,11 @@ func sinkStatus(name string, healthy bool, lastErr string) map[string]any {
 }
 
 type queryRequest struct {
-	Engine string `json:"engine"`
-	Query  string `json:"query"`
-	SQL    string `json:"sql"`
-	Limit  int    `json:"limit"`
+	Engine  string `json:"engine"`
+	Query   string `json:"query"`
+	SQL     string `json:"sql"`
+	EventID string `json:"event_id"`
+	Limit   int    `json:"limit"`
 }
 
 func (s *collectorState) handleQuery(w http.ResponseWriter, r *http.Request) {
@@ -261,8 +263,19 @@ func (s *collectorState) handleScopedQuery(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	query := fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
-	rows, err := db.QueryContext(ctx, query, scope.Name, scope.Environment, req.Limit)
+	eventID := strings.TrimSpace(req.EventID)
+	var (
+		query string
+		args  []any
+	)
+	if eventID != "" {
+		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? AND event_id = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
+		args = []any{scope.Name, scope.Environment, eventID, req.Limit}
+	} else {
+		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
+		args = []any{scope.Name, scope.Environment, req.Limit}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Error().Err(err).Msg("scoped query failed")
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed"})
@@ -347,6 +360,11 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.handleIngestBatchDetailed(r.Context(), matched, scope)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		statusCode := http.StatusServiceUnavailable
 		if ingest.IsThrottledError(err) {
 			statusCode = http.StatusTooManyRequests
@@ -480,6 +498,11 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 	replayCtx := processing.WithSuppressDLQ(r.Context())
 	report, err := s.handleIngestBatchDetailed(replayCtx, [][]byte{[]byte(rec.RawEvent)}, scope)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		statusCode := http.StatusServiceUnavailable
 		if ingest.IsThrottledError(err) {
 			statusCode = http.StatusTooManyRequests

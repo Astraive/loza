@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/astraive/loza/collector/internal/auth"
 	internalserver "github.com/astraive/loza/collector/internal/server"
 )
 
@@ -161,6 +162,15 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "scoped_operation_unsupported"})
 	}
+	rejectScopedPrincipal := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if ac := auth.GetAuthContext(r.Context()); ac != nil && len(ac.CollectorGrants) > 0 {
+				scopedOperationUnsupported(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 
 	// registerDataRoute registers the canonical collector-scoped endpoint and,
 	// only during an explicit migration, its legacy default-collector equivalent.
@@ -191,6 +201,9 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute := func(method, pattern string, h http.Handler, routePerm, collectorPerm string) {
 		registerDataRoute(method, pattern, h, h, routePerm, collectorPerm)
 	}
+	globalRoute := func(method, pattern string, legacy http.Handler, routePerm, collectorPerm string) {
+		registerDataRoute(method, pattern, http.HandlerFunc(scopedOperationUnsupported), rejectScopedPrincipal(legacy), routePerm, collectorPerm)
+	}
 
 	// ── Ingest (events:write) ────────────────────────────────────────────
 	// The configurable ingest path is registered at the end of BuildMux, once
@@ -219,7 +232,7 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	// ── Read endpoints ───────────────────────────────────────────────────
 	dataRoute("GET", "/sinks", http.HandlerFunc(handlers.HandleSinks), "events:read", "events:read")
 	dataRoute("GET", "/sinks/{name}", http.HandlerFunc(handlers.HandleSink), "events:read", "events:read")
-	dataRoute("POST", "/sinks/{name}/test", http.HandlerFunc(handlers.HandleSinkTest), "events:write", "events:write")
+	globalRoute("POST", "/sinks/{name}/test", http.HandlerFunc(handlers.HandleSinkTest), "events:write", "events:write")
 	dataRoute("GET", "/schema", http.HandlerFunc(handlers.HandleSchemaList), "schema:read", "events:read")
 	dataRoute("GET", "/schema/fields", http.HandlerFunc(handlers.HandleSchemaFields), "schema:read", "events:read")
 	dataRoute("POST", "/schema/check", http.HandlerFunc(handlers.HandleSchemaCheck), "schema:read", "events:read")
@@ -244,16 +257,16 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/tail", http.HandlerFunc(handlers.HandleTail), "events:read", "events:read")
 
 	// ── Write endpoints ──────────────────────────────────────────────────
-	registerDataRoute("POST", "/schema/publish", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
-	registerDataRoute("POST", "/schema/blueprint", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
+	globalRoute("POST", "/schema/publish", http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
+	globalRoute("POST", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
 
 	// ── Replay ───────────────────────────────────────────────────────────
 	dataRoute("POST", "/replay", http.HandlerFunc(handlers.HandleReplay), "events:write", "events:write")
 
 	// ── Admin endpoints ──────────────────────────────────────────────────
-	registerDataRoute("POST", "/audit/pii", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandlePIIAudit), "pii_audit:read", "project:admin")
+	globalRoute("POST", "/audit/pii", http.HandlerFunc(handlers.HandlePIIAudit), "pii_audit:read", "project:admin")
 	dataRoute("POST", "/policy/validate", http.HandlerFunc(handlers.HandlePolicyValidate), "schema:read", "project:admin")
-	registerDataRoute("POST", "/retention/apply", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleRetentionApply), "project:admin", "project:admin")
+	globalRoute("POST", "/retention/apply", http.HandlerFunc(handlers.HandleRetentionApply), "project:admin", "project:admin")
 	dataRoute("POST", "/keys", http.HandlerFunc(handlers.HandleKeyCreate), "project:admin", "project:admin")
 	dataRoute("POST", "/keys/{id}/revoke", http.HandlerFunc(handlers.HandleKeyRevoke), "project:admin", "project:admin")
 	dataRoute("DELETE", "/keys/{id}", http.HandlerFunc(handlers.HandleKeyRevoke), "project:admin", "project:admin")

@@ -36,6 +36,7 @@ type Config struct {
 	PIIRedaction   PIIRedactionConfig   `yaml:"pii_redaction"`
 	Logging        LoggingConfig        `yaml:"logging"`
 	Collector      CollectorConfig      `yaml:"collector"`
+	Alerts         AlertsConfig         `yaml:"alerts"`
 }
 
 // MatcherConfig controls the incident matching engine. The Cortex service
@@ -296,6 +297,16 @@ type CollectorConfig struct {
 	CursorPath           string        `yaml:"cursor_path"`
 }
 
+// AlertsConfig contains server-side alert evaluation and notification settings.
+type AlertsConfig struct {
+	Enabled              bool          `yaml:"enabled"`
+	TickInterval         time.Duration `yaml:"tick_interval"`
+	QueryTimeout         time.Duration `yaml:"query_timeout"`
+	MaxConcurrency       int           `yaml:"max_concurrency"`
+	AllowPrivateWebhooks bool          `yaml:"allow_private_webhooks"`
+	MaxRetries           int           `yaml:"max_retries"`
+}
+
 // Load loads the bundled defaults, overlays a named YAML configuration file,
 // then applies environment variable overrides and validates the resulting
 // configuration.
@@ -335,6 +346,39 @@ func LoadDefault() (*Config, error) {
 
 	if err := applyEnvOverrides(cfg); err != nil {
 		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return cfg, nil
+}
+
+// LoadDev loads bundled defaults and overrides them for self-contained local
+// development: DuckDB storage at ./cortex.local.db, loopback bind on
+// 127.0.0.1, and authentication disabled. It rejects dev mode when CORTEX_ENV
+// is set to production or prod, applies environment overrides, and validates
+// the resulting configuration.
+func LoadDev() (*Config, error) {
+	if env := os.Getenv("CORTEX_ENV"); isProduction(env) {
+		return nil, fmt.Errorf("dev mode (--dev) is not allowed when CORTEX_ENV=%q", strings.TrimSpace(env))
+	}
+
+	cfg, err := loadBundledDefaults()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg.Server.Host = "127.0.0.1"
+	cfg.Storage.Backend = "duckdb"
+	cfg.Storage.DuckDB.Path = "./cortex.local.db"
+	cfg.Authentication.Enabled = false
+	cfg.Authentication.APIKeys = []APIKey{}
+
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
+	if isProduction(cfg.Environment) {
+		return nil, fmt.Errorf("dev mode (--dev) is not allowed when environment is %q", cfg.Environment)
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("invalid configuration: %w", err)
@@ -590,6 +634,26 @@ func applyEnvOverrides(cfg *Config) error {
 	if v := os.Getenv("CORTEX_COLLECTOR_CURSOR_PATH"); v != "" {
 		cfg.Collector.CursorPath = v
 	}
+
+	// Alerts overrides
+	if err := setBool("CORTEX_ALERTS_ENABLED", &cfg.Alerts.Enabled); err != nil {
+		return err
+	}
+	if err := setDuration("CORTEX_ALERTS_TICK_INTERVAL", &cfg.Alerts.TickInterval); err != nil {
+		return err
+	}
+	if err := setDuration("CORTEX_ALERTS_QUERY_TIMEOUT", &cfg.Alerts.QueryTimeout); err != nil {
+		return err
+	}
+	if err := setInt("CORTEX_ALERTS_MAX_CONCURRENCY", &cfg.Alerts.MaxConcurrency); err != nil {
+		return err
+	}
+	if err := setBool("CORTEX_ALERTS_ALLOW_PRIVATE_WEBHOOKS", &cfg.Alerts.AllowPrivateWebhooks); err != nil {
+		return err
+	}
+	if err := setInt("CORTEX_ALERTS_MAX_RETRIES", &cfg.Alerts.MaxRetries); err != nil {
+		return err
+	}
 	return apiKeysErr
 }
 
@@ -743,7 +807,7 @@ func (c *Config) Validate() error {
 	// Validate authentication config
 	if c.Authentication.Enabled {
 		if len(c.Authentication.APIKeys) == 0 {
-			return fmt.Errorf("at least one api key is required when authentication is enabled")
+			return fmt.Errorf("at least one api key is required when authentication is enabled (set CORTEX_API_KEYS=\"name:key:role\", or for local development run with --dev or -config configs/local/config.yaml)")
 		}
 		for _, key := range c.Authentication.APIKeys {
 			if strings.TrimSpace(key.Name) == "" {
@@ -829,6 +893,16 @@ func (c *Config) Validate() error {
 		if c.Collector.TailFlushInterval < 0 || c.Collector.TailReconnectBackoff < 0 {
 			return fmt.Errorf("collector tail durations must be >= 0")
 		}
+	}
+
+	if c.Alerts.TickInterval < 0 || c.Alerts.QueryTimeout < 0 {
+		return fmt.Errorf("alerts durations must be >= 0")
+	}
+	if c.Alerts.MaxConcurrency < 0 {
+		return fmt.Errorf("alerts max_concurrency must be >= 0")
+	}
+	if c.Alerts.MaxRetries < 0 {
+		return fmt.Errorf("alerts max_retries must be >= 0")
 	}
 
 	return nil
@@ -1079,6 +1153,14 @@ func defaultConfig() *Config {
 			RawColumn:            "raw",
 			TimestampColumn:      "timestamp",
 			CursorPath:           "./cortex-collector.cursor",
+		},
+		Alerts: AlertsConfig{
+			Enabled:              true,
+			TickInterval:         5 * time.Second,
+			QueryTimeout:         10 * time.Second,
+			MaxConcurrency:       4,
+			AllowPrivateWebhooks: false,
+			MaxRetries:           3,
 		},
 	}
 }

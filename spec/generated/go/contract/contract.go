@@ -16,6 +16,10 @@ const (
 	MaxEventBytes        = 65536
 	MaxBatchEvents       = 1000
 	MaxBatchBytes        = 1048576
+	MaxAttrsDepth        = 8
+	MaxAttrKeyLength     = 128
+	MaxAttrValueLength   = 4096
+	MaxErrorStackLength  = 16384
 
 	DefaultContentType     = "application/json"
 	DefaultEncoding        = "gzip"

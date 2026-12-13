@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/astraive/loza/collector/internal/auth"
 	publichttp "github.com/astraive/loza/collector/server/http"
 )
 
@@ -374,14 +375,21 @@ func parseDLQFilterFromRequest(r *http.Request, allowBody bool, defaultLimit, ma
 }
 
 func resolveDLQScope(r *http.Request) (*publichttp.AuthorizedCollector, bool) {
-	if !isCanonicalCollectorRoute(r) {
-		return nil, true
+	if isCanonicalCollectorRoute(r) {
+		scope, ok := canonicalCollectorScope(r)
+		if !ok {
+			return nil, false
+		}
+		return &scope, true
 	}
-	scope, ok := canonicalCollectorScope(r)
-	if !ok {
-		return nil, false
+	if ac := auth.GetAuthContext(r.Context()); ac != nil && len(ac.CollectorGrants) > 0 {
+		scope, ok := authorizedBatchScope(r.Context())
+		if !ok {
+			return nil, false
+		}
+		return &scope, true
 	}
-	return &scope, true
+	return nil, true
 }
 
 func (s *collectorState) scanDLQRecords(scope *publichttp.AuthorizedCollector, filter dlqFilter) ([]parsedDLQRecord, bool, error) {
