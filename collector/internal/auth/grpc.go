@@ -62,12 +62,49 @@ func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []
 		if err != nil {
 			return nil, err
 		}
-		if info != nil && isGRPCIngestMethod(info.FullMethod) && !HasIngestWritePermission(authCtx) {
-			return nil, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
+		if info != nil {
+			if perm, required := grpcMethodPermission(info.FullMethod); required {
+				if !hasGRPCMethodPermission(authCtx, perm) {
+					return nil, status.Errorf(codes.PermissionDenied, "missing required permission: %s", perm)
+				}
+			} else if isGRPCIngestMethod(info.FullMethod) && !HasIngestWritePermission(authCtx) {
+				return nil, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
+			}
 		}
 
 		ctx = WithAuthContext(ctx, authCtx)
 		return handler(ctx, req)
+	}
+}
+
+func hasGRPCMethodPermission(ac *AuthContext, perm Permission) bool {
+	if ac == nil {
+		return false
+	}
+	if ac.HasPermission(perm) {
+		return true
+	}
+	if len(ac.Roles) > 0 {
+		return false
+	}
+	for _, grant := range ac.CollectorGrants {
+		if grant.Permissions[perm] || (perm == PermLogsWrite && grant.Permissions[PermEventsWrite]) {
+			return true
+		}
+	}
+	return false
+}
+
+func grpcMethodPermission(fullMethod string) (Permission, bool) {
+	switch fullMethod {
+	case "/opentelemetry.proto.collector.logs.v1.LogsService/Export":
+		return PermLogsWrite, true
+	case "/opentelemetry.proto.collector.trace.v1.TraceService/Export":
+		return PermTracesWrite, true
+	case "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export":
+		return PermMetricsWrite, true
+	default:
+		return "", false
 	}
 }
 
