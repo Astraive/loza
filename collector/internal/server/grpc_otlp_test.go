@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	"github.com/astraive/loza/collector/internal/ingest"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 	"github.com/stretchr/testify/require"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -39,13 +40,19 @@ func (r *recordingState) GetMetrics() Metrics {
 	defer r.mu.Unlock()
 	return Metrics{EventsAccepted: int64(len(r.events))}
 }
-func (r *recordingState) Ingest(_ context.Context, events [][]byte) (int, error) {
+func (r *recordingState) Ingest(ctx context.Context, events [][]byte) (int, error) {
+	res, err := r.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+func (r *recordingState) IngestBatch(_ context.Context, events [][]byte) (ingest.Response, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, ev := range events {
 		r.events = append(r.events, append([]byte(nil), ev...))
 	}
-	return len(events), nil
+	resp := ingest.Response{Accepted: len(events)}
+	resp.Finalize()
+	return resp, nil
 }
 func (r *recordingState) snapshot() [][]byte {
 	r.mu.Lock()
