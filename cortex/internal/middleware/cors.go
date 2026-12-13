@@ -55,6 +55,15 @@ func IsAllowedOrigin(origin string, allowedOrigins []string) bool {
 	return IsDevelopmentLoopbackOrigin(origin)
 }
 
+func isAllowedCORSRequestMethod(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "", http.MethodGet, http.MethodPost, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
 // CORS returns HTTP middleware enforcing an explicit origin allowlist plus
 // validated development loopback origins. Untrusted cross-origin requests are
 // rejected with 403 Forbidden and wildcard origins are never echoed.
@@ -84,6 +93,10 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 			if r.Method == http.MethodOptions {
 				w.Header().Add("Vary", "Access-Control-Request-Method")
 				w.Header().Add("Vary", "Access-Control-Request-Headers")
+				if !isAllowedCORSRequestMethod(r.Header.Get("Access-Control-Request-Method")) {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
 				w.WriteHeader(http.StatusOK)
 				return
 			}

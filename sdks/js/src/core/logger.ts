@@ -14,6 +14,7 @@ import { getEvent, runWithEvent } from './context.ts';
 import { LevelDebug, LevelInfo, LevelNotice, LevelWarn, LevelError, LevelFatal, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
 import { sanitizeEvent } from './sanitize.ts';
+import { defaultRedactor, isAutoDefaultRedactor } from '../redaction/redactor.ts';
 import { EventView } from './event-view.ts';
 import type { ProcessHandle, GroupHandle, TimerHandle } from './timing.ts';
 
@@ -42,13 +43,32 @@ function resolveSink(cfg: Config): Sink | null {
   return null;
 }
 
+/** Resolve the effective config, activating defaultRedactor when security policy requires it. */
+function resolveConfig(cfg?: Partial<Config>): Config {
+  const base = defaultConfig();
+  const merged: Config = {
+    ...base,
+    ...cfg,
+    async: { ...base.async, ...cfg?.async },
+    security: { ...base.security, ...cfg?.security },
+  };
+  if (merged.security.redactByDefault && !merged.security.allowPII) {
+    if (merged.redactor === null) {
+      merged.redactor = defaultRedactor();
+    }
+  } else if (isAutoDefaultRedactor(merged.redactor)) {
+    merged.redactor = null;
+  }
+  return validateConfig(merged);
+}
+
 /** The core LOZA logger. */
 export class Logger {
   private cfg: Config;
   private _resolvedSink: Sink | null;
 
   constructor(cfg?: Partial<Config>) {
-    this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
+    this.cfg = resolveConfig(cfg);
     this._resolvedSink = resolveSink(this.cfg);
   }
 
@@ -455,7 +475,7 @@ export class Logger {
 
   /** Reconfigure this logger in-place (used by configure() to update the exported loza instance). */
   _reconfigure(cfg: Config): void {
-    this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
+    this.cfg = resolveConfig(cfg);
     this._resolvedSink = resolveSink(this.cfg);
   }
 }
