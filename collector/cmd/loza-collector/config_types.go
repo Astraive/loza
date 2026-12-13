@@ -339,6 +339,7 @@ type collectorState struct {
 	spoolPosFile        string
 	spoolBadFile        string
 	spoolProcessedPos   int64
+	spoolReplaying      bool
 	spoolMu             sync.Mutex
 	deliveryQueue       chan spoolDelivery
 	deliverySpace       chan struct{}
