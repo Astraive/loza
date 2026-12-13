@@ -70,7 +70,7 @@ func newFakePGDB(t *testing.T, handler *fakePGHandler) *sql.DB {
 type fakePGDriver struct{ handler *fakePGHandler }
 
 func (d fakePGDriver) Open(string) (driver.Conn, error) {
-	return fakePGConn{handler: d.handler}, nil
+	return fakePGConn(d), nil
 }
 
 type fakePGConn struct{ handler *fakePGHandler }
