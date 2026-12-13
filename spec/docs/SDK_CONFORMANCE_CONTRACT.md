@@ -32,7 +32,7 @@ Alias semantics are fixed in v0.0.2:
 ### 1.1 StartEvent → Append/Enrich → Primitives → Finish → Emit Flow
 - **StartEvent(ctx, Params)** creates a new event context
   - MUST set canonical fields: service, event, kind, level (default: info)
-  - MUST initialize state machine to STARTED
+  - MUST initialize state machine to `created` (transitioning to `active` on enrichment/mutation)
   - MUST generate event_id (UUIDv7 or equivalent)
   - MUST capture timestamp at creation time (immutable)
   - MUST capture duration_start for later duration_ms calculation
@@ -44,38 +44,38 @@ Alias semantics are fixed in v0.0.2:
 - **Timer(ctx, name, attrs...)** records an independent latency measurement.
 - **Stopwatch()** records local elapsed time before optional attachment to an event.
 
-- **Finish(ctx, outcome, attrs...)** transitions event to FINISHED
+- **Finish(ctx, outcome, attrs...)** transitions event to `finished`
   - MUST set outcome field (minimum stable outcomes: success, error, partial, abandoned, retried)
   - MUST calculate duration_ms = now - duration_start
   - MUST accept optional attrs to merge into event
-  - MUST NOT allow state transitions after Finish (idempotent)
+  - MUST reject a second `Finish` while `finished` with `EventAlreadyFinishedError` and reject `Finish` after `emitted` (or other closed states) with `EventClosedError`
   - MUST validate outcome is canonical (reject unknown outcomes)
 
-- **Emit(ctx)** serializes and delivers event
+- **Emit(ctx)** transitions event through `emitting` to `emitted`, serializing and delivering the event
   - MUST serialize to JSON per event.schema.json
   - MUST validate against strict schema if strictMode enabled
   - MUST call StatsHandler hooks: OnEmit, OnDrop, OnDeliveryFailed
   - MUST return delivery status to caller
-  - MUST support idempotent emit (same event_id, same outcome, retry-safe)
+  - MUST be idempotent after `emitted` (no-op returning success / cached payload without re-delivering), and MUST return `EventClosedError` when called in `emitting`, `failed_validation`, or `delivery_failed`
 
 ### 1.2 State Machine
 ```
-INIT → STARTED → FINISHED → EMITTED
-         ↓         ↓
-       INVALID   DROPPED
-                 EMIT_FAILED
-                 SPOOLED
-                 DLQ_WRITTEN
+created -> active -> finished -> emitting -> emitted
+created/active -> failed_validation | invalid
+emitting -> delivery_failed | emit_failed | dropped | spooled | dlq_written
 ```
-- INIT: Event created but not started
-- STARTED: Between StartEvent and Finish
-- FINISHED: Finish called, ready for Emit
-- EMITTED: Successfully sent to sink
-- DROPPED: Dropped by SDK or collector (sampler, validation, capacity)
-- EMIT_FAILED: Sink/transport delivery failed
-- SPOOLED: Event was durably spooled
-- DLQ_WRITTEN: Event was written to DLQ
-- INVALID: Failed state transition (e.g., Emit before Finish)
+- `created`: Event created and ready for enrichment
+- `active`: Event mutated/enriched before `Finish`
+- `finished`: `Finish` called, ready for `Emit`
+- `emitting`: Delivery attempt in progress
+- `emitted`: Successfully sent to sink (terminal; subsequent `Emit` is an idempotent no-op)
+- `dropped`: Dropped by SDK or collector (sampler, validation, capacity)
+- `failed_validation`: Rejected by schema or contract validation (not marked `emitted`)
+- `delivery_failed`: Sink/transport delivery failed after local emit attempt
+- `emit_failed`: Transport emit failed
+- `spooled`: Event was durably spooled
+- `dlq_written`: Event was written to DLQ
+- `invalid`: Failed state transition (e.g., invalid lifecycle operation)
 
 ---
 
@@ -89,8 +89,8 @@ These MUST NOT be overridden by custom attributes:
 - event_id (UUIDv7 or equivalent)
 - service (from Config or Params)
 - event (event name, from Params)
-- kind (http, async, batch, cron, etc.)
-- level (info, warn, error, debug, trace)
+- kind (event, http, job, queue, cli, cron, log, checkpoint, agent, ai)
+- level (debug, info, notice, warn, error, fatal)
 - outcome (success, error, partial, abandoned, retried)
 - duration_ms (calculated after Finish)
 - request_id (trace correlation)
@@ -219,10 +219,12 @@ When kind="http", http object MUST contain:
 ## 7. Configuration Precedence
 
 ### 7.1 Priority Order (highest to lowest)
-1. Environment variables (LOZA_*)
-2. SDK Config struct fields
-3. Default configuration file (~/.loza/config.yaml)
+1. Explicit code / SDK Config struct fields
+2. Environment variables (`LOZA_*`)
+3. Configuration file (e.g., `./loza.yaml` or `~/.loza/config.yaml`)
 4. Built-in defaults
+
+> Note: In the JavaScript/TypeScript SDK (`sdks/js`), `loadConfig()` applies a Layer 3 environment variable overlay on top of defaults and file configuration before explicit code options are applied.
 
 ### 7.2 Canonical Config Fields
 All SDKs MUST support:

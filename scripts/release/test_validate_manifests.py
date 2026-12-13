@@ -203,5 +203,59 @@ class MalformedNativeMetadataTests(unittest.TestCase):
                 self.assertIn(expected_error, errors[0])
 
 
+class CliReleaseTagTests(unittest.TestCase):
+    def _cli_manifest(self, github_release: dict[str, str]) -> dict[str, object]:
+        return {
+            "kind": "cli",
+            "version": "0.4.1",
+            "publish": {
+                "github_release": github_release,
+                "go": {
+                    "owner": "astraive",
+                    "install": "github.com/astraive/loza/cli/cmd/loza",
+                },
+            },
+        }
+
+    def test_cli_manifest_accepts_cli_tag_prefix(self) -> None:
+        manifest = self._cli_manifest({"owner": "astraive", "binary": "loza", "tag_prefix": "cli/v"})
+
+        errors = validate_manifests.validate_publish_metadata("cli", manifest, Path("cli/loza-cli.yaml"))
+
+        self.assertEqual(errors, [])
+
+    def test_cli_manifest_rejects_missing_or_colliding_tag_prefix(self) -> None:
+        cases = (
+            ("missing", {"owner": "astraive", "binary": "loza"}),
+            ("umbrella_collision", {"owner": "astraive", "binary": "loza", "tag_prefix": "v"}),
+            ("wrong_prefix", {"owner": "astraive", "binary": "loza", "tag_prefix": "loza-cli/v"}),
+        )
+        for label, github_release in cases:
+            with self.subTest(case=label):
+                manifest = self._cli_manifest(github_release)
+                errors = validate_manifests.validate_publish_metadata(
+                    "cli", manifest, Path("cli/loza-cli.yaml")
+                )
+                self.assertEqual(errors, ["cli: publish.github_release.tag_prefix must be 'cli/v'"])
+
+    def test_publish_cli_workflow_creates_component_tag_before_publishing_release(self) -> None:
+        workflow_path = validate_manifests.ROOT / ".github/workflows/publish-cli.yml"
+        workflow = validate_manifests.load_yaml(workflow_path)
+        steps = workflow["jobs"]["publish"]["steps"]
+
+        tag_index = next(
+            idx for idx, step in enumerate(steps) if step.get("name") == "Create component tag"
+        )
+        publish_index = next(
+            idx for idx, step in enumerate(steps) if step.get("name") == "Publish CLI release assets"
+        )
+        self.assertLess(tag_index, publish_index)
+
+        publish_with = steps[publish_index]["with"]
+        self.assertEqual(publish_with["tag_name"], "${{ needs.validate.outputs.tag }}")
+        self.assertEqual(publish_with["name"], "LOZA CLI ${{ inputs.version }}")
+        self.assertNotIn("overwrite_files", publish_with)
+
+
 if __name__ == "__main__":
     unittest.main()
