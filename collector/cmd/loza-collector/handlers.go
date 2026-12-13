@@ -91,6 +91,25 @@ func stampAuthorizedOwnership(payload map[string]any, scope publichttp.Authorize
 	return modified, nil
 }
 
+func stampRawAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
+	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	modified, gerr := stampAuthorizedOwnership(payload, scope)
+	if gerr != nil || !modified {
+		return raw, gerr
+	}
+	stamped, err := json.Marshal(payload)
+	if err != nil {
+		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
+	}
+	return stamped, nil
+}
+
 // ingestErrorStatus maps an error from ingest.ParseEvents to an HTTP status and
 // rejection code. Oversized payloads are identified by error identity (via
 // errors.Is), never by matching error-message text, so rewording the error in
@@ -682,6 +701,8 @@ func authorizedBatchScope(ctx context.Context) (publichttp.AuthorizedCollector, 
 func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]byte) (ingest.Response, error) {
 	var resp ingest.Response
 	cfg := s.config()
+	pubScope, hasPubScope := publichttp.AuthorizedCollectorFromContext(ctx)
+	httpScoped := hasPubScope && strings.TrimSpace(pubScope.Name) != ""
 	scope, scoped := authorizedBatchScope(ctx)
 
 	if ac := auth.GetAuthContext(ctx); ac != nil {
@@ -782,8 +803,8 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			raw = prepared
 		}
 
-		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
+		if scoped && !httpScoped {
+			stamped, gerr := stampRawAuthorizedOwnership(raw, scope)
 			if gerr != nil {
 				s.metrics.eventsInvalid.Add(1)
 				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
