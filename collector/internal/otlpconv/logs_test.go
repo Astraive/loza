@@ -5,6 +5,7 @@ import (
 	"math"
 	"testing"
 
+	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
@@ -481,5 +482,80 @@ func TestOutcomeFromAttrsFallsThroughOnUnrecognizedValue(t *testing.T) {
 				t.Fatalf("outcomeFromAttrs(%v) = %q, want %q", tt.attrs, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestConvertExportLogsRequestTraceAndSpanIDsAndStrictContract(t *testing.T) {
+	traceID := []byte{0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98}
+	spanID := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+
+	req := &collectorlogsv1.ExportLogsServiceRequest{
+		ResourceLogs: []*logsv1.ResourceLogs{{
+			Resource: &resourcev1.Resource{
+				Attributes: []*commonv1.KeyValue{
+					{Key: "service.name", Value: &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "checkout"}}},
+				},
+			},
+			ScopeLogs: []*logsv1.ScopeLogs{{
+				LogRecords: []*logsv1.LogRecord{
+					{
+						TimeUnixNano:   1630000000000,
+						TraceId:        traceID,
+						SpanId:         spanID,
+						SeverityText:   "WARNING",
+						SeverityNumber: logsv1.SeverityNumber_SEVERITY_NUMBER_WARN,
+						Body:           &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "payment.slow"}},
+					},
+					{
+						TimeUnixNano: 1630000001000,
+						TraceId:      make([]byte, 16), // all zeros -> omitted
+						SpanId:       make([]byte, 8),  // all zeros -> omitted
+						Body:         &commonv1.AnyValue{Value: &commonv1.AnyValue_StringValue{StringValue: "background.tick"}},
+					},
+				},
+			}},
+		}},
+	}
+
+	out, err := ConvertExportLogsRequest(req, Config{SchemaVersion: "v1", EventVersion: "v1", DefaultService: "otlp"})
+	if err != nil {
+		t.Fatalf("ConvertExportLogsRequest error: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(out))
+	}
+
+	for i, raw := range out {
+		if err := speccontract.ValidateEventBytes(raw, true); err != nil {
+			t.Fatalf("log event %d failed strict contract validation: %v (raw=%s)", i, err, string(raw))
+		}
+	}
+
+	var first map[string]any
+	if err := json.Unmarshal(out[0], &first); err != nil {
+		t.Fatalf("unmarshal first: %v", err)
+	}
+	if first["trace_id"] != "deadbeef0123456789abcdeffedcba98" {
+		t.Fatalf("trace_id = %v, want 32-char lowercase hex", first["trace_id"])
+	}
+	if first["span_id"] != "0102030405060708" {
+		t.Fatalf("span_id = %v, want 16-char lowercase hex", first["span_id"])
+	}
+	if first["level"] != "warn" {
+		t.Fatalf("level = %v, want warn", first["level"])
+	}
+
+	var second map[string]any
+	if err := json.Unmarshal(out[1], &second); err != nil {
+		t.Fatalf("unmarshal second: %v", err)
+	}
+	if _, ok := second["trace_id"]; ok {
+		t.Fatalf("zero trace_id must be omitted, got %v", second["trace_id"])
+	}
+	if _, ok := second["span_id"]; ok {
+		t.Fatalf("zero span_id must be omitted, got %v", second["span_id"])
+	}
+	if _, ok := second["level"]; ok {
+		t.Fatalf("unspecified level must be omitted, got %v", second["level"])
 	}
 }
