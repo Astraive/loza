@@ -97,7 +97,7 @@ storage:
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("chdir: %v", err)
 	}
-	defer os.Chdir(origDir)
+	defer func() { _ = os.Chdir(origDir) }()
 
 	cfg, err := Default()
 	if err != nil {
@@ -133,7 +133,7 @@ func TestDefaultEnvOverridesUserFile(t *testing.T) {
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("chdir: %v", err)
 	}
-	defer os.Chdir(origDir)
+	defer func() { _ = os.Chdir(origDir) }()
 
 	// Env should win over user file
 	t.Setenv("CORTEX_SERVER_PORT", "5555")
@@ -432,11 +432,12 @@ func TestApplyEnvOverridesBooleanToggles(t *testing.T) {
 	// Values the old `== "true"` / `EqualFold(v, "true")` comparisons rejected
 	// even though strconv.ParseBool considers them valid.
 	values := map[string]string{
-		"CORTEX_AUTH_ENABLED":           " true ",
-		"CORTEX_RATELIMIT_ENABLED":      "1",
-		"CORTEX_TLS_ENABLED":            "TRUE",
-		"CORTEX_PII_REDACTION_ENABLED":  "t",
-		"CORTEX_COLLECTOR_TAIL_ENABLED": "True",
+		"CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS": "true",
+		"CORTEX_AUTH_ENABLED":                " true ",
+		"CORTEX_RATELIMIT_ENABLED":           "1",
+		"CORTEX_TLS_ENABLED":                 "TRUE",
+		"CORTEX_PII_REDACTION_ENABLED":       "t",
+		"CORTEX_COLLECTOR_TAIL_ENABLED":      "True",
 	}
 	for name, value := range values {
 		t.Setenv(name, value)
@@ -447,6 +448,9 @@ func TestApplyEnvOverridesBooleanToggles(t *testing.T) {
 		t.Fatalf("applyEnvOverrides: %v", err)
 	}
 
+	if !cfg.Server.DevAllowLocalhostOrigins {
+		t.Error("CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS=true should enable dev_allow_localhost_origins")
+	}
 	if !cfg.Authentication.Enabled {
 		t.Error("CORTEX_AUTH_ENABLED=\" true \" should enable authentication")
 	}
@@ -466,6 +470,7 @@ func TestApplyEnvOverridesBooleanToggles(t *testing.T) {
 
 func TestApplyEnvOverridesRejectsInvalidBooleanToggle(t *testing.T) {
 	toggles := []string{
+		"CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS",
 		"CORTEX_AUTH_ENABLED",
 		"CORTEX_RATELIMIT_ENABLED",
 		"CORTEX_TLS_ENABLED",
@@ -989,10 +994,55 @@ func TestValidateProductionWithoutAuthentication(t *testing.T) {
 	}
 }
 
+func TestValidateProductionRejectsDevAllowLocalhostOrigins(t *testing.T) {
+	base := func() Config {
+		return Config{
+			Server:  ServerConfig{Port: 9312},
+			Storage: StorageConfig{Backend: "duckdb", DuckDB: DuckDBConfig{Path: "./cortex.db"}},
+			Matcher: MatcherConfig{Mode: "go"},
+			Logging: LoggingConfig{Level: "info", Format: "json"},
+		}
+	}
+
+	if defaultConfig().Server.DevAllowLocalhostOrigins {
+		t.Fatal("defaultConfig().Server.DevAllowLocalhostOrigins = true, want false")
+	}
+
+	tests := []struct {
+		name           string
+		environment    string
+		allowLocalhost bool
+		wantErr        bool
+	}{
+		{name: "production with dev_allow_localhost_origins true", environment: "production", allowLocalhost: true, wantErr: true},
+		{name: "prod with dev_allow_localhost_origins true", environment: "prod", allowLocalhost: true, wantErr: true},
+		{name: "production with dev_allow_localhost_origins false", environment: "production", allowLocalhost: false},
+		{name: "development with dev_allow_localhost_origins true", environment: "development", allowLocalhost: true},
+		{name: "environment unset with dev_allow_localhost_origins true", allowLocalhost: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			cfg.Environment = tc.environment
+			cfg.Server.DevAllowLocalhostOrigins = tc.allowLocalhost
+			err := cfg.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("expected validation error when dev_allow_localhost_origins is enabled in production")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+		})
+	}
+}
+
 func TestCORTEXEnvOverride(t *testing.T) {
 	t.Setenv("CORTEX_ENV", " Production ")
 	cfg := &Config{}
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Environment != "production" {
 		t.Fatalf("Environment = %q, want production", cfg.Environment)
 	}

@@ -66,7 +66,7 @@ describe('Coverage boundaries', () => {
       },
       checkpoints: [{ name: 'checkpoint' }], processes: [{ name: 'process' }],
       groups: [{ name: 'group' }], timers: [{ name: 'timer' }],
-      error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retryable: true },
+      error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retriable: true },
     } as unknown as EventView;
 
     const encoded = new DefaultSchema().encode(view);
@@ -75,7 +75,7 @@ describe('Coverage boundaries', () => {
     assert.deepEqual(encoded.user, { id: 'user' });
     assert.deepEqual(encoded.tenant, { id: 'tenant' });
     assert.deepEqual(encoded.resource, { name: 'resource' });
-    assert.deepEqual(new OTelLogSchema().encode(view).error, { type: 'Error', message: 'failed', code: 'E_FAIL', retryable: true });
+    assert.deepEqual(new OTelLogSchema().encode(view).error, { type: 'Error', message: 'failed', code: 'E_FAIL', retriable: true });
     assert.deepEqual(new ECSchema().encode(view).error?.code, 'E_FAIL');
     assert.deepEqual(new DatadogSchema().encode(view).error?.code, 'E_FAIL');
     assert.equal(new FlatSchema().encode(view)['nested.value'], 1);
@@ -200,7 +200,7 @@ describe('Coverage boundaries', () => {
     assert.equal(fallback.environment, 'production');
     logger.linkEvent(fallback, 'linked');
     await run(logger.startEvent({ event: 'run' }), () => {});
-    await run(logger.startEvent({ event: 'run-error' }), () => { throw new Error('run'); });
+    await assert.rejects(() => run(logger.startEvent({ event: 'run-error' }), () => { throw new Error('run'); }), /run/);
     assert.equal(fromRequest({}).path, '/');
     const alreadyFinished = logger.startEvent({ event: 'already-finished' });
     alreadyFinished.finish('success');
