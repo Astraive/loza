@@ -1,0 +1,47 @@
+{
+  "schema_version": "v1",
+  "name": "batching_flush_envelope",
+  "domain": "batching",
+  "description": "Multiple events delivered through an HTTP batch sink are encoded into a canonical wrapped batch envelope.",
+  "config": {
+    "service": "checkout",
+    "batch_size": 2
+  },
+  "events": [
+    {
+      "params": {
+        "service": "checkout",
+        "event": "order.created",
+        "kind": "event"
+      },
+      "attrs": {
+        "order.id": "ord_batch_1"
+      },
+      "finish": {
+        "outcome": "success"
+      }
+    },
+    {
+      "params": {
+        "service": "checkout",
+        "event": "payment.authorized",
+        "kind": "event"
+      },
+      "attrs": {
+        "order.id": "ord_batch_2"
+      },
+      "finish": {
+        "outcome": "success"
+      }
+    }
+  ],
+  "expected": {
+    "api_version": "v1",
+    "source_service": "checkout",
+    "events_count": 2,
+    "event_names": [
+      "order.created",
+      "payment.authorized"
+    ]
+  }
+}

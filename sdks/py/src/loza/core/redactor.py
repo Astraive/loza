@@ -73,23 +73,37 @@ def _mask(value: Any, prefix: int = 2, suffix: int = 2) -> str:
     return text[:prefix] + "*" * (len(text) - prefix - suffix) + text[-suffix:]
 
 
+_KEY_DELIMITER_RE = re.compile(r"[_.-]+")
+
+
+def _split_key_segments(key: str) -> tuple[str, ...]:
+    return tuple(seg for seg in _KEY_DELIMITER_RE.split(key.lower()) if seg)
+
+
+def _contains_segment_run(haystack: tuple[str, ...], needle: tuple[str, ...]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    width = len(needle)
+    return any(haystack[i : i + width] == needle for i in range(len(haystack) - width + 1))
+
+
 def _matches_key(key: str, wanted: set[str]) -> bool:
     """Return True when ``key`` names a sensitive field.
 
-    Field names are frequently compound, and the sensitive term is not always
-    the final segment (e.g. ``password_confirmation``, ``secret_value``,
-    ``access_token_claims``). Match each wanted term against any whole run of
-    tokens delimited by separators, so compound wanted terms such as
-    ``api_key`` are also found inside ``user_api_key``.
+    Lowercases both ``key`` and each wanted term, splits them on ``_``, ``.``,
+    and ``-``, and matches any contiguous run of segments so compound keys like
+    ``user_api_key``, ``x-api-key``, and ``db.password.reset`` match without
+    substring false positives such as ``tokenizer_mode``.
     """
     lowered = key.lower()
     if lowered in wanted:
         return True
+    key_segments = _split_key_segments(lowered)
+    if not key_segments:
+        return False
     for term in wanted:
-        if not term:
-            continue
-        pattern = rf"(?:^|[_.-]){re.escape(term)}(?:$|[_.-])"
-        if re.search(pattern, lowered):
+        term_segments = _split_key_segments(term)
+        if term_segments and _contains_segment_run(key_segments, term_segments):
             return True
     return False
 
@@ -100,8 +114,15 @@ def _compile_key_matcher(*keys: str) -> Callable[[str], bool]:
     if not wanted:
         return lambda _key: False
 
-    terms = sorted((term for term in wanted if term), key=lambda term: (-len(term), term))
-    pattern = re.compile(rf"(?:^|[_.-])(?:{'|'.join(re.escape(term) for term in terms)})(?:$|[_.-])") if terms else None
+    segment_terms = sorted(
+        {segs for term in wanted if (segs := _split_key_segments(term))},
+        key=lambda segs: (-len(segs), -sum(len(s) for s in segs), segs),
+    )
+    if segment_terms:
+        term_patterns = (r"[_.-]+".join(re.escape(seg) for seg in segs) for segs in segment_terms)
+        pattern = re.compile(rf"(?:^|[_.-])(?:{'|'.join(term_patterns)})(?:$|[_.-])")
+    else:
+        pattern = None
 
     def _matches(key: str) -> bool:
         lowered = key.lower()
@@ -158,8 +179,24 @@ def mask_keys(*keys: str, prefix: int = 2, suffix: int = 2) -> Redactor:
     )
 
 
-def redact_patterns(*patterns: str) -> Redactor:
-    """Redact string values matching any of the given regex patterns."""
+def redact_key_patterns(*patterns: str) -> Redactor:
+    """Redact values of keys matching any of the given case-insensitive regex patterns."""
+    compiled = [re.compile(p, re.IGNORECASE) for p in patterns]
+
+    def _apply(payload: dict[str, Any]) -> dict[str, Any]:
+        def _check(key: str, value: Any) -> tuple[bool, Any]:
+            for pat in compiled:
+                if pat.search(key):
+                    return True, REDACTED_VALUE
+            return True, value
+
+        return _walk(payload, _check)
+
+    return _apply
+
+
+def redact_value_patterns(*patterns: str) -> Redactor:
+    """Redact string values matching any of the given case-sensitive regex patterns."""
     compiled = [re.compile(p) for p in patterns]
 
     def _apply(payload: dict[str, Any]) -> dict[str, Any]:
@@ -173,6 +210,14 @@ def redact_patterns(*patterns: str) -> Redactor:
         return _walk(payload, _check)
 
     return _apply
+
+
+def redact_patterns(*patterns: str) -> Redactor:
+    """Deprecated: use ``redact_key_patterns`` or ``redact_value_patterns`` instead.
+
+    Preserves legacy Python SDK behavior (case-sensitive regex on string values).
+    """
+    return redact_value_patterns(*patterns)
 
 
 def sensitive_attrs_redactor(sensitive_keys: set[str]) -> Redactor:
