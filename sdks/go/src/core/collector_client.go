@@ -52,7 +52,6 @@ func NewCollectorClient(cfg CollectorClientConfig) *CollectorClient {
 		cfg.APIKey,
 		cfg.BasicUsername,
 		cfg.BasicPassword,
-		cfg.Insecure,
 	)
 	if cfg.Client == nil {
 		cfg.Client = &http.Client{Timeout: defaultCollectorClientTimeout}
