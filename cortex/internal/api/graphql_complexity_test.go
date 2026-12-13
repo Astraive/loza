@@ -173,9 +173,9 @@ func buildNestedFragmentDepthQuery(levels int) string {
 	var q strings.Builder
 	q.WriteString("query { ...F0 }\n")
 	for i := range levels {
-		q.WriteString(fmt.Sprintf("fragment F%d on Query { f%d { ", i, i))
+		fmt.Fprintf(&q, "fragment F%d on Query { f%d { ", i, i)
 		if i+1 < levels {
-			q.WriteString(fmt.Sprintf("...F%d", i+1))
+			fmt.Fprintf(&q, "...F%d", i+1)
 		} else {
 			q.WriteString("id")
 		}

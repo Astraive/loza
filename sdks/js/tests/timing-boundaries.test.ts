@@ -435,9 +435,11 @@ describe("Timing boundaries", () => {
       assert.equal(group.duration(), 50);
       assert.equal(timer.duration(), 30);
       assert.equal(event.processes[0].status_code, 201);
-      assert.equal(event.processes[0].attrs?.detail, "value");
+      assert.equal(event.processes[0].detail, "value");
       assert.equal(event.groups[0].status_code, 202);
+      assert.equal(event.groups[0].detail, "group");
       assert.equal(event.timers[0].status_code, 203);
+      assert.equal(event.timers[0].detail, "timer");
       timer.stopTimer();
       assert.equal(event.timers.length, 2);
     });
@@ -456,12 +458,16 @@ describe("Timing boundaries", () => {
       phase(event, "ph", String("key", "a")).finish();
       span(event, "sp", String("key", "a")).stop();
       step(event, "st", String("key", "a")).finish();
-      assert.deepEqual(event.processes[0].attrs, { key: "a", value: 1 });
-      assert.deepEqual(event.groups[0].attrs, { key: "a" });
-      assert.deepEqual(event.timers[0].attrs, { key: "a" });
-      assert.deepEqual(event.groups[1].attrs, { key: "a" });
-      assert.deepEqual(event.timers[1].attrs, { key: "a" });
-      assert.deepEqual(event.processes[1].attrs, { key: "a" });
+      assert.equal(event.processes[0].key, "a");
+      assert.equal(event.processes[0].value, 1);
+      assert.equal(event.groups[0].key, "a");
+      assert.equal(event.timers[0].key, "a");
+      assert.equal(event.groups[1].key, "a");
+      assert.equal(event.timers[1].key, "a");
+      assert.equal(event.processes[1].key, "a");
+      assert.equal("attrs" in event.processes[0], false);
+      assert.equal("attrs" in event.groups[0], false);
+      assert.equal("attrs" in event.timers[0], false);
     });
   });
 
@@ -476,10 +482,9 @@ describe("Timing boundaries", () => {
         .startProcess("p", String("created", "yes"), Int("status_code", 201))
         .finish(String("finished", "yes"));
       assert.equal(event.processes[0].status_code, 201);
-      assert.deepEqual(event.processes[0].attrs, {
-        created: "yes",
-        finished: "yes",
-      });
+      assert.equal(event.processes[0].created, "yes");
+      assert.equal(event.processes[0].finished, "yes");
+      assert.equal("attrs" in event.processes[0], false);
     });
   });
 
@@ -550,7 +555,7 @@ describe("Timing boundaries", () => {
       assert.equal(event.timers[0].name, "failing");
       assert.equal(event.timers[0].duration_ms, 15);
       assert.equal(
-        event.timers[0].attrs?.error_message,
+        event.timers[0].error_message,
         "Error: timer exploded",
       );
     });
@@ -616,9 +621,8 @@ describe("Timing boundaries", () => {
         [event.timers[0], 203],
       ] as const) {
         assert.equal(entry.status_code, code);
-        assert.equal(entry.attrs?.detail, "value");
-        // The last non-numeric status_code overwrites the regular attr of the same key.
-        assert.equal(entry.attrs?.status_code, "oops");
+        assert.equal(entry.detail, "value");
+        assert.equal("attrs" in entry, false);
       }
     });
   });
@@ -643,7 +647,6 @@ describe("Timing boundaries", () => {
 
       assert.equal("status_code" in event.processes[0], false);
       assert.equal("status_code" in event.groups[0], false);
-      assert.equal(event.groups[0].attrs?.status_code, "500");
       assert.equal("status_code" in event.timers[0], false);
     });
   });

@@ -175,3 +175,12 @@ salience:
 
 eventbus:
   subscriber_buffer_size: 128
+
+alerts:
+  enabled: true
+  tick_interval: 5s
+  query_timeout: 10s
+  max_concurrency: 4
+  allow_private_webhooks: false
+  max_retries: 3
+

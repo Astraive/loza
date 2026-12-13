@@ -66,7 +66,7 @@ describe('Coverage boundaries', () => {
       },
       checkpoints: [{ name: 'checkpoint' }], processes: [{ name: 'process' }],
       groups: [{ name: 'group' }], timers: [{ name: 'timer' }],
-      error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retryable: true },
+      error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retriable: true },
     } as unknown as EventView;
 
     const encoded = new DefaultSchema().encode(view);
@@ -75,7 +75,7 @@ describe('Coverage boundaries', () => {
     assert.deepEqual(encoded.user, { id: 'user' });
     assert.deepEqual(encoded.tenant, { id: 'tenant' });
     assert.deepEqual(encoded.resource, { name: 'resource' });
-    assert.deepEqual(new OTelLogSchema().encode(view).error, { type: 'Error', message: 'failed', code: 'E_FAIL', retryable: true });
+    assert.deepEqual(new OTelLogSchema().encode(view).error, { type: 'Error', message: 'failed', code: 'E_FAIL', retriable: true });
     assert.deepEqual(new ECSchema().encode(view).error?.code, 'E_FAIL');
     assert.deepEqual(new DatadogSchema().encode(view).error?.code, 'E_FAIL');
     assert.equal(new FlatSchema().encode(view)['nested.value'], 1);
@@ -156,7 +156,7 @@ describe('Coverage boundaries', () => {
     }
 
     let attempts = 0;
-    const retrying = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 1, baseDelay: 0, maxDelay: 0, enableCompression: false, batchSize: 1 });
+    const retrying = new HTTPBatchSink({ endpoint: 'http://localhost/events', service: 'checkout', retries: 1, baseDelay: 0, maxDelay: 0, enableCompression: false, batchSize: 1 });
     const retryInternals = retrying as unknown as SinkInternals;
     retryInternals.post = async () => {
       attempts++;
@@ -165,7 +165,7 @@ describe('Coverage boundaries', () => {
     };
     await retrying.write('{"event":"retry"}');
     assert.equal(attempts, 2);
-    const primitiveFailure = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 0, enableCompression: false, batchSize: 1 });
+    const primitiveFailure = new HTTPBatchSink({ endpoint: 'http://localhost/events', service: 'checkout', retries: 0, enableCompression: false, batchSize: 1 });
     const primitiveInternals = primitiveFailure as unknown as SinkInternals;
     primitiveInternals.post = async () => { throw 'primitive failure'; };
     const server = http.createServer((_request, res) => {
@@ -177,6 +177,7 @@ describe('Coverage boundaries', () => {
     if (!address || typeof address === 'string') throw new Error('missing test server address');
     const customAuth = new HTTPBatchSink({
       endpoint: `http://127.0.0.1:${address.port}/events`,
+      service: 'checkout',
       apiKey: 'key', authHeader: 'X-Custom-Key', enableCompression: false, batchSize: 1,
     });
     await customAuth.write('{"event":"custom-auth"}');
@@ -200,7 +201,7 @@ describe('Coverage boundaries', () => {
     assert.equal(fallback.environment, 'production');
     logger.linkEvent(fallback, 'linked');
     await run(logger.startEvent({ event: 'run' }), () => {});
-    await run(logger.startEvent({ event: 'run-error' }), () => { throw new Error('run'); });
+    await assert.rejects(() => run(logger.startEvent({ event: 'run-error' }), () => { throw new Error('run'); }), /run/);
     assert.equal(fromRequest({}).path, '/');
     const alreadyFinished = logger.startEvent({ event: 'already-finished' });
     alreadyFinished.finish('success');

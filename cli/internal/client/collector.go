@@ -25,17 +25,17 @@ const (
 
 // RunCollectorCommand executes the local collector binary from the collector repo.
 func RunCollectorCommand(ctx context.Context, collectorRepoPath string, args []string) error {
-	return runGoCommand(ctx, collectorRepoPath, filepath.Join(".", "cmd", "loza-collector"), args)
+	return runGoCommand(ctx, collectorRepoPath, "./cmd/loza-collector", args)
 }
 
 // RunWorkerCommand executes the local worker binary from the collector repo.
 func RunWorkerCommand(ctx context.Context, collectorRepoPath string, args []string) error {
-	return runGoCommand(ctx, collectorRepoPath, filepath.Join(".", "cmd", "loza-worker"), args)
+	return runGoCommand(ctx, collectorRepoPath, "./cmd/loza-worker", args)
 }
 
 // RunLoadgenCommand executes the local load generator from the collector repo.
 func RunLoadgenCommand(ctx context.Context, collectorRepoPath string, args []string) error {
-	return runGoCommand(ctx, collectorRepoPath, filepath.Join(".", "cmd", "loza-loadgen"), args)
+	return runGoCommand(ctx, collectorRepoPath, "./cmd/loza-loadgen", args)
 }
 
 // CheckHealth checks the collector health endpoint.
@@ -187,6 +187,47 @@ func FetchMetricsContext(ctx context.Context, baseURL string) ([]byte, error) {
 	if resp.StatusCode >= 300 {
 		body, _ := readResponseBody(resp.Body)
 		return nil, fmt.Errorf("metrics returned %d: %s", resp.StatusCode, string(body))
+	}
+	return readResponseBody(resp.Body)
+}
+
+// ScopedQueryRequest is a structured, ownership-scoped request for POST /query.
+type ScopedQueryRequest struct {
+	Limit   int    `json:"limit,omitempty"`
+	EventID string `json:"event_id,omitempty"`
+}
+
+// QueryScoped runs a structured, ownership-scoped query against the collector's
+// /query endpoint without sending raw SQL.
+func QueryScoped(baseURL string, req ScopedQueryRequest) ([]byte, error) {
+	if req.Limit < 0 {
+		req.Limit = 0
+	} else if req.Limit > 1000 {
+		req.Limit = 1000
+	}
+	req.EventID = strings.TrimSpace(req.EventID)
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal scoped query: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/query", bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("scoped query request failed: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if err := applyAPIKeyAuth(httpReq); err != nil {
+		return nil, err
+	}
+	resp, err := clientWithTimeout(defaultTimeout).Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("scoped query request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		body, _ := readResponseBody(resp.Body)
+		return nil, fmt.Errorf("scoped query returned %d: %s", resp.StatusCode, string(body))
 	}
 	return readResponseBody(resp.Body)
 }
@@ -430,10 +471,6 @@ func WatchStream(ctx context.Context, baseURL string, filters map[string]string)
 		return nil, fmt.Errorf("watch returned %d: %s", resp.StatusCode, string(body))
 	}
 	return resp.Body, nil
-}
-
-func expectStatus(url string, want int) error {
-	return expectStatusContext(context.Background(), url, want)
 }
 
 func expectStatusContext(ctx context.Context, url string, want int) error {
