@@ -133,8 +133,8 @@ collector:
       expected_language_version: 0.1
       startup_timeout: 5s
       compile_timeout: 5s
-      # The stdio compiler protocol is sequential.
-      max_concurrent_requests: 1
+      # Size of the bounded LQL stdio worker pool (1-64); each worker runs an isolated sequential stdio subprocess.
+      max_concurrent_requests: 4
     logging:
       level: info
       format: json

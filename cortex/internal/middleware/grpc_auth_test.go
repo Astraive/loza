@@ -231,6 +231,58 @@ func TestGRPCAuthRateLimitMatchesHTTPPolicy(t *testing.T) {
 	require.Equal(t, codes.ResourceExhausted, code)
 }
 
+func TestGRPCAuthRateLimitCanonicalizesHeaderVariants(t *testing.T) {
+	rateLimit := NewRateLimiter(1, 1000)
+	defer rateLimit.Stop()
+	interceptor := NewGRPCAuthInterceptor(NewAuth(testAuthConfigPtr()), rateLimit)
+
+	variants := []struct {
+		name     string
+		ctx      context.Context
+		wantCode codes.Code
+	}{
+		{name: "standard bearer first call", ctx: testContext("", "Bearer reader-secret"), wantCode: codes.OK},
+		{name: "standard bearer second call", ctx: testContext("", "Bearer reader-secret"), wantCode: codes.ResourceExhausted},
+		{name: "lowercase bearer double space", ctx: testContext("", "bearer  reader-secret"), wantCode: codes.ResourceExhausted},
+		{name: "mixed bearer triple space", ctx: testContext("", "Bearer   reader-secret"), wantCode: codes.ResourceExhausted},
+		{name: "uppercase bearer quad space", ctx: testContext("", "BEARER    reader-secret"), wantCode: codes.ResourceExhausted},
+		{name: "x-api-key metadata", ctx: testContext("reader-secret", ""), wantCode: codes.ResourceExhausted},
+	}
+
+	for _, tc := range variants {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _ := callUnary(interceptor, tc.ctx, "Reconstruct")
+			require.Equal(t, tc.wantCode, code)
+		})
+	}
+
+	rateLimit.mu.Lock()
+	defer rateLimit.mu.Unlock()
+	require.Len(t, rateLimit.apiKeys, 1)
+	require.Contains(t, rateLimit.apiKeys, "reader-key")
+	require.NotContains(t, rateLimit.apiKeys, "reader-secret")
+}
+
+func TestGRPCAuthDisabledIgnoresRawAuthMetadataForRateLimit(t *testing.T) {
+	rateLimit := NewRateLimiter(1, 1000)
+	defer rateLimit.Stop()
+	interceptor := NewGRPCAuthInterceptor(NewAuth(&config.AuthenticationConfig{Enabled: false}), rateLimit)
+
+	for _, ctx := range []context.Context{
+		testContext("arbitrary-key-1", ""),
+		testContext("", "Bearer arbitrary-token-2"),
+		testContext("arbitrary-key-3", "BEARER   arbitrary-token-3"),
+	} {
+		code, _ := callUnary(interceptor, ctx, "Healthz")
+		require.Equal(t, codes.OK, code)
+	}
+
+	rateLimit.mu.Lock()
+	defer rateLimit.mu.Unlock()
+	require.Empty(t, rateLimit.apiKeys, "unauthenticated gRPC calls must not populate rl.apiKeys")
+	require.Len(t, rateLimit.ips, 1)
+}
+
 // testAuthConfigPtr returns a fresh pointer so each interceptor owns its own
 // initialized Auth state.
 func testAuthConfigPtr() *config.AuthenticationConfig {

@@ -47,6 +47,8 @@ type sink struct {
 	encryptKey  string
 }
 
+var _ collectorevent.BatchSink = (*sink)(nil)
+
 var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // New creates a ClickHouse sink.
