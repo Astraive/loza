@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	lozacollector "github.com/astraive/loza/collector"
 	"gopkg.in/yaml.v3"
 )
 
@@ -213,6 +215,7 @@ type StorageConfig struct {
 	Connection        string `yaml:"connection"`
 	EncryptionKeyEnv  string `yaml:"encryption_key_env"`
 	EncryptionKey     string `yaml:"-"`
+	AllowUnencrypted  bool   `yaml:"allow_unencrypted"`
 	AllowEphemeralKey bool   `yaml:"allow_ephemeral_key"`
 }
 
@@ -276,6 +279,7 @@ type DuckDBConfig struct {
 
 type LQLConfig struct {
 	Enabled                 bool          `yaml:"enabled"`
+	Optional                bool          `yaml:"optional"`
 	Binary                  string        `yaml:"binary"`
 	ExpectedProtocolVersion int           `yaml:"expected_protocol_version"`
 	ExpectedCompilerVersion string        `yaml:"expected_compiler_version"`
@@ -585,6 +589,8 @@ const (
 	defaultsFileName = "loza-collector.defaults.yaml"
 )
 
+var errDefaultsFileNotFound = errors.New("collector defaults file not found")
+
 // defaultsTrustedPaths are deployment-controlled absolute locations for the
 // collector defaults file. They are searched before anything derived from the
 // current working directory.
@@ -599,12 +605,20 @@ var defaultsCWDCandidates = []string{
 	filepath.Join("..", "..", defaultsFileName),
 }
 
-// LoadDefaults reads and parses the bundled collector defaults file. It returns
-// a descriptive error when the file cannot be located, read, or parsed so that
-// callers can fail cleanly at startup instead of crashing with a stack trace.
+// LoadDefaults reads and parses the bundled collector defaults file, falling
+// back to the embedded loza-collector.defaults.yaml when no on-disk defaults
+// file exists and LOZA_COLLECTOR_DEFAULTS is not set. Explicit overrides or
+// malformed files still fail closed with a descriptive error.
 func LoadDefaults() (Config, error) {
 	path, err := findDefaultsFile()
 	if err != nil {
+		if errors.Is(err, errDefaultsFileNotFound) {
+			var cfg Config
+			if unmarshalErr := yaml.Unmarshal(lozacollector.DefaultConfigYAML, &cfg); unmarshalErr != nil {
+				return Config{}, fmt.Errorf("parse embedded collector defaults: %w", unmarshalErr)
+			}
+			return cfg, nil
+		}
 		return Config{}, fmt.Errorf("resolve collector defaults: %w", err)
 	}
 	raw, err := os.ReadFile(path)
@@ -708,7 +722,7 @@ func findDefaultsFile() (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("collector defaults file %q not found in a trusted location (set %s to an absolute path)", defaultsFileName, defaultsEnvVar)
+	return "", fmt.Errorf("%w: %q not found in a trusted location (set %s to an absolute path)", errDefaultsFileNotFound, defaultsFileName, defaultsEnvVar)
 }
 
 // cleanAbsolutePath validates and normalizes a caller-supplied path. Relative

@@ -393,20 +393,11 @@ impl CollectorHttpClient {
         // keys are as sensitive as Basic credentials and must not be sent over
         // plaintext HTTP to a non-loopback host.
         if self.api_key.is_some() || self.basic_username.is_some() {
-            validate_credentialed_endpoint(&self.endpoint, self.insecure)?;
+            validate_credentialed_endpoint(&self.endpoint)?;
         }
         let url = format!("{}{}", self.endpoint.trim_end_matches('/'), path);
         let client = HTTPClient::with_timeout_ms_and_insecure(self.timeout_ms, self.insecure);
         let mut request = HTTPRequest::new(method, &url);
-
-        // Any configured credential (Bearer API key or Basic auth) must never be
-        // transmitted to a remote collector over plaintext HTTP. Validate the
-        // endpoint before either auth branch adds the credential to the request.
-        let has_api_key = self.api_key.is_some();
-        let has_basic_auth = self.basic_username.is_some() && self.basic_password.is_some();
-        if has_api_key || has_basic_auth {
-            validate_credentialed_endpoint(&self.endpoint, self.insecure)?;
-        }
 
         if let Some(api_key) = &self.api_key {
             request = request.with_header(&self.auth_header, format!("Bearer {}", api_key));
@@ -778,7 +769,8 @@ fn validate_basic_auth_username(username: &str) -> Result<(), String> {
 }
 
 /// Reject credentialed requests over plaintext HTTP to non-loopback hosts.
-fn validate_credentialed_endpoint(endpoint: &str, insecure: bool) -> Result<(), String> {
+pub(crate) fn validate_credentialed_endpoint(endpoint: &str) -> Result<(), String> {
+    let endpoint = endpoint.trim();
     let Some((scheme, rest)) = endpoint.split_once("://") else {
         return Ok(());
     };
@@ -786,7 +778,7 @@ fn validate_credentialed_endpoint(endpoint: &str, insecure: bool) -> Result<(), 
     if authority.contains('@') {
         return Err("collector credentials must not be embedded in the endpoint URL".into());
     }
-    if !scheme.eq_ignore_ascii_case("http") || insecure {
+    if !scheme.eq_ignore_ascii_case("http") {
         return Ok(());
     }
     let host = if let Some(ipv6) = authority.strip_prefix('[') {
@@ -794,10 +786,10 @@ fn validate_credentialed_endpoint(endpoint: &str, insecure: bool) -> Result<(), 
     } else {
         authority.split(':').next().unwrap_or(authority)
     };
-    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+    if host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1") {
         return Ok(());
     }
-    Err("credentialed HTTP requires TLS (set insecure explicitly for local development)".into())
+    Err("credentialed HTTP requires TLS (HTTP is allowed only for loopback hosts)".into())
 }
 
 pub fn extract_http_headers(

@@ -116,6 +116,9 @@ func (c *fakeClickHouseConn) PrepareBatch(_ context.Context, query string, _ ...
 	if c.prepareErr != nil {
 		return nil, c.prepareErr
 	}
+	if c.batch == nil {
+		c.batch = &fakeClickHouseBatch{}
+	}
 	return c.batch, nil
 }
 
@@ -139,8 +142,8 @@ func TestWriteBatchRawOnlyMode(t *testing.T) {
 	if len(conn.queries) != 1 || conn.queries[0] != wantSQL {
 		t.Fatalf("PrepareBatch SQL = %v, want [%q]", conn.queries, wantSQL)
 	}
-	if batch.sent != 1 {
-		t.Fatalf("batch.Send() calls = %d, want 1", batch.sent)
+	if batch.sent != 1 || batch.aborted != 0 {
+		t.Fatalf("expected sent=1 aborted=0, got sent=%d aborted=%d", batch.sent, batch.aborted)
 	}
 	wantRows := [][]any{
 		{`{"event_id":"e1"}`},
@@ -148,6 +151,34 @@ func TestWriteBatchRawOnlyMode(t *testing.T) {
 	}
 	if !reflect.DeepEqual(batch.rows, wantRows) {
 		t.Fatalf("appended rows = %#v, want %#v", batch.rows, wantRows)
+	}
+}
+
+func TestWriteBatchRawOnlyModeEncrypted(t *testing.T) {
+	conn := &fakeClickHouseConn{}
+	s := &sink{
+		conn:       conn,
+		table:      "`loza_events`",
+		rawColumn:  "`raw_payload`",
+		encryptRaw: true,
+		encryptKey: "test-storage-encryption-key",
+	}
+
+	events := [][]byte{[]byte(`{"event_id":"evt-enc"}`)}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch encrypted failed: %v", err)
+	}
+
+	wantSQL := "INSERT INTO `loza_events` (`raw_payload`) VALUES"
+	if len(conn.queries) != 1 || conn.queries[0] != wantSQL {
+		t.Fatalf("PrepareBatch SQL = %v, want [%q]", conn.queries, wantSQL)
+	}
+	if len(conn.batch.rows) != 1 || len(conn.batch.rows[0]) != 1 {
+		t.Fatalf("unexpected batch rows: %#v", conn.batch.rows)
+	}
+	val, ok := conn.batch.rows[0][0].(string)
+	if !ok || !strings.HasPrefix(val, "enc:") {
+		t.Fatalf("expected encrypted payload string, got %#v", conn.batch.rows[0][0])
 	}
 }
 
