@@ -1207,13 +1207,18 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 
 func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompiler {
 	t.Helper()
-	compiler, _ := newFramedTestCompiler(t, []string{reply}, 0)
-	compiler.cmd = &exec.Cmd{}
-	compiler.sem = make(chan struct{}, 1)
-	compiler.timeout = time.Second
-	compiler.protocol = 1
-	compiler.language = "0.1"
-	return compiler
+	worker, _ := newFramedTestWorker(t, []string{reply}, 0)
+	worker.cmd = &exec.Cmd{}
+	worker.timeout = time.Second
+	worker.protocol = 1
+	worker.language = "0.1"
+	pool := make(chan *lqlStdioWorker, 1)
+	pool <- worker
+	return &lqlStdioCompiler{
+		workers: []*lqlStdioWorker{worker},
+		pool:    pool,
+		closeCh: make(chan struct{}),
+	}
 }
 
 func TestLQLStdioCompilerCompileDiagnosticRPCError(t *testing.T) {

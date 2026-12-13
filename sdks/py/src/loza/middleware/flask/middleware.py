@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Callable, Iterable
 
-from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ... import Attr, Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
 from ...core.logger import reset_current_event, set_current_event
 
 
@@ -15,7 +15,7 @@ class Middleware:
         self.service = service
         self.config = config
 
-    def wrap_scope(self, environ: dict) -> object:
+    def wrap_scope(self, environ: dict) -> EventContext:
         return StartHTTPEvent(
             None,
             Params(
@@ -184,14 +184,14 @@ def _reset_best_effort(token: object) -> None:
         pass
 
 
-def _finish_error_best_effort(ctx: object, exc: BaseException, *attrs: object) -> None:
+def _finish_error_best_effort(ctx: EventContext, exc: BaseException, *attrs: Attr) -> None:
     try:
         FinishError(ctx, exc, *attrs)
     except BaseException:
         pass
 
 
-def _emit_best_effort(ctx: object) -> None:
+def _emit_best_effort(ctx: EventContext) -> None:
     try:
         Emit(ctx)
     except BaseException:
