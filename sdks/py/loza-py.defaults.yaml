@@ -17,8 +17,9 @@ security:
   redact_by_default: true
   allow_pii: false
   max_field_bytes: 4096
-  max_event_bytes: 262144
+  max_event_bytes: 65536
   max_attr_count: 512
+  max_attrs_depth: 8
   drop_oversized_events: true
 field_naming:
   policy: expand_dot_keys

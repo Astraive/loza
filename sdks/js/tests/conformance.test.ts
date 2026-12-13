@@ -575,7 +575,15 @@ describe('Spec Conformance (Manifest-Driven)', () => {
       for (const [k, v] of Object.entries(fixture.attrs ?? {})) {
         logger.enrich(ctx, { key: k, kind: 'any', value: v });
       }
-      logger.finishError(ctx, new Error(fixture.finish.error_message));
+      const err: Error & { code?: string; retriable?: boolean; cause?: unknown } = new Error(
+        fixture.finish.error_message,
+      );
+      if (fixture.finish.error_type) err.name = fixture.finish.error_type;
+      if (fixture.finish.error_code) err.code = fixture.finish.error_code;
+      if (typeof fixture.finish.error_retriable === 'boolean') err.retriable = fixture.finish.error_retriable;
+      if (fixture.finish.error_cause) err.cause = new Error(fixture.finish.error_cause);
+      if (fixture.finish.error_stack_repeat) err.stack = 'frame\n'.repeat(fixture.finish.error_stack_repeat);
+      logger.finishError(ctx, err);
       await logger.emit(ctx);
 
       const raw = sink.getEvents()[0];
@@ -586,6 +594,13 @@ describe('Spec Conformance (Manifest-Driven)', () => {
       }
       for (const [key, want] of Object.entries(fixture.expected.equals)) {
         assert.equal(lookupAttr(payload, key), want);
+      }
+      for (const fieldPath of fixture.expected.absent ?? []) {
+        assert.strictEqual(lookupPath(payload, fieldPath), undefined, `unexpected ${fieldPath}`);
+      }
+      if (typeof fixture.expected.max_stack_length === 'number') {
+        assert.equal(typeof payload.error?.stack, 'string');
+        assert.ok(payload.error.stack.length > 0 && payload.error.stack.length <= fixture.expected.max_stack_length);
       }
       assert.ok(raw.includes(fixture.expected.error_message_contains));
     }

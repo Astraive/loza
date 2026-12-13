@@ -153,6 +153,8 @@ def validate_publish_metadata(component: str, manifest: dict[str, Any], manifest
         go = publish.get("go")
         if not isinstance(release, dict) or release.get("binary") != "loza":
             errors.append(f"{component}: publish.github_release.binary must be 'loza'")
+        elif release.get("tag_prefix") != "cli/v":
+            errors.append(f"{component}: publish.github_release.tag_prefix must be 'cli/v'")
         elif release.get("owner") != PUBLISH_OWNER:
             errors.append(f"{component}: publish.github_release.owner must be '{PUBLISH_OWNER}'")
         if not isinstance(go, dict) or not go.get("install"):

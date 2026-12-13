@@ -868,10 +868,40 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
                 logger.set(&mut ctx, k, v.clone());
             }
         }
-        let err_msg = fixture["finish"]["error_message"].as_str().unwrap();
-        logger
-            .finish_error(&mut ctx, err_msg)
-            .expect("finish_error");
+        let finish = &fixture["finish"];
+        let err_msg = finish["error_message"].as_str().unwrap();
+        if finish.get("error_code").is_some()
+            || finish.get("error_retriable").is_some()
+            || finish.get("error_cause").is_some()
+            || finish.get("error_stack_repeat").is_some()
+        {
+            let mut info = loza::core::error::ErrorInfo::new(
+                finish
+                    .get("error_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("error"),
+                err_msg,
+            );
+            if let Some(code) = finish.get("error_code").and_then(|v| v.as_str()) {
+                info = info.with_code(code);
+            }
+            if let Some(retriable) = finish.get("error_retriable").and_then(|v| v.as_bool()) {
+                info = info.with_retriable(retriable);
+            }
+            if let Some(cause) = finish.get("error_cause").and_then(|v| v.as_str()) {
+                info = info.with_cause(cause);
+            }
+            if let Some(repeat) = finish.get("error_stack_repeat").and_then(|v| v.as_u64()) {
+                info = info.with_stack("frame\n".repeat(repeat as usize));
+            }
+            logger
+                .finish_error_info(&mut ctx, info)
+                .expect("finish_error_info");
+        } else {
+            logger
+                .finish_error(&mut ctx, err_msg)
+                .expect("finish_error");
+        }
         let encoded = logger.emit(&ctx).expect("emit");
         let payload: Value = serde_json::from_str(&encoded).expect("decode");
         assert!(validate_event_against_schema(&payload, &strict, true));
@@ -880,6 +910,18 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
         }
         for (key, want) in fixture["expected"]["equals"].as_object().unwrap() {
             assert_eq!(lookup_attr(&payload, key), Some(want));
+        }
+        if let Some(absent) = fixture["expected"].get("absent").and_then(|v| v.as_array()) {
+            for field in absent {
+                assert!(lookup_path(&payload, field.as_str().unwrap()).is_none());
+            }
+        }
+        if let Some(max_stack) = fixture["expected"]
+            .get("max_stack_length")
+            .and_then(|v| v.as_u64())
+        {
+            let stack = payload["error"]["stack"].as_str().expect("error.stack");
+            assert!(!stack.is_empty() && stack.len() <= max_stack as usize);
         }
         assert!(encoded.contains(
             fixture["expected"]["error_message_contains"]

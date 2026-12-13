@@ -816,7 +816,6 @@ pub(crate) fn load_layered_file_config_or_default() -> FileConfig {
 }
 
 /// Create a Logger with 4-layer config precedence: env > code > file > defaults.
-#[allow(dead_code)]
 pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::LozaError> {
     // Step 1: Start with hardcoded defaults
     let base = Config::base();
@@ -869,7 +868,6 @@ pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::L
     crate::Logger::try_new(merged)
 }
 
-#[allow(dead_code)]
 fn merge_code_config(mut base: Config, code: Config) -> Config {
     let defaults = Config::base();
     if code.service != defaults.service {
@@ -932,7 +930,7 @@ fn merge_code_config(mut base: Config, code: Config) -> Config {
     if code.include_host {
         base.include_host = code.include_host;
     }
-    if code.panic_recovery {
+    if code.panic_recovery != defaults.panic_recovery {
         base.panic_recovery = code.panic_recovery;
     }
     if code.timeout_ms != defaults.timeout_ms {
@@ -1133,7 +1131,7 @@ fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error
         }
         Err(err) => return Err(err),
     };
-    serde_yaml::from_str::<FileConfig>(&raw)
+    serde_yaml_ng::from_str::<FileConfig>(&raw)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 

@@ -412,7 +412,8 @@ CONTRACT = {
   "../fixtures/behavioral/idempotency_duplicate_finish_emit.json"
 ],
   "behavioral_error_handling": [
-  "../fixtures/behavioral/error_handling_finish_error.json"
+  "../fixtures/behavioral/error_handling_finish_error.json",
+  "../fixtures/behavioral/error_handling_canonical_fields.json"
 ],
   "behavioral_config_precedence": [
   "../fixtures/behavioral/config_precedence_override.json"
@@ -462,6 +463,7 @@ CONTRACT = {
   "context_propagation_trace.json": "Behavioral contract for distributed trace and request correlation propagation",
   "idempotency_duplicate_finish_emit.json": "Behavioral contract for rejecting duplicate finish and emit calls",
   "error_handling_finish_error.json": "Behavioral contract for error outcome and error message capture",
+  "error_handling_canonical_fields.json": "Behavioral contract for canonical error fields, retriable key, 16384 stack limit, and level=error",
   "config_precedence_override.json": "Behavioral contract for explicit config overriding environment variables",
   "flush_shutdown_drain.json": "Behavioral contract for draining queued events on flush and shutdown"
 }
@@ -481,6 +483,10 @@ LOZA_EVENT_VERSION = CONTRACT['event_version']
 MAX_EVENT_BYTES = CONTRACT['limits']['max_event_size_bytes']
 MAX_BATCH_EVENTS = CONTRACT['limits']['max_batch_events']
 MAX_BATCH_BYTES = CONTRACT['limits']['max_batch_size_bytes']
+MAX_ATTRS_DEPTH = CONTRACT['limits']['max_attrs_depth']
+MAX_ATTR_KEY_LENGTH = CONTRACT['limits']['max_attr_key_length']
+MAX_ATTR_VALUE_LENGTH = CONTRACT['limits']['max_attr_value_length']
+MAX_ERROR_STACK_LENGTH = CONTRACT['limits']['max_error_stack_length']
 TRANSPORT_DEFAULTS = CONTRACT['transport']
 DEFAULT_CONTENT_TYPE = TRANSPORT_DEFAULTS['default_content_type']
 DEFAULT_ENCODING = TRANSPORT_DEFAULTS['default_encoding']

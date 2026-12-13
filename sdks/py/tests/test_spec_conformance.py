@@ -478,7 +478,17 @@ def test_behavioral_error_handling_fixtures() -> None:
         )
         for key, value in fixture.get("attrs", {}).items():
             logger.set(ctx, **{key: value})
-        logger.finish_error(ctx, RuntimeError(fixture["finish"]["error_message"]))
+        finish_cfg = fixture["finish"]
+        err_exc = RuntimeError(finish_cfg["error_message"])
+        if finish_cfg.get("error_code"):
+            err_exc.code = finish_cfg["error_code"]  # type: ignore[attr-defined]
+        if "error_retriable" in finish_cfg:
+            err_exc.retriable = bool(finish_cfg["error_retriable"])  # type: ignore[attr-defined]
+        if finish_cfg.get("error_cause"):
+            err_exc.__cause__ = RuntimeError(finish_cfg["error_cause"])
+        if finish_cfg.get("error_stack_repeat"):
+            err_exc.stack = "frame\n" * int(finish_cfg["error_stack_repeat"])  # type: ignore[attr-defined]
+        logger.finish_error(ctx, err_exc)
         raw = logger.emit(ctx)
         payload = json.loads(raw)
         assert list(strict.iter_errors(payload)) == []
@@ -486,6 +496,12 @@ def test_behavioral_error_handling_fixtures() -> None:
             _lookup(payload, field_path)
         for field_path, want in fixture["expected"]["equals"].items():
             assert _lookup_attr(payload, field_path) == want
+        for field_path in fixture["expected"].get("absent", []):
+            with pytest.raises((KeyError, AssertionError)):
+                _lookup(payload, field_path)
+        if "max_stack_length" in fixture["expected"]:
+            stack = payload["error"]["stack"]
+            assert isinstance(stack, str) and 0 < len(stack) <= int(fixture["expected"]["max_stack_length"])
         assert fixture["expected"]["error_message_contains"] in raw
 
 
