@@ -41,6 +41,7 @@ from .event import (
     Attr,
     EventContext,
     Params,
+    apply_value_limits,
     sanitize_event,
 )
 from .pipeline import EnqueueOutcome, MemoryOfflineBuffer, Pipeline
@@ -391,11 +392,17 @@ class Logger:
             self._apply_duplicate_field_policy(ctx)
             self._enforce_attr_limit(ctx)
             safe_ctx = self._sanitize_event(ctx)
+            if self._config.security.max_field_bytes > 0 or self._config.security.max_attrs_depth > 0:
+                safe_ctx = apply_value_limits(
+                    safe_ctx,
+                    max_field_bytes=self._config.security.max_field_bytes,
+                    max_attrs_depth=self._config.security.max_attrs_depth,
+                )
             view = EventView(safe_ctx)
             payload = self._config.schema.encode(view)
             if self._config.redactor is not None:
                 payload = self._config.redactor(payload)
-            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
             if len(encoded.encode("utf-8")) > self._config.security.max_event_bytes:
                 if self._config.security.drop_oversized_events:
                     ctx.event_state = EVENT_EMITTED
@@ -858,7 +865,7 @@ class Logger:
             if isinstance(payload, dict):
                 payload.setdefault("duration_ms", checkpoint.get("at_ms", 0))
             payload = self._config.redactor(payload)
-            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
             if self._pipeline is not None:
                 self._pipeline.write_sync(encoded)
             else:

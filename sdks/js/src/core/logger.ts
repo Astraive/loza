@@ -237,8 +237,8 @@ export class Logger {
     // calls short-circuit at the idempotency guard above.
     let encoded: string;
     try {
-      // Sanitize: clone + apply sensitive/hash/drop
-      const sanitized = sanitizeEvent(ctx);
+      // Sanitize: clone + apply sensitive/hash/drop + security limits
+      const sanitized = sanitizeEvent(ctx, this.cfg.security);
 
       // Create immutable view for schema encoding
       const view = new EventView(sanitized);
@@ -253,6 +253,20 @@ export class Logger {
 
       // Serialize
       encoded = encodeJSON(payload);
+
+      // Enforce maxEventBytes
+      const maxEventBytes = this.cfg.security.maxEventBytes;
+      if (maxEventBytes > 0) {
+        const byteLen = new TextEncoder().encode(encoded).byteLength;
+        if (byteLen > maxEventBytes) {
+          if (this.cfg.security.dropOversizedEvents) {
+            (this.cfg.statsHandler as { onDrop?: (reason: string) => void } | undefined)?.onDrop?.('oversized_event');
+            ctx.markEmittedDone();
+            return null;
+          }
+          throw new Error(`event exceeds max_event_bytes (${byteLen} > ${maxEventBytes})`);
+        }
+      }
     } catch (err) {
       ctx.markFailedValidation();
       throw err;
