@@ -11,6 +11,11 @@ import type { Level } from '../core/level.ts';
 import { loadFileConfig, mergeFileConfig } from './config-file.ts';
 import { applyDSN } from './dsn-config.ts';
 import { isLocalhost, isPublicDSNUsername, parse as parseDSN } from './dsn.ts';
+import {
+  MAX_ATTRS_DEPTH,
+  MAX_ATTR_VALUE_LENGTH,
+  MAX_EVENT_BYTES,
+} from '../generated/spec-contract.ts';
 
 function hasBasicCredentials(cfg: Pick<Config, 'apiKey' | 'username' | 'password'>): boolean {
   return !cfg.apiKey && !!cfg.username && (!!cfg.password || isPublicDSNUsername(cfg.username));
@@ -80,6 +85,7 @@ export interface SecurityConfig {
   maxFieldBytes: number;
   maxEventBytes: number;
   maxAttrCount: number;
+  maxAttrsDepth: number;
   dropOversizedEvents: boolean;
 }
 
@@ -207,9 +213,10 @@ export function defaultConfig(): Config {
     security: {
       redactByDefault: true,
       allowPII: false,
-      maxFieldBytes: 4096,
-      maxEventBytes: 256 * 1024,
+      maxFieldBytes: MAX_ATTR_VALUE_LENGTH,
+      maxEventBytes: MAX_EVENT_BYTES,
       maxAttrCount: 512,
+      maxAttrsDepth: MAX_ATTRS_DEPTH,
       dropOversizedEvents: true,
     },
     batchSize: 50,

@@ -24,6 +24,7 @@ pub type CollectorAckHandler = Box<dyn Fn(&Value) + Send + Sync>;
 /// Delivery settings sourced from `SinkConfig::HttpBatch`.
 #[derive(Clone, Debug)]
 struct HttpSinkOptions {
+    timeout_ms: u64,
     max_retries: u32,
     base_delay_ms: u64,
     max_delay_ms: u64,
@@ -35,10 +36,11 @@ struct HttpSinkOptions {
 impl Default for HttpSinkOptions {
     fn default() -> Self {
         Self {
-            max_retries: 3,
+            timeout_ms: spec_contract::DEFAULT_TIMEOUT_MS,
+            max_retries: spec_contract::DEFAULT_MAX_RETRIES,
             base_delay_ms: spec_contract::DEFAULT_BASE_DELAY_MS,
             max_delay_ms: spec_contract::DEFAULT_MAX_DELAY_MS,
-            enable_compression: true,
+            enable_compression: spec_contract::DEFAULT_COMPRESSION,
             max_batch_bytes: 256 * 1024,
             headers: BTreeMap::new(),
         }
@@ -165,7 +167,7 @@ pub fn write_sink_with_ack(
             basic_password,
             headers,
             insecure,
-            timeout_ms: _,
+            timeout_ms,
             max_retries,
             enable_compression,
             max_batch_bytes,
@@ -177,6 +179,11 @@ pub fn write_sink_with_ack(
                 *insecure,
             );
             let options = HttpSinkOptions {
+                timeout_ms: if *timeout_ms == 0 {
+                    spec_contract::DEFAULT_TIMEOUT_MS
+                } else {
+                    *timeout_ms
+                },
                 max_retries: *max_retries,
                 base_delay_ms: spec_contract::DEFAULT_BASE_DELAY_MS,
                 max_delay_ms: spec_contract::DEFAULT_MAX_DELAY_MS,
@@ -230,7 +237,7 @@ pub(crate) fn write_batch_sink_with_delays(
             basic_password,
             headers,
             insecure,
-            timeout_ms: _,
+            timeout_ms,
             max_retries,
             enable_compression,
             max_batch_bytes,
@@ -242,6 +249,11 @@ pub(crate) fn write_batch_sink_with_delays(
                 *insecure,
             );
             let options = HttpSinkOptions {
+                timeout_ms: if *timeout_ms == 0 {
+                    spec_contract::DEFAULT_TIMEOUT_MS
+                } else {
+                    *timeout_ms
+                },
                 max_retries: *max_retries,
                 base_delay_ms,
                 max_delay_ms,
@@ -289,7 +301,10 @@ fn post_http_batch_with_ack(
     auth: (Option<&str>, Option<&str>, Option<&str>, bool),
     options: &HttpSinkOptions,
 ) -> io::Result<()> {
-    let client = collector_http_client(endpoint, auth);
+    let mut client = collector_http_client(endpoint, auth);
+    if options.timeout_ms > 0 {
+        client.timeout_ms = options.timeout_ms;
+    }
     let auth_headers = collector_auth_headers(&client);
     validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).map_err(io::Error::other)?;
     let payload = client
@@ -449,7 +464,10 @@ fn post_http_ndjson_with_ack(
     auth: (Option<&str>, Option<&str>, Option<&str>, bool),
     options: &HttpSinkOptions,
 ) -> io::Result<()> {
-    let client = collector_http_client(endpoint, auth);
+    let mut client = collector_http_client(endpoint, auth);
+    if options.timeout_ms > 0 {
+        client.timeout_ms = options.timeout_ms;
+    }
     let auth_headers = collector_auth_headers(&client);
     validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).map_err(io::Error::other)?;
     let body = encoded_events.join("\n");

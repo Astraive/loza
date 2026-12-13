@@ -89,6 +89,7 @@ def test_kafka_sink_delivers_topic_header_over_http() -> None:
         )
         logger = loza.new(loza.Config.test("checkout").with_sink(sink))
         logger.info("order.created")
+        sink.flush()
 
         assert len(captured) == 1
         assert captured[0]["headers"].get("x-loza-kafka-topic") == "orders-events"
@@ -103,6 +104,7 @@ def test_kafka_sink_delivers_topic_header_over_http() -> None:
         )
         logger2 = loza.new(loza.Config.test("checkout").with_sink(empty_topic_sink))
         logger2.info("order.updated")
+        empty_topic_sink.flush()
 
         assert len(captured) == 2
         assert "x-loza-kafka-topic" not in captured[1]["headers"]

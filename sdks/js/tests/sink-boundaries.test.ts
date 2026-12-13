@@ -95,7 +95,7 @@ describe('Sink boundaries', () => {
     });
     try {
       const acks: string[] = [];
-      const sink = new HTTPBatchSink({ endpoint, apiKey: 'key', batchSize: 2, flushIntervalMs: 1000, statsHandler: {
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', apiKey: 'key', batchSize: 2, flushIntervalMs: 1000, statsHandler: {
         onCollectorAck(data) { acks.push(data.requestId); },
       } });
       assert.equal(sink.name(), 'httpbatch');
@@ -129,6 +129,7 @@ describe('Sink boundaries', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint: `${endpoint}?access_token=secret123&route=tenant-a`,
+        service: 'checkout',
         enableCompression: false,
         retries: 0,
         batchSize: 1,
@@ -222,7 +223,7 @@ describe('Sink boundaries', () => {
       }
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, statsHandler: {
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, statsHandler: {
         onCollectorAck() { throw new Error('stats failure'); },
       } });
       await sink.write('{"event":"retry"}');
@@ -234,14 +235,14 @@ describe('Sink boundaries', () => {
   });
 
   it('maps transport failures and response-level retryable errors', async () => {
-    const unreachable = new HTTPBatchSink({ endpoint: 'http://127.0.0.1:1/events', retries: 0, batchSize: 1, timeout: 10 });
+    const unreachable = new HTTPBatchSink({ endpoint: 'http://127.0.0.1:1/events', service: 'checkout', retries: 0, batchSize: 1, timeout: 10 });
     await assert.rejects(() => unreachable.write('{"event":"transport"}'), /collector send failed/);
     const { server, endpoint } = await listenServer((_req, res) => {
       res.statusCode = 200;
       res.end(JSON.stringify({ request_id: 'retryable', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [{ event_id: 'id', status: 'retry', retryable: true }] }));
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1 });
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', retries: 0, batchSize: 1 });
       await assert.rejects(() => sink.write('{"event":"retryable"}'), /collector reported retryable errors/);
       assert.equal(sink.queueSize(), 1);
     } finally {
@@ -255,7 +256,7 @@ describe('Sink boundaries', () => {
       res.end(acceptedResponse);
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, username: 'user', password: 'secret', batchSize: 10, flushIntervalMs: 1 });
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', username: 'user', password: 'secret', batchSize: 10, flushIntervalMs: 1 });
       await sink.write('{"event":"timer"}');
       await new Promise(resolve => setTimeout(resolve, 5));
       sink.pause();
@@ -291,7 +292,7 @@ describe('Sink boundaries', () => {
       }
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1, enableCompression: false });
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', retries: 0, batchSize: 1, enableCompression: false });
       await assert.rejects(() => sink.write('{"event":"retryable"}'), /retryable errors/);
       await assert.rejects(() => sink.write('{"event":"partial"}'), /batch failure/);
       await assert.rejects(() => sink.write('{"event":"invalid"}'), /batch failure/);
@@ -326,10 +327,10 @@ describe('Sink boundaries', () => {
       }
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, enableCompression: false });
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', retries: 1, baseDelay: 0, maxDelay: 0, batchSize: 1, enableCompression: false });
       await sink.write('{"event":"retry-no-header"}');
       await assert.rejects(() => sink.write('{"event":"malformed-200"}'), /collector response decode failed/);
-      const pending = new HTTPBatchSink({ endpoint, batchSize: 10, flushIntervalMs: 10000, enableCompression: false });
+      const pending = new HTTPBatchSink({ endpoint, service: 'checkout', batchSize: 10, flushIntervalMs: 10000, enableCompression: false });
       await pending.write('{"event":"pending"}');
       pending.pause();
       pending.resume();
@@ -446,18 +447,25 @@ describe('Sink boundaries', () => {
       assert.equal(requests[0].envelope.source?.service, 'checkout');
       assert.equal(requests[0].envelope.events?.[0]?.event, 'kafka-route');
 
+      // Without `service`, `topic` must NOT be substituted into `source.service`,
+      // so JSON envelope delivery fails the non-empty `source.service` check.
       const noServiceSink = kafkaSink({
         endpoint,
         topic: 'orders-topic',
         enableCompression: false,
       });
       await noServiceSink.write('{"event":"kafka-no-service"}');
-      await noServiceSink.flush();
-      await noServiceSink.close();
+      await assert.rejects(
+        () => noServiceSink.flush(),
+        /source\.service must be a non-empty string/
+      );
+      try {
+        await noServiceSink.close();
+      } catch {
+        // Expected: close flushes the retained failed event without service.
+      }
 
-      assert.equal(requests.length, 2);
-      assert.equal(requests[1].headers['x-loza-kafka-topic'], 'orders-topic');
-      assert.equal(requests[1].envelope.source?.service, '');
+      assert.equal(requests.length, 1);
 
       const whitespaceTopicSink = kafkaSink({
         endpoint,
@@ -469,9 +477,9 @@ describe('Sink boundaries', () => {
       await whitespaceTopicSink.flush();
       await whitespaceTopicSink.close();
 
-      assert.equal(requests.length, 3);
-      assert.equal(requests[2].headers['x-loza-kafka-topic'], undefined);
-      assert.equal(requests[2].envelope.source?.service, 'checkout');
+      assert.equal(requests.length, 2);
+      assert.equal(requests[1].headers['x-loza-kafka-topic'], undefined);
+      assert.equal(requests[1].envelope.source?.service, 'checkout');
     } finally {
       await closeServer(server);
     }

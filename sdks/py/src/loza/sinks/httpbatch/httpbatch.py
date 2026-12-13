@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 import gzip as gzip_mod
 import json
 import threading
@@ -29,8 +30,21 @@ from ...core.http_client import (
     _validate_credentialed_endpoint,
     _validate_collector_endpoint,
 )
-from ...generated.spec_contract import DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_MAX_RETRIES
+from ...generated.spec_contract import (
+    DEFAULT_BASE_DELAY_MS,
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_COMPRESSION,
+    DEFAULT_FLUSH_INTERVAL_MS,
+    DEFAULT_MAX_DELAY_MS,
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_NDJSON,
+    DEFAULT_TIMEOUT_MS,
+)
 from ...version import SDK_VERSION
+
+DEFAULT_MAX_QUEUE_SIZE = 8192
+DEFAULT_BLOCK_TIMEOUT_MS = 1000
+VALID_OVERFLOW_POLICIES = {"drop-oldest", "drop-newest", "block"}
 
 
 @dataclass(slots=True)
@@ -49,22 +63,29 @@ class HTTPBatchSink:
     sdk_name: str = "loza-py"
     sdk_version: str = SDK_VERSION
     service: str = ""
-    timeout: float = 2.0
+    timeout: float = DEFAULT_TIMEOUT_MS / 1000.0
     retries: int = DEFAULT_MAX_RETRIES
-    base_delay: float = 0.1
-    max_delay: float = 30.0
-    enable_compression: bool = True
-    ndjson: bool = False
+    base_delay: float = DEFAULT_BASE_DELAY_MS / 1000.0
+    max_delay: float = DEFAULT_MAX_DELAY_MS / 1000.0
+    enable_compression: bool = DEFAULT_COMPRESSION
+    ndjson: bool = DEFAULT_NDJSON
     headers: dict[str, str] = field(default_factory=dict)
-    batch_size: int = 1
+    batch_size: int = DEFAULT_BATCH_SIZE
     flush_interval_ms: int = DEFAULT_FLUSH_INTERVAL_MS
+    max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE
+    overflow_policy: str = "drop-oldest"
+    block_timeout_ms: int = DEFAULT_BLOCK_TIMEOUT_MS
     stats_handler: Any = None
     _handles_retries: bool = field(default=True, init=False, repr=False)
     _last_response: dict | None = field(default=None, init=False, repr=False)
-    _buffer: list[str] = field(default_factory=list, init=False, repr=False)
+    _buffer: deque[str] = field(default_factory=deque, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _space_cond: threading.Condition = field(init=False, repr=False)
     _timer: threading.Timer | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
+    _dropped_events: int = field(default=0, init=False, repr=False)
+    _dropped_on_overflow: int = field(default=0, init=False, repr=False)
+    _dropped_on_delivery_failure: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         _validate_collector_endpoint(self.endpoint)
@@ -77,6 +98,13 @@ class HTTPBatchSink:
         self.retries = max(0, self.retries)
         self.batch_size = max(1, self.batch_size)
         self.flush_interval_ms = max(0, self.flush_interval_ms)
+        self.max_queue_size = max(1, int(self.max_queue_size))
+        if self.overflow_policy not in VALID_OVERFLOW_POLICIES:
+            raise ValueError(
+                f"invalid overflow_policy {self.overflow_policy!r}; expected one of {sorted(VALID_OVERFLOW_POLICIES)}"
+            )
+        self.block_timeout_ms = max(1, int(self.block_timeout_ms))
+        self._space_cond = threading.Condition(self._lock)
         _validate_credentialed_endpoint(self.endpoint, self.api_key, self.username, self.password)
 
     def _auth_headers(self) -> dict[str, str]:
@@ -102,6 +130,43 @@ class HTTPBatchSink:
             self._timer.cancel()
             self._timer = None
 
+    def _record_drop_locked(self, count: int, source: str) -> None:
+        if count <= 0:
+            return
+        self._dropped_events += count
+        if source == "overflow":
+            self._dropped_on_overflow += count
+        else:
+            self._dropped_on_delivery_failure += count
+        if self.stats_handler is not None:
+            callback = getattr(self.stats_handler, "on_buffer_overflow", None)
+            if callable(callback):
+                try:
+                    callback(dropped=count, policy=self.overflow_policy)
+                except Exception:
+                    pass
+
+    def _restore_failed_batch(self, events: list[str]) -> int:
+        if not events:
+            return 0
+        with self._lock:
+            combined = list(events) + list(self._buffer)
+            if len(combined) <= self.max_queue_size:
+                self._buffer = deque(combined)
+                dropped = 0
+            else:
+                dropped = len(combined) - self.max_queue_size
+                if self.overflow_policy == "drop-newest":
+                    combined = combined[: self.max_queue_size]
+                else:
+                    combined = combined[dropped:]
+                self._buffer = deque(combined)
+            if dropped > 0:
+                self._record_drop_locked(dropped, "delivery-failure")
+            if self._buffer and not self._closed:
+                self._schedule_timer_locked()
+            return dropped
+
     def _timer_flush(self) -> None:
         try:
             self.flush()
@@ -116,19 +181,52 @@ class HTTPBatchSink:
 
     def write(self, encoded: str) -> None:
         if self.batch_size <= 1:
-            self.write_batch([encoded])
+            batch = [encoded]
+            try:
+                self.write_batch(batch)
+            except Exception:
+                self._restore_failed_batch(batch)
+                raise
             return
         batch_to_send: list[str] | None = None
         with self._lock:
-            self._buffer.append(encoded)
+            if self._closed:
+                raise RuntimeError("httpbatch sink is closed")
+            if len(self._buffer) >= self.max_queue_size:
+                if self.overflow_policy == "block":
+                    deadline = time.monotonic() + (self.block_timeout_ms / 1000.0)
+                    while len(self._buffer) >= self.max_queue_size and not self._closed:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self._space_cond.wait(timeout=remaining)
+                    if self._closed or len(self._buffer) >= self.max_queue_size:
+                        self._record_drop_locked(1, "overflow")
+                    else:
+                        self._buffer.append(encoded)
+                elif self.overflow_policy == "drop-newest":
+                    self._record_drop_locked(1, "overflow")
+                else:
+                    # drop-oldest
+                    self._buffer.popleft()
+                    self._buffer.append(encoded)
+                    self._record_drop_locked(1, "overflow")
+            else:
+                self._buffer.append(encoded)
+
             if len(self._buffer) >= self.batch_size:
                 self._cancel_timer_locked()
-                batch_to_send = self._buffer
-                self._buffer = []
+                batch_to_send = list(self._buffer)
+                self._buffer.clear()
+                self._space_cond.notify_all()
             else:
                 self._schedule_timer_locked()
         if batch_to_send is not None:
-            self.write_batch(batch_to_send)
+            try:
+                self.write_batch(batch_to_send)
+            except Exception:
+                self._restore_failed_batch(batch_to_send)
+                raise
 
     def write_batch(self, encoded_events: Iterable[str]) -> None:
         events_list = list(encoded_events)
@@ -167,7 +265,10 @@ class HTTPBatchSink:
                     status = exc.code
                     headers_obj = exc.headers
                     raw = exc.read()
-                payload_dict, parsed = _parse_collector_response_body(raw)
+                try:
+                    payload_dict, parsed = _parse_collector_response_body(raw)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise RuntimeError(f"collector response decode failed: {exc}") from exc
                 self._last_response = payload_dict or None
                 self._notify_collector_ack(parsed)
                 outcome, reason = _collector_response_outcome(status, parsed)
@@ -181,7 +282,7 @@ class HTTPBatchSink:
                     time.sleep(_retry_delay(attempt, self.base_delay, self.max_delay, retry_after))
                     continue
                 raise last_error
-            except (URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            except (URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 if attempt < self.retries:
                     time.sleep(_retry_delay(attempt, self.base_delay, self.max_delay))
@@ -210,20 +311,45 @@ class HTTPBatchSink:
     def last_collector_response(self) -> dict | None:
         return self._last_response
 
+    def queue_size(self) -> int:
+        with self._lock:
+            return len(self._buffer)
+
+    @property
+    def dropped_events(self) -> int:
+        with self._lock:
+            return self._dropped_events
+
+    @property
+    def dropped_on_overflow(self) -> int:
+        with self._lock:
+            return self._dropped_on_overflow
+
+    @property
+    def dropped_on_delivery_failure(self) -> int:
+        with self._lock:
+            return self._dropped_on_delivery_failure
+
     def flush(self) -> None:
         with self._lock:
             self._cancel_timer_locked()
             if not self._buffer:
                 return None
-            batch = self._buffer
-            self._buffer = []
-        self.write_batch(batch)
+            batch = list(self._buffer)
+            self._buffer.clear()
+            self._space_cond.notify_all()
+        try:
+            self.write_batch(batch)
+        except Exception:
+            self._restore_failed_batch(batch)
+            raise
         return None
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._cancel_timer_locked()
+            self._space_cond.notify_all()
         self.flush()
         return None
 

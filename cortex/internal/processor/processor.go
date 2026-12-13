@@ -567,9 +567,10 @@ func appendCoreGraphArtifacts(
 	}
 
 	nodeType := models.NodeTypeLog
-	if event.Kind == models.EventKindMetric {
+	switch event.Kind {
+	case models.EventKindMetric:
 		nodeType = models.NodeTypeMetric
-	} else if event.Kind == models.EventKindDeploy {
+	case models.EventKindDeploy:
 		nodeType = models.NodeTypeDeployment
 	}
 
@@ -611,6 +612,9 @@ func appendCoreGraphArtifacts(
 	}
 
 	for _, link := range event.Links {
+		if link == nil || link.Target == "" {
+			continue
+		}
 		appendUniqueEdge(seenEdges, edges, &models.Edge{
 			ID:         fmt.Sprintf("%s->%s:%s", event.ID, link.Target, link.Type),
 			FromNodeID: event.ID,
@@ -705,10 +709,18 @@ func (p *EventProcessor) createGraphNodes(ctx context.Context, event *models.Eve
 
 	appendCoreGraphArtifacts(event, canonicalService, now, seenServices, seenEdges, &nodes, &edges)
 
+	batchNodeIDs := collectNodeIDs(nodes)
+	var linkErrs error
+	edges, linkErrs = p.ensureLinkTargetsForEdges(ctx, []*models.Event{event}, batchNodeIDs, now, edges)
+
 	if event.TraceID != "" {
 		traceAnchors, err := p.findTraceAnchorIDs(ctx, []string{event.TraceID})
 		if err != nil {
 			return fmt.Errorf("failed to find events for trace %s: %w", event.TraceID, err)
+		}
+		traceAnchors, err = p.filterExistingAnchors(ctx, traceAnchors, batchNodeIDs)
+		if err != nil {
+			return err
 		}
 		appendAnchorStarEdges([]*models.Event{event}, traceAnchors[event.TraceID], models.EdgeTypeSameTrace, seenEdges, now, &edges)
 	}
@@ -718,10 +730,17 @@ func (p *EventProcessor) createGraphNodes(ctx context.Context, event *models.Eve
 		if err != nil {
 			return fmt.Errorf("failed to find events for incident %s: %w", event.IncidentID, err)
 		}
+		incidentAnchors, err = p.filterExistingAnchors(ctx, incidentAnchors, batchNodeIDs)
+		if err != nil {
+			return err
+		}
 		appendAnchorStarEdges([]*models.Event{event}, incidentAnchors[event.IncidentID], models.EdgeTypeSameIncident, seenEdges, now, &edges)
 	}
 
-	return p.saveGraphBatch(ctx, nodes, edges)
+	if err := p.saveGraphBatch(ctx, nodes, edges); err != nil {
+		return errors.Join(linkErrs, err)
+	}
+	return linkErrs
 }
 
 func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*models.Event) error {
@@ -762,7 +781,15 @@ func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*mo
 		}
 	}
 
+	batchNodeIDs := collectNodeIDs(nodes)
+	var linkErrs error
+	edges, linkErrs = p.ensureLinkTargetsForEdges(ctx, events, batchNodeIDs, now, edges)
+
 	traceAnchors, err := p.findTraceAnchorIDs(ctx, traceIDs)
+	if err != nil {
+		return err
+	}
+	traceAnchors, err = p.filterExistingAnchors(ctx, traceAnchors, batchNodeIDs)
 	if err != nil {
 		return err
 	}
@@ -774,11 +801,18 @@ func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*mo
 	if err != nil {
 		return err
 	}
+	incidentAnchors, err = p.filterExistingAnchors(ctx, incidentAnchors, batchNodeIDs)
+	if err != nil {
+		return err
+	}
 	for _, incidentID := range incidentIDs {
 		appendAnchorStarEdges(incidentGroups[incidentID], incidentAnchors[incidentID], models.EdgeTypeSameIncident, seenEdges, now, &edges)
 	}
 
-	return p.saveGraphBatch(ctx, nodes, edges)
+	if err := p.saveGraphBatch(ctx, nodes, edges); err != nil {
+		return errors.Join(linkErrs, err)
+	}
+	return linkErrs
 }
 
 func graphAttributesForEvent(event *models.Event) map[string]any {
@@ -810,4 +844,120 @@ func graphAttributesForEvent(event *models.Event) map[string]any {
 		}
 	}
 	return attrs
+}
+
+func collectNodeIDs(nodes []*models.Node) map[string]struct{} {
+	ids := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n != nil && n.ID != "" {
+			ids[n.ID] = struct{}{}
+		}
+	}
+	return ids
+}
+
+// ensureLinkTargetsForEdges materializes placeholder stub nodes for external
+// link targets not already present in the current batch's node set, so
+// graph_edges foreign keys are satisfied without overwriting existing full
+// nodes. If EnsureNode fails for a target, its link edges are omitted from the
+// returned slice and the error is returned to the caller.
+func (p *EventProcessor) ensureLinkTargetsForEdges(
+	ctx context.Context,
+	events []*models.Event,
+	batchNodeIDs map[string]struct{},
+	now time.Time,
+	edges []*models.Edge,
+) ([]*models.Edge, error) {
+	seenTargets := make(map[string]struct{})
+	failedTargets := make(map[string]struct{})
+	var errs []error
+
+	for _, event := range events {
+		if event == nil {
+			continue
+		}
+		for _, link := range event.Links {
+			if link == nil || link.Target == "" {
+				continue
+			}
+			if _, inBatch := batchNodeIDs[link.Target]; inBatch {
+				continue
+			}
+			if _, alreadyChecked := seenTargets[link.Target]; alreadyChecked {
+				continue
+			}
+			seenTargets[link.Target] = struct{}{}
+
+			stubNode := &models.Node{
+				ID:    link.Target,
+				Type:  models.NodeTypeLog,
+				Label: link.Target,
+				Attributes: map[string]interface{}{
+					"placeholder": true,
+					"link_type":   link.Type,
+				},
+				CreatedAt: now,
+			}
+			if err := p.graph.EnsureNode(ctx, stubNode); err != nil {
+				log.Warn().Err(err).Str("node_id", stubNode.ID).Msg("failed to ensure link target node")
+				errs = append(errs, fmt.Errorf("failed to ensure link target node %s: %w", stubNode.ID, err))
+				failedTargets[link.Target] = struct{}{}
+			}
+		}
+	}
+
+	if len(failedTargets) == 0 {
+		return edges, nil
+	}
+
+	filtered := make([]*models.Edge, 0, len(edges))
+	for _, edge := range edges {
+		if _, failed := failedTargets[edge.ToNodeID]; failed {
+			continue
+		}
+		filtered = append(filtered, edge)
+	}
+	return filtered, errors.Join(errs...)
+}
+
+// filterExistingAnchors ensures that persisted anchor IDs returned by
+// EventStore actually exist in graph_nodes (or are being written in the current
+// batch) before edges referencing them are emitted.
+func (p *EventProcessor) filterExistingAnchors(
+	ctx context.Context,
+	anchors map[string]string,
+	batchNodeIDs map[string]struct{},
+) (map[string]string, error) {
+	if len(anchors) == 0 {
+		return anchors, nil
+	}
+	var externalIDs []string
+	for _, anchorID := range anchors {
+		if anchorID == "" {
+			continue
+		}
+		if _, inBatch := batchNodeIDs[anchorID]; inBatch {
+			continue
+		}
+		externalIDs = append(externalIDs, anchorID)
+	}
+	if len(externalIDs) == 0 {
+		return anchors, nil
+	}
+
+	existing, err := p.graph.NodesExist(ctx, externalIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing graph nodes: %w", err)
+	}
+
+	filtered := make(map[string]string, len(anchors))
+	for groupID, anchorID := range anchors {
+		if anchorID == "" {
+			continue
+		}
+		if _, inBatch := batchNodeIDs[anchorID]; inBatch || existing[anchorID] {
+			filtered[groupID] = anchorID
+		}
+	}
+	return filtered, nil
 }
