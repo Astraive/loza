@@ -126,12 +126,12 @@ func BenchmarkDirectIngestBatch(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				accepted, err := state.handleIngestBatch(ctx, rawEvents)
+				resp, err := state.handleIngestBatch(ctx, rawEvents)
 				if err != nil {
 					b.Fatalf("handleIngestBatch: %v", err)
 				}
-				if accepted != batchSize {
-					b.Fatalf("expected %d accepted, got %d", batchSize, accepted)
+				if resp.Accepted != batchSize {
+					b.Fatalf("expected %d accepted, got %d", batchSize, resp.Accepted)
 				}
 			}
 		})

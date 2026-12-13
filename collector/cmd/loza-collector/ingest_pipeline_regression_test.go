@@ -266,12 +266,15 @@ func TestIngestPipelineRegressionAcrossModes(t *testing.T) {
 
 		validEvent := `{"schema_version":"v1","event_version":"v1","event_id":"st-1","timestamp":"2026-12-11T12:00:00Z","service":"api","event":"req.ok","kind":"http"}`
 		invalidEvent := `{"schema_version":"v1","event_version":"v1","event_id":"st-2","timestamp":"2026-12-11T12:00:00Z","service":"api","event":"req.bad","kind":"http","unknown_field":"nope"}`
-		accepted, err := state.handleIngestBatch(context.Background(), [][]byte{[]byte(validEvent), []byte(invalidEvent)})
+		resp, err := state.handleIngestBatch(context.Background(), [][]byte{[]byte(validEvent), []byte(invalidEvent)})
 		if err != nil {
 			t.Fatalf("handleIngestBatch: %v", err)
 		}
-		if accepted != 1 {
-			t.Fatalf("expected 1 accepted event in strict mode, got %d", accepted)
+		if resp.Accepted != 1 {
+			t.Fatalf("expected 1 accepted event in strict mode, got %d", resp.Accepted)
+		}
+		if resp.Invalid != 1 {
+			t.Fatalf("expected 1 invalid event in strict mode, got %d", resp.Invalid)
 		}
 		if len(sink.events) != 1 {
 			t.Fatalf("expected 1 delivered event, got %d", len(sink.events))

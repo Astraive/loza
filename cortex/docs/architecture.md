@@ -26,7 +26,7 @@ flowchart TB
         LearnerEngine[Learner Engine]
         CorrelationEngine[Correlation Analyzer]
         GraphBuilder[Graph Builder]
-        Storage[(DuckDB)]
+        Storage[(PostgreSQL / optional DuckDB)]
         RustFFI[cortex-match FFI]
     end
 
@@ -42,7 +42,8 @@ flowchart TB
 
     Ingest --> Processing
     Processing --> Fanout
-    Fanout -->|gRPC push| APIServer
+    APIServer -->|pull (default)| Collector
+    Fanout -.->|optional gRPC push| APIServer
 
     APIServer --> PCE
     PCE --> Storage
@@ -89,11 +90,11 @@ flowchart LR
 
 ### Stage 1: Cold Start
 
-On startup, Cortex loads existing topology aliases, incident signatures, and remediation history from DuckDB. The correlation analyzer begins its background loop. The graph builder initializes from stored edges and nodes.
+On startup, Cortex loads existing topology aliases, incident signatures, and remediation history from the configured storage backend (PostgreSQL by default via `storage.backend: "postgres"`, or optional DuckDB). The correlation analyzer begins its background loop. The graph builder initializes from stored edges and nodes.
 
 ### Stage 2: Ingestion
 
-Events arrive via the API server (HTTP, gRPC, or WebSocket). The event processor validates each event, applies PII redaction, extracts topology aliases, and persists the event to DuckDB. It also updates the service graph with new edges derived from event relationships (caller/callee, trace linkage).
+Events arrive via collector pull (`collector.mode: "pull"` by default) or via the API server (HTTP, WebSocket RPC `ingest_event`, or optional gRPC when `grpc.enabled: true`). The event processor validates each event, applies PII redaction, extracts topology aliases, and persists the event to the configured storage backend. It also updates the service graph with new edges derived from event relationships (caller/callee, trace linkage).
 
 ### Stage 3: Reconstruction
 
@@ -126,7 +127,7 @@ Confidence is clamped to [0.0, 1.0].
 
 ## Storage Layer
 
-Cortex shares a DuckDB instance with the collector. The storage layer exposes seven sub-stores:
+Cortex defaults to PostgreSQL (`storage.backend: "postgres"` with `ssl_mode: "require"` in `loza-cortex.defaults.yaml`) and also supports embedded DuckDB (`storage.backend: "duckdb"`) for local or single-node deployments. The storage layer exposes seven sub-stores:
 
 | Store | Purpose |
 |---|---|
@@ -138,16 +139,16 @@ Cortex shares a DuckDB instance with the collector. The storage layer exposes se
 | RemediationStore | Remediation records with effectiveness stats |
 | FeedbackStore | Operator feedback on remediation suggestions |
 
-The DuckDB database is co-located with the collector's database file. Both services open the same file with appropriate locking.
+Cortex manages its own storage backend independently of the collector's storage; in default deployments it connects to PostgreSQL on port `5432` and persists a collector pull cursor (`collector.cursor_path`).
 
 ## Collector Bridge
 
 Cortex receives events from the collector through two mechanisms:
 
-1. **gRPC Push** -- the collector's sink fanout includes a gRPC sink that pushes events to Cortex as they are processed
-2. **HTTP/WS Pull** -- the CLI and dashboard query Cortex over HTTP REST, GraphQL, or WebSocket for live event streams
+1. **Collector Pull (default)** -- with `collector.mode: "pull"`, Cortex polls and tails events from the collector's HTTP API (`http://localhost:9308` by default) while tracking progress in `collector.cursor_path`
+2. **Direct API Push (optional)** -- clients or collector sinks can push events over HTTP (`/events`, `/events/batch`, `/events/jsonl`), WebSocket RPC (`ingest_event` on `/ws`), or optional gRPC (`grpc.enabled: false` by default, port `9313` when enabled)
 
-The gRPC push path is the primary ingestion mechanism. Events arrive already validated and processed by the collector, so Cortex focuses on persistence, graph building, and intelligence extraction.
+Collector pull is the default ingestion path in `loza-cortex.defaults.yaml`, keeping Cortex decoupled from the collector's hot ingestion path.
 
 ## Matcher Engine
 
@@ -171,9 +172,9 @@ The API server exposes four transport protocols:
 
 | Protocol | Endpoint | Use Case |
 |---|---|---|
-| HTTP REST | `/*` | CRUD operations, reconstruction, graph queries |
-| gRPC | `:9313` | Collector push, high-throughput ingestion |
-| WebSocket | `/ws` | Live event streaming, real-time incident feed |
-| GraphQL | `/graphql` | Flexible queries, dashboard integration |
+| HTTP REST | `/*` (`:9312`) | Ingestion, reconstruction, feedback, graph queries |
+| gRPC | `:9313` (optional, `grpc.enabled: false` by default) | High-throughput ingestion and RPC queries when enabled |
+| WebSocket | `/ws` (shared HTTP port `:9312`) | Action-based RPC (`healthz`, `ingest_event`, `reconstruct`, `service_graph`, `incident_graph`, `graphql`) |
+| GraphQL | `/graphql` (`:9312`) | Flexible queries, dashboard integration |
 
 All protocols share the same backend services (processor, reconstructor, matcher, learner). Authentication and rate limiting are applied by the HTTP middleware and by equivalent gRPC unary/stream interceptors, both backed by the same `Auth` component and rate limiter.

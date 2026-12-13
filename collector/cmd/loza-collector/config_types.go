@@ -17,6 +17,7 @@ import (
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
 	"github.com/astraive/loza/collector/internal/fanout"
+	"github.com/astraive/loza/collector/internal/ingest"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"golang.org/x/time/rate"
@@ -106,6 +107,7 @@ type databaseConnectionConfig struct {
 type collectorConfig struct {
 	configFile                 string
 	configArgs                 []string
+	devMode                    bool
 	readHeaderTimeout          time.Duration
 	addr                       string
 	shutdownTimeout            time.Duration
@@ -128,6 +130,7 @@ type collectorConfig struct {
 	duckDBDriver               string
 	duckDBTable                string
 	lqlEnabled                 bool
+	lqlOptional                bool
 	lqlBinary                  string
 	lqlExpectedProtocol        int
 	lqlExpectedCompiler        string
@@ -350,7 +353,7 @@ type collectorState struct {
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
 	dedupeCacheOnce     sync.Once
-	dedupeCache         *processing.DedupeCache
+	dedupeCache         *processing.MemoryDedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
 	tailMu              sync.Mutex
@@ -377,6 +380,7 @@ type collectorState struct {
 	keyStore            adminKeyStore
 	keyCache            *auth.MemoryKeyCache
 	keyRateLimiter      *auth.KeyRateLimiter
+	wsTickets           *auth.WebSocketTicketStore
 	serverSecret        []byte
 	trustedCIDRs        []*net.IPNet
 }
@@ -444,6 +448,10 @@ func (s *collectorState) IsReady() bool {
 }
 
 func (s *collectorState) Ingest(ctx context.Context, events [][]byte) (int, error) {
-	// Delegate to the existing handler logic via handleIngestBatch
+	res, err := s.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+
+func (s *collectorState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
 	return s.handleIngestBatch(ctx, events)
 }

@@ -86,6 +86,55 @@ class TestDeclaredEventSchemas(unittest.TestCase):
         self.assertEqual(list(loose.iter_errors(alias)), [])
         self.assertTrue(list(strict.iter_errors(alias)))
 
+    def test_real_manifest_has_no_duplicate_keys_and_canonical_paths(self):
+        module = _load_module()
+        manifest_path = SPEC_ROOT / "conformance" / "manifest.json"
+        manifest = module._validate_manifest_schema(
+            module._load_json(manifest_path), manifest_path
+        )
+        self.assertEqual(manifest["product_version"], "0.4.1")
+        self.assertTrue(str(manifest["strict_schema"]).startswith("../schemas/json/"))
+        self.assertTrue(str(manifest["loose_schema"]).startswith("../schemas/json/"))
+        for category in module.MANIFEST_FIXTURE_CATEGORIES:
+            self.assertTrue(manifest.get(category), f"expected non-empty category {category}")
+
+    def test_duplicate_json_keys_in_manifest_are_rejected(self):
+        module = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "manifest.json"
+            bad.write_text(
+                '{"product_version": "0.4.1", "product_version": "0.3.4"}',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "duplicate JSON key"):
+                module._load_json(bad)
+
+    def test_manifest_schema_rejects_unknown_keys_and_bad_types(self):
+        module = _load_module()
+        with self.assertRaises(AssertionError):
+            module._validate_manifest_schema(
+                {"strict_schema": "a.json", "loose_schema": "b.json", "unexpected": []},
+                Path("manifest.json"),
+            )
+        with self.assertRaises(AssertionError):
+            module._validate_manifest_schema(
+                {"strict_schema": "a.json", "loose_schema": "b.json", "valid": "not-a-list"},
+                Path("manifest.json"),
+            )
+
+    def test_unreferenced_sdk_equivalence_and_behavioral_fixtures_fail_coverage(self):
+        module = _load_module()
+        for subdir in ("sdk-equivalence", "behavioral"):
+            with self.subTest(subdir=subdir):
+                with tempfile.TemporaryDirectory() as tmp:
+                    spec_root = Path(tmp) / "spec"
+                    fixture_dir = spec_root / "fixtures" / subdir
+                    fixture_dir.mkdir(parents=True)
+                    unregistered = fixture_dir / "orphan.json"
+                    unregistered.write_text("{}", encoding="utf-8")
+                    with self.assertRaisesRegex(AssertionError, "not referenced"):
+                        module._assert_fixture_coverage(spec_root, set())
+
 
 if __name__ == "__main__":
     unittest.main()

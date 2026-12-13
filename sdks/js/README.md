@@ -2,7 +2,7 @@
 
 LOZA wide-event SDK for JavaScript/TypeScript — lightweight bridge connector to loza-collector.
 
-**Status**: STABLE (v0.4.0) - Production-ready, full feature conformance
+**Status**: STABLE (v0.4.1) - Production-ready, full feature conformance
 
 ## Installation
 
@@ -133,6 +133,7 @@ await shutdown();
 
 ```typescript
 import {
+  enrich,
   string, int, int64, uint64, float64, bool, time, duration, any, group, nullAttr,
   String, Int, Int64, Uint64, Float64, Bool, Time, Duration, Any, Group, Null,
 } from '@astraive/loza';
@@ -150,14 +151,14 @@ enrich(ctx,
 
 // Groups (nested objects)
 enrich(ctx,
-  group('user',
+  group('user', [
     string('id', 'u_123'),
     string('email', 'user@example.com'),
-  ),
-  group('payment',
+  ]),
+  group('payment', [
     string('provider', 'stripe'),
     int('attempt', 1),
-  ),
+  ]),
 );
 ```
 
@@ -167,6 +168,7 @@ Both camelCase and PascalCase are exported. Use whichever fits your style.
 
 ```typescript
 import {
+  enrich,
   userId, tenantId, workspaceId, organizationId, sessionId,
   requestId, traceId, spanId,
   featureFlag, featureFlagBool, experiment,
@@ -193,6 +195,7 @@ enrich(ctx,
 
 ```typescript
 import {
+  enrich,
   orderId, cartId, productId, customerId,
   plan, currency, amount, country, device, platform, appVersion,
 } from '@astraive/loza';
@@ -216,7 +219,7 @@ enrich(ctx,
 
 ```typescript
 import {
-  errorType, errorCode, errorMessage, errorStack, retryable,
+  finishError, errorType, errorCode, errorMessage, errorStack, retryable,
 } from '@astraive/loza';
 
 try {
@@ -309,6 +312,7 @@ const level = parseLevel('info'); // LevelInfo
 
 ```typescript
 import {
+  production, createLoza,
   stdoutSink, stderrSink, fileSink, memorySink, noopSink, httpBatchSink,
 } from '@astraive/loza';
 
@@ -338,6 +342,8 @@ what happens at capacity with `overflowPolicy`:
   most `blockTimeoutMs` (default `1000` ms) before shedding the event.
 
 ```typescript
+import { production } from '@astraive/loza';
+
 const cfg = production('checkout')
   .withQueueSize(4096)
   .withOverflowPolicy('drop-oldest');
@@ -346,6 +352,8 @@ const cfg = production('checkout')
 The same knobs can be set on a sink directly:
 
 ```typescript
+import { httpBatchSink } from '@astraive/loza';
+
 const sink = httpBatchSink({
   endpoint: 'http://collector:9308/events',
   maxQueueSize: 4096,      // `queueSize` is accepted as an alias
@@ -370,6 +378,7 @@ Dropped events are counted in `sink.metrics.dropped` (with separate
 
 ```typescript
 import {
+  production,
   sampleAll, sampleNone, sampleRandom, sampleErrors,
   sampleSlowRequests, sampleStatusCodes, sampleRoutes,
   sampleUsers, sampleTenants, sampleFeatureFlag,
@@ -398,6 +407,7 @@ const cfg7 = production('checkout').withSampler(
 
 ```typescript
 import {
+  production, enrich, string,
   defaultRedactor, redactKeys, redactPatterns, hashKeys, maskKeys, dropKeys,
   composeRedactors, sensitiveString, markSensitive, hashString,
 } from '@astraive/loza';
@@ -418,7 +428,7 @@ const cfg4 = production('checkout').withRedactor(
 // Mark fields
 enrich(ctx,
   sensitiveString('user.email', email),
-  markSensitive('credit_card', cardNo),
+  markSensitive(string('credit_card', cardNo)),
   hashString('user.ssn', ssn),
 );
 ```
@@ -427,22 +437,22 @@ enrich(ctx,
 
 ```typescript
 import {
-  defaultSchema, flatSchema, nestedSchema, otelLogSchema, ecSchema,
-  datadogSchema, customSchema,
+  production, DefaultSchema, FlatSchema, NestedSchema, OTelLogSchema, ECSchema,
+  DatadogSchema, CustomSchema,
 } from '@astraive/loza';
 
-const cfg = production('checkout').withSchema(defaultSchema());
-const cfg2 = production('checkout').withSchema(flatSchema());
-const cfg3 = production('checkout').withSchema(otelLogSchema());
+const cfg = production('checkout').withSchema(new DefaultSchema());
+const cfg2 = production('checkout').withSchema(new FlatSchema());
+const cfg3 = production('checkout').withSchema(new OTelLogSchema());
 
 // Custom schema
 const cfg4 = production('checkout').withSchema(
-  customSchema((ev) => ({
-    ts: ev.timestamp(),
-    service: ev.service(),
-    requestId: ev.requestId(),
-    took: ev.durationMs(),
-    fields: ev.attrs(),
+  CustomSchema((ev) => ({
+    ts: ev.timestamp,
+    service: ev.service,
+    requestId: ev.requestId,
+    took: ev.durationMs,
+    fields: ev.attrs,
   }))
 );
 ```
@@ -450,18 +460,16 @@ const cfg4 = production('checkout').withSchema(
 ## Duplicate Policy
 
 ```typescript
-import {
-  CanonicalWins, UserWins, FirstWins, LastWins, KeepBoth, ErrorOnDuplicate,
-} from '@astraive/loza';
+import { production } from '@astraive/loza';
 
-const cfg = production('checkout').withDuplicatePolicy(CanonicalWins);
-const cfg2 = production('checkout').withDuplicatePolicy(LastWins);
+const cfg = production('checkout').withDuplicatePolicy('canonical_wins');
+const cfg2 = production('checkout').withDuplicatePolicy('last_wins');
 ```
 
 ## Context Mutation
 
 ```typescript
-import { append, enrich, set, merge, del, get, getGroup } from '@astraive/loza';
+import { append, enrich, set, merge, del, get, getGroup, string, int } from '@astraive/loza';
 
 append(ctx, string('user.id', 'u_123'), string('cart.id', 'cart_456'));
 enrich(ctx, int('payment.attempt', 1));
@@ -484,6 +492,8 @@ app.use(lozaMiddleware({ service: 'checkout' }));
 ## Feature Flags
 
 ```typescript
+import {
+  enrich, featureFlag, featureFlagBool, experiment,
 } from '@astraive/loza';
 
 enrich(ctx,
@@ -496,11 +506,11 @@ enrich(ctx,
 ## Security
 
 ```typescript
-import { sensitiveString, markSensitive, hashString } from '@astraive/loza';
+import { enrich, string, sensitiveString, markSensitive, hashString } from '@astraive/loza';
 
 enrich(ctx,
   sensitiveString('user.email', email),
-  markSensitive('credit_card', cardNo),
+  markSensitive(string('credit_card', cardNo)),
   hashString('user.ssn', ssn),
 );
 ```
@@ -510,22 +520,22 @@ enrich(ctx,
 ```typescript
 import { getEvent, hasEvent, eventId } from '@astraive/loza';
 
-const ev = getEvent(ctx);
-if (hasEvent(ctx)) {
-  const id = eventId(ctx);
+const ev = getEvent();
+if (hasEvent()) {
+  const id = eventId();
 }
 ```
 
 ## Testing
 
 ```typescript
-import { testLogger, capture, assertEvent, assertRedacted, assertHasCheckpoint } from '@astraive/loza/testkit';
+import { testLogger, capture, assertEvent, assertRedacted, assertHasCheckpoint } from '@astraive/loza';
 
 // Test logger with memory sink
 const { logger, sink } = testLogger();
 
 // Capture events
-const events = capture(async (logger) => {
+const events = await capture(async (logger) => {
   const ctx = logger.startEvent({ event: 'test' });
   logger.finish(ctx, 'success');
   await logger.emit(ctx);
@@ -537,14 +547,18 @@ assertRedacted(events[0], 'password');
 assertHasCheckpoint(events[0], 'payment_started');
 ```
 
-## HTTP Client Instrumentation
+## HTTP Middleware
 
-```typescript
-import { wrapHttpClient, newRoundTripper } from '@astraive/loza';
+For HTTP server instrumentation, import one of the supported middleware subpaths:
 
-// Wrap fetch or http client
-const client = wrapHttpClient(originalClient);
-```
+- `@astraive/loza/middleware/express`
+- `@astraive/loza/middleware/koa`
+- `@astraive/loza/middleware/fastify`
+- `@astraive/loza/middleware/hono`
+- `@astraive/loza/middleware/next`
+- `@astraive/loza/middleware/http`
+
+See [docs/middleware.md](docs/middleware.md) for usage examples and options.
 
 ## Run Tests
 
