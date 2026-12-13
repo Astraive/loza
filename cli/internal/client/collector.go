@@ -193,12 +193,17 @@ func FetchMetricsContext(ctx context.Context, baseURL string) ([]byte, error) {
 
 // Query runs a query against the collector's query endpoint.
 func Query(baseURL, engine, sqlQuery string) ([]byte, error) {
+	return QueryContext(context.Background(), baseURL, engine, sqlQuery)
+}
+
+// QueryContext runs a query against the collector's query endpoint, honoring ctx.
+func QueryContext(ctx context.Context, baseURL, engine, sqlQuery string) ([]byte, error) {
 	payload := map[string]string{"engine": engine, "query": sqlQuery}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal query: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/query", bytes.NewReader(raw))
 	if err != nil {
@@ -392,18 +397,6 @@ func PublishBlueprint(ctx context.Context, baseURL string, payload []byte) ([]by
 
 func ListBlueprints(ctx context.Context, baseURL string) ([]byte, error) {
 	return getJSON(buildURL(baseURL, []string{"schema", "blueprint"}, nil))
-}
-
-func FetchQuarantine(baseURL string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"quarantine"}, nil))
-}
-
-func ReplayQuarantineItem(ctx context.Context, baseURL, id string) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"quarantine", id, "replay"}, nil), nil)
-}
-
-func DeleteQuarantineItem(ctx context.Context, baseURL, id string) ([]byte, error) {
-	return deleteJSON(ctx, buildURL(baseURL, []string{"quarantine", id}, nil), "")
 }
 
 func CreateAPIKey(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {

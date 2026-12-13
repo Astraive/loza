@@ -334,13 +334,13 @@ func TestIngestConcurrentWithReloadAndSchemaPublish(t *testing.T) {
 					return
 				default:
 				}
-				accepted, err := state.handleIngestBatch(context.Background(), batch)
+				res, err := state.handleIngestBatch(context.Background(), batch)
 				if err != nil {
 					t.Errorf("handleIngestBatch returned error: %v", err)
 					return
 				}
-				if accepted != len(batch) {
-					t.Errorf("handleIngestBatch accepted %d, want %d", accepted, len(batch))
+				if res.Accepted != len(batch) {
+					t.Errorf("handleIngestBatch accepted %d, want %d", res.Accepted, len(batch))
 					return
 				}
 			}
