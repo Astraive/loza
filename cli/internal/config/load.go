@@ -88,7 +88,6 @@ func loadDefaults() (Config, error) {
 		}
 		raw = fileRaw
 	}
-
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, err
