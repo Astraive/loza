@@ -679,6 +679,46 @@ func (s *PostgresGraphStore) sql() sqlGraphStore {
 func (s *PostgresGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	return s.sql().SaveNode(ctx, node)
 }
+
+func (s *PostgresGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	return s.sql().EnsureNode(ctx, node)
+}
+
+func (s *PostgresGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
+	existing := make(map[string]bool)
+	uniqueIDs := uniqueNonEmptyIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return existing, nil
+	}
+
+	const chunkSize = 1000
+	for start := 0; start < len(uniqueIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+		rows, err := s.db.QueryContext(ctx, "SELECT id FROM graph_nodes WHERE id = ANY($1)", pq.Array(chunk))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			existing[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return existing, nil
+}
 func (s *PostgresGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
 	return s.sql().GetNode(ctx, id)
 }

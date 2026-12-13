@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Callable
 
-from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
 from ...core.http_context import extract_asgi_headers
 from ...core.logger import reset_current_event, set_current_event
 
@@ -16,7 +16,7 @@ class Middleware:
         self.service = service
         self.route_resolver = route_resolver
 
-    def wrap_scope(self, scope: dict) -> object:
+    def wrap_scope(self, scope: dict) -> EventContext:
         route = self.route_resolver(scope) if self.route_resolver else scope.get("path", "")
         trace_ctx = extract_asgi_headers(scope)
         return StartHTTPEvent(

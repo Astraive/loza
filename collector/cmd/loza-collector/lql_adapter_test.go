@@ -27,19 +27,56 @@ import (
 	_ "github.com/marcboeker/go-duckdb"
 )
 
+func requireLQLBinary() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("LOZA_REQUIRE_LQL_BINARY"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func findTestLQLBinary() (string, bool) {
+	if binary := strings.TrimSpace(os.Getenv("LOZA_LQL_BINARY")); binary != "" {
+		if info, err := os.Stat(binary); err == nil && !info.IsDir() {
+			return binary, true
+		}
+		return "", false
+	}
+	names := []string{"lql", "lql.exe"}
+	if runtime.GOOS == "windows" {
+		names = []string{"lql.exe", "lql"}
+	}
+	roots := []string{
+		filepath.Join("..", "..", "..", "..", "lql", "target", "release"),
+		filepath.Join("..", "..", "..", "..", "lql", "target", "debug"),
+		filepath.Join("..", "..", "..", "lql", "target", "release"),
+		filepath.Join("..", "..", "..", "lql", "target", "debug"),
+	}
+	for _, dir := range roots {
+		for _, name := range names {
+			candidate := filepath.Join(dir, name)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate, true
+			}
+		}
+	}
+	if path, err := exec.LookPath("lql"); err == nil {
+		return path, true
+	}
+	return "", false
+}
+
 func testLQLBinary(t *testing.T) string {
 	t.Helper()
-	if binary := os.Getenv("LOZA_LQL_BINARY"); binary != "" {
+	if binary, ok := findTestLQLBinary(); ok {
 		return binary
 	}
-	candidates := []string{
-		filepath.Join("..", "..", "..", "..", "lql", "target", "debug", "lql.exe"),
-		filepath.Join("..", "..", "..", "lql", "target", "debug", "lql.exe"),
+	if binary := strings.TrimSpace(os.Getenv("LOZA_LQL_BINARY")); binary != "" {
+		t.Fatalf("LOZA_LQL_BINARY=%q does not exist or is not a file", binary)
 	}
-	for _, candidate := range candidates {
-		if _, err := os.Stat(candidate); err == nil {
-			return candidate
-		}
+	if requireLQLBinary() {
+		t.Fatal("LQL binary unavailable and LOZA_REQUIRE_LQL_BINARY is enabled; set LOZA_LQL_BINARY or build ../lql")
 	}
 	t.Skip("LQL binary unavailable")
 	return ""
@@ -371,8 +408,23 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE events (level VARCHAR, collector VARCHAR, environment VARCHAR);
-		INSERT INTO events VALUES ('error', 'acme', 'prod'), ('info', 'acme', 'prod'), ('error', 'other', 'prod')`); err != nil {
+	defaults := shippedCollectorDefaults(t)
+	schemaCfg := collectorConfig{
+		duckDBTable:       defaults.DuckDB.Table,
+		duckDBStoreRaw:    defaults.DuckDB.StoreRaw,
+		duckDBRawColumn:   defaults.DuckDB.RawColumn,
+		duckDBSchema:      defaults.DuckDB.Schema,
+		duckDBColumnTypes: defaults.DuckDB.ColumnTypes,
+	}
+	if err := ensureSchema(db, schemaCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO events (level, collector, environment, raw) VALUES
+			('error', 'acme', 'prod', '{"level":"error","collector":"acme","environment":"prod"}'),
+			('info', 'acme', 'prod', '{"level":"info","collector":"acme","environment":"prod"}'),
+			('error', 'other', 'prod', '{"level":"error","collector":"other","environment":"prod"}')`,
+	); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := db.Query(plan.SQL, plan.Args...)
@@ -1155,13 +1207,18 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 
 func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompiler {
 	t.Helper()
-	compiler, _ := newFramedTestCompiler(t, []string{reply}, 0)
-	compiler.cmd = &exec.Cmd{}
-	compiler.sem = make(chan struct{}, 1)
-	compiler.timeout = time.Second
-	compiler.protocol = 1
-	compiler.language = "0.1"
-	return compiler
+	worker, _ := newFramedTestWorker(t, []string{reply}, 0)
+	worker.cmd = &exec.Cmd{}
+	worker.timeout = time.Second
+	worker.protocol = 1
+	worker.language = "0.1"
+	pool := make(chan *lqlStdioWorker, 1)
+	pool <- worker
+	return &lqlStdioCompiler{
+		workers: []*lqlStdioWorker{worker},
+		pool:    pool,
+		closeCh: make(chan struct{}),
+	}
 }
 
 func TestLQLStdioCompilerCompileDiagnosticRPCError(t *testing.T) {
