@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
 
+	publichttp "github.com/astraive/loza/collector/server/http"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
@@ -19,7 +21,7 @@ type governanceError struct {
 
 func (e governanceError) Error() string { return e.Message }
 
-func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
+func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, *governanceError) {
 	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(raw)) > s.config().maxEventBytes {
 		return raw, &governanceError{
 			Code:    "event_too_large",
@@ -37,7 +39,7 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 		payload = map[string]any{}
 	}
 
-	next, dirty, gerr := s.prepareEventMap(raw, payload)
+	next, dirty, gerr := s.prepareEventMap(ctx, raw, payload)
 	if gerr != nil {
 		return raw, gerr
 	}
@@ -52,10 +54,10 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 }
 
 // prepareEventMap enforces payload limits, normalizes aliases, applies bound
-// identity, and runs collector-level redaction in place on payload. It returns
-// the latest JSON bytes, a dirty flag indicating whether payload has unmarshaled
-// mutations, and any governance error.
-func (s *collectorState) prepareEventMap(raw []byte, payload map[string]any) ([]byte, bool, *governanceError) {
+// identity, runs collector-level redaction, and stamps authorized collector
+// ownership in place on payload. It returns the latest JSON bytes, a dirty flag
+// indicating whether payload has unmarshaled mutations, and any governance error.
+func (s *collectorState) prepareEventMap(ctx context.Context, raw []byte, payload map[string]any) ([]byte, bool, *governanceError) {
 	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(raw)) > s.config().maxEventBytes {
 		return raw, false, &governanceError{
 			Code:    "event_too_large",
@@ -67,15 +69,23 @@ func (s *collectorState) prepareEventMap(raw []byte, payload map[string]any) ([]
 		return raw, false, err
 	}
 
-	modified := false
-	if normalizeCanonicalAliases(payload) {
-		modified = true
-	}
+	modified := normalizeCanonicalAliases(payload)
 	if s.applyIdentity(payload) {
 		modified = true
 	}
 	if s.applyCollectorRedaction(payload) {
 		modified = true
+	}
+	if ctx != nil {
+		if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+			stamped, gerr := stampAuthorizedOwnership(payload, scope)
+			if gerr != nil {
+				return raw, false, gerr
+			}
+			if stamped {
+				modified = true
+			}
+		}
 	}
 	if !modified {
 		return raw, false, nil

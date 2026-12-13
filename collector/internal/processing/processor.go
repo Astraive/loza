@@ -1245,7 +1245,7 @@ func (p *Processor) redactMapInPlace(data map[string]any, prefix string) bool {
 
 		// Containers are never redacted based on their own key in allowlist
 		// mode; they are traversed so allowlisted descendants survive.
-		if p.shouldRedactField(fieldPath, key) && !(allowlistMode && isContainer) {
+		if p.shouldRedactField(fieldPath, key) && (!allowlistMode || !isContainer) {
 			if existing, ok := value.(string); !ok || existing != "[REDACTED]" {
 				data[key] = "[REDACTED]"
 				modified = true

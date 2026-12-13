@@ -75,6 +75,7 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         lambda: HTTPBatchSink(
             f"{base_url}/v1/events/retry-429",
             service="checkout",
+            batch_size=1,
             retries=3,
             base_delay=0.005,
             max_delay=0.025,
@@ -85,6 +86,7 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         lambda: HTTPBatchSink(
             f"{base_url}/v1/events/retry-207",
             service="checkout",
+            batch_size=1,
             retries=3,
             base_delay=0.005,
             max_delay=0.025,
@@ -95,6 +97,7 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         lambda: HTTPBatchSink(
             dead_url,
             service="checkout",
+            batch_size=1,
             retries=2,
             base_delay=0.015,
             max_delay=0.030,
@@ -106,6 +109,7 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         lambda: HTTPBatchSink(
             f"{base_url}/v1/events/partial-invalid",
             service="checkout",
+            batch_size=1,
             retries=3,
             base_delay=0.005,
             max_delay=0.025,
@@ -116,6 +120,7 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         lambda: HTTPBatchSink(
             f"{base_url}/v1/events/partial-quarantined",
             service="checkout",
+            batch_size=1,
             retries=3,
             base_delay=0.005,
             max_delay=0.025,
@@ -126,7 +131,8 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         lambda: HTTPBatchSink(
             f"{base_url}/v1/events/malformed-202",
             service="checkout",
-            retries=1,
+            batch_size=1,
+            retries=2,
             base_delay=0.005,
             max_delay=0.025,
         ).write(_sample_event("malformed.202"))
@@ -145,6 +151,96 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         sink.close()
 
     results["batch_size_and_timer"] = run_scenario(_batch_scenario)
+
+    default_sink = HTTPBatchSink(f"{base_url}/v1/events/default", service="checkout")
+    results["canonical_defaults"] = {
+        "ok": True,
+        "duration_ms": 0,
+        "batch_size": default_sink.batch_size,
+        "flush_interval_ms": default_sink.flush_interval_ms,
+        "timeout_ms": int(round(default_sink.timeout * 1000)),
+        "base_delay_ms": int(round(default_sink.base_delay * 1000)),
+        "max_delay_ms": int(round(default_sink.max_delay * 1000)),
+        "max_retries": default_sink.retries,
+    }
+
+    results["timeout_enforcement"] = run_scenario(
+        lambda: HTTPBatchSink(
+            f"{base_url}/v1/events/slow",
+            service="checkout",
+            batch_size=1,
+            retries=0,
+            timeout=0.1,
+        ).write(_sample_event("slow.timeout"))
+    )
+
+    results["default_base_backoff"] = run_scenario(
+        lambda: HTTPBatchSink(
+            f"{base_url}/v1/events/retry-backoff",
+            service="checkout",
+            batch_size=1,
+            retries=1,
+        ).write(_sample_event("backoff.default"))
+    )
+
+    def _drop_oldest_scenario() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/drop-oldest",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+            max_queue_size=2,
+            overflow_policy="drop-oldest",
+        )
+        for name in ("d1", "d2", "d3"):
+            sink.write(_sample_event(name))
+        sink.close()
+
+    results["drop_oldest_eviction"] = run_scenario(_drop_oldest_scenario)
+
+    def _bounded_requeue_scenario() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/fail-then-ok",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+            max_queue_size=2,
+            overflow_policy="drop-oldest",
+            retries=0,
+        )
+        for name in ("r1", "r2", "r3"):
+            sink.write(_sample_event(name))
+        try:
+            sink.flush()
+        except Exception:
+            pass
+        if sink.queue_size() > 2:
+            raise RuntimeError(f"requeue exceeded capacity: {sink.queue_size()}")
+        sink.close()
+
+    results["bounded_requeue"] = run_scenario(_bounded_requeue_scenario)
+
+    results["non_empty_source_service"] = run_scenario(
+        lambda: (
+            lambda s: (
+                s.write(
+                    json.dumps(
+                        {
+                            "schema_version": "v1",
+                            "event_version": "v1",
+                            "event_id": "evt-empty-svc",
+                            "timestamp": "2026-01-01T00:00:00Z",
+                            "service": "checkout",
+                            "event": "empty.svc",
+                            "kind": "event",
+                        }
+                    )
+                ),
+                s.close(),
+            )
+        )(HTTPBatchSink(f"{base_url}/v1/events/empty-service", service=""))
+    )
+
     return results
 
 
@@ -212,6 +308,9 @@ def verify_sdk(sdk: str) -> list[str]:
                 env_payload = json.loads(reqs1[0].decoded_body.decode("utf-8"))
                 if env_payload.get("api_version") != "v1" or not env_payload.get("events"):
                     failures.append(f"default_gzip_json invalid envelope: {env_payload}")
+                svc = (env_payload.get("source") or {}).get("service")
+                if not isinstance(svc, str) or not svc.strip():
+                    failures.append(f"default_gzip_json missing non-empty source.service: {env_payload}")
             except Exception as exc:
                 failures.append(f"default_gzip_json envelope decode failed: {exc}")
 
@@ -272,10 +371,13 @@ def verify_sdk(sdk: str) -> list[str]:
         if len(reqs7) != 1:
             failures.append(f"partial_quarantined_success expected 1 attempt, got {len(reqs7)}")
 
-        # 8. Malformed 202 response fails
+        # 8. Malformed 202 response fails permanently on a single attempt (no retry)
         r8 = results.get("malformed_202_failure", {})
         if r8.get("ok"):
             failures.append("malformed_202_failure unexpectedly succeeded")
+        reqs8 = server.recorded("/v1/events/malformed-202")
+        if len(reqs8) != 1:
+            failures.append(f"malformed_202_failure expected 1 attempt (no retry), got {len(reqs8)}")
 
         # 9. Batch size and flush timer
         r9 = results.get("batch_size_and_timer", {})
@@ -288,6 +390,89 @@ def verify_sdk(sdk: str) -> list[str]:
             batch_sizes.append(len(payload.get("events", [])))
         if batch_sizes != [3, 1]:
             failures.append(f"batch_size_and_timer expected batch sizes [3, 1], got {batch_sizes}")
+
+        # 10. Canonical transport defaults
+        r10 = results.get("canonical_defaults", {})
+        expected_defaults = {
+            "batch_size": 100,
+            "flush_interval_ms": 5000,
+            "timeout_ms": 5000,
+            "base_delay_ms": 100,
+            "max_delay_ms": 30000,
+            "max_retries": 3,
+        }
+        if not r10.get("ok"):
+            failures.append(f"canonical_defaults failed: {r10}")
+        else:
+            for key, expected_val in expected_defaults.items():
+                if r10.get(key) != expected_val:
+                    failures.append(f"canonical_defaults.{key} expected {expected_val}, got {r10.get(key)!r}")
+
+        # 11. Timeout enforcement (100ms timeout aborts before 500ms server delay)
+        r11 = results.get("timeout_enforcement", {})
+        if r11.get("ok"):
+            failures.append("timeout_enforcement unexpectedly succeeded")
+        if r11.get("duration_ms", 0) >= 450:
+            failures.append(
+                f"timeout_enforcement took too long ({r11.get('duration_ms')}ms), expected timeout < 450ms"
+            )
+
+        # 12. Default base backoff timing (~100ms, not 1000ms)
+        r12 = results.get("default_base_backoff", {})
+        if not r12.get("ok"):
+            failures.append(f"default_base_backoff failed: {r12}")
+        reqs12 = server.recorded("/v1/events/retry-backoff")
+        if len(reqs12) != 2:
+            failures.append(f"default_base_backoff expected 2 attempts, got {len(reqs12)}")
+        if r12.get("duration_ms", 0) < 50 or r12.get("duration_ms", 0) > 700:
+            failures.append(
+                f"default_base_backoff duration {r12.get('duration_ms')}ms outside expected [50ms, 700ms]"
+            )
+
+        # 13. DropOldest eviction (capacity 2 with d1, d2, d3 delivers [d2, d3])
+        r13 = results.get("drop_oldest_eviction", {})
+        if not r13.get("ok"):
+            failures.append(f"drop_oldest_eviction failed: {r13}")
+        reqs13 = server.recorded("/v1/events/drop-oldest")
+        delivered_drop_oldest: list[str] = []
+        for req in reqs13:
+            payload = json.loads(req.decoded_body.decode("utf-8"))
+            delivered_drop_oldest.extend(e.get("event", "") for e in payload.get("events", []))
+        if delivered_drop_oldest != ["d2", "d3"]:
+            failures.append(f"drop_oldest_eviction expected ['d2', 'd3'], got {delivered_drop_oldest}")
+
+        # 14. Bounded failed-batch requeuing
+        r14 = results.get("bounded_requeue", {})
+        if not r14.get("ok"):
+            failures.append(f"bounded_requeue failed: {r14}")
+        reqs14 = server.recorded("/v1/events/fail-then-ok")
+        if len(reqs14) != 2:
+            failures.append(f"bounded_requeue expected 2 attempts (fail then requeued flush), got {len(reqs14)}")
+        else:
+            payload = json.loads(reqs14[1].decoded_body.decode("utf-8"))
+            requeued_events = [e.get("event", "") for e in payload.get("events", [])]
+            if requeued_events != ["r2", "r3"]:
+                failures.append(f"bounded_requeue expected requeued ['r2', 'r3'], got {requeued_events}")
+
+        # 15. Non-empty source.service enforcement
+        r15 = results.get("non_empty_source_service", {})
+        reqs15 = server.recorded("/v1/events/empty-service")
+        if sdk == "javascript":
+            if r15.get("ok") or len(reqs15) != 0:
+                failures.append(
+                    f"non_empty_source_service expected JS pre-send rejection (ok=False, 0 requests), got {r15} and {len(reqs15)} reqs"
+                )
+        else:
+            if r15.get("ok"):
+                if len(reqs15) != 1:
+                    failures.append(f"non_empty_source_service expected 1 request when accepted, got {len(reqs15)}")
+                else:
+                    payload = json.loads(reqs15[0].decoded_body.decode("utf-8"))
+                    svc = (payload.get("source") or {}).get("service")
+                    if not isinstance(svc, str) or not svc.strip():
+                        failures.append(f"non_empty_source_service emitted empty source.service: {payload}")
+            elif len(reqs15) != 0:
+                failures.append(f"non_empty_source_service failed after sending {len(reqs15)} requests")
     finally:
         server.close()
 
@@ -312,7 +497,7 @@ def main() -> int:
             for item in failures:
                 print(f"  - {item}")
         else:
-            print(f"PASS [{sdk}:transport_conformance] (9/9 scenarios)")
+            print(f"PASS [{sdk}:transport_conformance] (15/15 scenarios)")
     return 0 if overall_ok else 1
 
 
