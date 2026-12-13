@@ -116,12 +116,12 @@ async function main(): Promise<void> {
     await sink.close();
   });
 
-  // 8. Malformed 202 response fails
+  // 8. Malformed 202 response fails without retrying
   results.malformed_202_failure = await runScenario(async () => {
     const sink = new HTTPBatchSink({
       endpoint: `${baseUrl}/v1/events/malformed-202`,
       service: 'checkout',
-      retries: 1,
+      retries: 2,
       baseDelay: 5,
       maxDelay: 25,
     });
@@ -143,6 +143,101 @@ async function main(): Promise<void> {
     await sink.write(sampleEvent('b4'));
     await new Promise((r) => setTimeout(r, 200));
     await sink.close();
+  });
+
+  // 10. Canonical defaults
+  const defaultSink = new HTTPBatchSink({ endpoint: `${baseUrl}/v1/events/default`, service: 'checkout' }) as unknown as {
+    batchSize: number;
+    flushIntervalMs: number;
+    timeout: number;
+    baseDelay: number;
+    maxDelay: number;
+    retries: number;
+  };
+  (results as Record<string, unknown>).canonical_defaults = {
+    ok: true,
+    duration_ms: 0,
+    batch_size: defaultSink.batchSize,
+    flush_interval_ms: defaultSink.flushIntervalMs,
+    timeout_ms: defaultSink.timeout,
+    base_delay_ms: defaultSink.baseDelay,
+    max_delay_ms: defaultSink.maxDelay,
+    max_retries: defaultSink.retries,
+  };
+
+  // 11. Timeout enforcement
+  results.timeout_enforcement = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/slow`,
+      service: 'checkout',
+      batchSize: 1,
+      retries: 0,
+      timeout: 100,
+    });
+    await sink.write(sampleEvent('slow.timeout'));
+  });
+
+  // 12. Default base backoff timing
+  results.default_base_backoff = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/retry-backoff`,
+      service: 'checkout',
+      batchSize: 1,
+      retries: 1,
+    });
+    await sink.write(sampleEvent('backoff.default'));
+  });
+
+  // 13. DropOldest eviction
+  results.drop_oldest_eviction = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/drop-oldest`,
+      service: 'checkout',
+      batchSize: 10,
+      flushIntervalMs: 60000,
+      maxQueueSize: 2,
+      overflowPolicy: 'drop-oldest',
+    });
+    await sink.write(sampleEvent('d1'));
+    await sink.write(sampleEvent('d2'));
+    await sink.write(sampleEvent('d3'));
+    await sink.close();
+  });
+
+  // 14. Bounded failed-batch requeue
+  results.bounded_requeue = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/fail-then-ok`,
+      service: 'checkout',
+      batchSize: 10,
+      flushIntervalMs: 60000,
+      maxQueueSize: 2,
+      overflowPolicy: 'drop-oldest',
+      retries: 0,
+    });
+    await sink.write(sampleEvent('r1'));
+    await sink.write(sampleEvent('r2'));
+    await sink.write(sampleEvent('r3'));
+    try {
+      await sink.flush();
+    } catch {
+      // expected initial failure
+    }
+    if (sink.queueSize() > 2) {
+      throw new Error(`requeue exceeded capacity: ${sink.queueSize()}`);
+    }
+    await sink.close();
+  });
+
+  // 15. Non-empty source.service enforcement
+  results.non_empty_source_service = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/empty-service`,
+      service: '',
+      retries: 0,
+    });
+    await sink.write(sampleEvent('empty.svc'));
+    await sink.flush();
   });
 
   process.stdout.write(JSON.stringify(results));

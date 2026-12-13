@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
 
 	processing "github.com/astraive/loza/collector/internal/processing"
+	publichttp "github.com/astraive/loza/collector/server/http"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
@@ -20,7 +22,7 @@ type governanceError struct {
 
 func (e governanceError) Error() string { return e.Message }
 
-func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
+func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, *governanceError) {
 	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(raw)) > s.config().maxEventBytes {
 		return raw, &governanceError{
 			Code:    "event_too_large",
@@ -42,15 +44,23 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 		return raw, err
 	}
 
-	modified := false
-	if normalizeCanonicalAliases(payload) {
-		modified = true
-	}
+	modified := normalizeCanonicalAliases(payload)
 	if s.applyIdentity(payload) {
 		modified = true
 	}
 	if s.applyCollectorRedaction(payload) {
 		modified = true
+	}
+	if ctx != nil {
+		if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+			stamped, gerr := stampAuthorizedOwnership(payload, scope)
+			if gerr != nil {
+				return raw, gerr
+			}
+			if stamped {
+				modified = true
+			}
+		}
 	}
 	if !modified {
 		return raw, nil
@@ -69,9 +79,10 @@ func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
 }
 
 // prepareParsedEvent runs collector-side payload limit checks, canonical alias
-// normalization, identity binding, and collector redaction directly on a shared
-// ParsedEvent without re-unmarshaling or re-marshaling.
-func (s *collectorState) prepareParsedEvent(ev *processing.ParsedEvent, aliasesNormalized bool) *governanceError {
+// normalization, identity binding, collector redaction, and authorized
+// ownership stamping directly on a shared ParsedEvent without re-unmarshaling
+// or re-marshaling.
+func (s *collectorState) prepareParsedEvent(ctx context.Context, ev *processing.ParsedEvent, aliasesNormalized bool) *governanceError {
 	cfg := s.config()
 	if s.limitsEnabled() && cfg.maxEventBytes > 0 && int64(len(ev.Raw)) > cfg.maxEventBytes {
 		return &governanceError{
@@ -92,6 +103,17 @@ func (s *collectorState) prepareParsedEvent(ev *processing.ParsedEvent, aliasesN
 	}
 	if s.applyCollectorRedaction(ev.Data) {
 		ev.Dirty = true
+	}
+	if ctx != nil {
+		if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+			stamped, gerr := stampAuthorizedOwnership(ev.Data, scope)
+			if gerr != nil {
+				return gerr
+			}
+			if stamped {
+				ev.Dirty = true
+			}
+		}
 	}
 	return nil
 }

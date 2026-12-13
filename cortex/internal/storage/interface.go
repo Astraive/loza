@@ -124,8 +124,10 @@ type BatchTopologyStore interface {
 
 type GraphStore interface {
 	SaveNode(ctx context.Context, node *models.Node) error
+	EnsureNode(ctx context.Context, node *models.Node) error
 	GetNode(ctx context.Context, id string) (*models.Node, error)
 	ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error)
+	NodesExist(ctx context.Context, ids []string) (map[string]bool, error)
 
 	SaveEdge(ctx context.Context, edge *models.Edge) error
 	GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error)

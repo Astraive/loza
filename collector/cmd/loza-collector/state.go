@@ -60,6 +60,68 @@ func (s *collectorState) effectiveDiskHealthy() bool {
 	return s.diskHealthy.Load()
 }
 
+func (s *collectorState) buildProcessorConfig() processing.Config {
+	cfg := s.config()
+	return processing.Config{
+		DeliveryPolicy:          cfg.deliveryPolicy,
+		RetryEnabled:            cfg.retryEnabled,
+		RetryMaxAttempts:        cfg.retryMaxAttempts,
+		RetryInitialBackoff:     cfg.retryInitialBackoff,
+		RetryMaxBackoff:         cfg.retryMaxBackoff,
+		RetryJitter:             cfg.retryJitter,
+		FallbackEnabled:         cfg.fallbackEnabled,
+		FallbackOnPrimaryFail:   cfg.fallbackOnPrimaryFail,
+		FallbackOnSecondaryFail: cfg.fallbackOnSecondaryFail,
+		FallbackOnPolicyFail:    cfg.fallbackOnPolicyFail,
+		DLQEnabled:              cfg.dlqEnabled,
+		DLQPath:                 cfg.dlqPath,
+		DLQOnPrimaryFail:        cfg.dlqOnPrimaryFail,
+		DLQOnSecondaryFail:      cfg.dlqOnSecondaryFail,
+		DLQOnFallbackFail:       cfg.dlqOnFallbackFail,
+		DLQOnPolicyFail:         cfg.dlqOnPolicyFail,
+		DedupeEnabled:           s.dedupeEnabled(),
+		DedupeKey:               cfg.dedupeKey,
+		DedupeWindow:            cfg.dedupeWindow,
+		DedupeBackend:           cfg.dedupeBackend,
+		DedupeRedisAddr:         cfg.dedupeRedisAddr,
+		DedupeRedisPassword:     cfg.dedupeRedisPassword,
+		DedupeRedisDB:           cfg.dedupeRedisDB,
+		DedupeRedisPrefix:       cfg.dedupeRedisPrefix,
+		OnDiskFull: func() {
+			s.diskHealthy.Store(false)
+		},
+		OnDLQWriteFail: func(n int64) {
+			s.metrics.sinkWriteErrors.Add(n)
+		},
+		OnSchemaWarn: func(err error) {
+			logJSON("warn", "schema_validation_warning", map[string]any{"error": err.Error()})
+		},
+		Schema: processing.SchemaConfig{
+			Mode:           schemaModeForProcessor(s),
+			SchemaVersion:  cfg.schemaSchemaVersion,
+			EventVersion:   cfg.schemaEventVersion,
+			QuarantinePath: cfg.schemaQuarantinePath,
+			Registry:       s.convertSchemaRegistry(),
+		},
+		Privacy: processing.PrivacyConfig{
+			Mode:       cfg.privacyMode,
+			Blocklist:  append([]string(nil), cfg.privacyBlocklist...),
+			Allowlist:  append([]string(nil), cfg.privacyAllowlist...),
+			SecretScan: cfg.secretScan,
+		},
+		LogFunc: func(level string, message string, fields map[string]any) {
+			logJSON(level, message, fields)
+		},
+	}
+}
+
+func (s *collectorState) newProcessorLocked() (*processing.Processor, error) {
+	if s.rng == nil {
+		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	return processing.New(s.buildProcessorConfig(), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+}
+
 func (s *collectorState) ensureProcessor() error {
 	s.processorMu.RLock()
 	if s.processorClosed {
@@ -80,50 +142,7 @@ func (s *collectorState) ensureProcessor() error {
 	if s.processor != nil {
 		return nil
 	}
-	if s.rng == nil {
-		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
-	}
-	cfg := s.config()
-	processor, err := processing.New(processing.Config{
-		DeliveryPolicy:          cfg.deliveryPolicy,
-		RetryEnabled:            cfg.retryEnabled,
-		RetryMaxAttempts:        cfg.retryMaxAttempts,
-		RetryInitialBackoff:     cfg.retryInitialBackoff,
-		RetryMaxBackoff:         cfg.retryMaxBackoff,
-		RetryJitter:             cfg.retryJitter,
-		FallbackEnabled:         cfg.fallbackEnabled,
-		FallbackOnPrimaryFail:   cfg.fallbackOnPrimaryFail,
-		FallbackOnSecondaryFail: cfg.fallbackOnSecondaryFail,
-		FallbackOnPolicyFail:    cfg.fallbackOnPolicyFail,
-		DLQEnabled:              cfg.dlqEnabled,
-		DLQPath:                 cfg.dlqPath,
-		DLQOnPrimaryFail:        cfg.dlqOnPrimaryFail,
-		DLQOnSecondaryFail:      cfg.dlqOnSecondaryFail,
-		DLQOnFallbackFail:       cfg.dlqOnFallbackFail,
-		DLQOnPolicyFail:         cfg.dlqOnPolicyFail,
-		DedupeEnabled:           s.dedupeEnabled(),
-		DedupeKey:               cfg.dedupeKey,
-		DedupeWindow:            cfg.dedupeWindow,
-		OnDiskFull: func() {
-			s.diskHealthy.Store(false)
-		},
-		Schema: processing.SchemaConfig{
-			Mode:           schemaModeForProcessor(s),
-			SchemaVersion:  cfg.schemaSchemaVersion,
-			EventVersion:   cfg.schemaEventVersion,
-			QuarantinePath: cfg.schemaQuarantinePath,
-			Registry:       s.convertSchemaRegistry(),
-		},
-		Privacy: processing.PrivacyConfig{
-			Mode:       cfg.privacyMode,
-			Blocklist:  append([]string(nil), cfg.privacyBlocklist...),
-			Allowlist:  append([]string(nil), cfg.privacyAllowlist...),
-			SecretScan: cfg.secretScan,
-		},
-		LogFunc: func(level string, message string, fields map[string]any) {
-			logJSON(level, message, fields)
-		},
-	}, s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+	processor, err := s.newProcessorLocked()
 	if err != nil {
 		return err
 	}
