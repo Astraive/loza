@@ -400,7 +400,8 @@ pub const CONTRACT_JSON: &str = r#"{
       "../fixtures/behavioral/idempotency_duplicate_finish_emit.json"
     ],
     "behavioral_error_handling": [
-      "../fixtures/behavioral/error_handling_finish_error.json"
+      "../fixtures/behavioral/error_handling_finish_error.json",
+      "../fixtures/behavioral/error_handling_canonical_fields.json"
     ],
     "behavioral_config_precedence": [
       "../fixtures/behavioral/config_precedence_override.json"
@@ -445,6 +446,7 @@ pub const CONTRACT_JSON: &str = r#"{
       "context_propagation_trace.json": "Behavioral contract for distributed trace and request correlation propagation",
       "idempotency_duplicate_finish_emit.json": "Behavioral contract for rejecting duplicate finish and emit calls",
       "error_handling_finish_error.json": "Behavioral contract for error outcome and error message capture",
+      "error_handling_canonical_fields.json": "Behavioral contract for canonical error fields, retriable key, 16384 stack limit, and level=error",
       "config_precedence_override.json": "Behavioral contract for explicit config overriding environment variables",
       "flush_shutdown_drain.json": "Behavioral contract for draining queued events on flush and shutdown"
     }

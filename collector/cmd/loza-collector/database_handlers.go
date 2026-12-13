@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -180,9 +179,10 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
+	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
 	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
 	if err != nil {
-		log.Error().Err(err).Str("connection", effectiveName).Msg("failed to synthesize lql schema")
+		log.Error().Err(err).Str("request_id", requestID).Str("connection", effectiveName).Msg("failed to synthesize lql schema")
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
 		return
 	}
@@ -192,15 +192,7 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		Scope: LQLScope{Collector: strings.TrimSpace(scope.Name), Environment: strings.TrimSpace(scope.Environment)},
 	})
 	if err != nil {
-		var compileErr *LQLCompileError
-		if errors.As(err, &compileErr) && !compileErr.Unavailable && len(compileErr.Diagnostics) > 0 {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":       "lql_compile_failed",
-				"diagnostics": compileErr.Diagnostics,
-			})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lql_compile_failed"})
+		writeLQLCompileError(w, requestID, err)
 		return
 	}
 	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
