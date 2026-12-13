@@ -72,6 +72,23 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 Do not disable linters, weaken rules in `.golangci.yml`, or mask failures with
 `|| true`.
 
+## Go SDK (`sdks/go`)
+
+Runs `go build`, `go vet`, and race-enabled `go test` across all six Go SDK modules (matches `.github/workflows/sdks-go.yml`):
+
+```bash
+cd sdks/go
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go build ./...) || exit 1
+done
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go vet ./...) || exit 1
+done
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go test ./... -count=1 -race) || exit 1
+done
+```
+
 ## Rust SDK (`sdks/rs`)
 
 Runs all library, integration, and example test targets automatically (matches `.github/workflows/sdks-rs.yml`):
