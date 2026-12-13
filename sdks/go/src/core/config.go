@@ -1264,9 +1264,9 @@ func installDefaultCollectorSink(cfg *Config, diag *stderrDiagnostics) error {
 		ConnectionTimeout: cfg.ConnectionTimeout,
 	})
 
-	flushInterval := cfg.Async.FlushInterval
+	flushInterval := cfg.FlushInterval
 	if flushInterval <= 0 {
-		flushInterval = cfg.FlushInterval
+		flushInterval = cfg.Async.FlushInterval
 	}
 
 	statsHandler := cfg.StatsHandler

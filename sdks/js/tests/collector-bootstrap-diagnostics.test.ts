@@ -147,6 +147,7 @@ describe('StderrDiagnostics and collector bootstrap', () => {
 
       const sink = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         batchSize: 10,
         flushIntervalMs: 15,
         retries: 0,
@@ -166,6 +167,7 @@ describe('StderrDiagnostics and collector bootstrap', () => {
       let callbackCount = 0;
       const sinkWithHandler = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         batchSize: 10,
         flushIntervalMs: 15,
         retries: 0,
@@ -190,6 +192,7 @@ describe('StderrDiagnostics and collector bootstrap', () => {
       let onErrorCount = 0;
       const sinkWithOnError = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         batchSize: 10,
         flushIntervalMs: 15,
         retries: 0,

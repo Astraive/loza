@@ -1,5 +1,5 @@
 # Generated protobuf files are committed under gen/go/loza/core.
-.PHONY: bootstrap proto-tools proto lint clean check-proto fmt fmt-check
+.PHONY: bootstrap proto-tools proto lint lint-go clean check-proto fmt fmt-check
 
 PROTO_DIR := proto
 GEN_DIR := gen/go
@@ -87,6 +87,9 @@ fmt-check:
 
 lint:
 	cd $(PROTO_DIR) && buf lint
+
+lint-go:
+	bash scripts/lint-go.sh
 
 clean:
 	rm -f $(GEN_DIR)/loza/core/*.pb.go $(GEN_DIR)/loza/core/*_grpc.pb.go

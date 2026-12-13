@@ -16,7 +16,7 @@ func BenchmarkNetHTTPMiddleware(b *testing.B) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /bench", func(w http.ResponseWriter, r *http.Request) {
-		loza.Finish(r.Context(), "success", loza.Int("status_code", 200))
+		_ = loza.Finish(r.Context(), "success", loza.Int("status_code", 200))
 		_, _ = io.WriteString(w, "ok")
 	})
 

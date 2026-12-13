@@ -10,11 +10,8 @@ import (
 )
 
 func TestHookCompatibility(t *testing.T) {
-	// Hook() must return a non-nil value that satisfies zerolog.Hook.
+	// Hook() must return a value that satisfies zerolog.Hook.
 	var hook zerolog.Hook = Hook()
-	if hook == nil {
-		t.Fatal("Hook() returned a nil zerolog.Hook")
-	}
 
 	sink, store := loza.MemorySink()
 	if err := loza.Configure(loza.Test().WithSink(sink)); err != nil {

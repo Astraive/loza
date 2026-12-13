@@ -838,7 +838,7 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		cfg.Gzip = speccontract.DefaultCompression
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: 5 * time.Second}
+		cfg.Client = &http.Client{Timeout: time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond}
 	}
 	diag := cfg.Diagnostics
 	if diag == nil {
@@ -856,6 +856,20 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 }
 
 func (s *httpBatchSink) Name() string { return "httpbatch" }
+
+// BatchSize returns the resolved batch size for the sink.
+func (s *httpBatchSink) BatchSize() int { return s.cfg.BatchSize }
+
+// FlushInterval returns the resolved flush interval for the sink.
+func (s *httpBatchSink) FlushInterval() time.Duration { return s.cfg.FlushInterval }
+
+// Timeout returns the resolved HTTP client timeout for the sink.
+func (s *httpBatchSink) Timeout() time.Duration {
+	if s.cfg.Client != nil {
+		return s.cfg.Client.Timeout
+	}
+	return time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond
+}
 
 // enforceBufferLimitLocked drops the oldest buffered events until the buffer
 // fits MaxBufferSize. The caller must hold s.mu. It returns the number dropped.
