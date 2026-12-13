@@ -892,7 +892,7 @@ func (p *EventProcessor) ensureLinkTargetsForEdges(
 				ID:    link.Target,
 				Type:  models.NodeTypeLog,
 				Label: link.Target,
-				Attributes: map[string]interface{}{
+				Attributes: map[string]any{
 					"placeholder": true,
 					"link_type":   link.Type,
 				},
