@@ -8,8 +8,22 @@ import (
 	"testing"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
 )
+
+func TestNewSatisfiesBatchSink(t *testing.T) {
+	got, err := New(Config{
+		Addrs: []string{"127.0.0.1:9000"},
+	})
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	t.Cleanup(func() { _ = got.Close(context.Background()) })
+	if _, ok := got.(collectorevent.BatchSink); !ok {
+		t.Fatalf("expected ClickHouse sink to satisfy collectorevent.BatchSink")
+	}
+}
 
 func TestNewRejectsInvalidTableIdentifier(t *testing.T) {
 	_, err := New(Config{

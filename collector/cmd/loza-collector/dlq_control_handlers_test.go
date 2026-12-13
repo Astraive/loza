@@ -167,8 +167,8 @@ func TestDLQReplayPartialFailureAndNoDuplicateDLQEntries(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/dlq/replay", nil)
 	rec := httptest.NewRecorder()
 	state.handleDLQReplayAll(rec, req)
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("replay-all status = %d, want 202: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("replay-all status = %d, want 207: %s", rec.Code, rec.Body.String())
 	}
 	var resp map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {

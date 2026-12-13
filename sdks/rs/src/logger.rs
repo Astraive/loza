@@ -241,8 +241,8 @@ impl Logger {
     }
 
     pub fn emit(&self, ctx: &EventContext) -> Result<String, LozaError> {
-        crate::set_current_event(Some(ctx.clone()));
-        let result = if self.config.panic_recovery {
+        let _guard = crate::push_current_event(Some(crate::EventHandle::new(ctx.clone())));
+        if self.config.panic_recovery {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.emit_inner(ctx)));
             match result {
@@ -259,9 +259,7 @@ impl Logger {
             }
         } else {
             self.emit_inner(ctx)
-        };
-        crate::set_current_event(None);
-        result
+        }
     }
 
     fn emit_inner(&self, ctx: &EventContext) -> Result<String, LozaError> {

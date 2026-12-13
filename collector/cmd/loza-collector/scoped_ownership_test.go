@@ -190,8 +190,8 @@ func TestScopedReplayEnforcesOwnership(t *testing.T) {
 		body := `{"events":[{"event_id":"a1","service":"checkout","event":"order.created"},{"event_id":"b1","service":"checkout","collector":"collector-b","environment":"production"},{"event_id":"a2","service":"billing"}],"filter":"service=checkout"}`
 		rec := httptest.NewRecorder()
 		state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", body))
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("expected scoped replay to succeed, got %d: %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusMultiStatus {
+			t.Fatalf("expected scoped replay partial batch to return 207, got %d: %s", rec.Code, rec.Body.String())
 		}
 		var resp map[string]any
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {

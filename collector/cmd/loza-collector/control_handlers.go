@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	"github.com/astraive/loza/collector/internal/ingest"
 	"github.com/astraive/loza/collector/internal/processing"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
@@ -346,12 +347,25 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 	}
 	report, err := s.handleIngestBatchDetailed(r.Context(), matched, scope)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
+		statusCode := http.StatusServiceUnavailable
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"error":    "replay_failed",
+			"message":  err.Error(),
+			"accepted": report.Response.Accepted,
+			"rejected": report.Response.Rejected,
+			"invalid":  report.Response.Invalid,
+			"matched":  len(matched),
+			"replayed": len(matched),
+		})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{
-		"accepted":    report.Accepted,
+	writeJSON(w, ingestStatus(report.Response), map[string]any{
+		"accepted":    report.Response.Accepted,
 		"deduped":     report.Deduped,
+		"rejected":    report.Response.Rejected,
 		"failed":      report.Failed,
 		"invalid":     report.Invalid,
 		"quarantined": report.Quarantined,
@@ -466,7 +480,18 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 	replayCtx := processing.WithSuppressDLQ(r.Context())
 	report, err := s.handleIngestBatchDetailed(replayCtx, [][]byte{[]byte(rec.RawEvent)}, scope)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
+		statusCode := http.StatusServiceUnavailable
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"error":    "replay_failed",
+			"message":  err.Error(),
+			"accepted": report.Response.Accepted,
+			"rejected": report.Response.Rejected,
+			"invalid":  report.Response.Invalid,
+			"replayed": 1,
+		})
 		return
 	}
 
@@ -498,8 +523,9 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 	}
 
 	resp := map[string]any{
-		"accepted":    report.Accepted,
+		"accepted":    report.Response.Accepted,
 		"deduped":     report.Deduped,
+		"rejected":    report.Response.Rejected,
 		"failed":      report.Failed,
 		"invalid":     report.Invalid,
 		"quarantined": report.Quarantined,
@@ -511,7 +537,7 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 	if opts.Keep {
 		resp["keep"] = true
 	}
-	writeJSON(w, http.StatusAccepted, resp)
+	writeJSON(w, ingestStatus(report.Response), resp)
 }
 
 func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Request) {
@@ -556,7 +582,6 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
-
 	rawEvents := make([][]byte, len(records))
 	for i, rec := range records {
 		rawEvents[i] = []byte(rec.RawEvent)
@@ -564,7 +589,18 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 	replayCtx := processing.WithSuppressDLQ(r.Context())
 	report, err := s.handleIngestBatchDetailed(replayCtx, rawEvents, scope)
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
+		statusCode := http.StatusServiceUnavailable
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"error":    "replay_failed",
+			"message":  err.Error(),
+			"accepted": report.Response.Accepted,
+			"rejected": report.Response.Rejected,
+			"invalid":  report.Response.Invalid,
+			"replayed": len(rawEvents),
+		})
 		return
 	}
 
@@ -607,8 +643,9 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 	}
 
 	resp := map[string]any{
-		"accepted":    report.Accepted,
+		"accepted":    report.Response.Accepted,
 		"deduped":     report.Deduped,
+		"rejected":    report.Response.Rejected,
 		"failed":      report.Failed,
 		"invalid":     report.Invalid,
 		"quarantined": report.Quarantined,
@@ -624,7 +661,7 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 	if hasMore {
 		resp["next_cursor"] = encodeDLQCursor(filter.Offset + len(records))
 	}
-	writeJSON(w, http.StatusAccepted, resp)
+	writeJSON(w, ingestStatus(report.Response), resp)
 }
 
 func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request) {

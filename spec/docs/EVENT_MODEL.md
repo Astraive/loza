@@ -14,6 +14,7 @@ Canonical LOZA event fields:
 - `version`
 - `environment`
 - `event`
+- `kind`
 - `level`
 - `outcome`
 - `duration_ms`
@@ -39,9 +40,12 @@ the point where `event_state` becomes `emitted`.
 
 Strict validation requires:
 
+- `schema_version`
+- `event_version`
 - `event_id`
 - `timestamp`
 - `service`
 - `event`
+- `kind`
 
 Collectors may validate canonical field types, but they should remain permissive for additional custom attributes.
