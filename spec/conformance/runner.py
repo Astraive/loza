@@ -166,6 +166,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "async_context",
+            ("bun", "test", "tests/async-context-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "async event context propagation and concurrency isolation",
+        ),
+        Check(
+            "javascript",
             "transport_conformance",
             (
                 sys.executable,
@@ -300,6 +307,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("go", "test", "./nethttp", "-run", "TestNetHTTPMiddlewareW3CTraceExtraction"),
             WORKSPACE_ROOT / "sdks" / "go" / "src" / "middleware",
             "W3C Trace Context net/http middleware extraction",
+        ),
+        Check(
+            "go",
+            "async_context",
+            ("go", "test", "./nethttp", "-run", "TestAsyncContextConformance"),
+            WORKSPACE_ROOT / "sdks" / "go" / "src" / "middleware",
+            "async event context propagation and concurrency isolation",
         ),
         Check(
             "go",
@@ -451,6 +465,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "python",
+            "async_context",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_async_context_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "async event context propagation and concurrency isolation",
+        ),
+        Check(
+            "python",
             "transport_conformance",
             (
                 sys.executable,
@@ -586,6 +607,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--all-features", "--test", "w3c_trace_conformance"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "W3C Trace Context parsing, propagation, middleware, and sampling",
+        ),
+        Check(
+            "rust",
+            "async_context",
+            ("cargo", "test", "-q", "--all-features", "--test", "async_context_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "async event context propagation and concurrency isolation",
         ),
         Check(
             "rust",
