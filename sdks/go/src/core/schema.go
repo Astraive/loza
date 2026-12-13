@@ -19,6 +19,7 @@ type EventView interface {
 	RequestID() string
 	TraceID() string
 	SpanID() string
+	TraceFlags() string
 	ParentID() string
 	IncidentID() string
 	Timestamp() time.Time
@@ -270,6 +271,13 @@ func (v *readOnlyEventView) SpanID() string {
 	return v.ev.SpanID
 }
 
+func (v *readOnlyEventView) TraceFlags() string {
+	if v.ev == nil {
+		return ""
+	}
+	return v.ev.TraceFlags
+}
+
 func (v *readOnlyEventView) ParentID() string {
 	if v.ev == nil {
 		return ""
@@ -469,6 +477,9 @@ func defaultSchemaMap(ev EventView) map[string]any {
 	}
 	if spanID := ev.SpanID(); spanID != "" {
 		out["span_id"] = spanID
+	}
+	if traceFlags := ev.TraceFlags(); traceFlags != "" {
+		out["trace_flags"] = traceFlags
 	}
 	if parentID := ev.ParentID(); parentID != "" {
 		out["parent_id"] = parentID
@@ -673,8 +684,8 @@ func attrsToMap(attrs []Attr, expandDot bool) map[string]any {
 			out[a.Key] = mergeAnyMap(existing, children)
 			continue
 		}
-		if expandDot && strings.Contains(a.Key, ".") {
-			setPath(out, strings.Split(a.Key, "."), value)
+		if expandDot && strings.IndexByte(a.Key, '.') >= 0 {
+			setPath(out, a.Key, value)
 			continue
 		}
 		out[a.Key] = value
@@ -695,20 +706,26 @@ func attrToAny(a Attr) any {
 	return a.Value
 }
 
-func setPath(root map[string]any, parts []string, value any) {
-	if len(parts) == 0 {
+func setPath(root map[string]any, path string, value any) {
+	if path == "" {
 		return
 	}
 	cur := root
-	for _, p := range parts[:len(parts)-1] {
-		next, ok := cur[p].(map[string]any)
+	for {
+		idx := strings.IndexByte(path, '.')
+		if idx < 0 {
+			cur[path] = value
+			return
+		}
+		part := path[:idx]
+		next, ok := cur[part].(map[string]any)
 		if !ok {
 			next = map[string]any{}
-			cur[p] = next
+			cur[part] = next
 		}
 		cur = next
+		path = path[idx+1:]
 	}
-	cur[parts[len(parts)-1]] = value
 }
 
 func lookupPath(root map[string]any, path string) (any, bool) {
