@@ -773,6 +773,22 @@ func (s *collectorState) releaseDeliveryBytes(size int64) {
 	}
 }
 
+const maxSpoolDeliveryBatchSize = 100
+
+type spoolBatchMark struct {
+	advanced  int
+	truncated bool
+}
+
+func (m *spoolBatchMark) record(outcome spoolDeliveryMark) {
+	if outcome.truncated {
+		m.advanced = 0
+		m.truncated = true
+	} else if outcome.advanced {
+		m.advanced++
+	}
+}
+
 func (s *collectorState) checkpointBatchSize() int {
 	if s.spoolCheckpointBatchSize > 0 {
 		return s.spoolCheckpointBatchSize
@@ -797,31 +813,54 @@ func (s *collectorState) deliveryWorker() {
 	pendingCheckpoints := 0
 	dirtyPos := false
 
+	flushFinal := func() {
+		s.spoolMu.Lock()
+		currentPos := s.spoolProcessedPos
+		s.spoolMu.Unlock()
+		if dirtyPos || s.spoolPosPersisted.Load() != currentPos {
+			_ = s.flushSpoolPosition()
+		}
+	}
+
 	for {
 		select {
-		case item, ok := <-s.deliveryQueue:
+		case first, ok := <-s.deliveryQueue:
 			if !ok {
-				s.spoolMu.Lock()
-				currentPos := s.spoolProcessedPos
-				s.spoolMu.Unlock()
-				if dirtyPos || s.spoolPosPersisted.Load() != currentPos {
-					_ = s.flushSpoolPosition()
-				}
+				flushFinal()
 				return
 			}
-			s.releaseDeliverySlot()
-			s.releaseDeliveryBytes(int64(len(item.payload)))
-			var outcome spoolDeliveryMark
-			if item.skip {
-				outcome = s.markSpoolDelivered(item)
-			} else {
-				outcome = s.processSpoolEvent(item)
+			drainLimit := maxSpoolDeliveryBatchSize
+			if remaining := batchSize - pendingCheckpoints; remaining > 0 && remaining < drainLimit {
+				drainLimit = remaining
 			}
-			if outcome.truncated {
+			batch := make([]spoolDelivery, 0, drainLimit)
+			batch = append(batch, first)
+			closed := false
+		drain:
+			for len(batch) < drainLimit {
+				select {
+				case item, ok := <-s.deliveryQueue:
+					if !ok {
+						closed = true
+						break drain
+					}
+					batch = append(batch, item)
+				default:
+					break drain
+				}
+			}
+
+			for _, item := range batch {
+				s.releaseDeliverySlot()
+				s.releaseDeliveryBytes(int64(len(item.payload)))
+			}
+			batchMark := s.processSpoolBatch(batch)
+			if batchMark.truncated {
 				pendingCheckpoints = 0
 				dirtyPos = false
-			} else if outcome.advanced {
-				pendingCheckpoints++
+			}
+			if batchMark.advanced > 0 {
+				pendingCheckpoints += batchMark.advanced
 				dirtyPos = true
 				if pendingCheckpoints >= batchSize {
 					if err := s.flushSpoolPosition(); err == nil {
@@ -829,6 +868,10 @@ func (s *collectorState) deliveryWorker() {
 						dirtyPos = false
 					}
 				}
+			}
+			if closed {
+				flushFinal()
+				return
 			}
 		case <-ticker.C:
 			if dirtyPos {
@@ -842,30 +885,67 @@ func (s *collectorState) deliveryWorker() {
 }
 
 func (s *collectorState) processSpoolEvent(item spoolDelivery) spoolDeliveryMark {
-	raw := item.payload
+	mark := s.processSpoolBatch([]spoolDelivery{item})
+	return spoolDeliveryMark{
+		advanced:  mark.advanced > 0,
+		truncated: mark.truncated,
+	}
+}
+
+func (s *collectorState) processSpoolBatch(batch []spoolDelivery) spoolBatchMark {
+	var mark spoolBatchMark
+	deliverRaws := make([][]byte, 0, len(batch))
+	for _, item := range batch {
+		if !item.skip {
+			deliverRaws = append(deliverRaws, item.payload)
+		}
+	}
+
+	if len(deliverRaws) == 0 {
+		for _, item := range batch {
+			mark.record(s.markSpoolDelivered(item))
+		}
+		return mark
+	}
+
 	ctx := s.deliveryContext()
-	result, err := s.processWithProcessor(ctx, raw)
+	results, err := s.processBatchWithProcessor(ctx, deliverRaws)
 	if err != nil {
-		s.metrics.sinkWriteErrors.Add(1)
 		s.sinkHealthy.Store(false)
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
-		// DLQ fallback for pipeline init failure
-		s.maybeWriteDLQ(raw, err)
-		return spoolDeliveryMark{}
-	}
-	if failures := result.Outcome.FailureCount(); failures > 0 {
-		s.metrics.sinkWriteErrors.Add(int64(failures))
-	}
-
-	if result.Err != nil {
-		s.sinkHealthy.Store(false)
-		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
-		s.maybeWriteDLQ(raw, result.Err)
-		return spoolDeliveryMark{}
+		for _, item := range batch {
+			if item.skip {
+				mark.record(s.markSpoolDelivered(item))
+				continue
+			}
+			s.metrics.sinkWriteErrors.Add(1)
+			// DLQ fallback for pipeline init failure
+			s.maybeWriteDLQ(item.payload, err)
+		}
+		return mark
 	}
 
-	s.sinkHealthy.Store(true)
-	return s.markSpoolDelivered(item)
+	di := 0
+	for _, item := range batch {
+		if item.skip {
+			mark.record(s.markSpoolDelivered(item))
+			continue
+		}
+		result := results[di]
+		di++
+		if failures := result.Outcome.FailureCount(); failures > 0 {
+			s.metrics.sinkWriteErrors.Add(int64(failures))
+		}
+		if result.Err != nil {
+			s.sinkHealthy.Store(false)
+			logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
+			s.maybeWriteDLQ(item.payload, result.Err)
+			continue
+		}
+		s.sinkHealthy.Store(true)
+		mark.record(s.markSpoolDelivered(item))
+	}
+	return mark
 }
 
 func (s *collectorState) maybeWriteDLQ(raw []byte, err error) {

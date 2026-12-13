@@ -208,3 +208,4 @@ func (s *storageWithExternalEvents) Incidents() IncidentStore       { return s.b
 func (s *storageWithExternalEvents) Signatures() SignatureStore     { return s.base.Signatures() }
 func (s *storageWithExternalEvents) Remediations() RemediationStore { return s.base.Remediations() }
 func (s *storageWithExternalEvents) Feedback() FeedbackStore        { return s.base.Feedback() }
+func (s *storageWithExternalEvents) Alerts() AlertStore             { return s.base.Alerts() }

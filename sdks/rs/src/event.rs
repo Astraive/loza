@@ -4,7 +4,6 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 pub const EVENT_CREATED: &str = "created";
@@ -350,6 +349,110 @@ impl ContextSource for ContextCarrier {
     }
 }
 
+/// A thread-safe, cloneable handle to a live [`EventContext`].
+///
+/// Cloning an `EventHandle` shares the same underlying event rather than
+/// detaching a copy, so enrichments made from route handlers, downstream async
+/// helpers, or HTTP request extensions are all recorded on the single event
+/// emitted when the request completes.
+#[derive(Clone, Debug)]
+pub struct EventHandle {
+    inner: Arc<Mutex<EventContext>>,
+}
+
+impl EventHandle {
+    /// Wrap an [`EventContext`] in a shared thread-safe handle.
+    pub fn new(ctx: EventContext) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ctx)),
+        }
+    }
+
+    /// Borrow the underlying [`EventContext`] for reading.
+    ///
+    /// Recovers transparently if the lock was poisoned so telemetry never
+    /// panics or alters application behavior.
+    pub fn with<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&EventContext) -> R,
+    {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    /// Borrow the underlying [`EventContext`] for mutation.
+    ///
+    /// Recovers transparently if the lock was poisoned so telemetry never
+    /// panics or alters application behavior.
+    pub fn with_mut<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut EventContext) -> R,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    /// Append a single [`Attr`] directly onto the live event.
+    pub fn append(&self, attr: Attr) {
+        self.with_mut(|ctx| ctx.append_attr(attr));
+    }
+
+    /// Append multiple [`Attr`]s directly onto the live event.
+    pub fn enrich(&self, attrs: &[Attr]) {
+        self.with_mut(|ctx| {
+            for attr in attrs {
+                ctx.append_attr(attr.clone());
+            }
+        });
+    }
+
+    /// Set a key/value attribute directly onto the live event.
+    pub fn set_attr(&self, key: impl Into<String>, value: impl Into<Value>) {
+        self.with_mut(|ctx| ctx.set_attr(key, value));
+    }
+
+    /// Merge a key/value pair into a canonical group on the live event.
+    pub fn merge_group(&self, group: &str, key: impl Into<String>, value: impl Into<Value>) {
+        self.with_mut(|ctx| ctx.merge_group(group, key, value));
+    }
+
+    /// Return a cloned snapshot of the current [`EventContext`].
+    pub fn snapshot(&self) -> EventContext {
+        self.with(|ctx| ctx.clone())
+    }
+
+    /// Return the event's unique ID.
+    pub fn event_id(&self) -> String {
+        self.with(|ctx| ctx.event_id.clone())
+    }
+
+    /// Return the event's request ID.
+    pub fn request_id(&self) -> String {
+        self.with(|ctx| ctx.request_id.clone())
+    }
+
+    /// Consume the handle and return the inner [`EventContext`], cloning only
+    /// if other clones of the handle are still alive.
+    pub fn into_inner(self) -> EventContext {
+        match Arc::try_unwrap(self.inner) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+            Err(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
+impl From<EventContext> for EventHandle {
+    fn from(ctx: EventContext) -> Self {
+        Self::new(ctx)
+    }
+}
+
+impl ContextSource for EventHandle {
+    fn inherit_params(&self, params: Params) -> Params {
+        self.with(|ctx| params.inherit_from(ctx))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct EventContext {
     pub timestamp: String,
@@ -449,9 +552,17 @@ pub struct EventContext {
 impl EventContext {
     pub fn new(service: impl Into<String>, params: Params) -> Self {
         let started_unix_ms = now_unix_ms();
-        let timestamp = OffsetDateTime::now_utc()
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let now_utc = OffsetDateTime::now_utc();
+        let timestamp = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+            now_utc.year(),
+            u8::from(now_utc.month()),
+            now_utc.day(),
+            now_utc.hour(),
+            now_utc.minute(),
+            now_utc.second(),
+            now_utc.millisecond(),
+        );
         let event_id = crate::internal::core::uuidv7::new_event_id();
         let request_id = params
             .request_id
@@ -698,11 +809,84 @@ impl EventContext {
     pub fn finish_error(&mut self, message: impl Into<String>) -> Result<(), LozaError> {
         self.finish("error")?;
         let mut error = Map::new();
-        error.insert("type".to_string(), Value::String("error".to_string()));
+        let error_type = self
+            .extract_error_attr_str("type")
+            .unwrap_or_else(|| "error".to_string());
+        error.insert("type".to_string(), Value::String(error_type));
         error.insert("message".to_string(), Value::String(message.into()));
+        if let Some(code) = self.extract_error_attr_str("code") {
+            if !code.is_empty() {
+                error.insert("code".to_string(), Value::String(code));
+            }
+        }
+        if let Some(retriable) = self
+            .extract_error_attr_bool("retriable")
+            .or_else(|| self.extract_error_attr_bool("retryable"))
+        {
+            error.insert("retriable".to_string(), Value::Bool(retriable));
+        }
+        if let Some(cause) = self.extract_error_attr_str("cause") {
+            if !cause.is_empty() {
+                error.insert("cause".to_string(), Value::String(cause));
+            }
+        }
+        if let Some(stack) = self.extract_error_attr_str("stack") {
+            if !stack.is_empty() {
+                error.insert(
+                    "stack".to_string(),
+                    Value::String(crate::core::error::truncate_error_stack(&stack)),
+                );
+            }
+        }
         self.error = Some(error);
         self.level = "error".to_string();
         Ok(())
+    }
+
+    pub fn finish_error_info(
+        &mut self,
+        info: crate::core::error::ErrorInfo,
+    ) -> Result<(), LozaError> {
+        self.finish("error")?;
+        self.error = Some(info.to_map());
+        self.level = "error".to_string();
+        Ok(())
+    }
+
+    pub fn finish_std_error(
+        &mut self,
+        err: &(dyn std::error::Error + 'static),
+    ) -> Result<(), LozaError> {
+        self.finish_error_info(crate::core::error::ErrorInfo::from_std_error(err))
+    }
+
+    fn extract_error_attr_str(&self, key: &str) -> Option<String> {
+        let dotted = format!("error.{key}");
+        self.attrs
+            .get(&dotted)
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                self.attrs
+                    .get("error")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_str())
+            })
+            .map(|s| s.to_string())
+    }
+
+    fn extract_error_attr_bool(&self, key: &str) -> Option<bool> {
+        let dotted = format!("error.{key}");
+        self.attrs
+            .get(&dotted)
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                self.attrs
+                    .get("error")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_bool())
+            })
     }
 
     pub fn mark_emitted(&mut self) {
