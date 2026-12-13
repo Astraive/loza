@@ -7,6 +7,8 @@ on:
       - "**/*.md"
       - "docs/**"
       - "skills/**"
+      - "cli/internal/**"
+      - "cli/docs/**"
       - "collector/docs/**"
       - "collector/internal/config/schema.go"
       - "collector/internal/config/collector_docs_validation_test.go"
@@ -14,6 +16,10 @@ on:
       - "collector/cmd/loza-collector/config.go"
       - "collector/internal/metrics/names.go"
       - "collector/deploy/docker/docker-entrypoint.sh"
+      - "cortex/docs/**"
+      - "cortex/internal/models/**"
+      - "cortex/internal/api/websocket.go"
+      - "spec/transport/contracts/**"
       - "sdks/py/pyproject.toml"
       - "release.yaml"
       - "loza.yaml"
@@ -34,6 +40,8 @@ on:
       - "**/*.md"
       - "docs/**"
       - "skills/**"
+      - "cli/internal/**"
+      - "cli/docs/**"
       - "collector/docs/**"
       - "collector/internal/config/schema.go"
       - "collector/internal/config/collector_docs_validation_test.go"
@@ -41,6 +49,10 @@ on:
       - "collector/cmd/loza-collector/config.go"
       - "collector/internal/metrics/names.go"
       - "collector/deploy/docker/docker-entrypoint.sh"
+      - "cortex/docs/**"
+      - "cortex/internal/models/**"
+      - "cortex/internal/api/websocket.go"
+      - "spec/transport/contracts/**"
       - "sdks/py/pyproject.toml"
       - "release.yaml"
       - "loza.yaml"
@@ -89,6 +101,21 @@ jobs:
         run: python -m pip install --quiet pytest
       - name: Test the docs version check
         run: python -m pytest -q scripts/tests/test_check_docs_versions.py
+
+  cli-docs-drift:
+    name: Check CLI docs drift against Go source and LQL
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Check CLI documentation against Go source and LQL
+        run: python scripts/check_cli_docs.py
+      - name: Install test dependencies
+        run: python -m pip install --quiet pytest
+      - name: Test the CLI docs drift check
+        run: python -m pytest -q scripts/tests/test_check_cli_docs.py
 
   collector-docs-validation:
     name: Validate collector docs against runtime schema

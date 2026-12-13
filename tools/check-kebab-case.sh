@@ -50,6 +50,7 @@ is_exempt_path() {
         spec/docs/MVP_CUT.md|\
         spec/docs/PRIVACY_COMPLIANCE.md|\
         spec/docs/RAW_PRESERVATION.md|\
+        spec/docs/REDACTION_CONTRACT.md|\
         spec/docs/RELEASE_COMPATIBILITY.md|\
         spec/docs/SCHEMA_EVOLUTION_POLICY.md|\
         spec/docs/SCHEMA_VERSIONING.md|\
