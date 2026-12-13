@@ -179,6 +179,124 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
         findings = check_file("jobs:\n  build:\n    steps:\n")
         self.assertTrue(any("missing top-level" in f for f in findings), findings)
 
+    def test_unverified_curl_unzip_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.zip -o /tmp/tool.zip\n"
+            "          unzip -o /tmp/tool.zip -d /tmp/tool\n"
+        )
+        findings = check_file(workflow, "unverified.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_unverified_curl_sudo_unzip_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install protoc\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/protoc.zip -o /tmp/protoc.zip\n"
+            "          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc\n"
+        )
+        findings = check_file(workflow, "protoc.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_unverified_wget_tar_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - run: |\n"
+            "          wget -q https://example.com/tool.tar.gz -O /tmp/tool.tar.gz\n"
+            "          tar -xzf /tmp/tool.tar.gz -C /tmp\n"
+        )
+        findings = check_file(workflow, "wget.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_single_line_unverified_curl_pipe_tar_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - run: curl -fsSL https://example.com/tool.tar.gz | tar -xz\n"
+        )
+        findings = check_file(workflow, "pipe.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_checksum_after_extraction_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.zip -o /tmp/tool.zip\n"
+            "          unzip -o /tmp/tool.zip -d /tmp/tool\n"
+            "          echo 'deadbeef  /tmp/tool.zip' | sha256sum -c -\n"
+        )
+        findings = check_file(workflow, "order.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_commented_checksum_does_not_bypass_check(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.zip -o /tmp/tool.zip\n"
+            "          # echo 'deadbeef  /tmp/tool.zip' | sha256sum -c -\n"
+            "          unzip -o /tmp/tool.zip -d /tmp/tool\n"
+        )
+        findings = check_file(workflow, "comment.yml")
+        self.assertTrue(any("SHA-256 verification" in f for f in findings), findings)
+
+    def test_verified_curl_sha256sum_unzip_is_accepted(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install protoc\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/protoc.zip -o /tmp/protoc.zip\n"
+            "          echo 'deadbeef  /tmp/protoc.zip' | sha256sum -c -\n"
+            "          sudo unzip -o /tmp/protoc.zip -d /usr/local bin/protoc\n"
+        )
+        self.assertEqual(check_file(workflow, "verified.yml"), [])
+
+    def test_verified_curl_shasum_tar_is_accepted(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Install tool\n"
+            "        run: |\n"
+            "          curl -fsSL https://example.com/tool.tar.gz -o /tmp/tool.tar.gz\n"
+            "          echo 'deadbeef  /tmp/tool.tar.gz' | shasum -a 256 -c -\n"
+            "          tar -xzf /tmp/tool.tar.gz -C /tmp\n"
+        )
+        self.assertEqual(check_file(workflow, "shasum.yml"), [])
+
     def test_real_workflows_pass(self) -> None:
         directory = Path(__file__).resolve().parent.parent / ".github" / "workflows"
         findings = check_directory(directory)
@@ -429,6 +547,78 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
         self.assertNotEqual(mutated_login, docker_wf)
         findings = check_file(mutated_login, "publish-docker.yml")
         self.assertTrue(any("docker/login-action" in f for f in findings), findings)
+
+    def test_publish_docker_gates_trivy_in_verify_and_isolates_sarif_upload(self) -> None:
+        workflows_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+        docker_wf = (workflows_dir / "publish-docker.yml").read_text(encoding="utf-8")
+        jobs = {job.job_id: job for job in _MODULE._parse_jobs(docker_wf.splitlines())}
+
+        self.assertEqual(list(jobs), ["verify", "publish", "upload-sarif"])
+
+        verify = jobs["verify"]
+        self.assertEqual(verify.write_permissions, [])
+        verify_uses = [step.uses or "" for step in verify.steps]
+        self.assertTrue(
+            any(ref.startswith("aquasecurity/trivy-action@") for ref in verify_uses),
+            verify_uses,
+        )
+        self.assertTrue(
+            any(ref.startswith("actions/upload-artifact@") for ref in verify_uses),
+            verify_uses,
+        )
+
+        publish = jobs["publish"]
+        publish_write_scopes = {scope for _, scope, _ in publish.write_permissions}
+        self.assertNotIn("security-events", publish_write_scopes)
+        publish_uses = [step.uses or "" for step in publish.steps]
+        self.assertFalse(
+            any(ref.startswith("aquasecurity/trivy-action@") for ref in publish_uses),
+            publish_uses,
+        )
+        self.assertFalse(
+            any(
+                ref.startswith("github/codeql-action/upload-sarif@")
+                for ref in publish_uses
+            ),
+            publish_uses,
+        )
+
+        upload_sarif = jobs["upload-sarif"]
+        self.assertTrue(
+            _MODULE._is_dry_run_guarded(upload_sarif.if_expr),
+            upload_sarif.if_expr,
+        )
+        upload_write_scopes = {scope for _, scope, _ in upload_sarif.write_permissions}
+        self.assertEqual(upload_write_scopes, {"security-events"})
+        upload_uses = [step.uses or "" for step in upload_sarif.steps]
+        self.assertTrue(
+            any(ref.startswith("actions/download-artifact@") for ref in upload_uses),
+            upload_uses,
+        )
+        self.assertTrue(
+            any(
+                ref.startswith("github/codeql-action/upload-sarif@")
+                for ref in upload_uses
+            ),
+            upload_uses,
+        )
+
+        # Removing the dry_run gate from upload-sarif must fail Rule 4.
+        mutated_upload = docker_wf.replace(
+            "    if: ${{ always() && inputs.dry_run != true && needs.verify.result != 'skipped' }}\n",
+            "    if: ${{ always() && needs.verify.result != 'skipped' }}\n",
+            1,
+        )
+        self.assertNotEqual(mutated_upload, docker_wf)
+        findings = check_file(mutated_upload, "publish-docker.yml")
+        self.assertTrue(
+            any(
+                "write-privileged job 'upload-sarif'" in f
+                and "inputs.dry_run != true" in f
+                for f in findings
+            ),
+            findings,
+        )
 
 
 if __name__ == "__main__":

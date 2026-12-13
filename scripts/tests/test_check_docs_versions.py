@@ -192,6 +192,40 @@ def test_release_all_aborts_without_tag_when_lint_docs_fails(tmp_path: Path):
     assert tags.stdout.strip() == ""
 
 
+def test_lql_skill_doc_rejects_deprecated_engine_and_stale_version(tmp_path: Path):
+    skill = tmp_path / "skills" / "loza-lql.md"
+    skill.parent.mkdir()
+    skill.write_text(
+        "# LQL user reference\n\n"
+        "The compiler targets DuckDB and ClickHouse. "
+        "The checked-in LQL crate is version `0.4.2`.\n\n"
+        "```bash\n"
+        "loza query --engine duckdb -q 'from events | limit 10'\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    errors = check_docs_versions.check_lql_skill_doc(tmp_path)
+    assert any("--engine" in error for error in errors), errors
+    assert any("--database-connection" in error for error in errors), errors
+    assert any("PostgreSQL" in error for error in errors), errors
+    assert any("0.4.2" in error for error in errors), errors
+
+
+def test_lql_skill_doc_accepts_current_reference(tmp_path: Path):
+    skill = tmp_path / "skills" / "loza-lql.md"
+    skill.parent.mkdir()
+    skill.write_text(
+        "# LQL user reference\n\n"
+        "Targets DuckDB, ClickHouse, and PostgreSQL. "
+        "The checked-in LQL crate is version `0.5.1`.\n\n"
+        "```bash\n"
+        "loza query --database-connection analytics -q 'from events | limit 10'\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    assert check_docs_versions.check_lql_skill_doc(tmp_path) == []
+
+
 def test_cortex_version_flags_stale_readme(tmp_path: Path):
     cortex_dir = tmp_path / "cortex"
     cortex_dir.mkdir()

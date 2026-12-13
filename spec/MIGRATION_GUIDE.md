@@ -15,7 +15,7 @@ This guide helps you migrate to the new structure.
 spec/
 │   ├── schemas/json/          # ← Canonical LOZA JSON schemas
 │   ├── openapi/               # ← Canonical LOZA OpenAPI specs
-│   └── shared/                # Shared definitions
+│   └── docs/                  # ← Canonical LOZA documentation
 │
 ├── generated/
 │   ├── contract/
@@ -66,8 +66,8 @@ with open("schema/event.schema.json") as f:
 from pathlib import Path
 import json
 
-# Option 2: Import from generated contract
-from generated.contract import loza_contract
+# Option 2: Import from generated Python contract (from spec/)
+from generated.python.loza_contract import CONTRACT
 
 # Option 3: Read canonical paths
 with open("spec/schemas/json/event.schema.json") as f:
@@ -126,7 +126,7 @@ from pathlib import Path
 contract_path = Path("generated/contract/loza-contract.json")
 contract = json.loads(contract_path.read_text())
 
-# Use contract.schema_paths or contract.validation_modes
+# Use contract["schemas"] or contract["validation_modes"]
 # Contracts are generated from codegen/model.py
 ```
 
@@ -145,13 +145,12 @@ const MaxEventSize = 65536
 
 ```go
 // NEW: consume generated contract
-import "generated/contract"
+import "github.com/astraive/loza/spec/generated/go/contract"
 
-func init() {
-    contract := contract.LoadLoza()
-    allowedKinds := contract.Kinds
-    maxEventSize := contract.Limits.MaxEventSizeBytes
-}
+var (
+    allowedKinds = contract.AllowedKinds
+    maxEventSize = contract.MaxEventBytes
+)
 ```
 
 ### Phase 2: Use Canonical Schema Paths
@@ -170,11 +169,11 @@ Update configuration to point to canonical locations:
 Use canonical fixture locations:
 
 ```bash
-# OLD: examples/golden/
-pytest tests/conformance.py --fixtures examples/golden/valid/
+# Validate all canonical fixtures under spec/fixtures/
+python scripts/check_conformance.py
 
-# NEW: fixtures/
-pytest tests/conformance.py --fixtures fixtures/valid/
+# Or run the grouped SDK conformance runner
+python conformance/runner.py --sdk all --group all
 ```
 
 ## Proto File Locations
