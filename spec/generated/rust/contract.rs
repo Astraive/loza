@@ -46,6 +46,7 @@ pub const CONTRACT_JSON: &str = r#"{
     "method",
     "organization",
     "outcome",
+    "parent_span_id",
     "partial",
     "partial_reason",
     "path",
@@ -98,6 +99,7 @@ pub const CONTRACT_JSON: &str = r#"{
     "method",
     "organization",
     "outcome",
+    "parent_span_id",
     "partial",
     "partial_reason",
     "path",
@@ -386,6 +388,33 @@ pub const CONTRACT_JSON: &str = r#"{
       "../fixtures/config/default_timeout.json",
       "../fixtures/config/malformed_dsn.json"
     ],
+    "sdk_equivalence": [
+      "../fixtures/sdk-equivalence/canonical_event.json"
+    ],
+    "behavioral_batching": [
+      "../fixtures/behavioral/batching_flush_envelope.json"
+    ],
+    "behavioral_retries": [
+      "../fixtures/behavioral/retries_transient_recovery.json"
+    ],
+    "behavioral_redaction": [
+      "../fixtures/behavioral/redaction_sensitive_keys.json"
+    ],
+    "behavioral_context_propagation": [
+      "../fixtures/behavioral/context_propagation_trace.json"
+    ],
+    "behavioral_idempotency": [
+      "../fixtures/behavioral/idempotency_duplicate_finish_emit.json"
+    ],
+    "behavioral_error_handling": [
+      "../fixtures/behavioral/error_handling_finish_error.json"
+    ],
+    "behavioral_config_precedence": [
+      "../fixtures/behavioral/config_precedence_override.json"
+    ],
+    "behavioral_flush_shutdown": [
+      "../fixtures/behavioral/flush_shutdown_drain.json"
+    ],
     "fixtures_by_coverage": {
       "http_success.json": "Standard HTTP event with all canonical fields",
       "http_error.json": "HTTP error response event",
@@ -420,7 +449,16 @@ pub const CONTRACT_JSON: &str = r#"{
       "home_config_discovery.json": "User config discovery for ~/.loza/config.yaml and working-directory loza.yaml",
       "canonical_env_vars.json": "Canonical LOZA_* environment variable names and rejection of unprefixed vars",
       "default_timeout.json": "Default HTTP timeout of 5000ms across all SDKs",
-      "malformed_dsn.json": "Malformed LOZA_DSN values return configuration errors across all SDKs"
+      "malformed_dsn.json": "Malformed LOZA_DSN values return configuration errors across all SDKs",
+      "canonical_event.json": "Cross-SDK canonical event equivalence payload",
+      "batching_flush_envelope.json": "Behavioral contract for multi-event batching and wrapped envelope delivery",
+      "retries_transient_recovery.json": "Behavioral contract for retrying transient 503 collector failures",
+      "redaction_sensitive_keys.json": "Behavioral contract for default redaction of sensitive attribute keys",
+      "context_propagation_trace.json": "Behavioral contract for distributed trace and request correlation propagation",
+      "idempotency_duplicate_finish_emit.json": "Behavioral contract for rejecting duplicate finish and emit calls",
+      "error_handling_finish_error.json": "Behavioral contract for error outcome and error message capture",
+      "config_precedence_override.json": "Behavioral contract for explicit config overriding environment variables",
+      "flush_shutdown_drain.json": "Behavioral contract for draining queued events on flush and shutdown"
     }
   },
   "paths": {

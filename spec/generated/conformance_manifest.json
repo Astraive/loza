@@ -92,6 +92,15 @@
     "home_config_discovery.json": "User config discovery for ~/.loza/config.yaml and working-directory loza.yaml",
     "canonical_env_vars.json": "Canonical LOZA_* environment variable names and rejection of unprefixed vars",
     "default_timeout.json": "Default HTTP timeout of 5000ms across all SDKs",
-    "malformed_dsn.json": "Malformed LOZA_DSN values return configuration errors across all SDKs"
+    "malformed_dsn.json": "Malformed LOZA_DSN values return configuration errors across all SDKs",
+    "canonical_event.json": "Cross-SDK canonical event equivalence payload",
+    "batching_flush_envelope.json": "Behavioral contract for multi-event batching and wrapped envelope delivery",
+    "retries_transient_recovery.json": "Behavioral contract for retrying transient 503 collector failures",
+    "redaction_sensitive_keys.json": "Behavioral contract for default redaction of sensitive attribute keys",
+    "context_propagation_trace.json": "Behavioral contract for distributed trace and request correlation propagation",
+    "idempotency_duplicate_finish_emit.json": "Behavioral contract for rejecting duplicate finish and emit calls",
+    "error_handling_finish_error.json": "Behavioral contract for error outcome and error message capture",
+    "config_precedence_override.json": "Behavioral contract for explicit config overriding environment variables",
+    "flush_shutdown_drain.json": "Behavioral contract for draining queued events on flush and shutdown"
   }
 }
