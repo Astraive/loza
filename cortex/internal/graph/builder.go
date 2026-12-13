@@ -259,10 +259,6 @@ func (b *Builder) TraverseGraph(ctx context.Context, startNodeID string, opts mo
 	return b.traverseGraphWithRoot(ctx, startNodeID, opts, nil)
 }
 
-func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
-	return b.traverseGraphWithRoot(ctx, startNodeID, opts, nil)
-}
-
 func (b *Builder) traverseGraphWithRoot(ctx context.Context, startNodeID string, opts models.TraversalOptions, preloadedRoot *models.Node) (*models.GraphView, error) {
 	visited := make(map[string]bool)
 	frontier := []string{startNodeID}
