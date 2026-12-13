@@ -1120,6 +1120,11 @@ def main() -> int:
         action="store_true",
         help="Print structured per-check results as JSON.",
     )
+    parser.add_argument(
+        "--fail-on-skip",
+        action="store_true",
+        help="Exit non-zero if any selected check is skipped.",
+    )
     args = parser.parse_args()
 
     if args.matrix:
@@ -1179,8 +1184,9 @@ def main() -> int:
     skipped = [result for result in results if result.skipped]
     executed = [result for result in results if not result.skipped]
     if skipped:
+        severity = "ERROR" if args.fail_on_skip else "WARNING"
         print(
-            f"WARNING: {len(skipped)} check(s) were skipped and did not execute:",
+            f"{severity}: {len(skipped)} check(s) were skipped and did not execute:",
             file=sys.stderr,
         )
         for result in skipped:
@@ -1188,6 +1194,12 @@ def main() -> int:
                 f"  - [{result.sdk}:{result.group}] {result.skip_reason}",
                 file=sys.stderr,
             )
+        if args.fail_on_skip:
+            print(
+                "ERROR: failing conformance run because --fail-on-skip is enabled.",
+                file=sys.stderr,
+            )
+            return 1
 
     # Skipped checks are not passes. A run only succeeds if at least one check
     # actually executed and every executed check passed; a fully skipped run

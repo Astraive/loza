@@ -51,7 +51,7 @@ func (d fakeRowsDriver) Open(string) (driver.Conn, error) { return fakeRowsConn{
 
 type fakeRowsConn struct{ d fakeRowsDriver }
 
-func (c fakeRowsConn) Prepare(string) (driver.Stmt, error) { return fakeRowsStmt{c.d}, nil }
+func (c fakeRowsConn) Prepare(string) (driver.Stmt, error) { return fakeRowsStmt(c), nil }
 func (c fakeRowsConn) Close() error                        { return nil }
 func (c fakeRowsConn) Begin() (driver.Tx, error) {
 	return nil, errors.New("transactions are not supported by the fake driver")
