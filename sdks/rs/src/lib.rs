@@ -28,8 +28,12 @@ use serde_json::{Map, Value};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub use crate::core::client::{
-    extract_http_headers, inject_http_headers, CollectorHttpClient, HTTPClient, HTTPRequest,
-    HTTPResponse, QueryColumn, QueryLqlError, QueryResult, QueryValue,
+    extract_http_headers, extract_http_trace_context, inject_http_headers, CollectorHttpClient,
+    HTTPClient, HTTPRequest, HTTPResponse, QueryColumn, QueryLqlError, QueryResult, QueryValue,
+};
+pub use crate::core::span::{
+    format_traceparent, generate_span_id, generate_trace_id, is_sampled_trace_flags,
+    is_valid_trace_flags, SpanContext,
 };
 pub use config::{
     AsyncConfig, BackpressurePolicy, Config, DeliveryFailureHandler, MemorySinkStore,
