@@ -176,20 +176,20 @@ func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 		query string
 	}{
 		{
-			name:  "LQL",
+			name:  "LQL basic",
 			args:  []string{"-q", "FROM events", "--limit", "10", "--format", "json"},
 			path:  "/lql/query",
 			query: "FROM events",
 		},
 		{
-			name: "raw SQL",
+			name: "LQL summarize",
 			args: []string{
 				"-q",
-				"SELECT service, count(*) FROM events GROUP BY service ORDER BY count(*) DESC",
-				"--raw-sql", "--engine", "duckdb", "--format", "json",
+				"FROM events | summarize count() by service | sort count desc",
+				"--limit", "10", "--format", "json",
 			},
-			path:  "/query",
-			query: "SELECT service, count(*) FROM events GROUP BY service ORDER BY count(*) DESC",
+			path:  "/lql/query",
+			query: "FROM events | summarize count() by service | sort count desc",
 		},
 	}
 	for _, tt := range tests {
@@ -221,5 +221,27 @@ func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 				t.Fatalf("request body %q does not contain query %q", gotBody, tt.query)
 			}
 		})
+	}
+}
+
+func TestQueryCommandRejectsRawSQLWithActionableMessage(t *testing.T) {
+	requested := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = true
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	err := QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
+		"-q", "SELECT * FROM events", "--raw-sql",
+	})
+	if err == nil {
+		t.Fatal("expected --raw-sql to return an error")
+	}
+	if requested {
+		t.Fatal("--raw-sql must fail locally without sending a doomed request to the collector")
+	}
+	if !strings.Contains(err.Error(), "LQL") || !strings.Contains(err.Error(), "FROM events") {
+		t.Fatalf("expected actionable LQL migration message, got: %v", err)
 	}
 }

@@ -3,13 +3,199 @@ package main
 import (
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
+
+	"github.com/astraive/loza/collector/internal/database"
 )
 
 const (
 	lqlMaxSchemaFields  = 512
 	lqlMaxSchemaNameLen = 128
 )
+
+type lqlSchemaFieldSpec struct {
+	name       string
+	fieldType  string
+	structured bool
+}
+
+var defaultIdentityLQLFields = []lqlSchemaFieldSpec{
+	{name: "collector", fieldType: "string"},
+	{name: "duration_ms", fieldType: "float"},
+	{name: "environment", fieldType: "string"},
+	{name: "event", fieldType: "string"},
+	{name: "event_id", fieldType: "string"},
+	{name: "host", fieldType: "string"},
+	{name: "incident_id", fieldType: "string"},
+	{name: "level", fieldType: "string"},
+	{name: "method", fieldType: "string"},
+	{name: "outcome", fieldType: "string"},
+	{name: "path", fieldType: "string"},
+	{name: "region", fieldType: "string"},
+	{name: "request_id", fieldType: "string"},
+	{name: "service", fieldType: "string"},
+	{name: "span_id", fieldType: "string"},
+	{name: "status_code", fieldType: "int"},
+	{name: "timestamp", fieldType: "timestamp"},
+	{name: "trace_id", fieldType: "string"},
+}
+
+var plaintextRawLQLFields = []lqlSchemaFieldSpec{
+	{name: "attrs", fieldType: "object", structured: true},
+	{name: "deployment_id", fieldType: "string"},
+	{name: "error.code", fieldType: "string"},
+	{name: "error.message", fieldType: "string"},
+	{name: "error.type", fieldType: "string"},
+	{name: "event_state", fieldType: "string"},
+	{name: "event_version", fieldType: "string"},
+	{name: "finished_at", fieldType: "timestamp"},
+	{name: "kind", fieldType: "string"},
+	{name: "message", fieldType: "string"},
+	{name: "release", fieldType: "string"},
+	{name: "schema_version", fieldType: "string"},
+	{name: "sdk_name", fieldType: "string"},
+	{name: "sdk_version", fieldType: "string"},
+	{name: "started_at", fieldType: "timestamp"},
+	{name: "user.email", fieldType: "string"},
+	{name: "user.id", fieldType: "string"},
+	{name: "user_agent", fieldType: "string"},
+	{name: "version", fieldType: "string"},
+}
+
+// buildCollectorLQLSchema constructs a versioned v1 LQL schema document
+// matching the collector's active DuckDB table layout (withOwnershipProjections
+// and ensureSchemaContext). Raw-backed fields are excluded whenever encryptRaw
+// is true or store_raw is disabled.
+func buildCollectorLQLSchema(cfg collectorConfig, encryptRaw bool) map[string]any {
+	table := strings.TrimSpace(cfg.duckDBTable)
+	if table == "" {
+		table = "events"
+	}
+
+	seen := make(map[string]struct{})
+	fields := make([]map[string]any, 0, len(cfg.duckDBSchema)+len(defaultIdentityLQLFields))
+
+	if len(cfg.duckDBSchema) == 0 {
+		for _, spec := range defaultIdentityLQLFields {
+			seen[spec.name] = struct{}{}
+			fields = append(fields, map[string]any{
+				"name":        spec.name,
+				"field_type":  spec.fieldType,
+				"nullable":    true,
+				"sensitivity": "public",
+				"structured":  spec.structured,
+				"physical": map[string]any{
+					"column":  spec.name,
+					"source":  "events",
+					"storage": "projection",
+				},
+			})
+		}
+	} else {
+		projectedCfg := withOwnershipProjections(cfg)
+		columns := make([]string, 0, len(projectedCfg.duckDBSchema))
+		for col := range projectedCfg.duckDBSchema {
+			columns = append(columns, col)
+		}
+		sort.Strings(columns)
+
+		for _, col := range columns {
+			path := strings.TrimSpace(projectedCfg.duckDBSchema[col])
+			if path == "" {
+				path = col
+			}
+			if _, exists := seen[path]; exists {
+				continue
+			}
+			seen[path] = struct{}{}
+
+			sqlType := projectedCfg.duckDBColumnTypes[path]
+			if sqlType == "" {
+				sqlType = projectedCfg.duckDBColumnTypes[col]
+			}
+			fields = append(fields, map[string]any{
+				"name":        path,
+				"field_type":  duckDBSQLTypeToLQLFieldType(sqlType),
+				"nullable":    true,
+				"sensitivity": "public",
+				"structured":  false,
+				"physical": map[string]any{
+					"column":  col,
+					"source":  "events",
+					"storage": "projection",
+				},
+			})
+		}
+	}
+
+	if !encryptRaw && cfg.duckDBStoreRaw {
+		rawCol := strings.TrimSpace(cfg.duckDBRawColumn)
+		if rawCol == "" {
+			rawCol = "raw"
+		}
+		for _, spec := range plaintextRawLQLFields {
+			if _, exists := seen[spec.name]; exists {
+				continue
+			}
+			seen[spec.name] = struct{}{}
+			fields = append(fields, map[string]any{
+				"name":        spec.name,
+				"field_type":  spec.fieldType,
+				"nullable":    true,
+				"sensitivity": "public",
+				"structured":  spec.structured,
+				"physical": map[string]any{
+					"column":  rawCol,
+					"source":  "events",
+					"storage": "raw",
+				},
+			})
+		}
+	}
+
+	sort.Slice(fields, func(i, j int) bool {
+		return fields[i]["name"].(string) < fields[j]["name"].(string)
+	})
+
+	return map[string]any{
+		"schema_version": "v1",
+		"sources": map[string]any{
+			"events": map[string]any{
+				"physical":     table,
+				"row_identity": "event_id",
+				"fields":       fields,
+			},
+		},
+	}
+}
+
+func duckDBSQLTypeToLQLFieldType(sqlType string) string {
+	normalized := strings.ToUpper(strings.TrimSpace(sqlType))
+	if idx := strings.IndexByte(normalized, '('); idx >= 0 {
+		normalized = strings.TrimSpace(normalized[:idx])
+	}
+	switch {
+	case normalized == "INT" || normalized == "INTEGER" || normalized == "BIGINT" ||
+		normalized == "SMALLINT" || normalized == "TINYINT" || normalized == "HUGEINT" ||
+		normalized == "UINTEGER" || normalized == "UBIGINT" || normalized == "USMALLINT" || normalized == "UTINYINT":
+		return "int"
+	case normalized == "DOUBLE" || normalized == "FLOAT" || normalized == "REAL":
+		return "float"
+	case normalized == "DECIMAL" || normalized == "NUMERIC":
+		return "decimal"
+	case normalized == "BOOL" || normalized == "BOOLEAN":
+		return "bool"
+	case strings.HasPrefix(normalized, "TIMESTAMP") || normalized == "DATETIME":
+		return "timestamp"
+	case normalized == "INTERVAL":
+		return "duration"
+	case normalized == "JSON":
+		return "object"
+	default:
+		return "string"
+	}
+}
 
 type lqlCanonicalField struct {
 	Name        string
@@ -110,6 +296,38 @@ var canonicalLQLV1Fields = []lqlCanonicalField{
 	{Name: "workspace.id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
 }
 
+// buildLQLSchemaForConnection builds a validated v1 LQL schema document for the
+// active connection. For DuckDB connections, it delegates to
+// buildCollectorLQLSchema with encrypted-raw exclusion so queries never extract
+// plaintext JSON from encrypted raw payloads.
+func (s *collectorState) buildLQLSchemaForConnection(connection database.Connection, connCfg databaseConnectionConfig) (map[string]any, error) {
+	if connection == nil {
+		return nil, nil
+	}
+	backend := strings.ToLower(strings.TrimSpace(connection.Backend()))
+	if backend == "duckdb" {
+		table, rawColumn, _, err := validateConnectionLQLIdentifiers(backend, connCfg)
+		if err != nil {
+			return nil, err
+		}
+		duckCfg := s.config()
+		if table != "" {
+			duckCfg.duckDBTable = table
+		}
+		if rawColumn != "" {
+			duckCfg.duckDBRawColumn = rawColumn
+		}
+		if len(connCfg.schema) > 0 {
+			duckCfg.duckDBSchema = connCfg.schema
+		}
+		if len(connCfg.columnTypes) > 0 {
+			duckCfg.duckDBColumnTypes = connCfg.columnTypes
+		}
+		return buildCollectorLQLSchema(duckCfg, true), nil
+	}
+	return buildConnectionLQLSchema(backend, connCfg)
+}
+
 // defaultTableForBackend returns the default physical table name for a
 // Collector storage backend. PostgreSQL and ClickHouse sink DDLs create
 // loza_events, while DuckDB defaults to events.
@@ -184,26 +402,21 @@ func buildLQLSchemaDocument(backend, table, rawColumn string, projections map[st
 	return doc
 }
 
-// buildConnectionLQLSchema synthesizes a v1 LQL schema document for the given
-// connection configuration. Configured schema columns are mapped with
-// storage="projection"; all remaining canonical fields fall back to
-// storage="raw" on rawColumn. For default PostgreSQL and ClickHouse sink tables
-// (loza_events), timestamp maps to the projected ts column created by the sink DDL.
-func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) (map[string]any, error) {
+func validateConnectionLQLIdentifiers(backend string, connCfg databaseConnectionConfig) (string, string, map[string]string, error) {
 	normalizedBackend := strings.ToLower(strings.TrimSpace(backend))
 	table := strings.TrimSpace(connCfg.table)
 	if table == "" {
 		table = defaultTableForBackend(normalizedBackend)
 	}
 	if !isValidLQLFieldName(table) {
-		return nil, fmt.Errorf("unsafe physical table name %q", table)
+		return "", "", nil, fmt.Errorf("unsafe physical table name %q", table)
 	}
 	rawColumn := strings.TrimSpace(connCfg.rawColumn)
 	if rawColumn == "" {
 		rawColumn = "raw"
 	}
 	if !isValidLQLIdent(rawColumn) || !isSafeLQLSchemaName(rawColumn) {
-		return nil, fmt.Errorf("unsafe raw column name %q", rawColumn)
+		return "", "", nil, fmt.Errorf("unsafe raw column name %q", rawColumn)
 	}
 
 	// Build logicalField -> physicalColumn projection map deterministically.
@@ -217,15 +430,29 @@ func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) 
 	for _, rawPhysCol := range physicalCols {
 		physCol := strings.TrimSpace(rawPhysCol)
 		if !isValidLQLIdent(physCol) || !isSafeLQLSchemaName(physCol) {
-			return nil, fmt.Errorf("unsafe projected column name %q", rawPhysCol)
+			return "", "", nil, fmt.Errorf("unsafe projected column name %q", rawPhysCol)
 		}
 		logicalField := strings.TrimSpace(connCfg.schema[rawPhysCol])
 		if !isValidLQLFieldName(logicalField) {
-			return nil, fmt.Errorf("unsafe schema field name %q", connCfg.schema[rawPhysCol])
+			return "", "", nil, fmt.Errorf("unsafe schema field name %q", connCfg.schema[rawPhysCol])
 		}
 		if _, exists := projections[logicalField]; !exists {
 			projections[logicalField] = physCol
 		}
+	}
+	return table, rawColumn, projections, nil
+}
+
+// buildConnectionLQLSchema synthesizes a v1 LQL schema document for the given
+// connection configuration. Configured schema columns are mapped with
+// storage="projection"; all remaining canonical fields fall back to
+// storage="raw" on rawColumn. For default PostgreSQL and ClickHouse sink tables
+// (loza_events), timestamp maps to the projected ts column created by the sink DDL.
+func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) (map[string]any, error) {
+	normalizedBackend := strings.ToLower(strings.TrimSpace(backend))
+	table, rawColumn, projections, err := validateConnectionLQLIdentifiers(normalizedBackend, connCfg)
+	if err != nil {
+		return nil, err
 	}
 
 	isDefaultRawSinkTable := (normalizedBackend == "postgres" || normalizedBackend == "postgresql" || normalizedBackend == "clickhouse") &&

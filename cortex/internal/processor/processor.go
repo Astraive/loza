@@ -567,9 +567,10 @@ func appendCoreGraphArtifacts(
 	}
 
 	nodeType := models.NodeTypeLog
-	if event.Kind == models.EventKindMetric {
+	switch event.Kind {
+	case models.EventKindMetric:
 		nodeType = models.NodeTypeMetric
-	} else if event.Kind == models.EventKindDeploy {
+	case models.EventKindDeploy:
 		nodeType = models.NodeTypeDeployment
 	}
 

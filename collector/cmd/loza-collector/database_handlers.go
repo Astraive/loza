@@ -222,7 +222,7 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
-	schemaDoc, err := buildConnectionLQLSchema(connection.Backend(), connCfg)
+	schemaDoc, err := s.buildLQLSchemaForConnection(connection, connCfg)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_schema"})
 		return
