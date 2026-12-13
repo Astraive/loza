@@ -38,9 +38,10 @@ func IsDevelopmentLoopbackOrigin(origin string) bool {
 }
 
 // IsAllowedOrigin reports whether origin is explicitly listed in allowedOrigins
-// (ignoring wildcard "*") or is a validated development loopback origin.
-func IsAllowedOrigin(origin string, allowedOrigins []string) bool {
-	if origin == "" {
+// (ignoring wildcard "*") or, when allowLocalhost is true, is a validated
+// development loopback origin.
+func IsAllowedOrigin(origin string, allowedOrigins []string, allowLocalhost bool) bool {
+	if origin == "" || origin == "*" {
 		return false
 	}
 	for _, allowed := range allowedOrigins {
@@ -51,6 +52,9 @@ func IsAllowedOrigin(origin string, allowedOrigins []string) bool {
 		if origin == allowed {
 			return true
 		}
+	}
+	if !allowLocalhost {
+		return false
 	}
 	return IsDevelopmentLoopbackOrigin(origin)
 }
@@ -64,10 +68,11 @@ func isAllowedCORSRequestMethod(method string) bool {
 	}
 }
 
-// CORS returns HTTP middleware enforcing an explicit origin allowlist plus
-// validated development loopback origins. Untrusted cross-origin requests are
-// rejected with 403 Forbidden and wildcard origins are never echoed.
-func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
+// CORS returns HTTP middleware enforcing an explicit origin allowlist and, when
+// allowLocalhost is true, validated development loopback origins. Untrusted
+// cross-origin requests are rejected with 403 Forbidden and wildcard origins
+// are never echoed.
+func CORS(allowedOrigins []string, allowLocalhost bool) func(http.Handler) http.Handler {
 	origins := make([]string, len(allowedOrigins))
 	copy(origins, allowedOrigins)
 
@@ -81,7 +86,7 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 				return
 			}
 
-			if !IsAllowedOrigin(origin, origins) {
+			if !IsAllowedOrigin(origin, origins, allowLocalhost) {
 				http.Error(w, "origin not allowed", http.StatusForbidden)
 				return
 			}
