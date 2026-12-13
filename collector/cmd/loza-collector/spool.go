@@ -80,11 +80,10 @@ func (s *collectorState) initReliability() error {
 	s.deliveryQueue = make(chan spoolDelivery, queueSize)
 	s.deliverySlots = make(chan struct{}, queueSize)
 	s.deliverySpace = make(chan struct{}, 1)
-	queue := s.deliveryQueue
 	s.enqueueMu.Unlock()
 
 	s.deliveryWG.Add(1)
-	go s.deliveryWorker(queue)
+	go s.deliveryWorker()
 
 	if err := s.replaySpool(); err != nil {
 		logJSON("error", "spool_replay_failed", map[string]any{"error": err.Error()})
@@ -467,16 +466,41 @@ func (s *collectorState) releaseDeliveryBytes(size int64) {
 	}
 }
 
-func (s *collectorState) deliveryWorker(queue <-chan spoolDelivery) {
+const maxSpoolDeliveryBatchSize = 100
+
+func (s *collectorState) deliveryWorker() {
 	defer s.deliveryWG.Done()
-	for item := range queue {
-		s.releaseDeliverySlot()
-		s.releaseDeliveryBytes(int64(len(item.payload)))
-		if item.skip {
-			s.markSpoolDelivered(item)
-			continue
+	s.enqueueMu.Lock()
+	queue := s.deliveryQueue
+	s.enqueueMu.Unlock()
+	if queue == nil {
+		return
+	}
+	for {
+		first, ok := <-queue
+		if !ok {
+			return
 		}
-		if !s.processSpoolEvent(item) {
+		batch := make([]spoolDelivery, 0, maxSpoolDeliveryBatchSize)
+		batch = append(batch, first)
+	drain:
+		for len(batch) < maxSpoolDeliveryBatchSize {
+			select {
+			case item, ok := <-queue:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, item)
+			default:
+				break drain
+			}
+		}
+
+		for _, item := range batch {
+			s.releaseDeliverySlot()
+			s.releaseDeliveryBytes(int64(len(item.payload)))
+		}
+		if !s.processSpoolBatch(batch) {
 			return
 		}
 	}
@@ -530,9 +554,92 @@ func (s *collectorState) waitForSpoolRetry(d time.Duration) bool {
 }
 
 func (s *collectorState) processSpoolEvent(item spoolDelivery) bool {
-	raw := item.payload
-	backoff, maxBackoff := s.spoolRetryBackoffBounds()
+	return s.processSpoolBatch([]spoolDelivery{item})
+}
 
+func (s *collectorState) processSpoolBatch(batch []spoolDelivery) bool {
+	deliverRaws := make([][]byte, 0, len(batch))
+	for _, item := range batch {
+		if !item.skip {
+			deliverRaws = append(deliverRaws, item.payload)
+		}
+	}
+
+	if len(deliverRaws) == 0 {
+		for _, item := range batch {
+			s.markSpoolDelivered(item)
+		}
+		return true
+	}
+
+	ctx := s.deliveryCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff, maxBackoff := s.spoolRetryBackoffBounds()
+	results, err := s.processBatchWithProcessor(ctx, deliverRaws)
+	if err != nil {
+		s.sinkHealthy.Store(false)
+		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
+		for i, item := range batch {
+			if item.skip {
+				s.markSpoolDelivered(item)
+				continue
+			}
+			s.metrics.sinkWriteErrors.Add(1)
+			if s.maybeWriteDLQ(item.payload, err) {
+				s.markSpoolDelivered(item)
+				continue
+			}
+			if errors.Is(err, errProcessorClosed) || !s.waitForSpoolRetry(backoff) {
+				return false
+			}
+			if !s.retrySpoolEvent(item, min(backoff*2, maxBackoff), maxBackoff) {
+				return false
+			}
+			if i+1 < len(batch) {
+				return s.processSpoolBatch(batch[i+1:])
+			}
+			return true
+		}
+		return true
+	}
+
+	di := 0
+	for _, item := range batch {
+		if item.skip {
+			s.markSpoolDelivered(item)
+			continue
+		}
+		result := results[di]
+		di++
+		if failures := result.Outcome.FailureCount(); failures > 0 {
+			s.metrics.sinkWriteErrors.Add(int64(failures))
+		}
+		if result.Err == nil {
+			s.sinkHealthy.Store(true)
+			s.markSpoolDelivered(item)
+			continue
+		}
+
+		s.sinkHealthy.Store(false)
+		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
+		if result.DLQWritten || s.maybeWriteDLQ(item.payload, result.Err) {
+			s.markSpoolDelivered(item)
+			continue
+		}
+		if !s.waitForSpoolRetry(backoff) {
+			return false
+		}
+		if !s.retrySpoolEvent(item, min(backoff*2, maxBackoff), maxBackoff) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *collectorState) retrySpoolEvent(item spoolDelivery, backoff, maxBackoff time.Duration) bool {
+	raw := item.payload
 	for {
 		ctx := s.deliveryCtx
 		if ctx == nil {

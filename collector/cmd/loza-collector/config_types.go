@@ -17,6 +17,7 @@ import (
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
 	"github.com/astraive/loza/collector/internal/fanout"
+	"github.com/astraive/loza/collector/internal/ingest"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"golang.org/x/time/rate"
@@ -164,6 +165,7 @@ type collectorConfig struct {
 	storagePrimary          string
 	storageConnection       string
 	storageEncryptionKey    string
+	errorTriageFile         string
 	databaseConnections     []databaseConnectionConfig
 	rateLimitEnabled        bool
 	rateLimitRPS            float64
@@ -363,6 +365,9 @@ type collectorState struct {
 	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
 	schemaFieldsCacheMu sync.Mutex
 	schemaFieldsCache   map[schemaFieldsCacheKey]schemaFieldsCacheEntry
+	errorTriageMu       sync.RWMutex
+	errorTriageLoaded   bool
+	errorTriage         map[string]map[string]ErrorGroupTriageRecord
 	cortexBridge        *cortexBridgeClient
 	queryDB             *sql.DB
 	queryConnection     database.Connection
@@ -447,6 +452,10 @@ func (s *collectorState) IsReady() bool {
 }
 
 func (s *collectorState) Ingest(ctx context.Context, events [][]byte) (int, error) {
-	// Delegate to the existing handler logic via handleIngestBatch
+	res, err := s.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+
+func (s *collectorState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
 	return s.handleIngestBatch(ctx, events)
 }
