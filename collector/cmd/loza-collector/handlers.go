@@ -315,7 +315,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		for k, ev := range pendingSpool {
 			rawBatch[k] = ev.raw
 		}
-		batchErrs := s.appendAndEnqueueSpoolBatch(rawBatch)
+		batchErrs := s.appendAndEnqueueSpoolBatch(r.Context(), rawBatch)
 		for k, ev := range pendingSpool {
 			if err := batchErrs[k]; err != nil {
 				s.metrics.eventsRejected.Add(1)
@@ -610,7 +610,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
 	}
 	if len(pendingSpool) > 0 {
-		batchErrs := s.appendAndEnqueueSpoolBatch(pendingSpool)
+		batchErrs := s.appendAndEnqueueSpoolBatch(ctx, pendingSpool)
 		for k, raw := range pendingSpool {
 			if err := batchErrs[k]; err != nil {
 				if isDiskFullErr(err) {

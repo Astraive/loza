@@ -106,6 +106,7 @@ type databaseConnectionConfig struct {
 type collectorConfig struct {
 	configFile              string
 	configArgs              []string
+	devMode                 bool
 	readHeaderTimeout       time.Duration
 	addr                    string
 	shutdownTimeout         time.Duration
@@ -128,6 +129,7 @@ type collectorConfig struct {
 	duckDBDriver            string
 	duckDBTable             string
 	lqlEnabled              bool
+	lqlOptional             bool
 	lqlBinary               string
 	lqlExpectedProtocol     int
 	lqlExpectedCompiler     string
@@ -349,15 +351,16 @@ type collectorState struct {
 	spoolCheckpointBatchSize int
 	spoolCheckpointInterval  time.Duration
 	enqueueMu                sync.Mutex
-	enqueueClosed            bool
 	enqueueTail              chan struct{}
 	deliveryQueue            chan spoolDelivery
+	deliverySlots            chan struct{}
 	deliverySpace            chan struct{}
+	ingestClosed             bool
 	deliveryWG               sync.WaitGroup
 	metricsInit              sync.Once
 	metricsHTTP              http.Handler
 	dedupeCacheOnce          sync.Once
-	dedupeCache              *processing.DedupeCache
+	dedupeCache              *processing.MemoryDedupeCache
 	dedupeStore              dedupeStore
 	dlqMu                    sync.Mutex
 	tailMu                   sync.Mutex
@@ -374,8 +377,8 @@ type collectorState struct {
 	databaseConnections      map[string]database.Connection
 	databaseMetadata         map[string]database.Metadata
 	lqlCompiler              LQLCompiler
-	enqueueCtx               context.Context
-	enqueueCancel            context.CancelFunc
+	ingestCtx                context.Context
+	ingestCancel             context.CancelFunc
 	deliveryCtx              context.Context
 	deliveryCancel           context.CancelFunc
 	retentionStop            chan struct{}
