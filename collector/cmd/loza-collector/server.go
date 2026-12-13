@@ -116,7 +116,7 @@ func runCollector(cfg collectorConfig) error {
 			})
 		}
 	} else {
-		db, err = sql.Open(cfg.duckDBDriver, cfg.duckDBPath)
+		db, err = openDuckDBWithDecryptUDF(context.Background(), cfg.duckDBDriver, cfg.duckDBPath, cfg.storageEncryptionKey)
 		if err != nil {
 			return fmt.Errorf("failed to open duckdb: %w", err)
 		}

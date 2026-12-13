@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -62,7 +61,7 @@ func openNamedDatabaseConnections(ctx context.Context, cfg collectorConfig) (map
 }
 
 func openNamedDuckDB(ctx context.Context, cfg collectorConfig, item databaseConnectionConfig) (database.Connection, error) {
-	db, err := sql.Open(item.driver, item.path)
+	db, err := openDuckDBWithDecryptUDF(ctx, item.driver, item.path, cfg.storageEncryptionKey)
 	if err != nil {
 		return nil, err
 	}

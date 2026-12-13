@@ -35,7 +35,7 @@ type LQLRequest struct {
 // request body and is passed to the compiler for mandatory ownership filters.
 type LQLScope struct {
 	Collector   string `json:"collector"`
-	Environment string `json:"environment"`
+	Environment string `json:"environment,omitempty"`
 }
 
 // LQLCompileRequest is the only input accepted by the Collector compiler
@@ -45,6 +45,7 @@ type LQLCompileRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
+	Schema     map[string]any        `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -163,9 +164,10 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		Parameters: req.Parameters,
 		Limit:      req.Limit,
 		Target:     connection.Backend(),
+		Schema:     s.lqlSchemaForConnection(connection),
 		Scope: LQLScope{
-			Collector:   scope.Name,
-			Environment: scope.Environment,
+			Collector:   strings.TrimSpace(scope.Name),
+			Environment: strings.TrimSpace(scope.Environment),
 		},
 	})
 	if err != nil {
