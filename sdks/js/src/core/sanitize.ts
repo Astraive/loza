@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
 import type { Event } from './event.ts';
+import { secureHash } from '../redaction/redactor.ts';
 
 /**
  * Sanitize an event for safe schema encoding.
- * Clones the event, applies sensitive→[REDACTED], hashValue→sha256, drop→delete.
+ * Clones the event, applies sensitive→[REDACTED], hashValue→HMAC-SHA256, drop→delete.
  * The original event is never mutated.
  */
 export function sanitizeEvent(event: Event): Event {
@@ -16,13 +16,13 @@ export function sanitizeEvent(event: Event): Event {
     }
   }
 
-  // Apply hash keys → sha256 hash values
+  // Apply hash keys → keyed HMAC-SHA256 hash values
   for (const key of clone.hashKeys) {
     if (key in clone.attrs) {
       const val = clone.attrs[key];
       // Coerce non-strings (numbers, bigints, booleans, objects, etc.) before
       // hashing so sensitive values are never emitted in cleartext.
-      clone.attrs[key] = createHash('sha256').update(String(val)).digest('hex');
+      clone.attrs[key] = secureHash(val);
     }
   }
 

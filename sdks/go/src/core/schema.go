@@ -19,6 +19,7 @@ type EventView interface {
 	RequestID() string
 	TraceID() string
 	SpanID() string
+	TraceFlags() string
 	ParentID() string
 	IncidentID() string
 	Timestamp() time.Time
@@ -270,6 +271,13 @@ func (v *readOnlyEventView) SpanID() string {
 	return v.ev.SpanID
 }
 
+func (v *readOnlyEventView) TraceFlags() string {
+	if v.ev == nil {
+		return ""
+	}
+	return v.ev.TraceFlags
+}
+
 func (v *readOnlyEventView) ParentID() string {
 	if v.ev == nil {
 		return ""
@@ -469,6 +477,9 @@ func defaultSchemaMap(ev EventView) map[string]any {
 	}
 	if spanID := ev.SpanID(); spanID != "" {
 		out["span_id"] = spanID
+	}
+	if traceFlags := ev.TraceFlags(); traceFlags != "" {
+		out["trace_flags"] = traceFlags
 	}
 	if parentID := ev.ParentID(); parentID != "" {
 		out["parent_id"] = parentID

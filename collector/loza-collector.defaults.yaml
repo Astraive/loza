@@ -111,6 +111,7 @@ duckdb:
     status_code: status_code
     outcome: outcome
     service: service
+    user_id: user_id
     trace_id: trace_id
     span_id: span_id
     request_id: request_id
