@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	lozacortex "github.com/astraive/loza/cortex"
 	"github.com/astraive/loza/cortex/internal/collectorsync"
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/graph"
@@ -26,8 +25,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
-
-var version = lozacortex.Version
 
 const (
 	// grpcReadyTimeout bounds how long shutdown waits for startGRPCServer to hand
@@ -93,6 +90,7 @@ func main() {
 	cortexSrv := httpserver.New(cfg, stor, graphStore)
 	defer cortexSrv.Stop()
 	analyzerDone := cortexSrv.StartAnalyzer(processCtx)
+	alertSchedulerDone := cortexSrv.StartAlertScheduler(processCtx)
 
 	syncDone := startCollectorSync(processCtx, cfg.Collector, syncProcessor)
 	if cfg.Collector.SourceOfTruth && cfg.Collector.Mode == "pull" {
@@ -134,6 +132,9 @@ func main() {
 
 	<-analyzerDone
 	log.Info().Msg("Correlation analyzer stopped")
+
+	<-alertSchedulerDone
+	log.Info().Msg("Alert scheduler stopped")
 
 	<-syncDone
 	log.Info().Msg("Collector source-of-truth sync stopped")
