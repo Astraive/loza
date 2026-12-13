@@ -161,12 +161,12 @@ func TestHandleIngestBatchWriteFailureDoesNotMarkDuplicate(t *testing.T) {
 		_ = state.spoolFile.Close()
 
 		event := []byte(`{"event_id":"evt-batch-spool-1","event":"checkout"}`)
-		accepted, err := state.handleIngestBatch(context.Background(), [][]byte{event})
+		resp, err := state.handleIngestBatch(context.Background(), [][]byte{event})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if accepted != 0 {
-			t.Fatalf("accepted = %d, want 0 on spool write failure", accepted)
+		if resp.Accepted != 0 || resp.Rejected != 1 {
+			t.Fatalf("expected 0 accepted and 1 rejected on spool write failure, got %+v", resp)
 		}
 
 		reopened, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
@@ -177,12 +177,12 @@ func TestHandleIngestBatchWriteFailureDoesNotMarkDuplicate(t *testing.T) {
 		state.spoolFile = reopened
 		state.spoolMu.Unlock()
 
-		accepted, err = state.handleIngestBatch(context.Background(), [][]byte{event})
+		resp, err = state.handleIngestBatch(context.Background(), [][]byte{event})
 		if err != nil {
 			t.Fatalf("retry error: %v", err)
 		}
-		if accepted != 1 || state.metrics.eventsDeduped.Load() != 0 {
-			t.Fatalf("expected retry to accept without dedupe, accepted=%d deduped=%d", accepted, state.metrics.eventsDeduped.Load())
+		if resp.Accepted != 1 || resp.Duplicates != 0 || state.metrics.eventsDeduped.Load() != 0 {
+			t.Fatalf("expected retry to accept without dedupe, resp=%+v deduped=%d", resp, state.metrics.eventsDeduped.Load())
 		}
 	})
 
@@ -192,15 +192,15 @@ func TestHandleIngestBatchWriteFailureDoesNotMarkDuplicate(t *testing.T) {
 		defer cleanup()
 
 		event := []byte(`{"event_id":"evt-batch-hybrid-1","event":"checkout"}`)
-		accepted, err := state.handleIngestBatch(context.Background(), [][]byte{event})
-		if err == nil || accepted != 0 {
-			t.Fatalf("expected error and 0 accepted on hybrid queue failure, got accepted=%d err=%v", accepted, err)
+		resp, err := state.handleIngestBatch(context.Background(), [][]byte{event})
+		if err != nil || resp.Accepted != 0 || resp.Rejected != 1 {
+			t.Fatalf("expected 0 accepted and 1 rejected on hybrid queue failure, got resp=%+v err=%v", resp, err)
 		}
 
 		hybridSink.fail = false
-		accepted, err = state.handleIngestBatch(context.Background(), [][]byte{event})
-		if err != nil || accepted != 1 || state.metrics.eventsDeduped.Load() != 0 {
-			t.Fatalf("expected retry to succeed without dedupe, accepted=%d deduped=%d err=%v", accepted, state.metrics.eventsDeduped.Load(), err)
+		resp, err = state.handleIngestBatch(context.Background(), [][]byte{event})
+		if err != nil || resp.Accepted != 1 || resp.Duplicates != 0 || state.metrics.eventsDeduped.Load() != 0 {
+			t.Fatalf("expected retry to succeed without dedupe, resp=%+v deduped=%d err=%v", resp, state.metrics.eventsDeduped.Load(), err)
 		}
 	})
 
@@ -221,16 +221,16 @@ func TestHandleIngestBatchWriteFailureDoesNotMarkDuplicate(t *testing.T) {
 		state.diskHealthy.Store(true)
 
 		event := []byte(`{"event_id":"evt-batch-direct-1","event":"checkout"}`)
-		accepted, err := state.handleIngestBatch(context.Background(), [][]byte{event})
-		if err != nil || accepted != 0 {
-			t.Fatalf("expected 0 accepted on direct sink failure, got accepted=%d err=%v", accepted, err)
+		resp, err := state.handleIngestBatch(context.Background(), [][]byte{event})
+		if err != nil || resp.Accepted != 0 || resp.Rejected != 1 {
+			t.Fatalf("expected 0 accepted and 1 rejected on direct sink failure, got resp=%+v err=%v", resp, err)
 		}
 
 		sink.fail = false
-		accepted, err = state.handleIngestBatch(context.Background(), [][]byte{event})
-		if err != nil || accepted != 1 || state.metrics.eventsDeduped.Load() != 0 || sink.writes != 1 {
-			t.Fatalf("expected retry to persist without dedupe, accepted=%d deduped=%d writes=%d err=%v",
-				accepted, state.metrics.eventsDeduped.Load(), sink.writes, err)
+		resp, err = state.handleIngestBatch(context.Background(), [][]byte{event})
+		if err != nil || resp.Accepted != 1 || resp.Duplicates != 0 || state.metrics.eventsDeduped.Load() != 0 || sink.writes != 1 {
+			t.Fatalf("expected retry to persist without dedupe, resp=%+v deduped=%d writes=%d err=%v",
+				resp, state.metrics.eventsDeduped.Load(), sink.writes, err)
 		}
 	})
 }

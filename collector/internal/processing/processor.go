@@ -379,16 +379,14 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 
 	var dedupeKey string
 	if p.cfg.DedupeEnabled {
-		if rawKey, ok := validation.ExtractStringPath(raw, p.cfg.DedupeKey); ok {
-			dedupeKey = BuildScopedDedupeKey(raw, rawKey)
-			if dedupeKey != "" {
-				duplicate, dedupeErr := p.isDuplicate(ctx, dedupeKey)
-				if dedupeErr != nil {
-					return Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}
-				}
-				if duplicate {
-					return Result{Accepted: true, Deduped: true}
-				}
+		if scopedKey, ok := ExtractScopedDedupeKey(raw, p.cfg.DedupeKey); ok && scopedKey != "" {
+			dedupeKey = scopedKey
+			duplicate, dedupeErr := p.isDuplicate(ctx, dedupeKey)
+			if dedupeErr != nil {
+				return Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}
+			}
+			if duplicate {
+				return Result{Accepted: true, Deduped: true}
 			}
 		}
 	}
@@ -743,6 +741,117 @@ const maxDedupeEntries = DefaultMaxDedupeEntries
 // context so cancellation and earlier deadlines still take precedence.
 const redisDedupeTimeout = 3 * time.Second
 
+type jsonOptionalString string
+
+func (s *jsonOptionalString) UnmarshalJSON(b []byte) error {
+	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+		var v string
+		if err := json.Unmarshal(b, &v); err == nil {
+			*s = jsonOptionalString(v)
+		}
+	}
+	return nil
+}
+
+type jsonOptionalTenant struct {
+	ID jsonOptionalString `json:"id"`
+}
+
+func (t *jsonOptionalTenant) UnmarshalJSON(b []byte) error {
+	if len(b) >= 2 && b[0] == '{' && b[len(b)-1] == '}' {
+		type alias jsonOptionalTenant
+		var a alias
+		if err := json.Unmarshal(b, &a); err == nil {
+			*t = jsonOptionalTenant(a)
+		}
+	}
+	return nil
+}
+
+type dedupeScopeFields struct {
+	TenantID    jsonOptionalString `json:"tenant_id"`
+	Tenant      jsonOptionalTenant `json:"tenant"`
+	Collector   jsonOptionalString `json:"collector"`
+	Environment jsonOptionalString `json:"environment"`
+}
+
+type dedupeEventIDScopeFields struct {
+	EventID     jsonOptionalString `json:"event_id"`
+	TenantID    jsonOptionalString `json:"tenant_id"`
+	Tenant      jsonOptionalTenant `json:"tenant"`
+	Collector   jsonOptionalString `json:"collector"`
+	Environment jsonOptionalString `json:"environment"`
+}
+
+func formatScopedDedupeKey(tenant, collector, env, value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	tenant = strings.TrimSpace(tenant)
+	collector = strings.TrimSpace(collector)
+	env = strings.TrimSpace(env)
+	if tenant == "" && collector == "" && env == "" {
+		return value
+	}
+	return fmt.Sprintf("scope:t=%d:%s,c=%d:%s,e=%d:%s,v=%s", len(tenant), tenant, len(collector), collector, len(env), env, value)
+}
+
+func extractMapStringPath(data map[string]any, path string) (string, bool) {
+	var current any = data
+	for _, part := range strings.Split(path, ".") {
+		obj, ok := current.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		next, ok := obj[part]
+		if !ok {
+			return "", false
+		}
+		current = next
+	}
+	value, ok := current.(string)
+	return value, ok
+}
+
+// ExtractScopedDedupeKey extracts the configured deduplication key and
+// ownership scope attributes (tenant_id / tenant.id, collector, environment)
+// from raw in a single JSON parse pass.
+func ExtractScopedDedupeKey(raw []byte, keyPath string) (string, bool) {
+	if keyPath == "event_id" {
+		var fields dedupeEventIDScopeFields
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return "", false
+		}
+		value := string(fields.EventID)
+		if strings.TrimSpace(value) == "" {
+			return "", false
+		}
+		tenant := string(fields.TenantID)
+		if tenant == "" {
+			tenant = string(fields.Tenant.ID)
+		}
+		return formatScopedDedupeKey(tenant, string(fields.Collector), string(fields.Environment), value), true
+	}
+
+	var data map[string]any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return "", false
+	}
+	value, ok := extractMapStringPath(data, keyPath)
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", false
+	}
+	tenant, _ := data["tenant_id"].(string)
+	if tenant == "" {
+		if t, ok := data["tenant"].(map[string]any); ok {
+			tenant, _ = t["id"].(string)
+		}
+	}
+	collector, _ := data["collector"].(string)
+	env, _ := data["environment"].(string)
+	return formatScopedDedupeKey(tenant, collector, env, value), true
+}
+
 // BuildScopedDedupeKey constructs a collision-free deduplication key scoped by
 // any available ownership attributes (tenant_id, collector, and environment).
 // When none of the ownership attributes are present on the payload, it returns
@@ -751,16 +860,15 @@ func BuildScopedDedupeKey(raw []byte, value string) string {
 	if strings.TrimSpace(value) == "" {
 		return ""
 	}
-	tenant, _ := ExtractTenantID(raw)
-	collector, _ := validation.ExtractStringPath(raw, "collector")
-	env, _ := validation.ExtractStringPath(raw, "environment")
-	tenant = strings.TrimSpace(tenant)
-	collector = strings.TrimSpace(collector)
-	env = strings.TrimSpace(env)
-	if tenant == "" && collector == "" && env == "" {
+	var fields dedupeScopeFields
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return value
 	}
-	return fmt.Sprintf("scope:t=%d:%s,c=%d:%s,e=%d:%s,v=%s", len(tenant), tenant, len(collector), collector, len(env), env, value)
+	tenant := string(fields.TenantID)
+	if tenant == "" {
+		tenant = string(fields.Tenant.ID)
+	}
+	return formatScopedDedupeKey(tenant, string(fields.Collector), string(fields.Environment), value)
 }
 
 func (p *Processor) redisDedupeKey(value string) string {

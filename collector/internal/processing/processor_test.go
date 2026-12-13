@@ -538,3 +538,73 @@ func TestProcessSetsDLQWrittenOnSuccessAndFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractScopedDedupeKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		keyPath string
+		wantKey string
+		wantOK  bool
+	}{
+		{
+			name:    "event_id without scope attributes",
+			raw:     `{"event_id":"evt-1","service":"api"}`,
+			keyPath: "event_id",
+			wantKey: "evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "event_id with tenant_id collector and environment",
+			raw:     `{"event_id":"evt-1","tenant_id":"t1","collector":"c1","environment":"prod"}`,
+			keyPath: "event_id",
+			wantKey: "scope:t=2:t1,c=2:c1,e=4:prod,v=evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "event_id with nested tenant.id",
+			raw:     `{"event_id":"evt-1","tenant":{"id":"nested-t"}}`,
+			keyPath: "event_id",
+			wantKey: "scope:t=8:nested-t,c=0:,e=0:,v=evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "event_id ignores non-string scope attributes",
+			raw:     `{"event_id":"evt-1","tenant":123,"collector":["a"],"environment":true}`,
+			keyPath: "event_id",
+			wantKey: "evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "custom nested keyPath with scope attributes",
+			raw:     `{"meta":{"id":"req-9"},"tenant":{"id":"t2"},"environment":"staging"}`,
+			keyPath: "meta.id",
+			wantKey: "scope:t=2:t2,c=0:,e=7:staging,v=req-9",
+			wantOK:  true,
+		},
+		{
+			name:    "missing key returns false",
+			raw:     `{"service":"api"}`,
+			keyPath: "event_id",
+			wantKey: "",
+			wantOK:  false,
+		},
+		{
+			name:    "invalid json returns false",
+			raw:     `{not-json`,
+			keyPath: "event_id",
+			wantKey: "",
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotKey, gotOK := ExtractScopedDedupeKey([]byte(tc.raw), tc.keyPath)
+			if gotOK != tc.wantOK || gotKey != tc.wantKey {
+				t.Fatalf("ExtractScopedDedupeKey(%s, %q) = (%q, %v), want (%q, %v)",
+					tc.raw, tc.keyPath, gotKey, gotOK, tc.wantKey, tc.wantOK)
+			}
+		})
+	}
+}
