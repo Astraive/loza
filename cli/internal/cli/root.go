@@ -43,7 +43,7 @@ func commandUsesOutputPath(filtered []string) bool {
 			continue
 		}
 		switch tok {
-		case "emit", "export", "schema":
+		case "emit", "export", "query", "schema":
 			return true
 		default:
 			return false

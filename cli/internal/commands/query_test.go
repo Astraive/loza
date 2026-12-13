@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -169,57 +171,157 @@ func TestQueryCommandSendsExactLargeInteger(t *testing.T) {
 
 func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 	const response = `{"columns":["service"],"rows":[["payment-service"]]}`
-	tests := []struct {
-		name  string
-		args  []string
-		path  string
-		query string
-	}{
-		{
-			name:  "LQL",
-			args:  []string{"-q", "FROM events", "--limit", "10", "--format", "json"},
-			path:  "/lql/query",
-			query: "FROM events",
-		},
-		{
-			name: "raw SQL",
-			args: []string{
-				"-q",
-				"SELECT service, count(*) FROM events GROUP BY service ORDER BY count(*) DESC",
-				"--raw-sql", "--engine", "duckdb", "--format", "json",
-			},
-			path:  "/query",
-			query: "SELECT service, count(*) FROM events GROUP BY service ORDER BY count(*) DESC",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var gotBody string
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != tt.path {
-					t.Errorf("request path = %q, want %q", r.URL.Path, tt.path)
-				}
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					t.Errorf("read query request: %v", err)
-				}
-				gotBody = string(body)
-				_, _ = w.Write([]byte(response))
-			}))
-			defer srv.Close()
-
-			out, err := captureStdout(t, func() error {
-				return QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, tt.args)
-			})
+	t.Run("LQL", func(t *testing.T) {
+		var gotBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/lql/query" {
+				t.Errorf("request path = %q, want /lql/query", r.URL.Path)
+			}
+			body, err := io.ReadAll(r.Body)
 			if err != nil {
-				t.Fatalf("query: %v", err)
+				t.Errorf("read query request: %v", err)
 			}
-			if out != response+"\n" {
-				t.Fatalf("query output = %q, want %q", out, response+"\n")
-			}
-			if !strings.Contains(gotBody, tt.query) {
-				t.Fatalf("request body %q does not contain query %q", gotBody, tt.query)
-			}
+			gotBody = string(body)
+			_, _ = w.Write([]byte(response))
+		}))
+		defer srv.Close()
+
+		out, err := captureStdout(t, func() error {
+			return QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
+				"-q", "FROM events", "--limit", "10", "--format", "json",
+			})
 		})
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if out != response+"\n" {
+			t.Fatalf("query output = %q, want %q", out, response+"\n")
+		}
+		if !strings.Contains(gotBody, "FROM events") {
+			t.Fatalf("request body %q does not contain query", gotBody)
+		}
+	})
+
+	t.Run("raw SQL fails fast with LQL migration error", func(t *testing.T) {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusBadRequest)
+		}))
+		defer srv.Close()
+
+		err := QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
+			"-q", "SELECT service, count(*) FROM events GROUP BY service",
+			"--raw-sql", "--engine", "duckdb", "--format", "json",
+		})
+		if err == nil {
+			t.Fatal("expected --raw-sql to fail fast with deprecation error")
+		}
+		if called {
+			t.Fatal("--raw-sql must fail fast without calling collector")
+		}
+		if !strings.Contains(err.Error(), "LQL") || !strings.Contains(err.Error(), "deprecated") {
+			t.Fatalf("expected deprecation error pointing to LQL, got: %v", err)
+		}
+	})
+}
+
+func TestQueryCommandTruncationWarningToStderr(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"},{"event_id":"evt_2"}],"row_count":2,"truncated":true,"has_more":true,"next_cursor":"tok_page_2"}`))
+	}))
+	defer srv.Close()
+
+	var stdout string
+	stderr, err := captureStderr(t, func() error {
+		var runErr error
+		stdout, runErr = captureStdout(t, func() error {
+			return QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
+				"-q", "from events", "--limit", "2", "--format", "ndjson",
+			})
+		})
+		return runErr
+	})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if !strings.Contains(stderr, "truncated") || !strings.Contains(stderr, "tok_page_2") || !strings.Contains(stderr, "--all") {
+		t.Fatalf("expected truncation warning with cursor and --all on stderr, got: %q", stderr)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 ndjson lines on stdout, got %d: %q", len(lines), stdout)
+	}
+}
+
+func TestQueryCommandPaginationAllTimeWindowAndOutputFile(t *testing.T) {
+	var seenCursors []string
+	var seenQuery string
+	var seenParams map[string]struct {
+		Type  string `json:"type"`
+		Value string `json:"value"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query      string `json:"query"`
+			Cursor     string `json:"cursor"`
+			Parameters map[string]struct {
+				Type  string `json:"type"`
+				Value string `json:"value"`
+			} `json:"parameters"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		seenQuery = req.Query
+		seenParams = req.Parameters
+		seenCursors = append(seenCursors, req.Cursor)
+		switch req.Cursor {
+		case "":
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"}],"row_count":1,"truncated":true,"has_more":true,"next_cursor":"c2"}`))
+		case "c2":
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_2"}],"row_count":1,"truncated":false,"has_more":false}`))
+		default:
+			t.Fatalf("unexpected cursor %q", req.Cursor)
+		}
+	}))
+	defer srv.Close()
+
+	outPath := filepath.Join(t.TempDir(), "out.ndjson")
+	stderr, err := captureStderr(t, func() error {
+		return QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
+			"-q", "from events | where level == 'error'",
+			"--since", "2026-01-01T00:00:00Z",
+			"--until", "2026-01-01T01:00:00Z",
+			"--all",
+			"--format", "ndjson",
+			"-o", outPath,
+		})
+	})
+	if err != nil {
+		t.Fatalf("query --all: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("expected no truncation warning with --all, got stderr=%q", stderr)
+	}
+	if !reflect.DeepEqual(seenCursors, []string{"", "c2"}) {
+		t.Fatalf("cursors = %#v, want [\"\", \"c2\"]", seenCursors)
+	}
+	if !strings.Contains(seenQuery, "$loza_since") || !strings.Contains(seenQuery, "$loza_until") {
+		t.Fatalf("expected bound parameters in query, got %q", seenQuery)
+	}
+	if strings.Contains(seenQuery, "2026-01-01") {
+		t.Fatalf("timestamps must be bound parameters, not interpolated into query: %q", seenQuery)
+	}
+	if seenParams["loza_since"].Type != "timestamp" || seenParams["loza_until"].Type != "timestamp" {
+		t.Fatalf("expected timestamp parameter types, got %+v", seenParams)
+	}
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("read output file: %v", err)
+	}
+	want := "{\"event_id\":\"evt_1\"}\n{\"event_id\":\"evt_2\"}\n"
+	if string(raw) != want {
+		t.Fatalf("output file = %q, want %q", string(raw), want)
 	}
 }

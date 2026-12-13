@@ -247,17 +247,42 @@ func encodeLQLParameters(parameters map[string]any) map[string]any {
 	return encoded
 }
 
+// LQLQueryResponse represents the JSON envelope returned by POST /lql/query.
+type LQLQueryResponse struct {
+	Connection string   `json:"connection,omitempty"`
+	Backend    string   `json:"backend,omitempty"`
+	Columns    []string `json:"columns"`
+	Rows       []any    `json:"rows"`
+	RowCount   int      `json:"row_count"`
+	DurationMs int64    `json:"duration_ms,omitempty"`
+	Truncated  bool     `json:"truncated"`
+	HasMore    bool     `json:"has_more"`
+	NextCursor string   `json:"next_cursor,omitempty"`
+}
+
 // QueryLQL sends LQL source to the server-owned LQL query endpoint.
 func QueryLQL(baseURL, source string, parameters map[string]any, limit int) ([]byte, error) {
-	if limit <= 0 {
+	return QueryLQLWithCursor(baseURL, source, parameters, limit, "")
+}
+
+// QueryLQLWithCursor sends LQL source and an optional pagination cursor to the
+// server-owned LQL query endpoint.
+func QueryLQLWithCursor(baseURL, source string, parameters map[string]any, limit int, cursor string) ([]byte, error) {
+	trimmedCursor := strings.TrimSpace(cursor)
+	if limit > 1000 {
 		limit = 1000
-	} else if limit > 1000 {
+	} else if limit <= 0 && trimmedCursor == "" {
 		limit = 1000
 	}
 	payload := map[string]any{
 		"query":      source,
 		"parameters": encodeLQLParameters(parameters),
-		"limit":      limit,
+	}
+	if limit > 0 {
+		payload["limit"] = limit
+	}
+	if trimmedCursor != "" {
+		payload["cursor"] = trimmedCursor
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

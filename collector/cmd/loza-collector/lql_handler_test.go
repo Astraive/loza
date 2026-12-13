@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/database"
 	publichttp "github.com/astraive/loza/collector/server/http"
+	_ "github.com/marcboeker/go-duckdb"
 )
 
 type recordingLQLCompiler struct {
@@ -102,8 +104,8 @@ func TestHandleLQLQueryLimits(t *testing.T) {
 			if connection.queries != 1 {
 				t.Fatalf("database queries = %d, want 1", connection.queries)
 			}
-			if connection.lastLimit != tc.wantLimit {
-				t.Fatalf("database query limit = %d, want %d", connection.lastLimit, tc.wantLimit)
+			if connection.lastLimit != tc.wantLimit+1 {
+				t.Fatalf("database query limit = %d, want %d (limit + 1 lookahead)", connection.lastLimit, tc.wantLimit+1)
 			}
 
 			var payload struct {
@@ -167,8 +169,8 @@ func TestHandleLQLQueryLimitHandling(t *testing.T) {
 			if connection.queries != 1 {
 				t.Fatalf("connection queries = %d, want 1", connection.queries)
 			}
-			if connection.lastLimit != tt.wantLimit {
-				t.Fatalf("connection limit = %d, want %d", connection.lastLimit, tt.wantLimit)
+			if connection.lastLimit != tt.wantLimit+1 {
+				t.Fatalf("connection limit = %d, want %d (limit + 1 lookahead)", connection.lastLimit, tt.wantLimit+1)
 			}
 
 			var payload struct {
@@ -281,7 +283,271 @@ func TestHandleLQLQueryRespectsStricterPlanLimit(t *testing.T) {
 	if connection.queries != 1 {
 		t.Fatalf("connection queries = %d, want 1", connection.queries)
 	}
-	if connection.lastLimit != 3 {
-		t.Fatalf("connection limit = %d, want plan limit 3", connection.lastLimit)
+	if connection.lastLimit != 4 {
+		t.Fatalf("connection limit = %d, want plan limit + 1 (4)", connection.lastLimit)
+	}
+}
+
+type pagedFakeDatabaseConnection struct {
+	info      database.Metadata
+	allRows   [][]any
+	columns   []string
+	lastLimit int
+	offset    int
+}
+
+func (f *pagedFakeDatabaseConnection) Backend() string             { return f.info.Backend }
+func (f *pagedFakeDatabaseConnection) Metadata() database.Metadata { return f.info }
+func (f *pagedFakeDatabaseConnection) Query(ctx context.Context, query string, args ...any) (database.Result, error) {
+	return f.QueryWithLimit(ctx, 0, query, args...)
+}
+func (f *pagedFakeDatabaseConnection) QueryWithLimit(_ context.Context, limit int, _ string, args ...any) (database.Result, error) {
+	f.lastLimit = limit
+	offset := 0
+	if len(args) > 0 {
+		if v, ok := args[0].(int); ok {
+			offset = v
+		}
+	}
+	f.offset = offset
+	if offset >= len(f.allRows) {
+		return database.Result{Columns: f.columns, Rows: nil}, nil
+	}
+	end := len(f.allRows)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	return database.Result{
+		Columns: f.columns,
+		Rows:    append([][]any(nil), f.allRows[offset:end]...),
+	}, nil
+}
+func (f *pagedFakeDatabaseConnection) Ping(context.Context) error  { return nil }
+func (f *pagedFakeDatabaseConnection) Close(context.Context) error { return nil }
+
+type offsetEchoCompiler struct{}
+
+func (offsetEchoCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+	return ParameterizedPlan{
+		SQL:   "SELECT id FROM events OFFSET $1",
+		Args:  []any{req.Offset},
+		Limit: req.Limit,
+	}, nil
+}
+func (offsetEchoCompiler) Close(context.Context) error { return nil }
+
+func TestHandleLQLQueryPaginationAndCursorRejection(t *testing.T) {
+	conn := &pagedFakeDatabaseConnection{
+		info:    database.Metadata{Name: "analytics", Backend: "duckdb"},
+		columns: []string{"event_id"},
+		allRows: [][]any{{"evt_1"}, {"evt_2"}, {"evt_3"}, {"evt_4"}, {"evt_5"}},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled:         false,
+			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
+		},
+		databaseConnections: map[string]database.Connection{"analytics": conn},
+		lqlCompiler:         offsetEchoCompiler{},
+	}
+
+	type lqlResp struct {
+		Rows       []map[string]any `json:"rows"`
+		RowCount   int              `json:"row_count"`
+		Truncated  bool             `json:"truncated"`
+		HasMore    bool             `json:"has_more"`
+		NextCursor string           `json:"next_cursor"`
+	}
+
+	doQuery := func(body, collector, env string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(body))
+		req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), collector, env))
+		rec := httptest.NewRecorder()
+		state.HandleLQLQuery(rec, req)
+		return rec
+	}
+
+	// Page 1: limit 2 -> evt_1, evt_2, truncated=true, has_more=true
+	rec := doQuery(`{"connection":"analytics","query":"from events","limit":2}`, "acme", "prod")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 1 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var p1 lqlResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("decode page 1: %v", err)
+	}
+	if !p1.Truncated || !p1.HasMore || p1.NextCursor == "" || p1.RowCount != 2 {
+		t.Fatalf("unexpected page 1 metadata: %+v", p1)
+	}
+	if p1.Rows[0]["event_id"] != "evt_1" || p1.Rows[1]["event_id"] != "evt_2" {
+		t.Fatalf("unexpected page 1 rows: %+v", p1.Rows)
+	}
+
+	// Cursor from page 1 must be rejected for tampered token, different query, different params, or different scope.
+	rejectCases := []struct {
+		name      string
+		body      string
+		collector string
+		env       string
+	}{
+		{"tampered cursor", fmt.Sprintf(`{"connection":"analytics","query":"from events","cursor":%q}`, p1.NextCursor+"tampered"), "acme", "prod"},
+		{"different query", fmt.Sprintf(`{"connection":"analytics","query":"from events | where level == 'error'","cursor":%q}`, p1.NextCursor), "acme", "prod"},
+		{"different params", fmt.Sprintf(`{"connection":"analytics","query":"from events","parameters":{"a":{"type":"string","value":"1"}},"cursor":%q}`, p1.NextCursor), "acme", "prod"},
+		{"different collector", fmt.Sprintf(`{"connection":"analytics","query":"from events","cursor":%q}`, p1.NextCursor), "other", "prod"},
+		{"different env", fmt.Sprintf(`{"connection":"analytics","query":"from events","cursor":%q}`, p1.NextCursor), "acme", "staging"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badRec := doQuery(tc.body, tc.collector, tc.env)
+			if badRec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400; body=%s", tc.name, badRec.Code, badRec.Body.String())
+			}
+		})
+	}
+
+	// Page 2 (inheriting limit from cursor when limit omitted): evt_3, evt_4
+	rec = doQuery(fmt.Sprintf(`{"connection":"analytics","query":"from events","cursor":%q}`, p1.NextCursor), "acme", "prod")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 2 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var p2 lqlResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &p2); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	if !p2.Truncated || !p2.HasMore || p2.NextCursor == "" || p2.RowCount != 2 {
+		t.Fatalf("unexpected page 2 metadata: %+v", p2)
+	}
+	if p2.Rows[0]["event_id"] != "evt_3" || p2.Rows[1]["event_id"] != "evt_4" {
+		t.Fatalf("unexpected page 2 rows: %+v", p2.Rows)
+	}
+
+	// Page 3 (final page): evt_5, truncated=false, has_more=false, no next_cursor
+	rec = doQuery(fmt.Sprintf(`{"connection":"analytics","query":"from events","cursor":%q}`, p2.NextCursor), "acme", "prod")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 3 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var p3 lqlResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &p3); err != nil {
+		t.Fatalf("decode page 3: %v", err)
+	}
+	if p3.Truncated || p3.HasMore || p3.NextCursor != "" || p3.RowCount != 1 {
+		t.Fatalf("unexpected page 3 metadata: %+v", p3)
+	}
+	if p3.Rows[0]["event_id"] != "evt_5" {
+		t.Fatalf("unexpected page 3 rows: %+v", p3.Rows)
+	}
+}
+
+func TestHandleLQLQueryLiveDuckDBPagination(t *testing.T) {
+	binary := testLQLBinary(t)
+	compiler, err := newLQLStdioCompiler(context.Background(), collectorConfig{
+		lqlBinary:           binary,
+		lqlExpectedProtocol: 1,
+		lqlExpectedLanguage: "0.1",
+		lqlStartupTimeout:   5 * time.Second,
+		lqlCompileTimeout:   5 * time.Second,
+		lqlMaxConcurrent:    1,
+	})
+	if err != nil {
+		t.Fatalf("start lql compiler: %v", err)
+	}
+	defer compiler.Close(context.Background())
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	_, err = db.Exec(`
+		CREATE TABLE events (
+			event_id VARCHAR,
+			event_name VARCHAR,
+			level VARCHAR,
+			service VARCHAR,
+			timestamp VARCHAR,
+			raw VARCHAR
+		);
+		INSERT INTO events VALUES
+			('evt_1', 'req.err', 'error', 'api', '2026-01-01T00:01:00Z', '{"collector":"acme","environment":"prod","level":"error","event_id":"evt_1"}'),
+			('evt_2', 'req.err', 'error', 'api', '2026-01-01T00:02:00Z', '{"collector":"acme","environment":"prod","level":"error","event_id":"evt_2"}'),
+			('evt_3', 'req.err', 'error', 'api', '2026-01-01T00:03:00Z', '{"collector":"acme","environment":"prod","level":"error","event_id":"evt_3"}'),
+			('evt_4', 'req.err', 'error', 'api', '2026-01-01T00:04:00Z', '{"collector":"acme","environment":"prod","level":"error","event_id":"evt_4"}'),
+			('evt_5', 'req.err', 'error', 'api', '2026-01-01T00:05:00Z', '{"collector":"acme","environment":"prod","level":"error","event_id":"evt_5"}'),
+			('evt_other', 'req.err', 'error', 'api', '2026-01-01T00:06:00Z', '{"collector":"other","environment":"prod","level":"error","event_id":"evt_other"}');
+	`)
+	if err != nil {
+		t.Fatalf("seed duckdb: %v", err)
+	}
+
+	conn := &database.SQL{
+		DB: db,
+		Info: database.Metadata{
+			Name:    "analytics",
+			Backend: "duckdb",
+			Table:   "events",
+			Enabled: true,
+		},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled:         false,
+			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: 5 * time.Second}},
+		},
+		databaseConnections: map[string]database.Connection{"analytics": conn},
+		lqlCompiler:         compiler,
+	}
+
+	var collected []string
+	cursor := ""
+	pages := 0
+	for {
+		pages++
+		payload := map[string]any{
+			"connection": "analytics",
+			"query":      `from events | where timestamp >= $loza_since | where level = "error" | sort timestamp asc | project event_id, level`,
+			"parameters": map[string]any{
+				"loza_since": map[string]any{"type": "timestamp", "value": "2026-01-01T00:01:00Z"},
+			},
+			"limit": 2,
+		}
+		if cursor != "" {
+			payload["cursor"] = cursor
+		}
+		rawReq, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(string(rawReq)))
+		req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), "acme", "prod"))
+		rec := httptest.NewRecorder()
+		state.HandleLQLQuery(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("page %d status = %d, body = %s", pages, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Rows       []map[string]any `json:"rows"`
+			Truncated  bool             `json:"truncated"`
+			HasMore    bool             `json:"has_more"`
+			NextCursor string           `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode page %d: %v", pages, err)
+		}
+		for _, row := range resp.Rows {
+			collected = append(collected, fmt.Sprint(row["event_id"]))
+		}
+		if !resp.HasMore {
+			if resp.Truncated || resp.NextCursor != "" {
+				t.Fatalf("final page should have truncated=false and empty next_cursor: %+v", resp)
+			}
+			break
+		}
+		if !resp.Truncated || resp.NextCursor == "" {
+			t.Fatalf("intermediate page %d missing truncated/next_cursor: %+v", pages, resp)
+		}
+		cursor = resp.NextCursor
+	}
+
+	want := []string{"evt_1", "evt_2", "evt_3", "evt_4", "evt_5"}
+	if pages != 3 || strings.Join(collected, ",") != strings.Join(want, ",") {
+		t.Fatalf("live duckdb pagination got %d pages %v, want 3 pages %v", pages, collected, want)
 	}
 }

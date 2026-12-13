@@ -292,19 +292,23 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 	if err := c.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
-	response, err := c.requestLocked(compileCtx, "compile", map[string]any{
+	compileParams := map[string]any{
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
 		"schema":     req.Schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
-			"max_result_rows": req.Limit,
+			"max_result_rows": req.Limit + 1,
 			"max_complexity":  lqlDefaultMaxComplexity,
 			"max_parameters":  lqlDefaultMaxParameters,
 		},
 		"scope": req.Scope,
-	})
+	}
+	if req.Offset > 0 {
+		compileParams["offset"] = req.Offset
+	}
+	response, err := c.requestLocked(compileCtx, "compile", compileParams)
 	if err != nil {
 		stderr := c.stderr
 		_ = c.killLocked()

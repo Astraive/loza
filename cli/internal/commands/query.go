@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/astraive/loza/cli/internal/client"
 	"github.com/astraive/loza/cli/internal/config"
@@ -47,11 +48,17 @@ func parseQueryParameter(raw string) (string, any, error) {
 
 func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
-	engine := fs.String("engine", "duckdb", "query engine (used only with --raw-sql)")
+	_ = fs.String("engine", "duckdb", "deprecated: query engine (raw SQL is no longer supported)")
 	lqlQuery := fs.String("q", "", "LQL query")
-	rawSQL := fs.Bool("raw-sql", false, "send -q as explicit raw SQL to /query")
-	format := fs.String("format", "", "output format: table, json, csv")
-	rowLimit := fs.Int("limit", 0, "limit rows (0 = collector default)")
+	rawSQL := fs.Bool("raw-sql", false, "deprecated: raw SQL is no longer supported; use LQL syntax")
+	format := fs.String("format", "", "output format: table, json, csv, ndjson")
+	rowLimit := fs.Int("limit", 0, "limit rows per page (0 = collector default)")
+	since := fs.String("since", "", "filter events with timestamp >= value (RFC3339 or duration, e.g. 30m, 1h)")
+	until := fs.String("until", "", "filter events with timestamp <= value (RFC3339 or duration)")
+	cursorFlag := fs.String("cursor", "", "pagination cursor token from a previous query")
+	fetchAll := fs.Bool("all", false, "follow next_cursor to fetch all matching pages")
+	outputPath := fs.String("o", "", "optional output file path")
+	fs.StringVar(outputPath, "output", "", "optional output file path")
 	parameters := map[string]any{}
 	fs.Func("param", "typed LQL parameter (key=value; repeatable)", func(raw string) error {
 		key, value, err := parseQueryParameter(raw)
@@ -64,37 +71,132 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *lqlQuery == "" {
+	if *rawSQL {
+		return fmt.Errorf("--raw-sql is deprecated and no longer supported by scoped collectors; rewrite your query in LQL (for example: loza query -q \"from events | where level = 'error'\")")
+	}
+	if strings.TrimSpace(*lqlQuery) == "" {
 		return fmt.Errorf("-q flag is required")
 	}
-
-	var (
-		result []byte
-		err    error
-	)
-	if *rawSQL {
-		result, err = client.Query(cfg.CollectorURL, *engine, *lqlQuery)
-	} else {
-		result, err = client.QueryLQL(cfg.CollectorURL, *lqlQuery, parameters, *rowLimit)
+	if *rowLimit < 0 {
+		return fmt.Errorf("--limit must be non-negative")
 	}
+
+	query, boundParams, err := applyTimeWindowLQL(*lqlQuery, parameters, *since, *until, time.Now().UTC())
 	if err != nil {
 		return err
 	}
 
-	outFmt := *format
+	outFmt := strings.ToLower(strings.TrimSpace(*format))
 	if outFmt == "" {
 		outFmt = output.GetFormat(ctx)
 	}
 
+	var (
+		rawResult []byte
+		columns   []string
+		rows      []any
+		truncated bool
+		nextCur   string
+	)
+
+	if *fetchAll {
+		cursor := strings.TrimSpace(*cursorFlag)
+		var lastPage client.LQLQueryResponse
+		for {
+			pageRaw, err := client.QueryLQLWithCursor(cfg.CollectorURL, query, boundParams, *rowLimit, cursor)
+			if err != nil {
+				return err
+			}
+			var page client.LQLQueryResponse
+			if err := json.Unmarshal(pageRaw, &page); err != nil {
+				return fmt.Errorf("decode lql query response: %w", err)
+			}
+			if len(columns) == 0 && len(page.Columns) > 0 {
+				columns = page.Columns
+			}
+			rows = append(rows, page.Rows...)
+			lastPage = page
+			if !page.HasMore || strings.TrimSpace(page.NextCursor) == "" {
+				break
+			}
+			if page.NextCursor == cursor {
+				return fmt.Errorf("collector returned duplicate pagination cursor")
+			}
+			cursor = page.NextCursor
+		}
+		combined := client.LQLQueryResponse{
+			Connection: lastPage.Connection,
+			Backend:    lastPage.Backend,
+			Columns:    columns,
+			Rows:       rows,
+			RowCount:   len(rows),
+			Truncated:  false,
+			HasMore:    false,
+		}
+		rawResult, err = json.Marshal(combined)
+		if err != nil {
+			return fmt.Errorf("marshal combined query response: %w", err)
+		}
+	} else {
+		rawResult, err = client.QueryLQLWithCursor(cfg.CollectorURL, query, boundParams, *rowLimit, *cursorFlag)
+		if err != nil {
+			return err
+		}
+		var page client.LQLQueryResponse
+		if err := json.Unmarshal(rawResult, &page); err == nil {
+			columns = page.Columns
+			rows = page.Rows
+			truncated = page.Truncated
+			nextCur = page.NextCursor
+		}
+	}
+
+	if truncated {
+		if nextCur != "" {
+			fmt.Fprintf(os.Stderr, "warning: results truncated at %d rows; pass --cursor %s for the next page or --all to fetch all rows\n", len(rows), nextCur)
+		} else {
+			fmt.Fprintf(os.Stderr, "warning: results truncated at %d rows; pass --all to fetch all rows\n", len(rows))
+		}
+	}
+
+	if outFile := strings.TrimSpace(*outputPath); outFile != "" {
+		var content []byte
+		switch outFmt {
+		case "json":
+			content = append(bytesTrimRightNewline(rawResult), '\n')
+		case "ndjson":
+			content, err = formatRowsNDJSON(columns, rows)
+		case "csv":
+			content, err = formatRowsCSV(columns, rows)
+		default:
+			content = formatTableText(columns, rows)
+		}
+		if err != nil {
+			return err
+		}
+		return writeFileBytes(outFile, content)
+	}
+
 	switch outFmt {
 	case "json":
-		fmt.Println(string(result))
+		fmt.Println(string(rawResult))
 		return nil
+	case "ndjson":
+		encoded, err := formatRowsNDJSON(columns, rows)
+		if err != nil {
+			return err
+		}
+		_, err = os.Stdout.Write(encoded)
+		return err
 	case "csv":
-		return printCSV(result)
+		return printCSV(rawResult)
 	default:
-		return printTable(result)
+		return printTable(rawResult)
 	}
+}
+
+func bytesTrimRightNewline(b []byte) []byte {
+	return []byte(strings.TrimRight(string(b), "\r\n"))
 }
 
 func printCSV(result []byte) error {

@@ -880,21 +880,36 @@ func TestDebugPipelineShowsStatus(t *testing.T) {
 }
 
 func TestExportAcceptsOutputFlag(t *testing.T) {
+	var gotQuery string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/query" {
+		if r.URL.Path != "/lql/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[["evt_1"]]}`))
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		gotQuery = req.Query
+		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"}],"row_count":1,"truncated":false,"has_more":false}`))
 	}))
 	defer srv.Close()
 
-	path := filepath.Join(t.TempDir(), "events.json")
+	path := filepath.Join(t.TempDir(), "events.ndjson")
 	cfg := config.Config{CollectorURL: srv.URL}
 	if err := ExportCommand(cfg, []string{"--output", path}); err != nil {
 		t.Fatalf("export: %v", err)
 	}
-	if _, err := os.Stat(path); err != nil {
+	if gotQuery != "from events" {
+		t.Fatalf("query = %q, want %q", gotQuery, "from events")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatalf("expected export output file at %s: %v", path, err)
+	}
+	if strings.TrimSpace(string(data)) != `{"event_id":"evt_1"}` {
+		t.Fatalf("unexpected ndjson content: %q", string(data))
 	}
 }
 

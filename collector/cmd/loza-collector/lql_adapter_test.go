@@ -859,8 +859,8 @@ func TestLQLStdioCompilerTransmitsPolicyLimits(t *testing.T) {
 	if len(policy.AllowedSources) != 1 || policy.AllowedSources[0] != "events" {
 		t.Fatalf("allowed_sources = %#v, want [events]", policy.AllowedSources)
 	}
-	if policy.MaxResultRows != 42 {
-		t.Fatalf("max_result_rows = %d, want 42", policy.MaxResultRows)
+	if policy.MaxResultRows != 43 {
+		t.Fatalf("max_result_rows = %d, want 43 (limit + 1 lookahead)", policy.MaxResultRows)
 	}
 	if policy.MaxComplexity != lqlDefaultMaxComplexity {
 		t.Fatalf("max_complexity = %d, want %d", policy.MaxComplexity, lqlDefaultMaxComplexity)
