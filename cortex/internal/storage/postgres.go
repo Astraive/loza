@@ -581,7 +581,7 @@ func (s *PostgresEventStore) DistinctEventNames(ctx context.Context) ([]string, 
 
 func (s *PostgresEventStore) ListLifecycleSummaries(ctx context.Context, filter *LifecycleFilter) ([]*models.LifecycleSummary, int, error) {
 	where := "WHERE 1=1"
-	var args []interface{}
+	var args []any
 	argIdx := 1
 
 	if filter != nil {
@@ -788,7 +788,7 @@ func (s *PostgresGraphStore) GetNode(ctx context.Context, id string) (*models.No
 
 func (s *PostgresGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
 	query := "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes"
-	var args []interface{}
+	var args []any
 	if nodeType != "" {
 		query += " WHERE type = $1"
 		args = append(args, nodeType)
@@ -851,7 +851,7 @@ func (s *PostgresGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node
 
 		var b strings.Builder
 		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*6)
+		args := make([]any, 0, len(chunk)*6)
 		for i, node := range chunk {
 			if i > 0 {
 				b.WriteString(", ")
@@ -877,7 +877,7 @@ func (s *PostgresGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node
 
 		var b strings.Builder
 		b.WriteString("INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*7)
+		args := make([]any, 0, len(chunk)*7)
 		for i, edge := range chunk {
 			if i > 0 {
 				b.WriteString(", ")
@@ -902,7 +902,7 @@ func (s *PostgresGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node
 }
 
 func (s *PostgresGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
-	args := []interface{}{nodeID}
+	args := []any{nodeID}
 	query := "SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE (from_node_id = $1 OR to_node_id = $1)"
 	if edgeType != "" {
 		query += " AND type = $2"

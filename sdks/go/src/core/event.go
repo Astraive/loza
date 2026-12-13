@@ -346,7 +346,7 @@ func (e *Event) Append(attrs ...Attr) error {
 // If the field doesn't exist, it creates a new array with the value.
 // If the field exists but is not an array, it returns an error.
 // Requirements: 2.4
-func (e *Event) Add(key string, value interface{}) error {
+func (e *Event) Add(key string, value any) error {
 	if key == "" {
 		return nil
 	}
@@ -368,7 +368,7 @@ func (e *Event) Add(key string, value interface{}) error {
 		if e.Attrs[i].Key == key {
 			// Check if it's an array
 			switch arr := e.Attrs[i].Value.(type) {
-			case []interface{}:
+			case []any:
 				e.Attrs[i].Value = append(arr, value)
 				return nil
 			case []string:
@@ -376,8 +376,8 @@ func (e *Event) Add(key string, value interface{}) error {
 					e.Attrs[i].Value = append(arr, strVal)
 					return nil
 				}
-				// Convert to []interface{} for mixed types
-				newArr := make([]interface{}, len(arr)+1)
+				// Convert to []any for mixed types
+				newArr := make([]any, len(arr)+1)
 				for j, v := range arr {
 					newArr[j] = v
 				}
@@ -389,8 +389,8 @@ func (e *Event) Add(key string, value interface{}) error {
 					e.Attrs[i].Value = append(arr, intVal)
 					return nil
 				}
-				// Convert to []interface{} for mixed types
-				newArr := make([]interface{}, len(arr)+1)
+				// Convert to []any for mixed types
+				newArr := make([]any, len(arr)+1)
 				for j, v := range arr {
 					newArr[j] = v
 				}
@@ -402,8 +402,8 @@ func (e *Event) Add(key string, value interface{}) error {
 					e.Attrs[i].Value = append(arr, intVal)
 					return nil
 				}
-				// Convert to []interface{} for mixed types
-				newArr := make([]interface{}, len(arr)+1)
+				// Convert to []any for mixed types
+				newArr := make([]any, len(arr)+1)
 				for j, v := range arr {
 					newArr[j] = v
 				}
@@ -412,7 +412,7 @@ func (e *Event) Add(key string, value interface{}) error {
 				return nil
 			default:
 				// Field exists but is not an array - convert to array
-				e.Attrs[i].Value = []interface{}{arr, value}
+				e.Attrs[i].Value = []any{arr, value}
 				return nil
 			}
 		}
@@ -422,7 +422,7 @@ func (e *Event) Add(key string, value interface{}) error {
 	e.Attrs = append(e.Attrs, Attr{
 		Key:   key,
 		Kind:  KindAny,
-		Value: []interface{}{value},
+		Value: []any{value},
 	})
 	return nil
 }

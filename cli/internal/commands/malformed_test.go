@@ -91,22 +91,22 @@ func TestRunCortexGraphRejectsMalformedResponses(t *testing.T) {
 func TestOutputIncidentContextRejectsMalformedSuccessRate(t *testing.T) {
 	tests := []struct {
 		name    string
-		ctx     map[string]interface{}
+		ctx     map[string]any
 		wantErr string
 	}{
 		{
 			"missing success rate",
-			map[string]interface{}{"suggested_actions": []interface{}{map[string]interface{}{"action": "restart"}}},
+			map[string]any{"suggested_actions": []any{map[string]any{"action": "restart"}}},
 			"success_rate",
 		},
 		{
 			"null success rate",
-			map[string]interface{}{"suggested_actions": []interface{}{map[string]interface{}{"action": "restart", "success_rate": nil}}},
+			map[string]any{"suggested_actions": []any{map[string]any{"action": "restart", "success_rate": nil}}},
 			"success_rate",
 		},
 		{
 			"wrong type success rate",
-			map[string]interface{}{"suggested_actions": []interface{}{map[string]interface{}{"action": "restart", "success_rate": "high"}}},
+			map[string]any{"suggested_actions": []any{map[string]any{"action": "restart", "success_rate": "high"}}},
 			"success_rate",
 		},
 	}
@@ -126,9 +126,9 @@ func TestOutputIncidentContextRejectsMalformedSuccessRate(t *testing.T) {
 }
 
 func TestOutputIncidentContextAcceptsNumericSuccessRate(t *testing.T) {
-	ctx := map[string]interface{}{
-		"suggested_actions": []interface{}{
-			map[string]interface{}{"action": "restart", "success_rate": 0.5},
+	ctx := map[string]any{
+		"suggested_actions": []any{
+			map[string]any{"action": "restart", "success_rate": 0.5},
 		},
 	}
 	_, err := captureStdout(t, func() error {

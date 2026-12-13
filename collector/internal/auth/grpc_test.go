@@ -233,7 +233,7 @@ func TestGRPCAuthInterceptors_RBAC(t *testing.T) {
 			t.Run("unary_denied/"+dk.name+method, func(t *testing.T) {
 				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+dk.token))
 				called := false
-				_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+				_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req any) (any, error) {
 					called = true
 					return "ok", nil
 				})
@@ -250,7 +250,7 @@ func TestGRPCAuthInterceptors_RBAC(t *testing.T) {
 			t.Run("stream_denied/"+dk.name+method, func(t *testing.T) {
 				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+dk.token))
 				called := false
-				err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(srv interface{}, ss grpc.ServerStream) error {
+				err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(srv any, ss grpc.ServerStream) error {
 					called = true
 					return nil
 				})
@@ -268,7 +268,7 @@ func TestGRPCAuthInterceptors_RBAC(t *testing.T) {
 		t.Run("health_allowed/project_readonly"+method, func(t *testing.T) {
 			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer lz_sec_live_kro_"+secret))
 			called := false
-			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req any) (any, error) {
 				called = true
 				return "ok", nil
 			})
@@ -295,7 +295,7 @@ func TestGRPCAuthInterceptors_RBAC(t *testing.T) {
 			t.Run("unary_allowed/"+ak.name+method, func(t *testing.T) {
 				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+ak.token))
 				called := false
-				_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+				_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, req any) (any, error) {
 					called = true
 					if GetAuthContext(ctx) == nil {
 						t.Error("expected AuthContext in handler context")
@@ -314,7 +314,7 @@ func TestGRPCAuthInterceptors_RBAC(t *testing.T) {
 			t.Run("stream_allowed/"+ak.name+method, func(t *testing.T) {
 				ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer "+ak.token))
 				called := false
-				err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(srv interface{}, ss grpc.ServerStream) error {
+				err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: method}, func(srv any, ss grpc.ServerStream) error {
 					called = true
 					if GetAuthContext(ss.Context()) == nil {
 						t.Error("expected AuthContext in stream context")
@@ -353,7 +353,7 @@ func TestGRPCAuthInterceptors_DefaultDenyUnmappedMethod(t *testing.T) {
 
 	t.Run("unary unmapped method denied", func(t *testing.T) {
 		called := false
-		_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/loza.core.UnknownService/Unmapped"}, func(ctx context.Context, req interface{}) (interface{}, error) {
+		_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: "/loza.core.UnknownService/Unmapped"}, func(ctx context.Context, req any) (any, error) {
 			called = true
 			return nil, nil
 		})
@@ -367,7 +367,7 @@ func TestGRPCAuthInterceptors_DefaultDenyUnmappedMethod(t *testing.T) {
 
 	t.Run("stream unmapped method denied", func(t *testing.T) {
 		called := false
-		err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: "/loza.core.UnknownService/UnmappedStream"}, func(srv interface{}, ss grpc.ServerStream) error {
+		err := stream(nil, &stubServerStream{ctx: ctx}, &grpc.StreamServerInfo{FullMethod: "/loza.core.UnknownService/UnmappedStream"}, func(srv any, ss grpc.ServerStream) error {
 			called = true
 			return nil
 		})
@@ -505,7 +505,7 @@ func TestGRPCAuthInterceptors_CollectorGrants(t *testing.T) {
 			pairs := append([]string{"authorization", "Bearer " + tc.token}, tc.md...)
 			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(pairs...))
 			called := false
-			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: tc.method}, func(ctx context.Context, req interface{}) (interface{}, error) {
+			_, err := unary(ctx, nil, &grpc.UnaryServerInfo{FullMethod: tc.method}, func(ctx context.Context, req any) (any, error) {
 				called = true
 				return "ok", nil
 			})
@@ -557,7 +557,7 @@ func TestUnaryAuthInterceptor_OTLPRBACPermissions(t *testing.T) {
 	}
 
 	interceptor := UnaryAuthInterceptor(store, nil, serverSecret)
-	okHandler := func(ctx context.Context, req interface{}) (interface{}, error) {
+	okHandler := func(ctx context.Context, req any) (any, error) {
 		return "ok", nil
 	}
 

@@ -765,8 +765,8 @@ func (m *mockIngestStream) SetHeader(metadata.MD) error  { return nil }
 func (m *mockIngestStream) SendHeader(metadata.MD) error { return nil }
 func (m *mockIngestStream) SetTrailer(metadata.MD)       {}
 func (m *mockIngestStream) Context() context.Context     { return m.ctx }
-func (m *mockIngestStream) SendMsg(interface{}) error    { return nil }
-func (m *mockIngestStream) RecvMsg(interface{}) error    { return nil }
+func (m *mockIngestStream) SendMsg(any) error            { return nil }
+func (m *mockIngestStream) RecvMsg(any) error            { return nil }
 
 func (m *mockIngestStream) SendAndClose(resp *PushResponse) error {
 	m.closed = resp

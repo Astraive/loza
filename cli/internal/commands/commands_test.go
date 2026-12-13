@@ -1109,9 +1109,9 @@ func TestSignaturesCommandHandlesUnexpectedJSONShape(t *testing.T) {
 }
 
 func TestOutputIncidentContextPrintsValidSuccessRate(t *testing.T) {
-	ctx := map[string]interface{}{
-		"suggested_actions": []interface{}{
-			map[string]interface{}{"action": "restart", "success_rate": 0.85},
+	ctx := map[string]any{
+		"suggested_actions": []any{
+			map[string]any{"action": "restart", "success_rate": 0.85},
 		},
 	}
 	out, err := captureStdout(t, func() error {
@@ -1129,26 +1129,26 @@ func TestOutputIncidentContextPrintsValidSuccessRate(t *testing.T) {
 func TestOutputIncidentContextHandlesMissingOrInvalidSuccessRate(t *testing.T) {
 	tests := []struct {
 		name   string
-		action map[string]interface{}
+		action map[string]any
 	}{
 		{
 			name:   "missing success_rate",
-			action: map[string]interface{}{"action": "restart"},
+			action: map[string]any{"action": "restart"},
 		},
 		{
 			name:   "string success_rate",
-			action: map[string]interface{}{"action": "restart", "success_rate": "0.85"},
+			action: map[string]any{"action": "restart", "success_rate": "0.85"},
 		},
 		{
 			name:   "null success_rate",
-			action: map[string]interface{}{"action": "restart", "success_rate": nil},
+			action: map[string]any{"action": "restart", "success_rate": nil},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := map[string]interface{}{
-				"suggested_actions": []interface{}{tt.action},
+			ctx := map[string]any{
+				"suggested_actions": []any{tt.action},
 			}
 			out, err := captureStdout(t, func() error {
 				return outputIncidentContext(ctx)

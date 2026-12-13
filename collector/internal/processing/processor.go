@@ -796,7 +796,7 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 		return raw, nil
 	}
 
-	var data map[string]interface{}
+	var data map[string]any
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return raw, err
 	}
@@ -811,8 +811,8 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 }
 
 // redactMap recursively redacts sensitive fields in a map
-func (p *Processor) redactMap(data map[string]interface{}, prefix string) map[string]interface{} {
-	result := make(map[string]interface{})
+func (p *Processor) redactMap(data map[string]any, prefix string) map[string]any {
+	result := make(map[string]any)
 
 	// In allowlist mode a container's own key cannot decide whether it is
 	// sensitive: its sensitivity is determined by its descendants. Redacting a
@@ -828,8 +828,8 @@ func (p *Processor) redactMap(data map[string]interface{}, prefix string) map[st
 			fieldPath = prefix + "." + key
 		}
 
-		nested, isMap := value.(map[string]interface{})
-		arr, isArray := value.([]interface{})
+		nested, isMap := value.(map[string]any)
+		arr, isArray := value.([]any)
 		isContainer := isMap || isArray
 
 		// Containers are never redacted based on their own key in allowlist
@@ -852,13 +852,13 @@ func (p *Processor) redactMap(data map[string]interface{}, prefix string) map[st
 }
 
 // redactArray recursively redacts sensitive fields in an array
-func (p *Processor) redactArray(arr []interface{}, prefix string) []interface{} {
-	result := make([]interface{}, len(arr))
+func (p *Processor) redactArray(arr []any, prefix string) []any {
+	result := make([]any, len(arr))
 
 	for i, item := range arr {
-		if nested, ok := item.(map[string]interface{}); ok {
+		if nested, ok := item.(map[string]any); ok {
 			result[i] = p.redactMap(nested, prefix)
-		} else if nestedArr, ok := item.([]interface{}); ok {
+		} else if nestedArr, ok := item.([]any); ok {
 			result[i] = p.redactArray(nestedArr, prefix)
 		} else {
 			result[i] = item

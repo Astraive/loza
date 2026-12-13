@@ -403,7 +403,7 @@ func (r *IncidentReconstructor) buildCausalChain(view *models.GraphView) []*mode
 // it to float64. Attribute maps may be populated from JSON (float64) or from
 // native metric producers (float32), so both representations are accepted to
 // keep anomaly scoring and symptom extraction consistent for the same value.
-func numericAttribute(attrs map[string]interface{}, key string) (float64, bool) {
+func numericAttribute(attrs map[string]any, key string) (float64, bool) {
 	switch v := attrs[key].(type) {
 	case float64:
 		return v, true

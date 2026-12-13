@@ -101,7 +101,7 @@ func RunCortexIngest(ctx context.Context, cfg config.Config, args []string) erro
 
 	cortexURL := getCortexURL(cfg)
 
-	var events []map[string]interface{}
+	var events []map[string]any
 	if file != "" {
 		var err error
 		events, err = parseNDJSONFile(file)
@@ -138,14 +138,14 @@ const maxNDJSONLineSize = 10 * 1024 * 1024 // 10 MiB
 // that exceed maxNDJSONLineSize) are returned as errors rather than silently
 // truncating the input. Unparseable lines are skipped but reported on stderr so the
 // ingested count is never quietly wrong.
-func parseNDJSONFile(path string) ([]map[string]interface{}, error) {
+func parseNDJSONFile(path string) ([]map[string]any, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open file: %w", err)
 	}
 	defer f.Close()
 
-	var events []map[string]interface{}
+	var events []map[string]any
 	var badLines []int
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), maxNDJSONLineSize)
@@ -156,7 +156,7 @@ func parseNDJSONFile(path string) ([]map[string]interface{}, error) {
 		if line == "" {
 			continue
 		}
-		var event map[string]interface{}
+		var event map[string]any
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
 			badLines = append(badLines, lineNo)
 			continue
@@ -214,7 +214,7 @@ func normalizeFetchURL(rawURL string) (string, error) {
 	return parsed.String(), nil
 }
 
-func fetchEventsFromURL(ctx context.Context, url string) ([]map[string]interface{}, error) {
+func fetchEventsFromURL(ctx context.Context, url string) ([]map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build events request for %s: %w", url, err)
@@ -230,7 +230,7 @@ func fetchEventsFromURL(ctx context.Context, url string) ([]map[string]interface
 		return nil, fmt.Errorf("fetch events from %s: unexpected status %d", url, resp.StatusCode)
 	}
 
-	var events []map[string]interface{}
+	var events []map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&events); err != nil {
 		return nil, fmt.Errorf("decode events from %s: %w", url, err)
 	}
@@ -261,7 +261,7 @@ func RunCortexReconstruct(ctx context.Context, cfg config.Config, args []string)
 	}
 
 	cortexURL := getCortexURL(cfg)
-	var context map[string]interface{}
+	var context map[string]any
 	raw, err := client.ReconstructCortexIncident(ctx, cortexURL, incidentID, mode, 0)
 	if err != nil {
 		return fmt.Errorf("reconstruct failed: %w", err)
@@ -276,44 +276,44 @@ func RunCortexReconstruct(ctx context.Context, cfg config.Config, args []string)
 	return nil
 }
 
-func outputIncidentContext(ctx map[string]interface{}) error {
+func outputIncidentContext(ctx map[string]any) error {
 	output.PrintSection("Incident Context")
 
 	fmt.Printf("Incident ID: %s\n", ctx["incident_id"])
 	fmt.Printf("Timestamp: %s\n", ctx["timestamp"])
 	fmt.Printf("Confidence: %.2f\n", ctx["confidence"])
 
-	if causalChain, ok := ctx["causal_chain"].([]interface{}); ok && len(causalChain) > 0 {
+	if causalChain, ok := ctx["causal_chain"].([]any); ok && len(causalChain) > 0 {
 		fmt.Println("\nCausal Chain:")
 		for i, e := range causalChain {
-			if event, ok := e.(map[string]interface{}); ok {
+			if event, ok := e.(map[string]any); ok {
 				fmt.Printf("  %d. [%s] %s @ %s\n", i+1, event["kind"], event["service"], event["timestamp"])
 			}
 		}
 	}
 
-	if similarIncidents, ok := ctx["similar_incidents"].([]interface{}); ok && len(similarIncidents) > 0 {
+	if similarIncidents, ok := ctx["similar_incidents"].([]any); ok && len(similarIncidents) > 0 {
 		fmt.Println("\nSimilar Incidents:")
 		for i, s := range similarIncidents {
-			if sim, ok := s.(map[string]interface{}); ok {
+			if sim, ok := s.(map[string]any); ok {
 				fmt.Printf("  %d. %s (similarity: %.2f)\n", i+1, sim["incident_id"], sim["similarity"])
 			}
 		}
 	}
 
-	if symptoms, ok := ctx["symptoms"].([]interface{}); ok && len(symptoms) > 0 {
+	if symptoms, ok := ctx["symptoms"].([]any); ok && len(symptoms) > 0 {
 		fmt.Println("\nSymptoms:")
 		for _, s := range symptoms {
-			if symptom, ok := s.(map[string]interface{}); ok {
+			if symptom, ok := s.(map[string]any); ok {
 				fmt.Printf("  - %s: %s\n", symptom["type"], symptom["description"])
 			}
 		}
 	}
 
-	if actions, ok := ctx["suggested_actions"].([]interface{}); ok && len(actions) > 0 {
+	if actions, ok := ctx["suggested_actions"].([]any); ok && len(actions) > 0 {
 		fmt.Println("\nSuggested Actions:")
 		for _, a := range actions {
-			if action, ok := a.(map[string]interface{}); ok {
+			if action, ok := a.(map[string]any); ok {
 				rate, ok := action["success_rate"].(float64)
 				if !ok {
 					return fmt.Errorf("suggested action %v: missing or invalid success_rate", action["action"])
@@ -346,7 +346,7 @@ func RunCortexSimilar(ctx context.Context, cfg config.Config, args []string) err
 	}
 
 	cortexURL := getCortexURL(cfg)
-	var context map[string]interface{}
+	var context map[string]any
 	raw, err := client.ReconstructCortexIncident(ctx, cortexURL, incidentID, "", limit)
 	if err != nil {
 		return fmt.Errorf("similar failed: %w", err)
@@ -355,10 +355,10 @@ func RunCortexSimilar(ctx context.Context, cfg config.Config, args []string) err
 		return fmt.Errorf("decode response: %w", err)
 	}
 
-	if similar, ok := context["similar_incidents"].([]interface{}); ok {
+	if similar, ok := context["similar_incidents"].([]any); ok {
 		fmt.Printf("Found %d similar incidents:\n", len(similar))
 		for i, s := range similar {
-			if sim, ok := s.(map[string]interface{}); ok {
+			if sim, ok := s.(map[string]any); ok {
 				fmt.Printf("  %d. %s [similarity: %.2f]\n", i+1, sim["incident_id"], sim["similarity"])
 			}
 		}
@@ -387,7 +387,7 @@ func RunCortexRemediation(ctx context.Context, cfg config.Config, args []string)
 		return fmt.Errorf("specify --incident <id> --action <action>")
 	}
 
-	remediation := map[string]interface{}{
+	remediation := map[string]any{
 		"remediation_id": fmt.Sprintf("rem-%d", time.Now().Unix()),
 		"incident_id":    incidentID,
 		"action":         action,
@@ -428,7 +428,7 @@ func RunCortexFeedback(ctx context.Context, cfg config.Config, args []string) er
 		return fmt.Errorf("specify --remediation <id> --outcome <outcome>")
 	}
 
-	feedback := map[string]interface{}{
+	feedback := map[string]any{
 		"feedback_id":             fmt.Sprintf("fb-%d", time.Now().Unix()),
 		"remediation_id":          remediationID,
 		"outcome":                 outcome,
@@ -481,16 +481,16 @@ func RunCortexGraph(ctx context.Context, cfg config.Config, args []string) error
 		return fmt.Errorf("fetch graph failed: %w", err)
 	}
 
-	var graph map[string]interface{}
+	var graph map[string]any
 	if err := json.Unmarshal(raw, &graph); err != nil {
 		return fmt.Errorf("decode graph: %w", err)
 	}
 
-	nodes, ok := graph["nodes"].([]interface{})
+	nodes, ok := graph["nodes"].([]any)
 	if !ok {
 		return fmt.Errorf("decode graph: missing or invalid 'nodes' field (expected an array)")
 	}
-	edges, ok := graph["edges"].([]interface{})
+	edges, ok := graph["edges"].([]any)
 	if !ok {
 		return fmt.Errorf("decode graph: missing or invalid 'edges' field (expected an array)")
 	}

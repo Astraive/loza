@@ -565,13 +565,13 @@ func (s *Server) ListIncidents(w http.ResponseWriter, r *http.Request) {
 }
 
 type remediationFeedbackRequest struct {
-	RemediationID string                 `json:"remediation_id"`
-	IncidentID    string                 `json:"incident_id"`
-	SignatureID   string                 `json:"signature_id,omitempty"`
-	Action        string                 `json:"action"`
-	Timestamp     time.Time              `json:"timestamp"`
-	Operator      string                 `json:"operator,omitempty"`
-	Attributes    map[string]interface{} `json:"attributes"`
+	RemediationID string         `json:"remediation_id"`
+	IncidentID    string         `json:"incident_id"`
+	SignatureID   string         `json:"signature_id,omitempty"`
+	Action        string         `json:"action"`
+	Timestamp     time.Time      `json:"timestamp"`
+	Operator      string         `json:"operator,omitempty"`
+	Attributes    map[string]any `json:"attributes"`
 	// Lozana vote payload fields.
 	Vote    *string `json:"vote,omitempty"`
 	Comment string  `json:"comment,omitempty"`

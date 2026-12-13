@@ -112,7 +112,7 @@ func NewWithConfig(cfg Config) *Redactor {
 }
 
 // RedactMap walks a map and redacts PII in string values.
-func (r *Redactor) RedactMap(data map[string]interface{}) map[string]interface{} {
+func (r *Redactor) RedactMap(data map[string]any) map[string]any {
 	if r == nil || r.mode == ModeDisabled || data == nil {
 		return data
 	}
@@ -127,18 +127,18 @@ func (r *Redactor) RedactString(key, value string) string {
 	return r.redactString(key, value)
 }
 
-func (r *Redactor) walkMap(data map[string]interface{}) map[string]interface{} {
+func (r *Redactor) walkMap(data map[string]any) map[string]any {
 	if data == nil {
 		return nil
 	}
-	result := make(map[string]interface{}, len(data))
+	result := make(map[string]any, len(data))
 	for k, v := range data {
 		switch val := v.(type) {
 		case string:
 			result[k] = r.redactString(k, val)
-		case map[string]interface{}:
+		case map[string]any:
 			result[k] = r.walkMap(val)
-		case []interface{}:
+		case []any:
 			result[k] = r.walkSlice(val)
 		default:
 			result[k] = v
@@ -147,18 +147,18 @@ func (r *Redactor) walkMap(data map[string]interface{}) map[string]interface{} {
 	return result
 }
 
-func (r *Redactor) walkSlice(data []interface{}) []interface{} {
+func (r *Redactor) walkSlice(data []any) []any {
 	if data == nil {
 		return nil
 	}
-	result := make([]interface{}, len(data))
+	result := make([]any, len(data))
 	for i, v := range data {
 		switch val := v.(type) {
 		case string:
 			result[i] = r.redactString("", val)
-		case map[string]interface{}:
+		case map[string]any:
 			result[i] = r.walkMap(val)
-		case []interface{}:
+		case []any:
 			result[i] = r.walkSlice(val)
 		default:
 			result[i] = v

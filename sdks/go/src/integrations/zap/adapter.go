@@ -240,7 +240,7 @@ func (e *orderedObjectEncoder) AddUintptr(key string, value uintptr) {
 	e.record(key)
 	e.ObjectEncoder.AddUintptr(key, value)
 }
-func (e *orderedObjectEncoder) AddReflected(key string, value interface{}) error {
+func (e *orderedObjectEncoder) AddReflected(key string, value any) error {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -716,14 +716,14 @@ func isJSONQuotedKind(kind reflect.Kind) bool {
 	}
 }
 
-func encoderValue(fields map[string]interface{}, path []string, key string) (any, bool) {
+func encoderValue(fields map[string]any, path []string, key string) (any, bool) {
 	current := fields
 	for _, namespace := range path {
 		value, ok := current[namespace]
 		if !ok {
 			return nil, false
 		}
-		current, ok = value.(map[string]interface{})
+		current, ok = value.(map[string]any)
 		if !ok {
 			return nil, false
 		}

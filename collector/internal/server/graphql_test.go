@@ -23,7 +23,7 @@ func testGraphQLSchema(t *testing.T) graphql.Schema {
 		Fields: graphql.Fields{
 			"health": &graphql.Field{
 				Type: graphql.Boolean,
-				Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				Resolve: func(p graphql.ResolveParams) (any, error) {
 					return true, nil
 				},
 			},
@@ -165,7 +165,7 @@ func TestGraphQLServerRejectsOversizedBody(t *testing.T) {
 			Fields: graphql.Fields{
 				"h": &graphql.Field{
 					Type: graphql.Boolean,
-					Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+					Resolve: func(p graphql.ResolveParams) (any, error) {
 						return true, nil
 					},
 				},

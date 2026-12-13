@@ -233,8 +233,8 @@ func TestGraphQLIngestMapsTimestampToTypedEvent(t *testing.T) {
 	srv := NewGraphQLServer(redactionTestConfig(), newRedactionTestStorage(events))
 	singleMutation := `mutation IngestOne($event: EventInput!) { ingestEvent(event: $event) { status } }`
 	singleTimestamp := "2026-01-01T12:00:00.123Z"
-	result := srv.executeQuery(context.Background(), singleMutation, map[string]interface{}{
-		"event": map[string]interface{}{
+	result := srv.executeQuery(context.Background(), singleMutation, map[string]any{
+		"event": map[string]any{
 			"id": "evt-graphql-single", "timestamp": singleTimestamp, "service": "api",
 			"kind": "log", "provenance": "loza",
 		},
@@ -258,9 +258,9 @@ func TestGraphQLIngestMapsTimestampToTypedEvent(t *testing.T) {
 
 	batchTimestamp := "2026-01-02T03:04:05Z"
 	batchMutation := `mutation IngestBatch($events: [EventInput!]!) { ingestBatch(events: $events) { status count } }`
-	result = srv.executeQuery(context.Background(), batchMutation, map[string]interface{}{
-		"events": []interface{}{
-			map[string]interface{}{
+	result = srv.executeQuery(context.Background(), batchMutation, map[string]any{
+		"events": []any{
+			map[string]any{
 				"id": "evt-graphql-batch", "timestamp": batchTimestamp, "service": "api",
 				"kind": "log", "provenance": "loza",
 			},
@@ -280,8 +280,8 @@ func TestGraphQLIngestMapsTimestampToTypedEvent(t *testing.T) {
 		t.Errorf("batch event timestamp = %s, want %s", events.saved[1].Timestamp, expectedBatch)
 	}
 
-	result = srv.executeQuery(context.Background(), singleMutation, map[string]interface{}{
-		"event": map[string]interface{}{
+	result = srv.executeQuery(context.Background(), singleMutation, map[string]any{
+		"event": map[string]any{
 			"id": "evt-graphql-invalid", "timestamp": "not-a-timestamp",
 			"service": "api", "kind": "log", "provenance": "loza",
 		},
@@ -293,8 +293,8 @@ func TestGraphQLIngestMapsTimestampToTypedEvent(t *testing.T) {
 		t.Fatalf("invalid timestamp saved an event; total saved = %d", len(events.saved))
 	}
 
-	result = srv.executeQuery(context.Background(), singleMutation, map[string]interface{}{
-		"event": map[string]interface{}{
+	result = srv.executeQuery(context.Background(), singleMutation, map[string]any{
+		"event": map[string]any{
 			"id": "evt-graphql-missing", "service": "api", "kind": "log", "provenance": "loza",
 		},
 	}, "")

@@ -573,9 +573,9 @@ func TestAddMethod(t *testing.T) {
 		t.Errorf("field %s not found", key)
 	}
 
-	arr, ok := got.([]interface{})
+	arr, ok := got.([]any)
 	if !ok {
-		t.Fatalf("expected []interface{}, got %T", got)
+		t.Fatalf("expected []any, got %T", got)
 	}
 
 	if len(arr) != 2 {

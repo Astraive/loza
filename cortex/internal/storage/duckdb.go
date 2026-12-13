@@ -270,7 +270,7 @@ func (s *DuckDBEventStore) SaveBatch(ctx context.Context, events []*models.Event
 	return tx.Commit()
 }
 
-func queryAllEvents(ctx context.Context, db *sql.DB, query string, args ...interface{}) ([]*models.Event, error) {
+func queryAllEvents(ctx context.Context, db *sql.DB, query string, args ...any) ([]*models.Event, error) {
 	return queryEventRows(ctx, db, duckdbSelectCols, query, args...)
 }
 
@@ -278,7 +278,7 @@ func (s *DuckDBEventStore) Get(ctx context.Context, id string) (*models.Event, e
 	return querySingleEvent(ctx, s.db, "WHERE id = ?", id)
 }
 
-func querySingleEvent(ctx context.Context, db *sql.DB, where string, args ...interface{}) (*models.Event, error) {
+func querySingleEvent(ctx context.Context, db *sql.DB, where string, args ...any) (*models.Event, error) {
 	query := "SELECT " + duckdbSelectCols + " FROM events " + where + " LIMIT 1"
 	row := db.QueryRowContext(ctx, query, args...)
 	return scanRowEvent(row)
@@ -319,7 +319,7 @@ func (s *DuckDBEventStore) findGroupAnchorIDs(ctx context.Context, groupCol stri
 		chunk := unique[start:end]
 
 		placeholders := make([]string, len(chunk))
-		args := make([]interface{}, len(chunk))
+		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			placeholders[i] = "?"
 			args[i] = id
@@ -354,7 +354,7 @@ func (s *DuckDBEventStore) findGroupAnchorIDs(ctx context.Context, groupCol stri
 
 func (s *DuckDBEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
 	query := "WHERE service = ?"
-	args := []interface{}{service}
+	args := []any{service}
 	if from != "" {
 		query += " AND timestamp >= ?"
 		args = append(args, from)
@@ -495,7 +495,7 @@ func (s *DuckDBEventStore) DistinctEventNames(ctx context.Context) ([]string, er
 
 func (s *DuckDBEventStore) ListLifecycleSummaries(ctx context.Context, filter *LifecycleFilter) ([]*models.LifecycleSummary, int, error) {
 	where := "WHERE 1=1"
-	var args []interface{}
+	var args []any
 	if filter != nil {
 		if filter.Service != "" {
 			where += " AND service = ?"
@@ -631,7 +631,7 @@ func (s *DuckDBTopologyStore) GetAliasesBatch(ctx context.Context, aliases []str
 		chunk := unique[start:end]
 
 		placeholders := make([]string, len(chunk))
-		args := make([]interface{}, len(chunk))
+		args := make([]any, len(chunk))
 		for i, alias := range chunk {
 			placeholders[i] = "?"
 			args[i] = alias
@@ -718,7 +718,7 @@ func (s *DuckDBGraphStore) GetNode(ctx context.Context, id string) (*models.Node
 
 func (s *DuckDBGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
 	query := "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes"
-	var args []interface{}
+	var args []any
 	if nodeType != "" {
 		query += " WHERE type = ?"
 		args = append(args, nodeType)
@@ -781,7 +781,7 @@ func (s *DuckDBGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, 
 
 		var b strings.Builder
 		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*6)
+		args := make([]any, 0, len(chunk)*6)
 		for i, node := range chunk {
 			if i > 0 {
 				b.WriteString(", ")
@@ -806,7 +806,7 @@ func (s *DuckDBGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, 
 
 		var b strings.Builder
 		b.WriteString("INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*7)
+		args := make([]any, 0, len(chunk)*7)
 		for i, edge := range chunk {
 			if i > 0 {
 				b.WriteString(", ")
@@ -830,7 +830,7 @@ func (s *DuckDBGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, 
 }
 
 func (s *DuckDBGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
-	var args []interface{}
+	var args []any
 	args = append(args, nodeID, nodeID)
 	query := "SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE (from_node_id = ? OR to_node_id = ?)"
 	if edgeType != "" {
@@ -940,7 +940,7 @@ func (s *DuckDBGraphStore) Traverse(ctx context.Context, startNodeID string, opt
 		// Add node if not seen
 		if !seenNodes[nodeID] {
 			seenNodes[nodeID] = true
-			nodeAttrs := make(map[string]interface{})
+			nodeAttrs := make(map[string]any)
 			if err := json.Unmarshal(nodeAttrsJSON, &nodeAttrs); err != nil {
 				log.Warn().Err(err).Msg("failed to unmarshal node attrs JSON")
 			}
@@ -955,7 +955,7 @@ func (s *DuckDBGraphStore) Traverse(ctx context.Context, startNodeID string, opt
 		}
 
 		// Add edge
-		edgeAttrs := make(map[string]interface{})
+		edgeAttrs := make(map[string]any)
 		if err := json.Unmarshal(edgeAttrsJSON, &edgeAttrs); err != nil {
 			log.Warn().Err(err).Msg("failed to unmarshal edge attrs JSON")
 		}

@@ -329,7 +329,7 @@ func protoEventToModel(pe *lozav1.Event) (*models.Event, []string, error) {
 
 	// Store raw fields if present
 	if pe.Timestamp != nil || pe.Event != "" || len(pe.Checkpoints) > 0 {
-		event.Raw = make(map[string]interface{})
+		event.Raw = make(map[string]any)
 		if pe.Event != "" {
 			event.Raw["event"] = pe.Event
 		}
@@ -524,7 +524,7 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 	}
 
 	// Build Raw struct for user/tenant/attrs and lifecycle data
-	rawMap := make(map[string]interface{})
+	rawMap := make(map[string]any)
 
 	if event.User != nil {
 		rawMap["user"] = event.User
@@ -538,9 +538,9 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 
 	// Lifecycle primitives
 	if len(event.Checkpoints) > 0 {
-		cps := make([]interface{}, 0, len(event.Checkpoints))
+		cps := make([]any, 0, len(event.Checkpoints))
 		for _, cp := range event.Checkpoints {
-			cpMap := map[string]interface{}{"name": cp.Name, "at_ms": cp.AtMs}
+			cpMap := map[string]any{"name": cp.Name, "at_ms": cp.AtMs}
 			if cp.Attrs != nil {
 				cpMap["attrs"] = cp.Attrs
 			}
@@ -549,9 +549,9 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 		rawMap["checkpoints"] = cps
 	}
 	if len(event.Processes) > 0 {
-		procs := make([]interface{}, 0, len(event.Processes))
+		procs := make([]any, 0, len(event.Processes))
 		for _, p := range event.Processes {
-			procMap := map[string]interface{}{
+			procMap := map[string]any{
 				"step": p.Step, "name": p.Name, "started_at_ms": p.StartedAtMs,
 			}
 			if p.StatusCode > 0 {
@@ -570,7 +570,7 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 				procMap["attrs"] = p.Attrs
 			}
 			if p.Error != nil {
-				procMap["error"] = map[string]interface{}{
+				procMap["error"] = map[string]any{
 					"type": p.Error.Type, "message": p.Error.Message,
 					"code": p.Error.Code, "cause": p.Error.Cause, "stack": p.Error.Stack,
 				}
@@ -580,9 +580,9 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 		rawMap["processes"] = procs
 	}
 	if len(event.Groups) > 0 {
-		grps := make([]interface{}, 0, len(event.Groups))
+		grps := make([]any, 0, len(event.Groups))
 		for _, g := range event.Groups {
-			grpMap := map[string]interface{}{"name": g.Name, "started_at_ms": g.StartedAtMs}
+			grpMap := map[string]any{"name": g.Name, "started_at_ms": g.StartedAtMs}
 			if g.StatusCode > 0 {
 				grpMap["status_code"] = g.StatusCode
 			}
@@ -599,7 +599,7 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 				grpMap["attrs"] = g.Attrs
 			}
 			if g.Error != nil {
-				grpMap["error"] = map[string]interface{}{
+				grpMap["error"] = map[string]any{
 					"type": g.Error.Type, "message": g.Error.Message,
 					"code": g.Error.Code, "cause": g.Error.Cause, "stack": g.Error.Stack,
 				}
@@ -609,9 +609,9 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 		rawMap["groups"] = grps
 	}
 	if len(event.Timers) > 0 {
-		timers := make([]interface{}, 0, len(event.Timers))
+		timers := make([]any, 0, len(event.Timers))
 		for _, t := range event.Timers {
-			timerMap := map[string]interface{}{"name": t.Name, "duration_ms": t.DurationMs}
+			timerMap := map[string]any{"name": t.Name, "duration_ms": t.DurationMs}
 			if t.StatusCode > 0 {
 				timerMap["status_code"] = t.StatusCode
 			}
@@ -623,9 +623,9 @@ func modelToProtoEvent(event *models.Event) *lozav1.Event {
 		rawMap["timers"] = timers
 	}
 	if len(event.Links) > 0 {
-		links := make([]interface{}, 0, len(event.Links))
+		links := make([]any, 0, len(event.Links))
 		for _, l := range event.Links {
-			linkMap := map[string]interface{}{"type": l.Type, "target": l.Target}
+			linkMap := map[string]any{"type": l.Type, "target": l.Target}
 			if l.Attrs != nil {
 				linkMap["attrs"] = l.Attrs
 			}

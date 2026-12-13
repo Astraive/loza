@@ -216,7 +216,7 @@ func isIntrospectionQuery(query string) bool {
 		containsWord(query, "__typename")
 }
 
-func (s *GraphQLServer) executeQuery(ctx context.Context, query string, vars map[string]interface{}, operationName string) *graphql.Result {
+func (s *GraphQLServer) executeQuery(ctx context.Context, query string, vars map[string]any, operationName string) *graphql.Result {
 	if isIntrospectionQuery(query) {
 		return &graphql.Result{Errors: []gqlerrors.FormattedError{{Message: "introspection is not allowed"}}}
 	}
@@ -258,12 +258,12 @@ func isAlpha(r rune) bool {
 	return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_'
 }
 
-func normalizeGraphQLValue(value interface{}) (interface{}, error) {
+func normalizeGraphQLValue(value any) (any, error) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return nil, fmt.Errorf("encode GraphQL result: %w", err)
 	}
-	var normalized interface{}
+	var normalized any
 	if err := json.Unmarshal(encoded, &normalized); err != nil {
 		return nil, fmt.Errorf("normalize GraphQL result: %w", err)
 	}
@@ -278,8 +278,8 @@ func graphQLObject(name string, fields map[string]graphql.Output) *graphql.Objec
 	return graphql.NewObject(graphql.ObjectConfig{Name: name, Fields: configured})
 }
 
-func (s *GraphQLServer) resolver(handler func(context.Context, map[string]interface{}) (interface{}, error), writerOnly bool) graphql.FieldResolveFn {
-	return func(params graphql.ResolveParams) (interface{}, error) {
+func (s *GraphQLServer) resolver(handler func(context.Context, map[string]any) (any, error), writerOnly bool) graphql.FieldResolveFn {
+	return func(params graphql.ResolveParams) (any, error) {
 		if writerOnly && !hasWriterRole(params.Context) {
 			return nil, newGraphQLClientError("writer role required for ingest operations")
 		}
@@ -456,7 +456,7 @@ func (s *GraphQLServer) initSchema() error {
 	return nil
 }
 
-func graphQLEventFromInput(eventMap map[string]interface{}) (*models.Event, error) {
+func graphQLEventFromInput(eventMap map[string]any) (*models.Event, error) {
 	timestampText, ok := eventMap["timestamp"].(string)
 	if !ok || timestampText == "" {
 		return nil, newGraphQLClientError("event timestamp is required")
@@ -480,7 +480,7 @@ func graphQLEventFromInput(eventMap map[string]interface{}) (*models.Event, erro
 		event.Provenance = provenance
 	}
 
-	event.Raw = make(map[string]interface{}, len(eventMap))
+	event.Raw = make(map[string]any, len(eventMap))
 	for key, value := range eventMap {
 		switch key {
 		case "id", "timestamp", "service", "kind", "provenance":
@@ -492,8 +492,8 @@ func graphQLEventFromInput(eventMap map[string]interface{}) (*models.Event, erro
 	return event, nil
 }
 
-func (s *GraphQLServer) handleIngestEvent(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
-	eventMap, ok := vars["event"].(map[string]interface{})
+func (s *GraphQLServer) handleIngestEvent(ctx context.Context, vars map[string]any) (any, error) {
+	eventMap, ok := vars["event"].(map[string]any)
 	if !ok {
 		return nil, newGraphQLClientError("event variables required")
 	}
@@ -507,18 +507,18 @@ func (s *GraphQLServer) handleIngestEvent(ctx context.Context, vars map[string]i
 		return nil, err
 	}
 
-	return map[string]interface{}{"status": "accepted"}, nil
+	return map[string]any{"status": "accepted"}, nil
 }
 
-func (s *GraphQLServer) handleIngestBatch(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
-	eventsRaw, ok := vars["events"].([]interface{})
+func (s *GraphQLServer) handleIngestBatch(ctx context.Context, vars map[string]any) (any, error) {
+	eventsRaw, ok := vars["events"].([]any)
 	if !ok {
 		return nil, newGraphQLClientError("events array required")
 	}
 
 	events := make([]*models.Event, 0, len(eventsRaw))
 	for _, e := range eventsRaw {
-		eventMap, ok := e.(map[string]interface{})
+		eventMap, ok := e.(map[string]any)
 		if !ok {
 			continue
 		}
@@ -534,10 +534,10 @@ func (s *GraphQLServer) handleIngestBatch(ctx context.Context, vars map[string]i
 		return nil, err
 	}
 
-	return map[string]interface{}{"status": "accepted", "count": len(events)}, nil
+	return map[string]any{"status": "accepted", "count": len(events)}, nil
 }
 
-func (s *GraphQLServer) handleReconstruct(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleReconstruct(ctx context.Context, vars map[string]any) (any, error) {
 	incidentID, ok := vars["incidentId"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("incidentId required")
@@ -563,7 +563,7 @@ func (s *GraphQLServer) handleReconstruct(ctx context.Context, vars map[string]i
 	return recon, nil
 }
 
-func (s *GraphQLServer) handleIncident(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleIncident(ctx context.Context, vars map[string]any) (any, error) {
 	incidentID, ok := vars["id"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("id required")
@@ -577,7 +577,7 @@ func (s *GraphQLServer) handleIncident(ctx context.Context, vars map[string]inte
 	return incident, nil
 }
 
-func (s *GraphQLServer) handleServiceGraph(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleServiceGraph(ctx context.Context, vars map[string]any) (any, error) {
 	service, ok := vars["service"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("service required")
@@ -596,7 +596,7 @@ func (s *GraphQLServer) handleServiceGraph(ctx context.Context, vars map[string]
 	return graphView, nil
 }
 
-func (s *GraphQLServer) handleIncidentGraph(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleIncidentGraph(ctx context.Context, vars map[string]any) (any, error) {
 	incidentID, ok := vars["incidentId"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("incidentId required")
@@ -615,7 +615,7 @@ func (s *GraphQLServer) handleIncidentGraph(ctx context.Context, vars map[string
 	return graphView, nil
 }
 
-func (s *GraphQLServer) handleRemediationSuggestions(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleRemediationSuggestions(ctx context.Context, vars map[string]any) (any, error) {
 	incidentID, ok := vars["incidentId"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("incidentId required")
@@ -629,7 +629,7 @@ func (s *GraphQLServer) handleRemediationSuggestions(ctx context.Context, vars m
 	// Scope remediation to the signature of the incident being queried. Without a
 	// signature there is no incident-specific remediation to suggest.
 	if incident.SignatureID == "" {
-		return []map[string]interface{}{}, nil
+		return []map[string]any{}, nil
 	}
 
 	incidentSignature, err := s.signatures.Get(ctx, incident.SignatureID)
@@ -642,7 +642,7 @@ func (s *GraphQLServer) handleRemediationSuggestions(ctx context.Context, vars m
 		return nil, err
 	}
 
-	suggestions := make([]map[string]interface{}, 0, len(similar))
+	suggestions := make([]map[string]any, 0, len(similar))
 	for _, sim := range similar {
 		// SimilarIncident.Resolution is the remediation recorded on the matched
 		// signature. Fall back to the queried incident's own remediation when the
@@ -654,7 +654,7 @@ func (s *GraphQLServer) handleRemediationSuggestions(ctx context.Context, vars m
 		if action == "" {
 			continue
 		}
-		suggestions = append(suggestions, map[string]interface{}{
+		suggestions = append(suggestions, map[string]any{
 			"action":     action,
 			"confidence": sim.Similarity,
 			"signature":  incidentSignature,
@@ -664,7 +664,7 @@ func (s *GraphQLServer) handleRemediationSuggestions(ctx context.Context, vars m
 	return suggestions, nil
 }
 
-func (s *GraphQLServer) handleSimilarIncidents(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleSimilarIncidents(ctx context.Context, vars map[string]any) (any, error) {
 	incidentID, ok := vars["incidentId"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("incidentId required")
@@ -714,7 +714,7 @@ func (s *GraphQLServer) handleSimilarIncidents(ctx context.Context, vars map[str
 	return similar, nil
 }
 
-func (s *GraphQLServer) handleSignature(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleSignature(ctx context.Context, vars map[string]any) (any, error) {
 	sigID, ok := vars["id"].(string)
 	if !ok {
 		return nil, newGraphQLClientError("id required")
@@ -728,7 +728,7 @@ func (s *GraphQLServer) handleSignature(ctx context.Context, vars map[string]int
 	return signature, nil
 }
 
-func (s *GraphQLServer) handleSignatures(ctx context.Context, vars map[string]interface{}) (interface{}, error) {
+func (s *GraphQLServer) handleSignatures(ctx context.Context, vars map[string]any) (any, error) {
 	sigs, err := s.signatures.List(ctx, 50)
 	if err != nil {
 		return nil, err
