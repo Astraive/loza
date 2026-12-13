@@ -289,8 +289,8 @@ func StartHTTPEvent(ctx context.Context, params Params) context.Context {
 }
 
 // StartHTTPEventFromRequest starts an HTTP event using request metadata and propagated headers.
-// It fills Method/Path defaults from r when absent, starts the event, then enriches with
-// extracted request/trace attrs.
+// It fills Method/Path defaults from r when absent, extracts W3C Trace Context and legacy
+// correlation headers, and starts the event with child span correlation.
 func StartHTTPEventFromRequest(r *http.Request, params Params) context.Context {
 	ctx := context.Background()
 	if r != nil {
@@ -301,36 +301,37 @@ func StartHTTPEventFromRequest(r *http.Request, params Params) context.Context {
 		if params.Path == "" && r.URL != nil {
 			params.Path = r.URL.Path
 		}
-		// Prefer explicit headers, fall back to extraction that supports traceparent/OTel
+		extracted := core.ExtractHTTPTraceContext(ctx, r.Header)
 		if params.RequestID == "" {
-			params.RequestID = RequestIDFromHTTP(r)
-		}
-		// Use ExtractHTTPHeaders to honor traceparent / Otel propagation
-		headerAttrs := core.ExtractHTTPHeaders(r)
-		for _, a := range headerAttrs {
-			switch a.Key {
-			case "request_id":
-				if params.RequestID == "" {
-					if v, ok := a.Value.(string); ok {
-						params.RequestID = v
-					}
-				}
-			case "trace_id":
-				if params.TraceID == "" {
-					if v, ok := a.Value.(string); ok {
-						params.TraceID = v
-					}
-				}
-			case "span_id":
-				if params.SpanID == "" {
-					if v, ok := a.Value.(string); ok {
-						params.SpanID = v
-					}
-				}
-			default:
-				// attach any additional header-derived attrs to Custom
-				params.Custom = append(params.Custom, a)
+			if extracted.RequestID != "" {
+				params.RequestID = extracted.RequestID
+			} else {
+				params.RequestID = RequestIDFromHTTP(r)
 			}
+		}
+		if params.TraceID == "" && extracted.TraceID != "" {
+			params.TraceID = extracted.TraceID
+		}
+		if extracted.SpanID != "" {
+			if params.ParentID == "" {
+				params.ParentID = extracted.SpanID
+			}
+			if params.SpanID == "" {
+				childSpan := core.GenerateSpanID()
+				for childSpan == extracted.SpanID {
+					childSpan = core.GenerateSpanID()
+				}
+				params.SpanID = childSpan
+			}
+		}
+		if params.TraceFlags == "" && extracted.TraceFlags != "" {
+			params.TraceFlags = extracted.TraceFlags
+		}
+		if params.TraceState == "" && extracted.TraceState != "" {
+			params.TraceState = extracted.TraceState
+		}
+		if params.TraceVersion == "" && extracted.TraceVersion != "" {
+			params.TraceVersion = extracted.TraceVersion
 		}
 	}
 	return StartHTTPEvent(ctx, params)
@@ -746,6 +747,57 @@ func ExtractHTTPHeaders(r *http.Request) []Attr {
 // ExtractHTTPHeaderAttrs extracts common LOZA tracing/request attrs from headers.
 func ExtractHTTPHeaderAttrs(header http.Header) []Attr {
 	return core.ExtractHTTPHeaderAttrs(header)
+}
+
+// W3CTraceContext represents a parsed W3C Trace Context header.
+type W3CTraceContext = core.W3CTraceContext
+
+// ExtractedHTTPTraceContext represents extracted W3C and legacy HTTP trace headers.
+type ExtractedHTTPTraceContext = core.ExtractedHTTPTraceContext
+
+// ParseTraceparent parses and validates a W3C traceparent header value.
+func ParseTraceparent(header string) (W3CTraceContext, bool) {
+	return core.ParseTraceparent(header)
+}
+
+// FormatTraceparent formats a W3C traceparent header value.
+func FormatTraceparent(traceID, spanID, traceFlags, version string) (string, bool) {
+	return core.FormatTraceparent(traceID, spanID, traceFlags, version)
+}
+
+// IsValidTraceFlags reports whether flags is a valid 2-char hex W3C trace_flags value.
+func IsValidTraceFlags(flags string) bool {
+	return core.IsValidTraceFlags(flags)
+}
+
+// IsSampledTraceFlags returns whether the W3C sampled bit is set and whether flags is valid.
+func IsSampledTraceFlags(flags string) (bool, bool) {
+	return core.IsSampledTraceFlags(flags)
+}
+
+// TraceFlagsFromContext returns W3C trace_flags from the active LOZA event in ctx.
+func TraceFlagsFromContext(ctx context.Context) string {
+	return core.TraceFlagsFromContext(ctx)
+}
+
+// TraceStateFromContext returns W3C tracestate from the active LOZA event in ctx.
+func TraceStateFromContext(ctx context.Context) string {
+	return core.TraceStateFromContext(ctx)
+}
+
+// ExtractHTTPTraceContext extracts W3C Trace Context and legacy headers from an HTTP request.
+func ExtractHTTPTraceContext(ctx context.Context, header http.Header) ExtractedHTTPTraceContext {
+	return core.ExtractHTTPTraceContext(ctx, header)
+}
+
+// GenerateTraceID generates a non-zero 32-character lowercase hex W3C trace ID.
+func GenerateTraceID() string {
+	return core.GenerateTraceID()
+}
+
+// GenerateSpanID generates a non-zero 16-character lowercase hex W3C span ID.
+func GenerateSpanID() string {
+	return core.GenerateSpanID()
 }
 
 // ── Constructors (Re-exported from core) ──────────────────────────────────────
