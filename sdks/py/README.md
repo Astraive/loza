@@ -1,6 +1,6 @@
 # LOZA Python SDK
 
-**Status**: STABLE (v0.4.0) - Production-ready, full feature conformance
+**Status**: STABLE (v0.4.1) - Production-ready, full feature conformance
 
 Full API conformance with specification is complete. See [SDK_CONFORMANCE_CONTRACT.md](../../spec/docs/SDK_CONFORMANCE_CONTRACT.md) for detailed guarantees.
 
@@ -359,7 +359,7 @@ cfg = loza.production("checkout").with_redactor(
 # Mark fields as sensitive
 loza.enrich(ctx,
     loza.SensitiveString("user.email", email),  # auto-redacted
-    loza.MarkSensitive("credit_card", card_no),
+    loza.MarkSensitive(loza.String("credit_card", card_no)),
     loza.HashString("user.ssn", ssn),
 )
 ```
@@ -402,8 +402,8 @@ cfg = loza.production("checkout").with_duplicate_policy(loza.ErrorOnDuplicate)  
 
 ```python
 # Flask
-from loza.middleware.flask.middleware import LozaMiddleware
-app.wsgi_app = LozaMiddleware(app.wsgi_app, service="checkout")
+from loza.middleware.flask.middleware import Middleware
+app.wsgi_app = Middleware(app.wsgi_app, service="checkout")
 
 # FastAPI / Starlette (ASGI)
 from loza.middleware.asgi.middleware import Middleware as AsgiMiddleware
@@ -497,26 +497,26 @@ python ../../spec/conformance/runner.py --sdk python --group all
 - [docs/getting-started.md](docs/getting-started.md)
 - [docs/MIDDLEWARE.md](docs/MIDDLEWARE.md)
 - [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)
-- [docs/security.md](docs/security.md)
+- [docs/SECURITY.md](docs/SECURITY.md)
 - [docs/TESTING.md](docs/TESTING.md)
 
 ## Cross-Language Parity
 
-| Feature                   | Python               | Go                   | JavaScript           | Rust                 |
-|---------------------------|----------------------|----------------------|----------------------|----------------------|
-| Module facade             | `import loza`        | `import "loza"`      | `import loza`        | `use loza`           |
-| Configure                 | `loza.configure()`   | `loza.Configure()`   | `loza.configure()`   | `loza::configure()`  |
-| Start event               | `loza.start_event()` | `loza.StartEvent()`  | `loza.startEvent()`  | `loza::start_event()`|
-| Enrich                    | `loza.enrich()`      | `loza.Enrich()`      | `loza.enrich()`      | `loza::enrich()`     |
-| Checkpoint                | `loza.checkpoint()`  | `loza.Checkpoint()`  | `loza.checkpoint()`  | `loza::checkpoint()` |
-| Finish                    | `loza.finish()`      | `loza.Finish()`      | `loza.finish()`      | `loza::finish()`     |
-| Emit                      | `loza.emit()`        | `loza.Emit()`        | `loza.emit()`        | `loza::emit()`       |
-| Shutdown                  | `loza.shutdown()`    | `loza.Shutdown()`    | `loza.shutdown()`    | `loza::shutdown()`   |
-| Create instance           | `loza.create_loza()` | `loza.NewLogger()`   | `loza.createLoza()`  | `loza::new()`        |
-| Alias                     | `loza.alias()`       | `loza.Alias()`       | `loza.alias()`       | `loza::alias()`      |
-| String attr               | `loza.String()`      | `loza.String()`      | `loza.string()`      | `loza::String()`     |
-| Int attr                  | `loza.Int()`         | `loza.Int()`         | `loza.int()`         | `loza::Int()`        |
-| User ID                   | `loza.UserID()`      | `loza.UserID()`      | `loza.userID()`      | `loza::UserID()`     |
-| Feature flag              | `loza.FeatureFlag()` | `loza.FeatureFlag()` | `loza.featureFlag()` | `loza::FeatureFlag()`|
-| Middleware                 | `loza.middleware.*`  | `loza/http`          | `loza/middleware`    | `loza::middleware`   |
-| Test kit                  | `loza.testkit`       | `loza/testkit`       | `loza/testkit`       | `loza::testkit`      |
+| Feature                   | Python               | Go                               | JavaScript                    | Rust                 |
+|---------------------------|----------------------|----------------------------------|-------------------------------|----------------------|
+| Module facade             | `import loza`        | `import "loza"`                  | `import loza`                 | `use loza`           |
+| Configure                 | `loza.configure()`   | `loza.Configure()`               | `loza.configure()`            | `loza::configure()`  |
+| Start event               | `loza.start_event()` | `loza.StartEvent()`              | `loza.startEvent()`           | `loza::start_event()`|
+| Enrich                    | `loza.enrich()`      | `loza.Enrich()`                  | `loza.enrich()`               | `loza::enrich()`     |
+| Checkpoint                | `loza.checkpoint()`  | `loza.Checkpoint()`              | `loza.checkpoint()`           | `loza::checkpoint()` |
+| Finish                    | `loza.finish()`      | `loza.Finish()`                  | `loza.finish()`               | `loza::finish()`     |
+| Emit                      | `loza.emit()`        | `loza.Emit()`                    | `loza.emit()`                 | `loza::emit()`       |
+| Shutdown                  | `loza.shutdown()`    | `loza.Shutdown()`                | `loza.shutdown()`             | `loza::shutdown()`   |
+| Create instance           | `loza.create_loza()` | `loza.CreateLoza()` / `loza.New()` | `loza.createLoza()`         | `loza::create_loza()`|
+| Alias                     | `loza.alias()`       | `loza.Alias()`                   | `loza.alias()`                | `loza::alias()`      |
+| String attr               | `loza.String()`      | `loza.String()`                  | `loza.string()`               | `loza::String()`     |
+| Int attr                  | `loza.Int()`         | `loza.Int()`                     | `loza.int()`                  | `loza::Int()`        |
+| User ID                   | `loza.UserID()`      | `loza.UserID()`                  | `loza.userId()`               | `loza::UserID()`     |
+| Feature flag              | `loza.FeatureFlag()` | `loza.FeatureFlag()`             | `loza.featureFlag()`          | `loza::FeatureFlag()`|
+| Middleware                | `loza.middleware.*`  | `sdks/go/src/middleware/*`       | `@astraive/loza/middleware/*` | `loza::middleware`   |
+| Test kit                  | `loza.testkit`       | `sdks/go/src/testkit`            | `loza.testkit`                | `loza::testkit`      |

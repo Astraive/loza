@@ -40,7 +40,7 @@ func printUsage() {
 	fmt.Println("  worker       Manage worker binary")
 	fmt.Println("  cortex       Cortex operational memory commands")
 	fmt.Println("  emit         Emit events to collector")
-	fmt.Println("  query        Query events via SQL")
+	fmt.Println("  query        Query events via LQL (or --raw-sql for SQL)")
 	fmt.Println("  tail         Stream events from collector")
 	fmt.Println("  watch        Live event viewer with filters")
 	fmt.Println("  status       Show collector status")
