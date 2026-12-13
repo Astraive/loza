@@ -55,6 +55,50 @@ func (s *collectorBackedEventStore) FindByIncidentID(ctx context.Context, incide
 	return s.client.FindByIncidentID(ctx, incidentID, 1000)
 }
 
+func (s *collectorBackedEventStore) FindTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error) {
+	anchors := make(map[string]string, len(traceIDs))
+	seen := make(map[string]struct{}, len(traceIDs))
+	for _, traceID := range traceIDs {
+		if traceID == "" {
+			continue
+		}
+		if _, ok := seen[traceID]; ok {
+			continue
+		}
+		seen[traceID] = struct{}{}
+		events, err := s.client.FindByTraceID(ctx, traceID, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(events) > 0 && events[0] != nil && events[0].ID != "" {
+			anchors[traceID] = events[0].ID
+		}
+	}
+	return anchors, nil
+}
+
+func (s *collectorBackedEventStore) FindIncidentAnchorIDs(ctx context.Context, incidentIDs []string) (map[string]string, error) {
+	anchors := make(map[string]string, len(incidentIDs))
+	seen := make(map[string]struct{}, len(incidentIDs))
+	for _, incidentID := range incidentIDs {
+		if incidentID == "" {
+			continue
+		}
+		if _, ok := seen[incidentID]; ok {
+			continue
+		}
+		seen[incidentID] = struct{}{}
+		events, err := s.client.FindByIncidentID(ctx, incidentID, 1)
+		if err != nil {
+			return nil, err
+		}
+		if len(events) > 0 && events[0] != nil && events[0].ID != "" {
+			anchors[incidentID] = events[0].ID
+		}
+	}
+	return anchors, nil
+}
+
 func (s *collectorBackedEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
 	return s.client.FindByService(ctx, service, from, to, 1000)
 }
