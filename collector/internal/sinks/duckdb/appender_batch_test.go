@@ -264,15 +264,11 @@ func (c *countingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driv
 	if c.counters != nil {
 		c.counters.begins.Add(1)
 	}
-	var (
-		tx  driver.Tx
-		err error
-	)
-	if btx, ok := c.Conn.(driver.ConnBeginTx); ok {
-		tx, err = btx.BeginTx(ctx, opts)
-	} else {
-		tx, err = c.Conn.Begin()
+	btx, ok := c.Conn.(driver.ConnBeginTx)
+	if !ok {
+		return nil, fmt.Errorf("underlying connection %T does not implement driver.ConnBeginTx", c.Conn)
 	}
+	tx, err := btx.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
