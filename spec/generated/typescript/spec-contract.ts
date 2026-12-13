@@ -9,6 +9,10 @@ export const LOZA_INGEST_API_VERSION = "v1";
 export const MAX_EVENT_BYTES = 65536;
 export const MAX_BATCH_EVENTS = 1000;
 export const MAX_BATCH_BYTES = 1048576;
+export const MAX_ATTRS_DEPTH = 8;
+export const MAX_ATTR_KEY_LENGTH = 128;
+export const MAX_ATTR_VALUE_LENGTH = 4096;
+export const MAX_ERROR_STACK_LENGTH = 16384;
 
 export const TRANSPORT_DEFAULTS = {
   defaultContentType: "application/json",

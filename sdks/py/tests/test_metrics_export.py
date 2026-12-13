@@ -111,10 +111,11 @@ def test_rejection_reason_tracked() -> None:
     metrics = loza.NewMetricsCollector()
     logger = loza.New(loza.Test("test").with_metrics(metrics))
 
-    # Enrich stores the attribute without raising; rejection happens at emit time.
+    # Enrich stores the attributes without raising; rejection happens at emit time.
     ctx = logger.start_event(loza.Params(event="large_event"))
-    huge_value = "x" * 10_000_000
-    logger.enrich(ctx, loza.String("huge", huge_value))
+    chunk = "x" * 4000
+    for i in range(25):
+        logger.enrich(ctx, loza.String(f"huge_{i}", chunk))
     logger.finish(ctx, "success")
     payload = logger.emit(ctx)
 
@@ -129,7 +130,9 @@ def test_rejection_reason_exported() -> None:
     logger = loza.New(loza.Test("test").with_metrics(metrics))
 
     ctx = logger.start_event(loza.Params(event="large_event"))
-    logger.enrich(ctx, loza.String("huge", "x" * 10_000_000))
+    chunk = "x" * 4000
+    for i in range(25):
+        logger.enrich(ctx, loza.String(f"huge_{i}", chunk))
     logger.finish(ctx, "success")
     logger.emit(ctx)
 
