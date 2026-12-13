@@ -123,3 +123,69 @@ func TestCollectorSink_RejectsRemotePlaintextBearerHeader(t *testing.T) {
 		t.Fatalf("CollectorSink() error = %v, want plaintext Bearer-header rejection", err)
 	}
 }
+
+func TestConfigValidate_AllowsLoopbackPlaintextWithoutInsecure(t *testing.T) {
+	for _, endpoint := range []string{
+		"http://localhost:9308",
+		"HTTP://LOCALHOST:9308",
+		"http://127.0.0.1:9308",
+		"http://[::1]:9308",
+	} {
+		cfg := Config{
+			CollectorURL: endpoint,
+			Service:      "checkout",
+			APIKey:       "lz_sec_local_secret",
+			Insecure:     false,
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(%q) error = %v, want loopback HTTP allowed without Insecure", endpoint, err)
+		}
+	}
+}
+
+func TestConfigValidate_RejectsUppercaseRemotePlaintextAPIKey(t *testing.T) {
+	cfg := Config{
+		CollectorURL: "HTTP://collector.example.com",
+		Service:      "checkout",
+		APIKey:       "lz_sec_live_secret",
+		Insecure:     true,
+	}
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "require TLS") {
+		t.Fatalf("Validate() error = %v, want uppercase HTTP remote API-key rejection", err)
+	}
+}
+
+func TestCollectorClient_RejectsRemotePlaintextAPIKeyEvenWithInsecure(t *testing.T) {
+	client := NewCollectorClient(CollectorClientConfig{
+		Endpoint: "HTTP://collector.example.com",
+		APIKey:   "lz_sec_live_secret",
+		Insecure: true,
+	})
+	_, err := client.Ingest(context.Background(), nil)
+	if err == nil || !strings.Contains(err.Error(), "require TLS") {
+		t.Fatalf("Ingest() error = %v, want plaintext API-key rejection even with Insecure=true", err)
+	}
+}
+
+func TestCollectorClient_AllowsLoopbackPlaintextAPIKeyWithoutInsecure(t *testing.T) {
+	var gotAuthorization string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthorization = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	client := NewCollectorClient(CollectorClientConfig{
+		Endpoint: srv.URL,
+		APIKey:   "lz_sec_local_secret",
+		Insecure: false,
+		Client:   srv.Client(),
+	})
+	if err := client.Health(context.Background()); err != nil {
+		t.Fatalf("Health() error = %v, want loopback HTTP allowed without Insecure", err)
+	}
+	if gotAuthorization != "Bearer lz_sec_local_secret" {
+		t.Fatalf("Authorization = %q, want Bearer API key", gotAuthorization)
+	}
+}
