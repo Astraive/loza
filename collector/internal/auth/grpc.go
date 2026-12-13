@@ -74,12 +74,14 @@ var grpcMethodPolicies = map[string]grpcMethodPolicy{
 	"/loza.core.CollectorService/Ready":  {allowAuthenticatedOnly: true},
 	"/loza.core.CollectorIngest/Ping":    {allowAuthenticatedOnly: true},
 
-	"/loza.core.LogIngest/Push":                                 {requiredPermissions: []Permission{PermEventsWrite, PermLogsWrite}},
-	"/loza.core.LozaIngest/Ingest":                              {requiredPermissions: []Permission{PermEventsWrite}},
-	"/loza.core.LozaIngest/IngestStream":                        {requiredPermissions: []Permission{PermEventsWrite}},
-	"/loza.core.CollectorIngest/Ingest":                         {requiredPermissions: []Permission{PermEventsWrite}},
-	"/loza.core.CollectorIngest/IngestStream":                   {requiredPermissions: []Permission{PermEventsWrite}},
-	"/opentelemetry.proto.collector.logs.v1.LogsService/Export": {requiredPermissions: []Permission{PermLogsWrite, PermEventsWrite}},
+	"/loza.core.LogIngest/Push":                                       {requiredPermissions: []Permission{PermEventsWrite, PermLogsWrite}},
+	"/loza.core.LozaIngest/Ingest":                                    {requiredPermissions: []Permission{PermEventsWrite}},
+	"/loza.core.LozaIngest/IngestStream":                              {requiredPermissions: []Permission{PermEventsWrite}},
+	"/loza.core.CollectorIngest/Ingest":                               {requiredPermissions: []Permission{PermEventsWrite}},
+	"/loza.core.CollectorIngest/IngestStream":                         {requiredPermissions: []Permission{PermEventsWrite}},
+	"/opentelemetry.proto.collector.logs.v1.LogsService/Export":       {requiredPermissions: []Permission{PermLogsWrite, PermEventsWrite}},
+	"/opentelemetry.proto.collector.trace.v1.TraceService/Export":     {requiredPermissions: []Permission{PermTracesWrite}},
+	"/opentelemetry.proto.collector.metrics.v1.MetricsService/Export": {requiredPermissions: []Permission{PermMetricsWrite}},
 }
 
 // UnaryAuthInterceptor returns a gRPC unary server interceptor that validates
