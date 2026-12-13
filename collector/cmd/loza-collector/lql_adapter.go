@@ -2,14 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -183,7 +186,7 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     nil,
+		"schema":     req.Schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
@@ -213,7 +216,9 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 			OutputSchema []LQLColumn `json:"output_schema"`
 		} `json:"plan"`
 	}
-	if err := json.Unmarshal(response.Result, &body); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(response.Result))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
 		_ = c.killLocked()
 		c.restartFailures = 0
 		c.restartNotBefore = time.Time{}
@@ -226,10 +231,97 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		}
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
-	for _, parameter := range body.Plan.Parameters {
-		args = append(args, parameter.Value)
+	parameters := make([]CompiledParameter, 0, len(body.Plan.Parameters))
+	for index, parameter := range body.Plan.Parameters {
+		name := fmt.Sprintf("p%d", index)
+		typedValue, err := decodeCompiledParameterValue(parameter.LogicalType, parameter.Value)
+		if err != nil {
+			return ParameterizedPlan{}, NewLQLCompilerUnavailable(fmt.Errorf("decode compiled parameter %s (%s): %w", name, parameter.LogicalType, err))
+		}
+		args = append(args, typedValue)
+		parameters = append(parameters, CompiledParameter{
+			Name:        name,
+			LogicalType: parameter.LogicalType,
+			Value:       typedValue,
+		})
 	}
-	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+	return ParameterizedPlan{
+		SQL:          body.Plan.SQL,
+		Args:         args,
+		Parameters:   parameters,
+		OutputSchema: body.Plan.OutputSchema,
+		Limit:        req.Limit,
+	}, nil
+}
+
+func decodeCompiledParameterValue(logicalType string, raw any) (any, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(logicalType)) {
+	case "int", "duration":
+		switch v := raw.(type) {
+		case json.Number:
+			return v.Int64()
+		case int64:
+			return v, nil
+		case int:
+			return int64(v), nil
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+				return nil, fmt.Errorf("non-integer numeric value %v", v)
+			}
+			return int64(v), nil
+		case string:
+			return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		default:
+			return nil, fmt.Errorf("unsupported int value type %T", raw)
+		}
+	case "float", "decimal":
+		switch v := raw.(type) {
+		case json.Number:
+			return v.Float64()
+		case float64:
+			return v, nil
+		case int64:
+			return float64(v), nil
+		case int:
+			return float64(v), nil
+		case string:
+			return strconv.ParseFloat(strings.TrimSpace(v), 64)
+		default:
+			return nil, fmt.Errorf("unsupported float value type %T", raw)
+		}
+	case "bool":
+		switch v := raw.(type) {
+		case bool:
+			return v, nil
+		case string:
+			return strconv.ParseBool(strings.TrimSpace(v))
+		default:
+			return nil, fmt.Errorf("unsupported bool value type %T", raw)
+		}
+	case "string", "timestamp":
+		switch v := raw.(type) {
+		case string:
+			return v, nil
+		case json.Number:
+			return v.String(), nil
+		default:
+			return nil, fmt.Errorf("unsupported string value type %T", raw)
+		}
+	default:
+		if num, ok := raw.(json.Number); ok {
+			if i, err := num.Int64(); err == nil {
+				return i, nil
+			}
+			if f, err := num.Float64(); err == nil {
+				return f, nil
+			}
+			return num.String(), nil
+		}
+		return raw, nil
+	}
 }
 
 func (c *lqlStdioCompiler) Close(context.Context) error {

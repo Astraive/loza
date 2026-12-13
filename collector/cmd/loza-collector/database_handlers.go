@@ -26,27 +26,72 @@ type databaseQueryRequest struct {
 }
 
 func (s *collectorState) databaseConnection(name string) (database.Connection, time.Duration, error) {
+	connection, _, timeout, err := s.databaseConnectionWithConfig(name)
+	return connection, timeout, err
+}
+
+func (s *collectorState) databaseConnectionWithConfig(name string) (database.Connection, databaseConnectionConfig, time.Duration, error) {
+	cfg := s.config()
 	name = strings.TrimSpace(name)
 	if name == "" {
-		if s.config().storageConnection != "" {
-			name = s.config().storageConnection
+		if cfg.storageConnection != "" {
+			name = cfg.storageConnection
 		} else if s.queryConnection != nil {
-			return s.queryConnection, 10 * time.Second, nil
+			return s.queryConnection, legacyConnectionSchemaConfig(cfg, s.queryConnection), 10 * time.Second, nil
 		}
 	}
 	connection := s.databaseConnections[name]
 	if connection == nil {
 		if name == "primary" && s.queryConnection != nil && !s.queryConnectionAlreadyListed() {
-			return s.queryConnection, 10 * time.Second, nil
+			return s.queryConnection, legacyConnectionSchemaConfig(cfg, s.queryConnection), 10 * time.Second, nil
 		}
-		return nil, 0, fmt.Errorf("database connection %q not found", name)
+		return nil, databaseConnectionConfig{}, 0, fmt.Errorf("database connection %q not found", name)
 	}
-	for _, configured := range s.config().databaseConnections {
+	for _, configured := range cfg.databaseConnections {
 		if configured.name == name {
-			return connection, configured.queryTimeout, nil
+			resolved := configured
+			if strings.TrimSpace(resolved.backend) == "" {
+				resolved.backend = connection.Backend()
+			}
+			if strings.TrimSpace(resolved.table) == "" {
+				resolved.table = strings.TrimSpace(connection.Metadata().Table)
+			}
+			timeout := resolved.queryTimeout
+			if timeout <= 0 {
+				timeout = 10 * time.Second
+			}
+			return connection, resolved, timeout, nil
 		}
 	}
-	return connection, 10 * time.Second, nil
+	return connection, legacyConnectionSchemaConfig(cfg, connection), 10 * time.Second, nil
+}
+
+func legacyConnectionSchemaConfig(cfg collectorConfig, connection database.Connection) databaseConnectionConfig {
+	backend := ""
+	table := ""
+	name := ""
+	if connection != nil {
+		backend = connection.Backend()
+		meta := connection.Metadata()
+		table = strings.TrimSpace(meta.Table)
+		name = meta.Name
+	}
+	connCfg := databaseConnectionConfig{
+		name:    name,
+		backend: backend,
+		table:   table,
+	}
+	if strings.EqualFold(strings.TrimSpace(backend), "duckdb") {
+		if connCfg.table == "" {
+			connCfg.table = strings.TrimSpace(cfg.duckDBTable)
+		}
+		connCfg.rawColumn = strings.TrimSpace(cfg.duckDBRawColumn)
+		if len(cfg.duckDBSchema) > 0 {
+			connCfg.schema = withOwnershipProjections(cfg).duckDBSchema
+			connCfg.columnTypes = cfg.duckDBColumnTypes
+		}
+	}
+	return connCfg
 }
 
 func (s *collectorState) databaseScope(w http.ResponseWriter, r *http.Request) bool {
@@ -150,7 +195,9 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req databaseQueryRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.UseNumber()
+	if err := decoder.Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request"})
 		return
 	}
@@ -162,7 +209,7 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	if req.Limit <= 0 || req.Limit > 1000 {
 		req.Limit = 1000
 	}
-	connection, timeout, err := s.databaseConnection(req.Connection)
+	connection, connCfg, timeout, err := s.databaseConnectionWithConfig(req.Connection)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
 		return
@@ -175,23 +222,30 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
+	schemaDoc, err := buildConnectionLQLSchema(connection.Backend(), connCfg)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_schema"})
+		return
+	}
 	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
 		Target: connection.Backend(), Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
+		Schema: schemaDoc,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lql_compile_failed"})
 		return
 	}
-	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+	execArgs := planExecutionArgs(plan, connection.Backend())
+	if err := database.ValidateQuery(plan.SQL, execArgs...); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_query_plan"})
 		return
 	}
 	start := time.Now()
-	result, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, plan.Args...)
+	result, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, execArgs...)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed"})
 		return

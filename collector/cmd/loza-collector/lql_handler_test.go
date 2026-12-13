@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -105,5 +107,103 @@ func TestHandleLQLQueryRespectsStricterPlanLimit(t *testing.T) {
 	}
 	if connection.lastLimit != 3 {
 		t.Fatalf("connection limit = %d, want plan limit 3", connection.lastLimit)
+	}
+}
+
+type capturingLQLCompiler struct {
+	lastReq LQLCompileRequest
+	plan    ParameterizedPlan
+}
+
+func (c *capturingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+	c.lastReq = req
+	return c.plan, nil
+}
+func (*capturingLQLCompiler) Close(context.Context) error { return nil }
+
+func TestHandleLQLQuerySynthesizesSchemaAndPreservesInt64AndNamedParams(t *testing.T) {
+	connection := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "ch", Backend: "clickhouse"},
+	}
+	compiler := &capturingLQLCompiler{
+		plan: ParameterizedPlan{
+			SQL: "SELECT 1 FROM `loza_events` WHERE JSONExtractString(`loza_events`.`raw`, 'status_code') = {p0:Int64}",
+			Parameters: []CompiledParameter{
+				{Name: "p0", LogicalType: "int", Value: int64(9007199254740993)},
+			},
+			Args:  []any{int64(9007199254740993)},
+			Limit: 10,
+		},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "ch",
+				backend:      "clickhouse",
+				queryTimeout: time.Second,
+			}},
+		},
+		databaseConnections: map[string]database.Connection{"ch": connection},
+		lqlCompiler:         compiler,
+	}
+
+	body := `{"connection":"ch","query":"from events | where status_code == $code","parameters":{"code":{"type":"int","value":9007199254740993}},"limit":10}`
+	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(body))
+	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+	recorder := httptest.NewRecorder()
+
+	state.HandleLQLQuery(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	num, ok := compiler.lastReq.Parameters["code"].Value.(json.Number)
+	if !ok || num.String() != "9007199254740993" {
+		t.Fatalf("decoded parameter = %T(%#v), want json.Number(9007199254740993)", compiler.lastReq.Parameters["code"].Value, compiler.lastReq.Parameters["code"].Value)
+	}
+	if compiler.lastReq.Schema == nil {
+		t.Fatal("expected non-null synthesized v1 schema in Compile request")
+	}
+	events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
+	if events["physical"] != "loza_events" {
+		t.Fatalf("schema physical table = %v, want loza_events", events["physical"])
+	}
+	wantArgs := []any{database.NamedParameter{Name: "p0", Value: int64(9007199254740993)}}
+	if !reflect.DeepEqual(connection.lastArgs, wantArgs) {
+		t.Fatalf("connection args = %#v, want %#v", connection.lastArgs, wantArgs)
+	}
+}
+
+func TestHandleLQLQueryRejectsUnsafeSchemaIdentifiers(t *testing.T) {
+	connection := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "pg", Backend: "postgres"},
+	}
+	compiler := &capturingLQLCompiler{}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "pg",
+				backend:      "postgres",
+				table:        "loza_events; DROP TABLE users",
+				queryTimeout: time.Second,
+			}},
+		},
+		databaseConnections: map[string]database.Connection{"pg": connection},
+		lqlCompiler:         compiler,
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(`{"connection":"pg","query":"from events"}`))
+	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+	recorder := httptest.NewRecorder()
+
+	state.HandleLQLQuery(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if connection.queries != 0 {
+		t.Fatalf("unsafe schema should not reach database, got %d queries", connection.queries)
 	}
 }

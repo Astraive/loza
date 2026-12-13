@@ -72,6 +72,9 @@ func openNamedDuckDB(ctx context.Context, cfg collectorConfig, item databaseConn
 		_ = db.Close()
 		return nil, err
 	}
+	if strings.TrimSpace(item.table) == "" {
+		item.table = defaultTableForBackend("duckdb")
+	}
 	return &database.SQL{DB: db, Info: database.Metadata{
 		Name: item.name, Backend: "duckdb", Path: item.path, Database: item.database,
 		Table: item.table, Enabled: item.enabled,
@@ -89,6 +92,9 @@ func openNamedPostgres(ctx context.Context, cfg collectorConfig, item databaseCo
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(item.table) == "" {
+		item.table = defaultTableForBackend("postgres")
 	}
 	return &database.Postgres{Pool: pool, Info: database.Metadata{
 		Name: item.name, Backend: "postgres", Host: item.host, Port: item.port,
@@ -108,6 +114,9 @@ func openNamedClickHouse(ctx context.Context, cfg collectorConfig, item database
 	conn, err := clickhouse.Open(options)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(item.table) == "" {
+		item.table = defaultTableForBackend("clickhouse")
 	}
 	return &database.ClickHouse{Conn: conn, Info: database.Metadata{
 		Name: item.name, Backend: "clickhouse", Host: strings.Join(item.hosts, ","),

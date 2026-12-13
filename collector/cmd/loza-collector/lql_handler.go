@@ -46,17 +46,57 @@ type LQLCompileRequest struct {
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
 	Scope      LQLScope              `json:"scope"`
+	Schema     map[string]any        `json:"schema,omitempty"`
 }
 
-// ParameterizedPlan is the compiler output executed by DuckDB.
+// CompiledParameter preserves the ordered bind parameter name (p0, p1, ...),
+// LQL logical type, and typed Go value emitted by the LQL compiler.
+type CompiledParameter struct {
+	Name        string `json:"name"`
+	LogicalType string `json:"logical_type"`
+	Value       any    `json:"value"`
+}
+
+// ParameterizedPlan is the compiler output executed against a database connection.
 type ParameterizedPlan struct {
-	SQL          string      `json:"sql"`
-	Args         []any       `json:"-"`
-	OutputSchema []LQLColumn `json:"output_schema,omitempty"`
+	SQL          string              `json:"sql"`
+	Args         []any               `json:"-"`
+	Parameters   []CompiledParameter `json:"parameters,omitempty"`
+	OutputSchema []LQLColumn         `json:"output_schema,omitempty"`
 	// Limit is the compiler-enforced maximum result row count. It is threaded
 	// into the row collector so the driver stops materializing rows at the
 	// bound even when the generated SQL has no LIMIT clause.
 	Limit int `json:"limit,omitempty"`
+}
+
+// planExecutionArgs returns the ordered driver arguments for executing plan
+// against backend. For ClickHouse, named parameters are wrapped in
+// database.NamedParameter so ClickHouse binds p0..pN via clickhouse.WithParameters.
+func planExecutionArgs(plan ParameterizedPlan, backend string) []any {
+	isClickHouse := strings.EqualFold(strings.TrimSpace(backend), "clickhouse")
+	if len(plan.Parameters) > 0 {
+		out := make([]any, len(plan.Parameters))
+		for i, param := range plan.Parameters {
+			if isClickHouse {
+				out[i] = database.NamedParameter{Name: param.Name, Value: param.Value}
+			} else {
+				out[i] = param.Value
+			}
+		}
+		return out
+	}
+	if !isClickHouse || len(plan.Args) == 0 {
+		return plan.Args
+	}
+	out := make([]any, len(plan.Args))
+	for i, arg := range plan.Args {
+		if _, ok := arg.(database.NamedParameter); ok {
+			out[i] = arg
+			continue
+		}
+		out[i] = database.NamedParameter{Name: fmt.Sprintf("p%d", i), Value: arg}
+	}
+	return out
 }
 
 // planRowLimit returns the compiler's row bound, falling back to the request's
@@ -135,7 +175,9 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	}
 	requestID := fmt.Sprintf("lql_%d", time.Now().UTC().UnixNano())
 	var req LQLRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder.UseNumber()
+	if err := decoder.Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": err.Error()})
 		return
 	}
@@ -147,7 +189,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	if req.Limit <= 0 || req.Limit > 1000 {
 		req.Limit = 1000
 	}
-	connection, queryTimeout, err := s.databaseConnection(req.Connection)
+	connection, connCfg, queryTimeout, err := s.databaseConnectionWithConfig(req.Connection)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
 		return
@@ -156,6 +198,18 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	defer cancel()
 	if s.lqlCompiler == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+		return
+	}
+	schemaDoc, err := buildConnectionLQLSchema(connection.Backend(), connCfg)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "lql_compile_failed",
+			"diagnostics": []LQLDiagnostic{{
+				Code:     "invalid_schema",
+				Severity: "error",
+				Message:  err.Error(),
+			}},
+		})
 		return
 	}
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
@@ -167,6 +221,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 			Collector:   scope.Name,
 			Environment: scope.Environment,
 		},
+		Schema: schemaDoc,
 	})
 	if err != nil {
 		var compileErr *LQLCompileError
@@ -192,7 +247,8 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+	execArgs := planExecutionArgs(plan, connection.Backend())
+	if err := database.ValidateQuery(plan.SQL, execArgs...); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "lql_compile_failed",
 			"diagnostics": []LQLDiagnostic{{
@@ -204,7 +260,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	start := time.Now()
-	queryResult, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, plan.Args...)
+	queryResult, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, execArgs...)
 	if err != nil {
 		log.Error().Err(err).Str("request_id", requestID).Msg("lql query failed")
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed", "request_id": requestID})

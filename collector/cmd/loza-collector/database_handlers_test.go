@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 type fakeDatabaseConnection struct {
 	info      database.Metadata
 	lastLimit int
+	lastArgs  []any
 	queries   int
 }
 
@@ -24,8 +26,9 @@ func (f *fakeDatabaseConnection) Metadata() database.Metadata { return f.info }
 func (f *fakeDatabaseConnection) Query(ctx context.Context, query string, args ...any) (database.Result, error) {
 	return f.QueryWithLimit(ctx, 0, query, args...)
 }
-func (f *fakeDatabaseConnection) QueryWithLimit(_ context.Context, limit int, _ string, _ ...any) (database.Result, error) {
+func (f *fakeDatabaseConnection) QueryWithLimit(_ context.Context, limit int, _ string, args ...any) (database.Result, error) {
 	f.lastLimit = limit
+	f.lastArgs = append([]any(nil), args...)
 	f.queries++
 	return database.Result{Columns: []string{"value"}, Rows: [][]any{{"ok"}}}, nil
 }
@@ -373,6 +376,60 @@ func TestDatabaseConnectionTestReturnsStructuredUnhealthyResponse(t *testing.T) 
 	}
 	if strings.Contains(rec.Body.String(), "deadline") {
 		t.Fatalf("unhealthy response leaked internal error string: %s", rec.Body.String())
+	}
+}
+
+func TestHandleDatabaseQuerySynthesizesSchemaAndPreservesInt64Parameters(t *testing.T) {
+	connection := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "pg", Backend: "postgres"},
+	}
+	compiler := &capturingLQLCompiler{
+		plan: ParameterizedPlan{
+			SQL: `SELECT ("loza_events"."raw"::jsonb ->> 'event') FROM "loza_events" WHERE ("loza_events"."raw"::jsonb ->> 'status_code') = $1`,
+			Parameters: []CompiledParameter{
+				{Name: "p0", LogicalType: "int", Value: int64(9007199254740993)},
+			},
+			Args:  []any{int64(9007199254740993)},
+			Limit: 10,
+		},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "pg",
+				backend:      "postgres",
+				queryTimeout: time.Second,
+			}},
+		},
+		databaseConnections: map[string]database.Connection{"pg": connection},
+		lqlCompiler:         compiler,
+	}
+
+	body := `{"connection":"pg","query":"from events | where status_code == $code","parameters":{"code":{"type":"int","value":9007199254740993}},"limit":10}`
+	request := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/query", strings.NewReader(body))
+	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+	recorder := httptest.NewRecorder()
+
+	state.HandleDatabaseQuery(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	num, ok := compiler.lastReq.Parameters["code"].Value.(json.Number)
+	if !ok || num.String() != "9007199254740993" {
+		t.Fatalf("decoded parameter = %T(%#v), want json.Number(9007199254740993)", compiler.lastReq.Parameters["code"].Value, compiler.lastReq.Parameters["code"].Value)
+	}
+	if compiler.lastReq.Schema == nil {
+		t.Fatal("expected non-null synthesized v1 schema in Compile request")
+	}
+	events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
+	if events["physical"] != "loza_events" {
+		t.Fatalf("schema physical table = %v, want loza_events", events["physical"])
+	}
+	wantArgs := []any{int64(9007199254740993)}
+	if !reflect.DeepEqual(connection.lastArgs, wantArgs) {
+		t.Fatalf("connection args = %#v, want %#v", connection.lastArgs, wantArgs)
 	}
 }
 
