@@ -289,6 +289,7 @@ func (*syncTestStorage) Incidents() storage.IncidentStore       { return nil }
 func (*syncTestStorage) Signatures() storage.SignatureStore     { return nil }
 func (*syncTestStorage) Remediations() storage.RemediationStore { return nil }
 func (*syncTestStorage) Feedback() storage.FeedbackStore        { return nil }
+func (*syncTestStorage) Alerts() storage.AlertStore             { return nil }
 
 func TestSyncProcessorAppliesPIIRedaction(t *testing.T) {
 	cfg, err := config.Default()
