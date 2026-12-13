@@ -5,7 +5,9 @@ import hashlib
 import json
 import sys
 import time
-from contextvars import ContextVar
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import replace
 from datetime import datetime, timezone
 from threading import Condition, Lock, RLock
@@ -49,6 +51,26 @@ from ..generated.spec_contract import ValidationErrors, validate_event_payload
 # binding local to the current thread/task so concurrent requests do not see each
 # other's events.
 _current_event: ContextVar[EventContext | None] = ContextVar("loza_current_event", default=None)
+
+
+def set_current_event(ctx: EventContext | None) -> Token[EventContext | None]:
+    """Bind ``ctx`` as the active event in the current context and return its reset token."""
+    return _current_event.set(ctx)
+
+
+def reset_current_event(token: Token[EventContext | None]) -> None:
+    """Restore the active event binding captured by ``token``."""
+    _current_event.reset(token)
+
+
+@contextmanager
+def event_scope(ctx: EventContext | None) -> Iterator[EventContext | None]:
+    """Scope ``ctx`` as the active event and always restore the prior binding on exit."""
+    token = _current_event.set(ctx)
+    try:
+        yield ctx
+    finally:
+        _current_event.reset(token)
 
 
 class Logger:
@@ -776,6 +798,10 @@ class Logger:
         previous = _current_event.get()
         _current_event.set(None)
         return previous
+
+    def event_scope(self, ctx: EventContext | None):
+        """Return a context manager that binds ``ctx`` and restores the prior event on exit."""
+        return event_scope(ctx)
 
     def wrap(self, ctx: EventContext, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
