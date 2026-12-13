@@ -34,15 +34,19 @@ def _clone_fixture_repo(tmp_path: Path) -> Path:
 def test_extract_cli_spec_reads_real_go_source():
     spec = check_cli_docs.extract_cli_spec(REPO_ROOT)
 
-    assert len(spec.maturity) == 28
-    assert set(spec.commands) == set(spec.maturity)
+    assert len(spec.maturity) == 26
+    assert set(spec.maturity) <= set(spec.commands)
     assert spec.global_flags == {"--verbose", "--output"}
     assert spec.output_formats == {"csv", "json", "table", "text", "yaml"}
-    assert {"quarantine", "keys", "dlq", "cortex", "schema"} <= set(spec.commands)
-    assert set(spec.commands["quarantine"].subcommands) == {"list", "replay", "delete"}
+    assert {"keys", "dlq", "cortex", "schema"} <= set(spec.commands)
+    assert "quarantine" not in spec.commands
+    assert "watch" in spec.commands
+    assert "watch" not in spec.maturity
+    assert set(spec.commands["dlq"].subcommands) == {"list", "show", "delete", "replay", "replay-all"}
     assert set(spec.commands["keys"].subcommands) == {"create", "revoke", "rotate"}
     assert "-q" in spec.commands["query"].flags
     assert "--raw-sql" in spec.commands["query"].flags
+    assert {"--metrics", "--cortex", "--probe-ingest"} <= spec.commands["doctor"].flags
     assert "collector_url" in spec.config_top_keys
     assert "collector" not in spec.config_top_keys
     assert "LOZA_CLI_CONFIG" in spec.env_vars
@@ -72,8 +76,8 @@ def test_rejects_missing_command_and_wrong_maturity_in_readme(tmp_path: Path):
     repo = _clone_fixture_repo(tmp_path)
     readme = repo / "README.md"
     text = readme.read_text(encoding="utf-8")
-    # Remove quarantine row and change status maturity to beta.
-    lines = [line for line in text.splitlines() if not line.startswith("| `quarantine`")]
+    # Remove dlq row and change status maturity to beta.
+    lines = [line for line in text.splitlines() if not line.startswith("| `dlq`")]
     mutated = "\n".join(lines).replace(
         "| `status`     | stable", "| `status`     | beta"
     )
@@ -81,7 +85,7 @@ def test_rejects_missing_command_and_wrong_maturity_in_readme(tmp_path: Path):
 
     assert check_cli_docs.main(["--root", str(repo)]) == 1
     errors = check_cli_docs.check_docs(repo)
-    assert any("missing command(s): quarantine" in err for err in errors)
+    assert any("missing command(s): dlq" in err for err in errors)
     assert any("maturity for 'status'" in err for err in errors)
 
 
