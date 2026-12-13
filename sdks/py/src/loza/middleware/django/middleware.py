@@ -4,6 +4,7 @@ import sys
 import time
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.logger import reset_current_event, set_current_event
 
 
 def _route_from_match(request) -> str:
@@ -34,7 +35,9 @@ class LozaMiddleware:
                 service=self.service,
             ),
         )
+        token = None
         try:
+            token = set_current_event(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", request.META.get("HTTP_USER_AGENT", "")),
@@ -52,6 +55,11 @@ class LozaMiddleware:
             FinishError(ctx, exc, Bool("panic", True))
             raise
         finally:
+            if token is not None:
+                try:
+                    reset_current_event(token)
+                except BaseException:
+                    pass
             # Django resolves the URL while dispatching the view, after this
             # middleware has been entered. resolver_match is populated by then,
             # so prefer the route template over the high-cardinality path.
