@@ -641,7 +641,7 @@ pub fn ErrorStack(stack: impl Into<String>) -> Attr {
 }
 
 pub fn Retryable(value: bool) -> Attr {
-    Attr::new("error.retryable", Value::Bool(value))
+    Attr::new("error.retriable", Value::Bool(value))
 }
 
 // --- Domain helpers ---

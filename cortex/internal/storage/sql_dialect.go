@@ -9,15 +9,23 @@ import (
 // DuckDB and PostgreSQL so shared sub-store implementations can run against
 // both databases from a single canonical query definition.
 type sqlDialect struct {
-	numberedPlaceholders bool
-	quoteUserColumn      bool
-	graphBatchChunkSize  int
+	numberedPlaceholders     bool
+	quoteUserColumn          bool
+	graphBatchChunkSize      int
+	updateNodeTypeOnConflict bool
 }
 
 var (
-	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize}
-	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize}
+	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize, updateNodeTypeOnConflict: false}
+	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize, updateNodeTypeOnConflict: true}
 )
+
+func (d sqlDialect) nodeUpsertClause() string {
+	if d.updateNodeTypeOnConflict {
+		return " ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at"
+	}
+	return " ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at"
+}
 
 const (
 	duckdbEventCols   = `id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, user, tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at`

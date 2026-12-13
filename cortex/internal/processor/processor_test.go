@@ -154,12 +154,30 @@ func (f *fakeGraphStoreForProcessor) SaveNode(_ context.Context, node *models.No
 	return nil
 }
 
+func (f *fakeGraphStoreForProcessor) EnsureNode(_ context.Context, node *models.Node) error {
+	for _, existing := range f.nodes {
+		if existing.ID == node.ID {
+			return nil
+		}
+	}
+	f.nodes = append(f.nodes, node)
+	return nil
+}
+
 func (f *fakeGraphStoreForProcessor) GetNode(context.Context, string) (*models.Node, error) {
 	return nil, errors.New("not found")
 }
 
 func (f *fakeGraphStoreForProcessor) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
+}
+
+func (f *fakeGraphStoreForProcessor) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		res[id] = true
+	}
+	return res, nil
 }
 
 func (f *fakeGraphStoreForProcessor) SaveEdge(_ context.Context, edge *models.Edge) error {
@@ -1266,6 +1284,211 @@ func TestProcessBatchReturnsTopologyLookupError(t *testing.T) {
 }
 
 const linkType = "co_occurred"
+
+type transientFailGraphStore struct {
+	storage.GraphStore
+	failNextEdge bool
+	edgeErr      error
+}
+
+func (s *transientFailGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
+	if s.failNextEdge {
+		s.failNextEdge = false
+		return s.edgeErr
+	}
+	return s.GraphStore.SaveEdge(ctx, edge)
+}
+
+func (s *transientFailGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	if s.failNextEdge {
+		s.failNextEdge = false
+		return s.edgeErr
+	}
+	if batchStore, ok := s.GraphStore.(storage.BatchGraphStore); ok {
+		return batchStore.SaveBatch(ctx, nodes, edges)
+	}
+	for _, n := range nodes {
+		if err := s.GraphStore.SaveNode(ctx, n); err != nil {
+			return err
+		}
+	}
+	for _, e := range edges {
+		if err := s.GraphStore.SaveEdge(ctx, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestProcessorDuckDBExternalLinksCreateAndUpgradeStubNodes(t *testing.T) {
+	ctx := context.Background()
+	stor, err := storage.NewDuckDBStorage(filepath.Join(t.TempDir(), "processor-links.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	p := NewEventProcessor(stor.Events(), stor.Topology(), stor.Graph())
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 1. Direct ProcessEvent with an unmaterialized link target succeeds against real DuckDB FKs.
+	evt1 := &models.Event{
+		ID:         "evt-link-1",
+		Timestamp:  now,
+		Kind:       models.EventKindLog,
+		Service:    "checkout",
+		Provenance: "loza",
+		Links: []*models.EventLink{
+			{Type: string(models.EdgeTypeDependsOn), Target: "evt-future-target"},
+		},
+	}
+	if err := p.ProcessEvent(ctx, evt1); err != nil {
+		t.Fatalf("ProcessEvent with external link: %v", err)
+	}
+
+	stub, err := stor.Graph().GetNode(ctx, "evt-future-target")
+	if err != nil {
+		t.Fatalf("GetNode(stub): %v", err)
+	}
+	if err := stub.Validate(); err != nil {
+		t.Fatalf("stub node Validate(): %v", err)
+	}
+	if placeholder, _ := stub.Attributes["placeholder"].(bool); !placeholder {
+		t.Fatalf("stub node attributes = %v, want placeholder=true", stub.Attributes)
+	}
+
+	// 2. ProcessBatch with an unmaterialized link target succeeds.
+	evt2 := &models.Event{
+		ID:         "evt-link-2",
+		Timestamp:  now.Add(time.Second),
+		Kind:       models.EventKindLog,
+		Service:    "checkout",
+		Provenance: "loza",
+		Links: []*models.EventLink{
+			{Type: string(models.EdgeTypeDependsOn), Target: "evt-batch-target"},
+		},
+	}
+	if err := p.ProcessBatch(ctx, []*models.Event{evt2}); err != nil {
+		t.Fatalf("ProcessBatch with external link: %v", err)
+	}
+
+	// 3. ProcessJSONL with an unmaterialized link target succeeds.
+	jsonl := `{"id":"evt-link-3","timestamp":"2026-01-01T00:00:02Z","kind":"log","service":"checkout","provenance":"jsonl","links":[{"type":"depends_on","target":"evt-jsonl-target"}]}` + "\n"
+	if err := p.ProcessJSONL(ctx, strings.NewReader(jsonl)); err != nil {
+		t.Fatalf("ProcessJSONL with external link: %v", err)
+	}
+
+	// 4. When the real metric event for evt-future-target arrives later, SaveNode/SaveBatch upgrades
+	// type, label, and attributes without breaking existing edges.
+	realTarget := &models.Event{
+		ID:         "evt-future-target",
+		Timestamp:  now.Add(2 * time.Second),
+		Kind:       models.EventKindMetric,
+		Service:    "payments",
+		Provenance: "loza",
+		Raw:        map[string]any{"metric_name": "charge_latency_ms"},
+	}
+	if err := p.ProcessEvent(ctx, realTarget); err != nil {
+		t.Fatalf("ProcessEvent(real target): %v", err)
+	}
+
+	upgraded, err := stor.Graph().GetNode(ctx, "evt-future-target")
+	if err != nil {
+		t.Fatalf("GetNode(upgraded): %v", err)
+	}
+	if upgraded.Type != models.NodeTypeMetric {
+		t.Errorf("upgraded node type = %q, want %q", upgraded.Type, models.NodeTypeMetric)
+	}
+	if upgraded.Label != string(models.EventKindMetric) {
+		t.Errorf("upgraded node label = %q, want %q", upgraded.Label, models.EventKindMetric)
+	}
+	if upgraded.Attributes["service"] != "payments" {
+		t.Errorf("upgraded node attributes = %v, want service=payments", upgraded.Attributes)
+	}
+	if _, hasPlaceholder := upgraded.Attributes["placeholder"]; hasPlaceholder {
+		t.Errorf("upgraded node should not retain placeholder attribute: %v", upgraded.Attributes)
+	}
+
+	edges, err := stor.Graph().GetEdges(ctx, "evt-future-target", "")
+	if err != nil {
+		t.Fatalf("GetEdges(evt-future-target): %v", err)
+	}
+	var foundLinkEdge bool
+	for _, e := range edges {
+		if e.FromNodeID == "evt-link-1" && e.ToNodeID == "evt-future-target" {
+			foundLinkEdge = true
+		}
+	}
+	if !foundLinkEdge {
+		t.Fatalf("expected original link edge evt-link-1 -> evt-future-target to survive upgrade, got %+v", edges)
+	}
+}
+
+func TestProcessorDuckDBRetriesAfterInjectedGraphFailure(t *testing.T) {
+	ctx := context.Background()
+	stor, err := storage.NewDuckDBStorage(filepath.Join(t.TempDir(), "processor-retry.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	injectedErr := errors.New("transient graph write failure")
+	flakyGraph := &transientFailGraphStore{
+		GraphStore:   stor.Graph(),
+		failNextEdge: true,
+		edgeErr:      injectedErr,
+	}
+	p := NewEventProcessor(stor.Events(), stor.Topology(), flakyGraph)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// ProcessEvent fails on graph write after committing event; retry must succeed.
+	evt := &models.Event{
+		ID:         "evt-retry-1",
+		Timestamp:  now,
+		Kind:       models.EventKindLog,
+		Service:    "api",
+		Provenance: "loza",
+	}
+	if err := p.ProcessEvent(ctx, evt); !errors.Is(err, injectedErr) {
+		t.Fatalf("first ProcessEvent error = %v, want %v", err, injectedErr)
+	}
+	if err := p.ProcessEvent(ctx, evt); err != nil {
+		t.Fatalf("retry ProcessEvent should succeed without events PK collision, got: %v", err)
+	}
+
+	// ProcessBatch fails on graph write after committing batch; retry must succeed.
+	flakyGraph.failNextEdge = true
+	batch := []*models.Event{
+		{
+			ID:         "evt-retry-batch-1",
+			Timestamp:  now.Add(time.Second),
+			Kind:       models.EventKindLog,
+			Service:    "api",
+			TraceID:    "trace-retry",
+			Provenance: "loza",
+		},
+		{
+			ID:         "evt-retry-batch-2",
+			Timestamp:  now.Add(2 * time.Second),
+			Kind:       models.EventKindLog,
+			Service:    "db",
+			TraceID:    "trace-retry",
+			Provenance: "loza",
+		},
+	}
+	if err := p.ProcessBatch(ctx, batch); !errors.Is(err, injectedErr) {
+		t.Fatalf("first ProcessBatch error = %v, want %v", err, injectedErr)
+	}
+	if err := p.ProcessBatch(ctx, batch); err != nil {
+		t.Fatalf("retry ProcessBatch should succeed without events PK collision, got: %v", err)
+	}
+}
 
 type batchCapableEventStore struct {
 	fakeEventStore

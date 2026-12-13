@@ -44,21 +44,21 @@ func MiddlewareWithConfig(cfg Config) ginpkg.HandlerFunc {
 					if c.Writer.Status() < http.StatusBadRequest {
 						c.AbortWithStatus(http.StatusInternalServerError)
 					}
-					loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", c.Writer.Status()))
+					_ = loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", c.Writer.Status()))
 					_ = loza.Emit(ctx)
 					return
 				}
 				// The panic is intentionally propagated to the caller, but the
 				// event started above must still be finished and emitted so it
 				// is not orphaned when recovery is disabled.
-				loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", http.StatusInternalServerError))
+				_ = loza.FinishError(ctx, panicErr{value: rec}, loza.Int("status_code", http.StatusInternalServerError))
 				_ = loza.Emit(ctx)
 				panic(rec)
 			}
 			if len(c.Errors) > 0 {
-				loza.FinishError(ctx, c.Errors.Last(), loza.Int("status_code", c.Writer.Status()))
+				_ = loza.FinishError(ctx, c.Errors.Last(), loza.Int("status_code", c.Writer.Status()))
 			} else {
-				loza.Finish(ctx, "success", loza.Int("status_code", c.Writer.Status()))
+				_ = loza.Finish(ctx, "success", loza.Int("status_code", c.Writer.Status()))
 			}
 			_ = loza.Emit(ctx)
 		}()
