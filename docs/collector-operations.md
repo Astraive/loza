@@ -5,7 +5,7 @@
 | Endpoint | Method | Description | Response |
 |----------|--------|-------------|----------|
 | `/healthz` | GET | Liveness probe. Returns 200 if the process is running. | `{"status":"ok"}` |
-| `/readyz` | GET | Readiness probe. Returns 200 only when all sinks are connected and the collector can accept traffic. | `{"status":"ready"}` or `{"status":"not_ready","reason":"..."}` |
+| `/readyz` | GET | Readiness probe. Returns 200 only when all sinks are connected and the collector can accept traffic. | `{"status":"ready"}` or `{"status":"not_ready"}` |
 | `/metrics` | GET | Prometheus-compatible metrics endpoint. | Text exposition format |
 | `/status` | GET | Detailed operational status including queue depth, sink health, and uptime. | JSON object |
 
@@ -50,41 +50,20 @@ The collector exposes the following Prometheus metrics at `/metrics`:
 | `loza_collector_events_rejected_total` | Counter | Events rejected (all reasons) |
 | `loza_collector_events_deduped_total` | Counter | Events dropped by deduplication |
 | `loza_collector_inflight_events` | Gauge | Events currently in the processing pipeline |
-| `loza_collector_parse_errors_total` | Counter | Events that failed JSON/NDJSON parsing |
-
-### Schema Metrics
-
-| Metric | Type | Description |
-|--------|------|-------------|
-| `loza_collector_schema_validations_total` | Counter | Events that passed schema validation |
-| `loza_collector_schema_warnings_total` | Counter | Events with schema warnings (non-fatal) |
-| `loza_collector_schema_rejections_total` | Counter | Events rejected by schema validation |
 
 ### Sink Metrics
 
 | Metric | Type | Description |
 |--------|------|-------------|
 | `loza_collector_sink_write_errors_total` | Counter | Errors writing to any sink |
-| `loza_collector_sink_health` | Gauge | Per-sink health status (1=healthy, 0=unhealthy) |
-| `loza_collector_retry_attempts_total` | Counter | Total retry attempts across all sinks |
-| `loza_collector_retry_successes_total` | Counter | Successful retries |
-| `loza_collector_retry_failures_total` | Counter | Failed retries (exhausted attempts) |
-
-### DLQ Metrics
-
-| Metric | Type | Description |
-|--------|------|-------------|
-| `loza_collector_dlq_writes_total` | Counter | Events written to the dead letter queue |
-| `loza_collector_dlq_write_failures_total` | Counter | Failed DLQ write attempts |
-| `loza_collector_quarantine_writes_total` | Counter | Events moved to quarantine |
+| `loza_collector_sink_health` | Gauge | Collector sink health status (1=healthy, 0=unhealthy) |
 
 ### Storage Metrics
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `loza_collector_spool_bytes` | Gauge | Current spool directory size in bytes |
+| `loza_collector_spool_bytes` | Gauge | Current spool file size in bytes |
 | `loza_collector_queue_bytes` | Gauge | Current queue size in bytes |
-| `loza_collector_disk_full_errors_total` | Counter | Errors caused by disk full condition |
 | `loza_collector_disk_health` | Gauge | Disk health status (1=healthy, 0=unhealthy) |
 | `loza_collector_spool_health` | Gauge | Spool health status (1=healthy, 0=unhealthy) |
 | `loza_collector_ready` | Gauge | Overall readiness (1=ready, 0=not ready) |
@@ -96,6 +75,7 @@ The collector exposes the following Prometheus metrics at `/metrics`:
 | `loza_collector_cortex_bridge_flushes_total` | Counter | Flush cycles to cortex |
 | `loza_collector_cortex_bridge_events_total` | Counter | Events forwarded to cortex |
 | `loza_collector_cortex_bridge_errors_total` | Counter | Errors forwarding to cortex |
+| `loza_collector_cortex_bridge_dropped_total` | Counter | Events permanently dropped after async cortex bridge retry exhaustion |
 | `loza_collector_cortex_bridge_queue_depth` | Gauge | Events queued for cortex delivery |
 
 ## Grafana Dashboard Setup
@@ -145,10 +125,10 @@ rate(loza_collector_events_rejected_total[5m])
 rate(loza_collector_sink_write_errors_total[5m])
 ```
 
-**DLQ Depth**
+**Spool Size**
 
 ```promql
-loza_collector_dlq_writes_total - loza_collector_retry_successes_total
+loza_collector_spool_bytes
 ```
 
 **Queue Backpressure**

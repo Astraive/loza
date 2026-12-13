@@ -71,7 +71,7 @@ client := loza.New(loza.Config{
 ```yaml
 auth:
   enabled: true
-  server_secret: "${COLLECTOR_SERVER_SECRET}"
+  server_secret: "${COLLECTOR_AUTH_SERVER_SECRET}"
   cache_ttl: 60s
   negative_cache_ttl: 10s
   keys:

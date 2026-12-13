@@ -62,14 +62,21 @@ Then build and run the collector:
 ```bash
 cd collector
 go build -o loza-collector ./cmd/loza-collector
-./loza-collector --config configs/loza.local.yaml
+./loza-collector -c configs/loza.local.yaml
 ```
 
 ### Run with Default Config
 
+The default configuration (`loza-collector.defaults.yaml`) enables API-key authentication and encrypted storage, so export the required secrets first:
+
 ```bash
+export COLLECTOR_AUTH_SERVER_SECRET="$(openssl rand -hex 32)"
+export COLLECTOR_INGEST_KEY_SECRET="$(openssl rand -hex 24)"
+export COLLECTOR_ADMIN_KEY_SECRET="$(openssl rand -hex 24)"
+export LOZA_STORAGE_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+
 cd collector
-go run ./cmd/loza-collector --config loza-collector.defaults.yaml
+go run ./cmd/loza-collector -c loza-collector.defaults.yaml
 ```
 
 The collector starts on port 9308 by default. Verify it is running:
