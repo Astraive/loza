@@ -921,15 +921,15 @@ func TestHandleIngestBatchPropagatesOwnershipConflict(t *testing.T) {
 
 	ctx := publichttp.WithAuthorizedCollector(context.Background(), "collector-a", "staging")
 	forged := []byte(`{"event":"batch.forged","service":"svc","collector":"collector-b","environment":"prod"}`)
-	accepted, err := state.handleIngestBatch(ctx, [][]byte{forged})
+	res, err := state.handleIngestBatch(ctx, [][]byte{forged})
 	if err == nil {
-		t.Fatalf("expected ownership_conflict error from handleIngestBatch, got nil (accepted=%d)", accepted)
+		t.Fatalf("expected ownership_conflict error from handleIngestBatch, got nil (accepted=%d)", res.Accepted)
 	}
 	var gerr *governanceError
 	if !errors.As(err, &gerr) || gerr.Code != "ownership_conflict" {
 		t.Fatalf("expected ownership_conflict governanceError, got %T (%v)", err, err)
 	}
-	if accepted != 0 || len(sink.events) != 0 {
-		t.Fatalf("forged batch event was accepted/stored: accepted=%d stored=%d", accepted, len(sink.events))
+	if res.Accepted != 0 || len(sink.events) != 0 {
+		t.Fatalf("forged batch event was accepted/stored: accepted=%d stored=%d", res.Accepted, len(sink.events))
 	}
 }

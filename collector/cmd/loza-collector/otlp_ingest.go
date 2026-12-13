@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/astraive/loza/collector/internal/ingest"
 	"github.com/astraive/loza/collector/internal/otlpconv"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -39,6 +40,7 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 			if rejected > 0 {
 				resp.PartialSuccess = &collectorlogsv1.ExportLogsPartialSuccess{
 					RejectedLogRecords: rejected,
+					ErrorMessage:       "some log records failed validation",
 				}
 			}
 			return resp
@@ -59,6 +61,7 @@ func (s *collectorState) handleOTLPTraces(w http.ResponseWriter, r *http.Request
 			if rejected > 0 {
 				resp.PartialSuccess = &collectortracev1.ExportTracePartialSuccess{
 					RejectedSpans: rejected,
+					ErrorMessage:  "some spans failed validation",
 				}
 			}
 			return resp
@@ -79,6 +82,7 @@ func (s *collectorState) handleOTLPMetrics(w http.ResponseWriter, r *http.Reques
 			if rejected > 0 {
 				resp.PartialSuccess = &collectormetricsv1.ExportMetricsPartialSuccess{
 					RejectedDataPoints: rejected,
+					ErrorMessage:       "some metric data points failed validation",
 				}
 			}
 			return resp
@@ -168,34 +172,57 @@ func (s *collectorState) handleOTLPRequest(
 		return
 	}
 
-	accepted := 0
-	if len(events) > 0 {
-		accepted, err = s.handleIngestBatch(r.Context(), events)
-		if err != nil {
-			var gerr *governanceError
-			if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
-				return
-			}
-			logJSON("error", "collector_otlp_ingest_failed", map[string]any{"error": err.Error()})
-			if strings.HasPrefix(err.Error(), "rate_limited:") {
-				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate_limited", "message": "key event rate limit exceeded"})
-				return
-			}
-			if errors.As(err, &gerr) {
-				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": gerr.Code, "message": "OTLP ingestion temporarily throttled"})
-				return
-			}
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "otlp_ingest_failed", "message": "OTLP ingestion temporarily unavailable"})
+	if len(events) == 0 {
+		writeOTLPResponse(w, isProtobuf, buildResponse(0))
+		return
+	}
+
+	res, err := s.handleIngestBatch(r.Context(), events)
+	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
 			return
 		}
 	}
-
-	rejected := int64(len(events) - accepted)
-	if rejected < 0 {
-		rejected = 0
+	if ingest.IsThrottledError(err) {
+		logJSON("warn", "collector_otlp_ingest_throttled", map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"error":   "otlp_rate_limited",
+			"message": "OTLP ingestion rate limit exceeded",
+		})
+		return
 	}
-	writeOTLPResponse(w, isProtobuf, buildResponse(rejected))
+	if err != nil || res.Rejected > 0 {
+		fields := map[string]any{
+			"accepted": res.Accepted,
+			"rejected": res.Rejected,
+		}
+		if err != nil {
+			fields["error"] = err.Error()
+		} else if len(res.Errors) > 0 {
+			fields["error"] = res.Errors[0].Message
+		}
+		logJSON("error", "collector_otlp_ingest_failed", fields)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   "otlp_ingest_failed",
+			"message": "OTLP ingestion temporarily unavailable",
+		})
+		return
+	}
+	nonRetryable := res.Invalid + res.Quarantined
+	if res.Accepted == 0 && nonRetryable > 0 {
+		logJSON("warn", "collector_otlp_ingest_invalid", map[string]any{
+			"invalid":     res.Invalid,
+			"quarantined": res.Quarantined,
+		})
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":   "otlp_invalid_records",
+			"message": "all OTLP records failed validation",
+		})
+		return
+	}
+	writeOTLPResponse(w, isProtobuf, buildResponse(int64(nonRetryable)))
 }
 
 func readOTLPBody(r *http.Request, maxBodyBytes int64) ([]byte, int, string, string) {
