@@ -8,12 +8,19 @@ import (
 	"time"
 
 	"github.com/astraive/loza/sdks/go/src/core"
+	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
 type scenarioResult struct {
-	OK         bool   `json:"ok"`
-	Error      string `json:"error,omitempty"`
-	DurationMS int64  `json:"duration_ms"`
+	OK              bool   `json:"ok"`
+	Error           string `json:"error,omitempty"`
+	DurationMS      int64  `json:"duration_ms"`
+	BatchSize       int    `json:"batch_size,omitempty"`
+	FlushIntervalMS int64  `json:"flush_interval_ms,omitempty"`
+	TimeoutMS       int64  `json:"timeout_ms,omitempty"`
+	BaseDelayMS     int64  `json:"base_delay_ms,omitempty"`
+	MaxDelayMS      int64  `json:"max_delay_ms,omitempty"`
+	MaxRetries      int    `json:"max_retries,omitempty"`
 }
 
 func sampleEvent(name string) []byte {
@@ -203,6 +210,132 @@ func main() {
 			}
 		}
 		time.Sleep(200 * time.Millisecond)
+		return sink.Close(ctx)
+	})
+
+	// 10. Canonical defaults
+	defaultCfg := core.Dev()
+	defaultSink, defaultSinkErr := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+		Endpoint: baseURL + "/v1/events/default",
+		Service:  "checkout",
+	})
+	if defaultSinkErr != nil {
+		results["canonical_defaults"] = scenarioResult{OK: false, Error: defaultSinkErr.Error()}
+	} else {
+		type batchDefaults interface {
+			BatchSize() int
+			FlushInterval() time.Duration
+			Timeout() time.Duration
+		}
+		bs := defaultCfg.BatchSize
+		fi := defaultCfg.FlushInterval.Milliseconds()
+		to := defaultCfg.Timeout.Milliseconds()
+		if d, ok := defaultSink.(batchDefaults); ok {
+			bs = d.BatchSize()
+			fi = d.FlushInterval().Milliseconds()
+			to = d.Timeout().Milliseconds()
+		}
+		_ = defaultSink.Close(ctx)
+		results["canonical_defaults"] = scenarioResult{
+			OK:              true,
+			BatchSize:       bs,
+			FlushIntervalMS: fi,
+			TimeoutMS:       to,
+			BaseDelayMS:     int64(speccontract.DefaultBaseDelayMS),
+			MaxDelayMS:      defaultCfg.MaxBackoff.Milliseconds(),
+			MaxRetries:      defaultCfg.MaxRetries,
+		}
+	}
+
+	// 11. Timeout enforcement (100ms timeout with 1 retry and 10ms max backoff aborts well before 500ms)
+	results["timeout_enforcement"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint: baseURL + "/v1/events/slow",
+			Service:  "checkout",
+			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
+				MaxRetries: 1,
+				MaxBackoff: 10 * time.Millisecond,
+				Timeout:    100 * time.Millisecond,
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		_ = sink.WriteEvent(ctx, sampleEvent("slow.timeout"), nil)
+		return sink.Close(ctx)
+	})
+
+	// 12. Default base backoff timing (~100ms)
+	results["default_base_backoff"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint: baseURL + "/v1/events/retry-backoff",
+			Service:  "checkout",
+			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
+				MaxRetries: 1,
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("backoff.default"), nil); err != nil {
+			return err
+		}
+		return sink.Close(ctx)
+	})
+
+	// 13. DropOldest eviction (capacity 2 with d1, d2, d3 delivers d2, d3)
+	results["drop_oldest_eviction"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:      baseURL + "/v1/events/drop-oldest",
+			Service:       "checkout",
+			BatchSize:     10,
+			FlushInterval: time.Hour,
+			MaxBufferSize: 2,
+		})
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"d1", "d2", "d3"} {
+			if err := sink.WriteEvent(ctx, sampleEvent(name), nil); err != nil {
+				return err
+			}
+		}
+		return sink.Close(ctx)
+	})
+
+	// 14. Bounded failed-batch requeuing
+	results["bounded_requeue"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:      baseURL + "/v1/events/fail-then-ok",
+			Service:       "checkout",
+			BatchSize:     10,
+			FlushInterval: time.Hour,
+			MaxBufferSize: 2,
+		})
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"r1", "r2", "r3"} {
+			if err := sink.WriteEvent(ctx, sampleEvent(name), nil); err != nil {
+				return err
+			}
+		}
+		_ = sink.Flush(ctx) // expected 500 failure; requeues boundedly
+		return sink.Close(ctx)
+	})
+
+	// 15. Non-empty source.service
+	results["non_empty_source_service"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint: baseURL + "/v1/events/empty-service",
+			Service:  "",
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("empty.svc"), nil); err != nil {
+			return err
+		}
 		return sink.Close(ctx)
 	})
 

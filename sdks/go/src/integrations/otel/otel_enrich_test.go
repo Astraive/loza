@@ -66,10 +66,11 @@ func TestEnrichHelpersIgnoreMissingTraceBaggageAndAllowlist(t *testing.T) {
 	if attrs := TraceAttrs(context.Background()); attrs != nil {
 		t.Fatalf("invalid trace attrs = %#v", attrs)
 	}
-	if err := EnrichTrace(nil); err != nil {
+	var nilCtx context.Context
+	if err := EnrichTrace(nilCtx); err != nil {
 		t.Fatalf("EnrichTrace(nil): %v", err)
 	}
-	if err := EnrichBaggage(nil, "tenant"); err != nil {
+	if err := EnrichBaggage(nilCtx, "tenant"); err != nil {
 		t.Fatalf("EnrichBaggage(nil): %v", err)
 	}
 }

@@ -152,15 +152,6 @@ func TestExtractIPFromPeer_XFFIgnoredFromUntrustedPeer(t *testing.T) {
 	}
 }
 
-type fakeServerStream struct {
-	grpc.ServerStream
-	ctx context.Context
-}
-
-func (f *fakeServerStream) Context() context.Context {
-	return f.ctx
-}
-
 // TestGRPCInterceptors_AllowedIPsRejectsSpoofedXFF verifies both unary and
 // stream gRPC auth interceptors reject spoofed x-forwarded-for prefixes with
 // codes.PermissionDenied while allowing genuine allowlisted clients.
@@ -234,7 +225,7 @@ func TestGRPCInterceptors_AllowedIPsRejectsSpoofedXFF(t *testing.T) {
 
 		t.Run("stream/"+tt.name, func(t *testing.T) {
 			called := false
-			ss := &fakeServerStream{ctx: buildCtx(tt.xff...)}
+			ss := &stubServerStream{ctx: buildCtx(tt.xff...)}
 			err := stream(nil, ss, &grpc.StreamServerInfo{FullMethod: "/loza.core.LozaIngest/IngestStream"}, func(any, grpc.ServerStream) error {
 				called = true
 				return nil

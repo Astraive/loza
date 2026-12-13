@@ -84,10 +84,6 @@ func hashKeyString(s string) uint32 {
 	return h ^ (h >> 16)
 }
 
-func (n *trieNode) hasKeyChildren() bool {
-	return n.hasKeys
-}
-
 func (n *trieNode) lookupKeyBytes(raw []byte) *trieNode {
 	rlen := len(raw)
 	if rlen < 64 && (n.lenMask&(uint64(1)<<uint(rlen))) == 0 {
@@ -221,10 +217,9 @@ func finalizeTrie(n *trieNode) []int {
 		mask := uint32(size - 1)
 		var lenMask uint64
 		for _, kc := range n.keyChildren {
+			// Any key >= 64 disables fast lenMask rejection for >= 64 (already guarded by rlen < 64).
 			if len(kc.key) < 64 {
 				lenMask |= uint64(1) << uint(len(kc.key))
-			} else {
-				// Any key >= 64 disables fast lenMask rejection for >= 64 (already guarded by rlen < 64).
 			}
 			idx := hashKeyString(kc.key) & mask
 			for table[idx].node != nil {
