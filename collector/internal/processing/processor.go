@@ -16,7 +16,6 @@ import (
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/validation"
-	"github.com/redis/go-redis/v9"
 )
 
 var ErrInvalidEvent = errors.New("invalid event payload: expected JSON object")
@@ -43,11 +42,13 @@ type Config struct {
 	DedupeEnabled           bool
 	DedupeKey               string
 	DedupeWindow            time.Duration
+	DedupeLeaseTTL          time.Duration
 	DedupeBackend           string
 	DedupeRedisAddr         string
 	DedupeRedisPassword     string
 	DedupeRedisDB           int
 	DedupeRedisPrefix       string
+	DedupeStore             DedupeStore
 	ValidateJSONObjects     bool
 	OnDiskFull              func()
 	OnDLQWrite              func(n int64)
@@ -157,8 +158,28 @@ type Processor struct {
 	quarantineMu    sync.Mutex
 	dedupeCacheOnce sync.Once
 	dedupeCache     *DedupeCache
-	redisClient     *redis.Client
-	dedupePrefix    string
+	dedupeStore     DedupeStore
+	ownsDedupeStore bool
+}
+
+type skipDedupeCtxKey struct{}
+
+// WithSkipDedupe returns a derived context that instructs Processor.Process to
+// bypass deduplication. This is used when delivering already-spooled events
+// whose deduplication key was reserved and committed at ingest time.
+func WithSkipDedupe(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, skipDedupeCtxKey{}, true)
+}
+
+func shouldSkipDedupe(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipDedupeCtxKey{}).(bool)
+	return skip
 }
 
 // appendAll writes the whole buffer to an O_APPEND file, retrying failures.
@@ -215,31 +236,30 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		fallbackSink:   fallback,
 		rng:            rng,
 		dedupeCache:    NewDedupeCache(maxDedupeEntries),
-		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
-	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
-	switch dedupeBackend {
-	case "", "memory":
-	case "redis":
-		if strings.TrimSpace(cfg.DedupeRedisAddr) == "" {
-			return nil, errors.New("dedupe redis addr is required when dedupe backend is redis")
+	if cfg.DedupeStore != nil {
+		p.dedupeStore = cfg.DedupeStore
+		p.ownsDedupeStore = false
+	} else {
+		dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
+		switch dedupeBackend {
+		case "", "memory":
+			p.dedupeStore = p.dedupeCache
+		case "redis":
+			store, err := NewRedisDedupeStore(RedisDedupeOptions{
+				Addr:     cfg.DedupeRedisAddr,
+				Password: cfg.DedupeRedisPassword,
+				DB:       cfg.DedupeRedisDB,
+				Prefix:   cfg.DedupeRedisPrefix,
+			})
+			if err != nil {
+				return nil, err
+			}
+			p.dedupeStore = store
+			p.ownsDedupeStore = true
+		default:
+			return nil, fmt.Errorf("unsupported dedupe backend %q", cfg.DedupeBackend)
 		}
-		p.redisClient = redis.NewClient(&redis.Options{
-			Addr:     cfg.DedupeRedisAddr,
-			Password: cfg.DedupeRedisPassword,
-			DB:       cfg.DedupeRedisDB,
-			// Required so contexts passed to Redis commands (e.g. the bounded
-			// dedupe context in isDuplicate) actually cancel socket I/O.
-			ContextTimeoutEnabled: true,
-		})
-		pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := p.redisClient.Ping(pingCtx).Err(); err != nil {
-			_ = p.redisClient.Close()
-			return nil, fmt.Errorf("connect redis dedupe store: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported dedupe backend %q", cfg.DedupeBackend)
 	}
 	if cfg.DLQEnabled {
 		if strings.TrimSpace(cfg.DLQPath) == "" {
@@ -286,8 +306,8 @@ func (p *Processor) Close() error {
 			errs = append(errs, err.Error())
 		}
 	}
-	if p.redisClient != nil {
-		if err := p.redisClient.Close(); err != nil {
+	if p.ownsDedupeStore && p.dedupeStore != nil {
+		if err := p.dedupeStore.Close(); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -376,20 +396,45 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 		raw = redacted
 	}
 
-	if p.cfg.DedupeEnabled {
+	var (
+		dedupeKeyValue string
+		dedupeToken    string
+		dedupeStore    DedupeStore
+	)
+	if p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx) {
 		eventID, ok := validation.ExtractStringPath(raw, p.cfg.DedupeKey)
-		if ok {
-			duplicate, dedupeErr := p.isDuplicate(ctx, eventID)
+		if ok && strings.TrimSpace(eventID) != "" {
+			store := p.activeDedupeStore()
+			token := NewDedupeToken()
+			status, dedupeErr := store.Reserve(ctx, eventID, token, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
 			if dedupeErr != nil {
 				return Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}
 			}
-			if duplicate {
+			switch status {
+			case DedupeDuplicate:
 				return Result{Accepted: true, Deduped: true}
+			case DedupeInFlight:
+				return Result{Err: ErrDedupeInFlight}
+			case DedupeReserved:
+				dedupeKeyValue = eventID
+				dedupeToken = token
+				dedupeStore = store
 			}
 		}
 	}
 
 	outcome, err := p.deliverWithRetry(ctx, raw)
+	if dedupeStore != nil {
+		if err != nil {
+			if relErr := dedupeStore.Release(ctx, dedupeKeyValue, dedupeToken); relErr != nil && p.cfg.LogFunc != nil {
+				p.cfg.LogFunc("warn", "dedupe_release_failed", map[string]any{"error": relErr.Error()})
+			}
+		} else {
+			if commitErr := dedupeStore.Commit(ctx, dedupeKeyValue, dedupeToken, p.cfg.DedupeWindow); commitErr != nil && p.cfg.LogFunc != nil {
+				p.cfg.LogFunc("warn", "dedupe_commit_failed", map[string]any{"error": commitErr.Error()})
+			}
+		}
+	}
 	if p.shouldWriteDLQ(outcome) {
 		p.writeDLQ(raw, outcome.FirstError())
 	}
@@ -727,11 +772,6 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 // maxDedupeEntries caps the in-memory dedupe map to prevent unbounded growth.
 const maxDedupeEntries = 100_000
 
-// redisDedupeTimeout bounds each Redis dedupe operation so a slow or hung
-// Redis cannot block Process indefinitely. It is derived from the caller's
-// context so cancellation and earlier deadlines still take precedence.
-const redisDedupeTimeout = 3 * time.Second
-
 func (p *Processor) memoryDedupeCache() *DedupeCache {
 	p.dedupeCacheOnce.Do(func() {
 		if p.dedupeCache == nil {
@@ -741,22 +781,30 @@ func (p *Processor) memoryDedupeCache() *DedupeCache {
 	return p.dedupeCache
 }
 
+func (p *Processor) activeDedupeStore() DedupeStore {
+	if p.dedupeStore != nil {
+		return p.dedupeStore
+	}
+	return p.memoryDedupeCache()
+}
+
 func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
-	if p.redisClient != nil {
-		key := value
-		if strings.TrimSpace(p.dedupePrefix) != "" {
-			key = p.dedupePrefix + value
-		}
-		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
-		defer cancel()
-		ok, err := p.redisClient.SetNX(dedupeCtx, key, "1", p.cfg.DedupeWindow).Result()
+	if p.dedupeStore != nil && p.dedupeStore != p.dedupeCache {
+		token := NewDedupeToken()
+		status, err := p.dedupeStore.Reserve(ctx, value, token, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
 		if err != nil {
 			return false, err
 		}
-		return !ok, nil
+		if status == DedupeReserved {
+			if err := p.dedupeStore.Commit(ctx, value, token, p.cfg.DedupeWindow); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return true, nil
 	}
 	return p.memoryDedupeCache().SeenOrAdd(value, p.cfg.DedupeWindow), nil
 }

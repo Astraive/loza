@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/auth"
 	"github.com/astraive/loza/collector/internal/otlpconv"
+	"github.com/astraive/loza/collector/internal/processing"
 	"github.com/astraive/loza/collector/internal/version"
 	lozav1 "github.com/astraive/loza/gen/go/loza/core"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -269,6 +271,13 @@ func (s *lozaIngestSvcServer) IngestStream(stream lozav1.LozaIngest_IngestStream
 	}
 }
 
+func grpcIngestError(err error) error {
+	if errors.Is(err, processing.ErrDedupeInFlight) || errors.Is(err, processing.ErrDedupeUnavailable) {
+		return status.Errorf(codes.Unavailable, "ingest failed: %v", err)
+	}
+	return status.Errorf(codes.Internal, "ingest failed: %v", err)
+}
+
 func ingestGRPCBatch(ctx context.Context, state State, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
 	if batch == nil || batch.Events == nil {
 		return &lozav1.PushResponse{}, nil
@@ -293,7 +302,7 @@ func ingestGRPCBatch(ctx context.Context, state State, batch *lozav1.RawEventBat
 
 	accepted, err := state.Ingest(ctx, events)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "ingest failed: %v", err)
+		return nil, grpcIngestError(err)
 	}
 
 	resp.Accepted = int64(accepted)
@@ -313,7 +322,7 @@ func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1
 		return nil, status.Errorf(codes.InvalidArgument, "otlp conversion failed: %v", err)
 	}
 	if _, err := s.state.Ingest(ctx, events); err != nil {
-		return nil, status.Errorf(codes.Internal, "ingest failed: %v", err)
+		return nil, grpcIngestError(err)
 	}
 	return &collectorlogsv1.ExportLogsServiceResponse{}, nil
 }
@@ -366,7 +375,7 @@ func (s *collectorIngestServer) Ingest(ctx context.Context, batch *lozav1.Ingest
 	if len(rawEvents) > 0 {
 		n, err := s.state.Ingest(ctx, rawEvents)
 		if err != nil {
-			return nil, status.Errorf(codes.Internal, "ingest failed: %v", err)
+			return nil, grpcIngestError(err)
 		}
 		accepted = int64(n)
 		rejected = int64(len(rawEvents)) - accepted

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	processing "github.com/astraive/loza/collector/internal/processing"
 	"golang.org/x/time/rate"
 )
 
@@ -25,10 +26,12 @@ func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 // the kind of internal detail that must never be reflected to an OTLP client.
 type errorDedupeStore struct{ err error }
 
-func (s errorDedupeStore) SeenBefore(context.Context, string, time.Duration) (bool, error) {
-	return false, s.err
+func (s errorDedupeStore) Reserve(context.Context, string, string, time.Duration, time.Duration) (processing.DedupeStatus, error) {
+	return processing.DedupeReserved, s.err
 }
-func (s errorDedupeStore) Close() error { return nil }
+func (s errorDedupeStore) Commit(context.Context, string, string, time.Duration) error { return s.err }
+func (s errorDedupeStore) Release(context.Context, string, string) error               { return s.err }
+func (s errorDedupeStore) Close() error                                                { return nil }
 
 func captureCollectorLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()

@@ -212,27 +212,41 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
-			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
+			// For spool/hybrid mode, reserve at ingest time and commit only after
+			// persistence succeeds so failed spool or hybrid queue writes release
+			// the key and remain retryable.
+			var (
+				dedupeValue string
+				dedupeToken string
+			)
 			if s.dedupeEnabled() {
-				dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
-				if ok {
-					duplicate, err := s.isDuplicate(dedupeValue)
+				if val, ok := validation.ExtractStringPath(raw, s.config().dedupeKey); ok && strings.TrimSpace(val) != "" {
+					status, token, err := s.reserveDedupe(r.Context(), val)
 					if err != nil {
 						s.metrics.eventsRejected.Add(1)
 						resp.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
 						logJSON("error", "collector_dedupe_failed", map[string]any{"error": err.Error()})
 						continue
 					}
-					if duplicate {
+					switch status {
+					case processing.DedupeDuplicate:
 						s.metrics.eventsDeduped.Add(1)
 						s.metrics.eventsAccepted.Add(1)
 						resp.AddDuplicate(i, eventID)
 						continue
+					case processing.DedupeInFlight:
+						s.metrics.eventsRejected.Add(1)
+						resp.AddRejected(i, eventID, "dedupe_in_flight", processing.ErrDedupeInFlight.Error(), true)
+						continue
+					case processing.DedupeReserved:
+						dedupeValue = val
+						dedupeToken = token
 					}
 				}
 			}
 
 			if err := s.appendAndEnqueueSpool(raw); err != nil {
+				s.releaseDedupe(r.Context(), dedupeValue, dedupeToken)
 				s.metrics.eventsRejected.Add(1)
 				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
 				if isDiskFullErr(err) {
@@ -243,11 +257,13 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
 				if err := s.hybridQueueSink.WriteEvent(r.Context(), raw, nil); err != nil {
+					s.releaseDedupe(r.Context(), dedupeValue, dedupeToken)
 					s.metrics.eventsRejected.Add(1)
 					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
 					continue
 				}
 			}
+			s.commitDedupe(r.Context(), dedupeValue, dedupeToken)
 		} else {
 			// Direct mode - processor handles delivery with deduplication
 			result, err := s.processWithProcessor(r.Context(), raw)
@@ -288,12 +304,21 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			if result.Err != nil {
 				s.metrics.eventsRejected.Add(1)
 				code := "delivery_failed"
-				if errors.Is(result.Err, processing.ErrDedupeUnavailable) {
+				markSinkUnhealthy := true
+				switch {
+				case errors.Is(result.Err, processing.ErrDedupeInFlight):
+					code = "dedupe_in_flight"
+					markSinkUnhealthy = false
+				case errors.Is(result.Err, processing.ErrDedupeUnavailable):
 					code = "dedupe_unavailable"
 				}
 				resp.AddRejected(i, eventID, code, result.Err.Error(), true)
-				s.sinkHealthy.Store(false)
-				if code == "dedupe_unavailable" {
+				if markSinkUnhealthy {
+					s.sinkHealthy.Store(false)
+				}
+				if code == "dedupe_in_flight" {
+					logJSON("info", "collector_dedupe_in_flight", map[string]any{"event_id": eventID})
+				} else if code == "dedupe_unavailable" {
 					logJSON("error", "collector_dedupe_failed", map[string]any{"error": result.Err.Error()})
 				} else if s.config().reliabilityMode == "queue" {
 					logJSON("error", "collector_kafka_enqueue_failed", map[string]any{"error": result.Err.Error()})
@@ -515,24 +540,35 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			raw = prepared
 		}
 
-		if s.dedupeEnabled() {
-			eventID, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
-			if ok {
-				duplicate, err := s.isDuplicate(eventID)
-				if err != nil {
-					return accepted, fmt.Errorf("dedupe unavailable: %w", err)
-				}
-				if duplicate {
-					accepted++
-					s.metrics.eventsAccepted.Add(1)
-					s.metrics.eventsDeduped.Add(1)
-					continue
+		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
+			var (
+				dedupeValue string
+				dedupeToken string
+			)
+			if s.dedupeEnabled() {
+				if val, ok := validation.ExtractStringPath(raw, s.config().dedupeKey); ok && strings.TrimSpace(val) != "" {
+					status, token, err := s.reserveDedupe(ctx, val)
+					if err != nil {
+						return accepted, fmt.Errorf("dedupe unavailable: %w", err)
+					}
+					switch status {
+					case processing.DedupeDuplicate:
+						accepted++
+						s.metrics.eventsAccepted.Add(1)
+						s.metrics.eventsDeduped.Add(1)
+						continue
+					case processing.DedupeInFlight:
+						s.metrics.eventsRejected.Add(1)
+						return accepted, processing.ErrDedupeInFlight
+					case processing.DedupeReserved:
+						dedupeValue = val
+						dedupeToken = token
+					}
 				}
 			}
-		}
 
-		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
 			if err := s.appendAndEnqueueSpool(raw); err != nil {
+				s.releaseDedupe(ctx, dedupeValue, dedupeToken)
 				if isDiskFullErr(err) {
 					s.diskHealthy.Store(false)
 				}
@@ -541,9 +577,11 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			}
 			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
 				if err := s.hybridQueueSink.WriteEvent(ctx, raw, nil); err != nil {
+					s.releaseDedupe(ctx, dedupeValue, dedupeToken)
 					return accepted, err
 				}
 			}
+			s.commitDedupe(ctx, dedupeValue, dedupeToken)
 		} else {
 			result, err := s.processWithProcessor(ctx, raw)
 			if err != nil {
@@ -555,6 +593,8 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
 			if result.Deduped {
+				accepted++
+				s.metrics.eventsAccepted.Add(1)
 				s.metrics.eventsDeduped.Add(1)
 				continue
 			}
@@ -567,6 +607,14 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				continue
 			}
 			if result.Err != nil {
+				if errors.Is(result.Err, processing.ErrDedupeInFlight) {
+					s.metrics.eventsRejected.Add(1)
+					return accepted, processing.ErrDedupeInFlight
+				}
+				if errors.Is(result.Err, processing.ErrDedupeUnavailable) {
+					s.metrics.eventsRejected.Add(1)
+					return accepted, fmt.Errorf("dedupe unavailable: %w", result.Err)
+				}
 				s.sinkHealthy.Store(false)
 				if s.config().reliabilityMode == "queue" {
 					logJSON("error", "collector_kafka_enqueue_failed", map[string]any{"error": result.Err.Error()})

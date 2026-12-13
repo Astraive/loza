@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	processing "github.com/astraive/loza/collector/internal/processing"
 )
 
 const maxSpoolReplayRecordBytes = 16 * 1024 * 1024
@@ -350,7 +352,10 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	result, err := s.processWithProcessor(ctx, raw)
+	// Events in the spool were already deduplicated (reserved and committed)
+	// at ingest time; skip deduplication during asynchronous delivery so the
+	// shared dedupe store does not drop them as duplicates.
+	result, err := s.processWithProcessor(processing.WithSkipDedupe(ctx), raw)
 	if err != nil {
 		s.metrics.sinkWriteErrors.Add(1)
 		s.sinkHealthy.Store(false)

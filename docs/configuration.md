@@ -496,8 +496,14 @@ dedupe:
   enabled: true
   key: event_id                        # Field to dedupe on
   window: 1h                           # Dedup window duration
-  backend: memory                      # memory | redis (future)
+  backend: memory                      # memory | redis
+  redis_addr: 127.0.0.1:6379           # Required when backend is redis
+  redis_password: ""                   # Optional Redis password
+  redis_db: 0                          # Redis database index
+  redis_prefix: "loza:dedupe:"         # Optional Redis key prefix
 ```
+
+> **Upgrade note (Redis backend):** All collector ingest paths share a unified SHA-256 hashed Redis key format (`<redis_prefix><sha256(key)>`) with two-phase reserve/commit/release leases. Upgrading collectors using `dedupe.backend: redis` during an active `dedupe.window` may re-deliver in-window events once across the rollout boundary.
 
 ### `schema_governance`
 

@@ -257,6 +257,10 @@ func runCollector(cfg collectorConfig) error {
 
 	state.initRetention()
 
+	sharedDedupe, err := state.sharedDedupeStore()
+	if err != nil {
+		return fmt.Errorf("failed to initialize shared dedupe store: %w", err)
+	}
 	state.processor, err = processing.New(processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
 		RetryEnabled:            cfg.retryEnabled,
@@ -277,11 +281,8 @@ func runCollector(cfg collectorConfig) error {
 		DedupeEnabled:           state.dedupeEnabled(),
 		DedupeKey:               cfg.dedupeKey,
 		DedupeWindow:            cfg.dedupeWindow,
-		DedupeBackend:           cfg.dedupeBackend,
-		DedupeRedisAddr:         cfg.dedupeRedisAddr,
-		DedupeRedisPassword:     cfg.dedupeRedisPassword,
-		DedupeRedisDB:           cfg.dedupeRedisDB,
-		DedupeRedisPrefix:       cfg.dedupeRedisPrefix,
+		DedupeLeaseTTL:          cfg.dedupeLeaseTTL,
+		DedupeStore:             sharedDedupe,
 		OnDiskFull: func() {
 			state.diskHealthy.Store(false)
 		},

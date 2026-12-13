@@ -1,6 +1,7 @@
 package processing
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"time"
@@ -11,20 +12,32 @@ import (
 const DefaultMaxDedupeEntries = maxDedupeEntries
 
 // defaultExpiredPruneBudget bounds the number of expired head entries pruned
-// lazily per SeenOrAdd call so worst-case latency stays O(1) even after long
-// idle periods or dynamic window reductions.
+// lazily per call so worst-case latency stays O(1) even after long idle
+// periods or dynamic window reductions.
 const defaultExpiredPruneBudget = 64
 
+type dedupeEntryState uint8
+
+const (
+	dedupeEntryCommitted dedupeEntryState = iota
+	dedupeEntryInFlight
+)
+
 type dedupeEntry struct {
-	key    string
-	seenAt time.Time
-	prev   *dedupeEntry
-	next   *dedupeEntry
+	key          string
+	state        dedupeEntryState
+	token        string
+	seenAt       time.Time
+	leaseExpires time.Time
+	prev         *dedupeEntry
+	next         *dedupeEntry
 }
 
 // DedupeCache is a thread-safe, bounded, FIFO-ordered in-memory deduplication
-// cache. Lookups, insertions, expired-entry refreshes, and oldest-entry
-// evictions all run in O(1) time.
+// cache supporting both single-phase SeenOrAdd and two-phase
+// Reserve/Commit/Release lifecycles. Lookups, insertions, state transitions,
+// expired-entry refreshes, releases, and oldest-entry evictions all run in
+// O(1) time.
 type DedupeCache struct {
 	mu         sync.Mutex
 	maxEntries int
@@ -43,6 +56,152 @@ func NewDedupeCache(maxEntries int) *DedupeCache {
 		maxEntries: maxEntries,
 		entries:    make(map[string]*dedupeEntry),
 	}
+}
+
+func (c *DedupeCache) ensureInitLocked() {
+	if c.entries == nil {
+		c.entries = make(map[string]*dedupeEntry)
+	}
+	if c.maxEntries <= 0 {
+		c.maxEntries = DefaultMaxDedupeEntries
+	}
+}
+
+func isEntryExpired(e *dedupeEntry, window time.Duration, now time.Time) bool {
+	if e.state == dedupeEntryInFlight {
+		return !now.Before(e.leaseExpires)
+	}
+	return now.Sub(e.seenAt) > window
+}
+
+func (c *DedupeCache) pruneExpiredHeadLocked(window time.Duration, now time.Time) {
+	// Lazily prune expired entries from the oldest head with a fixed per-call
+	// budget so worst-case work per call remains O(1).
+	for pruned := 0; pruned < defaultExpiredPruneBudget && c.head != nil; pruned++ {
+		if !isEntryExpired(c.head, window, now) {
+			break
+		}
+		c.evictEntry(c.head)
+	}
+}
+
+// Reserve implements DedupeStore.Reserve using the current wall clock.
+func (c *DedupeCache) Reserve(_ context.Context, key, token string, window, leaseTTL time.Duration) (DedupeStatus, error) {
+	return c.ReserveAt(key, token, window, leaseTTL, time.Now()), nil
+}
+
+// ReserveAt attempts to acquire an in-flight reservation for key at timestamp now.
+//
+// Semantics:
+//   - Empty or whitespace-only keys return DedupeReserved without mutating state.
+//   - A committed entry within window returns DedupeDuplicate and retains its
+//     original seenAt timestamp and FIFO position (fixed, non-sliding window).
+//   - An active in-flight entry (now < leaseExpires) returns DedupeInFlight.
+//   - An expired committed or expired in-flight entry is taken over in-flight
+//     with the caller's token and new lease expiration, and moved to tail.
+//   - A new key is inserted in-flight at tail, evicting the oldest head entry
+//     if the cache is at capacity.
+func (c *DedupeCache) ReserveAt(key, token string, window, leaseTTL time.Duration, now time.Time) DedupeStatus {
+	if strings.TrimSpace(key) == "" {
+		return DedupeReserved
+	}
+
+	effectiveLease := EffectiveDedupeLeaseTTL(window, leaseTTL)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.ensureInitLocked()
+	c.pruneExpiredHeadLocked(window, now)
+
+	if entry, ok := c.entries[key]; ok {
+		if entry.state == dedupeEntryCommitted {
+			if now.Sub(entry.seenAt) <= window {
+				return DedupeDuplicate
+			}
+		} else if now.Before(entry.leaseExpires) {
+			return DedupeInFlight
+		}
+		entry.state = dedupeEntryInFlight
+		entry.token = token
+		entry.seenAt = now
+		entry.leaseExpires = now.Add(effectiveLease)
+		c.moveToBack(entry)
+		return DedupeReserved
+	}
+
+	if len(c.entries) >= c.maxEntries && c.head != nil {
+		c.evictEntry(c.head)
+	}
+
+	entry := &dedupeEntry{
+		key:          key,
+		state:        dedupeEntryInFlight,
+		token:        token,
+		seenAt:       now,
+		leaseExpires: now.Add(effectiveLease),
+	}
+	c.pushBack(entry)
+	c.entries[key] = entry
+	return DedupeReserved
+}
+
+// Commit implements DedupeStore.Commit using the current wall clock.
+func (c *DedupeCache) Commit(_ context.Context, key, token string, window time.Duration) error {
+	c.CommitAt(key, token, window, time.Now())
+	return nil
+}
+
+// CommitAt transitions an in-flight reservation to committed at timestamp now
+// if and only if the entry exists, is still in-flight, and matches token.
+// Returns true when the entry was committed.
+func (c *DedupeCache) CommitAt(key, token string, _ time.Duration, now time.Time) bool {
+	if strings.TrimSpace(key) == "" {
+		return true
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, ok := c.entries[key]
+	if !ok || entry.state != dedupeEntryInFlight || entry.token != token {
+		return false
+	}
+	entry.state = dedupeEntryCommitted
+	entry.token = ""
+	entry.seenAt = now
+	entry.leaseExpires = time.Time{}
+	c.moveToBack(entry)
+	return true
+}
+
+// Release implements DedupeStore.Release.
+func (c *DedupeCache) Release(_ context.Context, key, token string) error {
+	c.ReleaseKey(key, token)
+	return nil
+}
+
+// ReleaseKey removes an in-flight reservation in O(1) time if and only if the
+// entry exists, is in-flight, and matches token. Returns true when removed.
+func (c *DedupeCache) ReleaseKey(key, token string) bool {
+	if strings.TrimSpace(key) == "" {
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, ok := c.entries[key]
+	if !ok || entry.state != dedupeEntryInFlight || entry.token != token {
+		return false
+	}
+	c.evictEntry(entry)
+	return true
+}
+
+// Close implements DedupeStore.Close (no-op for in-memory cache).
+func (c *DedupeCache) Close() error {
+	return nil
 }
 
 // SeenOrAdd reports whether key has already been seen within window.
@@ -71,27 +230,17 @@ func (c *DedupeCache) SeenOrAddAt(key string, window time.Duration, now time.Tim
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.entries == nil {
-		c.entries = make(map[string]*dedupeEntry)
-	}
-	if c.maxEntries <= 0 {
-		c.maxEntries = DefaultMaxDedupeEntries
-	}
-
-	// Lazily prune expired entries from the oldest head with a fixed per-call
-	// budget so worst-case work per call remains O(1).
-	for pruned := 0; pruned < defaultExpiredPruneBudget && c.head != nil; pruned++ {
-		if now.Sub(c.head.seenAt) <= window {
-			break
-		}
-		c.evictEntry(c.head)
-	}
+	c.ensureInitLocked()
+	c.pruneExpiredHeadLocked(window, now)
 
 	if entry, ok := c.entries[key]; ok {
-		if now.Sub(entry.seenAt) <= window {
+		if !isEntryExpired(entry, window, now) {
 			return true
 		}
+		entry.state = dedupeEntryCommitted
+		entry.token = ""
 		entry.seenAt = now
+		entry.leaseExpires = time.Time{}
 		c.moveToBack(entry)
 		return false
 	}
@@ -102,6 +251,7 @@ func (c *DedupeCache) SeenOrAddAt(key string, window time.Duration, now time.Tim
 
 	entry := &dedupeEntry{
 		key:    key,
+		state:  dedupeEntryCommitted,
 		seenAt: now,
 	}
 	c.pushBack(entry)
