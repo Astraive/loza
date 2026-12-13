@@ -458,7 +458,7 @@ func (v *readOnlyEventView) Timers() []EventTimer {
 
 func defaultSchemaMap(ev EventView) map[string]any {
 	out := map[string]any{
-		"timestamp":      ev.Timestamp().UTC().Format(time.RFC3339),
+		"timestamp":      ev.Timestamp().UTC().Format("2006-01-02T15:04:05.000Z"),
 		"schema_version": firstNonEmpty(ev.SchemaVersion(), LOZA_SPEC_VERSION),
 		"event_version":  firstNonEmpty(ev.EventVersion(), LOZA_EVENT_VERSION),
 		"event_id":       ev.ID(),
@@ -548,7 +548,7 @@ func defaultSchemaMap(ev EventView) map[string]any {
 			"code":      err.Code,
 			"retriable": err.Retriable,
 			"cause":     err.Cause,
-			"stack":     err.Stack,
+			"stack":     truncateErrorStack(err.Stack),
 		}
 	}
 	if cps := ev.Checkpoints(); len(cps) > 0 {

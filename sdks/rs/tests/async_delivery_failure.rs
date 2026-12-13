@@ -37,10 +37,11 @@ fn full_batch_delivery_failure_is_reported_instead_of_swallowed() {
         .with_sink(sink.clone())
         .with_stats_handler(handler.clone()));
 
-    // Each encoded event is ~150 KiB; two of them exceed the 256 KiB batch limit
-    // and force the worker's fire-and-forget Event path to flush a full batch.
-    let payload = "x".repeat(150 * 1024);
-    for _ in 0..2 {
+    // Each encoded event is ~50 KiB (within the 64 KiB canonical event limit);
+    // six of them exceed the 256 KiB batch limit and force the worker's
+    // fire-and-forget Event path to flush a full batch.
+    let payload = "x".repeat(50 * 1024);
+    for _ in 0..6 {
         let mut ctx = logger.start_event(
             Params::new("async.delivery")
                 .with_kind("cli")
