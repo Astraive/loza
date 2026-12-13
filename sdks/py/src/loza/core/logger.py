@@ -24,7 +24,12 @@ from .config import (
     _collector_ingest_endpoint,
 )
 from .duplicate_policy import apply_duplicate
-from .errors import EventClosedError, EventValidationError
+from .errors import (
+    DeliveryError,
+    DuplicateEmitError,
+    EventClosedError,
+    EventValidationError,
+)
 from .hashing import secure_hash
 from .event import (
     EVENT_ACTIVE,
@@ -36,6 +41,7 @@ from .event import (
     Attr,
     EventContext,
     Params,
+    apply_value_limits,
     sanitize_event,
 )
 from .pipeline import EnqueueOutcome, MemoryOfflineBuffer, Pipeline
@@ -347,10 +353,14 @@ class Logger:
         if self._config.panic_recovery:
             try:
                 return self._emit_inner(ctx)
-            except BaseException:
+            except (DeliveryError, EventValidationError, EventClosedError, DuplicateEmitError):
+                raise
+            except Exception as exc:
                 ctx.event_state = EVENT_DELIVERY_FAILED
                 ctx.emitted = False
-                raise
+                ctx.emitted_payload = ""
+                self._notify_delivery_failed(ctx, exc)
+                return ""
         return self._emit_inner(ctx)
 
     def _emit_inner(self, ctx: EventContext) -> str:
@@ -382,11 +392,17 @@ class Logger:
             self._apply_duplicate_field_policy(ctx)
             self._enforce_attr_limit(ctx)
             safe_ctx = self._sanitize_event(ctx)
+            if self._config.security.max_field_bytes > 0 or self._config.security.max_attrs_depth > 0:
+                safe_ctx = apply_value_limits(
+                    safe_ctx,
+                    max_field_bytes=self._config.security.max_field_bytes,
+                    max_attrs_depth=self._config.security.max_attrs_depth,
+                )
             view = EventView(safe_ctx)
             payload = self._config.schema.encode(view)
             if self._config.redactor is not None:
                 payload = self._config.redactor(payload)
-            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
             if len(encoded.encode("utf-8")) > self._config.security.max_event_bytes:
                 if self._config.security.drop_oversized_events:
                     ctx.event_state = EVENT_EMITTED
@@ -415,18 +431,21 @@ class Logger:
                         ctx.emitted_payload = ""
                         return ""
                 else:
-                    delivery_failed = False
+                    first_sink_err: Exception | None = None
                     for sink in sinks:
                         try:
                             sink.write(encoded)
                         except Exception as sink_err:
-                            delivery_failed = True
+                            if first_sink_err is None:
+                                first_sink_err = sink_err
                             self._notify_delivery_failed(ctx, sink_err)
-                    if delivery_failed:
+                    if first_sink_err is not None:
                         ctx.event_state = EVENT_DELIVERY_FAILED
                         ctx.emitted = False
                         ctx.emitted_payload = ""
-                        return ""
+                        raise DeliveryError(
+                            f"delivery failed for event {ctx.event_id}: {first_sink_err}"
+                        ) from first_sink_err
             finally:
                 with self._lifecycle_cond:
                     self._inflight_ops -= 1
@@ -437,6 +456,8 @@ class Logger:
             ctx.emitted_payload = encoded
             self._notify_emit(ctx)
             return encoded
+        except DeliveryError:
+            raise
         except EventValidationError:
             ctx.event_state = EVENT_FAILED_VALIDATION
             ctx.emitted = False
@@ -450,7 +471,10 @@ class Logger:
         except Exception as exc:
             ctx.event_state = EVENT_DELIVERY_FAILED
             ctx.emitted = False
+            ctx.emitted_payload = ""
             self._notify_delivery_failed(ctx, exc)
+            if self._config.panic_recovery:
+                return ""
             raise
         finally:
             if self._metrics is not None:
@@ -841,7 +865,7 @@ class Logger:
             if isinstance(payload, dict):
                 payload.setdefault("duration_ms", checkpoint.get("at_ms", 0))
             payload = self._config.redactor(payload)
-            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+            encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
             if self._pipeline is not None:
                 self._pipeline.write_sync(encoded)
             else:
