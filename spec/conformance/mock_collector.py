@@ -60,12 +60,15 @@ class MockCollectorServer:
                     attempt = len(bucket)
 
                 status, resp_headers, body = parent._route(self.path, attempt, decoded_body)
-                self.send_response(status)
-                for k, v in resp_headers.items():
-                    self.send_header(k, v)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(status)
+                    for k, v in resp_headers.items():
+                        self.send_header(k, v)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
 
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
@@ -79,7 +82,13 @@ class MockCollectorServer:
     def _route(
         self, path: str, attempt: int, decoded_body: bytes
     ) -> tuple[int, dict[str, str], bytes]:
-        if path in ("/v1/events/default", "/v1/events/ndjson", "/v1/events/batch"):
+        if path in (
+            "/v1/events/default",
+            "/v1/events/ndjson",
+            "/v1/events/batch",
+            "/v1/events/drop-oldest",
+            "/v1/events/empty-service",
+        ):
             accepted = 1
             try:
                 if path == "/v1/events/ndjson":
@@ -94,6 +103,63 @@ class MockCollectorServer:
             body = json.dumps(
                 {
                     "request_id": f"req-{attempt}",
+                    "status": "accepted",
+                    "accepted": accepted,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/slow":
+            time.sleep(0.5)
+            body = json.dumps(
+                {
+                    "request_id": f"req-slow-{attempt}",
+                    "status": "accepted",
+                    "accepted": 1,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/retry-backoff":
+            if attempt == 1:
+                body = json.dumps(
+                    {"request_id": "req-backoff-1", "status": "rejected", "error": "temporarily_unavailable"}
+                ).encode("utf-8")
+                return 503, {"Content-Type": "application/json"}, body
+            body = json.dumps(
+                {
+                    "request_id": f"req-backoff-{attempt}",
+                    "status": "accepted",
+                    "accepted": 1,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/fail-then-ok":
+            if attempt == 1:
+                body = json.dumps(
+                    {"request_id": "req-requeue-1", "status": "rejected", "error": "collector_error"}
+                ).encode("utf-8")
+                return 500, {"Content-Type": "application/json"}, body
+            accepted = 1
+            try:
+                parsed = json.loads(decoded_body.decode("utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("events"), list):
+                    accepted = len(parsed["events"])
+            except Exception:
+                pass
+            body = json.dumps(
+                {
+                    "request_id": f"req-requeue-{attempt}",
                     "status": "accepted",
                     "accepted": accepted,
                     "rejected": 0,

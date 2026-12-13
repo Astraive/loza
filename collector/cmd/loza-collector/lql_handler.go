@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/database"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
 )
@@ -361,7 +363,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	start := time.Now()
-	queryResult, err := connection.QueryWithLimit(ctx, planRowLimit(plan, probeLimit), plan.SQL, plan.Args...)
+	queryResult, err := s.executeLQLPlan(ctx, connection, scope, plan, probeLimit)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 			return
@@ -418,4 +420,126 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		"limit_applied": pageSize,
 		"next_cursor":   nextCursor,
 	})
+}
+
+func (s *collectorState) executeLQLPlan(
+	ctx context.Context,
+	connection database.Connection,
+	scope publichttp.AuthorizedCollector,
+	plan ParameterizedPlan,
+	requestLimit int,
+) (database.Result, error) {
+	cfg := s.config()
+	if connection.Backend() == "duckdb" &&
+		connection.Metadata().Primary &&
+		cfg.duckDBStoreRaw &&
+		strings.TrimSpace(cfg.storageEncryptionKey) != "" &&
+		s.queryDB != nil {
+		return s.queryEncryptedPrimaryDuckDB(ctx, connection.Metadata(), scope, plan, requestLimit)
+	}
+	return connection.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, plan.Args...)
+}
+
+func (s *collectorState) queryEncryptedPrimaryDuckDB(
+	ctx context.Context,
+	meta database.Metadata,
+	scope publichttp.AuthorizedCollector,
+	plan ParameterizedPlan,
+	requestLimit int,
+) (database.Result, error) {
+	cfg := s.config()
+	tableIdent, err := quoteSQLIdent(cfg.duckDBTable)
+	if err != nil {
+		return database.Result{}, err
+	}
+	rawIdent, err := quoteSQLIdent(cfg.duckDBRawColumn)
+	if err != nil {
+		return database.Result{}, err
+	}
+
+	memDB, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		return database.Result{}, err
+	}
+	defer memDB.Close()
+	if _, err := memDB.ExecContext(ctx, "SET enable_external_access=false"); err != nil {
+		return database.Result{}, err
+	}
+	if err := ensureSchemaContext(ctx, memDB, cfg); err != nil {
+		return database.Result{}, err
+	}
+
+	readSQL := fmt.Sprintf(
+		"SELECT * FROM %s WHERE %s = ? AND %s = ?",
+		tableIdent,
+		collectorOwnershipColumn,
+		environmentOwnershipColumn,
+	)
+	rows, err := s.queryDB.QueryContext(ctx, readSQL, scope.Name, scope.Environment)
+	if err != nil {
+		return database.Result{}, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return database.Result{}, err
+	}
+	rawColIdx := -1
+	quotedCols := make([]string, len(cols))
+	placeholders := make([]string, len(cols))
+	for i, col := range cols {
+		if col == cfg.duckDBRawColumn {
+			rawColIdx = i
+		}
+		ident, err := quoteSQLIdent(col)
+		if err != nil {
+			return database.Result{}, err
+		}
+		quotedCols[i] = ident
+		placeholders[i] = "?"
+	}
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO %s (%s) VALUES (%s)",
+		tableIdent,
+		strings.Join(quotedCols, ", "),
+		strings.Join(placeholders, ", "),
+	)
+	_ = rawIdent
+
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return database.Result{}, err
+		}
+		if rawColIdx >= 0 && vals[rawColIdx] != nil {
+			var encrypted []byte
+			switch v := vals[rawColIdx].(type) {
+			case string:
+				encrypted = []byte(v)
+			case []byte:
+				encrypted = v
+			}
+			if len(encrypted) > 0 {
+				decrypted, err := duckdbsink.DecryptRaw(encrypted, cfg.storageEncryptionKey)
+				if err != nil {
+					continue
+				}
+				vals[rawColIdx] = string(decrypted)
+			}
+		}
+		if _, err := memDB.ExecContext(ctx, insertSQL, vals...); err != nil {
+			return database.Result{}, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return database.Result{}, err
+	}
+
+	memConn := &database.SQL{DB: memDB, Info: meta}
+	return memConn.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, plan.Args...)
 }

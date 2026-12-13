@@ -1048,6 +1048,120 @@ func TestCORTEXEnvOverride(t *testing.T) {
 	}
 }
 
+func TestLoadLocalConfigSucceedsWithStrictYAML(t *testing.T) {
+	localConfig := filepath.Join("..", "..", "configs", "local", "config.yaml")
+	cfg, err := Load(localConfig)
+	if err != nil {
+		t.Fatalf("Load(%s): %v", localConfig, err)
+	}
+	if cfg.Server.Host != "127.0.0.1" {
+		t.Fatalf("Server.Host = %q, want 127.0.0.1", cfg.Server.Host)
+	}
+	if cfg.Server.Port != 9312 {
+		t.Fatalf("Server.Port = %d, want 9312", cfg.Server.Port)
+	}
+	if cfg.Storage.Backend != "duckdb" {
+		t.Fatalf("Storage.Backend = %q, want duckdb", cfg.Storage.Backend)
+	}
+	if cfg.Storage.DuckDB.Path != "./cortex.local.db" {
+		t.Fatalf("Storage.DuckDB.Path = %q, want ./cortex.local.db", cfg.Storage.DuckDB.Path)
+	}
+	if cfg.Authentication.Enabled {
+		t.Fatal("Authentication.Enabled = true, want false for local dev config")
+	}
+}
+
+func TestLoadDevReturnsSelfContainedLocalConfig(t *testing.T) {
+	t.Setenv("CORTEX_ENV", "")
+	t.Setenv("CORTEX_API_KEYS", "")
+
+	cfg, err := LoadDev()
+	if err != nil {
+		t.Fatalf("LoadDev: %v", err)
+	}
+	if cfg.Server.Host != "127.0.0.1" {
+		t.Fatalf("Server.Host = %q, want 127.0.0.1", cfg.Server.Host)
+	}
+	if cfg.Server.Port != 9312 {
+		t.Fatalf("Server.Port = %d, want 9312", cfg.Server.Port)
+	}
+	if cfg.Storage.Backend != "duckdb" {
+		t.Fatalf("Storage.Backend = %q, want duckdb", cfg.Storage.Backend)
+	}
+	if cfg.Storage.DuckDB.Path != "./cortex.local.db" {
+		t.Fatalf("Storage.DuckDB.Path = %q, want ./cortex.local.db", cfg.Storage.DuckDB.Path)
+	}
+	if cfg.Authentication.Enabled {
+		t.Fatal("Authentication.Enabled = true, want false in dev mode")
+	}
+}
+
+func TestLoadDevAppliesEnvOverrides(t *testing.T) {
+	t.Setenv("CORTEX_ENV", "development")
+	t.Setenv("CORTEX_SERVER_PORT", "9412")
+	t.Setenv("CORTEX_DUCKDB_PATH", "/tmp/custom-dev.db")
+
+	cfg, err := LoadDev()
+	if err != nil {
+		t.Fatalf("LoadDev: %v", err)
+	}
+	if cfg.Server.Port != 9412 {
+		t.Fatalf("Server.Port = %d, want 9412", cfg.Server.Port)
+	}
+	if cfg.Storage.DuckDB.Path != "/tmp/custom-dev.db" {
+		t.Fatalf("Storage.DuckDB.Path = %q, want /tmp/custom-dev.db", cfg.Storage.DuckDB.Path)
+	}
+}
+
+func TestLoadDevRejectsProductionEnvironment(t *testing.T) {
+	for _, env := range []string{"production", "prod", " Production ", "PROD"} {
+		t.Run(strings.TrimSpace(env), func(t *testing.T) {
+			t.Setenv("CORTEX_ENV", env)
+			_, err := LoadDev()
+			if err == nil {
+				t.Fatalf("LoadDev() succeeded for CORTEX_ENV=%q, want error", env)
+			}
+			if !strings.Contains(err.Error(), "not allowed") {
+				t.Fatalf("LoadDev() error = %v, want production rejection message", err)
+			}
+		})
+	}
+}
+
+func TestBundledDefaultsKeepProductionSecurityAndActionableError(t *testing.T) {
+	defaultsPath := filepath.Join("..", "..", "configs", "loza-cortex.defaults.yaml")
+
+	t.Run("missing API keys fails with actionable guidance", func(t *testing.T) {
+		t.Setenv("CORTEX_API_KEYS", "")
+		_, err := Load(defaultsPath)
+		if err == nil {
+			t.Fatal("Load(defaults) succeeded without CORTEX_API_KEYS, want validation error")
+		}
+		for _, want := range []string{"at least one api key is required", "CORTEX_API_KEYS", "--dev", "configs/local/config.yaml"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected guidance %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("production defaults retain postgres TLS and auth", func(t *testing.T) {
+		t.Setenv("CORTEX_API_KEYS", "ops:test-key:admin")
+		cfg, err := Load(defaultsPath)
+		if err != nil {
+			t.Fatalf("Load(defaults) with CORTEX_API_KEYS: %v", err)
+		}
+		if cfg.Storage.Backend != "postgres" {
+			t.Fatalf("Storage.Backend = %q, want postgres", cfg.Storage.Backend)
+		}
+		if cfg.Storage.PostgreSQL.SSLMode != "require" {
+			t.Fatalf("Storage.PostgreSQL.SSLMode = %q, want require", cfg.Storage.PostgreSQL.SSLMode)
+		}
+		if !cfg.Authentication.Enabled {
+			t.Fatal("Authentication.Enabled = false, want true")
+		}
+	})
+}
+
 func writeBundledDefaults(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), bundledDefaultFilename)

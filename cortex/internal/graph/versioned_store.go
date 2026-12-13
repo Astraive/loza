@@ -53,12 +53,27 @@ func (s *VersionedGraphStore) SaveNode(ctx context.Context, node *models.Node) e
 	return nil
 }
 
+func (s *VersionedGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	if err := s.store.EnsureNode(ctx, node); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	nextRev := s.revision.Load() + 1
+	s.revision.Store(nextRev)
+	s.mu.Unlock()
+	return nil
+}
+
 func (s *VersionedGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
 	return s.store.GetNode(ctx, id)
 }
 
 func (s *VersionedGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
 	return s.store.ListNodes(ctx, nodeType, limit)
+}
+
+func (s *VersionedGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
+	return s.store.NodesExist(ctx, ids)
 }
 
 func (s *VersionedGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
