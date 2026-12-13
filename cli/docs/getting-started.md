@@ -65,7 +65,7 @@ The CLI authenticates with the collector using `Authorization: Bearer <key>`. Se
 # Production
 export LOZA_CLI_CONFIG=./loza-prod.yaml
 export LOZA_API_KEY=lz_sec_live_k_xxx_yyyy
-loza query -q "SELECT * FROM events LIMIT 10" --raw-sql --engine duckdb
+loza query -q "FROM events" --limit 10 --format json
 
 # Local dev (defaults to collector_url: http://127.0.0.1:9308)
 loza status
@@ -97,7 +97,7 @@ Shows the collector's uptime, version, configured sinks, and current event count
 loza query -q "FROM events" --limit 10 --format json
 ```
 
-Queries use LQL by default. Add `--raw-sql` to run SQL explicitly.
+Queries use LQL (LOZA Query Language), which the collector compiles and executes within your authorized collector and environment scope.
 
 ### Tail Events
 
@@ -125,9 +125,9 @@ Prints a sample envelope without sending it. Omit `--print` to send it to the co
 | Collector | `collector run`, `collector config`, `collector version` | Run and manage the collector |
 | Worker | `worker run`, `worker version` | Run the queue worker |
 | Schema | `schema validate`, `schema fetch`, `schema list`, `schema diff`, `schema publish`, `schema blueprint` | Validate, fetch, and manage event schemas |
-| Query | `query`, `tail`, `watch` | Query and stream events |
+| Query | `query`, `tail` | Query and stream events |
 | Status | `status`, `sinks`, `doctor` | Check system health |
-| DLQ & Quarantine | `dlq`, `quarantine`, `replay` | Inspect and replay dead letter queue and quarantined events |
+| DLQ | `dlq`, `replay` | Inspect and replay dead letter queue events |
 | Security | `keys create`, `keys revoke`, `keys rotate` | Manage API keys |
 | GDPR | `delete tenant`, `delete user`, `delete event` | Data deletion |
 | Audit | `audit pii`, `export` | PII audit and data export |

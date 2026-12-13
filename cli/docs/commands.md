@@ -20,7 +20,7 @@
 - `loza emit sample`
 - `loza query`
 - `loza tail`
-- `loza watch`
+- `loza watch` (deprecated alias for `loza tail`)
 - `loza status`
 - `loza sinks`
 - `loza sinks list`
@@ -31,9 +31,6 @@
 - `loza dlq delete <id>`
 - `loza dlq replay <id>`
 - `loza dlq replay-all`
-- `loza quarantine list`
-- `loza quarantine replay <id>`
-- `loza quarantine delete <id>`
 - `loza keys create`
 - `loza keys revoke <id>`
 - `loza keys rotate <id>`
