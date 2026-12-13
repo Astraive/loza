@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -112,7 +113,7 @@ func (s *collectorState) handleOTLPRequest(
 		return
 	}
 
-	scope, scoped := canonicalCollectorScope(r)
+	_, scoped := canonicalCollectorScope(r)
 	if isCanonicalCollectorRoute(r) && !scoped {
 		s.metrics.eventsRejected.Add(1)
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_missing", "message": "authorized collector scope is required"})
@@ -171,27 +172,19 @@ func (s *collectorState) handleOTLPRequest(
 		return
 	}
 
-	if scoped {
-		stampedEvents := make([][]byte, 0, len(events))
-		for _, raw := range events {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
-			if gerr != nil {
-				s.metrics.eventsInvalid.Add(1)
-				logJSON("warn", "collector_otlp_ownership_failed", map[string]any{"code": gerr.Code, "error": gerr.Message})
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": "failed to stamp collector ownership"})
-				return
-			}
-			stampedEvents = append(stampedEvents, stamped)
-		}
-		events = stampedEvents
-	}
-
 	if len(events) == 0 {
 		writeOTLPResponse(w, isProtobuf, buildResponse(0))
 		return
 	}
 
 	res, err := s.handleIngestBatch(r.Context(), events)
+	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
+	}
 	if ingest.IsThrottledError(err) {
 		logJSON("warn", "collector_otlp_ingest_throttled", map[string]any{"error": err.Error()})
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{

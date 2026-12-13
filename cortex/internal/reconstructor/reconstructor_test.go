@@ -27,6 +27,13 @@ func (f *fakeReconGraphStore) SaveNode(_ context.Context, node *models.Node) err
 	return nil
 }
 
+func (f *fakeReconGraphStore) EnsureNode(_ context.Context, node *models.Node) error {
+	if _, exists := f.nodes[node.ID]; !exists {
+		f.nodes[node.ID] = node
+	}
+	return nil
+}
+
 func (f *fakeReconGraphStore) GetNode(_ context.Context, id string) (*models.Node, error) {
 	if node, ok := f.nodes[id]; ok {
 		return node, nil
@@ -36,6 +43,16 @@ func (f *fakeReconGraphStore) GetNode(_ context.Context, id string) (*models.Nod
 
 func (f *fakeReconGraphStore) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
+}
+
+func (f *fakeReconGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if _, ok := f.nodes[id]; ok {
+			res[id] = true
+		}
+	}
+	return res, nil
 }
 
 func (f *fakeReconGraphStore) SaveEdge(_ context.Context, edge *models.Edge) error {
