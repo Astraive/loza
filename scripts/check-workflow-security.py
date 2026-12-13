@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Fail CI on unpinned GitHub Actions or broad top-level workflow permissions.
+"""Fail CI on unpinned GitHub Actions, broad permissions, or unisolated release jobs.
 
-This is a small, dependency-free enforcement check for the two rules that
-matter most for supply-chain safety in GitHub Actions:
+This is a small, dependency-free enforcement check for supply-chain safety in
+GitHub Actions:
 
 1. Every external ``uses:`` reference must have the form
    ``<owner>/<repo>@<40-character-sha>`` (local ``./`` reusable workflows are
@@ -10,6 +10,19 @@ matter most for supply-chain safety in GitHub Actions:
 2. Every workflow must declare a top-level ``permissions:`` block, and that
    block must not grant any ``write`` scope. Jobs that need write access must
    opt in explicitly with a job-level ``permissions:`` block.
+3. No job may bind ``secrets.*`` in a job-level ``env:`` block; secrets must
+   be scoped to the individual step that uses them.
+4. Write-privileged jobs must be isolated from read-only verification:
+   - When a workflow defines a ``dry_run`` input, every write-privileged job
+     and every caller job forwarding ``secrets:`` must guard against dry runs
+     with ``inputs.dry_run != true``.
+   - Verification jobs (e.g. ``verify``, ``validate``, ``test``, ``dry-run-*``)
+     must not request write permissions.
+   - Write-privileged jobs must not mix dependency install or test commands
+     (such as ``pip install``, ``bun install``, ``npm install``, ``go test``,
+     ``pytest``, ``cargo test``, or ``make proto``) with write permissions.
+5. Any ``docker/login-action`` step must be guarded by ``inputs.dry_run != true``
+   at the job or step level.
 
 Run from anywhere:
 
@@ -29,7 +42,252 @@ PINNED_ACTION_RE = re.compile(
     r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$"
 )
 SCOPE_RE = re.compile(r"^\s+([A-Za-z][A-Za-z0-9_-]*):\s*(\S+)")
+KEY_VALUE_RE = re.compile(r"^\s*([A-Za-z0-9_-]+):\s*(.*)$")
+DRY_RUN_INPUT_RE = re.compile(r"^\s+dry_run:\s*(?:#.*)?$")
+DRY_RUN_GUARD_RE = re.compile(
+    r"\binputs\.dry_run\s*!=\s*true\b|\binputs\.dry_run\s*==\s*false\b|!\s*inputs\.dry_run\b"
+)
+SECRETS_EXPR_RE = re.compile(r"\$\{\{[^}]*\bsecrets\.[A-Za-z0-9_]+")
+VERIFY_JOB_NAME_RE = re.compile(
+    r"^(?:verify|validate|test|lint|dry-run)(?:[-_].*)?$", re.IGNORECASE
+)
 WRITE_VALUES = {"write", "all"}
+
+UNSAFE_WRITE_STEP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bpip(?:3)?\s+install\b"), "pip install"),
+    (re.compile(r"\bbun\s+install\b"), "bun install"),
+    (re.compile(r"\bnpm\s+(?:install|ci)\b"), "npm install/ci"),
+    (re.compile(r"\byarn\s+install\b"), "yarn install"),
+    (re.compile(r"\bpnpm\s+install\b"), "pnpm install"),
+    (re.compile(r"\bcargo\s+install\b"), "cargo install"),
+    (re.compile(r"\bmake\s+proto\b"), "make proto"),
+    (re.compile(r"\bgo\s+test\b"), "go test"),
+    (re.compile(r"\bpytest\b"), "pytest"),
+    (re.compile(r"\bbun\s+(?:run\s+)?test\b"), "bun test"),
+    (re.compile(r"\bnpm\s+(?:run\s+)?test\b"), "npm test"),
+    (re.compile(r"\bcargo\s+test\b"), "cargo test"),
+)
+
+
+class StepInfo:
+    def __init__(self, lineno: int) -> None:
+        self.lineno = lineno
+        self.name: str | None = None
+        self.if_expr: str | None = None
+        self.uses: str | None = None
+        self.run_lines: list[tuple[int, str]] = []
+
+
+class JobInfo:
+    def __init__(self, job_id: str, lineno: int) -> None:
+        self.job_id = job_id
+        self.lineno = lineno
+        self.if_expr: str | None = None
+        self.uses: str | None = None
+        self.write_permissions: list[tuple[int, str, str]] = []
+        self.env_secrets: list[tuple[int, str]] = []
+        self.has_secrets_block = False
+        self.secrets_lineno: int | None = None
+        self.steps: list[StepInfo] = []
+
+
+def _strip_inline_comment(value: str) -> str:
+    """Remove trailing YAML comments outside quotes."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(value):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or value[idx - 1].isspace():
+                return value[:idx].strip()
+    return value.strip()
+
+
+def _is_dry_run_guarded(expr: str | None) -> bool:
+    return bool(expr and DRY_RUN_GUARD_RE.search(expr))
+
+
+def _has_dry_run_input(lines: list[str]) -> bool:
+    """Return True if the top-level ``on:`` block declares a ``dry_run:`` input."""
+    in_on = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            in_on = stripped.startswith("on:")
+            continue
+        if in_on and DRY_RUN_INPUT_RE.match(line):
+            return True
+    return False
+
+
+def _parse_jobs(lines: list[str]) -> list[JobInfo]:
+    """Parse job-level blocks under the top-level ``jobs:`` mapping."""
+    jobs_start = None
+    for idx, line in enumerate(lines):
+        if line.startswith("jobs:"):
+            jobs_start = idx + 1
+            break
+    if jobs_start is None:
+        return []
+
+    jobs: list[JobInfo] = []
+    job_indent: int | None = None
+    current_job: JobInfo | None = None
+    prop_indent: int | None = None
+    section: str | None = None
+
+    step_indent: int | None = None
+    current_step: StepInfo | None = None
+    in_run_block = False
+    run_block_indent: int | None = None
+
+    for idx in range(jobs_start, len(lines)):
+        line = lines[idx]
+        lineno = idx + 1
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        indent = len(line) - len(line.lstrip())
+
+        if in_run_block and current_step is not None and run_block_indent is not None:
+            if indent > run_block_indent:
+                current_step.run_lines.append((lineno, line[run_block_indent:]))
+                continue
+            in_run_block = False
+            run_block_indent = None
+
+        if stripped.startswith("#"):
+            continue
+
+        if indent == 0:
+            break  # end of top-level jobs: block
+
+        if job_indent is None:
+            job_indent = indent
+
+        if indent == job_indent:
+            kv = KEY_VALUE_RE.match(line)
+            if kv is None:
+                continue
+            current_job = JobInfo(job_id=kv.group(1), lineno=lineno)
+            jobs.append(current_job)
+            prop_indent = None
+            section = None
+            step_indent = None
+            current_step = None
+            continue
+
+        if current_job is None:
+            continue
+
+        if prop_indent is None:
+            prop_indent = indent
+
+        if indent == prop_indent:
+            kv = KEY_VALUE_RE.match(line)
+            if kv is None:
+                continue
+            key = kv.group(1)
+            raw_val = _strip_inline_comment(kv.group(2))
+            section = None
+            step_indent = None
+            current_step = None
+
+            if key == "if":
+                current_job.if_expr = raw_val
+            elif key == "uses":
+                current_job.uses = raw_val
+            elif key == "permissions":
+                section = "permissions"
+                if raw_val.lower() in WRITE_VALUES | {"write-all"}:
+                    current_job.write_permissions.append((lineno, "permissions", raw_val.lower()))
+            elif key == "env":
+                section = "env"
+            elif key == "secrets":
+                section = "secrets"
+                current_job.has_secrets_block = True
+                current_job.secrets_lineno = lineno
+            elif key == "steps":
+                section = "steps"
+            continue
+
+        if indent > prop_indent:
+            if section == "permissions":
+                scope_match = SCOPE_RE.match(line)
+                if scope_match is not None:
+                    scope, val = scope_match.group(1), _strip_inline_comment(scope_match.group(2)).lower()
+                    if val in WRITE_VALUES:
+                        current_job.write_permissions.append((lineno, scope, val))
+            elif section == "env":
+                kv = KEY_VALUE_RE.match(line)
+                if kv is not None and SECRETS_EXPR_RE.search(kv.group(2)):
+                    current_job.env_secrets.append((lineno, kv.group(1)))
+            elif section == "steps":
+                if stripped.startswith("- ") or stripped == "-":
+                    if step_indent is None:
+                        step_indent = indent
+                    if indent == step_indent:
+                        current_step = StepInfo(lineno=lineno)
+                        current_job.steps.append(current_step)
+                        remainder = stripped[2:].strip() if stripped.startswith("- ") else ""
+                        if remainder:
+                            kv = KEY_VALUE_RE.match(remainder)
+                            if kv is not None:
+                                _apply_step_field(
+                                    current_step,
+                                    kv.group(1),
+                                    kv.group(2),
+                                    lineno,
+                                    indent + 2,
+                                )
+                                if kv.group(1) == "run" and _is_block_scalar(kv.group(2)):
+                                    in_run_block = True
+                                    run_block_indent = indent + 2
+                        continue
+
+                if current_step is not None and step_indent is not None and indent > step_indent:
+                    # Only inspect direct properties of the step (skip nested with:/env:)
+                    if indent == step_indent + 2:
+                        kv = KEY_VALUE_RE.match(line)
+                        if kv is not None:
+                            _apply_step_field(
+                                current_step,
+                                kv.group(1),
+                                kv.group(2),
+                                lineno,
+                                indent,
+                            )
+                            if kv.group(1) == "run" and _is_block_scalar(kv.group(2)):
+                                in_run_block = True
+                                run_block_indent = indent
+
+    return jobs
+
+
+def _is_block_scalar(raw_val: str) -> bool:
+    val = _strip_inline_comment(raw_val)
+    return val in {"|", "|-", "|+", ">", ">-", ">+"}
+
+
+def _apply_step_field(
+    step: StepInfo, key: str, raw_val: str, lineno: int, _key_indent: int
+) -> None:
+    val = _strip_inline_comment(raw_val)
+    if key == "name":
+        step.name = val
+    elif key == "if":
+        step.if_expr = val
+    elif key == "uses":
+        step.uses = val
+    elif key == "run" and val and not _is_block_scalar(raw_val):
+        step.run_lines.append((lineno, val))
 
 
 def check_file(text: str, name: str = "<workflow>") -> list[str]:
@@ -84,6 +342,58 @@ def check_file(text: str, name: str = "<workflow>") -> list[str]:
                 f"{name}:{offset}: top-level permission '{scope}: {value}' is "
                 "too broad; move it to the job that needs it"
             )
+
+    # Rules 3-5: job-level secret scoping, write-job isolation, and registry login guards.
+    has_dry_run = _has_dry_run_input(lines)
+    for job in _parse_jobs(lines):
+        job_guarded = _is_dry_run_guarded(job.if_expr)
+
+        # Rule 3: no secrets bound in job-level env:.
+        for env_lineno, env_key in job.env_secrets:
+            findings.append(
+                f"{name}:{env_lineno}: job '{job.job_id}' binds secret in job-level "
+                f"env '{env_key}'; pass secrets only to the step that needs them"
+            )
+
+        # Rule 4: write-privileged job isolation and dry_run guard.
+        if job.write_permissions:
+            if has_dry_run and not job_guarded:
+                findings.append(
+                    f"{name}:{job.lineno}: write-privileged job '{job.job_id}' must be "
+                    "guarded by 'inputs.dry_run != true'"
+                )
+            if job.uses is None and VERIFY_JOB_NAME_RE.match(job.job_id):
+                findings.append(
+                    f"{name}:{job.lineno}: verification job '{job.job_id}' must not "
+                    "request write permissions"
+                )
+            for step in job.steps:
+                for run_lineno, run_line in step.run_lines:
+                    if run_line.lstrip().startswith("#"):
+                        continue
+                    for pattern, label in UNSAFE_WRITE_STEP_PATTERNS:
+                        if pattern.search(run_line):
+                            findings.append(
+                                f"{name}:{run_lineno}: write-privileged job '{job.job_id}' "
+                                f"runs '{label}'; move dependency install and test steps to "
+                                "a read-only verify job"
+                            )
+
+        # Rule 4b: caller jobs forwarding secrets must guard against dry_run.
+        if has_dry_run and job.has_secrets_block and not job_guarded:
+            findings.append(
+                f"{name}:{job.secrets_lineno or job.lineno}: job '{job.job_id}' forwards "
+                "secrets without an 'inputs.dry_run != true' guard"
+            )
+
+        # Rule 5: docker/login-action must be guarded by inputs.dry_run != true.
+        for step in job.steps:
+            if step.uses and step.uses.startswith("docker/login-action@"):
+                if not (job_guarded or _is_dry_run_guarded(step.if_expr)):
+                    findings.append(
+                        f"{name}:{step.lineno}: docker/login-action in job '{job.job_id}' "
+                        "must be guarded by 'inputs.dry_run != true'"
+                    )
 
     return findings
 
