@@ -59,53 +59,95 @@ func TestExecuteWebSocketAction_IngestBatchIsNotRoleGated(t *testing.T) {
 }
 
 func TestWebSocket_CheckOriginAllowlist(t *testing.T) {
-	upgrader := newCortexWSUpgrader([]string{"https://app.example.com"})
+	t.Run("fail-closed when allowLocalhost is false", func(t *testing.T) {
+		upgrader := newCortexWSUpgrader([]string{"https://app.example.com", "http://localhost:5173"}, false)
 
-	check := func(origin string) bool {
-		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
-		if origin != "" {
-			req.Header.Set("Origin", origin)
+		check := func(origin string) bool {
+			req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			return upgrader.CheckOrigin(req)
 		}
-		return upgrader.CheckOrigin(req)
-	}
 
-	allowed := []string{
-		"", // Non-browser clients without an Origin header.
-		"https://app.example.com",
-		"http://localhost",
-		"http://localhost:8080",
-		"http://127.0.0.1",
-		"http://127.0.0.1:9000",
-		"http://[::1]",
-		"http://[::1]:3000",
-	}
-	for _, origin := range allowed {
-		if !check(origin) {
-			t.Errorf("CheckOrigin(%q) = false, want true", origin)
+		allowed := []string{
+			"", // Non-browser clients without an Origin header.
+			"https://app.example.com",
+			"http://localhost:5173", // Explicitly listed loopback origin.
 		}
-	}
+		for _, origin := range allowed {
+			if !check(origin) {
+				t.Errorf("CheckOrigin(%q) = false, want true", origin)
+			}
+		}
 
-	// Crafted origins that a HasPrefix check would wrongly accept, plus
-	// origins that differ in scheme, host, userinfo, path or port.
-	denied := []string{
-		"http://localhost:80@evil.com",
-		"http://localhost:8080@evil.com",
-		"http://localhost.evil.com",
-		"http://localhost:evil.com",
-		"http://127.0.0.1.evil.com",
-		"http://127.0.0.1.evil.com:8080",
-		"http://[::1].evil.com",
-		"http://evil.com",
-		"https://localhost:8080",
-		"http://user@localhost",
-		"http://localhost/path",
-		"https://app.example.com.evil.com",
-	}
-	for _, origin := range denied {
-		if check(origin) {
-			t.Errorf("CheckOrigin(%q) = true, want false", origin)
+		denied := []string{
+			"http://localhost",
+			"http://localhost:8080",
+			"http://localhost:9999",
+			"http://127.0.0.1",
+			"http://127.0.0.1:9000",
+			"http://[::1]",
+			"http://[::1]:3000",
+			"http://evil.com",
+			"https://app.example.com.evil.com",
 		}
-	}
+		for _, origin := range denied {
+			if check(origin) {
+				t.Errorf("CheckOrigin(%q) = true, want false", origin)
+			}
+		}
+	})
+
+	t.Run("development loopback allowed when allowLocalhost is true", func(t *testing.T) {
+		upgrader := newCortexWSUpgrader([]string{"https://app.example.com"}, true)
+
+		check := func(origin string) bool {
+			req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			return upgrader.CheckOrigin(req)
+		}
+
+		allowed := []string{
+			"", // Non-browser clients without an Origin header.
+			"https://app.example.com",
+			"http://localhost",
+			"http://localhost:8080",
+			"http://127.0.0.1",
+			"http://127.0.0.1:9000",
+			"http://[::1]",
+			"http://[::1]:3000",
+		}
+		for _, origin := range allowed {
+			if !check(origin) {
+				t.Errorf("CheckOrigin(%q) = false, want true", origin)
+			}
+		}
+
+		// Crafted origins that a HasPrefix check would wrongly accept, plus
+		// origins that differ in scheme, host, userinfo, path or port.
+		denied := []string{
+			"http://localhost:80@evil.com",
+			"http://localhost:8080@evil.com",
+			"http://localhost.evil.com",
+			"http://localhost:evil.com",
+			"http://127.0.0.1.evil.com",
+			"http://127.0.0.1.evil.com:8080",
+			"http://[::1].evil.com",
+			"http://evil.com",
+			"https://localhost:8080",
+			"http://user@localhost",
+			"http://localhost/path",
+			"https://app.example.com.evil.com",
+		}
+		for _, origin := range denied {
+			if check(origin) {
+				t.Errorf("CheckOrigin(%q) = true, want false", origin)
+			}
+		}
+	})
 }
 
 // Removing the dead ingest_batch gate must not weaken the gate on the real
