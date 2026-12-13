@@ -1,0 +1,38 @@
+{
+  "schema_version": "v1",
+  "name": "context_propagation_trace",
+  "domain": "context_propagation",
+  "description": "Distributed trace and request correlation identifiers provided on event start are preserved in emitted payloads.",
+  "params": {
+    "service": "checkout",
+    "event": "checkout.trace",
+    "kind": "http",
+    "method": "GET",
+    "path": "/orders/123",
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+    "span_id": "00f067aa0ba902b7",
+    "parent_id": "b9c7c989f97918e1",
+    "request_id": "req_prop_001"
+  },
+  "attrs": {
+    "user.id": "user_trace_1"
+  },
+  "finish": {
+    "outcome": "success"
+  },
+  "expected": {
+    "present": [
+      "trace_id",
+      "span_id",
+      "request_id"
+    ],
+    "equals": {
+      "service": "checkout",
+      "event": "checkout.trace",
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "span_id": "00f067aa0ba902b7",
+      "request_id": "req_prop_001",
+      "user.id": "user_trace_1"
+    }
+  }
+}

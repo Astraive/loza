@@ -37,6 +37,15 @@ func buildEvent(params Params, cfg *Config) *Event {
 
 	// Parent span ID is optional and only set if provided (Requirement 39.5)
 	ev.ParentID = params.ParentID
+	if IsValidTraceFlags(params.TraceFlags) {
+		ev.TraceFlags = normalizeHexLower(params.TraceFlags)
+	}
+	if ts := trimSpace(params.TraceState); ts != "" {
+		ev.TraceState = ts
+	}
+	if isValidTraceVersion(params.TraceVersion) {
+		ev.TraceVersion = normalizeHexLower(params.TraceVersion)
+	}
 	ev.IncidentID = params.IncidentID
 
 	// Classification
