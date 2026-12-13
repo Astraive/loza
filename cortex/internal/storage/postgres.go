@@ -15,7 +15,7 @@ import (
 
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/models"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/rs/zerolog/log"
 )
 
@@ -321,7 +321,8 @@ func (s *PostgresEventStore) Save(ctx context.Context, event *models.Event, life
 			checkpoints, processes, groups, timers, links,
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)`,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
+		ON CONFLICT (id) DO NOTHING`,
 		eventInsertArgs(event, lifecycle)...)
 	return err
 }
@@ -341,7 +342,8 @@ func (s *PostgresEventStore) SaveBatch(ctx context.Context, events []*models.Eve
 			checkpoints, processes, groups, timers, links,
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)`)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)
+		ON CONFLICT (id) DO NOTHING`)
 	if err != nil {
 		return err
 	}
@@ -682,9 +684,58 @@ type PostgresGraphStore struct {
 func (s *PostgresGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	attrsJSON, _ := json.Marshal(node.Attributes)
 	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at",
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at",
 		node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, time.Now())
 	return err
+}
+
+func (s *PostgresGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	attrsJSON, _ := json.Marshal(node.Attributes)
+	now := time.Now()
+	createdAt := node.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	_, err := s.db.ExecContext(ctx,
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING",
+		node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
+	return err
+}
+
+func (s *PostgresGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
+	existing := make(map[string]bool)
+	uniqueIDs := uniqueNonEmptyIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return existing, nil
+	}
+
+	const chunkSize = 1000
+	for start := 0; start < len(uniqueIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+		rows, err := s.db.QueryContext(ctx, "SELECT id FROM graph_nodes WHERE id = ANY($1)", pq.Array(chunk))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			existing[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return existing, nil
 }
 
 func (s *PostgresGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {

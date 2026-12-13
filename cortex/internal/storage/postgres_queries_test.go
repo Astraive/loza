@@ -463,3 +463,138 @@ func TestPostgresGraphStoreTraverseCleanupAndErrorPropagation(t *testing.T) {
 		}
 	})
 }
+
+func TestPostgresEventStoreSaveAndSaveBatchUseOnConflictDoNothing(t *testing.T) {
+	handler := &fakePGHandler{}
+	db := newFakePGDB(t, handler)
+	store := &PostgresEventStore{db: db}
+
+	evt := &models.Event{
+		ID:        "evt-idempotent",
+		EventID:   "event-idempotent",
+		Timestamp: time.Now().UTC(),
+		Service:   "checkout",
+		Event:     "order.placed",
+	}
+
+	if err := store.Save(context.Background(), evt, nil); err != nil {
+		t.Fatalf("Save() error: %v", err)
+	}
+	if err := store.SaveBatch(context.Background(), []*models.Event{evt}, nil); err != nil {
+		t.Fatalf("SaveBatch() error: %v", err)
+	}
+
+	calls := handler.recordedCalls()
+	if len(calls) != 2 {
+		t.Fatalf("recorded %d SQL calls, want 2", len(calls))
+	}
+	for i, c := range calls {
+		if !strings.Contains(c.query, "ON CONFLICT (id) DO NOTHING") {
+			t.Errorf("call %d query missing ON CONFLICT (id) DO NOTHING: %s", i, c.query)
+		}
+	}
+}
+
+func TestPostgresGraphStoreNodesExistEnsureNodeAndSaveNodeSQL(t *testing.T) {
+	ctx := context.Background()
+	errIter := errors.New("rows iteration failed")
+
+	t.Run("NodesExist queries with ANY($1) and returns matching IDs", func(t *testing.T) {
+		handler := &fakePGHandler{
+			onQuery: func(query string, _ []driver.Value) scriptedPGResponse {
+				return scriptedPGResponse{
+					columns: []string{"id"},
+					rows:    [][]driver.Value{{"evt-1"}, {"evt-3"}},
+				}
+			},
+		}
+		store := &PostgresGraphStore{db: newFakePGDB(t, handler)}
+
+		got, err := store.NodesExist(ctx, []string{"evt-1", "evt-2", "evt-3", "evt-1", ""})
+		if err != nil {
+			t.Fatalf("NodesExist() error: %v", err)
+		}
+		if !got["evt-1"] || got["evt-2"] || !got["evt-3"] {
+			t.Fatalf("NodesExist() = %v, want evt-1=true, evt-2=false, evt-3=true", got)
+		}
+		calls := handler.recordedCalls()
+		if len(calls) != 1 {
+			t.Fatalf("recorded %d SQL calls, want 1", len(calls))
+		}
+		if !strings.Contains(calls[0].query, "SELECT id FROM graph_nodes WHERE id = ANY($1)") {
+			t.Errorf("unexpected NodesExist SQL: %s", calls[0].query)
+		}
+	})
+
+	t.Run("NodesExist skips query on empty input", func(t *testing.T) {
+		handler := &fakePGHandler{}
+		store := &PostgresGraphStore{db: newFakePGDB(t, handler)}
+
+		got, err := store.NodesExist(ctx, []string{"", ""})
+		if err != nil {
+			t.Fatalf("NodesExist(empty) error: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("NodesExist(empty) = %v, want empty", got)
+		}
+		if len(handler.recordedCalls()) != 0 {
+			t.Fatalf("expected 0 SQL calls for empty input, got %d", len(handler.recordedCalls()))
+		}
+	})
+
+	t.Run("NodesExist returns rows.Err", func(t *testing.T) {
+		handler := &fakePGHandler{
+			onQuery: func(_ string, _ []driver.Value) scriptedPGResponse {
+				return scriptedPGResponse{
+					columns: []string{"id"},
+					rows:    [][]driver.Value{{"evt-1"}},
+					tailErr: errIter,
+				}
+			},
+		}
+		store := &PostgresGraphStore{db: newFakePGDB(t, handler)}
+
+		if _, err := store.NodesExist(ctx, []string{"evt-1"}); !errors.Is(err, errIter) {
+			t.Fatalf("NodesExist() error = %v, want %v", err, errIter)
+		}
+	})
+
+	t.Run("EnsureNode uses ON CONFLICT DO NOTHING and SaveNode upgrades type", func(t *testing.T) {
+		handler := &fakePGHandler{}
+		store := &PostgresGraphStore{db: newFakePGDB(t, handler)}
+		now := time.Now().UTC()
+
+		stub := &models.Node{
+			ID:         "target-1",
+			Type:       models.NodeTypeLog,
+			Label:      "target-1",
+			Attributes: map[string]any{"placeholder": true},
+			CreatedAt:  now,
+		}
+		if err := store.EnsureNode(ctx, stub); err != nil {
+			t.Fatalf("EnsureNode() error: %v", err)
+		}
+
+		full := &models.Node{
+			ID:         "target-1",
+			Type:       models.NodeTypeMetric,
+			Label:      "metric",
+			Attributes: map[string]any{"service": "payments"},
+			CreatedAt:  now,
+		}
+		if err := store.SaveNode(ctx, full); err != nil {
+			t.Fatalf("SaveNode() error: %v", err)
+		}
+
+		calls := handler.recordedCalls()
+		if len(calls) != 2 {
+			t.Fatalf("recorded %d SQL calls, want 2", len(calls))
+		}
+		if !strings.Contains(calls[0].query, "ON CONFLICT (id) DO NOTHING") {
+			t.Errorf("EnsureNode SQL missing ON CONFLICT (id) DO NOTHING: %s", calls[0].query)
+		}
+		if !strings.Contains(calls[1].query, "ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at") {
+			t.Errorf("SaveNode SQL does not upgrade type/label/attributes: %s", calls[1].query)
+		}
+	})
+}

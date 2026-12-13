@@ -250,6 +250,15 @@ func (f *syncTestGraphStore) SaveNode(_ context.Context, node *models.Node) erro
 	f.nodes[node.ID] = node
 	return nil
 }
+func (f *syncTestGraphStore) EnsureNode(_ context.Context, node *models.Node) error {
+	if f.nodes == nil {
+		f.nodes = make(map[string]*models.Node)
+	}
+	if _, exists := f.nodes[node.ID]; !exists {
+		f.nodes[node.ID] = node
+	}
+	return nil
+}
 func (f *syncTestGraphStore) GetNode(_ context.Context, id string) (*models.Node, error) {
 	node, ok := f.nodes[id]
 	if !ok {
@@ -259,6 +268,15 @@ func (f *syncTestGraphStore) GetNode(_ context.Context, id string) (*models.Node
 }
 func (*syncTestGraphStore) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
+}
+func (f *syncTestGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if _, ok := f.nodes[id]; ok {
+			res[id] = true
+		}
+	}
+	return res, nil
 }
 func (*syncTestGraphStore) SaveEdge(context.Context, *models.Edge) error { return nil }
 func (*syncTestGraphStore) GetEdges(context.Context, string, string) ([]*models.Edge, error) {

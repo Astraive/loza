@@ -153,6 +153,27 @@ func (f *fakeGraphStore) GetEdges(_ context.Context, nodeID string, edgeType str
 	return out, nil
 }
 
+func (f *fakeGraphStore) EnsureNode(_ context.Context, node *models.Node) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, exists := f.nodes[node.ID]; !exists {
+		f.nodes[node.ID] = node
+	}
+	return nil
+}
+
+func (f *fakeGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if _, ok := f.nodes[id]; ok {
+			res[id] = true
+		}
+	}
+	return res, nil
+}
+
 func (f *fakeGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
 	return nil, nil
 }

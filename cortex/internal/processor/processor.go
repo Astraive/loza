@@ -398,13 +398,32 @@ func (p *EventProcessor) extractLifecycle(event *models.Event) *storage.Lifecycl
 func (p *EventProcessor) createLinkEdges(ctx context.Context, event *models.Event) error {
 	var errs []error
 	for _, link := range event.Links {
+		if link == nil || link.Target == "" {
+			continue
+		}
+		now := time.Now()
+		stubNode := &models.Node{
+			ID:    link.Target,
+			Type:  models.NodeTypeLog,
+			Label: link.Target,
+			Attributes: map[string]interface{}{
+				"placeholder": true,
+				"link_type":   link.Type,
+			},
+			CreatedAt: now,
+		}
+		if ensureErr := p.graph.EnsureNode(ctx, stubNode); ensureErr != nil {
+			log.Warn().Err(ensureErr).Str("node_id", stubNode.ID).Msg("failed to ensure link target node")
+			errs = append(errs, fmt.Errorf("failed to ensure link target node %s: %w", stubNode.ID, ensureErr))
+			continue
+		}
 		edge := &models.Edge{
 			ID:         fmt.Sprintf("%s->%s:%s", event.ID, link.Target, link.Type),
 			FromNodeID: event.ID,
 			ToNodeID:   link.Target,
 			Type:       models.EdgeType(link.Type),
 			Weight:     1.0,
-			CreatedAt:  time.Now(),
+			CreatedAt:  now,
 		}
 		if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
 			log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save link edge")
@@ -441,26 +460,28 @@ func (p *EventProcessor) createGraphNodes(ctx context.Context, event *models.Eve
 		if err != nil {
 			return fmt.Errorf("failed to find events for trace %s: %w", event.TraceID, err)
 		}
+		existingRelated, err := p.filterExistingEvents(ctx, relatedEvents, event.ID)
+		if err != nil {
+			return err
+		}
 		var errs []error
-		for _, related := range relatedEvents {
-			if related.ID != event.ID {
-				edgeID := fmt.Sprintf("%s->%s:%s", event.ID, related.ID, models.EdgeTypeSameTrace)
-				if _, ok := seen[edgeID]; ok {
-					continue
-				}
-				seen[edgeID] = struct{}{}
-				edge := &models.Edge{
-					ID:         edgeID,
-					FromNodeID: event.ID,
-					ToNodeID:   related.ID,
-					Type:       models.EdgeTypeSameTrace,
-					Weight:     1.0,
-					CreatedAt:  time.Now(),
-				}
-				if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
-					log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save trace edge")
-					errs = append(errs, fmt.Errorf("failed to save trace edge %s: %w", edge.ID, saveErr))
-				}
+		for _, related := range existingRelated {
+			edgeID := fmt.Sprintf("%s->%s:%s", event.ID, related.ID, models.EdgeTypeSameTrace)
+			if _, ok := seen[edgeID]; ok {
+				continue
+			}
+			seen[edgeID] = struct{}{}
+			edge := &models.Edge{
+				ID:         edgeID,
+				FromNodeID: event.ID,
+				ToNodeID:   related.ID,
+				Type:       models.EdgeTypeSameTrace,
+				Weight:     1.0,
+				CreatedAt:  time.Now(),
+			}
+			if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
+				log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save trace edge")
+				errs = append(errs, fmt.Errorf("failed to save trace edge %s: %w", edge.ID, saveErr))
 			}
 		}
 		if err := errors.Join(errs...); err != nil {
@@ -473,26 +494,28 @@ func (p *EventProcessor) createGraphNodes(ctx context.Context, event *models.Eve
 		if err != nil {
 			return fmt.Errorf("failed to find events for incident %s: %w", event.IncidentID, err)
 		}
+		existingRelated, err := p.filterExistingEvents(ctx, relatedEvents, event.ID)
+		if err != nil {
+			return err
+		}
 		var errs []error
-		for _, related := range relatedEvents {
-			if related.ID != event.ID {
-				edgeID := fmt.Sprintf("%s->%s:%s", event.ID, related.ID, models.EdgeTypeSameIncident)
-				if _, ok := seen[edgeID]; ok {
-					continue
-				}
-				seen[edgeID] = struct{}{}
-				edge := &models.Edge{
-					ID:         edgeID,
-					FromNodeID: event.ID,
-					ToNodeID:   related.ID,
-					Type:       models.EdgeTypeSameIncident,
-					Weight:     1.0,
-					CreatedAt:  time.Now(),
-				}
-				if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
-					log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save incident edge")
-					errs = append(errs, fmt.Errorf("failed to save incident edge %s: %w", edge.ID, saveErr))
-				}
+		for _, related := range existingRelated {
+			edgeID := fmt.Sprintf("%s->%s:%s", event.ID, related.ID, models.EdgeTypeSameIncident)
+			if _, ok := seen[edgeID]; ok {
+				continue
+			}
+			seen[edgeID] = struct{}{}
+			edge := &models.Edge{
+				ID:         edgeID,
+				FromNodeID: event.ID,
+				ToNodeID:   related.ID,
+				Type:       models.EdgeTypeSameIncident,
+				Weight:     1.0,
+				CreatedAt:  time.Now(),
+			}
+			if saveErr := p.graph.SaveEdge(ctx, edge); saveErr != nil {
+				log.Warn().Err(saveErr).Str("edge_id", edge.ID).Msg("failed to save incident edge")
+				errs = append(errs, fmt.Errorf("failed to save incident edge %s: %w", edge.ID, saveErr))
 			}
 		}
 		if err := errors.Join(errs...); err != nil {
@@ -546,8 +569,12 @@ func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*mo
 		if err != nil {
 			return fmt.Errorf("failed to find events for trace %s: %w", traceID, err)
 		}
+		existingRelated, err := p.filterExistingEvents(ctx, relatedEvents, "")
+		if err != nil {
+			return err
+		}
 		for _, event := range group {
-			if err := p.linkExternalEvents(ctx, event, relatedEvents, seenEdges, models.EdgeTypeSameTrace); err != nil {
+			if err := p.linkExternalEvents(ctx, event, existingRelated, seenEdges, models.EdgeTypeSameTrace); err != nil {
 				return err
 			}
 		}
@@ -561,8 +588,12 @@ func (p *EventProcessor) createGraphNodesBatch(ctx context.Context, events []*mo
 		if err != nil {
 			return fmt.Errorf("failed to find events for incident %s: %w", incidentID, err)
 		}
+		existingRelated, err := p.filterExistingEvents(ctx, relatedEvents, "")
+		if err != nil {
+			return err
+		}
 		for _, event := range group {
-			if err := p.linkExternalEvents(ctx, event, relatedEvents, seenEdges, models.EdgeTypeSameIncident); err != nil {
+			if err := p.linkExternalEvents(ctx, event, existingRelated, seenEdges, models.EdgeTypeSameIncident); err != nil {
 				return err
 			}
 		}
@@ -699,6 +730,33 @@ func (p *EventProcessor) linkGroupedEvents(ctx context.Context, events []*models
 		}
 	}
 	return nil
+}
+
+func (p *EventProcessor) filterExistingEvents(ctx context.Context, related []*models.Event, excludeID string) ([]*models.Event, error) {
+	candidateIDs := make([]string, 0, len(related))
+	for _, other := range related {
+		if other == nil || other.ID == "" || other.ID == excludeID {
+			continue
+		}
+		candidateIDs = append(candidateIDs, other.ID)
+	}
+	if len(candidateIDs) == 0 {
+		return nil, nil
+	}
+	existing, err := p.graph.NodesExist(ctx, candidateIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check existing graph nodes: %w", err)
+	}
+	filtered := make([]*models.Event, 0, len(candidateIDs))
+	for _, other := range related {
+		if other == nil || other.ID == "" || other.ID == excludeID {
+			continue
+		}
+		if existing[other.ID] {
+			filtered = append(filtered, other)
+		}
+	}
+	return filtered, nil
 }
 
 func (p *EventProcessor) linkExternalEvents(ctx context.Context, event *models.Event, related []*models.Event, seen map[string]struct{}, edgeType models.EdgeType) error {

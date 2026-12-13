@@ -230,7 +230,8 @@ func (s *DuckDBEventStore) Save(ctx context.Context, event *models.Event, lifecy
 			checkpoints, processes, groups, timers, links,
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`,
 		eventInsertArgs(event, lifecycle)...)
 	return err
 }
@@ -250,7 +251,8 @@ func (s *DuckDBEventStore) SaveBatch(ctx context.Context, events []*models.Event
 			checkpoints, processes, groups, timers, links,
 			sdk_name, sdk_version, sdk_language,
 			raw, provenance, incident_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (id) DO NOTHING`)
 	if err != nil {
 		return err
 	}
@@ -589,10 +591,198 @@ type DuckDBGraphStore struct {
 
 func (s *DuckDBGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	attrsJSON, _ := json.Marshal(node.Attributes)
+	now := time.Now()
+	createdAt := node.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	res, err := s.db.ExecContext(ctx,
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+		node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
+	if err != nil {
+		return err
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected > 0 {
+		return nil
+	}
+
+	return s.updateExistingNode(ctx, node.ID, node.Type, node.Label, attrsJSON, now)
+}
+
+// updateExistingNode updates an existing graph_nodes row. DuckDB implements
+// UPDATE on indexed columns (idx_graph_nodes_type) as delete+insert, and its
+// FK ART index retains deleted child keys until commit. Updating non-indexed
+// columns works in place; when type itself changes on a node already referenced
+// by graph_edges, we save the referencing edges, commit their temporary
+// removal, update the node, and restore the edges (restoring on any error).
+func (s *DuckDBGraphStore) updateExistingNode(ctx context.Context, nodeID string, nodeType models.NodeType, label string, attrsJSON []byte, updatedAt time.Time) error {
+	var existingType, existingLabel string
+	var existingAttrs sql.NullString
+	var existingCreatedAt time.Time
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT type, label, CAST(attributes AS VARCHAR), created_at FROM graph_nodes WHERE id = ?",
+		nodeID).Scan(&existingType, &existingLabel, &existingAttrs, &existingCreatedAt); err != nil {
+		return err
+	}
+	if existingType == string(nodeType) && existingLabel == label && existingAttrs.String == string(attrsJSON) {
+		return nil
+	}
+
+	if existingType == string(nodeType) {
+		_, err := s.db.ExecContext(ctx,
+			"UPDATE graph_nodes SET label = ?, attributes = ?, updated_at = ? WHERE id = ?",
+			label, attrsJSON, updatedAt, nodeID)
+		return err
+	}
+
+	type rawEdge struct {
+		id         string
+		fromNodeID string
+		toNodeID   string
+		edgeType   string
+		weight     float64
+		attributes sql.NullString
+		createdAt  time.Time
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT id, from_node_id, to_node_id, type, weight, CAST(attributes AS VARCHAR), created_at FROM graph_edges WHERE from_node_id = ? OR to_node_id = ?",
+		nodeID, nodeID)
+	if err != nil {
+		return err
+	}
+	var edges []rawEdge
+	for rows.Next() {
+		var e rawEdge
+		if err := rows.Scan(&e.id, &e.fromNodeID, &e.toNodeID, &e.edgeType, &e.weight, &e.attributes, &e.createdAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		edges = append(edges, e)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(edges) > 0 {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM graph_edges WHERE from_node_id = ? OR to_node_id = ?", nodeID, nodeID); err != nil {
+			return err
+		}
+	}
+
+	restoreEdges := func() error {
+		for _, e := range edges {
+			var attrs any
+			if e.attributes.Valid {
+				attrs = e.attributes.String
+			}
+			if _, err := s.db.ExecContext(ctx,
+				"INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+				e.id, e.fromNodeID, e.toNodeID, e.edgeType, e.weight, attrs, e.createdAt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM graph_nodes WHERE id = ?", nodeID); err != nil {
+		_ = restoreEdges()
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx,
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+		nodeID, nodeType, label, attrsJSON, existingCreatedAt, updatedAt); err != nil {
+		// Restore previous node row and edges on insert failure.
+		var oldAttrs any
+		if existingAttrs.Valid {
+			oldAttrs = existingAttrs.String
+		}
+		_, _ = s.db.ExecContext(ctx,
+			"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+			nodeID, existingType, existingLabel, oldAttrs, existingCreatedAt, updatedAt)
+		_ = restoreEdges()
+		return err
+	}
+
+	return restoreEdges()
+}
+
+func (s *DuckDBGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	attrsJSON, _ := json.Marshal(node.Attributes)
+	now := time.Now()
+	createdAt := node.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
 	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at",
-		node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, time.Now())
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+		node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
 	return err
+}
+
+func (s *DuckDBGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
+	existing := make(map[string]bool)
+	uniqueIDs := uniqueNonEmptyIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return existing, nil
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(uniqueIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+
+		query := "SELECT id FROM graph_nodes WHERE id IN (" + strings.Join(placeholders, ", ") + ")"
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			existing[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return existing, nil
+}
+
+func uniqueNonEmptyIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique
 }
 
 func (s *DuckDBGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
