@@ -355,7 +355,7 @@ await loza.shutdown();
 
 ```bash
 cd cli
-go run ./cmd/loza query --sql "SELECT * FROM events LIMIT 10"
+go run ./cmd/loza query -q "SELECT * FROM events LIMIT 10" --raw-sql
 ```
 
 ## Docker
@@ -464,26 +464,36 @@ The following are not guaranteed by the current release contract unless claimed 
 
 Use `loza maturity` to view current command stability levels.
 
-| Command     | Maturity     | Notes                                            |
-| ----------- | ------------ | ------------------------------------------------ |
-| `init`      | stable       | Core initialization working reliably             |
-| `dev`       | stable       | Development server fully tested                  |
-| `config`    | stable       | Configuration management solid                   |
-| `schema`    | stable       | Schema validation complete                       |
-| `collector` | stable       | Collector CLI fully functional                   |
-| `emit`      | stable       | Event emission tested                            |
-| `query`     | stable       | SQL query support production-ready               |
-| `tail`      | stable       | Log tail functionality complete                  |
-| `bench`     | stable       | Load generation validated                        |
-| `worker`    | beta         | Worker mode working, distribution may be refined |
-| `dlq`       | beta         | DLQ replay available, refinements planned        |
-| `replay`    | beta         | DLQ/spool replay working                         |
-| `delete`    | beta         | GDPR deletion available, SLOs TBD                |
-| `audit`     | beta         | Audit/PII discovery available                    |
-| `deploy`    | beta         | Docker/Helm/K8s support, multi-cloud TBD         |
-| `export`    | experimental | Format support may change                        |
-| `doctor`    | experimental | Environment checks in progress                   |
-| `dashboard` | experimental | Web UI under active development                  |
+| Command      | Maturity     | Notes                                            |
+| ------------ | ------------ | ------------------------------------------------ |
+| `init`       | stable       | Core initialization working reliably             |
+| `dev`        | stable       | Development server fully tested                  |
+| `config`     | stable       | Configuration management solid                   |
+| `schema`     | stable       | Schema validation complete                       |
+| `collector`  | stable       | Collector CLI fully functional                   |
+| `emit`       | stable       | Event emission tested                            |
+| `query`      | stable       | LQL and raw SQL query support production-ready   |
+| `tail`       | stable       | Live event tail functionality complete           |
+| `status`     | stable       | Collector status reporting complete              |
+| `bench`      | stable       | Load generation validated                        |
+| `cortex`     | beta         | Cortex operational memory subcommands            |
+| `worker`     | beta         | Worker mode working, distribution may be refined |
+| `sinks`      | beta         | Sink listing, inspection, and test checks        |
+| `dlq`        | beta         | DLQ inspection, deletion, and replay             |
+| `quarantine` | beta         | Quarantined event listing, replay, and deletion  |
+| `keys`       | beta         | API key creation, revocation, and rotation       |
+| `replay`     | beta         | DLQ/spool replay working                         |
+| `delete`     | beta         | GDPR deletion available, SLOs TBD                |
+| `audit`      | beta         | Audit/PII discovery available                    |
+| `deploy`     | beta         | Docker/Compose/K8s/Helm asset management         |
+| `incident`   | beta         | Cortex incident reconstruction                   |
+| `watch`      | experimental | Live event watcher with filters                  |
+| `export`     | experimental | Format support may change                        |
+| `doctor`     | experimental | Environment checks in progress                   |
+| `dashboard`  | experimental | Grafana dashboard asset installation             |
+| `graph`      | experimental | Service and incident dependency graphs           |
+| `signatures` | experimental | Incident signature catalog                       |
+| `debug`      | experimental | Event, pipeline, and Cortex diagnostics          |
 
 ### Stability Definitions
 
