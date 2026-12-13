@@ -80,6 +80,29 @@ fn redaction_conformance_key_matching() {
         .unwrap()
     {
         let key = key_val.as_str().unwrap();
+        if key == "service" {
+            // "service" is a reserved top-level canonical field (dropped from attrs under
+            // strictMode=warn); verify neither the canonical top-level field nor a nested
+            // "service" key is redacted by DefaultRedactor.
+            let emitted = emit_with_redactor(
+                RedactorConfig::Default,
+                vec![Attr::new(
+                    "nested",
+                    serde_json::json!({ "service": "safe" }),
+                )],
+            );
+            assert_eq!(
+                emitted["service"].as_str(),
+                Some("svc"),
+                "expected canonical top-level key {key:?} NOT to be redacted"
+            );
+            assert_eq!(
+                emitted["attrs"]["nested"]["service"].as_str(),
+                Some("safe"),
+                "expected nested key {key:?} NOT to be redacted"
+            );
+            continue;
+        }
         let emitted = emit_with_redactor(RedactorConfig::Default, vec![Attr::new(key, "safe")]);
         assert_eq!(
             lookup_emitted_str(&emitted, key),
