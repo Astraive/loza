@@ -711,6 +711,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			scoped = true
 		}
 	}
+	if scoped && strings.TrimSpace(scope.Name) != "" {
+		ctx = publichttp.WithAuthorizedCollector(ctx, scope.Name, scope.Environment)
+	}
 
 	// Per-key event rate limiting (when auth context is available)
 	if s.keyRateLimiter != nil {
@@ -752,6 +755,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		return resp, nil
 	}
 
+	var ownershipConflictErr *governanceError
 	for i, raw := range rawEvents {
 		if len(raw) == 0 {
 			s.metrics.eventsInvalid.Add(1)
@@ -773,23 +777,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		if prepared, gerr := s.prepareEvent(ctx, raw); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-			if gerr.Code == "ownership_conflict" {
-				resp.Finalize()
-				return resp, gerr
+			if gerr.Code == "ownership_conflict" && ownershipConflictErr == nil {
+				ownershipConflictErr = gerr
 			}
 			continue
 		} else {
 			raw = prepared
-		}
-
-		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
-			if gerr != nil {
-				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-				continue
-			}
-			raw = stamped
 		}
 
 		if s.dedupeEnabled() {
@@ -893,6 +886,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	s.forwardAcceptedToCortex(ctx, acceptedForCortex)
 
 	resp.Finalize()
+	if ownershipConflictErr != nil && resp.Accepted == 0 {
+		return resp, ownershipConflictErr
+	}
 	return resp, nil
 }
 
