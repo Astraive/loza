@@ -232,7 +232,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
+			if err := s.appendAndEnqueueSpool(r.Context(), raw); err != nil {
 				s.metrics.eventsRejected.Add(1)
 				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
 				if isDiskFullErr(err) {
@@ -418,10 +418,58 @@ func (s *collectorState) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.metricsHandler().ServeHTTP(w, r)
 }
 
+func (s *collectorState) handleWebSocketTicket(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.config().authEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ticket":             "",
+			"expires_in_seconds": 0,
+		})
+		return
+	}
+	ac := auth.GetAuthContext(r.Context())
+	if ac == nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	if s.wsTickets == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "websocket_ticket_store_unavailable"})
+		return
+	}
+
+	collector := strings.TrimSpace(r.PathValue("collector"))
+	environment := strings.TrimSpace(r.Header.Get("X-Loza-Env"))
+	if scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context()); ok {
+		if collector == "" {
+			collector = strings.TrimSpace(scope.Name)
+		}
+		if environment == "" {
+			environment = strings.TrimSpace(scope.Environment)
+		}
+	}
+	if collector == "" {
+		collector = strings.TrimSpace(s.config().authDefaultCollector)
+	}
+
+	ticket, expiresAt, err := s.wsTickets.Issue(ac, collector, environment)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket_issue_failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":             ticket,
+		"expires_at":         expiresAt.Format(time.RFC3339Nano),
+		"expires_in_seconds": int(s.wsTickets.TTL().Seconds()),
+	})
+}
+
 func (s *collectorState) handleTail(w http.ResponseWriter, r *http.Request) {
 	// Auth is handled by middleware.
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
+	if isCanonicalCollectorRoute(r) {
+		if _, scoped := canonicalCollectorScope(r); !scoped {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_missing"})
+			return
+		}
 	}
 	filters, err := serverruntime.ParseTailFilters(r)
 	if err != nil {
@@ -434,6 +482,10 @@ func (s *collectorState) handleTail(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+
+	// Exempt long-lived NDJSON tail streams from the server's HTTP WriteTimeout
+	// while keeping WriteTimeout active on non-streaming endpoints.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
 	ch := make(chan []byte, 128)
 	s.addTailSubscriber(ch)
@@ -588,7 +640,7 @@ func (s *collectorState) handleIngestBatchDetailed(ctx context.Context, rawEvent
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
+			if err := s.appendAndEnqueueSpool(ctx, raw); err != nil {
 				if isDiskFullErr(err) {
 					s.diskHealthy.Store(false)
 				}

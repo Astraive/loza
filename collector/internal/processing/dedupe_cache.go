@@ -6,14 +6,13 @@ import (
 	"time"
 )
 
-// DefaultMaxDedupeEntries is the default maximum number of entries retained by
-// an in-memory DedupeCache.
-const DefaultMaxDedupeEntries = maxDedupeEntries
+const (
+	// DefaultMaxDedupeEntries caps the in-memory dedupe cache to prevent unbounded growth.
+	DefaultMaxDedupeEntries = 100_000
 
-// defaultExpiredPruneBudget bounds the number of expired head entries pruned
-// lazily per SeenOrAdd call so worst-case latency stays O(1) even after long
-// idle periods or dynamic window reductions.
-const defaultExpiredPruneBudget = 64
+	dedupeShardCount      = 64
+	dedupeExpireScanLimit = 16
+)
 
 type dedupeEntry struct {
 	key    string
@@ -22,135 +21,174 @@ type dedupeEntry struct {
 	next   *dedupeEntry
 }
 
-// DedupeCache is a thread-safe, bounded, FIFO-ordered in-memory deduplication
-// cache. Lookups, insertions, expired-entry refreshes, and oldest-entry
-// evictions all run in O(1) time.
-type DedupeCache struct {
+type dedupeShard struct {
 	mu         sync.Mutex
-	maxEntries int
 	entries    map[string]*dedupeEntry
-	head       *dedupeEntry // oldest entry
-	tail       *dedupeEntry // newest entry
+	head       *dedupeEntry // oldest
+	tail       *dedupeEntry // newest
+	maxEntries int
 }
 
-// NewDedupeCache creates a bounded in-memory deduplication cache. If
-// maxEntries <= 0, DefaultMaxDedupeEntries is used.
-func NewDedupeCache(maxEntries int) *DedupeCache {
-	if maxEntries <= 0 {
-		maxEntries = DefaultMaxDedupeEntries
-	}
-	return &DedupeCache{
-		maxEntries: maxEntries,
-		entries:    make(map[string]*dedupeEntry),
-	}
-}
-
-// SeenOrAdd reports whether key has already been seen within window.
-//
-// Semantics:
-//   - Empty or whitespace-only keys return false without modifying state.
-//   - A key present with now.Sub(seenAt) <= window returns true and retains
-//     its original seenAt timestamp (fixed, non-sliding window).
-//   - A key present with now.Sub(seenAt) > window returns false, updates its
-//     timestamp to now, and moves it to the newest tail position.
-//   - A new key returns false and is inserted at the newest tail position.
-//     If the cache is at capacity, the single oldest entry at head is evicted.
-func (c *DedupeCache) SeenOrAdd(key string, window time.Duration) bool {
-	if strings.TrimSpace(key) == "" {
-		return false
-	}
-	return c.SeenOrAddAt(key, window, time.Now())
-}
-
-// SeenOrAddAt is identical to SeenOrAdd using an explicit timestamp now.
-func (c *DedupeCache) SeenOrAddAt(key string, window time.Duration, now time.Time) bool {
-	if strings.TrimSpace(key) == "" {
-		return false
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.entries == nil {
-		c.entries = make(map[string]*dedupeEntry)
-	}
-	if c.maxEntries <= 0 {
-		c.maxEntries = DefaultMaxDedupeEntries
-	}
-
-	// Lazily prune expired entries from the oldest head with a fixed per-call
-	// budget so worst-case work per call remains O(1).
-	for pruned := 0; pruned < defaultExpiredPruneBudget && c.head != nil; pruned++ {
-		if now.Sub(c.head.seenAt) <= window {
-			break
-		}
-		c.evictEntry(c.head)
-	}
-
-	if entry, ok := c.entries[key]; ok {
-		if now.Sub(entry.seenAt) <= window {
-			return true
-		}
-		entry.seenAt = now
-		c.moveToBack(entry)
-		return false
-	}
-
-	if len(c.entries) >= c.maxEntries && c.head != nil {
-		c.evictEntry(c.head)
-	}
-
-	entry := &dedupeEntry{
-		key:    key,
-		seenAt: now,
-	}
-	c.pushBack(entry)
-	c.entries[key] = entry
-	return false
-}
-
-// Len returns the number of entries currently stored in the cache.
-func (c *DedupeCache) Len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.entries)
-}
-
-func (c *DedupeCache) evictEntry(e *dedupeEntry) {
-	c.remove(e)
-	delete(c.entries, e.key)
-}
-
-func (c *DedupeCache) pushBack(e *dedupeEntry) {
-	e.prev = c.tail
+func (s *dedupeShard) pushBackLocked(e *dedupeEntry) {
+	e.prev = s.tail
 	e.next = nil
-	if c.tail != nil {
-		c.tail.next = e
+	if s.tail != nil {
+		s.tail.next = e
 	} else {
-		c.head = e
+		s.head = e
 	}
-	c.tail = e
+	s.tail = e
 }
 
-func (c *DedupeCache) remove(e *dedupeEntry) {
+func (s *dedupeShard) removeLocked(e *dedupeEntry) {
 	if e.prev != nil {
 		e.prev.next = e.next
 	} else {
-		c.head = e.next
+		s.head = e.next
 	}
 	if e.next != nil {
 		e.next.prev = e.prev
 	} else {
-		c.tail = e.prev
+		s.tail = e.prev
 	}
 	e.prev = nil
 	e.next = nil
+	delete(s.entries, e.key)
 }
 
-func (c *DedupeCache) moveToBack(e *dedupeEntry) {
-	if e == c.tail {
-		return
+// MemoryDedupeCache is a thread-safe, sharded, bounded in-memory deduplication
+// cache with insertion-ordered oldest-first eviction and exact TTL checks.
+type MemoryDedupeCache struct {
+	initOnce sync.Once
+	shards   []dedupeShard
+	now      func() time.Time
+}
+
+// NewMemoryDedupeCache constructs a sharded bounded in-memory dedupe cache.
+// If maxEntries <= 0, DefaultMaxDedupeEntries is used.
+func NewMemoryDedupeCache(maxEntries int) *MemoryDedupeCache {
+	return newMemoryDedupeCache(maxEntries, dedupeShardCount, time.Now)
+}
+
+func newMemoryDedupeCache(maxEntries, shardCount int, nowFn func() time.Time) *MemoryDedupeCache {
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxDedupeEntries
 	}
-	c.remove(e)
-	c.pushBack(e)
+	if shardCount <= 0 {
+		shardCount = dedupeShardCount
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	c := &MemoryDedupeCache{}
+	c.initOnce.Do(func() {
+		c.initLocked(maxEntries, shardCount, nowFn)
+	})
+	return c
+}
+
+func (c *MemoryDedupeCache) initLocked(maxEntries, shardCount int, nowFn func() time.Time) {
+	shards := make([]dedupeShard, shardCount)
+	base := maxEntries / shardCount
+	rem := maxEntries % shardCount
+	for i := range shards {
+		capForShard := base
+		if i < rem {
+			capForShard++
+		}
+		if capForShard < 1 {
+			capForShard = 1
+		}
+		shards[i].maxEntries = capForShard
+	}
+	c.shards = shards
+	c.now = nowFn
+}
+
+func (c *MemoryDedupeCache) ensureInit() {
+	c.initOnce.Do(func() {
+		if len(c.shards) == 0 {
+			c.initLocked(DefaultMaxDedupeEntries, dedupeShardCount, time.Now)
+		}
+	})
+}
+
+// SeenBefore returns true if value was previously recorded within window.
+// Duplicate hits do not extend the entry's TTL. If value has not been seen (or
+// its previous entry expired), SeenBefore records value with the current
+// timestamp, evicting the oldest entry in the shard if at capacity, and returns
+// false.
+func (c *MemoryDedupeCache) SeenBefore(value string, window time.Duration) bool {
+	if c == nil || strings.TrimSpace(value) == "" || window <= 0 {
+		return false
+	}
+	c.ensureInit()
+
+	shardIdx := fnv1a64(value) % uint64(len(c.shards))
+	shard := &c.shards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	now := c.now()
+
+	// Pop expired entries from the front (oldest) up to a bounded step limit.
+	for steps := 0; steps < dedupeExpireScanLimit && shard.head != nil; steps++ {
+		if now.Sub(shard.head.seenAt) <= window {
+			break
+		}
+		shard.removeLocked(shard.head)
+	}
+
+	if shard.entries != nil {
+		if entry, ok := shard.entries[value]; ok {
+			if now.Sub(entry.seenAt) <= window {
+				return true
+			}
+			shard.removeLocked(entry)
+		}
+	} else {
+		shard.entries = make(map[string]*dedupeEntry)
+	}
+
+	for len(shard.entries) >= shard.maxEntries && shard.head != nil {
+		shard.removeLocked(shard.head)
+	}
+
+	entry := &dedupeEntry{
+		key:    value,
+		seenAt: now,
+	}
+	shard.pushBackLocked(entry)
+	shard.entries[value] = entry
+	return false
+}
+
+// Len returns the total number of entries currently stored across all shards.
+func (c *MemoryDedupeCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.ensureInit()
+	total := 0
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.mu.Lock()
+		total += len(shard.entries)
+		shard.mu.Unlock()
+	}
+	return total
+}
+
+func fnv1a64(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
 }

@@ -1,7 +1,19 @@
 #!/usr/bin/env python3
 """Parse go test -json benchmark output into the benchmark result format."""
+import argparse
 import json
+import re
 import sys
+
+
+METRIC_UNITS = {
+    "B/op": ("bytes_per_op", int),
+    "allocs/op": ("allocs_per_op", int),
+    "MB/s": ("mb_per_s", float),
+    "events/sec": ("events_per_sec", float),
+}
+
+CPU_SUFFIX_RE = re.compile(r"-\d+$")
 
 
 def parse_benchmark(output):
@@ -16,22 +28,97 @@ def parse_benchmark(output):
         "ns_per_op": float(parts[2]),
         "pass": True,
     }
-    for index, unit, key, converter in (
-        (4, "B/op", "bytes_per_op", int),
-        (6, "allocs/op", "allocs_per_op", int),
-    ):
-        if len(parts) > index:
-            if len(parts) <= index + 1 or parts[index + 1] != unit:
-                raise ValueError(f"expected {unit} after token {index + 1}: {output.rstrip()!r}")
-            entry[key] = converter(parts[index])
+    index = 4
+    while index < len(parts):
+        if index + 1 >= len(parts):
+            raise ValueError(f"expected metric unit after token {index + 1}: {output.rstrip()!r}")
+        raw_value = parts[index]
+        unit = parts[index + 1]
+        if unit not in METRIC_UNITS:
+            raise ValueError(f"unexpected metric unit {unit!r} at token {index + 2}: {output.rstrip()!r}")
+        key, converter = METRIC_UNITS[unit]
+        entry[key] = converter(raw_value)
+        index += 2
     return entry
 
 
+def normalize_benchmark_name(name):
+    return CPU_SUFFIX_RE.sub("", name)
+
+
+def resolve_budget(budget_config, suite, bench_name):
+    if not budget_config:
+        return {}
+    merged = {}
+    suites = budget_config.get("suites", {})
+    if suite in suites and isinstance(suites[suite], dict):
+        merged.update(suites[suite])
+
+    benchmarks = budget_config.get("benchmarks", {})
+    normalized = normalize_benchmark_name(bench_name)
+    for candidate in (normalized, bench_name):
+        if candidate in benchmarks and isinstance(benchmarks[candidate], dict):
+            merged.update(benchmarks[candidate])
+    return merged
+
+
+def evaluate_budget(entry, budget):
+    violations = []
+    max_ns = budget.get("max_ns_per_op")
+    if max_ns is not None and entry["ns_per_op"] > max_ns:
+        violations.append(
+            f"ns_per_op {entry['ns_per_op']} exceeded budget {max_ns}"
+        )
+
+    max_allocs = budget.get("max_allocs_per_op")
+    if max_allocs is not None and "allocs_per_op" in entry and entry["allocs_per_op"] > max_allocs:
+        violations.append(
+            f"allocs_per_op {entry['allocs_per_op']} exceeded budget {max_allocs}"
+        )
+
+    min_eps = budget.get("min_events_per_sec")
+    if min_eps is not None and "events_per_sec" in entry and entry["events_per_sec"] < min_eps:
+        violations.append(
+            f"events_per_sec {entry['events_per_sec']} below minimum {min_eps}"
+        )
+
+    if violations:
+        entry["pass"] = False
+        entry["violations"] = violations
+    else:
+        entry["pass"] = True
+    return entry
+
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(
+        prog="parse-go-json.py",
+        description="Parse go test -json benchmark output and evaluate optional budgets.",
+    )
+    parser.add_argument("suite", help="Benchmark suite name")
+    parser.add_argument("component", help="Component name")
+    parser.add_argument("timestamp", help="Run timestamp")
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="Allow zero benchmark result rows without failing",
+    )
+    parser.add_argument(
+        "--budget",
+        help="Path to JSON budget configuration file",
+    )
+    return parser
+
+
 def main():
-    if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] != "--allow-empty"):
-        raise ValueError("usage: parse-go-json.py SUITE COMPONENT TIMESTAMP [--allow-empty]")
-    suite, component, timestamp = sys.argv[1:4]
-    allow_empty = len(sys.argv) == 5
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    budget_config = None
+    if args.budget:
+        with open(args.budget, encoding="utf-8") as fh:
+            budget_config = json.load(fh)
+
     results = []
     for line in sys.stdin:
         try:
@@ -40,21 +127,39 @@ def main():
             raise ValueError(f"invalid go test JSON: {line.rstrip()!r}") from exc
         output = obj.get("Output", "")
         if obj.get("Action") == "output" and output.lstrip().startswith("Benchmark"):
-            results.append(parse_benchmark(output))
-    if not results and not allow_empty:
+            if len(output.strip().split()) == 1:
+                continue
+            entry = parse_benchmark(output)
+            if budget_config is not None:
+                budget = resolve_budget(budget_config, args.suite, entry["name"])
+                evaluate_budget(entry, budget)
+            results.append(entry)
+
+    if not results and not args.allow_empty:
         raise ValueError("go test produced no benchmark result rows")
+
+    passed = sum(1 for r in results if r.get("pass"))
+    failed = len(results) - passed
+
     json.dump({
-        "suite": suite,
-        "component": component,
-        "timestamp": timestamp,
+        "suite": args.suite,
+        "component": args.component,
+        "timestamp": args.timestamp,
         "results": results,
-        "summary": {"total": len(results), "passed": len(results), "failed": 0},
+        "summary": {"total": len(results), "passed": passed, "failed": failed},
     }, sys.stdout, indent=2)
+
+    if failed > 0:
+        for r in results:
+            if not r.get("pass"):
+                reasons = "; ".join(r.get("violations", ["budget exceeded"]))
+                print(f"Budget violation: {r['name']}: {reasons}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, IndexError) as exc:
+    except (ValueError, IndexError, OSError, json.JSONDecodeError) as exc:
         print(f"Go benchmark parse error: {exc}", file=sys.stderr)
         sys.exit(1)
