@@ -75,6 +75,7 @@ Go protobuf files live under `gen/go/loza/core/`.
 
 ### Validate an Event
 
+```bash
 # Validate an event file (strict mode is optional)
 loza schema validate event.json
 loza schema validate --strict event.json
@@ -226,8 +227,8 @@ contract = json.loads(Path("generated/contract/loza-contract.json").read_text())
 
 # Access contract metadata
 max_size = contract["limits"]["max_event_size_bytes"]
-allowed_levels = contract["levels"]
-validation_schema = contract["schema_paths"]["event"]
+allowed_levels = contract["enums"]["levels"]
+validation_schema = contract["schemas"]["event"]
 ```
 
 See [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) for detailed integration steps.

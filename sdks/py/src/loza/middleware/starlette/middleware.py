@@ -4,6 +4,7 @@ import time
 from typing import Callable
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.logger import reset_current_event, set_current_event
 
 
 class Middleware:
@@ -43,6 +44,7 @@ class Middleware:
         response_bytes = 0
         started = time.perf_counter()
         ctx = self.wrap_scope(scope)
+        token = None
 
         async def capture_send(message):
             nonlocal status_code, response_bytes, response_started
@@ -54,6 +56,7 @@ class Middleware:
             await send(message)
 
         try:
+            token = set_current_event(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", _header(scope, b"user-agent")),
@@ -78,6 +81,11 @@ class Middleware:
             FinishError(ctx, exc, Bool("panic", True))
             raise
         finally:
+            if token is not None:
+                try:
+                    reset_current_event(token)
+                except BaseException:
+                    pass
             # Emission is best-effort: a telemetry failure (including a sink
             # BaseException re-raised by panic recovery) must never replace an
             # application exception already in flight, nor break a successful

@@ -550,31 +550,69 @@ func (s *workerState) processBatch(ctx context.Context, records []queueRecord) (
 	var failErr error
 	failIndex := -1
 
-	for i, record := range records {
+	if len(records) > 1 && s.processor.SupportsBatchDelivery() {
 		if ctx.Err() != nil {
-			lastOutcome = recordCanceled
-			break
+			return 0, false, recordCanceled
 		}
-		outcome, delivered, err := s.processRecord(ctx, record)
-		lastOutcome = outcome
-		if outcome == recordCanceled {
+		raws := make([][]byte, len(records))
+		for i, record := range records {
+			raws[i] = record.value
+		}
+		results := s.processor.ProcessBatch(ctx, raws)
+		for i, record := range records {
 			if ctx.Err() != nil {
+				lastOutcome = recordCanceled
 				break
 			}
-			if record.abortBatchOnNack {
-				batchAborted = true
+			outcome, delivered, err := s.handleRecordResult(ctx, record, results[i])
+			lastOutcome = outcome
+			if outcome == recordCanceled {
+				if ctx.Err() != nil {
+					break
+				}
+				if record.abortBatchOnNack {
+					batchAborted = true
+					break
+				}
+				continue
+			}
+			if outcome == recordNacked {
+				failErr = err
+				failIndex = i
 				break
 			}
-			continue
+			pendingCommits = append(pendingCommits, record)
+			if delivered {
+				needsFlush = true
+			}
 		}
-		if outcome == recordNacked {
-			failErr = err
-			failIndex = i
-			break
-		}
-		pendingCommits = append(pendingCommits, record)
-		if delivered {
-			needsFlush = true
+	} else {
+		for i, record := range records {
+			if ctx.Err() != nil {
+				lastOutcome = recordCanceled
+				break
+			}
+			outcome, delivered, err := s.processRecord(ctx, record)
+			lastOutcome = outcome
+			if outcome == recordCanceled {
+				if ctx.Err() != nil {
+					break
+				}
+				if record.abortBatchOnNack {
+					batchAborted = true
+					break
+				}
+				continue
+			}
+			if outcome == recordNacked {
+				failErr = err
+				failIndex = i
+				break
+			}
+			pendingCommits = append(pendingCommits, record)
+			if delivered {
+				needsFlush = true
+			}
 		}
 	}
 
@@ -611,6 +649,10 @@ func (s *workerState) processBatch(ctx context.Context, records []queueRecord) (
 
 func (s *workerState) processRecord(ctx context.Context, record queueRecord) (outcome recordOutcome, delivered bool, err error) {
 	result := s.processor.Process(ctx, record.value)
+	return s.handleRecordResult(ctx, record, result)
+}
+
+func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord, result processing.Result) (outcome recordOutcome, delivered bool, err error) {
 	if result.Invalid {
 		logJSON("warn", "worker_event_invalid", nil)
 	}
