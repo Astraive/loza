@@ -135,7 +135,8 @@ type sqlEventStore struct {
 func (s sqlEventStore) insertSQL() string {
 	return s.dialect.rebind(
 		"INSERT INTO events (" + s.dialect.eventColumns() + ") " +
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+			"ON CONFLICT (id) DO NOTHING",
 	)
 }
 
@@ -320,10 +321,43 @@ func scanEdgeRow(scanner rowScanner) (*models.Edge, error) {
 func (s sqlGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	attrsJSON, _ := json.Marshal(node.Attributes)
 	query := s.dialect.rebind(
-		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at",
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)" + s.dialect.nodeUpsertClause(),
 	)
 	_, err := s.db.ExecContext(ctx, query, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, time.Now())
 	return err
+}
+
+func (s sqlGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	attrsJSON, _ := json.Marshal(node.Attributes)
+	now := time.Now()
+	createdAt := node.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	query := s.dialect.rebind(
+		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+	)
+	_, err := s.db.ExecContext(ctx, query, node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
+	return err
+}
+
+func uniqueNonEmptyIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique
 }
 
 func (s sqlGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
@@ -384,7 +418,7 @@ func (s sqlGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edge
 			attrsJSON, _ := json.Marshal(node.Attributes)
 			args = append(args, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, now)
 		}
-		b.WriteString(" ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at")
+		b.WriteString(s.dialect.nodeUpsertClause())
 		if _, err := tx.ExecContext(ctx, s.dialect.rebind(b.String()), args...); err != nil {
 			return err
 		}
