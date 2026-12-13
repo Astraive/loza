@@ -242,7 +242,7 @@ def _parse_command_function(
             # Check if case forwards args to external binary (passthrough).
             is_passthrough = bool(
                 re.search(
-                    r"client\.Run(?:Collector|Worker|Cortex)Command\([^)]*args\[1:\]",
+                    r"(?:client\.Run|run)(?:Collector|Worker|Cortex)Command\([^)]*args\[1:\]",
                     case_body,
                 )
             )
@@ -255,7 +255,7 @@ def _parse_command_function(
                 for helper in called_helpers:
                     helper_body = funcs[helper]
                     if re.search(
-                        r"client\.Run(?:Collector|Worker|Cortex)Command\(",
+                        r"(?:client\.Run|run)(?:Collector|Worker|Cortex)Command\(",
                         helper_body,
                     ) and re.search(r"\bargs\b", helper_body):
                         sub_spec.passthrough = True
