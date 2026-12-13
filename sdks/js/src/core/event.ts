@@ -5,7 +5,7 @@ import {
   extractError,
 } from './errors.ts';
 import type { ErrorInfo } from './errors.ts';
-import { LevelInfo, levelName, parseLevel } from './level.ts';
+import { LevelError, LevelInfo, levelName, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
 import { ProcessHandle, TimerHandle, GroupHandle } from './timing.ts';
 import type { ProcessEntry, GroupEntry, TimerEntry } from './timing.ts';
@@ -246,7 +246,7 @@ export function ErrorType(type: string): Attr { return String('error.type', type
 export function ErrorCode(code: string): Attr { return String('error.code', code); }
 export function ErrorMessage(msg: string): Attr { return String('error.message', msg); }
 export function ErrorStack(stack: string): Attr { return String('error.stack', stack); }
-export function Retryable(value: boolean): Attr { return Bool('error.retryable', value); }
+export function Retryable(value: boolean): Attr { return Bool('error.retriable', value); }
 
 // camelCase aliases for semantic shortcuts
 export const userId = UserID;
@@ -734,6 +734,11 @@ export class Event {
 
   /** Finish the event with an error. */
   finishError(err: unknown, ...attrs: Attr[]): void {
+    this.ensureMutable();
+    if (this._state === EventStateFinished) {
+      throw new EventAlreadyFinishedError();
+    }
+    this.level = LevelError;
     this.error = extractError(err);
     this.finish('error', ...attrs);
   }

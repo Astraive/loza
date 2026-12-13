@@ -1200,7 +1200,9 @@ def test_active_logger_error_and_pipeline_lifecycle() -> None:
     failing = Logger(loza.Config.test("failed").with_sink(bad_sink))
     failed_ctx = failing.start_event(loza.Params(event="failed"))
     failing.finish(failed_ctx, "success")
-    assert failing.emit(failed_ctx) == "" and bad_sink.calls == 1
+    with pytest.raises(loza.DeliveryError):
+        failing.emit(failed_ctx)
+    assert bad_sink.calls == 1
     assert not failed_ctx.emitted and failed_ctx.event_state == "delivery_failed"
 
 

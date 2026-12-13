@@ -802,11 +802,84 @@ impl EventContext {
     pub fn finish_error(&mut self, message: impl Into<String>) -> Result<(), LozaError> {
         self.finish("error")?;
         let mut error = Map::new();
-        error.insert("type".to_string(), Value::String("error".to_string()));
+        let error_type = self
+            .extract_error_attr_str("type")
+            .unwrap_or_else(|| "error".to_string());
+        error.insert("type".to_string(), Value::String(error_type));
         error.insert("message".to_string(), Value::String(message.into()));
+        if let Some(code) = self.extract_error_attr_str("code") {
+            if !code.is_empty() {
+                error.insert("code".to_string(), Value::String(code));
+            }
+        }
+        if let Some(retriable) = self
+            .extract_error_attr_bool("retriable")
+            .or_else(|| self.extract_error_attr_bool("retryable"))
+        {
+            error.insert("retriable".to_string(), Value::Bool(retriable));
+        }
+        if let Some(cause) = self.extract_error_attr_str("cause") {
+            if !cause.is_empty() {
+                error.insert("cause".to_string(), Value::String(cause));
+            }
+        }
+        if let Some(stack) = self.extract_error_attr_str("stack") {
+            if !stack.is_empty() {
+                error.insert(
+                    "stack".to_string(),
+                    Value::String(crate::core::error::truncate_error_stack(&stack)),
+                );
+            }
+        }
         self.error = Some(error);
         self.level = "error".to_string();
         Ok(())
+    }
+
+    pub fn finish_error_info(
+        &mut self,
+        info: crate::core::error::ErrorInfo,
+    ) -> Result<(), LozaError> {
+        self.finish("error")?;
+        self.error = Some(info.to_map());
+        self.level = "error".to_string();
+        Ok(())
+    }
+
+    pub fn finish_std_error(
+        &mut self,
+        err: &(dyn std::error::Error + 'static),
+    ) -> Result<(), LozaError> {
+        self.finish_error_info(crate::core::error::ErrorInfo::from_std_error(err))
+    }
+
+    fn extract_error_attr_str(&self, key: &str) -> Option<String> {
+        let dotted = format!("error.{key}");
+        self.attrs
+            .get(&dotted)
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                self.attrs
+                    .get("error")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_str())
+            })
+            .map(|s| s.to_string())
+    }
+
+    fn extract_error_attr_bool(&self, key: &str) -> Option<bool> {
+        let dotted = format!("error.{key}");
+        self.attrs
+            .get(&dotted)
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                self.attrs
+                    .get("error")
+                    .and_then(|v| v.as_object())
+                    .and_then(|m| m.get(key))
+                    .and_then(|v| v.as_bool())
+            })
     }
 
     pub fn mark_emitted(&mut self) {

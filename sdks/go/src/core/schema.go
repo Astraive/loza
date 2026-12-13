@@ -548,7 +548,7 @@ func defaultSchemaMap(ev EventView) map[string]any {
 			"code":      err.Code,
 			"retriable": err.Retriable,
 			"cause":     err.Cause,
-			"stack":     err.Stack,
+			"stack":     truncateErrorStack(err.Stack),
 		}
 	}
 	if cps := ev.Checkpoints(); len(cps) > 0 {

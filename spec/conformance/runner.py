@@ -117,6 +117,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "error_conformance",
+            ("bun", "test", "tests/error-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "javascript",
             "config_precedence",
             ("bun", "test", "tests/facade.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
@@ -245,6 +252,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("go", "test", "./src/core"),
             WORKSPACE_ROOT / "sdks" / "go",
             "panic-safe error paths",
+        ),
+        Check(
+            "go",
+            "error_conformance",
+            ("go", "test", "./src/core", "-run", "TestErrorConformance"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "error recording, delivery failure propagation, and panic safety",
         ),
         Check(
             "go",
@@ -396,6 +410,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "python",
+            "error_conformance",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_error_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "python",
             "config_precedence",
             (sys.executable, "-m", "pytest", "-q", "tests/test_config_loader.py"),
             WORKSPACE_ROOT / "sdks" / "py",
@@ -542,6 +563,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--test", "smoke"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "panic-safe error behavior",
+        ),
+        Check(
+            "rust",
+            "error_conformance",
+            ("cargo", "test", "-q", "--test", "error_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "error recording, delivery failure propagation, and panic safety",
         ),
         Check(
             "rust",

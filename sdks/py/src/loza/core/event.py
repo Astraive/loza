@@ -11,7 +11,12 @@ if TYPE_CHECKING:
 from .config import LOZA_EVENT_VERSION, LOZA_SPEC_VERSION
 from .hashing import hash_sensitive_value
 from .uuidv7 import uuidv7_like
-from .errors import EventAlreadyFinishedError, EventClosedError
+from .errors import (
+    EventAlreadyFinishedError,
+    EventClosedError,
+    extract_error,
+    normalize_error_dict,
+)
 from .hashing import secure_hash
 
 EVENT_CREATED = "created"
@@ -185,7 +190,7 @@ class EventContext:
         self.finished_at = datetime.now(timezone.utc)
         self.event_state = EVENT_FINISHED
         self.params.level = "error"
-        self.error = {"type": error.__class__.__name__, "message": str(error)}
+        self.error = extract_error(error)
 
     def mark_partial(self, reason: str) -> None:
         self._ensure_mutable()
@@ -263,7 +268,7 @@ class EventContext:
         if self.attrs:
             payload["attrs"] = dict(self.attrs)
         if self.error:
-            payload["error"] = dict(self.error)
+            payload["error"] = normalize_error_dict(self.error)
         if self.pii:
             payload["pii"] = dict(self.pii)
         if self.checkpoints:
