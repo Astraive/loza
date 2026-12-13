@@ -70,12 +70,17 @@ func TestBuildDuckDBLQLSchemaIncludesCanonicalAndOwnershipProjections(t *testing
 		t.Fatalf("message physical = %#v, want raw/%s", messagePhys, cfg.duckDBRawColumn)
 	}
 
-	// Non-DuckDB connections must receive nil schema so ClickHouse/Postgres stay unchanged.
+	// Non-DuckDB connections receive connection-aware schemas without DuckDB raw_decrypt_function.
 	state := &collectorState{cfg: cfg}
 	for _, backend := range []string{"clickhouse", "postgres"} {
 		conn := &fakeDatabaseConnection{info: database.Metadata{Name: backend, Backend: backend}}
-		if got := state.lqlSchemaForConnection(conn); got != nil {
-			t.Fatalf("backend %s returned non-nil schema: %#v", backend, got)
+		got := state.lqlSchemaForConnection(conn)
+		if got == nil {
+			t.Fatalf("backend %s returned nil schema, want connection-aware schema", backend)
+		}
+		gotEvents := got["sources"].(map[string]any)["events"].(map[string]any)
+		if _, hasDecrypt := gotEvents["raw_decrypt_function"]; hasDecrypt {
+			t.Fatalf("backend %s must not set raw_decrypt_function: %#v", backend, gotEvents["raw_decrypt_function"])
 		}
 	}
 }
