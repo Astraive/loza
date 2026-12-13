@@ -76,14 +76,15 @@ type TemporalConfig struct {
 
 // ServerConfig contains HTTP server settings
 type ServerConfig struct {
-	Host            string        `yaml:"host"`
-	Port            int           `yaml:"port"`
-	ReadTimeout     time.Duration `yaml:"read_timeout"`
-	WriteTimeout    time.Duration `yaml:"write_timeout"`
-	ShutdownTimeout time.Duration `yaml:"shutdown_timeout"`
-	MaxBodyBytes    int64         `yaml:"max_body_bytes"`
-	AllowedOrigins  []string      `yaml:"allowed_origins"`
-	TrustedProxies  []string      `yaml:"trusted_proxies"`
+	Host                     string        `yaml:"host"`
+	Port                     int           `yaml:"port"`
+	ReadTimeout              time.Duration `yaml:"read_timeout"`
+	WriteTimeout             time.Duration `yaml:"write_timeout"`
+	ShutdownTimeout          time.Duration `yaml:"shutdown_timeout"`
+	MaxBodyBytes             int64         `yaml:"max_body_bytes"`
+	AllowedOrigins           []string      `yaml:"allowed_origins"`
+	DevAllowLocalhostOrigins bool          `yaml:"dev_allow_localhost_origins"`
+	TrustedProxies           []string      `yaml:"trusted_proxies"`
 }
 
 // GRPCConfig contains gRPC server settings
@@ -428,6 +429,9 @@ func applyEnvOverrides(cfg *Config) error {
 			cfg.Server.AllowedOrigins[i] = strings.TrimSpace(cfg.Server.AllowedOrigins[i])
 		}
 	}
+	if err := setBool("CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS", &cfg.Server.DevAllowLocalhostOrigins); err != nil {
+		return err
+	}
 
 	// Storage overrides
 	if v := os.Getenv("CORTEX_STORAGE_BACKEND"); v != "" {
@@ -700,6 +704,9 @@ func (c *Config) Validate() error {
 	// Validate server config
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("invalid server port: %d", c.Server.Port)
+	}
+	if isProduction(c.Environment) && c.Server.DevAllowLocalhostOrigins {
+		return fmt.Errorf("server.dev_allow_localhost_origins (CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS) cannot be enabled when environment is production")
 	}
 
 	// Validate storage backend

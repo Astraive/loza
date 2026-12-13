@@ -263,10 +263,12 @@ func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 
 	var allowedOrigins []string
+	var allowLocalhost bool
 	if s.config != nil {
 		allowedOrigins = s.config.Server.AllowedOrigins
+		allowLocalhost = s.config.Server.DevAllowLocalhostOrigins
 	}
-	r.Use(middleware.CORS(allowedOrigins))
+	r.Use(middleware.CORS(allowedOrigins, allowLocalhost))
 	r.Use(middleware.SecurityHeaders)
 	r.Use(httpmiddleware.RequestID)
 	// NOTE: Do not install chi's RealIP middleware here. It unconditionally
