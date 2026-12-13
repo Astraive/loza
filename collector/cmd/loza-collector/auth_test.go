@@ -111,3 +111,63 @@ func TestValidateFileConfigRejectsMTLSWithoutAllowlist(t *testing.T) {
 		t.Fatalf("mTLS with a CN allowlist should be valid: %v", err)
 	}
 }
+
+// TestAuthorizeMTLSChecksOnlyLeafCertificate verifies that an attacker with an
+// unallowed leaf certificate cannot bypass mTLS authorization by appending an
+// extra certificate matching the CN, DNS, or email allowlist at PeerCertificates[1].
+func TestAuthorizeMTLSChecksOnlyLeafCertificate(t *testing.T) {
+	tests := []struct {
+		name  string
+		state *collectorState
+		certs []*x509.Certificate
+	}{
+		{
+			name:  "extra cert matching CN allowlist is ignored",
+			state: mtlsTestState([]string{"admin-client"}, nil, nil),
+			certs: []*x509.Certificate{
+				mtlsTestCert("low-priv-client", nil, nil),
+				mtlsTestCert("admin-client", nil, nil),
+			},
+		},
+		{
+			name:  "extra cert matching DNS allowlist is ignored",
+			state: mtlsTestState(nil, []string{"admin.example.test"}, nil),
+			certs: []*x509.Certificate{
+				mtlsTestCert("low-priv-client", []string{"user.example.test"}, nil),
+				mtlsTestCert("extra", []string{"admin.example.test"}, nil),
+			},
+		},
+		{
+			name:  "extra cert matching email allowlist is ignored",
+			state: mtlsTestState(nil, nil, []string{"admin@example.test"}),
+			certs: []*x509.Certificate{
+				mtlsTestCert("low-priv-client", nil, []string{"user@example.test"}),
+				mtlsTestCert("extra", nil, []string{"admin@example.test"}),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := mtlsTestRequest(tt.certs...)
+			if tt.state.authorizeMTLS(req) {
+				t.Fatal("authorizeMTLS() granted access based on non-leaf PeerCertificates[1]")
+			}
+			rec := httptest.NewRecorder()
+			tt.state.handleOTLPLogs(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("HTTP status = %d, want 401 Unauthorized", rec.Code)
+			}
+		})
+	}
+
+	// Valid leaf certificate with an intermediate cert in PeerCertificates[1] must still succeed.
+	validState := mtlsTestState([]string{"trusted-client"}, nil, nil)
+	validReq := mtlsTestRequest(
+		mtlsTestCert("trusted-client", nil, nil),
+		mtlsTestCert("intermediate-ca", nil, nil),
+	)
+	if !validState.authorizeMTLS(validReq) {
+		t.Fatal("authorizeMTLS() rejected a valid leaf certificate followed by an intermediate cert")
+	}
+}

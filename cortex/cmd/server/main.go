@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	lozacortex "github.com/astraive/loza/cortex"
 	"github.com/astraive/loza/cortex/internal/collectorsync"
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/graph"
@@ -27,8 +26,6 @@ import (
 	"google.golang.org/grpc/credentials"
 )
 
-var version = lozacortex.Version
-
 const (
 	// grpcReadyTimeout bounds how long shutdown waits for startGRPCServer to hand
 	// off the *grpc.Server when a signal arrives before it finishes starting.
@@ -39,6 +36,7 @@ const (
 
 var (
 	configPath = flag.String("config", "", "Path to configuration file")
+	devMode    = flag.Bool("dev", false, "Run in local development mode (DuckDB storage, auth disabled, bound to 127.0.0.1; not for production)")
 	logLevel   = flag.String("log-level", "info", "Log level (debug, info, warn, error)")
 	logFormat  = flag.String("log-format", "json", "Log format (json, console)")
 )
@@ -55,16 +53,35 @@ func main() {
 		cfg *config.Config
 		err error
 	)
-	if *configPath == "" {
+	switch {
+	case *devMode && *configPath != "":
+		err = errors.New("cannot combine --dev with -config; use --dev for built-in local defaults or -config <path> for an explicit config file")
+	case *devMode:
+		cfg, err = config.LoadDev()
+	case *configPath == "":
 		cfg, err = config.LoadDefault()
-	} else {
+	default:
 		cfg, err = config.Load(*configPath)
 	}
 	if err != nil {
 		log.Fatal().Err(err).Msg("Failed to load config")
 	}
-	if *configPath != "" {
-		log.Info().Str("config", *configPath).Msg("Loaded configuration")
+	if *devMode {
+		log.Warn().
+			Str("host", cfg.Server.Host).
+			Int("port", cfg.Server.Port).
+			Str("duckdb_path", cfg.Storage.DuckDB.Path).
+			Msg("Running Cortex in local development mode (--dev): authentication is disabled; do not use in production")
+	} else {
+		if *configPath != "" {
+			log.Info().Str("config", *configPath).Msg("Loaded configuration")
+		}
+		if !cfg.Authentication.Enabled {
+			log.Warn().
+				Str("host", cfg.Server.Host).
+				Int("port", cfg.Server.Port).
+				Msg("Running Cortex with authentication disabled (non-production configuration)")
+		}
 	}
 
 	// Build the shared TLS config once, before any listener starts. An invalid
