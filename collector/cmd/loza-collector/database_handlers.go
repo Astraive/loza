@@ -181,7 +181,8 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
-		Target: connection.Backend(), Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
+		Target: connection.Backend(), Schema: s.lqlSchemaForConnection(connection),
+		Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
 	})
 	if err != nil {
 		writeLQLCompileError(w, requestID, err)

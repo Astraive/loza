@@ -2,7 +2,7 @@ import type { Logger } from '../core/logger.ts';
 import type { Sink } from '../sinks/sink.ts';
 import type { OverflowPolicy } from '../sinks/standard-sinks.ts';
 import type { Redactor } from '../redaction/redactor.ts';
-import { defaultRedactor } from '../redaction/redactor.ts';
+import { createAutoDefaultRedactor } from '../redaction/redactor.ts';
 import type { Sampler } from '../sampling/sampler.ts';
 import { sampleAll, sampleNone } from '../sampling/sampler.ts';
 import type { Schema } from '../core/schema.ts';
@@ -240,11 +240,13 @@ export function dev(service: string): ConfigBuilder {
 
 /** Production preset. */
 export function production(service: string): ConfigBuilder {
+  const base = defaultConfig();
   return new ConfigBuilder({
-    ...defaultConfig(),
+    ...base,
     service,
     environment: 'production',
-    async: { ...defaultConfig().async, enabled: true },
+    redactor: base.security.redactByDefault && !base.security.allowPII ? createAutoDefaultRedactor() : null,
+    async: { ...base.async, enabled: true },
     strict: true,
   });
 }
