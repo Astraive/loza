@@ -252,12 +252,15 @@ from .core import (  # noqa: F403
     RAGCitationCount,
     RAGRetrievalLatency,
     default_redactor,
+    noop_redactor,
     redact,
     redact_keys,
     hash_keys,
     mask_keys,
     drop_keys,
     redact_patterns,
+    redact_key_patterns,
+    redact_value_patterns,
     compose_redactors,
     sample_all,
     sample_none,
@@ -1255,6 +1258,10 @@ def DefaultRedactor():
     return default_redactor()
 
 
+def NoopRedactor():
+    return noop_redactor()
+
+
 def RedactKeys(*keys: str):
     return redact_keys(*keys)
 
@@ -1269,6 +1276,14 @@ def MaskKeys(*keys: str, prefix: int = 2, suffix: int = 2):
 
 def DropKeys(*keys: str):
     return drop_keys(*keys)
+
+
+def RedactKeyPatterns(*patterns: str):
+    return redact_key_patterns(*patterns)
+
+
+def RedactValuePatterns(*patterns: str):
+    return redact_value_patterns(*patterns)
 
 
 def RedactPatterns(*patterns: str):
@@ -1684,8 +1699,14 @@ __all__ = [
     "block_fields",
     # Redactor
     "DefaultRedactor",
+    "NoopRedactor",
+    "noop_redactor",
     "Redact",
     "RedactKeys",
+    "RedactKeyPatterns",
+    "RedactValuePatterns",
+    "redact_key_patterns",
+    "redact_value_patterns",
     "RedactPatterns",
     "HashKeys",
     "MaskKeys",

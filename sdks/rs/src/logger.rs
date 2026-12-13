@@ -69,6 +69,7 @@ impl Logger {
     pub fn try_new(config: Config) -> Result<Self, LozaError> {
         let mut config = config;
         config.validate_result()?;
+        config.redactor = config.redactor.compile_patterns()?;
         install_default_collector_sink(&mut config);
         // The metrics handle is created before the worker so the worker can report
         // asynchronous delivery failures through the same collector as the sync path.
