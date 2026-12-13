@@ -36,6 +36,7 @@ describe('HTTPBatchSink transport parity', () => {
       try {
         const sink = new HTTPBatchSink({
           endpoint: srv.url,
+          service: 'checkout',
           retries: 3,
           baseDelay: 1,
           maxDelay: 5,
@@ -69,6 +70,7 @@ describe('HTTPBatchSink transport parity', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint: srv.url,
+        service: 'checkout',
         retries: 3,
         baseDelay: 1,
         maxDelay: 5,
@@ -102,6 +104,7 @@ describe('HTTPBatchSink transport parity', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint: srv.url,
+        service: 'checkout',
         retries: 3,
         baseDelay: 5,
         maxDelay: 25,
@@ -128,6 +131,7 @@ describe('HTTPBatchSink transport parity', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint: srv.url,
+        service: 'checkout',
         retries: 3,
         baseDelay: 1,
         maxDelay: 5,
@@ -156,6 +160,7 @@ describe('HTTPBatchSink transport parity', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint: srv.url,
+        service: 'checkout',
         retries: 1,
         baseDelay: 1,
         maxDelay: 5,
@@ -164,6 +169,71 @@ describe('HTTPBatchSink transport parity', () => {
       await sink.write(JSON.stringify({ event: 'test.non2xx' }));
       await assert.rejects(() => sink.flush(), /collector reported batch failure/);
       assert.equal(attempts, 2);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('uses canonical TRANSPORT_DEFAULTS for batchSize=100 and timeout=5000', () => {
+    const sink = new HTTPBatchSink({ endpoint: 'http://127.0.0.1:9999/v1/events', service: 'checkout' });
+    const internals = sink as unknown as {
+      batchSize: number;
+      flushIntervalMs: number;
+      timeout: number;
+      retries: number;
+      baseDelay: number;
+      maxDelay: number;
+    };
+    assert.equal(internals.batchSize, 100);
+    assert.equal(internals.flushIntervalMs, 5000);
+    assert.equal(internals.timeout, 5000);
+    assert.equal(internals.retries, 3);
+    assert.equal(internals.baseDelay, 100);
+    assert.equal(internals.maxDelay, 30000);
+  });
+
+  it('rejects empty source.service before sending ingest envelope', async () => {
+    let attempts = 0;
+    const srv = await startServer((_req, res) => {
+      attempts++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ request_id: 'ok', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }));
+    });
+    try {
+      const sink = new HTTPBatchSink({
+        endpoint: srv.url,
+        retries: 2,
+        enableCompression: false,
+      });
+      await sink.write(JSON.stringify({ event: 'test.empty_service' }));
+      await assert.rejects(() => sink.flush(), /source\.service/);
+      assert.equal(attempts, 0);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it('aborts slow collector requests when timeout is exceeded', async () => {
+    const srv = await startServer((_req, res) => {
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ request_id: 'slow', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }));
+        }
+      }, 400);
+    });
+    try {
+      const sink = new HTTPBatchSink({
+        endpoint: srv.url,
+        service: 'checkout',
+        timeout: 60,
+        retries: 0,
+        enableCompression: false,
+      });
+      const started = Date.now();
+      await sink.write(JSON.stringify({ event: 'test.slow' }));
+      await assert.rejects(() => sink.flush(), /timeout|collector send failed/);
+      assert.ok(Date.now() - started < 300);
     } finally {
       await srv.close();
     }

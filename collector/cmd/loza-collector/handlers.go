@@ -19,6 +19,9 @@ import (
 	"github.com/astraive/loza/collector/internal/validation"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // ingestRejectResponse builds a standard single-event rejection response.
@@ -60,25 +63,49 @@ func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, b
 
 func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bool {
 	if !isCanonicalCollectorRoute(r) {
-		return false
+		ac := auth.GetAuthContext(r.Context())
+		if ac == nil || len(ac.CollectorGrants) == 0 {
+			return false
+		}
 	}
 	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "scoped_operation_unsupported"})
 	return true
 }
 
-func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
+func stampAuthorizedOwnership(payload map[string]any, scope publichttp.AuthorizedCollector) (bool, *governanceError) {
+	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
+		return false, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
+	}
+	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
+		return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	}
+	modified := false
+	if existing, exists := payload[collectorOwnershipColumn]; !exists || existing != scope.Name {
+		payload[collectorOwnershipColumn] = scope.Name
+		modified = true
+	}
+	if existing, exists := payload[environmentOwnershipColumn]; !exists || existing != scope.Environment {
+		payload[environmentOwnershipColumn] = scope.Environment
+		modified = true
+	}
+	return modified, nil
+}
+
+func stampAuthorizedOwnershipJSON(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
 	}
-	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
+	if payload == nil {
+		payload = map[string]any{}
 	}
-	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	modified, gerr := stampAuthorizedOwnership(payload, scope)
+	if gerr != nil {
+		return raw, gerr
 	}
-	payload[collectorOwnershipColumn] = scope.Name
-	payload[environmentOwnershipColumn] = scope.Environment
+	if !modified {
+		return raw, nil
+	}
 	stamped, err := json.Marshal(payload)
 	if err != nil {
 		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
@@ -113,7 +140,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// Auth is handled by middleware (auth.Middleware + auth.RequirePermission).
 	// When auth is disabled, middleware is not applied and requests pass through.
 
-	scope, scoped := canonicalCollectorScope(r)
+	_, scoped := canonicalCollectorScope(r)
 	if isCanonicalCollectorRoute(r) && !scoped {
 		s.metrics.eventsRejected.Add(1)
 		writeJSON(w, http.StatusForbidden, ingestRejectResponse(requestID, "collector_scope_missing", "authorized collector scope is required", false))
@@ -227,7 +254,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if prep, gerr := s.prepareEvent(raw); gerr != nil {
+		if prep, gerr := s.prepareEvent(r.Context(), raw); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			outcomes[i] = ingestEventOutcome{
 				kind:    outcomeInvalid,
@@ -238,21 +265,6 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			continue
 		} else {
 			raw = prep
-		}
-
-		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
-			if gerr != nil {
-				s.metrics.eventsInvalid.Add(1)
-				outcomes[i] = ingestEventOutcome{
-					kind:    outcomeInvalid,
-					eventID: eventID,
-					code:    gerr.Code,
-					message: gerr.Message,
-				}
-				continue
-			}
-			raw = stamped
 		}
 
 		prepared = append(prepared, preparedIngestEvent{
@@ -679,10 +691,50 @@ func (s *collectorState) handleTail(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func authorizedBatchScope(ctx context.Context) (publichttp.AuthorizedCollector, bool) {
+	if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+		return scope, true
+	}
+	if scope, ok := auth.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+		return publichttp.AuthorizedCollector{Name: scope.Name, Environment: scope.Environment}, true
+	}
+	return publichttp.AuthorizedCollector{}, false
+}
+
 func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]byte) (ingest.Response, error) {
 	var resp ingest.Response
+	cfg := s.config()
+	scope, scoped := authorizedBatchScope(ctx)
 
-	// Per-key event rate limiting (only when auth context is available from HTTP middleware)
+	if ac := auth.GetAuthContext(ctx); ac != nil {
+		if !auth.HasIngestWritePermission(ac) {
+			return resp, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
+		}
+		explicitCollector := false
+		if !scoped {
+			if md, ok := metadata.FromIncomingContext(ctx); ok {
+				if vals := md.Get("x-loza-collector"); len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+					scope.Name = strings.TrimSpace(vals[0])
+					explicitCollector = true
+				}
+				if vals := md.Get("x-loza-env"); len(vals) > 0 {
+					scope.Environment = strings.TrimSpace(vals[0])
+				}
+			}
+			if scope.Name == "" {
+				scope.Name = strings.TrimSpace(cfg.authDefaultCollector)
+			}
+		}
+		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
+			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
+				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
+				return resp, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
+			}
+			scoped = true
+		}
+	}
+
+	// Per-key event rate limiting (when auth context is available)
 	if s.keyRateLimiter != nil {
 		ac := auth.GetAuthContext(ctx)
 		if ac != nil && ac.MaxEventsPerMinute > 0 {
@@ -740,12 +792,26 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			resp.AddInvalid(i, eventID, reason, reason)
 			continue
 		}
-		if prepared, gerr := s.prepareEvent(raw); gerr != nil {
+		if prepared, gerr := s.prepareEvent(ctx, raw); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
+			if gerr.Code == "ownership_conflict" {
+				resp.Finalize()
+				return resp, gerr
+			}
 			continue
 		} else {
 			raw = prepared
+		}
+
+		if scoped {
+			stamped, gerr := stampAuthorizedOwnershipJSON(raw, scope)
+			if gerr != nil {
+				s.metrics.eventsInvalid.Add(1)
+				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
+				continue
+			}
+			raw = stamped
 		}
 
 		if s.dedupeEnabled() {
@@ -867,25 +933,22 @@ func (s *collectorState) removeTailSubscriber(ch chan []byte) {
 	if s.tailSubscribers == nil {
 		return
 	}
+	if _, ok := s.tailSubscribers[ch]; !ok {
+		return
+	}
 	delete(s.tailSubscribers, ch)
 	close(ch)
 }
 
 func (s *collectorState) broadcastTail(raw []byte) {
-	s.tailMu.Lock()
+	s.tailMu.RLock()
+	defer s.tailMu.RUnlock()
 	if len(s.tailSubscribers) == 0 {
-		s.tailMu.Unlock()
 		return
 	}
-	// Copy subscriber list under lock, then release before fanning out.
-	subs := make([]chan []byte, 0, len(s.tailSubscribers))
-	for ch := range s.tailSubscribers {
-		subs = append(subs, ch)
-	}
-	s.tailMu.Unlock()
 
 	cp := append([]byte(nil), raw...)
-	for _, ch := range subs {
+	for ch := range s.tailSubscribers {
 		select {
 		case ch <- cp:
 		default:
