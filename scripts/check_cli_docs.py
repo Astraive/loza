@@ -192,13 +192,74 @@ def _extract_switch_cases(body: str, switch_expr_pattern: str) -> list[tuple[lis
     return clauses
 
 
+def _extract_top_level_brace_items(block: str) -> list[str]:
+    """Return top-level `{ ... }` items inside an outer `{ ... }` slice literal."""
+    if not block or not block.startswith("{"):
+        return []
+    items: list[str] = []
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    item_start = -1
+    for idx, ch in enumerate(block):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_str == '"':
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "`"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+            if depth == 2:
+                item_start = idx
+        elif ch == "}":
+            if depth == 2 and item_start != -1:
+                items.append(block[item_start : idx + 1])
+                item_start = -1
+            depth -= 1
+    return items
+
+
+def _extract_command_registry(root_go: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract (maturity, command_to_func) from `var commandRegistry = []CommandSpec{...}`."""
+    reg_match = re.search(r"var\s+commandRegistry\s*=\s*\[\]CommandSpec\s*\{", root_go)
+    if not reg_match:
+        return {}, {}
+    block = _extract_brace_block(root_go, reg_match.end() - 1)
+    maturity: dict[str, str] = {}
+    command_to_func: dict[str, str] = {}
+    for item in _extract_top_level_brace_items(block):
+        name_match = re.search(r'\bName\s*:\s*"([^"]+)"', item)
+        if not name_match:
+            continue
+        name = name_match.group(1)
+        hidden = bool(re.search(r"\bHidden\s*:\s*true\b", item))
+        mat_match = re.search(r'\bMaturity\s*:\s*"([^"]+)"', item)
+        if mat_match and not hidden:
+            maturity[name] = mat_match.group(1)
+        handler_match = re.search(r"\bHandler\s*:[\s\S]*?commands\.(\w+Command)\b", item)
+        if handler_match:
+            command_to_func[name] = handler_match.group(1)
+    return maturity, command_to_func
+
+
 def _parse_command_function(
     cmd_name: str,
     fn_name: str,
     funcs: dict[str, str],
+    seen: set[str] | None = None,
 ) -> CommandSpec:
     """Recursively extract subcommands and flags for a command function."""
     spec = CommandSpec(name=cmd_name)
+    if seen is None:
+        seen = set()
+    if fn_name in seen:
+        return spec
+    seen.add(fn_name)
     body = funcs.get(fn_name, "")
     if not body:
         return spec
@@ -270,6 +331,14 @@ def _parse_command_function(
 
     # No subcommand switch: all flags belong directly to the command.
     spec.flags.update(_extract_flags_from_body(body))
+    # Follow thin alias wrappers like `return TailCommand(ctx, cfg, args)`.
+    delegate_match = re.search(r"\breturn\s+(\w+Command)\s*\(", body)
+    if delegate_match and delegate_match.group(1) in funcs:
+        delegated = _parse_command_function(cmd_name, delegate_match.group(1), funcs, seen)
+        spec.flags.update(delegated.flags)
+        spec.subcommands.update(delegated.subcommands)
+        spec.requires_subcommand = spec.requires_subcommand or delegated.requires_subcommand
+        spec.passthrough = spec.passthrough or delegated.passthrough
     return spec
 
 
@@ -301,25 +370,26 @@ def extract_cli_spec(root: Path) -> CLISpec:
     if "--output" not in global_flags and '"--output="' in root_funcs.get("parseFlags", ""):
         global_flags.add("--output")
 
-    # 4. CommandMaturity
-    mat_match = re.search(r"var\s+CommandMaturity\s*=\s*map\[string\]string\s*\{", root_go)
-    maturity: dict[str, str] = {}
-    if mat_match:
-        block = _extract_brace_block(root_go, mat_match.end() - 1)
-        for cmd, level in re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', block):
-            maturity[cmd] = level
-
-    # 5. Dispatched commands & built-ins from Run()
-    run_body = root_funcs.get("Run", "")
+    # 4 & 5. CommandMaturity and dispatched commands from commandRegistry (or legacy switch)
     builtin_commands: set[str] = {"help", "version", "maturity"}
-    command_to_func: dict[str, str] = {}
-    for switch_match in re.finditer(r"switch\s+args\[0\]\s*\{", run_body):
-        block = _extract_brace_block(run_body, switch_match.end() - 1)
-        for case_names, case_body in _extract_switch_cases(f"switch args[0] {block}", r"args\[0\]"):
-            fn_match = re.search(r"commands\.(\w+Command)\(", case_body)
-            if fn_match:
-                for name in case_names:
-                    command_to_func[name] = fn_match.group(1)
+    maturity, command_to_func = _extract_command_registry(root_go)
+
+    if not maturity:
+        mat_match = re.search(r"var\s+CommandMaturity\s*=\s*map\[string\]string\s*\{", root_go)
+        if mat_match:
+            block = _extract_brace_block(root_go, mat_match.end() - 1)
+            for cmd, level in re.findall(r'"([^"]+)"\s*:\s*"([^"]+)"', block):
+                maturity[cmd] = level
+
+    if not command_to_func:
+        run_body = root_funcs.get("Run", "")
+        for switch_match in re.finditer(r"switch\s+args\[0\]\s*\{", run_body):
+            block = _extract_brace_block(run_body, switch_match.end() - 1)
+            for case_names, case_body in _extract_switch_cases(f"switch args[0] {block}", r"args\[0\]"):
+                fn_match = re.search(r"commands\.(\w+Command)\(", case_body)
+                if fn_match:
+                    for name in case_names:
+                        command_to_func[name] = fn_match.group(1)
 
     # 6. Parse all non-test command files in cli/internal/commands/
     all_cmd_funcs: dict[str, str] = {}
@@ -582,7 +652,16 @@ def _validate_loza_invocation(
         tok = rest[pos_idx]
         if tok.startswith("-"):
             # Skip flag (and its value if it takes one); we validate all flags below.
-            if "=" in tok or tok in ("--verbose", "--force", "--strict", "--print", "--raw-sql", "--metrics"):
+            if "=" in tok or tok in (
+                "--verbose",
+                "--force",
+                "--strict",
+                "--print",
+                "--raw-sql",
+                "--metrics",
+                "--cortex",
+                "--probe-ingest",
+            ):
                 pos_idx += 1
             else:
                 pos_idx += 2
@@ -676,6 +755,8 @@ def _validate_loza_invocation(
             "--print",
             "--raw-sql",
             "--metrics",
+            "--cortex",
+            "--probe-ingest",
             "--help",
             "-h",
         ):
