@@ -400,7 +400,8 @@ pub const CONTRACT_JSON: &str = r#"{
       "../fixtures/behavioral/idempotency_duplicate_finish_emit.json"
     ],
     "behavioral_error_handling": [
-      "../fixtures/behavioral/error_handling_finish_error.json"
+      "../fixtures/behavioral/error_handling_finish_error.json",
+      "../fixtures/behavioral/error_handling_canonical_fields.json"
     ],
     "behavioral_config_precedence": [
       "../fixtures/behavioral/config_precedence_override.json"
@@ -445,6 +446,7 @@ pub const CONTRACT_JSON: &str = r#"{
       "context_propagation_trace.json": "Behavioral contract for distributed trace and request correlation propagation",
       "idempotency_duplicate_finish_emit.json": "Behavioral contract for rejecting duplicate finish and emit calls",
       "error_handling_finish_error.json": "Behavioral contract for error outcome and error message capture",
+      "error_handling_canonical_fields.json": "Behavioral contract for canonical error fields, retriable key, 16384 stack limit, and level=error",
       "config_precedence_override.json": "Behavioral contract for explicit config overriding environment variables",
       "flush_shutdown_drain.json": "Behavioral contract for draining queued events on flush and shutdown"
     }
@@ -464,6 +466,10 @@ pub const LOZA_EVENT_VERSION: &str = "v1";
 pub const MAX_EVENT_BYTES: usize = 65536;
 pub const MAX_BATCH_EVENTS: usize = 1000;
 pub const MAX_BATCH_BYTES: usize = 1048576;
+pub const MAX_ATTRS_DEPTH: usize = 8;
+pub const MAX_ATTR_KEY_LENGTH: usize = 128;
+pub const MAX_ATTR_VALUE_LENGTH: usize = 4096;
+pub const MAX_ERROR_STACK_LENGTH: usize = 16384;
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
 pub const DEFAULT_ENCODING: &str = "gzip";
 pub const DEFAULT_COMPRESSION: bool = true;

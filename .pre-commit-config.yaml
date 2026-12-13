@@ -15,10 +15,10 @@ repos:
         pass_filenames: false
 
       - id: golangci-lint
-        name: Go lint (golangci-lint)
-        entry: bash -c 'export PATH="$(go env GOPATH)/bin:$PATH"; cd sdks/go && golangci-lint run'
+        name: Go lint (go vet + golangci-lint)
+        entry: bash scripts/lint-go.sh
         language: system
-        files: ^(sdks/go/.*\.go|\.golangci\.yml)$
+        files: (\.go$|^go\.work$|^\.golangci\.yml$|^scripts/lint-go\.sh$)
         pass_filenames: false
 
       - id: ruff-check

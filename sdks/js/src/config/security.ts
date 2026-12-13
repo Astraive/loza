@@ -1,18 +1,22 @@
+import { MAX_ATTRS_DEPTH, MAX_ATTR_VALUE_LENGTH, MAX_EVENT_BYTES } from '../generated/spec-contract.ts';
+
 export interface SecurityConfig {
   redactByDefault?: boolean;
   allowPII?: boolean;
   maxFieldBytes?: number;
   maxEventBytes?: number;
   maxAttrCount?: number;
+  maxAttrsDepth?: number;
   dropOversizedEvents?: boolean;
 }
 
 const DEFAULT_SECURITY: Required<SecurityConfig> = {
   redactByDefault: false,
   allowPII: false,
-  maxFieldBytes: 4096,
-  maxEventBytes: 262144,
+  maxFieldBytes: MAX_ATTR_VALUE_LENGTH,
+  maxEventBytes: MAX_EVENT_BYTES,
   maxAttrCount: 512,
+  maxAttrsDepth: MAX_ATTRS_DEPTH,
   dropOversizedEvents: true,
 };
 
@@ -29,6 +33,7 @@ export class SecurityLimiter {
       maxFieldBytes: config.maxFieldBytes ?? DEFAULT_SECURITY.maxFieldBytes,
       maxEventBytes: config.maxEventBytes ?? DEFAULT_SECURITY.maxEventBytes,
       maxAttrCount: config.maxAttrCount ?? DEFAULT_SECURITY.maxAttrCount,
+      maxAttrsDepth: config.maxAttrsDepth ?? DEFAULT_SECURITY.maxAttrsDepth,
       dropOversizedEvents: config.dropOversizedEvents ?? DEFAULT_SECURITY.dropOversizedEvents,
     };
   }

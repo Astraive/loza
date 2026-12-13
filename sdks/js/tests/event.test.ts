@@ -279,8 +279,8 @@ describe('Canonical key parity', () => {
     assert.equal(Platform('ios').key, 'device.platform');
   });
 
-  it('Retryable uses error.retryable', () => {
-    assert.equal(Retryable(true).key, 'error.retryable');
+  it('Retryable uses error.retriable', () => {
+    assert.equal(Retryable(true).key, 'error.retriable');
   });
 });
 
@@ -317,31 +317,29 @@ describe('Event.clone deep copy', () => {
     assert.notEqual(clone.groups[0], ev.groups[0]);
     assert.notEqual(clone.timers[0], ev.timers[0]);
 
-    // Entry attrs are distinct objects, including nested values.
-    assert.notEqual(clone.checkpoints[0].attrs, ev.checkpoints[0].attrs);
-    assert.notEqual(clone.processes[0].attrs, ev.processes[0].attrs);
-    assert.notEqual(clone.checkpoints[0].attrs!.nested, ev.checkpoints[0].attrs!.nested);
+    // Flattened entry attrs are distinct objects, including nested values.
+    assert.notEqual(clone.checkpoints[0].nested, ev.checkpoints[0].nested);
 
     // Mutating the original never changes the clone.
-    ev.checkpoints[0].attrs!.shared = 'changed';
-    ev.checkpoints[0].attrs!.nested.deep = 99;
-    ev.processes[0].attrs!.p = 99;
-    ev.groups[0].attrs!.g = 99;
-    ev.timers[0].attrs!.t = 99;
+    ev.checkpoints[0].shared = 'changed';
+    ev.checkpoints[0].nested.deep = 99;
+    ev.processes[0].p = 99;
+    ev.groups[0].g = 99;
+    ev.timers[0].t = 99;
     ev.processes.push({ step: 9, name: 'later', started_at_ms: 0, ended_at_ms: 0, duration_ms: 0 });
     ev.checkpoints.push({ name: 'later', at_ms: 0 });
 
-    assert.equal(clone.checkpoints[0].attrs!.shared, 'value');
-    assert.equal(clone.checkpoints[0].attrs!.nested.deep, 1);
-    assert.equal(clone.processes[0].attrs!.p, 1);
-    assert.equal(clone.groups[0].attrs!.g, 2);
-    assert.equal(clone.timers[0].attrs!.t, 3);
+    assert.equal(clone.checkpoints[0].shared, 'value');
+    assert.equal(clone.checkpoints[0].nested.deep, 1);
+    assert.equal(clone.processes[0].p, 1);
+    assert.equal(clone.groups[0].g, 2);
+    assert.equal(clone.timers[0].t, 3);
     assert.equal(clone.processes.length, 1);
     assert.equal(clone.checkpoints.length, 1);
 
     // Mutating the clone never changes the original.
-    clone.groups[0].attrs!.g = 777;
-    assert.equal(ev.groups[0].attrs!.g, 99);
+    clone.groups[0].g = 777;
+    assert.equal(ev.groups[0].g, 99);
   });
   it('deep-clones nested attrs in both mutation directions', () => {
     const event = new Event({ event: 'clone.attrs', service: 'svc' }, 'svc', 'test');

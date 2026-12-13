@@ -8,7 +8,7 @@ export interface ProcessEntry {
   ended_at_ms: number;
   duration_ms: number;
   status_code?: number;
-  attrs?: Record<string, any>;
+  [key: string]: any;
 }
 
 export interface GroupEntry {
@@ -17,14 +17,33 @@ export interface GroupEntry {
   ended_at_ms: number;
   duration_ms: number;
   status_code?: number;
-  attrs?: Record<string, any>;
+  [key: string]: any;
 }
 
 export interface TimerEntry {
   name: string;
   duration_ms: number;
   status_code?: number;
-  attrs?: Record<string, any>;
+  [key: string]: any;
+}
+
+const RESERVED_PROCESS_KEYS = new Set(['step', 'name', 'started_at_ms', 'ended_at_ms', 'duration_ms', 'status_code']);
+
+const RESERVED_GROUP_KEYS = new Set(['name', 'started_at_ms', 'ended_at_ms', 'duration_ms', 'status_code']);
+
+const RESERVED_TIMER_KEYS = new Set(['name', 'duration_ms', 'status_code']);
+
+function flattenExtraAttrs(
+  target: Record<string, any>,
+  extra: Record<string, any>,
+  reserved: ReadonlySet<string>,
+): void {
+  for (const [key, value] of Object.entries(extra)) {
+    if (reserved.has(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
+    target[key] = value;
+  }
 }
 
 function ensureEventMutable(event: unknown): void {
@@ -88,7 +107,7 @@ export class ProcessHandle {
       duration_ms: endedMs - this._startedAtMs,
     };
     if (statusCode) entry.status_code = statusCode;
-    if (Object.keys(extra).length > 0) entry.attrs = extra;
+    flattenExtraAttrs(entry, extra, RESERVED_PROCESS_KEYS);
     let processes = this._event.processes;
     ensureEventMutable(this._event);
     if (!processes) {
@@ -133,7 +152,7 @@ export class TimerHandle {
       duration_ms: durationMs,
     };
     if (statusCode) entry.status_code = statusCode;
-    if (Object.keys(extra).length > 0) entry.attrs = extra;
+    flattenExtraAttrs(entry, extra, RESERVED_TIMER_KEYS);
     let timers = this._event.timers;
     ensureEventMutable(this._event);
     if (!timers) {
@@ -234,7 +253,7 @@ export class GroupHandle {
       duration_ms: endedMs - this._startedAtMs,
     };
     if (statusCode) entry.status_code = statusCode;
-    if (Object.keys(extra).length > 0) entry.attrs = extra;
+    flattenExtraAttrs(entry, extra, RESERVED_GROUP_KEYS);
     let groups = this._event.groups;
     ensureEventMutable(this._event);
     if (!groups) {

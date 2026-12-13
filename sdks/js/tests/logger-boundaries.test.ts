@@ -185,9 +185,13 @@ describe('Logger boundaries', () => {
     await logger.runEvent({ event: 'success' }, (event) => {
       event.enrich(String('secret', 'value'));
     });
-    await logger.runEvent({ event: 'failure' }, () => {
-      throw new Error('failure');
-    });
+    await assert.rejects(
+      () =>
+        logger.runEvent({ event: 'failure' }, () => {
+          throw new Error('failure');
+        }),
+      /failure/,
+    );
     const finished = logger.startEvent({ event: 'finished' });
     finished.finish('success');
     await logger.runEvent({ event: 'already' }, (event) => {
@@ -195,9 +199,13 @@ describe('Logger boundaries', () => {
     });
     await logger.run(finished, () => {});
     const existingError = logger.startEvent({ event: 'existing-error' });
-    await logger.run(existingError, () => {
-      throw new Error('run failure');
-    });
+    await assert.rejects(
+      () =>
+        logger.run(existingError, () => {
+          throw new Error('run failure');
+        }),
+      /run failure/,
+    );
 
     const source = logger.startEvent({ event: 'source', traceId: 'trace' });
     const cloned = logger.cloneEvent(source);
@@ -238,9 +246,13 @@ describe('Logger boundaries', () => {
     );
     assert.equal(fallbackEvent.path, '/fallback');
     await run(requestEvent, () => {});
-    await run(fallbackEvent, () => {
-      throw 'primitive';
-    });
+    await assert.rejects(
+      () =>
+        run(fallbackEvent, () => {
+          throw 'primitive';
+        }),
+      (err) => err === 'primitive',
+    );
     await Logger.bindEvent({ event: 'bound' }, () => {});
     await Logger.wrap('wrapped', () => {});
     await bindEvent({ event: 'bound-function' }, () => {});
@@ -269,7 +281,7 @@ describe('Logger boundaries', () => {
     const failingEventLogger = new Logger({ service: 'svc', sink: new FailingSink() });
     const failed = failingEventLogger.startEvent({ event: 'failed' });
     failed.finish('success');
-    assert.equal(await failingEventLogger.emit(failed), null);
+    await assert.rejects(() => failingEventLogger.emit(failed), { name: 'DeliveryError' });
     assert.equal(failed.getEventState(), 'delivery_failed');
     const droppedLogger = new Logger({ sampler: sampleNone(), sink: new MemorySink() });
     const dropped = droppedLogger.startEvent({ event: 'dropped' });

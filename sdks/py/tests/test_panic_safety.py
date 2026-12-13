@@ -94,9 +94,9 @@ def test_sink_write_failure_doesnt_crash() -> None:
     ctx = logger.start_event(loza.Params(event="test"))
     logger.finish(ctx, "success")
 
-    # Sink exceptions stay contained, but the observable event state and return
-    # value must not claim successful delivery.
-    assert logger.emit(ctx) == ""
+    # Synchronous sink failures raise a typed DeliveryError after marking delivery_failed.
+    with pytest.raises(loza.DeliveryError, match="Sink is broken"):
+        logger.emit(ctx)
     assert not ctx.emitted
     assert ctx.event_state == "delivery_failed"
 

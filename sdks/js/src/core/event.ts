@@ -1,7 +1,7 @@
 import { uuidv7 } from './uuidv7.ts';
 import { EventClosedError, EventAlreadyFinishedError, extractError } from './errors.ts';
 import type { ErrorInfo } from './errors.ts';
-import { LevelInfo, levelName, parseLevel } from './level.ts';
+import { LevelError, LevelInfo, levelName, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
 import { ProcessHandle, TimerHandle, GroupHandle } from './timing.ts';
 import type { ProcessEntry, GroupEntry, TimerEntry } from './timing.ts';
@@ -422,7 +422,7 @@ export function ErrorStack(stack: string): Attr {
   return String('error.stack', stack);
 }
 export function Retryable(value: boolean): Attr {
-  return Bool('error.retryable', value);
+  return Bool('error.retriable', value);
 }
 
 // camelCase aliases for semantic shortcuts
@@ -550,7 +550,7 @@ export type EventState =
 export interface Checkpoint {
   name: string;
   at_ms: number;
-  attrs?: Record<string, any>;
+  [key: string]: any;
 }
 
 // --- Params ---
@@ -601,12 +601,12 @@ function isPlainObject(value: object): boolean {
   const prototype = Object.getPrototypeOf(value);
   if (prototype === null || prototype === Object.prototype) return true;
 
-  const ctor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
+  const protoCtor: unknown = Object.getOwnPropertyDescriptor(prototype, 'constructor')?.value;
   return (
     Object.getPrototypeOf(prototype) === null &&
-    typeof ctor === 'function' &&
-    Reflect.get(ctor, 'prototype') === prototype &&
-    Function.prototype.toString.call(ctor) === Function.prototype.toString.call(Object)
+    typeof protoCtor === 'function' &&
+    Reflect.get(protoCtor, 'prototype') === prototype &&
+    Function.prototype.toString.call(protoCtor) === Function.prototype.toString.call(Object)
   );
 }
 
@@ -864,11 +864,19 @@ export class Event {
   /** Record a checkpoint (breadcrumb). */
   checkpoint(name: string, attrs?: Record<string, any>): void {
     this.ensureMutable();
-    this.checkpoints.push({
+    const entry: Checkpoint = {
       name,
       at_ms: _now() - this.startedAt,
-      attrs,
-    });
+    };
+    if (attrs) {
+      for (const [key, value] of Object.entries(attrs)) {
+        if (key === 'name' || key === 'at_ms' || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+          continue;
+        }
+        entry[key] = value;
+      }
+    }
+    this.checkpoints.push(entry);
   }
 
   /** Start a named process step and return a handle to finish it. */
@@ -919,6 +927,11 @@ export class Event {
 
   /** Finish the event with an error. */
   finishError(err: unknown, ...attrs: Attr[]): void {
+    this.ensureMutable();
+    if (this._state === EventStateFinished) {
+      throw new EventAlreadyFinishedError();
+    }
+    this.level = LevelError;
     this.error = extractError(err);
     this.finish('error', ...attrs);
   }

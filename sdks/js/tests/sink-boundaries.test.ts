@@ -130,6 +130,7 @@ describe('Sink boundaries', () => {
       const acks: string[] = [];
       const sink = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         apiKey: 'key',
         batchSize: 2,
         flushIntervalMs: 1000,
@@ -170,6 +171,7 @@ describe('Sink boundaries', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint: `${endpoint}?access_token=secret123&route=tenant-a`,
+        service: 'checkout',
         enableCompression: false,
         retries: 0,
         batchSize: 1,
@@ -266,6 +268,7 @@ describe('Sink boundaries', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         retries: 1,
         baseDelay: 0,
         maxDelay: 0,
@@ -287,6 +290,7 @@ describe('Sink boundaries', () => {
   it('maps transport failures and response-level retryable errors', async () => {
     const unreachable = new HTTPBatchSink({
       endpoint: 'http://127.0.0.1:1/events',
+      service: 'checkout',
       retries: 0,
       batchSize: 1,
       timeout: 10,
@@ -306,7 +310,7 @@ describe('Sink boundaries', () => {
       );
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1 });
+      const sink = new HTTPBatchSink({ endpoint, service: 'checkout', retries: 0, batchSize: 1 });
       await assert.rejects(() => sink.write('{"event":"retryable"}'), /collector reported retryable errors/);
       assert.equal(sink.queueSize(), 1);
     } finally {
@@ -322,6 +326,7 @@ describe('Sink boundaries', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         username: 'user',
         password: 'secret',
         batchSize: 10,
@@ -368,7 +373,13 @@ describe('Sink boundaries', () => {
       }
     });
     try {
-      const sink = new HTTPBatchSink({ endpoint, retries: 0, batchSize: 1, enableCompression: false });
+      const sink = new HTTPBatchSink({
+        endpoint,
+        service: 'checkout',
+        retries: 0,
+        batchSize: 1,
+        enableCompression: false,
+      });
       await assert.rejects(() => sink.write('{"event":"retryable"}'), /retryable errors/);
       await assert.rejects(() => sink.write('{"event":"partial"}'), /batch failure/);
       await assert.rejects(() => sink.write('{"event":"invalid"}'), /batch failure/);
@@ -405,6 +416,7 @@ describe('Sink boundaries', () => {
     try {
       const sink = new HTTPBatchSink({
         endpoint,
+        service: 'checkout',
         retries: 1,
         baseDelay: 0,
         maxDelay: 0,
@@ -413,7 +425,13 @@ describe('Sink boundaries', () => {
       });
       await sink.write('{"event":"retry-no-header"}');
       await assert.rejects(() => sink.write('{"event":"malformed-200"}'), /collector response decode failed/);
-      const pending = new HTTPBatchSink({ endpoint, batchSize: 10, flushIntervalMs: 10000, enableCompression: false });
+      const pending = new HTTPBatchSink({
+        endpoint,
+        service: 'checkout',
+        batchSize: 10,
+        flushIntervalMs: 10000,
+        enableCompression: false,
+      });
       await pending.write('{"event":"pending"}');
       pending.pause();
       pending.resume();

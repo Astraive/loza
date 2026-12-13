@@ -101,7 +101,7 @@ lint: lint-proto
 
 lint-go:
 	bash scripts/fmt-check.sh
-	cd sdks/go && golangci-lint run
+	bash scripts/lint-go.sh
 
 lint-py:
 	cd sdks/py && ruff check src/loza/ tests/

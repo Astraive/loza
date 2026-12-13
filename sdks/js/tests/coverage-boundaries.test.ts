@@ -92,7 +92,7 @@ describe('Coverage boundaries', () => {
       processes: [{ name: 'process' }],
       groups: [{ name: 'group' }],
       timers: [{ name: 'timer' }],
-      error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retryable: true },
+      error: { type: 'Error', message: 'failed', code: 'E_FAIL', stack: 'stack', retriable: true },
     } as unknown as EventView;
 
     const encoded = new DefaultSchema().encode(view);
@@ -105,7 +105,7 @@ describe('Coverage boundaries', () => {
       type: 'Error',
       message: 'failed',
       code: 'E_FAIL',
-      retryable: true,
+      retriable: true,
     });
     assert.deepEqual(new ECSchema().encode(view).error?.code, 'E_FAIL');
     assert.deepEqual(new DatadogSchema().encode(view).error?.code, 'E_FAIL');
@@ -246,6 +246,7 @@ describe('Coverage boundaries', () => {
     let attempts = 0;
     const retrying = new HTTPBatchSink({
       endpoint: 'http://localhost/events',
+      service: 'checkout',
       retries: 1,
       baseDelay: 0,
       maxDelay: 0,
@@ -262,6 +263,7 @@ describe('Coverage boundaries', () => {
     assert.equal(attempts, 2);
     const primitiveFailure = new HTTPBatchSink({
       endpoint: 'http://localhost/events',
+      service: 'checkout',
       retries: 0,
       enableCompression: false,
       batchSize: 1,
@@ -279,6 +281,7 @@ describe('Coverage boundaries', () => {
     if (!address || typeof address === 'string') throw new Error('missing test server address');
     const customAuth = new HTTPBatchSink({
       endpoint: `http://127.0.0.1:${address.port}/events`,
+      service: 'checkout',
       apiKey: 'key',
       authHeader: 'X-Custom-Key',
       enableCompression: false,
@@ -310,9 +313,13 @@ describe('Coverage boundaries', () => {
     assert.equal(fallback.environment, 'production');
     logger.linkEvent(fallback, 'linked');
     await run(logger.startEvent({ event: 'run' }), () => {});
-    await run(logger.startEvent({ event: 'run-error' }), () => {
-      throw new Error('run');
-    });
+    await assert.rejects(
+      () =>
+        run(logger.startEvent({ event: 'run-error' }), () => {
+          throw new Error('run');
+        }),
+      /run/,
+    );
     assert.equal(fromRequest({}).path, '/');
     const alreadyFinished = logger.startEvent({ event: 'already-finished' });
     alreadyFinished.finish('success');
@@ -347,14 +354,14 @@ describe('Coverage boundaries', () => {
     const fastify = lozaFastifyPlugin();
     await fastify(
       { method: 'GET', url: '/fastify', headers: {}, socket: {} },
-      // biome-ignore lint/suspicious/noThenProperty: intentionally mocks Fastify thenable reply
+      // biome-ignore lint/suspicious/noThenProperty: intentional thenable mock for Fastify reply
       { statusCode: 200, then: (ok: () => void) => Promise.resolve().then(ok) },
     );
     await fastify(
       { method: 'GET', url: '/fastify-error', headers: {}, socket: {} },
       {
         statusCode: 500,
-        // biome-ignore lint/suspicious/noThenProperty: intentionally mocks Fastify thenable reply
+        // biome-ignore lint/suspicious/noThenProperty: intentional thenable mock for Fastify reply
         then: (_ok: () => void, error: (reason: Error) => void) =>
           Promise.resolve().then(() => error(new Error('fastify'))),
       },

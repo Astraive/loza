@@ -11,7 +11,7 @@ from emitters.contract_json import render_contract_json
 from emitters.cortex_contract import render_cortex_contract_json
 from emitters.go import render_go_contract
 from emitters.python import render_python_contract
-from emitters.rust import render_rust_contract
+from emitters.rust import render_rust_contract, render_rust_sdk_contract
 from emitters.typescript import render_typescript_contract, render_typescript_event_contract
 from model import build_contract, build_cortex_contract, first_existing, load_json
 
@@ -72,6 +72,9 @@ def main() -> int:
     js_sdk_contract = spec_root.parent / "sdks" / "js" / "src" / "generated" / "spec-contract.ts"
     if js_sdk_contract.parent.is_dir():
         outputs[js_sdk_contract] = typescript_contract
+    rs_sdk_contract = spec_root.parent / "sdks" / "rs" / "src" / "generated" / "spec_contract.rs"
+    if rs_sdk_contract.parent.is_dir():
+        outputs[rs_sdk_contract] = render_rust_sdk_contract(loza_contract)
 
     failed = False
     stale_count = 0
