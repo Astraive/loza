@@ -217,6 +217,7 @@ type StorageConfig struct {
 	EncryptionKey     string `yaml:"-"`
 	AllowUnencrypted  bool   `yaml:"allow_unencrypted"`
 	AllowEphemeralKey bool   `yaml:"allow_ephemeral_key"`
+	ErrorTriageFile   string `yaml:"error_triage_file"`
 }
 
 // DatabaseConfig contains named, Collector-owned query connections.

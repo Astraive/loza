@@ -165,6 +165,7 @@ type collectorConfig struct {
 	storagePrimary          string
 	storageConnection       string
 	storageEncryptionKey    string
+	errorTriageFile         string
 	databaseConnections     []databaseConnectionConfig
 	rateLimitEnabled        bool
 	rateLimitRPS            float64
@@ -365,6 +366,9 @@ type collectorState struct {
 	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
 	schemaFieldsCacheMu sync.Mutex
 	schemaFieldsCache   map[schemaFieldsCacheKey]schemaFieldsCacheEntry
+	errorTriageMu       sync.RWMutex
+	errorTriageLoaded   bool
+	errorTriage         map[string]map[string]ErrorGroupTriageRecord
 	cortexBridge        *cortexBridgeClient
 	queryDB             *sql.DB
 	queryConnection     database.Connection
