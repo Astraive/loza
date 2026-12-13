@@ -95,11 +95,10 @@ func (s *scriptedSpoolSink) Len() int {
 
 func newTestSpoolState(cfg collectorConfig, sink collectorevent.Sink) *collectorState {
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Inf, 0),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

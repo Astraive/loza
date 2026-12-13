@@ -44,11 +44,10 @@ func benchmarkSpoolBatchIngest(b *testing.B, batchSize int) {
 	cfg.rateLimitEnabled = false
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   noopSink{},
-		rateLimiter:  rate.NewLimiter(rate.Inf, 0),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  noopSink{},
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
