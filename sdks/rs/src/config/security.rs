@@ -12,7 +12,9 @@ pub struct SecurityConfig {
     pub max_field_bytes: usize,
     /// Maximum number of attributes per event
     pub max_attr_count: usize,
-    /// Drop events that exceed size limits instead of truncating
+    /// Maximum nesting depth for event attributes
+    pub max_attrs_depth: usize,
+    /// Drop events that exceed size limits instead of returning a validation error
     pub drop_oversized_events: bool,
 }
 
@@ -23,9 +25,10 @@ impl Default for SecurityConfig {
             pii_detection: false,
             pii_patterns: Vec::new(),
             hash_algorithm: "sha256".to_string(),
-            max_field_bytes: 0,
-            max_attr_count: 0,
-            drop_oversized_events: false,
+            max_field_bytes: crate::generated::spec_contract::MAX_ATTR_VALUE_LENGTH,
+            max_attr_count: 512,
+            max_attrs_depth: crate::generated::spec_contract::MAX_ATTRS_DEPTH,
+            drop_oversized_events: true,
         }
     }
 }

@@ -43,8 +43,8 @@ pub use config::{
 pub use cortex::{CortexClient, GraphView, IncidentContext, Remediation, RemediationFeedback};
 pub use errors::LozaError;
 pub use event::{
-    Attr, ContextCarrier, ContextSource, EventContext, GroupHandle, Params, ProcessHandle,
-    StopwatchHandle, TimerHandle,
+    Attr, ContextCarrier, ContextSource, EventContext, EventHandle, GroupHandle, Params,
+    ProcessHandle, StopwatchHandle, TimerHandle,
 };
 pub use generated::spec_contract::{
     LOZA_EVENT_VERSION, LOZA_INGEST_API_VERSION, LOZA_SPEC_VERSION,
@@ -642,7 +642,7 @@ pub fn ErrorStack(stack: impl Into<String>) -> Attr {
 }
 
 pub fn Retryable(value: bool) -> Attr {
-    Attr::new("error.retryable", Value::Bool(value))
+    Attr::new("error.retriable", Value::Bool(value))
 }
 
 // --- Domain helpers ---
@@ -1022,20 +1022,82 @@ pub fn LinkEvent(event: &mut EventContext, linked_id: impl Into<String>) {
 }
 
 thread_local! {
-    static CURRENT_EVENT: std::cell::RefCell<Option<EventContext>> = const { std::cell::RefCell::new(None) };
+    static CURRENT_EVENT: std::cell::RefCell<Option<EventHandle>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn set_current_event(ctx: Option<EventContext>) {
-    CURRENT_EVENT.with(|cell| *cell.borrow_mut() = ctx);
+#[cfg(feature = "tokio")]
+tokio::task_local! {
+    static TASK_CURRENT_EVENT: EventHandle;
 }
 
-pub fn CurrentEvent() -> Option<EventContext> {
-    CURRENT_EVENT.with(|cell| cell.borrow().clone())
+pub(crate) struct CurrentEventGuard {
+    previous: Option<EventHandle>,
+}
+
+impl Drop for CurrentEventGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        let _ = CURRENT_EVENT.try_with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+pub(crate) fn push_current_event(handle: Option<EventHandle>) -> CurrentEventGuard {
+    let previous = CURRENT_EVENT
+        .try_with(|cell| cell.borrow_mut().replace_or_clear(handle))
+        .ok()
+        .flatten();
+    CurrentEventGuard { previous }
+}
+
+trait ReplaceOrClear<T> {
+    fn replace_or_clear(&mut self, value: Option<T>) -> Option<T>;
+}
+
+impl<T> ReplaceOrClear<T> for Option<T> {
+    fn replace_or_clear(&mut self, value: Option<T>) -> Option<T> {
+        std::mem::replace(self, value)
+    }
+}
+
+/// Bind `handle` as the active synchronous thread-local event for the duration
+/// of `f`, always restoring the prior binding on return or panic.
+pub fn with_current_event<F, R>(handle: EventHandle, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let _guard = push_current_event(Some(handle));
+    f()
+}
+
+/// Scope `handle` to a Tokio task-local for the duration of `fut` so that
+/// [`current_event`] returns the shared live handle across `.await` points and
+/// work-stealing worker threads.
+#[cfg(feature = "tokio")]
+pub async fn scope_event<F>(handle: EventHandle, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    TASK_CURRENT_EVENT.scope(handle, fut).await
+}
+
+pub fn CurrentEvent() -> Option<EventHandle> {
+    #[cfg(feature = "tokio")]
+    if let Ok(handle) = TASK_CURRENT_EVENT.try_with(Clone::clone) {
+        return Some(handle);
+    }
+    CURRENT_EVENT
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
 }
 
 pub fn BindEvent(_logger: &Logger, event: &EventContext) -> EventContext {
     let ctx = event.clone();
-    set_current_event(Some(ctx.clone()));
+    let _ = CURRENT_EVENT.try_with(|cell| {
+        *cell.borrow_mut() = Some(EventHandle::new(ctx.clone()));
+    });
     ctx
 }
 
@@ -2809,7 +2871,7 @@ pub fn clone_event(event: &EventContext) -> EventContext {
 pub fn link_event(event: &mut EventContext, linked_id: impl Into<String>) {
     LinkEvent(event, linked_id)
 }
-pub fn current_event() -> Option<EventContext> {
+pub fn current_event() -> Option<EventHandle> {
     CurrentEvent()
 }
 pub fn bind_event(logger: &Logger, event: &EventContext) -> EventContext {

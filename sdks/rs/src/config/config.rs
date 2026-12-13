@@ -787,128 +787,6 @@ pub(crate) fn load_layered_file_config_or_default() -> FileConfig {
     }
 }
 
-/// Create a Logger with 4-layer config precedence: defaults -> file -> env -> code.
-#[allow(dead_code)]
-pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::LozaError> {
-    // Step 1: Start with hardcoded defaults
-    let base = Config::base();
-
-    // Step 2: Load file config (defaults YAML + user YAML + env vars)
-    let file_cfg = load_layered_file_config().map_err(config_load_error)?;
-    let mut merged = file_cfg.apply(base);
-
-    // Step 3: Apply code config (highest precedence) - only non-default values
-    merged = merge_code_config(merged, code_config);
-
-    // Step 4: Install default collector sink if endpoint is set
-    if !merged.collector_endpoint.is_empty()
-        && !merged
-            .sinks
-            .iter()
-            .any(|s| matches!(s, SinkConfig::HttpBatch { .. }))
-    {
-        merged.sinks = vec![SinkConfig::HttpBatch {
-            endpoint: collector_events_endpoint(&merged.collector_endpoint, &merged.collector_name),
-            api_key: if !merged.api_key.is_empty() {
-                Some(merged.api_key.clone())
-            } else {
-                std::env::var("LOZA_API_KEY")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        std::env::var("LOZA_COLLECTOR_API_KEY")
-                            .ok()
-                            .filter(|s| !s.is_empty())
-                    })
-            },
-            insecure: merged.insecure,
-            basic_username: merged.basic_username.clone(),
-            basic_password: merged.basic_password.clone(),
-            timeout_ms: 2_000,
-            max_batch_bytes: 256 * 1024,
-            max_retries: 3,
-            enable_compression: true,
-            ndjson: false,
-        }];
-    }
-
-    // Step 5: Validate and create logger
-    merged.validate_result()?;
-    crate::Logger::try_new(merged)
-}
-
-#[allow(dead_code)]
-fn merge_code_config(mut base: Config, code: Config) -> Config {
-    let defaults = Config::base();
-    if code.service != defaults.service {
-        base.service = code.service;
-    }
-    if code.alias != defaults.alias {
-        base.alias = code.alias;
-    }
-    if code.version != defaults.version {
-        base.version = code.version;
-    }
-    if code.environment != defaults.environment {
-        base.environment = code.environment;
-    }
-    if code.region != defaults.region {
-        base.region = code.region;
-    }
-    if code.level != defaults.level {
-        base.level = code.level;
-    }
-    if code.strict != defaults.strict {
-        base.strict = code.strict;
-    }
-    if code.async_enabled != defaults.async_enabled {
-        base.async_enabled = code.async_enabled;
-    }
-    if code.collector_endpoint != defaults.collector_endpoint {
-        base.collector_endpoint = code.collector_endpoint;
-    }
-    if code.collector_name != defaults.collector_name {
-        base.collector_name = code.collector_name;
-    }
-    if code.api_key != defaults.api_key {
-        base.api_key = code.api_key;
-    }
-    if code.basic_username.is_some() {
-        base.basic_username = code.basic_username;
-        base.basic_password = code.basic_password;
-    }
-    if code.insecure != defaults.insecure {
-        base.insecure = code.insecure;
-    }
-    if code.duplicate_policy != defaults.duplicate_policy {
-        base.duplicate_policy = code.duplicate_policy;
-    }
-    if code.max_event_bytes != defaults.max_event_bytes {
-        base.max_event_bytes = code.max_event_bytes;
-    }
-    if !(code.sinks.is_empty()
-        || code.sinks.len() == 1 && matches!(&code.sinks[0], SinkConfig::Stdout))
-    {
-        base.sinks = code.sinks;
-    }
-    if code.stats_handler.is_some() {
-        base.stats_handler = code.stats_handler;
-    }
-    if code.silent_errors != defaults.silent_errors {
-        base.silent_errors = code.silent_errors;
-    }
-    if !code.deployment_id.is_empty() {
-        base.deployment_id = code.deployment_id;
-    }
-    if code.include_host {
-        base.include_host = code.include_host;
-    }
-    if code.panic_recovery {
-        base.panic_recovery = code.panic_recovery;
-    }
-    base
-}
-
 fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileConfig {
     if override_cfg.service.is_some() {
         base.service = override_cfg.service;
@@ -1072,7 +950,7 @@ fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error
         }
         Err(err) => return Err(err),
     };
-    serde_yaml::from_str::<FileConfig>(&raw)
+    serde_yaml_ng::from_str::<FileConfig>(&raw)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 

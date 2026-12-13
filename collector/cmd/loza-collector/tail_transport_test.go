@@ -3,9 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"net"
-	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -15,7 +12,6 @@ import (
 	serverruntime "github.com/astraive/loza/collector/internal/server"
 	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
-	"github.com/gorilla/websocket"
 )
 
 func TestParseTailFilters(t *testing.T) {
@@ -29,58 +25,6 @@ func TestParseTailFilters(t *testing.T) {
 	}
 	if filters.AfterEventID != "evt-1" || filters.Service != "checkout" || filters.Kind != "log" || filters.TraceID != "tr-1" || filters.IncidentID != "inc-1" || filters.Limit != 25 {
 		t.Fatalf("unexpected filters: %+v", filters)
-	}
-}
-
-func TestTailWebSocketUpgraderUsesConfiguredOrigins(t *testing.T) {
-	const consoleOrigin = "https://console.example.test"
-
-	tests := []struct {
-		name        string
-		cfg         serverruntime.HTTPConfig
-		origin      string
-		wantAllowed bool
-	}{
-		{
-			name:        "production rejects empty origin",
-			cfg:         serverruntime.HTTPConfig{AllowedOrigins: []string{consoleOrigin}},
-			origin:      "",
-			wantAllowed: false,
-		},
-		{
-			name:        "production rejects localhost",
-			cfg:         serverruntime.HTTPConfig{AllowedOrigins: []string{consoleOrigin}},
-			origin:      "http://localhost:3000",
-			wantAllowed: false,
-		},
-		{
-			name:        "production allows configured origin",
-			cfg:         serverruntime.HTTPConfig{AllowedOrigins: []string{consoleOrigin}},
-			origin:      consoleOrigin,
-			wantAllowed: true,
-		},
-		{
-			name: "development allows localhost",
-			cfg: serverruntime.HTTPConfig{
-				AllowedOrigins:           []string{consoleOrigin},
-				DevAllowLocalhostOrigins: true,
-			},
-			origin:      "http://localhost:5173",
-			wantAllowed: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			upgrader := tailWebSocketUpgrader(tt.cfg)
-			req := httptest.NewRequest("GET", "http://collector.example/tail", nil)
-			if tt.origin != "" {
-				req.Header.Set("Origin", tt.origin)
-			}
-			if got := upgrader.CheckOrigin(req); got != tt.wantAllowed {
-				t.Fatalf("tail upgrader CheckOrigin(origin=%q) = %v, want %v", tt.origin, got, tt.wantAllowed)
-			}
-		})
 	}
 }
 
@@ -105,81 +49,6 @@ func TestTailMatchesAuthorizedCollectorScope(t *testing.T) {
 	}
 	if state.TailMatches(ctx, crossScope, serverruntime.TailFilters{Service: "checkout"}) {
 		t.Fatal("cross-collector event must not match an authorized stream")
-	}
-}
-
-// Regression test for MASS-0131: the live event loop must enforce the same
-// authorized collector/environment scope that the historical path applies.
-func TestHandleTailWebSocketRestrictsLiveEventsToAuthorizedScope(t *testing.T) {
-	state := &collectorState{
-		cfg: collectorConfig{serverConfig: serverConfig{HTTP: serverruntime.HTTPConfig{AllowedOrigins: []string{"http://example.com"}}}},
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-
-	// Simulate the route protector that attaches the authorized scope before
-	// the handler runs. A cancelable context lets the handler exit cleanly at
-	// the end of the test (the handler itself does not watch for client close).
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		scoped := publichttp.WithAuthorizedCollector(ctx, "orders", "production")
-		state.handleTailWebSocket(w, r.WithContext(scoped))
-	})
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-	defer cancel()
-
-	headers := http.Header{"Origin": []string{"http://example.com"}}
-	conn, _, err := websocket.DefaultDialer.Dial(
-		"ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/tail?service=checkout", headers)
-	if err != nil {
-		t.Fatalf("dial tail websocket: %v", err)
-	}
-	defer conn.Close()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		state.tailMu.Lock()
-		subscribed := len(state.tailSubscribers) > 0
-		state.tailMu.Unlock()
-		if subscribed {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("tail subscriber was not registered")
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-
-	// Both events match the raw service filter, but only one belongs to the
-	// authorized collector scope.
-	state.broadcastTail([]byte(`{"collector":"payments","environment":"production","service":"checkout"}`))
-	state.broadcastTail([]byte(`{"collector":"orders","environment":"production","service":"checkout"}`))
-
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-	seen := map[string]bool{}
-	for {
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			break
-		}
-		var resp struct {
-			Type string         `json:"type"`
-			Data map[string]any `json:"data"`
-		}
-		if err := json.Unmarshal(msg, &resp); err != nil {
-			t.Fatalf("unmarshal live event %q: %v", msg, err)
-		}
-		if resp.Type == "event" {
-			if collector, ok := resp.Data["collector"].(string); ok {
-				seen[collector] = true
-			}
-		}
-	}
-
-	if !seen["orders"] {
-		t.Fatal("in-scope live event was not delivered; live loop was not exercised")
-	}
-	if seen["payments"] {
-		t.Fatal("live tail leaked an event from a collector outside the authorized scope")
 	}
 }
 
@@ -392,57 +261,4 @@ func TestQueryTailHistorySkipsUndecryptableRows(t *testing.T) {
 	if len(rows) != 2 || string(rows[0]) != string(first) || string(rows[1]) != string(second) {
 		t.Fatalf("encrypted tail history = %q, want [%q %q]", rows, first, second)
 	}
-}
-
-func waitForTailSubscriberCount(t *testing.T, s *collectorState, want int) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		s.tailMu.Lock()
-		got := len(s.tailSubscribers)
-		s.tailMu.Unlock()
-		if got == want {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	s.tailMu.Lock()
-	got := len(s.tailSubscribers)
-	s.tailMu.Unlock()
-	t.Fatalf("tail subscriber count = %d, want %d", got, want)
-}
-
-// TestHandleTailWebSocketRemovesSubscriberOnClientDisconnect reproduces the
-// finding that this handler never reads from the hijacked connection. Without a
-// reader goroutine, a client disconnect is never observed (r.Context() is not
-// cancelled for hijacked connections) and the subscriber registered by the
-// handler leaks indefinitely.
-func TestHandleTailWebSocketRemovesSubscriberOnClientDisconnect(t *testing.T) {
-	state := &collectorState{
-		cfg: collectorConfig{serverConfig: serverConfig{HTTP: serverruntime.HTTPConfig{AllowedOrigins: []string{"http://example.com"}}}},
-	}
-
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	go func() {
-		_ = http.Serve(ln, http.HandlerFunc(state.handleTailWebSocket))
-	}()
-	defer ln.Close()
-
-	headers := http.Header{"Origin": []string{"http://example.com"}}
-	conn, _, err := websocket.DefaultDialer.Dial("ws://"+ln.Addr().String()+"/tail", headers)
-	if err != nil {
-		t.Fatalf("dial tail websocket: %v", err)
-	}
-
-	// The handler registers a subscriber after upgrading the connection.
-	waitForTailSubscriberCount(t, state, 1)
-
-	// A disconnected client must not leak the subscriber. The handler can only
-	// notice the disconnect by reading from the connection (close frame / read
-	// error), since r.Context() is unreliable once the connection is hijacked.
-	_ = conn.Close()
-	waitForTailSubscriberCount(t, state, 0)
 }

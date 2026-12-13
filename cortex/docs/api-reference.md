@@ -18,7 +18,7 @@ When `rate_limit.enabled` is true, requests are throttled per API key and per IP
 
 ## CORS
 
-Browser cross-origin requests are validated against `server.allowed_origins` plus validated development loopback origins (`http://localhost`, `http://127.0.0.1`, `http://[::1]` with optional numeric port). Preflight `OPTIONS` requests are handled before authentication and rate limiting, returning HTTP 200 for allowed origins with `Access-Control-Allow-Origin` echoed to the matched origin (never `*`), `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type, X-Request-Id`. Untrusted cross-origin requests receive HTTP 403.
+Browser cross-origin requests are validated against `server.allowed_origins` (fail-closed by default). For local development in non-production environments, setting `server.dev_allow_localhost_origins: true` (or `CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS=true`) additionally permits plain `http://` loopback origins (`http://localhost`, `http://127.0.0.1`, `http://[::1]` with optional numeric port); Cortex refuses to start if `server.dev_allow_localhost_origins` is enabled when `environment` is `production`. Specific loopback origins may also be listed explicitly in `server.allowed_origins`. Preflight `OPTIONS` requests are handled before authentication and rate limiting, returning HTTP 200 for allowed origins with `Access-Control-Allow-Origin` echoed to the matched origin (never `*`), `Access-Control-Allow-Methods: GET, POST, OPTIONS`, and `Access-Control-Allow-Headers: Authorization, Content-Type, X-Request-Id`. Untrusted cross-origin requests receive HTTP 403.
 
 ## gRPC Authentication
 
@@ -572,7 +572,7 @@ WebSocket endpoint for action-based RPC. `/ws` is served on the same HTTP listen
 ws://localhost:9312/ws
 ```
 
-When `authentication.enabled` is true, pass `Authorization: Bearer <api-key>` on the HTTP upgrade request. The upgrade requires at least the `reader` role; calling the `ingest_event` action additionally requires the `writer` role (defense-in-depth check inside the WebSocket dispatcher). Maximum incoming frame size is 1 MiB. Browser origins must match `server.allowed_origins` or a plain `http://` loopback origin (`localhost`, `127.0.0.1`, `[::1]`).
+When `authentication.enabled` is true, pass `Authorization: Bearer <api-key>` on the HTTP upgrade request. The upgrade requires at least the `reader` role; calling the `ingest_event` action additionally requires the `writer` role (defense-in-depth check inside the WebSocket dispatcher). Maximum incoming frame size is 1 MiB. Browser origins must match `server.allowed_origins`, or a plain `http://` loopback origin (`localhost`, `127.0.0.1`, `[::1]`) when `server.dev_allow_localhost_origins` is enabled in non-production environments.
 
 **Request Frame (`WebSocketRequest`)**
 

@@ -15,8 +15,8 @@ impl Default for SecurityConfig {
         Self {
             redact_by_default: true,
             allow_pii: false,
-            max_field_bytes: 4096,
-            max_event_bytes: 256 * 1024,
+            max_field_bytes: crate::generated::spec_contract::MAX_ATTR_VALUE_LENGTH,
+            max_event_bytes: crate::generated::spec_contract::MAX_EVENT_BYTES,
             max_attr_count: 512,
             drop_oversized_events: true,
         }
