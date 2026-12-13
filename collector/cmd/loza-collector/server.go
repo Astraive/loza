@@ -275,10 +275,13 @@ func runCollector(cfg collectorConfig) error {
 	state.spoolHealthy.Store(true)
 	state.diskHealthy.Store(true)
 
-	if err := state.initReliability(); err != nil {
+	if err := state.ensureProcessor(); err != nil {
 		return err
 	}
 	defer state.closeReliability()
+	if err := state.initReliability(); err != nil {
+		return err
+	}
 	if state.cortexBridge, err = newCortexBridgeClient(cfg, &state.metrics); err != nil {
 		return fmt.Errorf("failed to initialize cortex bridge: %w", err)
 	}
@@ -289,11 +292,6 @@ func runCollector(cfg collectorConfig) error {
 	}()
 
 	state.initRetention()
-
-	state.processor, err = processing.New(state.processorConfig(cfg), sink, secondarySinks, fallbackSink, state.rng)
-	if err != nil {
-		return err
-	}
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)
@@ -492,6 +490,9 @@ type collectorStartupAuthPolicy struct {
 	apiKey            string
 	trustedProxies    []string
 	identityMode      string
+	jwtIssuer         string
+	jwtAudience       []string
+	jwtSubject        string
 	mtlsAllowedCNs    []string
 	mtlsAllowedDNS    []string
 	mtlsAllowedEmails []string
@@ -513,6 +514,9 @@ func startupAuthPolicy(cfg collectorConfig) collectorStartupAuthPolicy {
 		apiKey:            cfg.apiKey,
 		trustedProxies:    cfg.trustedProxies,
 		identityMode:      cfg.identityMode,
+		jwtIssuer:         cfg.jwtIssuer,
+		jwtAudience:       cfg.jwtAudience,
+		jwtSubject:        cfg.jwtSubject,
 		mtlsAllowedCNs:    cfg.mtlsAllowedCNs,
 		mtlsAllowedDNS:    cfg.mtlsAllowedDNS,
 		mtlsAllowedEmails: cfg.mtlsAllowedEmails,
@@ -909,10 +913,6 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 	}
 
 	return nil
-}
-
-func autoMigrateBlueprintColumns(db *sql.DB, cfg collectorConfig) error {
-	return autoMigrateBlueprintColumnsContext(context.Background(), db, cfg)
 }
 
 func autoMigrateBlueprintColumnsContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {

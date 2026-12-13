@@ -139,6 +139,9 @@ func TestStartupAuthPolicyDetectsEveryAuthField(t *testing.T) {
 		"api_key":           func(c *collectorConfig) { c.apiKey = "different" },
 		"trusted_proxies":   func(c *collectorConfig) { c.trustedProxies = []string{"10.0.0.0/8"} },
 		"identity_mode":     func(c *collectorConfig) { c.identityMode = "jwt" },
+		"jwt_issuer":        func(c *collectorConfig) { c.jwtIssuer = "https://other-issuer.test" },
+		"jwt_audience":      func(c *collectorConfig) { c.jwtAudience = []string{"other-aud"} },
+		"jwt_subject":       func(c *collectorConfig) { c.jwtSubject = "other-sub" },
 	}
 	for name, mutate := range mutations {
 		t.Run(name, func(t *testing.T) {
@@ -183,8 +186,8 @@ dedupe:
 		t.Fatal("expected reloadCollectorState to clear state.processor")
 	}
 
-	// Verify processorConfig preserves all Redis dedupe fields.
-	procCfg := state.processorConfig(state.config())
+	// Verify buildProcessorConfig preserves all Redis dedupe fields.
+	procCfg := state.buildProcessorConfig()
 	if procCfg.DedupeBackend != "redis" {
 		t.Fatalf("DedupeBackend = %q, want redis", procCfg.DedupeBackend)
 	}

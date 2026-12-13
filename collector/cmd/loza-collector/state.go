@@ -57,7 +57,8 @@ func (s *collectorState) effectiveDiskHealthy() bool {
 	return s.diskHealthy.Load()
 }
 
-func (s *collectorState) processorConfig(cfg collectorConfig) processing.Config {
+func (s *collectorState) buildProcessorConfig() processing.Config {
+	cfg := s.config()
 	return processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
 		RetryEnabled:            cfg.retryEnabled,
@@ -111,6 +112,12 @@ func (s *collectorState) processorConfig(cfg collectorConfig) processing.Config 
 	}
 }
 
+func (s *collectorState) newProcessorLocked() (*processing.Processor, error) {
+	if s.rng == nil {
+		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	return processing.New(s.buildProcessorConfig(), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+}
 func (s *collectorState) ensureProcessor() error {
 	s.processorMu.RLock()
 	if s.processorClosed {
@@ -131,11 +138,7 @@ func (s *collectorState) ensureProcessor() error {
 	if s.processor != nil {
 		return nil
 	}
-	if s.rng == nil {
-		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
-	}
-	cfg := s.config()
-	processor, err := processing.New(s.processorConfig(cfg), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+	processor, err := s.newProcessorLocked()
 	if err != nil {
 		return err
 	}
