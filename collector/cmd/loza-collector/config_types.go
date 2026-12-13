@@ -342,9 +342,10 @@ type collectorState struct {
 	spoolReplayActive   bool
 	spoolMu             sync.Mutex
 	enqueueMu           sync.Mutex
-	deliveryClosed      bool
 	deliveryQueue       chan spoolDelivery
+	deliverySlots       chan struct{}
 	deliverySpace       chan struct{}
+	ingestClosed        bool
 	deliveryWG          sync.WaitGroup
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
@@ -366,10 +367,10 @@ type collectorState struct {
 	databaseConnections map[string]database.Connection
 	databaseMetadata    map[string]database.Metadata
 	lqlCompiler         LQLCompiler
-	enqueueCtx          context.Context
-	enqueueCancel       context.CancelFunc
-	reliabilityCtx      context.Context
-	reliabilityCancel   context.CancelFunc
+	ingestCtx           context.Context
+	ingestCancel        context.CancelFunc
+	deliveryCtx         context.Context
+	deliveryCancel      context.CancelFunc
 	retentionStop       chan struct{}
 	closeOnce           sync.Once
 	eventBus            eventbus.Bus

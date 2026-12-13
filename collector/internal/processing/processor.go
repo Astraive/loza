@@ -131,6 +131,7 @@ type Result struct {
 	Invalid     bool
 	Quarantined bool
 	Deduped     bool
+	DLQWritten  bool
 	Outcome     DeliveryOutcome
 	Err         error
 }
@@ -336,8 +337,8 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
-		p.writeDLQ(raw, ErrInvalidEvent)
-		return Result{Invalid: true, Err: ErrInvalidEvent}
+		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+		return Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}
 	}
 
 	validated, err := p.validateSchema(raw)
@@ -390,13 +391,14 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	}
 
 	outcome, err := p.deliverWithRetry(ctx, raw)
+	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
-		p.writeDLQ(raw, outcome.FirstError())
+		dlqWritten = p.writeDLQ(raw, outcome.FirstError())
 	}
 	if err != nil {
-		return Result{Outcome: outcome, Err: err}
+		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 	}
-	return Result{Accepted: true, Outcome: outcome}
+	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 }
 
 func (p *Processor) validateSchema(raw []byte) ([]byte, error) {

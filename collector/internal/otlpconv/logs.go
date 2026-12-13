@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,11 +37,11 @@ func convertResourceLogs(resourceLogs []*logsv1.ResourceLogs, cfg Config) ([][]b
 	// sharing a timestamp collided. Track how often each deterministic base ID
 	// occurs within this request so even byte-identical records get unique IDs.
 	idOccurrences := make(map[string]int)
+	schemaVersion := fallbackString(cfg.SchemaVersion, "v1")
+	eventVersion := fallbackString(cfg.EventVersion, "v1")
 	for _, resourceLog := range resourceLogs {
 		resourceAttrs := kvToMap(nil, resourceLog.GetResource().GetAttributes())
-		service := stringValue(resourceAttrs["service.name"])
-		environment := stringValue(resourceAttrs["deployment.environment"])
-		release := stringValue(resourceAttrs["service.version"])
+		service, environment, release := extractResourceContext(resourceAttrs)
 		for _, scopeLogs := range resourceLog.GetScopeLogs() {
 			for _, record := range scopeLogs.GetLogRecords() {
 				attrs := kvToMap(resourceAttrs, record.GetAttributes())
@@ -55,19 +56,27 @@ func convertResourceLogs(resourceLogs []*logsv1.ResourceLogs, cfg Config) ([][]b
 					eventID = fmt.Sprintf("%s_%d", baseID, occurrence)
 				}
 				event := map[string]any{
-					"schema_version": cfg.SchemaVersion,
-					"event_version":  cfg.EventVersion,
+					"schema_version": schemaVersion,
+					"event_version":  eventVersion,
 					"timestamp":      timestampFromNano(record.GetTimeUnixNano(), record.GetObservedTimeUnixNano()),
 					"event_id":       eventID,
 					"service":        fallbackString(service, cfg.DefaultService, "otlp"),
 					"event":          bodyToEventName(record.GetBody()),
 					"kind":           "log",
-					"level":          strings.ToLower(strings.TrimSpace(record.GetSeverityText())),
 					"outcome":        outcomeFromAttrs(attrs),
 					"attrs":          attrs,
 					"source": map[string]any{
 						"sdk": "otlp",
 					},
+				}
+				if level := normalizeLogLevel(record.GetSeverityText(), record.GetSeverityNumber()); level != "" {
+					event["level"] = level
+				}
+				if traceID := formatHexID(record.GetTraceId()); traceID != "" {
+					event["trace_id"] = traceID
+				}
+				if spanID := formatHexID(record.GetSpanId()); spanID != "" {
+					event["span_id"] = spanID
 				}
 				if release != "" {
 					event["release"] = release
@@ -397,4 +406,80 @@ func fallbackString(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// formatHexID encodes non-zero OTLP ID bytes (trace_id, span_id, parent_span_id)
+// as lowercase hex. All-zero or empty byte slices return "".
+func formatHexID(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	nonZero := false
+	for _, b := range raw {
+		if b != 0 {
+			nonZero = true
+			break
+		}
+	}
+	if !nonZero {
+		return ""
+	}
+	return hex.EncodeToString(raw)
+}
+
+func extractResourceContext(resourceAttrs map[string]any) (service, environment, release string) {
+	service = stringValue(resourceAttrs["service.name"])
+	environment = fallbackString(
+		stringValue(resourceAttrs["deployment.environment"]),
+		stringValue(resourceAttrs["deployment.environment.name"]),
+	)
+	release = stringValue(resourceAttrs["service.version"])
+	return service, environment, release
+}
+
+func normalizeLogLevel(severityText string, severityNumber logsv1.SeverityNumber) string {
+	switch strings.ToLower(strings.TrimSpace(severityText)) {
+	case "trace", "trace2", "trace3", "trace4", "debug", "debug2", "debug3", "debug4":
+		return "debug"
+	case "info", "info2", "info3", "info4":
+		return "info"
+	case "notice":
+		return "notice"
+	case "warn", "warn2", "warn3", "warn4", "warning":
+		return "warn"
+	case "error", "error2", "error3", "error4":
+		return "error"
+	case "fatal", "fatal2", "fatal3", "fatal4", "critical":
+		return "fatal"
+	}
+	n := int32(severityNumber)
+	switch {
+	case n >= 1 && n <= 8:
+		return "debug"
+	case n >= 9 && n <= 12:
+		return "info"
+	case n >= 13 && n <= 16:
+		return "warn"
+	case n >= 17 && n <= 20:
+		return "error"
+	case n >= 21 && n <= 24:
+		return "fatal"
+	default:
+		return ""
+	}
+}
+
+// sanitizeJSONFloat converts non-finite float64 values (NaN, +Inf, -Inf) into
+// string representations so json.Marshal never fails on OTLP numeric fields.
+func sanitizeJSONFloat(v float64) any {
+	switch {
+	case math.IsNaN(v):
+		return "NaN"
+	case math.IsInf(v, 1):
+		return "+Inf"
+	case math.IsInf(v, -1):
+		return "-Inf"
+	default:
+		return v
+	}
 }
