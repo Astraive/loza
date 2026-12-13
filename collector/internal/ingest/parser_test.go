@@ -227,7 +227,7 @@ func TestParseEvents_PooledCompressionConcurrentAndErrorDiscard(t *testing.T) {
 	wg.Wait()
 }
 
-func BenchmarkParseNDJSON(b *testing.B) {
+func BenchmarkParseNDJSONSlice(b *testing.B) {
 	var buf bytes.Buffer
 	for i := 0; i < 50; i++ {
 		buf.WriteString(`{"event_id":"evt-1","message":"hello world","level":"info"}` + "\n")
