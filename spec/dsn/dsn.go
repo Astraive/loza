@@ -115,7 +115,7 @@ func Parse(raw string) (*LozaDSN, error) {
 		username = u.User.Username()
 		password, hasPassword = u.User.Password()
 		if !hasPassword || username == "" || (password == "" && !IsPublicCredentialUsername(username)) {
-			return nil, fmt.Errorf("invalid Loza DSN: credentials require username:password or lz_pub_...:")
+			return nil, fmt.Errorf("invalid Loza DSN: credentials require username:password or lz_pub_... with empty password")
 		}
 		if strings.Contains(username, ":") || hasWhitespace(username) {
 			return nil, fmt.Errorf("invalid Loza DSN: username contains an invalid character")
@@ -145,10 +145,7 @@ func Parse(raw string) (*LozaDSN, error) {
 	q := u.Query()
 
 	// ── TLS default ──────────────────────────────────────────────────────────
-	tls := true
-	if isLocalhost(host) {
-		tls = false
-	}
+	tls := !isLocalhost(host)
 	if v := q.Get("tls"); v != "" {
 		switch v {
 		case "true":

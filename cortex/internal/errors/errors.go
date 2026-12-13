@@ -3,7 +3,6 @@ package errors
 import (
 	"context"
 	"errors"
-	stderrors "errors"
 	"fmt"
 	"time"
 )
@@ -55,7 +54,7 @@ func RetryWithBackoff(ctx context.Context, maxAttempts int, initialDelay time.Du
 }
 
 func IsRetryable(err error) bool {
-	if stderrors.Is(err, context.DeadlineExceeded) || stderrors.Is(err, context.Canceled) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return false
 	}
 	return true

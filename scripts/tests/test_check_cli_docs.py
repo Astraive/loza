@@ -51,6 +51,11 @@ def test_extract_cli_spec_reads_real_go_source():
     assert "collector" not in spec.config_top_keys
     assert "LOZA_CLI_CONFIG" in spec.env_vars
     assert "LOZA_COLLECTOR_URL" not in spec.env_vars
+    assert spec.commands["collector"].subcommands["run"].passthrough is True
+    assert spec.commands["collector"].subcommands["version"].passthrough is False
+    assert spec.commands["collector"].subcommands["config"].subcommands["print"].passthrough is True
+    assert spec.commands["collector"].subcommands["config"].subcommands["validate"].passthrough is True
+    assert spec.commands["cortex"].subcommands["run"].passthrough is True
 
 
 def test_main_passes_on_real_repository():

@@ -269,6 +269,87 @@ func (s *PostgresStorage) Init(ctx context.Context) error {
 		timestamp TIMESTAMP NOT NULL,
 		notes TEXT
 	);
+
+	CREATE TABLE IF NOT EXISTS alert_monitors (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		description TEXT,
+		query TEXT NOT NULL,
+		operator TEXT NOT NULL,
+		threshold DOUBLE PRECISION NOT NULL,
+		recovery_threshold DOUBLE PRECISION,
+		window_expr TEXT NOT NULL,
+		interval_seconds INTEGER NOT NULL,
+		severity TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		icon TEXT,
+		channel_ids JSONB,
+		state TEXT NOT NULL,
+		last_value DOUBLE PRECISION,
+		last_evaluated_at TIMESTAMP,
+		last_transition_at TIMESTAMP,
+		last_error TEXT,
+		incident_id TEXT,
+		silenced_until TIMESTAMP,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_channels (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		config JSONB,
+		secrets JSONB,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_silences (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		reason TEXT,
+		created_by TEXT,
+		starts_at TIMESTAMP NOT NULL,
+		ends_at TIMESTAMP NOT NULL,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_silences_monitor ON alert_silences(monitor_id, ends_at);
+
+	CREATE TABLE IF NOT EXISTS alert_evaluations (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		monitor_name TEXT NOT NULL,
+		severity TEXT NOT NULL,
+		state TEXT NOT NULL,
+		previous_state TEXT NOT NULL,
+		transitioned BOOLEAN NOT NULL,
+		value DOUBLE PRECISION,
+		threshold DOUBLE PRECISION NOT NULL,
+		duration_ms BIGINT NOT NULL,
+		error TEXT,
+		incident_id TEXT,
+		silenced BOOLEAN NOT NULL,
+		evaluated_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_evaluations_monitor ON alert_evaluations(monitor_id, evaluated_at);
+
+	CREATE TABLE IF NOT EXISTS alert_deliveries (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		evaluation_id TEXT,
+		channel_id TEXT NOT NULL,
+		channel_name TEXT NOT NULL,
+		channel_type TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL,
+		http_status INTEGER,
+		error TEXT,
+		delivered_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_deliveries_monitor ON alert_deliveries(monitor_id, delivered_at);
 	`
 
 	_, err := s.db.ExecContext(ctx, schema)
@@ -305,6 +386,10 @@ func (s *PostgresStorage) Remediations() RemediationStore {
 
 func (s *PostgresStorage) Feedback() FeedbackStore {
 	return &PostgresFeedbackStore{db: s.db}
+}
+
+func (s *PostgresStorage) Alerts() AlertStore {
+	return &PostgresAlertStore{db: s.db}
 }
 
 type PostgresEventStore struct {
@@ -593,6 +678,46 @@ func (s *PostgresGraphStore) sql() sqlGraphStore {
 }
 func (s *PostgresGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	return s.sql().SaveNode(ctx, node)
+}
+
+func (s *PostgresGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	return s.sql().EnsureNode(ctx, node)
+}
+
+func (s *PostgresGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
+	existing := make(map[string]bool)
+	uniqueIDs := uniqueNonEmptyIDs(ids)
+	if len(uniqueIDs) == 0 {
+		return existing, nil
+	}
+
+	const chunkSize = 1000
+	for start := 0; start < len(uniqueIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniqueIDs) {
+			end = len(uniqueIDs)
+		}
+		chunk := uniqueIDs[start:end]
+		rows, err := s.db.QueryContext(ctx, "SELECT id FROM graph_nodes WHERE id = ANY($1)", pq.Array(chunk))
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			existing[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return existing, nil
 }
 func (s *PostgresGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
 	return s.sql().GetNode(ctx, id)

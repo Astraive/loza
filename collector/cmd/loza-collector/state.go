@@ -57,35 +57,9 @@ func (s *collectorState) effectiveDiskHealthy() bool {
 	return s.diskHealthy.Load()
 }
 
-func (s *collectorState) ensureProcessor() error {
-	s.processorMu.RLock()
-	if s.processorClosed {
-		s.processorMu.RUnlock()
-		return errProcessorClosed
-	}
-	if s.processor != nil {
-		s.processorMu.RUnlock()
-		return nil
-	}
-	s.processorMu.RUnlock()
-
-	s.processorMu.Lock()
-	defer s.processorMu.Unlock()
-	if s.processorClosed {
-		return errProcessorClosed
-	}
-	if s.processor != nil {
-		return nil
-	}
-	if s.rng == nil {
-		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
-	}
+func (s *collectorState) buildProcessorConfig() processing.Config {
 	cfg := s.config()
-	dedupeStore, err := s.sharedDedupeStore()
-	if err != nil {
-		return err
-	}
-	processor, err := processing.New(processing.Config{
+	return processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
 		RetryEnabled:            cfg.retryEnabled,
 		RetryMaxAttempts:        cfg.retryMaxAttempts,
@@ -106,9 +80,19 @@ func (s *collectorState) ensureProcessor() error {
 		DedupeKey:               cfg.dedupeKey,
 		DedupeWindow:            cfg.dedupeWindow,
 		DedupeLeaseTTL:          cfg.dedupeLeaseTTL,
-		DedupeStore:             dedupeStore,
+		DedupeBackend:           cfg.dedupeBackend,
+		DedupeRedisAddr:         cfg.dedupeRedisAddr,
+		DedupeRedisPassword:     cfg.dedupeRedisPassword,
+		DedupeRedisDB:           cfg.dedupeRedisDB,
+		DedupeRedisPrefix:       cfg.dedupeRedisPrefix,
 		OnDiskFull: func() {
 			s.diskHealthy.Store(false)
+		},
+		OnDLQWriteFail: func(n int64) {
+			s.metrics.sinkWriteErrors.Add(n)
+		},
+		OnSchemaWarn: func(err error) {
+			logJSON("warn", "schema_validation_warning", map[string]any{"error": err.Error()})
 		},
 		Schema: processing.SchemaConfig{
 			Mode:           schemaModeForProcessor(s),
@@ -126,7 +110,43 @@ func (s *collectorState) ensureProcessor() error {
 		LogFunc: func(level string, message string, fields map[string]any) {
 			logJSON(level, message, fields)
 		},
-	}, s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+	}
+}
+
+func (s *collectorState) newProcessorLocked() (*processing.Processor, error) {
+	if s.rng == nil {
+		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	dedupeStore, err := s.sharedDedupeStore()
+	if err != nil {
+		return nil, err
+	}
+	procCfg := s.buildProcessorConfig()
+	procCfg.DedupeStore = dedupeStore
+	return processing.New(procCfg, s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+}
+
+func (s *collectorState) ensureProcessor() error {
+	s.processorMu.RLock()
+	if s.processorClosed {
+		s.processorMu.RUnlock()
+		return errProcessorClosed
+	}
+	if s.processor != nil {
+		s.processorMu.RUnlock()
+		return nil
+	}
+	s.processorMu.RUnlock()
+
+	s.processorMu.Lock()
+	defer s.processorMu.Unlock()
+	if s.processorClosed {
+		return errProcessorClosed
+	}
+	if s.processor != nil {
+		return nil
+	}
+	processor, err := s.newProcessorLocked()
 	if err != nil {
 		return err
 	}
