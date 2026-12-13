@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -15,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -44,24 +46,24 @@ func testLQLBinary(t *testing.T) string {
 	return ""
 }
 
-func shippedCollectorDefaults(t *testing.T) fileConfig {
-	t.Helper()
+func shippedCollectorDefaults(tb testing.TB) fileConfig {
+	tb.Helper()
 	path, err := filepath.Abs(filepath.Join("..", "..", "loza-collector.defaults.yaml"))
 	if err != nil {
-		t.Fatalf("resolve shipped collector defaults: %v", err)
+		tb.Fatalf("resolve shipped collector defaults: %v", err)
 	}
-	t.Setenv("LOZA_COLLECTOR_DEFAULTS", path)
+	tb.Setenv("LOZA_COLLECTOR_DEFAULTS", path)
 	defaults, err := defaultFileConfig()
 	if err != nil {
-		t.Fatalf("load shipped collector defaults: %v", err)
+		tb.Fatalf("load shipped collector defaults: %v", err)
 	}
 	return defaults
 }
 
-func testLQLConfig(t *testing.T, binary string) collectorConfig {
-	t.Helper()
-	defaults := shippedCollectorDefaults(t)
-	t.Setenv(lqlMockCompilerVersionEnv, defaults.LQL.ExpectedCompilerVersion)
+func testLQLConfig(tb testing.TB, binary string) collectorConfig {
+	tb.Helper()
+	defaults := shippedCollectorDefaults(tb)
+	tb.Setenv(lqlMockCompilerVersionEnv, defaults.LQL.ExpectedCompilerVersion)
 	return collectorConfig{
 		lqlBinary:           binary,
 		lqlExpectedProtocol: defaults.LQL.ExpectedProtocolVersion,
@@ -106,6 +108,9 @@ func TestLQLStdioCompilerAcceptsBundledDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("constructor rejected the shipped LQL defaults: %v", err)
 	}
+	if len(compiler.workers) != 4 {
+		t.Fatalf("expected 4 default LQL stdio workers, got %d", len(compiler.workers))
+	}
 	defer compiler.Close(context.Background())
 }
 
@@ -137,6 +142,199 @@ func TestLQLStdioCompilerValidatesMaxConcurrentRequests(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "must be <=") {
 		t.Fatalf("expected excessive max_concurrent_requests error, got %v", err)
+	}
+}
+
+func TestLQLStdioCompilerCompilesInParallel(t *testing.T) {
+	const workers = 4
+	compiler := newMockLQLStdioCompilerWithConcurrency(t, workers)
+
+	const delayMS = 150
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			query := fmt.Sprintf("__delay__:%d", delayMS)
+			plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: query,
+				Target: "duckdb",
+				Limit:  10,
+			})
+			if err != nil {
+				errs <- fmt.Errorf("worker %d compile failed: %w", idx, err)
+				return
+			}
+			if want := "SELECT '" + query + "'"; plan.SQL != want {
+				errs <- fmt.Errorf("worker %d got SQL %q, want %q", idx, plan.SQL, want)
+			}
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	// Serial execution would take at least 4 * 150ms = 600ms.
+	if elapsed >= time.Duration(workers-1)*delayMS*time.Millisecond {
+		t.Fatalf("expected %d concurrent compiles to run in parallel (<%dms), took %v", workers, (workers-1)*delayMS, elapsed)
+	}
+
+	// Verify caller context cancellation while all workers are busy returns
+	// ctx.Err() immediately without disturbing any worker.
+	busyDone := make(chan struct{})
+	var busyWG sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		busyWG.Add(1)
+		go func() {
+			defer busyWG.Done()
+			_, _ = compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "__delay__:200",
+				Target: "duckdb",
+				Limit:  10,
+			})
+		}()
+	}
+	go func() {
+		busyWG.Wait()
+		close(busyDone)
+	}()
+
+	// Wait briefly so all workers are checked out.
+	time.Sleep(40 * time.Millisecond)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancelWait()
+	_, err := compiler.Compile(waitCtx, LQLCompileRequest{
+		Source: "should-cancel",
+		Target: "duckdb",
+		Limit:  10,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while pool is busy, got %v", err)
+	}
+	<-busyDone
+
+	// All workers should still be healthy with zero restart failures.
+	for i, w := range compiler.workers {
+		w.mu.Lock()
+		failures := w.restartFailures
+		cmd := w.cmd
+		w.mu.Unlock()
+		if cmd == nil || failures != 0 {
+			t.Fatalf("worker %d disturbed by caller cancel: cmd=%v restartFailures=%d", i, cmd, failures)
+		}
+	}
+}
+
+func TestLQLStdioCompilerIsolatesWorkerFaults(t *testing.T) {
+	compiler := newMockLQLStdioCompilerWithConcurrency(t, 2)
+
+	// Record initial PIDs of both workers.
+	initialPIDs := make([]int, len(compiler.workers))
+	for i, w := range compiler.workers {
+		w.mu.Lock()
+		initialPIDs[i] = w.cmd.Process.Pid
+		w.mu.Unlock()
+	}
+
+	// Crash one worker while simultaneously compiling a healthy query on the
+	// other worker.
+	var wg sync.WaitGroup
+	var crashErr, healthyErr error
+	var healthyPlan ParameterizedPlan
+
+	// Hold one worker busy with a short delay so the crash deterministically
+	// hits the other worker.
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		healthyPlan, healthyErr = compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: "__delay__:100",
+			Target: "duckdb",
+			Limit:  10,
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(20 * time.Millisecond)
+		_, crashErr = compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: "__crash__",
+			Target: "duckdb",
+			Limit:  10,
+		})
+	}()
+	wg.Wait()
+
+	if crashErr == nil {
+		t.Fatal("expected crashing request to fail")
+	}
+	if healthyErr != nil {
+		t.Fatalf("expected healthy worker to succeed during peer crash, got %v", healthyErr)
+	}
+	if healthyPlan.SQL != "SELECT '__delay__:100'" {
+		t.Fatalf("unexpected healthy plan SQL: %q", healthyPlan.SQL)
+	}
+
+	aliveUnchanged := 0
+	killedWithBackoff := 0
+	for i, w := range compiler.workers {
+		w.mu.Lock()
+		cmd := w.cmd
+		failures := w.restartFailures
+		w.mu.Unlock()
+		if cmd != nil && cmd.Process != nil && cmd.Process.Pid == initialPIDs[i] && failures == 0 {
+			aliveUnchanged++
+		} else if cmd == nil && failures == 1 {
+			killedWithBackoff++
+		}
+	}
+	if aliveUnchanged != 1 || killedWithBackoff != 1 {
+		t.Fatalf("expected 1 unchanged healthy worker and 1 killed worker with backoff, got aliveUnchanged=%d killedWithBackoff=%d",
+			aliveUnchanged, killedWithBackoff)
+	}
+}
+
+func TestLQLStdioCompilerCloseUnblocksInFlightCompile(t *testing.T) {
+	compiler := newMockLQLStdioCompilerWithConcurrency(t, 2)
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: "__delay__:2000",
+			Target: "duckdb",
+			Limit:  10,
+		})
+		errCh <- err
+	}()
+
+	// Give the goroutine time to check out a worker and write the request.
+	time.Sleep(50 * time.Millisecond)
+
+	closeStart := time.Now()
+	_ = compiler.Close(context.Background())
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("expected in-flight Compile to fail when compiler is closed")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("in-flight Compile did not unblock after Close")
+	}
+	if elapsed := time.Since(closeStart); elapsed > time.Second {
+		t.Fatalf("Close took too long to unblock in-flight Compile: %v", elapsed)
+	}
+
+	// Subsequent Compile calls must fail immediately.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "after-close",
+		Target: "duckdb",
+		Limit:  10,
+	}); err == nil {
+		t.Fatal("expected Compile after Close to fail")
 	}
 }
 
@@ -213,7 +411,9 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 }
 
 func TestLQLStdioCompilerRestartsAfterProcessLoss(t *testing.T) {
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, testLQLBinary(t)))
+	cfg := testLQLConfig(t, testLQLBinary(t))
+	cfg.lqlMaxConcurrent = 1
+	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,14 +436,19 @@ func TestLQLStdioCompilerRestartsAfterProcessLoss(t *testing.T) {
 	if plan.SQL == "" {
 		t.Fatal("restarted compiler returned an empty plan")
 	}
-	if worker.cmd == nil || worker.cmd.Process == nil || worker.cmd.Process.Pid == previousPID {
+	worker.mu.Lock()
+	newCmd := worker.cmd
+	worker.mu.Unlock()
+	if newCmd == nil || newCmd.Process == nil || newCmd.Process.Pid == previousPID {
 		t.Fatalf("compiler process was not replaced: old pid=%d", previousPID)
 	}
 }
 
 func TestLQLStdioCompilerBacksOffFailedRestarts(t *testing.T) {
 	binary := testLQLBinary(t)
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlMaxConcurrent = 1
+	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,22 +525,22 @@ func (r *signalingReader) Read(p []byte) (int, error) {
 // the in-flight one.
 func TestRequestLockedRejectsMismatchedResponseID(t *testing.T) {
 	reader, writer := io.Pipe()
-	compiler := &lqlStdioWorker{
+	worker := &lqlStdioWorker{
 		stdin:    responseWriteCloser{writer: writer, response: "{\"id\":999,\"result\":{\"stale\":true}}\n"},
 		stdout:   bufio.NewReader(reader),
 		protocol: 1,
 		language: "0.1",
 	}
-	compiler.mu.Lock()
-	compiler.startReaderLocked()
-	compiler.mu.Unlock()
+	worker.mu.Lock()
+	worker.startReaderLocked()
+	worker.mu.Unlock()
 	defer func() {
 		_ = writer.Close()
-		<-compiler.readerDone
+		<-worker.readerDone
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if _, err := compiler.requestLocked(ctx, "compile", map[string]any{}); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := worker.requestLocked(ctx, "compile", map[string]any{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected mismatched response to be ignored until the request deadline, got %v", err)
 	}
 }
@@ -344,7 +549,7 @@ func TestRequestLockedRejectsMismatchedResponseID(t *testing.T) {
 // request that times out must leave its reader goroutine attached to the
 // process it started with, so a restart's new stdout is never consumed by the
 // abandoned goroutine. Running on one P keeps the goroutine from being
-// scheduled until after the simulated restart swaps c.stdout.
+// scheduled until after the simulated restart swaps w.stdout.
 func TestRequestLockedBindsReaderBeforeTimeout(t *testing.T) {
 	previous := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(previous)
@@ -359,25 +564,25 @@ func TestRequestLockedBindsReaderBeforeTimeout(t *testing.T) {
 			called: make(chan struct{}),
 			line:   `{"id":1,"result":{"other":true}}` + "\n",
 		}
-		compiler := &lqlStdioWorker{
+		worker := &lqlStdioWorker{
 			stdin:    discardWriteCloser{},
 			stdout:   bufio.NewReader(oldSource),
 			protocol: 1,
 			language: "0.1",
 		}
-		compiler.mu.Lock()
-		compiler.startReaderLocked()
-		compiler.mu.Unlock()
+		worker.mu.Lock()
+		worker.startReaderLocked()
+		worker.mu.Unlock()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel() // make the request return through ctx.Done() immediately
 
-		if _, err := compiler.requestLocked(ctx, "compile", nil); !errors.Is(err, context.Canceled) {
+		if _, err := worker.requestLocked(ctx, "compile", nil); !errors.Is(err, context.Canceled) {
 			close(oldSource.gate)
 			t.Fatalf("attempt %d: expected cancellation, got %v", attempt, err)
 		}
 
 		// Simulate killLocked/startLocked installing a new process's stdout.
-		compiler.stdout = bufio.NewReader(newSource)
+		worker.stdout = bufio.NewReader(newSource)
 
 		select {
 		case <-newSource.called:
@@ -412,7 +617,7 @@ func (w lqlRecordingWriter) Write(p []byte) (int, error) {
 
 func (w lqlRecordingWriter) Close() error { return w.response.Close() }
 
-func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlStdioWorker, *bytes.Buffer) {
+func newFramedTestWorker(t *testing.T, replies []string, nextID int64) (*lqlStdioWorker, *bytes.Buffer) {
 	t.Helper()
 	written := &bytes.Buffer{}
 	framed := ""
@@ -420,23 +625,23 @@ func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlSt
 		framed = strings.Join(replies, "\n") + "\n"
 	}
 	reader, writer := io.Pipe()
-	compiler := &lqlStdioWorker{
+	worker := &lqlStdioWorker{
 		stdin:  lqlRecordingWriter{buf: written, response: responseWriteCloser{writer: writer, response: framed}},
 		stdout: bufio.NewReader(reader),
 		nextID: nextID,
 	}
-	compiler.startReaderLocked()
+	worker.startReaderLocked()
 	t.Cleanup(func() {
-		_ = compiler.stdin.Close()
-		<-compiler.readerDone
+		_ = worker.stdin.Close()
+		<-worker.readerDone
 	})
-	return compiler, written
+	return worker, written
 }
 
 // A stale reply (from a previous request or older process) that arrives before
 // the matching reply must not be returned as the current response.
 func TestLQLRequestLockedCorrelatesReplyByID(t *testing.T) {
-	compiler, written := newFramedTestCompiler(t, []string{
+	worker, written := newFramedTestWorker(t, []string{
 		`{"id":1,"result":{"marker":"stale-from-old-process"}}`,
 		`{"id":41,"result":{"marker":"stale-previous-request"}}`,
 		`{"id":42,"result":{"marker":"correct"}}`,
@@ -444,7 +649,7 @@ func TestLQLRequestLockedCorrelatesReplyByID(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	response, err := compiler.requestLocked(ctx, "compile", map[string]any{"query": "from events"})
+	response, err := worker.requestLocked(ctx, "compile", map[string]any{"query": "from events"})
 	if err != nil {
 		t.Fatalf("requestLocked: %v", err)
 	}
@@ -472,13 +677,13 @@ func TestLQLRequestLockedCorrelatesReplyByID(t *testing.T) {
 // When the only available reply carries a different id, the request must fail
 // rather than silently accepting that reply as its own.
 func TestLQLRequestLockedRejectsMismatchedReply(t *testing.T) {
-	compiler, _ := newFramedTestCompiler(t, []string{
+	worker, _ := newFramedTestWorker(t, []string{
 		`{"id":7,"result":{"marker":"stale"}}`,
 	}, 41)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	_, err := compiler.requestLocked(ctx, "compile", map[string]any{})
+	_, err := worker.requestLocked(ctx, "compile", map[string]any{})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected mismatched-id reply to be ignored until the request deadline, got %v", err)
 	}
@@ -585,6 +790,15 @@ func runLQLMockStdioServer() {
 				_, _ = writer.Write(line)
 				_ = writer.WriteByte('\n')
 				_ = writer.Flush()
+			case strings.HasPrefix(req.Params.Query, "__delay__:"):
+				ms, _ := strconv.Atoi(strings.TrimPrefix(req.Params.Query, "__delay__:"))
+				if ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
+				line, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"plan": lqlMockPlan(req.Params.Query)}})
+				_, _ = writer.Write(line)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
 			case req.Params.Query == "__echo_policy__":
 				policyJSON, _ := json.Marshal(req.Params.Policy)
 				line, _ := json.Marshal(map[string]any{
@@ -654,16 +868,23 @@ func lqlMockPlan(query string) map[string]any {
 
 func newMockLQLStdioCompiler(t *testing.T) *lqlStdioPool {
 	t.Helper()
-	t.Setenv(lqlMockServerEnv, "1")
+	return newMockLQLStdioCompilerWithConcurrency(t, 1)
+}
+
+func newMockLQLStdioCompilerWithConcurrency(tb testing.TB, maxConcurrent int) *lqlStdioPool {
+	tb.Helper()
+	tb.Setenv(lqlMockServerEnv, "1")
 	binary, err := filepath.Abs(os.Args[0])
 	if err != nil {
-		t.Fatal(err)
+		tb.Fatal(err)
 	}
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+	cfg := testLQLConfig(tb, binary)
+	cfg.lqlMaxConcurrent = maxConcurrent
+	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 	if err != nil {
-		t.Fatalf("newLQLStdioCompiler: %v", err)
+		tb.Fatalf("newLQLStdioCompiler: %v", err)
 	}
-	t.Cleanup(func() {
+	tb.Cleanup(func() {
 		_ = compiler.Close(context.Background())
 	})
 	return compiler
@@ -671,6 +892,7 @@ func newMockLQLStdioCompiler(t *testing.T) *lqlStdioPool {
 
 func TestLQLStdioCompilerEscalatesBackoffAcrossCompileCrashesAndResetsOnSuccess(t *testing.T) {
 	compiler := newMockLQLStdioCompiler(t)
+	worker := compiler.workers[0]
 
 	crashReq := LQLCompileRequest{Source: "__crash__", Target: "duckdb", Limit: 10}
 	_, err := compiler.Compile(context.Background(), crashReq)
@@ -681,7 +903,6 @@ func TestLQLStdioCompilerEscalatesBackoffAcrossCompileCrashesAndResetsOnSuccess(
 		t.Fatalf("expected captured stderr in crash error, got %v", err)
 	}
 
-	worker := compiler.workers[0]
 	worker.mu.Lock()
 	failuresAfterFirst := worker.restartFailures
 	backoffAfterFirst := time.Until(worker.restartNotBefore)
@@ -929,18 +1150,9 @@ func TestLQLStdioCompilerTransmitsPolicyLimits(t *testing.T) {
 // request cannot desync the stdio protocol: the persistent reader drains the
 // stale response, and two subsequent requests each get their own response.
 func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
-	t.Setenv(lqlMockServerEnv, "1")
-	binary, err := filepath.Abs(os.Args[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer compiler.Close(context.Background())
-
+	compiler := newMockLQLStdioCompiler(t)
 	worker := compiler.workers[0]
+
 	// A single reader owns stdout for the lifetime of the subprocess.
 	if got := worker.activeReaders.Load(); got != 1 {
 		t.Fatalf("expected one stdout reader after handshake, got %d", got)
@@ -949,7 +1161,7 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 	// Cancel a request while the mock subprocess is still producing it.
 	worker.mu.Lock()
 	slowCtx, cancelSlow := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	_, err = worker.requestLocked(slowCtx, "slow", map[string]any{"query": "cancelled"})
+	_, err := worker.requestLocked(slowCtx, "slow", map[string]any{"query": "cancelled"})
 	worker.mu.Unlock()
 	cancelSlow()
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -1058,7 +1270,9 @@ func TestLQLStdioPoolPlanCacheHitAndDefensiveCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlMaxConcurrent = 1
+	pool, err := newLQLStdioCompiler(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1120,16 +1334,7 @@ func TestLQLStdioPoolPlanCacheHitAndDefensiveCopy(t *testing.T) {
 }
 
 func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing.T) {
-	t.Setenv(lqlMockServerEnv, "1")
-	binary, err := filepath.Abs(os.Args[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close(context.Background())
+	pool := newMockLQLStdioCompiler(t)
 
 	variants := []LQLCompileRequest{
 		{
@@ -1211,16 +1416,7 @@ func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing
 }
 
 func TestLQLStdioPoolPreservesWarmWorkerOnCancelAndTimeout(t *testing.T) {
-	t.Setenv(lqlMockServerEnv, "1")
-	binary, err := filepath.Abs(os.Args[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	pool, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close(context.Background())
+	pool := newMockLQLStdioCompiler(t)
 
 	worker := pool.workers[0]
 	worker.mu.Lock()
@@ -1229,7 +1425,7 @@ func TestLQLStdioPoolPreservesWarmWorkerOnCancelAndTimeout(t *testing.T) {
 
 	// Timeout a slow compilation via context deadline.
 	timeoutCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	_, err = pool.Compile(timeoutCtx, LQLCompileRequest{
+	_, err := pool.Compile(timeoutCtx, LQLCompileRequest{
 		Source: "slow:timed-out",
 		Target: "duckdb",
 		Limit:  10,
@@ -1347,9 +1543,149 @@ func TestLQLStdioPoolRecoversCorruptedWorkerWithoutBlockingHealthyWorkers(t *tes
 	}
 }
 
+func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioPool {
+	t.Helper()
+	worker, _ := newFramedTestWorker(t, []string{reply}, 0)
+	worker.cmd = &exec.Cmd{}
+	worker.timeout = time.Second
+	worker.protocol = 1
+	worker.language = "0.1"
+	idle := make(chan *lqlStdioWorker, 1)
+	idle <- worker
+	return &lqlStdioPool{
+		workers:  []*lqlStdioWorker{worker},
+		idle:     idle,
+		protocol: 1,
+		language: "0.1",
+		closeCh:  make(chan struct{}),
+	}
+}
+
+func TestLQLStdioCompilerCompileDiagnosticRPCError(t *testing.T) {
+	reply := `{"id":1,"error":{"code":"compile_failed","message":"LQL compilation failed","diagnostics":[{"code":"LQL101","severity":"error","message":"unexpected token"}]}}`
+	compiler := newCompileRPCErrorTestCompiler(t, reply)
+
+	_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | bad",
+		Target: "duckdb",
+		Limit:  10,
+	})
+	var compileErr *LQLCompileError
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+	}
+	if compileErr.Unavailable {
+		t.Fatalf("expected Unavailable=false for diagnostic RPC error, got true")
+	}
+	if len(compileErr.Diagnostics) != 1 || compileErr.Diagnostics[0].Code != "LQL101" || compileErr.Diagnostics[0].Message != "unexpected token" {
+		t.Fatalf("unexpected diagnostics: %+v", compileErr.Diagnostics)
+	}
+}
+
+func TestLQLStdioCompilerCompileClientRPCErrors(t *testing.T) {
+	cases := []struct {
+		code        string
+		message     string
+		wantMessage string
+	}{
+		{code: "invalid_params", message: "missing field", wantMessage: "missing field"},
+		{code: "invalid_target", message: "unsupported target", wantMessage: "unsupported target"},
+		{code: "invalid_policy", message: "policy rejected", wantMessage: "policy rejected"},
+		{code: "invalid_schema", message: "unknown table", wantMessage: "unknown table"},
+		{code: "invalid_request", message: "invalid json", wantMessage: "invalid json"},
+		{code: "line_too_long", message: "request line exceeds limit", wantMessage: "request line exceeds limit"},
+		{code: "compile_failed", message: "LQL compilation failed", wantMessage: "LQL compilation failed"},
+		{code: "invalid_target", message: "", wantMessage: "invalid_target"},
+	}
+
+	for _, tc := range cases {
+		name := tc.code
+		if tc.message == "" {
+			name += "_empty_message"
+		}
+		t.Run(name, func(t *testing.T) {
+			replyBytes, err := json.Marshal(map[string]any{
+				"id": 1,
+				"error": map[string]any{
+					"code":    tc.code,
+					"message": tc.message,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiler := newCompileRPCErrorTestCompiler(t, string(replyBytes))
+
+			_, err = compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "from events | take 5",
+				Target: "unsupported",
+				Limit:  5,
+			})
+			var compileErr *LQLCompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+			}
+			if compileErr.Unavailable {
+				t.Fatalf("code %q: expected Unavailable=false, got true", tc.code)
+			}
+			if len(compileErr.Diagnostics) != 1 {
+				t.Fatalf("code %q: expected 1 diagnostic, got %+v", tc.code, compileErr.Diagnostics)
+			}
+			diag := compileErr.Diagnostics[0]
+			if diag.Code != tc.code || diag.Severity != "error" || diag.Message != tc.wantMessage {
+				t.Fatalf("code %q: got diagnostic %+v, want code=%q severity=%q message=%q", tc.code, diag, tc.code, "error", tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestLQLStdioCompilerCompileUnavailableRPCErrors(t *testing.T) {
+	cases := []struct {
+		code    string
+		message string
+	}{
+		{code: "version_mismatch", message: "protocol or language version mismatch"},
+		{code: "method_not_found", message: "unsupported protocol method"},
+		{code: "unknown_internal_error", message: "unexpected compiler failure"},
+		{code: "unknown_empty_message", message: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.code, func(t *testing.T) {
+			replyBytes, err := json.Marshal(map[string]any{
+				"id": 1,
+				"error": map[string]any{
+					"code":    tc.code,
+					"message": tc.message,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiler := newCompileRPCErrorTestCompiler(t, string(replyBytes))
+
+			_, err = compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "from events | take 5",
+				Target: "duckdb",
+				Limit:  5,
+			})
+			var compileErr *LQLCompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+			}
+			if !compileErr.Unavailable {
+				t.Fatalf("code %q: expected Unavailable=true, got false", tc.code)
+			}
+			if compileErr.Error() == "" {
+				t.Fatalf("code %q: expected non-empty error message", tc.code)
+			}
+		})
+	}
+}
+
 func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *testing.T) {
 	reply := `{"id":1,"result":{"plan":{"sql":"SELECT q.` + "`service`" + ` FROM (SELECT JSONExtractString(` + "`raw`" + `, 'service') AS ` + "`service`" + ` FROM ` + "`custom_events`" + `) AS q WHERE (q.` + "`service`" + ` = {p0:String}) LIMIT {p1:Int64}","parameters":[{"logical_type":"string","value":"api"},{"logical_type":"int","value":5}],"output_schema":[{"name":"service","field_type":"string","nullable":false}]}}}`
-	worker, written := newFramedTestCompiler(t, []string{reply}, 0)
+	worker, written := newFramedTestWorker(t, []string{reply}, 0)
 	worker.cmd = &exec.Cmd{}
 	worker.timeout = time.Second
 	idle := make(chan *lqlStdioWorker, 1)
@@ -1357,6 +1693,7 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 	compiler := &lqlStdioPool{
 		workers: []*lqlStdioWorker{worker},
 		idle:    idle,
+		closeCh: make(chan struct{}),
 	}
 
 	schemaDoc := buildLQLSchemaDocument("clickhouse", "custom_events", "raw", map[string]string{"svc": "service"}, nil)
@@ -1497,5 +1834,27 @@ func TestResolveLQLBinaryReturnsActionableErrorWhenAbsent(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "lql.enabled: false") {
 		t.Fatalf("expected error to mention lql.enabled: false, got: %v", err)
+	}
+}
+
+func BenchmarkLQLStdioCompilerParallel(b *testing.B) {
+	for _, maxConcurrent := range []int{1, 4} {
+		b.Run(fmt.Sprintf("workers=%d", maxConcurrent), func(b *testing.B) {
+			compiler := newMockLQLStdioCompilerWithConcurrency(b, maxConcurrent)
+			req := LQLCompileRequest{
+				Source: "__delay__:5",
+				Target: "duckdb",
+				Limit:  10,
+			}
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if _, err := compiler.Compile(context.Background(), req); err != nil {
+						b.Fatalf("Compile: %v", err)
+					}
+				}
+			})
+			b.StopTimer()
+		})
 	}
 }

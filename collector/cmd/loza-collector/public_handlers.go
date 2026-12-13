@@ -85,3 +85,9 @@ func (s *collectorState) HandleBlueprintPublish(w http.ResponseWriter, r *http.R
 func (s *collectorState) HandleBlueprintList(w http.ResponseWriter, r *http.Request) {
 	s.handleBlueprintList(w, r)
 }
+func (s *collectorState) HandleErrorGroupsTriageList(w http.ResponseWriter, r *http.Request) {
+	s.handleErrorGroupsTriageList(w, r)
+}
+func (s *collectorState) HandleErrorGroupTriageUpsert(w http.ResponseWriter, r *http.Request) {
+	s.handleErrorGroupTriageUpsert(w, r)
+}

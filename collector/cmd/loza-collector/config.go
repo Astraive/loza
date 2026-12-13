@@ -1844,6 +1844,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		storagePrimary:          strings.ToLower(strings.TrimSpace(fc.Storage.Primary)),
 		storageConnection:       strings.TrimSpace(fc.Storage.Connection),
 		storageEncryptionKey:    fc.Storage.EncryptionKey,
+		errorTriageFile:         strings.TrimSpace(fc.Storage.ErrorTriageFile),
 		databaseConnections:     databaseConnectionsFromFile(fc.Database.Connections),
 		duckDBPath:              fc.DuckDB.Path,
 		duckDBDriver:            fc.DuckDB.Driver,

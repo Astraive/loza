@@ -321,6 +321,8 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
     if (s.maxEventBytes !== undefined && typeof s.maxEventBytes === 'number') security.maxEventBytes = s.maxEventBytes;
     if (s.max_attr_count !== undefined && typeof s.max_attr_count === 'number') security.maxAttrCount = s.max_attr_count;
     if (s.maxAttrCount !== undefined && typeof s.maxAttrCount === 'number') security.maxAttrCount = s.maxAttrCount;
+    if (s.max_attrs_depth !== undefined && typeof s.max_attrs_depth === 'number') security.maxAttrsDepth = s.max_attrs_depth;
+    if (s.maxAttrsDepth !== undefined && typeof s.maxAttrsDepth === 'number') security.maxAttrsDepth = s.maxAttrsDepth;
     if (s.drop_oversized_events !== undefined) security.dropOversizedEvents = Boolean(s.drop_oversized_events);
     if (s.dropOversizedEvents !== undefined) security.dropOversizedEvents = Boolean(s.dropOversizedEvents);
     cfg.security = security;

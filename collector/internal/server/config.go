@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"time"
+
+	"github.com/astraive/loza/collector/internal/ingest"
 )
 
 type Duration struct {
@@ -93,6 +95,7 @@ type State interface {
 	IsReady() bool
 	IsHealthy() bool
 	Ingest(ctx context.Context, events [][]byte) (int, error)
+	IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error)
 	GetMetrics() Metrics
 }
 
