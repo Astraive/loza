@@ -53,11 +53,10 @@ func (s *slowCapturedSink) Len() int {
 func newTestSpoolState(t testing.TB, cfg collectorConfig, sink collectorevent.Sink) *collectorState {
 	t.Helper()
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Inf, 100000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Inf, 100000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
