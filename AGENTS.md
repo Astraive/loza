@@ -88,6 +88,23 @@ Run unit tests from the respective module directory:
   bash scripts/fmt-check.sh
   ```
 
+### Go SDK (`sdks/go`)
+
+Runs `go build`, `go vet`, and race-enabled `go test` across all six Go SDK modules (matches `.github/workflows/sdks-go.yml`):
+
+```bash
+cd sdks/go
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go build ./...) || exit 1
+done
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go vet ./...) || exit 1
+done
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go test ./... -count=1 -race) || exit 1
+done
+```
+
 ### Rust SDK (`sdks/rs`)
 
 Runs all library, integration, and example test targets automatically (matches `.github/workflows/sdks-rs.yml`):
