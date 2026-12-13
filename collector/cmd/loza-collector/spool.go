@@ -547,10 +547,6 @@ func (s *collectorState) spoolRetryBackoffBounds() (time.Duration, time.Duration
 	return initial, maxBackoff
 }
 
-func (s *collectorState) deliverSpoolItem(item spoolDelivery) bool {
-	return s.deliverSpoolItemLoop(item, false)
-}
-
 func (s *collectorState) retrySpoolItem(item spoolDelivery) bool {
 	return s.deliverSpoolItemLoop(item, true)
 }

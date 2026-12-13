@@ -49,7 +49,9 @@ func TestWriteDLQPartialWriteDoesNotDuplicate(t *testing.T) {
 	}
 
 	raw := []byte(`{"event":"partial-write"}`)
-	p.writeDLQ(raw, errors.New("delivery failed"))
+	if err := p.writeDLQ(raw, errors.New("delivery failed")); err != nil {
+		t.Fatalf("writeDLQ failed: %v", err)
+	}
 
 	if len(f.writeLens) < 2 {
 		t.Fatalf("expected a retry after the short write, got %d write calls", len(f.writeLens))
@@ -70,7 +72,9 @@ func TestWriteQuarantinePartialWriteDoesNotDuplicate(t *testing.T) {
 	p := &Processor{quarantineFile: f}
 
 	raw := []byte(`{"event":"quarantine"}`)
-	p.writeQuarantine(raw, errors.New("schema_validation_failed"))
+	if err := p.writeQuarantine(raw, errors.New("schema_validation_failed")); err != nil {
+		t.Fatalf("writeQuarantine failed: %v", err)
+	}
 
 	if len(f.writeLens) < 2 {
 		t.Fatalf("expected a retry after the short write, got %d write calls", len(f.writeLens))
@@ -99,7 +103,9 @@ func TestRewriteDLQReportsFailedReopen(t *testing.T) {
 	if err := p.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
 		t.Fatal("expected the post-rewrite open to fail")
 	}
-	p.writeDLQ([]byte(`{"event":"after-reopen-failure"}`), errors.New("delivery failed"))
+	if err := p.writeDLQ([]byte(`{"event":"after-reopen-failure"}`), errors.New("delivery failed")); err == nil {
+		t.Fatal("expected writeDLQ to fail after reopen failure")
+	}
 	if failCount != 1 {
 		t.Fatalf("DLQ write failure callbacks = %d, want 1", failCount)
 	}
@@ -125,17 +131,19 @@ func TestWriteDLQConcurrentPartialWriteKeepsRecordsContiguous(t *testing.T) {
 		if p.dlqMu.TryLock() {
 			p.dlqMu.Unlock()
 			interleaved = true
-			p.writeDLQWithWait([]byte(`{"event":"second"}`), errors.New("failed"), time.Sleep)
+			_ = p.writeDLQWithWait([]byte(`{"event":"second"}`), errors.New("failed"), time.Sleep)
 			return
 		}
 		done := make(chan struct{})
 		secondDone = done
 		go func() {
-			p.writeDLQ([]byte(`{"event":"second"}`), errors.New("failed"))
+			_ = p.writeDLQ([]byte(`{"event":"second"}`), errors.New("failed"))
 			close(done)
 		}()
 	}
-	p.writeDLQWithWait([]byte(`{"event":"first"}`), errors.New("failed"), wait)
+	if err := p.writeDLQWithWait([]byte(`{"event":"first"}`), errors.New("failed"), wait); err != nil {
+		t.Fatalf("writeDLQWithWait failed: %v", err)
+	}
 	if secondDone != nil {
 		<-secondDone
 	}

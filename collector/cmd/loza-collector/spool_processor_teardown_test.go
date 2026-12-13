@@ -37,7 +37,9 @@ func TestMaybeWriteDLQAfterTeardownDoesNotResurrectProcessor(t *testing.T) {
 		t.Fatal("expected processor to be nil after teardown")
 	}
 
-	state.maybeWriteDLQ([]byte(`{"event":"after-close"}`), errors.New("boom"))
+	if err := state.maybeWriteDLQ([]byte(`{"event":"after-close"}`), errors.New("boom")); !errors.Is(err, errProcessorClosed) {
+		t.Fatalf("maybeWriteDLQ after teardown: got %v, want errProcessorClosed", err)
+	}
 
 	if state.processor != nil {
 		t.Fatal("maybeWriteDLQ resurrected the processor after teardown")
@@ -84,7 +86,7 @@ func TestMaybeWriteDLQConcurrentWithTeardown(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for j := 0; j < writesPerWriter; j++ {
-				state.maybeWriteDLQ([]byte(`{"event":"race"}`), errors.New("boom"))
+				_ = state.maybeWriteDLQ([]byte(`{"event":"race"}`), errors.New("boom"))
 			}
 		}()
 	}

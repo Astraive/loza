@@ -177,23 +177,16 @@ type Processor struct {
 	dedupePrefix    string
 }
 
-// appendAll writes the whole buffer to an O_APPEND file, retrying failures.
+// appendAllLockedWithWait writes the whole buffer to an O_APPEND file while
+// the caller holds the mutex protecting f, retrying failures.
 //
 // Because the file is opened with O_APPEND, every successful Write appends to
 // the end of the file. If a Write reports a partial byte count n together
 // with an error, those n bytes are already persisted. Re-writing the entire
 // buffer from the start (the previous behaviour) duplicates that prefix and
 // corrupts the JSONL record. Each attempt therefore writes only the suffix
-// that has not been persisted yet. mu serializes the entire logical append,
-// including retries, and maxAttempts bounds the retries.
-func appendAll(f appendWriter, mu *sync.Mutex, data []byte) error {
-	mu.Lock()
-	defer mu.Unlock()
-	return appendAllLockedWithWait(f, data, time.Sleep)
-}
-
-// appendAllLockedWithWait retries one logical append while the caller holds the
-// mutex protecting f.
+// that has not been persisted yet. The caller's mutex serializes the entire
+// logical append, including retries, and maxAttempts bounds the retries.
 func appendAllLockedWithWait(f appendWriter, data []byte, wait func(time.Duration)) error {
 	const maxAttempts = 3
 
