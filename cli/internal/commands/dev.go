@@ -76,7 +76,7 @@ func collectorDevCmd(ctx context.Context, cfg config.Config) *exec.Cmd {
 }
 
 func cortexDevCmd(ctx context.Context, cfg config.Config) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/server", "--config", filepath.Join("configs", "loza-cortex.defaults.yaml"))
+	cmd := exec.CommandContext(ctx, "go", "run", "./cmd/server", "--config", filepath.Join("configs", "local", "config.yaml"))
 	cmd.Dir = cfg.CortexRepoPath
 	return cmd
 }
@@ -98,7 +98,7 @@ func stopCollector(collectorCmd *exec.Cmd) {
 func superviseDev(collectorCmd, cortexCmd *exec.Cmd) error {
 	defer stopCollector(collectorCmd)
 	if err := cortexCmd.Run(); err != nil {
-		return fmt.Errorf("run cortex: %w", err)
+		return fmt.Errorf("run cortex: %w (collector was stopped; for local dev verify configs/local/config.yaml or run cortex with --dev, or set CORTEX_API_KEYS when authentication is enabled)", err)
 	}
 	return nil
 }

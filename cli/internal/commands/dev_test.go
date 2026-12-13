@@ -32,9 +32,62 @@ func TestCortexDevCmdUsesRelativePackageAndConfigPaths(t *testing.T) {
 	if cmd.Dir != "./cortex" {
 		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, "./cortex")
 	}
-	wantArgs := []string{"go", "run", "./cmd/server", "--config", filepath.Join("configs", "loza-cortex.defaults.yaml")}
+	wantArgs := []string{"go", "run", "./cmd/server", "--config", filepath.Join("configs", "local", "config.yaml")}
 	if !reflect.DeepEqual(cmd.Args, wantArgs) {
 		t.Fatalf("cmd.Args = %v, want %v", cmd.Args, wantArgs)
+	}
+}
+
+func TestBuildCortexServerArgsDefaultsToLocalConfig(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "no args injects local config",
+			args: nil,
+			want: []string{"--config", filepath.Join("configs", "local", "config.yaml")},
+		},
+		{
+			name: "extra non-config flags preserve args after local config",
+			args: []string{"--log-level", "debug"},
+			want: []string{"--config", filepath.Join("configs", "local", "config.yaml"), "--log-level", "debug"},
+		},
+		{
+			name: "explicit --config is honored",
+			args: []string{"--config", "configs/loza-cortex.defaults.yaml"},
+			want: []string{"--config", "configs/loza-cortex.defaults.yaml"},
+		},
+		{
+			name: "explicit -config is honored",
+			args: []string{"-config", "configs/loza-cortex.defaults.yaml"},
+			want: []string{"-config", "configs/loza-cortex.defaults.yaml"},
+		},
+		{
+			name: "explicit --config= is honored",
+			args: []string{"--config=custom.yaml"},
+			want: []string{"--config=custom.yaml"},
+		},
+		{
+			name: "explicit --dev is honored without injecting config",
+			args: []string{"--dev"},
+			want: []string{"--dev"},
+		},
+		{
+			name: "explicit -dev is honored without injecting config",
+			args: []string{"-dev"},
+			want: []string{"-dev"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildCortexServerArgs(tc.args)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("buildCortexServerArgs(%v) = %v, want %v", tc.args, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -87,6 +140,11 @@ func TestSuperviseDevStopsCollectorWhenCortexFails(t *testing.T) {
 	case err := <-done:
 		if err == nil || !strings.Contains(err.Error(), "run cortex") {
 			t.Fatalf("expected cortex error, got %v", err)
+		}
+		for _, hint := range []string{"configs/local/config.yaml", "--dev", "CORTEX_API_KEYS"} {
+			if !strings.Contains(err.Error(), hint) {
+				t.Fatalf("superviseDev error %q missing remediation hint %q", err.Error(), hint)
+			}
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("superviseDev hung on the cortex error path")

@@ -341,6 +341,39 @@ func LoadDefault() (*Config, error) {
 	return cfg, nil
 }
 
+// LoadDev loads bundled defaults and overrides them for self-contained local
+// development: DuckDB storage at ./cortex.local.db, loopback bind on
+// 127.0.0.1, and authentication disabled. It rejects dev mode when CORTEX_ENV
+// is set to production or prod, applies environment overrides, and validates
+// the resulting configuration.
+func LoadDev() (*Config, error) {
+	if env := os.Getenv("CORTEX_ENV"); isProduction(env) {
+		return nil, fmt.Errorf("dev mode (--dev) is not allowed when CORTEX_ENV=%q", strings.TrimSpace(env))
+	}
+
+	cfg, err := loadBundledDefaults()
+	if err != nil {
+		return nil, err
+	}
+
+	cfg.Server.Host = "127.0.0.1"
+	cfg.Storage.Backend = "duckdb"
+	cfg.Storage.DuckDB.Path = "./cortex.local.db"
+	cfg.Authentication.Enabled = false
+	cfg.Authentication.APIKeys = []APIKey{}
+
+	if err := applyEnvOverrides(cfg); err != nil {
+		return nil, err
+	}
+	if isProduction(cfg.Environment) {
+		return nil, fmt.Errorf("dev mode (--dev) is not allowed when environment is %q", cfg.Environment)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid configuration: %w", err)
+	}
+	return cfg, nil
+}
+
 // applyEnvOverrides applies environment variable overrides to configuration.
 // Numeric, duration, and boolean overrides are parsed strictly: an invalid
 // value is reported as an error instead of being silently discarded so that
@@ -736,7 +769,7 @@ func (c *Config) Validate() error {
 	// Validate authentication config
 	if c.Authentication.Enabled {
 		if len(c.Authentication.APIKeys) == 0 {
-			return fmt.Errorf("at least one api key is required when authentication is enabled")
+			return fmt.Errorf("at least one api key is required when authentication is enabled (set CORTEX_API_KEYS=\"name:key:role\", or for local development run with --dev or -config configs/local/config.yaml)")
 		}
 		for _, key := range c.Authentication.APIKeys {
 			if strings.TrimSpace(key.Name) == "" {

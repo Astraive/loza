@@ -23,11 +23,31 @@ The `loza` binary embeds default configuration (`loza-cli.defaults.yaml`) at bui
 
 By default, the CLI uses its embedded `loza-cli.defaults.yaml` (or a `loza-cli.defaults.yaml` file in the current/parent directory when running inside a checkout) and overlays `.loza-cli.yaml` (or `LOZA_CLI_CONFIG`) when present. Set `LOZA_CLI_DEFAULTS` to point to an explicit defaults file override.
 
-To start the local Collector (and Cortex, if present) from the repository root:
+### Local Development
+
+To start both the local Collector (`:9308`) and Cortex (`127.0.0.1:9312`) from the repository root with local DuckDB storage and no external database or API keys:
 
 ```bash
 loza dev
 ```
+
+`loza dev` launches Collector with `collector/configs/loza.local.yaml` and Cortex with `cortex/configs/local/config.yaml` (authentication disabled, bound to loopback).
+
+To start Cortex standalone in local development mode:
+
+```bash
+# Uses cortex/configs/local/config.yaml by default
+loza cortex run
+
+# Or run the Cortex binary directly with built-in local dev settings
+cd cortex && go run ./cmd/server --dev
+```
+
+Pass `--config <path>` to `loza cortex run` to use an explicit configuration file (for example, `configs/loza-cortex.defaults.yaml` for production-like PostgreSQL + API key authentication).
+
+### Production & Remote Collectors
+
+For production Cortex deployments, use `cortex/configs/loza-cortex.defaults.yaml` (which requires PostgreSQL with TLS and API key authentication) and configure `CORTEX_API_KEYS` (and `CORTEX_HMAC_SECRET` when `CORTEX_ENV=production`).
 
 For remote collectors, set the collector URL and API key via environment variables:
 
