@@ -35,7 +35,7 @@ type LQLRequest struct {
 // request body and is passed to the compiler for mandatory ownership filters.
 type LQLScope struct {
 	Collector   string `json:"collector"`
-	Environment string `json:"environment"`
+	Environment string `json:"environment,omitempty"`
 }
 
 // LQLCompileRequest is the only input accepted by the Collector compiler
@@ -45,6 +45,7 @@ type LQLCompileRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
+	Schema     *LQLSchemaDocument    `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -158,14 +159,21 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
+	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	if err != nil {
+		log.Error().Err(err).Str("request_id", requestID).Msg("failed to synthesize lql schema")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
+		return
+	}
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source:     query,
 		Parameters: req.Parameters,
 		Limit:      req.Limit,
 		Target:     connection.Backend(),
+		Schema:     schemaDoc,
 		Scope: LQLScope{
-			Collector:   scope.Name,
-			Environment: scope.Environment,
+			Collector:   strings.TrimSpace(scope.Name),
+			Environment: strings.TrimSpace(scope.Environment),
 		},
 	})
 	if err != nil {

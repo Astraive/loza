@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/database"
 	publichttp "github.com/astraive/loza/collector/server/http"
+	"github.com/rs/zerolog/log"
 )
 
 type databaseConnectionResponse struct {
@@ -178,11 +180,26 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
+	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	if err != nil {
+		log.Error().Err(err).Str("connection", effectiveName).Msg("failed to synthesize lql schema")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
+		return
+	}
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
-		Target: connection.Backend(), Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
+		Target: connection.Backend(), Schema: schemaDoc,
+		Scope: LQLScope{Collector: strings.TrimSpace(scope.Name), Environment: strings.TrimSpace(scope.Environment)},
 	})
 	if err != nil {
+		var compileErr *LQLCompileError
+		if errors.As(err, &compileErr) && !compileErr.Unavailable && len(compileErr.Diagnostics) > 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error":       "lql_compile_failed",
+				"diagnostics": compileErr.Diagnostics,
+			})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lql_compile_failed"})
 		return
 	}

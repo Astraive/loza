@@ -183,7 +183,7 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     nil,
+		"schema":     req.Schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,

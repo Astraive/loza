@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -28,6 +29,8 @@ func testLQLBinary(t *testing.T) string {
 		return binary
 	}
 	candidates := []string{
+		filepath.Join("..", "..", "..", "..", "lql", "target", "debug", "lql"),
+		filepath.Join("..", "..", "..", "lql", "target", "debug", "lql"),
 		filepath.Join("..", "..", "..", "..", "lql", "target", "debug", "lql.exe"),
 		filepath.Join("..", "..", "..", "lql", "target", "debug", "lql.exe"),
 	}
@@ -162,9 +165,19 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer compiler.Close(context.Background())
+	schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"level": "level"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
 		Source: "from events | where level = \"error\"", Target: "duckdb", Limit: 10,
-		Scope: LQLScope{Collector: "acme", Environment: "prod"},
+		Schema: schemaDoc,
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -398,6 +411,10 @@ func (w lqlRecordingWriter) Write(p []byte) (int, error) {
 }
 
 func (w lqlRecordingWriter) Close() error { return w.response.Close() }
+
+func newDummyCmd() *exec.Cmd {
+	return &exec.Cmd{}
+}
 
 func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlStdioCompiler, *bytes.Buffer) {
 	t.Helper()
