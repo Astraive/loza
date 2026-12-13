@@ -114,10 +114,19 @@ duckdb:
 }
 
 func TestValidateFileConfigRejectsConcurrentLQLStdioRequests(t *testing.T) {
-	cfg := validFileConfig()
-	cfg.LQL.MaxConcurrentRequests = 2
-	if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "must be 1") {
-		t.Fatalf("expected sequential LQL stdio validation error, got %v", err)
+	for _, invalid := range []int{-1, 0, 65} {
+		cfg := validFileConfig()
+		cfg.LQL.MaxConcurrentRequests = invalid
+		if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "between 1 and 64") {
+			t.Fatalf("expected LQL concurrency validation error for %d, got %v", invalid, err)
+		}
+	}
+	for _, valid := range []int{1, 4, 64} {
+		cfg := validFileConfig()
+		cfg.LQL.MaxConcurrentRequests = valid
+		if err := validateFileConfig(cfg); err != nil {
+			t.Fatalf("expected LQL max_concurrent_requests=%d to pass validation, got %v", valid, err)
+		}
 	}
 }
 

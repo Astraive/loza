@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	lozacortex "github.com/astraive/loza/cortex"
 	"github.com/astraive/loza/cortex/internal/collectorsync"
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/graph"
@@ -26,8 +25,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
-
-var version = lozacortex.Version
 
 const (
 	// grpcReadyTimeout bounds how long shutdown waits for startGRPCServer to hand

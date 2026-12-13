@@ -65,7 +65,7 @@ The CLI authenticates with the collector using `Authorization: Bearer <key>`. Se
 # Production
 export LOZA_CLI_CONFIG=./loza-prod.yaml
 export LOZA_API_KEY=lz_sec_live_k_xxx_yyyy
-loza query -q "SELECT * FROM events LIMIT 10" --raw-sql --engine duckdb
+loza query -q "FROM events" --limit 10 --format json
 
 # Local dev (defaults to collector_url: http://127.0.0.1:9308)
 loza status
@@ -97,7 +97,7 @@ Shows the collector's uptime, version, configured sinks, and current event count
 loza query -q "FROM events" --limit 10 --format json
 ```
 
-Queries use LQL by default. Add `--raw-sql` to run SQL explicitly.
+Queries use LQL (LOZA Query Language), which the collector compiles and executes within your authorized collector and environment scope.
 
 ### Tail Events
 

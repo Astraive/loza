@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check documentation for version drift, historical banners, links, and Cortex API contracts.
 
-The check verifies ten invariants:
+The check verifies eleven invariants:
 
 1. Every report or legacy release doc listed in ``HISTORICAL_DOCS`` must carry a
    ``Status: HISTORICAL`` banner so readers cannot mistake stale findings or
@@ -16,19 +16,23 @@ The check verifies ten invariants:
    matching the current release version.
 5. Compatibility docs in ``COMPATIBILITY_DOCS`` must not contain corrupted
    ``v0.0.1``/``v0.0.2`` or unshipped ``1.0.x`` version claims.
-6. ``cortex/README.md`` must match the version declared in
+6. ``skills/loza-lql.md`` (``LQL_SKILL_DOC``) must not use deprecated
+   ``--engine`` flags, must document ``--database-connection``, must reference
+   an LQL crate version >= ``MIN_LQL_CRATE_VERSION``, and must list all
+   supported targets.
+7. ``cortex/README.md`` must match the version declared in
    ``cortex/loza-cortex.yaml``.
-7. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
+8. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
    removed/deprecated contract tokens (``"type": "subscribe"``,
    ``suggested_remediations``, ``CORTEX_WS_PORT``, ``CORTEX_GRPC_PORT``, or
    port ``9314``).
-8. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
+9. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
    JSON keys defined on the corresponding Go contract structs, and every
    WebSocket action dispatched in ``cortex/internal/api/websocket.go`` must be
    documented in ``### GET /ws``.
-9. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
-   declared package version (for example ``sdks/py/pyproject.toml``).
-10. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
+10. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
+    declared package version (for example ``sdks/py/pyproject.toml``).
+11. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
     files or directories with exact case sensitivity.
 
 Historical reports, migration guides and release notes intentionally mention
@@ -83,6 +87,15 @@ COMPATIBILITY_DOCS = (
     "spec/docs/RELEASE_COMPATIBILITY.md",
     "spec/docs/compatibility.md",
 )
+
+LQL_SKILL_DOC = "skills/loza-lql.md"
+MIN_LQL_CRATE_VERSION = "0.5.1"
+DEPRECATED_ENGINE_FLAG_RE = re.compile(r"(?<![\w-])--engine\b")
+LQL_CRATE_VERSION_RE = re.compile(
+    r"(?:LQL\s+crate[^`\n]*|version\s+)`?v?(?P<version>\d+\.\d+\.\d+)`?",
+    re.IGNORECASE,
+)
+REQUIRED_LQL_TARGETS = ("DuckDB", "ClickHouse", "PostgreSQL")
 
 CORTEX_CONTRACT_DOCS = (
     "cortex/README.md",
@@ -358,6 +371,48 @@ def check_compatibility_docs(
                         f"{rel}:{lineno}: forbidden compatibility version claim "
                         f"'{match.group(0)}'"
                     )
+    return errors
+
+
+def check_lql_skill_doc(
+    root: Path,
+    rel: str = LQL_SKILL_DOC,
+    min_lql_version: str = MIN_LQL_CRATE_VERSION,
+) -> list[str]:
+    """Verify skills/loza-lql.md has no deprecated --engine flag or stale LQL version."""
+    errors: list[str] = []
+    path = root / rel
+    if not path.is_file():
+        return [f"{rel}: LQL reference doc is missing"]
+
+    text = path.read_text(encoding="utf-8")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if DEPRECATED_ENGINE_FLAG_RE.search(line):
+            errors.append(
+                f"{rel}:{lineno}: deprecated '--engine' flag found; use '--database-connection'"
+            )
+
+    if "--database-connection" not in text:
+        errors.append(f"{rel}: missing required '--database-connection' CLI flag")
+
+    for target in REQUIRED_LQL_TARGETS:
+        if target not in text:
+            errors.append(f"{rel}: missing supported target '{target}'")
+
+    version_matches = list(LQL_CRATE_VERSION_RE.finditer(text))
+    if not version_matches:
+        errors.append(
+            f"{rel}: missing LQL crate version claim (expected >= {min_lql_version})"
+        )
+    else:
+        minimum = parse_version(min_lql_version)
+        for match in version_matches:
+            found = match.group("version")
+            if parse_version(found) < minimum:
+                errors.append(
+                    f"{rel}: stale LQL crate version {found} (expected >= {min_lql_version})"
+                )
+
     return errors
 
 
@@ -767,6 +822,7 @@ def main(argv: list[str] | None = None) -> int:
     errors += check_release_manifests_and_changelogs(args.root, version)
     errors += check_helm_charts(args.root, version)
     errors += check_compatibility_docs(args.root)
+    errors += check_lql_skill_doc(args.root)
     errors += check_cortex_version(args.root)
     errors += check_forbidden_tokens(args.root)
     errors += check_go_contract_keys(args.root)
@@ -780,8 +836,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: historical banners, release manifests, changelogs, Helm charts, "
-        f"compatibility docs, version claims (v{version}), SDK README versions, "
-        "relative links, and Cortex API contracts verified"
+        f"compatibility docs, version claims (v{version}), LQL skill doc, "
+        "SDK README versions, relative links, and Cortex API contracts verified"
     )
     return 0
 

@@ -77,7 +77,9 @@ func startAuthedTestGRPCServer(
 		_ = conn.Close()
 		cancel()
 		_ = srv.Stop(context.Background())
-		<-errCh
+		if err := <-errCh; err != nil {
+			t.Logf("gRPC server stopped with error: %v", err)
+		}
 		cache.Close()
 	}
 	return conn, cleanup

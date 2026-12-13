@@ -17,7 +17,7 @@ function makeEvent(): Event {
     { name: 'group', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1, attrs: { phase: 'init' } },
   ];
   event.timers = [{ name: 'timer', duration_ms: 1, attrs: { tick: 1 } }];
-  event.error = { type: 'Error', message: 'boom', stack: 'stack', retryable: true };
+  event.error = { type: 'Error', message: 'boom', stack: 'stack', retriable: true };
   return event;
 }
 
