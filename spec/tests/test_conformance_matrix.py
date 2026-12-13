@@ -3,6 +3,7 @@ import importlib.util
 import io
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -45,6 +46,55 @@ class TestConformanceMatrixAlignment(unittest.TestCase):
             data_ends = [match.end() + GROUP_COLUMN_WIDTH
                          for match in re.finditer(r"yes|-", data_cells)]
             self.assertEqual(data_ends, header_ends, f"misaligned row: {row!r}")
+
+
+class TestConformanceParityGate(unittest.TestCase):
+    def test_javascript_groups_have_distinct_test_targets(self):
+        js_checks = runner.SDK_GROUPS["javascript"]
+        commands = [check.command for check in js_checks]
+        self.assertEqual(
+            len(commands),
+            len(set(commands)),
+            "JavaScript conformance groups must not repeat test targets",
+        )
+
+    def test_manifest_category_parity_is_100_percent(self):
+        ok, report, errors = runner.check_sdk_category_parity()
+        self.assertTrue(ok, f"Expected 100% parity, got errors: {errors}")
+        categories = runner.manifest_fixture_categories()
+        self.assertGreaterEqual(len(categories), 19)
+        for sdk in runner.PARITY_SDKS:
+            self.assertEqual(report[sdk]["covered"], len(categories))
+            self.assertEqual(report[sdk]["coverage_pct"], 100.0)
+            self.assertEqual(report[sdk]["missing"], [])
+
+    def test_parity_gate_fails_when_sdk_misses_category(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            incomplete_runner = Path(tmpdir) / "incomplete_runner.py"
+            incomplete_runner.write_text('manifest = "manifest.json"\nvalid = []\n', encoding="utf-8")
+            patched_runners = dict(runner.SDK_GOLDEN_RUNNER_FILES)
+            patched_runners["python"] = incomplete_runner
+
+            ok, report, errors = runner.check_sdk_category_parity(runner_files=patched_runners)
+            self.assertFalse(ok)
+            self.assertLess(report["python"]["coverage_pct"], 100.0)
+            self.assertTrue(any("python:" in err for err in errors))
+
+    def test_parity_gate_fails_when_javascript_repeats_target(self):
+        patched_groups = {
+            sdk: list(checks) for sdk, checks in runner.SDK_GROUPS.items()
+        }
+        dup = patched_groups["javascript"][0]
+        patched_groups["javascript"][1] = runner.Check(
+            "javascript",
+            "canonical_fields",
+            dup.command,
+            dup.cwd,
+            "duplicate target",
+        )
+        ok, _report, errors = runner.check_sdk_category_parity(sdk_groups=patched_groups)
+        self.assertFalse(ok)
+        self.assertTrue(any("duplicates command" in err for err in errors))
 
 
 if __name__ == "__main__":

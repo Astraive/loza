@@ -21,12 +21,12 @@ describe('Redaction boundaries', () => {
     const result = hashKeys('email')({ email: 'a@example.com', nested: { email: 'b@example.com' }, count: 2 });
     const resultEmail = result.email;
     if (typeof resultEmail !== 'string') throw new Error('expected hashed email');
-    assert.match(resultEmail, /^sha256:[a-f0-9]{64}$/);
+    assert.match(resultEmail, /^[a-f0-9]{64}$/);
     const nested = result.nested;
     if (!nested || typeof nested !== 'object' || !('email' in nested) || typeof nested.email !== 'string') {
       throw new Error('expected hashed nested email');
     }
-    assert.match(nested.email, /^sha256:[a-f0-9]{64}$/);
+    assert.match(nested.email, /^[a-f0-9]{64}$/);
     assert.equal(result.count, 2);
   });
 

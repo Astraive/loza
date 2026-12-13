@@ -574,16 +574,41 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 		return &EventClosedError{EventID: ev.EventID, State: state}
 	}
 
-	// Sampling
-	if cfg.Sampler != nil && !cfg.Sampler.ShouldSample(ev) {
-		if err := ev.beginEmit(); err != nil {
-			return err
+	// Sampling: honor valid W3C trace_flags sampled bit when present; otherwise
+	// evaluate the configured local sampler and record the decision into TraceFlags.
+	ev.MuLock()
+	existingTraceFlags := ev.TraceFlags
+	ev.MuUnlock()
+	if sampled, hasW3CFlags := IsSampledTraceFlags(existingTraceFlags); hasW3CFlags {
+		if !sampled {
+			if err := ev.beginEmit(); err != nil {
+				return err
+			}
+			notifyDrop("sampled")
+			if ev.markEmitted() {
+				releaseEventSlot()
+			}
+			return nil
 		}
-		notifyDrop("sampled_out")
-		if ev.markEmitted() {
-			releaseEventSlot()
+	} else {
+		sampled := cfg.Sampler == nil || cfg.Sampler.ShouldSample(ev)
+		ev.MuLock()
+		if sampled {
+			ev.TraceFlags = "01"
+		} else {
+			ev.TraceFlags = "00"
 		}
-		return nil
+		ev.MuUnlock()
+		if !sampled {
+			if err := ev.beginEmit(); err != nil {
+				return err
+			}
+			notifyDrop("sampled_out")
+			if ev.markEmitted() {
+				releaseEventSlot()
+			}
+			return nil
+		}
 	}
 	if cfg.Strict {
 		if err := validateStrictEvent(ev, cfg); err != nil {
@@ -609,15 +634,27 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 	ev.ensureTraceContext()
 
 	deliverEv := ev
-	if cfg.Redactor != nil || cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII) {
-		deliverEv = ev.Clone()
-		if deliverEv != nil {
-			deliverEv.logger = nil
-			if cfg.Redactor != nil {
-				deliverEv.Attrs = applyRedactor(deliverEv.Attrs, cfg.Redactor)
-			}
-			if cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII) {
-				deliverEv.Attrs = applySecurity(deliverEv.Attrs, cfg.Security)
+	needRedact := cfg.Redactor != nil
+	needSecurity := cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII)
+	if needRedact || needSecurity {
+		ev.MuLock()
+		srcAttrs := ev.Attrs
+		ev.MuUnlock()
+
+		sanitizedAttrs := srcAttrs
+		mutated := false
+		if needRedact {
+			sanitizedAttrs, mutated = applyRedactorCOW(sanitizedAttrs, cfg.Redactor)
+		}
+		if needSecurity {
+			var secMutated bool
+			sanitizedAttrs, secMutated = applySecurityCOW(sanitizedAttrs, cfg.Security, mutated)
+			mutated = mutated || secMutated
+		}
+		if mutated {
+			deliverEv = ev.cloneWithAttrs(sanitizedAttrs)
+			if deliverEv != nil {
+				deliverEv.logger = nil
 			}
 		}
 	}
