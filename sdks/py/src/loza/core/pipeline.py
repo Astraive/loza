@@ -190,6 +190,15 @@ class MemoryOfflineBuffer:
             return len(self._events)
 
 
+class _PendingDiskBatch:
+    __slots__ = ("lines", "done", "error")
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        self.done: bool = False
+        self.error: BaseException | None = None
+
+
 class DiskOfflineBuffer:
     """Small disk spool for SDK-to-collector retry without becoming a collector."""
 
@@ -198,15 +207,52 @@ class DiskOfflineBuffer:
         self.max_bytes = max_bytes
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = Lock()
+        self._batch_cond = Condition()
+        self._pending_batch: _PendingDiskBatch | None = None
+        self._committing = False
         self.dropped = 0
 
     def append(self, encoded: str) -> None:
         line = encoded.rstrip("\n") + "\n"
+        with self._batch_cond:
+            if self._pending_batch is None:
+                self._pending_batch = _PendingDiskBatch()
+            batch = self._pending_batch
+            batch.lines.append(line)
+
+            while True:
+                if batch.done:
+                    if batch.error is not None:
+                        raise batch.error
+                    return
+                if not self._committing and self._pending_batch is batch:
+                    self._committing = True
+                    self._pending_batch = None
+                    break
+                self._batch_cond.wait()
+
+        error: BaseException | None = None
+        try:
+            self._commit_lines(batch.lines)
+        except BaseException as exc:
+            error = exc
+        finally:
+            with self._batch_cond:
+                batch.error = error
+                batch.done = True
+                self._committing = False
+                self._batch_cond.notify_all()
+        if error is not None:
+            raise error
+
+    def _commit_lines(self, lines: list[str]) -> None:
+        payload = "".join(lines)
+        payload_bytes = len(payload.encode("utf-8"))
         with self._lock:
-            if self.path.exists() and self.path.stat().st_size + len(line.encode("utf-8")) > self.max_bytes:
+            if self.path.exists() and self.path.stat().st_size + payload_bytes > self.max_bytes:
                 self._truncate_half()
             with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+                handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
 
@@ -280,6 +326,9 @@ class Pipeline:
         self._closed = False
         self._accepting = True
         self._lock = Lock()
+        self._spool_cond = Condition(self._lock)
+        self._inflight_spools = 0
+        self._flush_lock = Lock()
         self._offline_lock = Lock()
         self._work_condition = Condition()
         self._flush_requested = False
@@ -301,6 +350,7 @@ class Pipeline:
         A full queue with an offline buffer means the event was *buffered* for a
         later replay, not emitted and not dropped. Those outcomes remain distinct.
         """
+        offline_buffer: MemoryOfflineBuffer | DiskOfflineBuffer | None = None
         with self._lock:
             if not self._accepting:
                 raise RuntimeError("pipeline is shutting down")
@@ -308,21 +358,32 @@ class Pipeline:
                 self.queue.put_nowait(encoded)
             except Full:
                 if self.offline_buffer is not None:
-                    self.offline_buffer.append(encoded)
-                    self.stats.increase("buffered")
+                    offline_buffer = self.offline_buffer
+                    self._inflight_spools += 1
+                else:
+                    self.stats.increase("dropped")
                     if self._metrics is not None:
-                        self._metrics.on_backpressure()
-                    return EnqueueOutcome.BUFFERED
-                self.stats.increase("dropped")
+                        self._metrics.on_event_dropped("queue_full")
+                    return EnqueueOutcome.DROPPED
+            else:
+                self.stats.increase("enqueued")
                 if self._metrics is not None:
-                    self._metrics.on_event_dropped("queue_full")
-                return EnqueueOutcome.DROPPED
-            self.stats.increase("enqueued")
+                    self._metrics.set_buffer_size(self.queue.qsize())
+                with self._work_condition:
+                    self._work_condition.notify_all()
+                return EnqueueOutcome.QUEUED
+
+        try:
+            offline_buffer.append(encoded)
+            self.stats.increase("buffered")
             if self._metrics is not None:
-                self._metrics.set_buffer_size(self.queue.qsize())
-            with self._work_condition:
-                self._work_condition.notify_all()
-            return EnqueueOutcome.QUEUED
+                self._metrics.on_backpressure()
+        finally:
+            with self._spool_cond:
+                self._inflight_spools -= 1
+                if self._inflight_spools == 0:
+                    self._spool_cond.notify_all()
+        return EnqueueOutcome.BUFFERED
 
     def _has_offline_events(self) -> bool:
         return self.offline_buffer is not None and bool(self.offline_buffer.peek(limit=1))
@@ -393,28 +454,35 @@ class Pipeline:
 
     def flush_until(self, deadline: float | None) -> None:
         if deadline is None:
-            self._lock.acquire()
+            self._flush_lock.acquire()
         else:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+            if remaining <= 0 or not self._flush_lock.acquire(timeout=remaining):
                 raise TimeoutError("pipeline flush exceeded its timeout")
         try:
-            if self._closed:
-                return
-            with self._work_condition:
-                if deadline is not None:
-                    if not self.queue.empty() or self._inflight or self._has_offline_events():
-                        self._validate_timed_writes()
-                    flush_methods = self._timed_lifecycle_methods("flush")
-                    self._worker_deadline = deadline
-                    self._worker_timeout = None
-                else:
-                    flush_methods = []
-                    self._worker_deadline = None
-                    self._worker_timeout = None
-                self._flush_requested = True
-                self._work_condition.notify_all()
-                try:
+            with self._lock:
+                if self._closed:
+                    return
+                with self._work_condition:
+                    if deadline is not None:
+                        if (
+                            not self.queue.empty()
+                            or self._inflight
+                            or self._inflight_spools
+                            or self._has_offline_events()
+                        ):
+                            self._validate_timed_writes()
+                        flush_methods = self._timed_lifecycle_methods("flush")
+                        self._worker_deadline = deadline
+                        self._worker_timeout = None
+                    else:
+                        flush_methods = []
+                        self._worker_deadline = None
+                        self._worker_timeout = None
+                    self._flush_requested = True
+                    self._work_condition.notify_all()
+            try:
+                with self._work_condition:
                     while self._inflight and self._worker_timeout is None:
                         remaining = _remaining(deadline, "pipeline flush")
                         self._work_condition.wait(remaining)
@@ -422,18 +490,19 @@ class Pipeline:
                         error = self._worker_timeout
                         self._worker_timeout = None
                         raise TimeoutError("pipeline worker write exceeded its timeout") from error
-                    self.drain_once(deadline=deadline)
-                    self.replay_offline(deadline=deadline)
-                    if deadline is None:
-                        self._flush_sinks(None)
-                    else:
-                        self._invoke_timed_methods(flush_methods, deadline, "sink flush")
-                finally:
+                self.drain_once(deadline=deadline)
+                self.replay_offline(deadline=deadline)
+                if deadline is None:
+                    self._flush_sinks(None)
+                else:
+                    self._invoke_timed_methods(flush_methods, deadline, "sink flush")
+            finally:
+                with self._work_condition:
                     self._flush_requested = False
                     self._worker_deadline = None
                     self._work_condition.notify_all()
         finally:
-            self._lock.release()
+            self._flush_lock.release()
 
     def drain_once(self, deadline: float | None = None) -> int:
         batcher = ByteBatcher(self.max_batch_bytes, max_events=self.batch_size)
@@ -506,27 +575,44 @@ class Pipeline:
 
     def _close_until(self, deadline: float, *, timed: bool) -> None:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+        if remaining <= 0 or not self._flush_lock.acquire(timeout=remaining):
             raise TimeoutError("pipeline shutdown exceeded its timeout")
         try:
-            if self._closed:
-                return
-            with self._work_condition:
-                if timed:
-                    if not self.queue.empty() or self._inflight or self._has_offline_events():
-                        self._validate_timed_writes()
-                    flush_methods = self._timed_lifecycle_methods("flush")
-                    close_methods = self._timed_lifecycle_methods("close")
-                    self._worker_deadline = deadline
-                    self._worker_timeout = None
-                else:
-                    flush_methods = []
-                    close_methods = []
-                    self._worker_deadline = None
-                    self._worker_timeout = None
-                self._accepting = False
-                self.stop.set()
-                self._work_condition.notify_all()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._spool_cond.acquire(timeout=remaining):
+                raise TimeoutError("pipeline shutdown exceeded its timeout")
+            try:
+                if self._closed:
+                    return
+                with self._work_condition:
+                    if timed:
+                        if (
+                            not self.queue.empty()
+                            or self._inflight
+                            or self._inflight_spools
+                            or self._has_offline_events()
+                        ):
+                            self._validate_timed_writes()
+                        flush_methods = self._timed_lifecycle_methods("flush")
+                        close_methods = self._timed_lifecycle_methods("close")
+                        self._worker_deadline = deadline
+                        self._worker_timeout = None
+                    else:
+                        flush_methods = []
+                        close_methods = []
+                        self._worker_deadline = None
+                        self._worker_timeout = None
+                    self._accepting = False
+                    self.stop.set()
+                    self._work_condition.notify_all()
+
+                while self._inflight_spools > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("pipeline shutdown exceeded its timeout waiting for offline spools")
+                    self._spool_cond.wait(timeout=remaining)
+            finally:
+                self._spool_cond.release()
 
             for worker in self._workers:
                 worker.join(max(0.0, deadline - time.monotonic()))
@@ -552,9 +638,10 @@ class Pipeline:
             else:
                 self._flush_sinks(None)
                 self._close_sinks(None)
-            self._closed = True
+            with self._lock:
+                self._closed = True
         finally:
-            self._lock.release()
+            self._flush_lock.release()
 
     def _run_worker(self) -> None:
         batcher = ByteBatcher(self.max_batch_bytes, max_events=self.batch_size)

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/collector/internal/validation"
 )
 
 // TestWorkerEventCount verifies that the requested event count is distributed
@@ -151,7 +153,7 @@ func TestRunLoadTestDeliversAllEvents(t *testing.T) {
 func TestSendBatchMalformedURL(t *testing.T) {
 	stats := &Stats{}
 	cfg := Config{URL: "://malformed", BatchSize: 2}
-	batch := [][]byte{[]byte(`{"event":"a"}`), []byte(`{"event":"b"}`)}
+	batch := []json.RawMessage{json.RawMessage(`{"event":"a"}`), json.RawMessage(`{"event":"b"}`)}
 
 	sendBatch(context.Background(), &http.Client{}, cfg, batch, stats)
 
@@ -189,7 +191,7 @@ func TestSendBatchValidURL(t *testing.T) {
 
 	stats := &Stats{}
 	cfg := Config{URL: srv.URL, APIKey: "test-key"}
-	sendBatch(context.Background(), srv.Client(), cfg, [][]byte{[]byte(`{"event":"a"}`)}, stats)
+	sendBatch(context.Background(), srv.Client(), cfg, []json.RawMessage{json.RawMessage(`{"event":"a"}`)}, stats)
 
 	if got := <-contentTypes; got != "application/json" {
 		t.Fatalf("Content-Type = %q, want application/json", got)
@@ -272,5 +274,152 @@ func TestParseErrorMentionsBadValue(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "events") {
 		t.Fatalf("error %q does not identify the offending flag", err)
+	}
+}
+
+func TestSendBatchMarshalsJSONObjects(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Events []json.RawMessage `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(body.Events) != 2 {
+			t.Errorf("expected 2 events, got %d", len(body.Events))
+		}
+		for i, raw := range body.Events {
+			if !validation.IsJSONObject(raw) {
+				t.Errorf("event[%d] is not a JSON object: %s", i, string(raw))
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":2,"invalid":0,"rejected":0}`))
+	}))
+	defer srv.Close()
+
+	stats := &Stats{}
+	cfg := Config{URL: srv.URL}
+	batch := []json.RawMessage{
+		json.RawMessage(`{"event_id":"1","event":"a"}`),
+		json.RawMessage(`{"event_id":"2","event":"b"}`),
+	}
+	sendBatch(context.Background(), srv.Client(), cfg, batch, stats)
+
+	if got := atomic.LoadInt64(&stats.accepted); got != 2 {
+		t.Fatalf("accepted = %d, want 2", got)
+	}
+	if got := atomic.LoadInt64(&stats.errors); got != 0 {
+		t.Fatalf("errors = %d, want 0", got)
+	}
+	if got := len(stats.snapshotLatencies()); got != 1 {
+		t.Fatalf("recorded latencies = %d, want 1", got)
+	}
+}
+
+func TestSendBatchCountsNon2xxAsErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":"overloaded"}`))
+	}))
+	defer srv.Close()
+
+	stats := &Stats{}
+	cfg := Config{URL: srv.URL}
+	batch := []json.RawMessage{json.RawMessage(`{"event":"a"}`), json.RawMessage(`{"event":"b"}`)}
+	sendBatch(context.Background(), srv.Client(), cfg, batch, stats)
+
+	if got := atomic.LoadInt64(&stats.errors); got != 2 {
+		t.Fatalf("errors = %d, want 2", got)
+	}
+	if got := atomic.LoadInt64(&stats.accepted); got != 0 {
+		t.Fatalf("accepted = %d, want 0", got)
+	}
+	if got := len(stats.snapshotLatencies()); got != 1 {
+		t.Fatalf("recorded latencies = %d, want 1", got)
+	}
+}
+
+func TestSendBatchCountsDecodeErrorAsErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`not-valid-json`))
+	}))
+	defer srv.Close()
+
+	stats := &Stats{}
+	cfg := Config{URL: srv.URL}
+	batch := []json.RawMessage{json.RawMessage(`{"event":"a"}`)}
+	sendBatch(context.Background(), srv.Client(), cfg, batch, stats)
+
+	if got := atomic.LoadInt64(&stats.errors); got != 1 {
+		t.Fatalf("errors = %d, want 1", got)
+	}
+}
+
+func TestComputeLatencyPercentiles(t *testing.T) {
+	if _, _, _, ok := computeLatencyPercentiles(nil); ok {
+		t.Fatal("expected ok=false for empty slice")
+	}
+
+	samples := make([]time.Duration, 100)
+	for i := range samples {
+		samples[i] = time.Duration(100-i) * time.Millisecond
+	}
+	p50, p95, p99, ok := computeLatencyPercentiles(samples)
+	if !ok {
+		t.Fatal("expected ok=true")
+	}
+	if p50 != 50*time.Millisecond {
+		t.Errorf("p50 = %v, want 50ms", p50)
+	}
+	if p95 != 95*time.Millisecond {
+		t.Errorf("p95 = %v, want 95ms", p95)
+	}
+	if p99 != 99*time.Millisecond {
+		t.Errorf("p99 = %v, want 99ms", p99)
+	}
+}
+
+func TestRunDurationAndRateFlags(t *testing.T) {
+	var received atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Events []json.RawMessage `json:"events"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		for _, raw := range body.Events {
+			if !validation.IsJSONObject(raw) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		}
+		received.Add(int64(len(body.Events)))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = fmt.Fprintf(w, `{"accepted":%d,"invalid":0,"rejected":0}`, len(body.Events))
+	}))
+	defer srv.Close()
+
+	if err := run([]string{"-url", srv.URL, "-rate", "500", "-duration", "150ms", "-workers", "2", "-batch", "10", "-body-size", "16"}); err != nil {
+		t.Fatalf("run with -rate and -duration failed: %v", err)
+	}
+	if got := received.Load(); got == 0 {
+		t.Fatal("expected at least one event delivered during -duration run")
+	}
+}
+
+func TestValidateConfigRejectsNegativeRateAndDuration(t *testing.T) {
+	if err := validateConfig(Config{Workers: 1, Rate: -1}); err == nil {
+		t.Fatal("expected error for negative rate")
+	}
+	if err := validateConfig(Config{Workers: 1, Duration: -time.Second}); err == nil {
+		t.Fatal("expected error for negative duration")
 	}
 }
