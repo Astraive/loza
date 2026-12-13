@@ -136,6 +136,22 @@ export type { YamlRecord } from './config/config-file.ts';
 // --- Context ---
 export { getEvent, hasEvent, eventId, requestIdFromContext, traceIdFromContext, runWithEvent, withoutEvent, getEvent as FromContext, hasEvent as HasEvent, requestIdFromContext as RequestIDFromContext, traceIdFromContext as TraceIDFromContext } from './core/context.ts';
 
+// --- W3C Trace Context ---
+export {
+  parseTraceparent,
+  formatTraceparent,
+  isValidVersion,
+  isValidTraceId,
+  isValidSpanId,
+  isValidTraceFlags,
+  isSampledTraceFlags,
+  generateTraceId,
+  generateSpanId,
+  extractHeaders,
+  injectHeaders,
+} from './core/trace-context.ts';
+export type { W3CTraceContext, ExtractedTraceHeaders, InjectableTraceContext } from './core/trace-context.ts';
+
 // --- Sink ---
 export type { Sink } from './sinks/sink.ts';
 
