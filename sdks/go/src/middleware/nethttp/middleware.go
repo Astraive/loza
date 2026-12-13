@@ -101,8 +101,18 @@ func MiddlewareWithConfig(cfg Config) func(http.Handler) http.Handler {
 				route = cfg.RouteExtractor(r)
 			}
 
-			requestID := r.Header.Get("X-Request-ID")
-			traceID := r.Header.Get("X-Trace-ID")
+			extracted := loza.ExtractHTTPTraceContext(r.Context(), r.Header)
+			requestID := extracted.RequestID
+			traceID := extracted.TraceID
+			parentID := ""
+			spanID := ""
+			if extracted.SpanID != "" {
+				parentID = extracted.SpanID
+				spanID = loza.GenerateSpanID()
+				for spanID == parentID {
+					spanID = loza.GenerateSpanID()
+				}
+			}
 			requestBytes := r.ContentLength
 			if requestBytes < 0 {
 				requestBytes = 0
@@ -117,15 +127,20 @@ func MiddlewareWithConfig(cfg Config) func(http.Handler) http.Handler {
 			customAttrs = append(customAttrs, selectedHeaderAttrs(r, cfg.HeaderAttrs)...)
 
 			ctx = loza.StartHTTPEvent(r.Context(), loza.Params{
-				Event:     eventName,
-				Kind:      "http",
-				Method:    r.Method,
-				Path:      r.URL.Path,
-				Route:     route,
-				Host:      r.Host,
-				RequestID: requestID,
-				TraceID:   traceID,
-				Custom:    customAttrs,
+				Event:        eventName,
+				Kind:         "http",
+				Method:       r.Method,
+				Path:         r.URL.Path,
+				Route:        route,
+				Host:         r.Host,
+				RequestID:    requestID,
+				TraceID:      traceID,
+				SpanID:       spanID,
+				ParentID:     parentID,
+				TraceFlags:   extracted.TraceFlags,
+				TraceState:   extracted.TraceState,
+				TraceVersion: extracted.TraceVersion,
+				Custom:       customAttrs,
 			})
 			eventStarted = true
 
