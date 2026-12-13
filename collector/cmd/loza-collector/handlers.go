@@ -682,6 +682,8 @@ func authorizedBatchScope(ctx context.Context) (publichttp.AuthorizedCollector, 
 func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]byte) (ingest.Response, error) {
 	var resp ingest.Response
 	cfg := s.config()
+	httpScope, httpScoped := publichttp.AuthorizedCollectorFromContext(ctx)
+	httpScoped = httpScoped && strings.TrimSpace(httpScope.Name) != ""
 	scope, scoped := authorizedBatchScope(ctx)
 
 	if ac := auth.GetAuthContext(ctx); ac != nil {
@@ -776,7 +778,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		if prepared, gerr := s.prepareEvent(ctx, raw); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-			if gerr.Code == "ownership_conflict" {
+			if gerr.Code == "ownership_conflict" && httpScoped {
 				resp.Finalize()
 				return resp, gerr
 			}
