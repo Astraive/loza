@@ -1212,13 +1212,13 @@ func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompile
 	worker.timeout = time.Second
 	worker.protocol = 1
 	worker.language = "0.1"
-	compiler := &lqlStdioCompiler{
+	pool := make(chan *lqlStdioWorker, 1)
+	pool <- worker
+	return &lqlStdioCompiler{
 		workers: []*lqlStdioWorker{worker},
-		pool:    make(chan *lqlStdioWorker, 1),
+		pool:    pool,
 		closeCh: make(chan struct{}),
 	}
-	compiler.pool <- worker
-	return compiler
 }
 
 func TestLQLStdioCompilerCompileDiagnosticRPCError(t *testing.T) {
