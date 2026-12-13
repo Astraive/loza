@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -183,7 +185,7 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     nil,
+		"schema":     req.Schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
@@ -213,7 +215,9 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 			OutputSchema []LQLColumn `json:"output_schema"`
 		} `json:"plan"`
 	}
-	if err := json.Unmarshal(response.Result, &body); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(response.Result))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
 		_ = c.killLocked()
 		c.restartFailures = 0
 		c.restartNotBefore = time.Time{}
@@ -226,10 +230,44 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		}
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
-	for _, parameter := range body.Plan.Parameters {
-		args = append(args, parameter.Value)
+	isClickHouse := strings.EqualFold(strings.TrimSpace(req.Target), "clickhouse")
+	for index, parameter := range body.Plan.Parameters {
+		value := coerceLQLParameterValue(parameter.LogicalType, parameter.Value)
+		if isClickHouse {
+			args = append(args, sql.Named(fmt.Sprintf("p%d", index), value))
+		} else {
+			args = append(args, value)
+		}
 	}
 	return ParameterizedPlan{SQL: body.Plan.SQL, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+}
+
+func coerceLQLParameterValue(logicalType string, value any) any {
+	num, ok := value.(json.Number)
+	if !ok {
+		return value
+	}
+	switch strings.ToLower(strings.TrimSpace(logicalType)) {
+	case "int", "integer", "duration":
+		if iv, err := num.Int64(); err == nil {
+			return iv
+		}
+		if fv, err := num.Float64(); err == nil {
+			return fv
+		}
+	case "float", "decimal":
+		if fv, err := num.Float64(); err == nil {
+			return fv
+		}
+	default:
+		if iv, err := num.Int64(); err == nil {
+			return iv
+		}
+		if fv, err := num.Float64(); err == nil {
+			return fv
+		}
+	}
+	return num.String()
 }
 
 func (c *lqlStdioCompiler) Close(context.Context) error {

@@ -3,11 +3,15 @@ package database
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -234,11 +238,76 @@ func (c *ClickHouse) Query(ctx context.Context, query string, args ...any) (Resu
 	return c.QueryWithLimit(ctx, 0, query, args...)
 }
 func (c *ClickHouse) QueryWithLimit(ctx context.Context, limit int, query string, args ...any) (Result, error) {
+	if len(args) > 0 {
+		params := make(clickhouse.Parameters, len(args))
+		for i, arg := range args {
+			name := fmt.Sprintf("p%d", i)
+			value := arg
+			if named, ok := arg.(sql.NamedArg); ok {
+				if strings.TrimSpace(named.Name) != "" {
+					name = named.Name
+				}
+				value = named.Value
+			}
+			params[name] = formatClickHouseParameter(value)
+		}
+		ctx = clickhouse.Context(ctx, clickhouse.WithParameters(params))
+		args = nil
+	}
 	rows, err := c.Conn.Query(ctx, query, args...)
 	if err != nil {
 		return Result{}, err
 	}
 	return QueryClickHouseRows(rows, limit)
+}
+
+func formatClickHouseParameter(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return `\N`
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	case bool:
+		return strconv.FormatBool(v)
+	case int:
+		return strconv.Itoa(v)
+	case int8:
+		return strconv.FormatInt(int64(v), 10)
+	case int16:
+		return strconv.FormatInt(int64(v), 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case uint:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return fmt.Sprint(v)
+		}
+		return strconv.FormatFloat(float64(v), 'f', -1, 32)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Sprint(v)
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case json.Number:
+		return v.String()
+	case time.Time:
+		return v.UTC().Format(time.RFC3339Nano)
+	default:
+		return fmt.Sprint(v)
+	}
 }
 func (c *ClickHouse) Ping(ctx context.Context) error { return c.Conn.Ping(ctx) }
 func (c *ClickHouse) Close(context.Context) error    { return c.Conn.Close() }
@@ -299,9 +368,37 @@ func containsPlaceholder(sql string) bool {
 			if i+1 < len(sql) && isPlaceholderName(sql[i+1]) {
 				return true
 			}
+		case '{':
+			if hasClickHousePlaceholderAt(sql, i) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func hasClickHousePlaceholderAt(sql string, start int) bool {
+	if start >= len(sql) || sql[start] != '{' {
+		return false
+	}
+	i := start + 1
+	if i >= len(sql) || !isPlaceholderName(sql[i]) {
+		return false
+	}
+	for i < len(sql) && (isPlaceholderName(sql[i]) || (sql[i] >= '0' && sql[i] <= '9')) {
+		i++
+	}
+	if i >= len(sql) || sql[i] != ':' {
+		return false
+	}
+	i++
+	if i >= len(sql) || !isPlaceholderName(sql[i]) {
+		return false
+	}
+	for i < len(sql) && sql[i] != '}' {
+		i++
+	}
+	return i < len(sql) && sql[i] == '}'
 }
 
 func isPlaceholderName(b byte) bool {

@@ -162,9 +162,15 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer compiler.Close(context.Background())
+	schema := buildLQLSchemaDocument("events", "raw", map[string]string{
+		"level":       "level",
+		"collector":   "collector",
+		"environment": "environment",
+	}, nil, false)
 	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
 		Source: "from events | where level = \"error\"", Target: "duckdb", Limit: 10,
-		Scope: LQLScope{Collector: "acme", Environment: "prod"},
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+		Schema: schema,
 	})
 	if err != nil {
 		t.Fatal(err)

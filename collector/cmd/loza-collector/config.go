@@ -1682,7 +1682,11 @@ func databaseConnectionsFromFile(connections []collectorconfig.DatabaseConnectio
 		}
 		table := strings.TrimSpace(conn.Table)
 		if table == "" {
-			table = "events"
+			if backend == "postgres" || backend == "clickhouse" {
+				table = "loza_events"
+			} else {
+				table = "events"
+			}
 		}
 		rawColumn := strings.TrimSpace(conn.RawColumn)
 		if rawColumn == "" {
