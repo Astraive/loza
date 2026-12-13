@@ -1,4 +1,5 @@
 import type { EventView } from './event-view.ts';
+import { normalizeErrorInfo, truncateErrorStack } from './errors.ts';
 import { levelName } from './level.ts';
 import { setSafePath } from './prototype-safe.ts';
 
@@ -74,13 +75,33 @@ export class DefaultSchema implements Schema {
       setNestedValue(leftover, k, v);
     }
 
-    // Merge HTTP fields from event params into http group (matching Go behavior)
+    // Merge HTTP fields from event params into http group and emit top-level HTTP fields
     if (view.method || view.path || view.route || view.statusCode || groups.http) {
       const httpOut: Record<string, any> = { ...(groups.http || {}) };
-      if (view.method) httpOut.method = view.method;
-      if (view.path) httpOut.path = view.path;
-      if (view.route) httpOut.route = view.route;
-      if (view.statusCode) httpOut.status_code = view.statusCode;
+      if (view.method) {
+        httpOut.method = view.method;
+        out.method = view.method;
+      } else if (httpOut.method) {
+        out.method = httpOut.method;
+      }
+      if (view.path) {
+        httpOut.path = view.path;
+        out.path = view.path;
+      } else if (httpOut.path) {
+        out.path = httpOut.path;
+      }
+      if (view.route) {
+        httpOut.route = view.route;
+        out.route = view.route;
+      } else if (httpOut.route) {
+        out.route = httpOut.route;
+      }
+      if (view.statusCode) {
+        httpOut.status_code = view.statusCode;
+        out.status_code = view.statusCode;
+      } else if (httpOut.status_code) {
+        out.status_code = httpOut.status_code;
+      }
       if (Object.keys(httpOut).length > 0) {
         out.http = httpOut;
       }
@@ -112,7 +133,7 @@ export class DefaultSchema implements Schema {
       out.timers = view.timers.map(t => ({ ...t }));
     }
     if (view.error) {
-      out.error = { ...view.error };
+      out.error = normalizeErrorInfo(view.error);
     }
 
     return out;
@@ -134,11 +155,12 @@ export class OTelLogSchema implements Schema {
     if (view.requestId) out.request_id = view.requestId;
     if (view.service) out['service.name'] = view.service;
     if (view.error) {
+      const normalized = normalizeErrorInfo(view.error);
       out.error = {
-        type: view.error.type,
-        message: view.error.message,
-        code: (view.error as any).code,
-        retryable: view.error.retryable,
+        type: normalized.type,
+        message: normalized.message,
+        code: normalized.code,
+        retriable: normalized.retriable,
       };
     }
     return out;
@@ -174,8 +196,8 @@ export class ECSchema implements Schema {
       out.error = {
         type: view.error.type,
         message: view.error.message,
-        code: (view.error as any).code,
-        stack: view.error.stack,
+        code: view.error.code,
+        stack: truncateErrorStack(view.error.stack),
       };
     }
     return out;

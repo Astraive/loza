@@ -14,9 +14,10 @@ import (
 type TimeFormat int
 
 const (
-	TimeFormatRFC3339     TimeFormat = iota // "2006-01-02T15:04:05Z07:00"
-	TimeFormatRFC3339Nano                   // nanosecond precision
-	TimeFormatUnixMS                        // milliseconds since epoch as integer
+	TimeFormatRFC3339      TimeFormat = iota // "2006-01-02T15:04:05Z07:00"
+	TimeFormatRFC3339Nano                    // nanosecond precision
+	TimeFormatUnixMS                         // milliseconds since epoch as integer
+	TimeFormatRFC3339Milli                   // "2006-01-02T15:04:05.000Z"
 )
 
 // Encoder converts an Event to its wire representation.
@@ -54,6 +55,8 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 		w.AppendInt64Field("timestamp", ts.UnixMilli())
 	case TimeFormatRFC3339Nano:
 		w.AppendTimeField("timestamp", ts.UTC(), time.RFC3339Nano)
+	case TimeFormatRFC3339Milli:
+		w.AppendTimeField("timestamp", ts.UTC(), "2006-01-02T15:04:05.000Z")
 	default:
 		w.AppendTimeField("timestamp", ts.UTC(), time.RFC3339)
 	}
@@ -191,7 +194,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			w.AppendStringField("cause", ev.Error.Cause)
 		}
 		if ev.Error.Stack != "" {
-			w.AppendStringField("stack", ev.Error.Stack)
+			w.AppendStringField("stack", truncateErrorStack(ev.Error.Stack))
 		}
 		w.EndObject()
 	}
@@ -340,12 +343,12 @@ func (e *JSONEventEncoder) appendMapEntries(w *jsonenc.Writer, value map[string]
 
 // JSONEncoder returns the default compact JSON encoder.
 func JSONEncoder() *JSONEventEncoder {
-	return &JSONEventEncoder{ExpandDotKeys: true, TimeFormat: TimeFormatRFC3339}
+	return &JSONEventEncoder{ExpandDotKeys: true, TimeFormat: TimeFormatRFC3339Milli}
 }
 
 // PrettyJSONEncoder returns a pretty-print JSON encoder.
 func PrettyJSONEncoder() *JSONEventEncoder {
-	return &JSONEventEncoder{Pretty: true, ExpandDotKeys: true, TimeFormat: TimeFormatRFC3339}
+	return &JSONEventEncoder{Pretty: true, ExpandDotKeys: true, TimeFormat: TimeFormatRFC3339Milli}
 }
 
 func prettyAppend(dst, src []byte) []byte {

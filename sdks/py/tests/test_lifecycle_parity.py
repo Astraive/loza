@@ -133,7 +133,8 @@ def test_idempotent_reemit_and_failed_reemit_error() -> None:
     fail_logger = loza.New(loza.Test("parity-py").with_sink(_FailingSink()))
     fail_ctx = fail_logger.start_event(loza.Params(event="reemit.fail"))
     fail_logger.finish(fail_ctx, "success")
-    fail_logger.emit(fail_ctx)
+    with pytest.raises(loza.DeliveryError):
+        fail_logger.emit(fail_ctx)
     with pytest.raises(EventClosedError):
         fail_logger.emit(fail_ctx)
 

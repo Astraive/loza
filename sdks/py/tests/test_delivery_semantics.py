@@ -268,8 +268,11 @@ def test_failing_sink_does_not_abort_other_sinks_in_client() -> None:
     ctx = logger.start_event(loza.Params(event="partial.failure"))
     logger.finish(ctx, "success")
 
-    # Must not raise; a failed sink is reflected without aborting the emit.
-    assert logger.emit(ctx) == ""
+    # A failing sink still allows healthy sinks to receive the payload, then raises DeliveryError.
+    import pytest
+
+    with pytest.raises(loza.DeliveryError, match="sink down"):
+        logger.emit(ctx)
     assert not ctx.emitted
     assert ctx.event_state == "delivery_failed"
 

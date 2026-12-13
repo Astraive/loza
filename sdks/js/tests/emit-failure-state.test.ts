@@ -78,7 +78,7 @@ describe('emit failure state', () => {
     assert.equal(sink.getLength(), 0);
   });
 
-  it('still marks delivery failures as delivery_failed', async () => {
+  it('still marks delivery failures as delivery_failed and rejects with DeliveryError', async () => {
     const logger = new Logger({
       service: 'svc',
       sink: {
@@ -92,8 +92,24 @@ describe('emit failure state', () => {
     });
     const ctx = makeEvent(logger);
 
-    assert.equal(await logger.emit(ctx), null);
+    await assert.rejects(() => logger.emit(ctx), { name: 'DeliveryError', message: /write boom/ });
     assert.equal(ctx.getEventState(), 'delivery_failed');
+  });
+
+  it('marks the event failed_validation when the sampler throws without wedging in emitting', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger({
+      service: 'svc',
+      sink,
+      sampler() {
+        throw new Error('sampler boom');
+      },
+    });
+    const ctx = makeEvent(logger);
+
+    await assert.rejects(() => logger.emit(ctx), /sampler boom/);
+    assert.equal(ctx.getEventState(), 'failed_validation');
+    assert.equal(sink.getLength(), 0);
   });
 
   it('leaves successful emits in the emitted state', async () => {

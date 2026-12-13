@@ -38,6 +38,41 @@ Run unit tests from the respective module directory:
   bash scripts/fmt-check.sh
   ```
 
+## Go SDK (`sdks/go`)
+
+Runs `go build`, `go vet`, and race-enabled `go test` across all six Go SDK modules (matches `.github/workflows/sdks-go.yml`):
+
+```bash
+cd sdks/go
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go build ./...) || exit 1
+done
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go vet ./...) || exit 1
+done
+for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
+  (cd "$mod" && go test ./... -count=1 -race) || exit 1
+done
+```
+
+## Protobuf Tooling and Code Generation
+
+Use the pinned `Makefile` targets instead of downloading `protoc` manually:
+
+```bash
+# Install pinned protoc (verified via SHA-256 into GOPATH without sudo) and Go protoc plugins
+make proto-tools
+
+# Regenerate Go protobuf code under gen/go/loza/core
+make proto
+
+# Verify committed protobuf outputs match proto sources
+make check-proto
+
+# Full bootstrap (regenerate protobufs and verify gen/go builds)
+make bootstrap
+```
+
 ## Rust SDK (`sdks/rs`)
 
 Runs all library, integration, and example test targets automatically (matches `.github/workflows/sdks-rs.yml`):
@@ -71,9 +106,32 @@ python -m pytest -q scripts/
 
 ## Workflow Security Guardrail
 
-Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs and declare read-only top-level permissions (matches `.github/workflows/workflow-security.yml`):
+Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs, declare read-only top-level permissions, and verify downloaded archives with `sha256sum -c` or `shasum -a 256 -c` before extracting them (matches `.github/workflows/workflow-security.yml`):
 
 ```bash
-python scripts/test_check_workflow_security.py -v
-python scripts/check-workflow-security.py
+python3 scripts/test_check_workflow_security.py -v
+python3 scripts/check-workflow-security.py
 ```
+
+## Local Documentation Checks
+
+When adding or editing Markdown documentation or docs tooling, run these checks locally before opening a pull request (matches `.github/workflows/docs-ci.yml`):
+
+```bash
+# Run markdown link validation and kebab-case filename checks
+bash scripts/lint-docs.sh
+
+# Run unit tests for the docs lint scripts
+python3 -m unittest tools/test_check_doc_links.py
+
+# Check documentation version claims and historical banners
+python3 scripts/check_docs_versions.py
+```
+
+### Markdown Filename Convention
+
+- All new `.md` files must use `kebab-case` (lowercase letters, digits, and hyphens, e.g. `my-new-doc.md`).
+- Standard top-level files (`AGENTS.md`, `CHANGELOG.md`, `README.md`, `RELEASE.md`, `LICENSE`, `LICENSE.md`) are exempt.
+- Existing pre-existing non-kebab-case paths are tracked in the frozen allowlist at `tools/kebab-case-legacy-allowlist.txt`.
+  - Do **not** add new paths to `tools/kebab-case-legacy-allowlist.txt`.
+  - If you rename or remove an allowlisted file, remove its entry from `tools/kebab-case-legacy-allowlist.txt` (stale entries fail CI).

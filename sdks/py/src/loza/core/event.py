@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,7 +13,13 @@ from loza_contract import ALLOWED_OUTCOMES
 from .config import LOZA_EVENT_VERSION, LOZA_SPEC_VERSION
 from .hashing import hash_sensitive_value
 from .uuidv7 import uuidv7_like
-from .errors import EventAlreadyFinishedError, EventClosedError, EventValidationError
+from .errors import (
+    EventAlreadyFinishedError,
+    EventClosedError,
+    EventValidationError,
+    extract_error,
+    normalize_error_dict,
+)
 from .hashing import secure_hash
 
 EVENT_CREATED = "created"
@@ -188,7 +195,7 @@ class EventContext:
         self.finished_at = datetime.now(timezone.utc)
         self.event_state = EVENT_FINISHED
         self.params.level = "error"
-        self.error = {"type": error.__class__.__name__, "message": str(error)}
+        self.error = extract_error(error)
 
     def mark_partial(self, reason: str) -> None:
         self._ensure_mutable()
@@ -202,7 +209,9 @@ class EventContext:
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
-            "timestamp": self.started_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "timestamp": self.started_at.astimezone(timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z"),
             "schema_version": self.schema_version,
             "event_version": self.event_version,
             "event_id": self.event_id,
@@ -266,7 +275,7 @@ class EventContext:
         if self.attrs:
             payload["attrs"] = dict(self.attrs)
         if self.error:
-            payload["error"] = dict(self.error)
+            payload["error"] = normalize_error_dict(self.error)
         if self.pii:
             payload["pii"] = dict(self.pii)
         if self.checkpoints:
@@ -357,12 +366,131 @@ def _delete_path(target: dict[str, Any], key: str) -> None:
     current.pop(parts[-1], None)
 
 
-def sanitize_event(ctx: EventContext) -> EventContext:
-    """Create a sanitized copy: drop, hash, and redact sensitive attrs.
+def _truncate_utf8(value: str, max_bytes: int) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    end = max_bytes
+    while end > 0 and (encoded[end] & 0xC0) == 0x80:
+        end -= 1
+    return encoded[:end].decode("utf-8", errors="ignore")
+
+
+def _sanitize_value(
+    value: Any,
+    *,
+    max_field_bytes: int = 0,
+    max_attrs_depth: int = 0,
+    depth: int = 1,
+) -> tuple[Any, bool]:
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return None, True
+        return value, False
+    if isinstance(value, str):
+        if max_field_bytes > 0 and len(value.encode("utf-8")) > max_field_bytes:
+            return _truncate_utf8(value, max_field_bytes), True
+        return value, False
+    if isinstance(value, dict):
+        changed = False
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if isinstance(v, dict):
+                if max_attrs_depth > 0 and depth >= max_attrs_depth:
+                    changed = True
+                    continue
+                sanitized_child, child_changed = _sanitize_value(
+                    v,
+                    max_field_bytes=max_field_bytes,
+                    max_attrs_depth=max_attrs_depth,
+                    depth=depth + 1,
+                )
+                if child_changed:
+                    changed = True
+                if sanitized_child:
+                    out[k] = sanitized_child
+                elif child_changed:
+                    changed = True
+                else:
+                    out[k] = sanitized_child
+            else:
+                sanitized_v, v_changed = _sanitize_value(
+                    v,
+                    max_field_bytes=max_field_bytes,
+                    max_attrs_depth=max_attrs_depth,
+                    depth=depth,
+                )
+                if v_changed:
+                    changed = True
+                out[k] = sanitized_v
+        return (out, True) if changed else (value, False)
+    if isinstance(value, list):
+        changed = False
+        out_list: list[Any] = []
+        for item in value:
+            sanitized_item, item_changed = _sanitize_value(
+                item,
+                max_field_bytes=max_field_bytes,
+                max_attrs_depth=max_attrs_depth,
+                depth=depth,
+            )
+            if item_changed:
+                changed = True
+            out_list.append(sanitized_item)
+        return (out_list, True) if changed else (value, False)
+    return value, False
+
+
+def _needs_value_sanitization(
+    ctx: EventContext,
+    *,
+    max_field_bytes: int,
+    max_attrs_depth: int,
+) -> bool:
+    for mapping in (ctx.attrs, ctx.user, ctx.tenant, ctx.resource, ctx.http):
+        if mapping and _sanitize_value(
+            mapping,
+            max_field_bytes=max_field_bytes,
+            max_attrs_depth=max_attrs_depth,
+            depth=1,
+        )[1]:
+            return True
+    if ctx.error and _sanitize_value(
+        ctx.error,
+        max_field_bytes=max_field_bytes,
+        max_attrs_depth=max_attrs_depth,
+        depth=1,
+    )[1]:
+        return True
+    for entries in (ctx.checkpoints, ctx.processes, ctx.groups, ctx.timers):
+        for entry in entries:
+            if _sanitize_value(
+                entry,
+                max_field_bytes=max_field_bytes,
+                max_attrs_depth=max_attrs_depth,
+                depth=1,
+            )[1]:
+                return True
+    return False
+
+
+def sanitize_event(
+    ctx: EventContext,
+    *,
+    max_field_bytes: int = 0,
+    max_attrs_depth: int = 0,
+) -> EventContext:
+    """Create a sanitized copy: drop, hash, redact sensitive attrs, scrub non-finite floats,
+    and enforce field byte and attribute depth limits.
 
     The original EventContext is never mutated.
     """
-    if not ctx._drop_keys and not ctx._hash_keys and not ctx._sensitive_keys:
+    has_key_ops = bool(ctx._drop_keys or ctx._hash_keys or ctx._sensitive_keys)
+    if not has_key_ops and not _needs_value_sanitization(
+        ctx,
+        max_field_bytes=max_field_bytes,
+        max_attrs_depth=max_attrs_depth,
+    ):
         return ctx
     callback = ctx._checkpoint_writer
     # This bound method is internal state; copying its owner would traverse Logger locks.
@@ -396,7 +524,58 @@ def sanitize_event(ctx: EventContext) -> EventContext:
                 ctx._sensitive_keys,
                 _RESERVED_EVENT_KEYS,
             )
-    return safe
+
+    return apply_value_limits(
+        safe, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth
+    )
+
+
+def apply_value_limits(
+    ctx: EventContext,
+    *,
+    max_field_bytes: int = 0,
+    max_attrs_depth: int = 0,
+) -> EventContext:
+    """Scrub non-finite floats and enforce max_field_bytes / max_attrs_depth in place on a sanitized copy."""
+    ctx.attrs, _ = _sanitize_value(
+        ctx.attrs, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+    )
+    ctx.user, _ = _sanitize_value(
+        ctx.user, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+    )
+    ctx.tenant, _ = _sanitize_value(
+        ctx.tenant, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+    )
+    ctx.resource, _ = _sanitize_value(
+        ctx.resource, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+    )
+    ctx.http, _ = _sanitize_value(
+        ctx.http, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+    )
+    if ctx.error:
+        stack = ctx.error.get("stack") if isinstance(ctx.error, dict) else None
+        ctx.error, _ = _sanitize_value(
+            ctx.error, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+        )
+        if isinstance(stack, str) and isinstance(ctx.error, dict):
+            ctx.error["stack"] = stack
+    ctx.checkpoints = [
+        _sanitize_value(cp, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)[0]
+        for cp in ctx.checkpoints
+    ]
+    ctx.processes = [
+        _sanitize_value(p, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)[0]
+        for p in ctx.processes
+    ]
+    ctx.groups = [
+        _sanitize_value(g, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)[0]
+        for g in ctx.groups
+    ]
+    ctx.timers = [
+        _sanitize_value(t, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)[0]
+        for t in ctx.timers
+    ]
+    return ctx
 
 
 def _sanitize_attr_fields(

@@ -2,6 +2,7 @@ import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import * as loza from '../src/index.ts';
 import {
+  DeliveryError,
   EventClosedError,
   EventAlreadyFinishedError,
   EventValidationError,
@@ -111,8 +112,7 @@ describe('lifecycle parity contract', () => {
     const failLogger = loza.createLoza({ service: 'parity-js', sink: failingSink });
     const failedEv = failLogger.startEvent({ event: 'reemit.fail' });
     failedEv.finish('success');
-    const res = await failLogger.emit(failedEv);
-    assert.equal(res, null);
+    await assert.rejects(() => failLogger.emit(failedEv), DeliveryError);
     assert.equal(failedEv.state, 'delivery_failed');
     await assert.rejects(() => failLogger.emit(failedEv), EventClosedError);
   });

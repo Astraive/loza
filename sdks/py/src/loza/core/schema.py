@@ -20,6 +20,12 @@ def _to_unix_nano(value: Any) -> int | None:
     """
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, datetime):
+        moment = value
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        delta = moment - _UNIX_EPOCH
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
     if isinstance(value, int):
         return value
     if isinstance(value, float):
@@ -165,8 +171,9 @@ class OTelLogSchema:
     def encode(self, event: EventView) -> dict[str, Any]:
         payload = event.to_dict()
         attrs = {k: v for k, v in payload.items() if k not in {"timestamp", "level", "message"}}
+        raw_ts = getattr(getattr(event, "_event", None), "started_at", None) or payload.get("timestamp")
         return {
-            "time_unix_nano": _to_unix_nano(payload.get("timestamp")),
+            "time_unix_nano": _to_unix_nano(raw_ts),
             "severity_text": payload.get("level", "info"),
             "body": payload.get("message") or payload.get("event"),
             "attributes": attrs,
