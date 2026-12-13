@@ -11,7 +11,7 @@ pub use tower::{capture_request_with_config, MiddlewareConfig, MiddlewareResult}
 /// attribute. Consumers such as status-code sampling
 /// (`sampling::should_sample`) and the schema `status_code()` accessor read the
 /// typed field, which stays `None` when the value is only written to `attrs`.
-#[cfg(any(feature = "actix", feature = "axum", test))]
+#[cfg(any(feature = "actix", feature = "axum", feature = "tower", test))]
 pub(crate) fn record_status_code(ctx: &mut crate::EventContext, status: u16) {
     ctx.status_code = Some(status);
 }
