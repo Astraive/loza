@@ -468,12 +468,24 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 		}
 		// A successful poll clears the consecutive-failure streak.
 		backoff = workerPollErrorBackoff
+		if len(records) == 0 {
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		raws := make([][]byte, len(records))
+		for i, record := range records {
+			raws[i] = record.value
+		}
+		results := s.processor.ProcessBatch(ctx, raws)
+
 		batchAborted := false
-		for _, record := range records {
+		for i, record := range records {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			outcome := s.handleRecord(ctx, record)
+			outcome := s.handleRecordResult(ctx, record, results[i])
 			if outcome == recordCanceled {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -503,6 +515,10 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 
 func (s *workerState) handleRecord(ctx context.Context, record queueRecord) recordOutcome {
 	result := s.processor.Process(ctx, record.value)
+	return s.handleRecordResult(ctx, record, result)
+}
+
+func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord, result processing.Result) recordOutcome {
 	if result.Invalid {
 		logJSON("warn", "worker_event_invalid", nil)
 	}

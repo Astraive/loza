@@ -351,6 +351,8 @@ func runCollector(cfg collectorConfig) error {
 			grpcSrv.WithAuth(state.keyStore, state.keyCache, state.serverSecret)
 			grpcSrv.WithAllowLocalDevKeys(cfg.authAllowLocalDevKeys)
 			grpcSrv.WithTrustedProxies(trustedCIDRs)
+			grpcSrv.WithDefaultCollector(cfg.authDefaultCollector)
+			grpcSrv.WithCollectors(cfg.authCollectors)
 		}
 		auxServers = append(auxServers, grpcSrv)
 	}
@@ -565,6 +567,7 @@ func reloadCollectorState(state *collectorState) error {
 	next.duckDBTable = current.duckDBTable
 	next.duckDBRawColumn = current.duckDBRawColumn
 	next.duckDBStoreRaw = current.duckDBStoreRaw
+	next.errorTriageFile = current.errorTriageFile
 	next.reliabilityMode = current.reliabilityMode
 	next.spoolDir = current.spoolDir
 	next.spoolFile = current.spoolFile

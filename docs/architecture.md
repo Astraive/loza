@@ -86,7 +86,7 @@ v0.2.0 positions Loza as the business event lifecycle layer beside OpenTelemetry
 
 **Key Features:**
 - **Lifecycle Management**: Create → Active → Closed states
-- **Config Hierarchy**: Environment → File → Code precedence
+- **Config Hierarchy**: Code → Environment → File → Defaults precedence (with `sdks/js` applying a Layer 3 environment overlay during `loadConfig()` before explicit code overrides)
 - **Transport Options**: Direct HTTP, batch HTTP, queue-based
 - **Middleware**: Auto-instrumentation for HTTP/gRPC handlers
 - **Sink Abstraction**: Pluggable sink implementations

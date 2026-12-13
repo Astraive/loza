@@ -15,6 +15,13 @@ type Sink interface {
 	Close(ctx context.Context) error
 }
 
+// BatchSink is an optional delivery contract implemented by sinks that can
+// write multiple encoded wide events in a single round-trip.
+type BatchSink interface {
+	Sink
+	WriteBatch(ctx context.Context, events [][]byte) error
+}
+
 // Level represents collector-side event severity.
 type Level uint8
 
