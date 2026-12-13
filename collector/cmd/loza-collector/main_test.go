@@ -781,7 +781,6 @@ func TestHybridModeWritesQueueAndSpool(t *testing.T) {
 		hybridQueueSink: queueSink,
 		rateLimiter:     rate.NewLimiter(rate.Limit(1000), 1000),
 		rng:             randSourceForTests(),
-		dedupeSeenAt:    make(map[string]time.Time),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -1149,11 +1148,10 @@ func TestHandleIngestSpoolModeAcceptsAndAsyncFailsToSink(t *testing.T) {
 	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   errSink{err: context.DeadlineExceeded},
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  errSink{err: context.DeadlineExceeded},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -1194,10 +1192,9 @@ func TestHandleIngestDedupe(t *testing.T) {
 	cfg.dedupeWindow = time.Minute
 
 	state := &collectorState{
-		cfg:          cfg,
-		ingestSink:   sink,
-		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		dedupeSeenAt: make(map[string]time.Time),
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
 	}
 	state.ready.Store(true)
 

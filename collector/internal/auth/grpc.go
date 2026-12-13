@@ -248,10 +248,16 @@ func extractIPFromPeer(ctx context.Context, trustedProxies []*net.IPNet) string 
 	if remoteIP != nil && isTrustedProxy(remoteIP, trustedProxies) {
 		md, ok := metadata.FromIncomingContext(ctx)
 		if ok {
-			if xff := getMetadataValue(md, "x-forwarded-for"); xff != "" {
-				parts := strings.Split(xff, ",")
-				for _, part := range parts {
-					ip := net.ParseIP(strings.TrimSpace(part))
+			if xffVals := md.Get("x-forwarded-for"); len(xffVals) > 0 {
+				parts := strings.Split(strings.Join(xffVals, ","), ",")
+				// Each proxy appends the address it observed to the right, so the
+				// rightmost entry is the closest hop and cannot be forged by the
+				// original client. Scanning left-to-right would let a client prepend
+				// an allowed IP that survives the proxy and gets selected here,
+				// bypassing AllowedIPs. Skip trusted proxy hops from the right and
+				// return the rightmost untrusted address.
+				for i := len(parts) - 1; i >= 0; i-- {
+					ip := net.ParseIP(strings.TrimSpace(parts[i]))
 					if ip != nil && !isTrustedProxy(ip, trustedProxies) {
 						return ip.String()
 					}
