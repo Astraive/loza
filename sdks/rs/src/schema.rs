@@ -157,6 +157,9 @@ pub(crate) fn event_value_for_schema(event: &EventContext, schema: &SchemaConfig
                 obj.insert("trace_flags".to_string(), Value::String(flags));
             }
         }
+        if let Some(Value::Object(ref mut err_map)) = obj.get_mut("error") {
+            crate::core::error::normalize_error_map(err_map);
+        }
     }
     value
 }

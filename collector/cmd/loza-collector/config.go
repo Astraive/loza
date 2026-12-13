@@ -1460,8 +1460,8 @@ func validateFileConfig(fc fileConfig) error {
 		if fc.LQL.StartupTimeout <= 0 || fc.LQL.CompileTimeout <= 0 {
 			return errors.New("lql startup_timeout and compile_timeout must be > 0")
 		}
-		if fc.LQL.MaxConcurrentRequests != 1 {
-			return errors.New("lql.max_concurrent_requests must be 1 for the sequential stdio protocol")
+		if fc.LQL.MaxConcurrentRequests < 1 || fc.LQL.MaxConcurrentRequests > 64 {
+			return errors.New("lql.max_concurrent_requests must be between 1 and 64")
 		}
 	}
 	if strings.TrimSpace(fc.DuckDB.Driver) == "" {
@@ -1844,6 +1844,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		storagePrimary:          strings.ToLower(strings.TrimSpace(fc.Storage.Primary)),
 		storageConnection:       strings.TrimSpace(fc.Storage.Connection),
 		storageEncryptionKey:    fc.Storage.EncryptionKey,
+		errorTriageFile:         strings.TrimSpace(fc.Storage.ErrorTriageFile),
 		databaseConnections:     databaseConnectionsFromFile(fc.Database.Connections),
 		duckDBPath:              fc.DuckDB.Path,
 		duckDBDriver:            fc.DuckDB.Driver,
