@@ -8,8 +8,9 @@ use crate::{
 };
 use serde_json::Map;
 use serde_json::Value;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -325,8 +326,13 @@ impl Logger {
         }
         if let Some(runtime) = &self.async_runtime {
             match runtime.enqueue(encoded.clone()) {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(EnqueueOutcome::Enqueued) => {}
+                Ok(EnqueueOutcome::EvictedOldest) => {
+                    self.metrics.record_backpressure();
+                    self.metrics.record_event_dropped("backpressure");
+                    self.notify_drop("backpressure");
+                }
+                Ok(EnqueueOutcome::DroppedNewest) => {
                     self.metrics.record_backpressure();
                     self.metrics.record_event_dropped("backpressure");
                     self.notify_drop("backpressure");
@@ -667,14 +673,200 @@ impl Logger {
     }
 }
 
+enum EnqueueOutcome {
+    Enqueued,
+    DroppedNewest,
+    EvictedOldest,
+}
+
 enum AsyncCommand {
     Event(String),
     Flush(SyncSender<Result<(), String>>),
     Shutdown(SyncSender<Result<(), String>>),
 }
 
+struct AsyncQueueState {
+    items: VecDeque<AsyncCommand>,
+    event_count: usize,
+    closed: bool,
+}
+
+struct AsyncQueue {
+    capacity: usize,
+    state: Mutex<AsyncQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl AsyncQueue {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new(AsyncQueueState {
+                items: VecDeque::with_capacity(capacity),
+                event_count: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push_event(
+        &self,
+        encoded: String,
+        policy: &crate::config::BackpressurePolicy,
+    ) -> Result<EnqueueOutcome, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "async queue lock poisoned".to_string())?;
+        if guard.closed {
+            return Err("async queue disconnected".to_string());
+        }
+        match policy {
+            crate::config::BackpressurePolicy::Block => {
+                while !guard.closed && guard.event_count >= self.capacity {
+                    guard = self
+                        .not_full
+                        .wait(guard)
+                        .map_err(|_| "async queue lock poisoned".to_string())?;
+                }
+                if guard.closed {
+                    return Err("async queue disconnected".to_string());
+                }
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                Ok(EnqueueOutcome::Enqueued)
+            }
+            crate::config::BackpressurePolicy::Error => {
+                if guard.event_count >= self.capacity {
+                    return Err("async queue is full".to_string());
+                }
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                Ok(EnqueueOutcome::Enqueued)
+            }
+            crate::config::BackpressurePolicy::DropNewest => {
+                if guard.event_count >= self.capacity {
+                    return Ok(EnqueueOutcome::DroppedNewest);
+                }
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                Ok(EnqueueOutcome::Enqueued)
+            }
+            crate::config::BackpressurePolicy::DropOldest => {
+                let evicted = if guard.event_count >= self.capacity {
+                    if let Some(pos) = guard
+                        .items
+                        .iter()
+                        .position(|cmd| matches!(cmd, AsyncCommand::Event(_)))
+                    {
+                        guard.items.remove(pos);
+                        guard.event_count = guard.event_count.saturating_sub(1);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                if evicted {
+                    Ok(EnqueueOutcome::EvictedOldest)
+                } else {
+                    Ok(EnqueueOutcome::Enqueued)
+                }
+            }
+        }
+    }
+
+    fn push_control(&self, cmd: AsyncCommand) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "async queue lock poisoned".to_string())?;
+        if guard.closed {
+            return Err("async queue disconnected".to_string());
+        }
+        let closing = matches!(cmd, AsyncCommand::Shutdown(_));
+        if closing {
+            guard.closed = true;
+        }
+        guard.items.push_back(cmd);
+        self.not_empty.notify_one();
+        if closing {
+            self.not_full.notify_all();
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<AsyncCommand> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if let Some(cmd) = guard.items.pop_front() {
+                if matches!(cmd, AsyncCommand::Event(_)) {
+                    guard.event_count = guard.event_count.saturating_sub(1);
+                    self.not_full.notify_one();
+                }
+                return Some(cmd);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.not_empty.wait(guard).ok()?;
+        }
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> Result<AsyncCommand, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| RecvTimeoutError::Disconnected)?;
+        loop {
+            if let Some(cmd) = guard.items.pop_front() {
+                if matches!(cmd, AsyncCommand::Event(_)) {
+                    guard.event_count = guard.event_count.saturating_sub(1);
+                    self.not_full.notify_one();
+                }
+                return Ok(cmd);
+            }
+            if guard.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let (next_guard, wait_res) = self
+                .not_empty
+                .wait_timeout(guard, remaining)
+                .map_err(|_| RecvTimeoutError::Disconnected)?;
+            guard = next_guard;
+            if wait_res.timed_out() && guard.items.is_empty() && !guard.closed {
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
+    }
+}
+
 struct AsyncRuntime {
-    tx: SyncSender<AsyncCommand>,
+    queue: Arc<AsyncQueue>,
     backpressure: crate::config::BackpressurePolicy,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -699,7 +891,8 @@ impl AsyncRuntime {
         let batch_size = async_config.batch_size.max(1);
         let flush_interval = Duration::from_millis(async_config.flush_interval_ms);
         let backpressure = async_config.backpressure.clone();
-        let (tx, rx) = mpsc::sync_channel(queue_size);
+        let queue = Arc::new(AsyncQueue::new(queue_size));
+        let worker_queue = Arc::clone(&queue);
         let worker_ctx = AsyncWorker {
             sinks,
             metrics,
@@ -708,48 +901,22 @@ impl AsyncRuntime {
             batch_size,
             flush_interval,
         };
-        let worker = thread::spawn(move || run_async_worker(rx, worker_ctx));
+        let worker = thread::spawn(move || run_async_worker(worker_queue, worker_ctx));
         Ok(Self {
-            tx,
+            queue,
             backpressure,
             worker: Mutex::new(Some(worker)),
         })
     }
 
-    /// Returns `Ok(true)` if enqueued, `Ok(false)` if dropped without blocking under DropNewest/DropOldest,
-    /// or `Err` if backpressure policy is `Error` or the worker channel disconnected.
-    fn enqueue(&self, encoded: String) -> Result<bool, String> {
-        match self.backpressure {
-            crate::config::BackpressurePolicy::Block => self
-                .tx
-                .send(AsyncCommand::Event(encoded))
-                .map(|_| true)
-                .map_err(|err| format!("async queue send failed: {err}")),
-            crate::config::BackpressurePolicy::Error => match self
-                .tx
-                .try_send(AsyncCommand::Event(encoded))
-            {
-                Ok(()) => Ok(true),
-                Err(TrySendError::Full(_)) => Err("async queue is full".to_string()),
-                Err(TrySendError::Disconnected(_)) => Err("async queue disconnected".to_string()),
-            },
-            crate::config::BackpressurePolicy::DropNewest
-            | crate::config::BackpressurePolicy::DropOldest => {
-                match self.tx.try_send(AsyncCommand::Event(encoded)) {
-                    Ok(()) => Ok(true),
-                    Err(TrySendError::Full(_)) => Ok(false),
-                    Err(TrySendError::Disconnected(_)) => {
-                        Err("async queue disconnected".to_string())
-                    }
-                }
-            }
-        }
+    fn enqueue(&self, encoded: String) -> Result<EnqueueOutcome, String> {
+        self.queue.push_event(encoded, &self.backpressure)
     }
 
     fn flush(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(AsyncCommand::Flush(ack_tx))
+        self.queue
+            .push_control(AsyncCommand::Flush(ack_tx))
             .map_err(|err| format!("async flush send failed: {err}"))?;
         ack_rx
             .recv()
@@ -758,8 +925,8 @@ impl AsyncRuntime {
 
     fn shutdown(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(AsyncCommand::Shutdown(ack_tx))
+        self.queue
+            .push_control(AsyncCommand::Shutdown(ack_tx))
             .map_err(|err| format!("async shutdown send failed: {err}"))?;
         let result = ack_rx
             .recv()
@@ -773,6 +940,17 @@ impl AsyncRuntime {
     }
 }
 
+impl Drop for AsyncRuntime {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// State the async delivery worker needs in order to surface delivery failures.
 struct AsyncWorker {
     sinks: Vec<crate::SinkConfig>,
@@ -783,14 +961,14 @@ struct AsyncWorker {
     flush_interval: Duration,
 }
 
-fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
+fn run_async_worker(queue: Arc<AsyncQueue>, worker: AsyncWorker) {
     let mut batcher = ByteBatcher::with_limits(worker.max_batch_bytes, worker.batch_size);
     let mut batch_deadline: Option<Instant> = None;
     loop {
         let command = if batcher.is_empty() || worker.flush_interval.is_zero() {
-            match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => {
+            match queue.pop() {
+                Some(cmd) => cmd,
+                None => {
                     let tail = batcher.drain();
                     if !tail.is_empty() {
                         deliver_batch(&worker, &tail);
@@ -801,7 +979,7 @@ fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
         } else {
             let deadline = batch_deadline.unwrap_or_else(|| Instant::now() + worker.flush_interval);
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
+            match queue.pop_timeout(remaining) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
                     let flushed = batcher.drain();

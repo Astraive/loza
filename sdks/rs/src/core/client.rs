@@ -273,7 +273,7 @@ impl CollectorHttpClient {
             basic_password: None,
             insecure: false,
             auth_header: "Authorization".to_string(),
-            timeout_ms: 2_000,
+            timeout_ms: crate::generated::spec_contract::DEFAULT_TIMEOUT_MS,
             sdk_name: "loza-rs".to_string(),
             sdk_version: crate::core::version::sdk_version().to_string(),
             service: None,

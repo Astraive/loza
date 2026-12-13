@@ -156,7 +156,7 @@ describe('Coverage boundaries', () => {
     }
 
     let attempts = 0;
-    const retrying = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 1, baseDelay: 0, maxDelay: 0, enableCompression: false, batchSize: 1 });
+    const retrying = new HTTPBatchSink({ endpoint: 'http://localhost/events', service: 'checkout', retries: 1, baseDelay: 0, maxDelay: 0, enableCompression: false, batchSize: 1 });
     const retryInternals = retrying as unknown as SinkInternals;
     retryInternals.post = async () => {
       attempts++;
@@ -165,7 +165,7 @@ describe('Coverage boundaries', () => {
     };
     await retrying.write('{"event":"retry"}');
     assert.equal(attempts, 2);
-    const primitiveFailure = new HTTPBatchSink({ endpoint: 'http://localhost/events', retries: 0, enableCompression: false, batchSize: 1 });
+    const primitiveFailure = new HTTPBatchSink({ endpoint: 'http://localhost/events', service: 'checkout', retries: 0, enableCompression: false, batchSize: 1 });
     const primitiveInternals = primitiveFailure as unknown as SinkInternals;
     primitiveInternals.post = async () => { throw 'primitive failure'; };
     const server = http.createServer((_request, res) => {
@@ -177,6 +177,7 @@ describe('Coverage boundaries', () => {
     if (!address || typeof address === 'string') throw new Error('missing test server address');
     const customAuth = new HTTPBatchSink({
       endpoint: `http://127.0.0.1:${address.port}/events`,
+      service: 'checkout',
       apiKey: 'key', authHeader: 'X-Custom-Key', enableCompression: false, batchSize: 1,
     });
     await customAuth.write('{"event":"custom-auth"}');

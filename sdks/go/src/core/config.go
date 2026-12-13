@@ -1202,7 +1202,7 @@ func NewClient(cfg Config) (*Logger, error) {
 			Endpoint:           collectorRouteURL(merged.CollectorURL, merged.CollectorName, "/events"),
 			Headers:            headers,
 			BatchSize:          merged.BatchSize,
-			FlushInterval:      merged.Async.FlushInterval,
+			FlushInterval:      merged.FlushInterval,
 			MaxBufferSize:      merged.MaxBufferSize,
 			Gzip:               merged.EnableCompression,
 			DisableCompression: !merged.EnableCompression,
