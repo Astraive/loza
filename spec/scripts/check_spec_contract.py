@@ -8,6 +8,12 @@ Checks (stdlib only, safe to run offline in CI):
 * a single auth mechanism (``Authorization: Bearer``) is documented
 * the published registry manifest matches the artifact it describes
 * conformance uses the published strict schema instead of a synthesized copy
+* ``EVENT_MODEL.md`` documents ``kind`` and all canonical required fields
+* ``SDK_CONFORMANCE_CONTRACT.md`` documents canonical ``kind`` and ``level`` enums
+* lifecycle state names and post-emit rules align across spec docs and schema
+* configuration precedence aligns across spec docs and ``docs/architecture.md``
+* ``spec/README.md`` has balanced code fences and a runnable contract snippet
+* ``spec/MIGRATION_GUIDE.md`` paths, imports, commands, and relative links resolve
 
 The frozen ``releases/`` tree is intentionally excluded: those snapshots are
 immutable and are not part of the active contract. The active contract is
@@ -234,12 +240,389 @@ def check_strict_schema_contract() -> list[str]:
     return errors
 
 
+def _extract_section(text: str, heading: str, next_heading_pattern: str) -> str | None:
+    """Return the markdown text from ``heading`` up to ``next_heading_pattern``."""
+    idx = text.find(heading)
+    if idx == -1:
+        return None
+    rest = text[idx + len(heading) :]
+    match = re.search(next_heading_pattern, rest, re.MULTILINE)
+    return rest[: match.start()] if match else rest
+
+
+def _extract_bullet_fields(text: str, marker: str) -> list[str] | None:
+    """Extract backtick-quoted bullet items immediately following ``marker``."""
+    idx = text.find(marker)
+    if idx == -1:
+        return None
+    fields: list[str] = []
+    started = False
+    for line in text[idx + len(marker) :].splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if started:
+                break
+            continue
+        match = re.match(r"^-\s+`([^`]+)`", stripped)
+        if match:
+            started = True
+            fields.append(match.group(1))
+        elif started:
+            break
+    return fields
+
+
+def check_event_model_doc(spec_root: Path | None = None) -> list[str]:
+    """EVENT_MODEL.md must include kind and all canonical required fields."""
+    spec_root = SPEC_ROOT if spec_root is None else spec_root
+    errors: list[str] = []
+    schema_path = spec_root / "schemas" / "json" / "event.schema.json"
+    doc_path = spec_root / "docs" / "EVENT_MODEL.md"
+    if not doc_path.exists():
+        return [f"missing {doc_path}"]
+
+    schema = _load_json(schema_path)
+    canonical_required = set(schema.get("required", []))
+    text = doc_path.read_text(encoding="utf-8")
+
+    canonical_fields = _extract_bullet_fields(text, "Canonical LOZA event fields:")
+    if canonical_fields is None:
+        errors.append("docs/EVENT_MODEL.md is missing 'Canonical LOZA event fields:' section")
+    else:
+        canonical_set = set(canonical_fields)
+        missing_in_list = sorted(canonical_required - canonical_set)
+        if missing_in_list:
+            errors.append(
+                f"docs/EVENT_MODEL.md canonical field list is missing required field(s): {missing_in_list}"
+            )
+
+    strict_fields = _extract_bullet_fields(text, "Strict validation requires:")
+    if strict_fields is None:
+        errors.append("docs/EVENT_MODEL.md is missing 'Strict validation requires:' section")
+    else:
+        strict_set = set(strict_fields)
+        missing_strict = sorted(canonical_required - strict_set)
+        extra_strict = sorted(strict_set - canonical_required)
+        if missing_strict:
+            errors.append(
+                f"docs/EVENT_MODEL.md strict required list is missing field(s): {missing_strict}"
+            )
+        if extra_strict:
+            errors.append(
+                f"docs/EVENT_MODEL.md strict required list has non-required field(s): {extra_strict}"
+            )
+    return errors
+
+
+def check_sdk_conformance_enums(spec_root: Path | None = None) -> list[str]:
+    """SDK_CONFORMANCE_CONTRACT.md must list only canonical kind and level enums."""
+    spec_root = SPEC_ROOT if spec_root is None else spec_root
+    errors: list[str] = []
+    schema = _load_json(spec_root / "schemas" / "json" / "event.schema.json")
+    doc_path = spec_root / "docs" / "SDK_CONFORMANCE_CONTRACT.md"
+    if not doc_path.exists():
+        return [f"missing {doc_path}"]
+
+    text = doc_path.read_text(encoding="utf-8")
+    section = _extract_section(text, "### 2.1 Reserved Top-Level Fields", r"^###\s+2\.2\b|^---$")
+    if section is None:
+        return ["docs/SDK_CONFORMANCE_CONTRACT.md is missing '### 2.1 Reserved Top-Level Fields'"]
+
+    properties = schema.get("properties", {})
+    for field_name in ("kind", "level"):
+        canonical = set(properties.get(field_name, {}).get("enum", []))
+        match = re.search(rf"^-\s+`?{field_name}`?\s*\(([^)]+)\)", section, re.MULTILINE)
+        if not match:
+            errors.append(
+                f"docs/SDK_CONFORMANCE_CONTRACT.md is missing canonical '{field_name}' enum list"
+            )
+            continue
+        documented = {
+            item.strip().strip("`")
+            for item in match.group(1).split(",")
+            if item.strip()
+        }
+        missing = sorted(canonical - documented)
+        invalid = sorted(documented - canonical)
+        if missing:
+            errors.append(
+                f"docs/SDK_CONFORMANCE_CONTRACT.md '{field_name}' enum is missing canonical value(s): {missing}"
+            )
+        if invalid:
+            errors.append(
+                f"docs/SDK_CONFORMANCE_CONTRACT.md '{field_name}' enum contains non-canonical value(s): {invalid}"
+            )
+    return errors
+
+
+_UPPERCASE_LEGACY_STATES = re.compile(
+    r"\b(INIT|STARTED|FINISHED|EMITTED|INVALID|DROPPED|EMIT_FAILED|SPOOLED|DLQ_WRITTEN)\b"
+)
+
+
+def check_lifecycle_state_alignment(spec_root: Path | None = None) -> list[str]:
+    """Lifecycle docs must use lowercase event_state enums and match SDK post-emit semantics."""
+    spec_root = SPEC_ROOT if spec_root is None else spec_root
+    errors: list[str] = []
+    schema = _load_json(spec_root / "schemas" / "json" / "event.schema.json")
+    canonical_states = set(schema.get("properties", {}).get("event_state", {}).get("enum", []))
+    core_states = ("created", "active", "finished", "emitting", "emitted")
+
+    for state in core_states:
+        if state not in canonical_states:
+            errors.append(f"event.schema.json event_state enum missing core state {state!r}")
+
+    state_machine_path = spec_root / "docs" / "EVENT_STATE_MACHINE.md"
+    contract_path = spec_root / "docs" / "SDK_CONFORMANCE_CONTRACT.md"
+    suite_path = spec_root / "docs" / "SDK_CONFORMANCE_TEST_SUITE.md"
+
+    targets: list[tuple[str, str | None]] = []
+    if state_machine_path.exists():
+        sm_text = state_machine_path.read_text(encoding="utf-8")
+        targets.append(("docs/EVENT_STATE_MACHINE.md", sm_text))
+        if "DuplicateEmitError" in sm_text:
+            errors.append(
+                "docs/EVENT_STATE_MACHINE.md still mandates DuplicateEmitError (SDKs treat post-emit Emit as idempotent)"
+            )
+        if "idempotent" not in sm_text.lower():
+            errors.append(
+                "docs/EVENT_STATE_MACHINE.md must document idempotent post-emit Emit behavior"
+            )
+    else:
+        errors.append("missing docs/EVENT_STATE_MACHINE.md")
+
+    if contract_path.exists():
+        c_text = contract_path.read_text(encoding="utf-8")
+        c_sec = _extract_section(c_text, "## 1. Event Lifecycle", r"^##\s+2\.")
+        if c_sec is None:
+            errors.append("docs/SDK_CONFORMANCE_CONTRACT.md is missing '## 1. Event Lifecycle'")
+        else:
+            targets.append(("docs/SDK_CONFORMANCE_CONTRACT.md (Section 1)", c_sec))
+    else:
+        errors.append("missing docs/SDK_CONFORMANCE_CONTRACT.md")
+
+    if suite_path.exists():
+        s_text = suite_path.read_text(encoding="utf-8")
+        s_sec = _extract_section(s_text, "## 1. State Machine Tests", r"^##\s+2\.")
+        if s_sec is None:
+            errors.append("docs/SDK_CONFORMANCE_TEST_SUITE.md is missing '## 1. State Machine Tests'")
+        else:
+            targets.append(("docs/SDK_CONFORMANCE_TEST_SUITE.md (Section 1)", s_sec))
+    else:
+        errors.append("missing docs/SDK_CONFORMANCE_TEST_SUITE.md")
+
+    for label, section in targets:
+        if section is None:
+            continue
+        legacy = sorted(set(_UPPERCASE_LEGACY_STATES.findall(section)))
+        if legacy:
+            errors.append(f"{label} uses deprecated uppercase lifecycle state(s): {legacy}")
+        missing_states = [s for s in core_states if not re.search(rf"\b{s}\b", section)]
+        if missing_states:
+            errors.append(f"{label} is missing canonical lowercase state(s): {missing_states}")
+    return errors
+
+
+def check_config_precedence_alignment(
+    spec_root: Path | None = None, repo_root: Path | None = None
+) -> list[str]:
+    """Config precedence docs must agree on Code > Environment > File > Defaults."""
+    spec_root = SPEC_ROOT if spec_root is None else spec_root
+    repo_root = REPO_ROOT if repo_root is None else repo_root
+    errors: list[str] = []
+
+    contract_path = spec_root / "docs" / "SDK_CONFORMANCE_CONTRACT.md"
+    if not contract_path.exists():
+        errors.append("missing docs/SDK_CONFORMANCE_CONTRACT.md")
+    else:
+        text = contract_path.read_text(encoding="utf-8")
+        sec = _extract_section(text, "### 7.1 Priority Order", r"^###\s+7\.2\b|^---$")
+        if sec is None:
+            errors.append("docs/SDK_CONFORMANCE_CONTRACT.md is missing '### 7.1 Priority Order'")
+        else:
+            items = re.findall(r"^\s*(\d+)\.\s+(.+)$", sec, re.MULTILINE)
+            ranked = {int(num): desc.lower() for num, desc in items}
+            first = ranked.get(1, "")
+            second = ranked.get(2, "")
+            if "code" not in first and "struct" not in first:
+                errors.append(
+                    f"docs/SDK_CONFORMANCE_CONTRACT.md Priority #1 must be explicit code/struct config (found: {first!r})"
+                )
+            if "env" not in second and "loza_" not in second:
+                errors.append(
+                    f"docs/SDK_CONFORMANCE_CONTRACT.md Priority #2 must be environment variables (found: {second!r})"
+                )
+
+    suite_path = spec_root / "docs" / "SDK_CONFORMANCE_TEST_SUITE.md"
+    if not suite_path.exists():
+        errors.append("missing docs/SDK_CONFORMANCE_TEST_SUITE.md")
+    else:
+        text = suite_path.read_text(encoding="utf-8")
+        sec = _extract_section(text, "## 7. Configuration Precedence Tests", r"^##\s+8\.")
+        if sec is None:
+            errors.append(
+                "docs/SDK_CONFORMANCE_TEST_SUITE.md is missing '## 7. Configuration Precedence Tests'"
+            )
+        else:
+            low = sec.lower()
+            if "env vars > struct" in low or "env > struct" in low or "env > code" in low:
+                errors.append(
+                    "docs/SDK_CONFORMANCE_TEST_SUITE.md still documents Env > Code/Struct precedence"
+                )
+            if "code/struct > env" not in low and "code > env" not in low and "struct > env" not in low:
+                errors.append(
+                    "docs/SDK_CONFORMANCE_TEST_SUITE.md must document Code/Struct > Env precedence"
+                )
+
+    arch_path = repo_root / "docs" / "architecture.md"
+    if not arch_path.exists():
+        errors.append("missing docs/architecture.md")
+    else:
+        arch_text = arch_path.read_text(encoding="utf-8")
+        if "Environment → File → Code" in arch_text or "Environment -> File -> Code" in arch_text:
+            errors.append("docs/architecture.md still documents inverted Environment → File → Code precedence")
+        if "Code → Environment → File" not in arch_text and "Code -> Environment -> File" not in arch_text:
+            errors.append("docs/architecture.md must document Code → Environment → File precedence")
+
+    return errors
+
+
+def check_readme_fences_and_contract_snippet(spec_root: Path | None = None) -> list[str]:
+    """spec/README.md must have balanced code fences and a runnable contract snippet."""
+    spec_root = SPEC_ROOT if spec_root is None else spec_root
+    errors: list[str] = []
+    readme_path = spec_root / "README.md"
+    if not readme_path.exists():
+        return [f"missing {readme_path}"]
+
+    text = readme_path.read_text(encoding="utf-8")
+
+    # Verify triple-backtick code fences are balanced and closing fences carry no language tag.
+    in_fence = False
+    open_line = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            tag = stripped[3:].strip()
+            if not in_fence:
+                in_fence = True
+                open_line = lineno
+            else:
+                if tag:
+                    errors.append(
+                        f"README.md line {lineno}: closing fence has unexpected language tag {tag!r} (possible missing opening fence after line {open_line})"
+                    )
+                in_fence = False
+    if in_fence:
+        errors.append(f"README.md has an unclosed code fence opened at line {open_line}")
+
+    section = _extract_section(text, "### Using Generated Contracts", r"^##\s+")
+    if section is None:
+        errors.append("README.md is missing '### Using Generated Contracts' section")
+        return errors
+
+    match = re.search(r"```python\s*(.*?)\s*```", section, re.DOTALL)
+    if not match:
+        errors.append("README.md '### Using Generated Contracts' is missing a Python code block")
+        return errors
+
+    snippet = match.group(1)
+
+    def _spec_path(raw: str | Path) -> Path:
+        p = Path(raw)
+        return p if p.is_absolute() else (spec_root / p)
+
+    namespace: dict[str, Any] = {}
+    # Replace `from pathlib import Path` binding after import by executing with a
+    # local Path wrapper injected via a custom wrapper around the snippet.
+    wrapped_snippet = snippet.replace(
+        "from pathlib import Path",
+        "# Path provided by validator",
+    )
+    namespace["Path"] = _spec_path
+    try:
+        exec(compile(wrapped_snippet, str(readme_path), "exec"), namespace)  # noqa: S102
+    except Exception as exc:  # noqa: BLE001
+        errors.append(
+            f"README.md '### Using Generated Contracts' Python snippet failed: {type(exc).__name__}: {exc}"
+        )
+    return errors
+
+
+_MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+
+
+def check_migration_guide(spec_root: Path | None = None) -> list[str]:
+    """spec/MIGRATION_GUIDE.md paths, imports, commands, and relative links must resolve."""
+    spec_root = SPEC_ROOT if spec_root is None else spec_root
+    errors: list[str] = []
+    guide_path = spec_root / "MIGRATION_GUIDE.md"
+    if not guide_path.exists():
+        return [f"missing {guide_path}"]
+
+    text = guide_path.read_text(encoding="utf-8")
+
+    forbidden = (
+        ("spec/shared/", "references nonexistent spec/shared/ directory"),
+        ("└── shared/", "references nonexistent shared/ directory"),
+        ("from generated.contract import", "uses nonexistent Python import 'from generated.contract import'"),
+        ('import "generated/contract"', 'uses nonexistent Go import "generated/contract"'),
+        ("tests/conformance.py", "references nonexistent pytest tests/conformance.py command"),
+    )
+    for token, reason in forbidden:
+        if token in text:
+            errors.append(f"MIGRATION_GUIDE.md {reason}")
+
+    if "loza_contract" not in text:
+        errors.append("MIGRATION_GUIDE.md must document importing generated/python/loza_contract.py")
+    elif not (spec_root / "generated" / "python" / "loza_contract.py").exists():
+        errors.append("generated/python/loza_contract.py does not exist")
+
+    if "github.com/astraive/loza/spec/generated/go/contract" not in text:
+        errors.append(
+            "MIGRATION_GUIDE.md must document Go import 'github.com/astraive/loza/spec/generated/go/contract'"
+        )
+    elif not (spec_root / "generated" / "go" / "contract" / "contract.go").exists():
+        errors.append("generated/go/contract/contract.go does not exist")
+
+    has_conformance_cmd = (
+        "scripts/check_conformance.py" in text or "conformance/runner.py" in text
+    )
+    if not has_conformance_cmd:
+        errors.append(
+            "MIGRATION_GUIDE.md must reference working conformance command (scripts/check_conformance.py or conformance/runner.py)"
+        )
+    if "scripts/check_conformance.py" in text and not (spec_root / "scripts" / "check_conformance.py").exists():
+        errors.append("MIGRATION_GUIDE.md references missing scripts/check_conformance.py")
+    if "conformance/runner.py" in text and not (spec_root / "conformance" / "runner.py").exists():
+        errors.append("MIGRATION_GUIDE.md references missing conformance/runner.py")
+
+    for raw_target in _MARKDOWN_LINK.findall(text):
+        target = raw_target.strip().split()[0]
+        if target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        rel = target.split("#", 1)[0]
+        if not rel:
+            continue
+        resolved = (guide_path.parent / rel).resolve()
+        if not resolved.exists():
+            errors.append(f"MIGRATION_GUIDE.md has broken relative link: {raw_target!r}")
+
+    return errors
+
+
 CHECKS = (
     ("refs", check_refs),
     ("readme example", check_readme_example),
     ("auth docs", check_auth_docs),
     ("registry integrity", check_registry_integrity),
     ("strict schema", check_strict_schema_contract),
+    ("event model doc", check_event_model_doc),
+    ("sdk conformance enums", check_sdk_conformance_enums),
+    ("lifecycle state alignment", check_lifecycle_state_alignment),
+    ("config precedence alignment", check_config_precedence_alignment),
+    ("readme fences and contract snippet", check_readme_fences_and_contract_snippet),
+    ("migration guide", check_migration_guide),
 )
 
 
