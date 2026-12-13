@@ -123,6 +123,19 @@ func NewLQLCompilerUnavailable(err error) error {
 	return &LQLCompileError{Unavailable: true, Err: err}
 }
 
+func writeLQLCompileError(w http.ResponseWriter, requestID string, err error) {
+	var compileErr *LQLCompileError
+	if errors.As(err, &compileErr) && !compileErr.Unavailable {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       "lql_compile_failed",
+			"diagnostics": compileErr.Diagnostics,
+		})
+		return
+	}
+	log.Error().Err(err).Str("request_id", requestID).Msg("lql compiler unavailable")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+}
+
 // HandleLQLQuery handles source-only POST /lql/query. It never executes the
 // caller's source as SQL; only a plan returned by LQLCompiler reaches DuckDB.
 func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) {
@@ -177,16 +190,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		},
 	})
 	if err != nil {
-		var compileErr *LQLCompileError
-		if errors.As(err, &compileErr) && !compileErr.Unavailable {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":       "lql_compile_failed",
-				"diagnostics": compileErr.Diagnostics,
-			})
-		} else {
-			log.Error().Err(err).Str("request_id", requestID).Msg("lql compiler unavailable")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
-		}
+		writeLQLCompileError(w, requestID, err)
 		return
 	}
 	if strings.TrimSpace(plan.SQL) == "" {
