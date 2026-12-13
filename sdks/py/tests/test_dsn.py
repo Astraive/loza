@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from loza.core.dsn import LozaDSN, parse, resolve_endpoint
+from loza.core.dsn import parse, resolve_endpoint
 
 
 _TEST_CASES_PATH = Path(__file__).resolve().parents[3] / "spec" / "dsn" / "test-cases.json"

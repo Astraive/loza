@@ -230,13 +230,14 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
+	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
 		Target: connection.Backend(), Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
 		Schema: schemaDoc,
 	})
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "lql_compile_failed"})
+		writeLQLCompileError(w, requestID, err)
 		return
 	}
 	execArgs := planExecutionArgs(plan, connection.Backend())

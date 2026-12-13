@@ -37,11 +37,15 @@ class FakeResponse:
 
 
 def make_client(**kwargs: Any) -> Client:
-    config = ConnectionConfig(endpoint="https://collector.example", collector="demo", **kwargs)
+    config = ConnectionConfig(
+        endpoint="https://collector.example", collector="demo", **kwargs
+    )
     return Client(config)
 
 
-def install_response(monkeypatch: pytest.MonkeyPatch, payload: bytes, status: int = 200) -> list[Any]:
+def install_response(
+    monkeypatch: pytest.MonkeyPatch, payload: bytes, status: int = 200
+) -> list[Any]:
     captured: list[Any] = []
 
     def urlopen(request: Any, timeout: float) -> FakeResponse:
@@ -53,7 +57,10 @@ def install_response(monkeypatch: pytest.MonkeyPatch, payload: bytes, status: in
 
 
 def test_query_models_expose_serialization_and_collection_protocols() -> None:
-    assert QueryValue("seven", "string").as_json() == {"type": "string", "value": "seven"}
+    assert QueryValue("seven", "string").as_json() == {
+        "type": "string",
+        "value": "seven",
+    }
 
     result = QueryResult([QueryColumn("id")], [{"id": "evt-1"}])
     assert result.row_count == 1
@@ -68,7 +75,10 @@ def test_query_models_expose_serialization_and_collection_protocols() -> None:
 @pytest.mark.parametrize(
     ("dsn", "endpoint"),
     [
-        ("loza://team.example/events?env=prod&service=worker", "https://team.example:443"),
+        (
+            "loza://team.example/events?env=prod&service=worker",
+            "https://team.example:443",
+        ),
         ("loza://localhost/events", "http://localhost:9308"),
         ("loza://127.0.0.1/events?tls=true", "https://127.0.0.1:9308"),
         ("loza://127.0.0.1/events?tls=false", "http://127.0.0.1:9308"),
@@ -76,7 +86,9 @@ def test_query_models_expose_serialization_and_collection_protocols() -> None:
         ("loza://team.example/events?tls=auto", "https://team.example:443"),
     ],
 )
-def test_dsn_normalization_selects_tls_and_default_ports(dsn: str, endpoint: str) -> None:
+def test_dsn_normalization_selects_tls_and_default_ports(
+    dsn: str, endpoint: str
+) -> None:
     parsed = _parse_dsn(dsn)
     assert parsed["endpoint"] == endpoint
     assert parsed["collector"] == "events"
@@ -99,7 +111,9 @@ def test_dsn_ipv6_host_is_bracketed_in_endpoint(dsn: str, endpoint: str) -> None
 
 
 def test_dsn_normalization_decodes_credentials_and_query_options() -> None:
-    parsed = _parse_dsn("loza://user%40name:p%40ss@team.example/team-prod?env=prod&service=worker")
+    parsed = _parse_dsn(
+        "loza://user%40name:p%40ss@team.example/team-prod?env=prod&service=worker"
+    )
     assert parsed == {
         "endpoint": "https://team.example:443",
         "collector": "team-prod",
@@ -132,8 +146,12 @@ def test_invalid_dsn_values_are_rejected(dsn: str) -> None:
         _parse_dsn(dsn)
 
 
-def test_client_applies_dsn_and_environment_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LOZA_DSN", "loza://dsn.example/from-dsn?env=dsn-env&service=dsn-service")
+def test_client_applies_dsn_and_environment_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "LOZA_DSN", "loza://dsn.example/from-dsn?env=dsn-env&service=dsn-service"
+    )
     monkeypatch.setenv("LOZA_API_KEY", "env-api")
     monkeypatch.setenv("LOZA_USERNAME", "env-user")
     monkeypatch.setenv("LOZA_PASSWORD", "env-pass")
@@ -224,14 +242,21 @@ def test_invalid_dsn_is_wrapped_as_configuration_error() -> None:
     "config",
     [
         ConnectionConfig(endpoint="ftp://collector.example", collector="demo"),
-
-
-        ConnectionConfig(endpoint="https://user:pass@collector.example", collector="demo"),
+        ConnectionConfig(
+            endpoint="https://user:pass@collector.example", collector="demo"
+        ),
         ConnectionConfig(endpoint="https://collector.example", collector="$demo"),
         ConnectionConfig(endpoint="https://collector.example", collector="bad slug"),
         ConnectionConfig(endpoint="https://collector.example", collector="x" * 129),
-        ConnectionConfig(endpoint="https://collector.example", collector="demo", username="user"),
-        ConnectionConfig(endpoint="http://collector.example", collector="demo", username="user", password="pass"),
+        ConnectionConfig(
+            endpoint="https://collector.example", collector="demo", username="user"
+        ),
+        ConnectionConfig(
+            endpoint="http://collector.example",
+            collector="demo",
+            username="user",
+            password="pass",
+        ),
     ],
 )
 def test_invalid_client_configuration_is_categorized(config: ConnectionConfig) -> None:
@@ -249,13 +274,27 @@ def test_invalid_client_configuration_is_categorized(config: ConnectionConfig) -
 )
 def test_credentials_over_remote_http_require_tls(credentials: dict[str, Any]) -> None:
     with pytest.raises(QueryError) as caught:
-        Client(ConnectionConfig(endpoint="http://collector.example", collector="demo", **credentials))
+        Client(
+            ConnectionConfig(
+                endpoint="http://collector.example", collector="demo", **credentials
+            )
+        )
     assert caught.value.category == ErrorCategory.INVALID_CONFIGURATION
 
 
-@pytest.mark.parametrize("endpoint", ["http://localhost:9308", "http://127.0.0.1:9308", "http://[::1]:9308", "https://collector.example"])
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://localhost:9308",
+        "http://127.0.0.1:9308",
+        "http://[::1]:9308",
+        "https://collector.example",
+    ],
+)
 def test_api_key_over_localhost_or_https_is_allowed(endpoint: str) -> None:
-    client = Client(ConnectionConfig(endpoint=endpoint, collector="demo", api_key="secret"))
+    client = Client(
+        ConnectionConfig(endpoint=endpoint, collector="demo", api_key="secret")
+    )
     assert client._api_key == "secret"
 
 
@@ -276,19 +315,32 @@ def test_query_rejects_blank_source() -> None:
     assert caught.value.category == ErrorCategory.INVALID_CONFIGURATION
 
 
-def test_localhost_basic_auth_is_allowed_and_uses_basic_header(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_localhost_basic_auth_is_allowed_and_uses_basic_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     captured = install_response(monkeypatch, b'{"columns":[],"rows":[]}')
-    client = Client(ConnectionConfig(endpoint="http://localhost", collector="demo", username="user", password="pass"))
+    client = Client(
+        ConnectionConfig(
+            endpoint="http://localhost",
+            collector="demo",
+            username="user",
+            password="pass",
+        )
+    )
 
     result = client.query("from events")
 
     assert result.rows == []
     request, timeout = captured[0]
     assert timeout == 30.0
-    assert request.headers["Authorization"] == "Basic " + base64.b64encode(b"user:pass").decode("ascii")
+    assert request.headers["Authorization"] == "Basic " + base64.b64encode(
+        b"user:pass"
+    ).decode("ascii")
 
 
-def test_query_serializes_parameters_clamps_limit_and_encodes_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_query_serializes_parameters_clamps_limit_and_encodes_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     payload = json.dumps(
         {
             "columns": ["id", {"name": "count", "type": "int", "nullable": True}],
@@ -310,7 +362,14 @@ def test_query_serializes_parameters_clamps_limit_and_encodes_headers(monkeypatc
 
     result = client.query(
         "from events | where id = $id",
-        {"id": QueryValue("evt-1", "string"), "none": None, "flag": True, "count": 2, "ratio": 1.5, "text": "x"},
+        {
+            "id": QueryValue("evt-1", "string"),
+            "none": None,
+            "flag": True,
+            "count": 2,
+            "ratio": 1.5,
+            "text": "x",
+        },
         5000,
     )
 
@@ -347,7 +406,9 @@ def test_query_sends_low_limit_as_one(monkeypatch: pytest.MonkeyPatch) -> None:
         (urllib.error.URLError("offline"), ErrorCategory.TRANSPORT),
     ],
 )
-def test_query_maps_transport_failures(monkeypatch: pytest.MonkeyPatch, exception: BaseException, category: ErrorCategory) -> None:
+def test_query_maps_transport_failures(
+    monkeypatch: pytest.MonkeyPatch, exception: BaseException, category: ErrorCategory
+) -> None:
     def urlopen(_request: Any, timeout: float) -> FakeResponse:
         raise exception
 
@@ -361,13 +422,25 @@ def test_query_maps_transport_failures(monkeypatch: pytest.MonkeyPatch, exceptio
 def test_query_rejects_oversized_response(monkeypatch: pytest.MonkeyPatch) -> None:
     install_response(monkeypatch, b"0123456789")
     with pytest.raises(QueryError) as caught:
-        Client(ConnectionConfig(endpoint="https://collector.example", collector="demo", max_response_bytes=5)).query("from events")
+        Client(
+            ConnectionConfig(
+                endpoint="https://collector.example",
+                collector="demo",
+                max_response_bytes=5,
+            )
+        ).query("from events")
     assert caught.value.category == ErrorCategory.MALFORMED_RESPONSE
     assert "size limit" in str(caught.value)
 
 
-def test_query_maps_non_http_error_status_from_response(monkeypatch: pytest.MonkeyPatch) -> None:
-    install_response(monkeypatch, b'{"message":"execution failed","diagnostics":[{"line":1}]}', status=500)
+def test_query_maps_non_http_error_status_from_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install_response(
+        monkeypatch,
+        b'{"message":"execution failed","diagnostics":[{"line":1}]}',
+        status=500,
+    )
     with pytest.raises(QueryError) as caught:
         make_client().query("from events")
     assert caught.value.category == ErrorCategory.EXECUTION
@@ -378,16 +451,39 @@ def test_query_maps_non_http_error_status_from_response(monkeypatch: pytest.Monk
 @pytest.mark.parametrize(
     ("status", "payload", "category", "message"),
     [
-        (400, b'{"error":"bad query","diagnostics":[]}', ErrorCategory.DIAGNOSTICS, "bad query"),
-        (401, b'{"message":"unauthorized"}', ErrorCategory.AUTHENTICATION, "unauthorized"),
+        (
+            400,
+            b'{"error":"bad query","diagnostics":[]}',
+            ErrorCategory.DIAGNOSTICS,
+            "bad query",
+        ),
+        (
+            401,
+            b'{"message":"unauthorized"}',
+            ErrorCategory.AUTHENTICATION,
+            "unauthorized",
+        ),
         (403, b"not-json", ErrorCategory.SCOPE, "LQL query failed with HTTP 403"),
-        (503, b'{"error":"compiler down"}', ErrorCategory.COMPILER_UNAVAILABLE, "compiler down"),
+        (
+            503,
+            b'{"error":"compiler down"}',
+            ErrorCategory.COMPILER_UNAVAILABLE,
+            "compiler down",
+        ),
         (500, b'{"message":"boom"}', ErrorCategory.EXECUTION, "boom"),
     ],
 )
-def test_query_maps_http_error_statuses(status: int, payload: bytes, category: ErrorCategory, message: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_query_maps_http_error_statuses(
+    status: int,
+    payload: bytes,
+    category: ErrorCategory,
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def urlopen(_request: Any, timeout: float) -> Any:
-        raise urllib.error.HTTPError("https://collector.example", status, "failed", {}, io.BytesIO(payload))
+        raise urllib.error.HTTPError(
+            "https://collector.example", status, "failed", {}, io.BytesIO(payload)
+        )
 
     monkeypatch.setattr("lql_client.client.urllib.request.urlopen", urlopen)
     with pytest.raises(QueryError) as caught:
@@ -416,9 +512,13 @@ def test_http_error_coerces_non_object_json_bodies(payload: bytes) -> None:
     assert error.diagnostics == []
 
 
-def test_query_surfaces_query_error_for_non_object_json_error_body(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_query_surfaces_query_error_for_non_object_json_error_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def urlopen(_request: Any, timeout: float) -> Any:
-        raise urllib.error.HTTPError("https://collector.example", 400, "failed", {}, io.BytesIO(b"[]"))
+        raise urllib.error.HTTPError(
+            "https://collector.example", 400, "failed", {}, io.BytesIO(b"[]")
+        )
 
     monkeypatch.setattr("lql_client.client.urllib.request.urlopen", urlopen)
     with pytest.raises(QueryError) as caught:
@@ -442,7 +542,9 @@ def test_query_surfaces_query_error_for_non_object_json_error_body(monkeypatch: 
         b'{"columns":[],"rows":[],"row_count":"many"}',
     ],
 )
-def test_query_rejects_empty_and_malformed_result_envelopes(monkeypatch: pytest.MonkeyPatch, payload: bytes) -> None:
+def test_query_rejects_empty_and_malformed_result_envelopes(
+    monkeypatch: pytest.MonkeyPatch, payload: bytes
+) -> None:
     install_response(monkeypatch, payload)
     with pytest.raises(QueryError) as caught:
         make_client().query("from events")
@@ -450,7 +552,9 @@ def test_query_rejects_empty_and_malformed_result_envelopes(monkeypatch: pytest.
     assert isinstance(caught.value.__cause__, (KeyError, TypeError, ValueError))
 
 
-def test_query_decodes_structured_columns_and_empty_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_query_decodes_structured_columns_and_empty_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     payload = b'{"columns":[{"name":"name"}],"rows":[],"row_count":0}'
     install_response(monkeypatch, payload)
     result = make_client().query("from events", parameters={}, limit=10)
@@ -465,7 +569,13 @@ def test_collector_validation_and_query_error_fields() -> None:
     assert not _valid_collector("demo space")
 
     cause = ValueError("bad")
-    error = QueryError("failed", category=ErrorCategory.EXECUTION, status=500, diagnostics=[{"x": 1}], cause=cause)
+    error = QueryError(
+        "failed",
+        category=ErrorCategory.EXECUTION,
+        status=500,
+        diagnostics=[{"x": 1}],
+        cause=cause,
+    )
     assert error.category == ErrorCategory.EXECUTION
     assert error.status == 500
     assert error.diagnostics == [{"x": 1}]
