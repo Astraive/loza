@@ -482,14 +482,12 @@ Use `loza maturity` to view current command stability levels.
 | `worker`     | beta         | Worker mode working, distribution may be refined |
 | `sinks`      | beta         | Sink listing, inspection, and test checks        |
 | `dlq`        | beta         | DLQ inspection, deletion, and replay             |
-| `quarantine` | beta         | Quarantined event listing, replay, and deletion  |
 | `keys`       | beta         | API key creation, revocation, and rotation       |
 | `replay`     | beta         | DLQ/spool replay working                         |
 | `delete`     | beta         | GDPR deletion available, SLOs TBD                |
 | `audit`      | beta         | Audit/PII discovery available                    |
 | `deploy`     | beta         | Docker/Compose/K8s/Helm asset management         |
 | `incident`   | beta         | Cortex incident reconstruction                   |
-| `watch`      | experimental | Live event watcher with filters                  |
 | `export`     | experimental | Format support may change                        |
 | `doctor`     | experimental | Environment checks in progress                   |
 | `dashboard`  | experimental | Grafana dashboard asset installation             |

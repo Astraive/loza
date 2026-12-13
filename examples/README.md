@@ -23,7 +23,7 @@ Then run the example for your SDK:
 cd examples/quickstart/go && go run main.go
 pip install -e sdks/py && (cd examples/quickstart/py && python main.py)
 cd examples/quickstart/rs && cargo run
-cd examples/quickstart/js && bun src/main.ts
+(cd sdks/js && bun install && bun run build) && cd examples/quickstart/js && bun install && bun src/main.ts
 ```
 
 Or run the Python quickstart without installing into the environment:
