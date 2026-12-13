@@ -183,35 +183,100 @@ func ComposeRedactors(redactors ...Redactor) Redactor {
 	return &compositeRedactor{redactors: filtered}
 }
 
-// applyRedactor walks event attrs and applies the redactor to a cloned payload.
+// applyRedactor walks event attrs and applies the redactor without mutating
+// the input slice.
 func applyRedactor(attrs []Attr, r Redactor) []Attr {
-	if r == nil {
-		return attrs
+	out, _ := applyRedactorCOW(attrs, r)
+	return out
+}
+
+// applyRedactorCOW walks attrs and applies r copy-on-write. It allocates a new
+// slice only on the first drop or modification, returning (attrs, false) with
+// zero allocations when no rule matches.
+func applyRedactorCOW(attrs []Attr, r Redactor) ([]Attr, bool) {
+	if r == nil || len(attrs) == 0 {
+		return attrs, false
 	}
-	out := cloneAttrs(attrs)
-	dst := out[:0]
-	for i := range out {
-		a := out[i]
+	var out []Attr
+	mutated := false
+	for i := range attrs {
+		a := attrs[i]
 		if a.Kind == KindGroup {
 			if children, ok := a.Value.([]Attr); ok {
-				a.Value = applyRedactor(children, r)
+				newChildren, childMutated := applyRedactorCOW(children, r)
+				if childMutated {
+					if !mutated {
+						out = make([]Attr, i, len(attrs))
+						copy(out, attrs[:i])
+						mutated = true
+					}
+					a.Value = newChildren
+				}
 			}
-			dst = append(dst, a)
+			if mutated {
+				out = append(out, a)
+			}
 			continue
 		}
 		newVal, keep := r.Redact(a.Key, a.Value)
 		if !keep {
+			if !mutated {
+				out = make([]Attr, i, len(attrs)-1)
+				copy(out, attrs[:i])
+				mutated = true
+			}
 			continue
 		}
 		if newVal != noRedaction {
-			a.Value = newVal
-			if _, isStr := newVal.(string); isStr {
-				a.Kind = KindString
+			_, isStr := newVal.(string)
+			changed := !sameScalarValue(a.Value, newVal) || (isStr && a.Kind != KindString)
+			if changed {
+				if !mutated {
+					out = make([]Attr, i, len(attrs))
+					copy(out, attrs[:i])
+					mutated = true
+				}
+				a.Value = newVal
+				if isStr {
+					a.Kind = KindString
+				}
 			}
 		}
-		dst = append(dst, a)
+		if mutated {
+			out = append(out, a)
+		}
 	}
-	return dst
+	if !mutated {
+		return attrs, false
+	}
+	return out, true
+}
+
+func sameScalarValue(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	switch av := a.(type) {
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case int:
+		bv, ok := b.(int)
+		return ok && av == bv
+	case int64:
+		bv, ok := b.(int64)
+		return ok && av == bv
+	case uint64:
+		bv, ok := b.(uint64)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		return ok && av == bv
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	}
+	return false
 }
 
 // patternRedactor matches keys against regex patterns and replaces values.
