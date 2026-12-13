@@ -274,7 +274,7 @@ func traceContextWithState(t *testing.T, tracestate string) context.Context {
 		if !ok {
 			return false
 		}
-		if tp := FormatTraceparent(tc.traceID, tc.spanID, true); tp != "" {
+		if tp, ok := FormatTraceparent(tc.traceID, tc.spanID, "01", "00"); ok {
 			header.Set("traceparent", tp)
 			if tc.tracestate != "" {
 				header.Set("tracestate", tc.tracestate)

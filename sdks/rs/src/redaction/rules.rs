@@ -24,10 +24,21 @@ pub fn redact(mut value: Value, redactor: &RedactorConfig) -> Value {
             let refs: Vec<_> = keys.iter().map(String::as_str).collect();
             redact_keys(&mut value, &refs, RedactionMode::Mask)
         }
+        #[cfg(feature = "regex")]
+        RedactorConfig::KeyPatterns(compiled) => {
+            walk_key_patterns(&mut value, compiled);
+            value
+        }
+        #[cfg(feature = "regex")]
+        RedactorConfig::ValuePatterns(compiled) => {
+            walk_patterns(&mut value, compiled);
+            value
+        }
         RedactorConfig::Patterns(patterns) => {
             redact_patterns(&mut value, patterns);
             value
         }
+        RedactorConfig::InvalidPattern(_) => value,
         RedactorConfig::Compose(redactors) => redactors.iter().fold(value, redact),
         RedactorConfig::AllowKeys(keys) => {
             let refs: Vec<_> = keys.iter().map(String::as_str).collect();
@@ -45,7 +56,7 @@ pub enum RedactionMode {
 }
 
 fn redact_keys(value: &mut Value, keys: &[&str], mode: RedactionMode) -> Value {
-    walk(value, keys, &mode);
+    walk(value, None, keys, &mode);
     value.clone()
 }
 
@@ -106,6 +117,28 @@ fn redact_patterns(_value: &mut Value, patterns: &[String]) {
 }
 
 #[cfg(feature = "regex")]
+fn walk_key_patterns(value: &mut Value, patterns: &[regex::Regex]) {
+    match value {
+        Value::Object(map) => {
+            let names: Vec<_> = map.keys().cloned().collect();
+            for key in names {
+                if patterns.iter().any(|pat| pat.is_match(&key)) {
+                    map.insert(key, Value::String("[REDACTED]".to_string()));
+                } else if let Some(child) = map.get_mut(&key) {
+                    walk_key_patterns(child, patterns);
+                }
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                walk_key_patterns(child, patterns);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "regex")]
 fn walk_patterns(value: &mut Value, patterns: &[regex::Regex]) {
     match value {
         Value::Object(map) => {
@@ -131,12 +164,16 @@ fn walk_patterns(value: &mut Value, patterns: &[regex::Regex]) {
     }
 }
 
-fn walk(value: &mut Value, keys: &[&str], mode: &RedactionMode) {
+fn walk(value: &mut Value, prefix: Option<&str>, keys: &[&str], mode: &RedactionMode) {
     match value {
         Value::Object(map) => {
             let names: Vec<_> = map.keys().cloned().collect();
             for key in names {
-                if matches_key(&key, keys) {
+                let full_key = match prefix {
+                    Some(p) => format!("{p}.{key}"),
+                    None => key.clone(),
+                };
+                if matches_key(&full_key, keys) {
                     match mode {
                         RedactionMode::Replace => {
                             map.insert(key, Value::String("[REDACTED]".to_string()));
@@ -163,13 +200,13 @@ fn walk(value: &mut Value, keys: &[&str], mode: &RedactionMode) {
                         }
                     }
                 } else if let Some(child) = map.get_mut(&key) {
-                    walk(child, keys, mode);
+                    walk(child, Some(&full_key), keys, mode);
                 }
             }
         }
         Value::Array(values) => {
             for child in values {
-                walk(child, keys, mode);
+                walk(child, prefix, keys, mode);
             }
         }
         _ => {}

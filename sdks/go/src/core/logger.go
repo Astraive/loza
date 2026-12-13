@@ -574,16 +574,41 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 		return &EventClosedError{EventID: ev.EventID, State: state}
 	}
 
-	// Sampling
-	if cfg.Sampler != nil && !cfg.Sampler.ShouldSample(ev) {
-		if err := ev.beginEmit(); err != nil {
-			return err
+	// Sampling: honor valid W3C trace_flags sampled bit when present; otherwise
+	// evaluate the configured local sampler and record the decision into TraceFlags.
+	ev.MuLock()
+	existingTraceFlags := ev.TraceFlags
+	ev.MuUnlock()
+	if sampled, hasW3CFlags := IsSampledTraceFlags(existingTraceFlags); hasW3CFlags {
+		if !sampled {
+			if err := ev.beginEmit(); err != nil {
+				return err
+			}
+			notifyDrop("sampled")
+			if ev.markEmitted() {
+				releaseEventSlot()
+			}
+			return nil
 		}
-		notifyDrop("sampled_out")
-		if ev.markEmitted() {
-			releaseEventSlot()
+	} else {
+		sampled := cfg.Sampler == nil || cfg.Sampler.ShouldSample(ev)
+		ev.MuLock()
+		if sampled {
+			ev.TraceFlags = "01"
+		} else {
+			ev.TraceFlags = "00"
 		}
-		return nil
+		ev.MuUnlock()
+		if !sampled {
+			if err := ev.beginEmit(); err != nil {
+				return err
+			}
+			notifyDrop("sampled_out")
+			if ev.markEmitted() {
+				releaseEventSlot()
+			}
+			return nil
+		}
 	}
 	if cfg.Strict {
 		if err := validateStrictEvent(ev, cfg); err != nil {

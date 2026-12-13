@@ -111,3 +111,33 @@ func TestOTelBridgeInjectsTraceparentAndTracestate(t *testing.T) {
 		t.Fatalf("roundtripper tracestate = %q, want vendor=value", base.req.Header.Get("tracestate"))
 	}
 }
+
+func TestOTelBridgeTakesPrecedenceOverStandaloneEventTrace(t *testing.T) {
+	RegisterBridge()
+
+	logger, err := loza.New(loza.Config{Service: "go-otel-precedence", Sinks: []loza.Sink{loza.NoopSink()}})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	evCtx := logger.StartEvent(context.Background(), loza.Params{Event: "standalone.op"})
+
+	otelTraceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otelSpanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    otelTraceID,
+		SpanID:     otelSpanID,
+		TraceFlags: trace.FlagsSampled,
+	})
+	otelCtx := trace.ContextWithSpanContext(evCtx, sc)
+	otelHeaders := loza.InjectHTTPHeaderCarrier(otelCtx, http.Header{})
+	want := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	if got := otelHeaders.Get("traceparent"); got != want {
+		t.Errorf("OTel interop traceparent = %q, want %q", got, want)
+	}
+}

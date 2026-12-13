@@ -93,13 +93,13 @@ func TestExtractHTTPHeaderAttrsTraceparentFallback(t *testing.T) {
 }
 
 func TestParseTraceparentValidation(t *testing.T) {
-	if _, _, _, ok := ParseTraceparent("00-00000000000000000000000000000000-0202020202020202-01"); ok {
+	if _, ok := ParseTraceparent("00-00000000000000000000000000000000-0202020202020202-01"); ok {
 		t.Fatal("expected all-zero trace id to be rejected")
 	}
-	if _, _, _, ok := ParseTraceparent("ff-01010101010101010101010101010101-0202020202020202-01"); ok {
+	if _, ok := ParseTraceparent("ff-01010101010101010101010101010101-0202020202020202-01"); ok {
 		t.Fatal("expected version ff to be rejected")
 	}
-	if _, _, _, ok := ParseTraceparent("invalid"); ok {
+	if _, ok := ParseTraceparent("invalid"); ok {
 		t.Fatal("expected malformed traceparent to be rejected")
 	}
 }
