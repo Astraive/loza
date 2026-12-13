@@ -743,6 +743,7 @@ func gzipBody(body []byte) ([]byte, error) {
 // HTTPBatchSinkConfig configures the HTTP batch sink.
 type HTTPBatchSinkConfig struct {
 	Endpoint      string
+	Method        string
 	Headers       map[string]string
 	BasicUsername string
 	BasicPassword string
@@ -797,6 +798,9 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		return nil, err
 	}
 	cfg.Endpoint = safeCollectorEndpoint(cfg.Endpoint)
+	if strings.TrimSpace(cfg.Method) == "" {
+		cfg.Method = http.MethodPost
+	}
 	if cfg.BasicUsername != "" {
 		if cfg.Headers == nil {
 			cfg.Headers = make(map[string]string)
@@ -865,6 +869,12 @@ func (s *httpBatchSink) notifyDrops(reason string, count int) {
 	}
 	for range count {
 		s.cfg.OnDrop(reason)
+	}
+}
+
+func (s *httpBatchSink) notifyDropped(dropped int) {
+	if dropped > 0 && s.cfg.OnError != nil {
+		s.cfg.OnError(fmt.Errorf("httpbatch: buffer full, dropped %d events", dropped))
 	}
 }
 
@@ -962,6 +972,7 @@ func (s *httpBatchSink) Flush(ctx context.Context) error {
 		flushLocked = false
 		s.flushMu.Unlock()
 		s.notifyDrops("buffer_overflow_drop_oldest", dropped)
+		s.notifyDropped(dropped)
 		return err
 	}
 	return nil
@@ -1023,7 +1034,7 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte, contentType st
 		}
 		body = b.Bytes()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, s.cfg.Method, s.cfg.Endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

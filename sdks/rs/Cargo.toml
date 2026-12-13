@@ -25,16 +25,18 @@ tower = { version = "0.4", optional = true }
 http = { version = "1", optional = true }
 hyper = { version = "1", optional = true }
 tracing = { version = "0.1", optional = true }
+tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
 sha2 = "0.10"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "time"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [features]
 default = []
 regex = ["dep:regex"]
+tokio = ["dep:tokio"]
 actix = ["dep:actix-web", "dep:futures-util"]
 axum = ["dep:axum", "dep:tower", "dep:hyper", "dep:tracing"]
 tower = ["dep:tower", "dep:http", "dep:futures-util"]

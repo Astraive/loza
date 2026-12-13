@@ -54,6 +54,8 @@ type PublicHandlerSet interface {
 	HandleDatabaseConnections(http.ResponseWriter, *http.Request)
 	HandleDatabaseConnectionTest(http.ResponseWriter, *http.Request)
 	HandleDatabaseQuery(http.ResponseWriter, *http.Request)
+	HandleErrorGroupsTriageList(http.ResponseWriter, *http.Request)
+	HandleErrorGroupTriageUpsert(http.ResponseWriter, *http.Request)
 }
 
 // RouteProtector wraps an http.Handler with a permission check.
@@ -235,6 +237,8 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("POST", "/database/connections/{name}/test", http.HandlerFunc(handlers.HandleDatabaseConnectionTest), "events:read", "events:read")
 	dataRoute("POST", "/database/query", http.HandlerFunc(handlers.HandleDatabaseQuery), "events:read", "events:read")
 	dataRoute("GET", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintList), "schema:read", "events:read")
+	dataRoute("GET", "/error-groups/triage", http.HandlerFunc(handlers.HandleErrorGroupsTriageList), "events:read", "events:read")
+	dataRoute("PUT", "/error-groups/{fingerprint}/triage", http.HandlerFunc(handlers.HandleErrorGroupTriageUpsert), "schema:write", "project:admin")
 
 	// ── Tail (events:read) ───────────────────────────────────────────────
 	dataRoute("GET", "/tail", http.HandlerFunc(handlers.HandleTail), "events:read", "events:read")

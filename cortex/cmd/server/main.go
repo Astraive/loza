@@ -93,6 +93,7 @@ func main() {
 	cortexSrv := httpserver.New(cfg, stor, graphStore)
 	defer cortexSrv.Stop()
 	analyzerDone := cortexSrv.StartAnalyzer(processCtx)
+	alertSchedulerDone := cortexSrv.StartAlertScheduler(processCtx)
 
 	syncDone := startCollectorSync(processCtx, cfg.Collector, syncProcessor)
 	if cfg.Collector.SourceOfTruth && cfg.Collector.Mode == "pull" {
@@ -134,6 +135,9 @@ func main() {
 
 	<-analyzerDone
 	log.Info().Msg("Correlation analyzer stopped")
+
+	<-alertSchedulerDone
+	log.Info().Msg("Alert scheduler stopped")
 
 	<-syncDone
 	log.Info().Msg("Collector source-of-truth sync stopped")
