@@ -6,8 +6,61 @@ import (
 	"testing"
 )
 
+func TestCORSFailClosedByDefault(t *testing.T) {
+	handler := CORS([]string{"https://lozana.example.com", "http://localhost:5173", "*"}, false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+
+	allowed := []string{
+		"https://lozana.example.com",
+		"http://localhost:5173", // Explicitly listed loopback origin must still work.
+	}
+	for _, origin := range allowed {
+		t.Run("allow "+origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
+			req.Header.Set("Origin", origin)
+			req.Header.Set("Access-Control-Request-Method", http.MethodGet)
+			req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, X-Request-Id")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("preflight status = %d, want 200", rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != origin {
+				t.Fatalf("Access-Control-Allow-Origin = %q, want %q", got, origin)
+			}
+		})
+	}
+
+	denied := []string{
+		"http://localhost",
+		"http://localhost:9999",
+		"http://127.0.0.1:4173",
+		"http://[::1]:3000",
+		"https://evil.example.com",
+		"*",
+	}
+	for _, origin := range denied {
+		t.Run("reject "+origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/incidents", nil)
+			req.Header.Set("Origin", origin)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("origin %q status = %d, want 403", origin, rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("origin %q: expected no Access-Control-Allow-Origin header, got %q", origin, got)
+			}
+		})
+	}
+}
+
 func TestCORSAllowedAndLoopbackOrigins(t *testing.T) {
-	handler := CORS([]string{"https://lozana.example.com", "*"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := CORS([]string{"https://lozana.example.com", "*"}, true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -67,7 +120,7 @@ func TestCORSAllowedAndLoopbackOrigins(t *testing.T) {
 
 func TestCORSNoOriginPassesThrough(t *testing.T) {
 	called := false
-	handler := CORS(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := CORS(nil, false)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
 		w.WriteHeader(http.StatusOK)
 	}))

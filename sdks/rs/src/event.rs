@@ -350,6 +350,110 @@ impl ContextSource for ContextCarrier {
     }
 }
 
+/// A thread-safe, cloneable handle to a live [`EventContext`].
+///
+/// Cloning an `EventHandle` shares the same underlying event rather than
+/// detaching a copy, so enrichments made from route handlers, downstream async
+/// helpers, or HTTP request extensions are all recorded on the single event
+/// emitted when the request completes.
+#[derive(Clone, Debug)]
+pub struct EventHandle {
+    inner: Arc<Mutex<EventContext>>,
+}
+
+impl EventHandle {
+    /// Wrap an [`EventContext`] in a shared thread-safe handle.
+    pub fn new(ctx: EventContext) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ctx)),
+        }
+    }
+
+    /// Borrow the underlying [`EventContext`] for reading.
+    ///
+    /// Recovers transparently if the lock was poisoned so telemetry never
+    /// panics or alters application behavior.
+    pub fn with<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&EventContext) -> R,
+    {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&guard)
+    }
+
+    /// Borrow the underlying [`EventContext`] for mutation.
+    ///
+    /// Recovers transparently if the lock was poisoned so telemetry never
+    /// panics or alters application behavior.
+    pub fn with_mut<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut EventContext) -> R,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard)
+    }
+
+    /// Append a single [`Attr`] directly onto the live event.
+    pub fn append(&self, attr: Attr) {
+        self.with_mut(|ctx| ctx.append_attr(attr));
+    }
+
+    /// Append multiple [`Attr`]s directly onto the live event.
+    pub fn enrich(&self, attrs: &[Attr]) {
+        self.with_mut(|ctx| {
+            for attr in attrs {
+                ctx.append_attr(attr.clone());
+            }
+        });
+    }
+
+    /// Set a key/value attribute directly onto the live event.
+    pub fn set_attr(&self, key: impl Into<String>, value: impl Into<Value>) {
+        self.with_mut(|ctx| ctx.set_attr(key, value));
+    }
+
+    /// Merge a key/value pair into a canonical group on the live event.
+    pub fn merge_group(&self, group: &str, key: impl Into<String>, value: impl Into<Value>) {
+        self.with_mut(|ctx| ctx.merge_group(group, key, value));
+    }
+
+    /// Return a cloned snapshot of the current [`EventContext`].
+    pub fn snapshot(&self) -> EventContext {
+        self.with(|ctx| ctx.clone())
+    }
+
+    /// Return the event's unique ID.
+    pub fn event_id(&self) -> String {
+        self.with(|ctx| ctx.event_id.clone())
+    }
+
+    /// Return the event's request ID.
+    pub fn request_id(&self) -> String {
+        self.with(|ctx| ctx.request_id.clone())
+    }
+
+    /// Consume the handle and return the inner [`EventContext`], cloning only
+    /// if other clones of the handle are still alive.
+    pub fn into_inner(self) -> EventContext {
+        match Arc::try_unwrap(self.inner) {
+            Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+            Err(arc) => arc.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
+impl From<EventContext> for EventHandle {
+    fn from(ctx: EventContext) -> Self {
+        Self::new(ctx)
+    }
+}
+
+impl ContextSource for EventHandle {
+    fn inherit_params(&self, params: Params) -> Params {
+        self.with(|ctx| params.inherit_from(ctx))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct EventContext {
     pub timestamp: String,
