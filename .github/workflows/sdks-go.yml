@@ -88,7 +88,7 @@ jobs:
       - name: Install Python deps
         if: matrix.os == 'ubuntu-latest'
         run: |
-          pip install pytest
+          pip install pytest jsonschema
           pip install -e ../py
 
       - name: Setup Bun
@@ -135,8 +135,16 @@ jobs:
           $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration", "examples/httpbatch-to-collector")
           foreach ($module in $modules) {
             Push-Location $module
-            go build ./...
-            Pop-Location
+            try {
+              go build ./...
+              $exitCode = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+            if ($exitCode -ne 0) {
+              Write-Error "go build failed for $module (exit code $exitCode)"
+              exit $exitCode
+            }
           }
 
       - name: Vet (all modules)
@@ -145,8 +153,16 @@ jobs:
           $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration", "examples/httpbatch-to-collector")
           foreach ($module in $modules) {
             Push-Location $module
-            go vet ./...
-            Pop-Location
+            try {
+              go vet ./...
+              $exitCode = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+            if ($exitCode -ne 0) {
+              Write-Error "go vet failed for $module (exit code $exitCode)"
+              exit $exitCode
+            }
           }
 
       # --- Lint ---
@@ -167,8 +183,16 @@ jobs:
           $modules = @(".", "src/middleware", "src/integrations", "bench", "tests/integration", "examples/httpbatch-to-collector")
           foreach ($module in $modules) {
             Push-Location $module
-            go test ./... -count=1 -race
-            Pop-Location
+            try {
+              go test ./... -count=1 -race
+              $exitCode = $LASTEXITCODE
+            } finally {
+              Pop-Location
+            }
+            if ($exitCode -ne 0) {
+              Write-Error "go test failed for $module (exit code $exitCode)"
+              exit $exitCode
+            }
           }
 
 

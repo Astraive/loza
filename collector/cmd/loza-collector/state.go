@@ -189,6 +189,13 @@ func (s *collectorState) tryProcessBatchWithProcessor(ctx context.Context, rawEv
 	if s.processor == nil {
 		return nil, false, nil
 	}
+	if !s.processor.SupportsBatch() {
+		results := make([]processing.Result, len(rawEvents))
+		for i, raw := range rawEvents {
+			results[i] = s.processor.Process(ctx, raw)
+		}
+		return results, true, nil
+	}
 	return s.processor.ProcessBatch(ctx, rawEvents), true, nil
 }
 

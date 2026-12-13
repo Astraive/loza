@@ -41,6 +41,8 @@ const (
 	defaultIncidentsLimit = 20
 	minIncidentsLimit     = 1
 	maxIncidentsLimit     = 100
+	incidentsListPageSize = 200
+	maxIncidentsScan      = 5000
 )
 
 type Server struct {
@@ -401,6 +403,11 @@ func writeIngestionError(w http.ResponseWriter, err error) {
 	http.Error(w, "internal error", http.StatusInternalServerError)
 }
 
+type ListIncidentsResponse struct {
+	Incidents []*models.Incident `json:"incidents"`
+	Total     int                `json:"total"`
+}
+
 type ReconstructRequest struct {
 	IncidentID string `json:"incident_id"`
 	Mode       string `json:"mode"`
@@ -493,6 +500,11 @@ func parseIncidentsOffset(r *http.Request) (int, error) {
 }
 
 func (s *Server) ListIncidents(w http.ResponseWriter, r *http.Request) {
+	if s.incidents == nil {
+		http.Error(w, "incident store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+
 	limit, err := parseIncidentsLimit(r)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -504,25 +516,51 @@ func (s *Server) ListIncidents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.incidents == nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	severityFilter := strings.TrimSpace(r.URL.Query().Get("severity"))
+
+	filtered := make([]*models.Incident, 0)
+	for scanOffset := 0; scanOffset < maxIncidentsScan; scanOffset += incidentsListPageSize {
+		batch, err := s.incidents.List(r.Context(), incidentsListPageSize, scanOffset)
+		if err != nil {
+			log.Error().Err(err).Msg("failed to list incidents")
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		for _, inc := range batch {
+			if inc == nil {
+				continue
+			}
+			if statusFilter != "" && !strings.EqualFold(inc.Status, statusFilter) {
+				continue
+			}
+			if severityFilter != "" && !strings.EqualFold(inc.Severity, severityFilter) {
+				continue
+			}
+			filtered = append(filtered, inc)
+		}
+		if len(batch) < incidentsListPageSize {
+			break
+		}
 	}
 
-	incidents, err := s.incidents.List(r.Context(), limit, offset)
-	if err != nil {
-		log.Error().Err(err).Msg("list incidents failed")
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if incidents == nil {
-		incidents = []*models.Incident{}
+	total := len(filtered)
+	page := make([]*models.Incident, 0)
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = filtered[offset:end]
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(map[string]any{"incidents": incidents}); err != nil {
-		log.Error().Err(err).Msg("failed to encode incidents response")
+	if err := json.NewEncoder(w).Encode(ListIncidentsResponse{
+		Incidents: page,
+		Total:     total,
+	}); err != nil {
+		log.Error().Err(err).Msg("failed to encode incidents list response")
 	}
 }
 
