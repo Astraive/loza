@@ -269,12 +269,14 @@ from .event import (
 
 # errors — typed errors
 from .errors import (
+    DeliveryError,
     DuplicateEmitError,
     EventAlreadyFinishedError,
     EventClosedError,
     EventValidationError,
     ErrorInfo,
     LozaError,
+    MAX_ERROR_STACK_LENGTH,
 )
 
 # level — log levels

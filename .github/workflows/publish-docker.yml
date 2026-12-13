@@ -147,6 +147,25 @@ jobs:
           )"
           LQL_HANDSHAKE="$response" python -c 'import json, os; result=json.loads(os.environ["LQL_HANDSHAKE"]); assert result["result"]["compiler_version"] == "0.5.1", result'
 
+      - name: Scan image for vulnerabilities
+        id: scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.manifest.outputs.primary_tag }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Upload vulnerability scan artifact
+        if: ${{ always() && steps.scan.outcome != 'skipped' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-sarif-${{ inputs.component }}
+          path: trivy-results.sarif
+          if-no-files-found: ignore
+
   publish:
     needs: verify
     if: inputs.dry_run != true
@@ -155,8 +174,6 @@ jobs:
       contents: write
       packages: write
       id-token: write
-      security-events: write
-      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,23 +206,6 @@ jobs:
           provenance: true
           sbom: true
 
-      - name: Scan image for vulnerabilities
-        id: scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          image-ref: ${{ needs.verify.outputs.primary_tag }}
-          format: sarif
-          output: trivy-results.sarif
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
-
-      - name: Upload vulnerability scan
-        if: ${{ always() && steps.scan.outcome != 'skipped' }}
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
-        with:
-          sarif_file: trivy-results.sarif
-
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
@@ -215,9 +215,14 @@ jobs:
           TAGS: ${{ needs.verify.outputs.tags }}
         run: |
           set -euo pipefail
+          declare -A seen_images=()
           IFS=',' read -ra image_tags <<< "$TAGS"
           for tag in "${image_tags[@]}"; do
             image="${tag%%:*}"
+            if [[ -z "$image" || -n "${seen_images[$image]+x}" ]]; then
+              continue
+            fi
+            seen_images["$image"]=1
             cosign sign --yes "${image}@${DIGEST}"
           done
 
@@ -227,3 +232,26 @@ jobs:
           COMPONENT_TAG: ${{ needs.verify.outputs.tag }}
         run: |
           gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${COMPONENT_TAG}" -f "sha=${GITHUB_SHA}"
+
+  upload-sarif:
+    needs: verify
+    if: ${{ always() && inputs.dry_run != true && needs.verify.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - name: Download vulnerability scan artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: trivy-sarif-${{ inputs.component }}
+          path: .
+
+      - name: Upload vulnerability scan
+        if: ${{ hashFiles('trivy-results.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-${{ inputs.component }}

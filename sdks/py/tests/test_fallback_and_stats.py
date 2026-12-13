@@ -3,6 +3,8 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+import pytest
+
 import loza
 from loza.core.config import Config
 from loza.core.logger import Logger
@@ -127,9 +129,9 @@ def test_sync_fallback_sink_failure_calls_on_delivery_failed_once() -> None:
 
     ctx = logger.start_event(loza.Params(event="order.failed"))
     logger.finish(ctx, "success")
-    encoded = logger.emit(ctx)
+    with pytest.raises(loza.DeliveryError, match="fallback down"):
+        logger.emit(ctx)
 
-    assert encoded == ""
     assert fallback.calls == 1
     assert len(stats.emits) == 0
     assert len(stats.errors) == 2
@@ -234,7 +236,8 @@ def test_exploding_stats_handler_is_isolated_in_sync_and_async() -> None:
     sync_logger = Logger(sync_cfg)
     ctx = sync_logger.start_event(loza.Params(event="sync.boom"))
     sync_logger.finish(ctx, "success")
-    assert sync_logger.emit(ctx) == ""
+    with pytest.raises(loza.DeliveryError, match="fallback boom"):
+        sync_logger.emit(ctx)
 
     # Async path
     pipeline = Pipeline(

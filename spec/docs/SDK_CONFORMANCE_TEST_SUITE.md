@@ -68,57 +68,61 @@ python conformance_runner.py --matrix
 
 **Purpose**: Verify event lifecycle transitions are valid
 
-### Test 1.1: Valid Transition: INIT → STARTED
+### Test 1.1: Valid Transition: `created` → `active`
 ```
 Create event context
-Verify state = STARTED
+Verify state = created
+Enrich event with attribute
+Verify state = active
 Verify timestamp set
 Verify event_id generated
 ```
 **Languages**: Go, Python, Rust ✅
 
-### Test 1.2: Valid Transition: STARTED → FINISHED
+### Test 1.2: Valid Transition: `active` → `finished`
 ```
-Start event
+Start and enrich event
 Call Finish with outcome="success"
-Verify state = FINISHED
+Verify state = finished
 Verify duration_ms calculated
 Verify outcome set
 ```
 **Languages**: Go, Python, Rust ✅
 
-### Test 1.3: Valid Transition: FINISHED → EMITTED
+### Test 1.3: Valid Transition: `finished` → `emitting` → `emitted`
 ```
 Start and Finish event
 Call Emit()
-Verify state = EMITTED
+Verify state transitions through emitting to emitted
 Verify sink.WriteEvent called
 ```
 **Languages**: Go, Python, Rust ✅
 
-### Test 1.4: Invalid Transition: STARTED → EMITTED (skip Finish)
+### Test 1.4: Invalid Transition: Emit in Closed Non-Emitted States
 ```
-Start event
-Call Emit without Finish
-Expect error (state violation)
+Transition event to failed_validation, delivery_failed, or emitting
+Call Emit again
+Expect EventClosedError
 Do NOT emit
 ```
 **Languages**: Go, Python, Rust ✅
 
-### Test 1.5: Invalid Transition: Emit → Emit (idempotent failure)
+### Test 1.5: Post-Emit Behavior: `emitted` → Emit (idempotent)
 ```
-Emit successfully
+Emit successfully (state = emitted)
 Call Emit again on same context
-Expect idempotent behavior (same result)
+Expect idempotent no-op (same result, no duplicate delivery)
 ```
 **Languages**: Go, Python, Rust ✅
 
-### Test 1.6: Invalid Transition: Finish → Finish (idempotent)
+### Test 1.6: Invalid Transition: `finished` / `emitted` → Finish
 ```
 Start event
 Finish with outcome="success"
 Finish again with outcome="error"
-Expect idempotent (first outcome wins)
+Expect EventAlreadyFinishedError (first outcome preserved)
+Emit event (state = emitted), then call Finish again
+Expect EventClosedError
 ```
 **Languages**: Go, Python, Rust ✅
 
@@ -357,29 +361,29 @@ Verify SDK continues to work
 
 ## 7. Configuration Precedence Tests (MANDATORY)
 
-**Purpose**: Verify config priority: env vars > struct > file > defaults
+**Purpose**: Verify config priority: code/struct > env vars > file > defaults (noting `sdks/js` applies a Layer 3 environment overlay during `loadConfig()` before explicit code options)
 
-### Test 7.1: Environment Variable Override
+### Test 7.1: Explicit Code / Struct Override over Environment Variable
 ```
 Export LOZA_SERVICE=env-service
-Create config with service="struct-service"
+Create explicit config with service="struct-service"
 Load config
-Verify service="env-service" (env wins)
+Verify service="struct-service" (explicit code wins over env)
 ```
 **Languages**: Go, Python, Rust ✅
 
-### Test 7.2: Config File Override
+### Test 7.2: Environment Variable Override over Config File
 ```
 Create config file with service="file-service"
-Create config struct with service="struct-service"
-Load config
-Verify service="struct-service" (struct wins over file)
+Export LOZA_SERVICE=env-service
+Load config (without explicit code override for service)
+Verify service="env-service" (env wins over file)
 ```
 **Languages**: Go, Python, Rust ✅
 
 ### Test 7.3: Defaults When Not Set
 ```
-No env var, no struct field, no config file
+No explicit code override, no env var, no config file
 Load config
 Verify default service="loza" (or configured default)
 ```

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -463,6 +464,11 @@ func (p *Pipeline) closeSinks(ctx context.Context) error {
 
 func (p *Pipeline) worker() {
 	defer p.workerWG.Done()
+	defer func() {
+		if r := recover(); r != nil {
+			p.notifyError(fmt.Errorf("loza: pipeline worker panic: %v", r))
+		}
+	}()
 	var carry *PipelineItem
 	for {
 		item, ok := p.nextItem(&carry)
@@ -470,8 +476,8 @@ func (p *Pipeline) worker() {
 			return
 		}
 		batch := p.collectBatch(item, &carry)
-		// writeBatch reports each failing sink through OnError; do not notify again here.
-		_ = p.writeBatch(batch)
+		// safeWriteBatch reports each failing sink or recovered panic through OnError.
+		p.safeWriteBatch(batch)
 		p.finishItems(len(batch))
 
 		select {
@@ -483,12 +489,21 @@ func (p *Pipeline) worker() {
 					return
 				}
 				batch := p.collectBatch(item, &carry)
-				_ = p.writeBatch(batch)
+				p.safeWriteBatch(batch)
 				p.finishItems(len(batch))
 			}
 		default:
 		}
 	}
+}
+
+func (p *Pipeline) safeWriteBatch(batch []PipelineItem) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.notifyError(fmt.Errorf("loza: pipeline worker panic: %v", r))
+		}
+	}()
+	_ = p.writeBatch(batch)
 }
 
 func (p *Pipeline) nextItem(carry **PipelineItem) (PipelineItem, bool) {

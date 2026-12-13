@@ -1,19 +1,177 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/astraive/loza/collector/internal/database"
 	publichttp "github.com/astraive/loza/collector/server/http"
+	_ "github.com/marcboeker/go-duckdb"
 )
+
+type eventsRecordingLQLCompiler struct {
+	requests []LQLCompileRequest
+	compile  func(LQLCompileRequest) (ParameterizedPlan, error)
+}
+
+func (c *eventsRecordingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+	c.requests = append(c.requests, req)
+	if c.compile != nil {
+		return c.compile(req)
+	}
+	return ParameterizedPlan{
+		SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+		Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+		Limit: req.Limit,
+	}, nil
+}
+
+func (c *eventsRecordingLQLCompiler) Close(context.Context) error { return nil }
+
+type sqlDBConnection struct {
+	db   *sql.DB
+	meta database.Metadata
+}
+
+func (c *sqlDBConnection) Backend() string             { return c.meta.Backend }
+func (c *sqlDBConnection) Metadata() database.Metadata { return c.meta }
+func (c *sqlDBConnection) Ping(ctx context.Context) error {
+	return c.db.PingContext(ctx)
+}
+func (c *sqlDBConnection) Close(context.Context) error { return nil }
+func (c *sqlDBConnection) Query(ctx context.Context, query string, args ...any) (database.Result, error) {
+	return c.QueryWithLimit(ctx, 0, query, args...)
+}
+func (c *sqlDBConnection) QueryWithLimit(ctx context.Context, limit int, query string, args ...any) (database.Result, error) {
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return database.Result{}, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return database.Result{}, err
+	}
+	out := make([][]any, 0)
+	for rows.Next() {
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return database.Result{}, err
+		}
+		out = append(out, vals)
+	}
+	if err := rows.Err(); err != nil {
+		return database.Result{}, err
+	}
+	return database.Result{Columns: cols, Rows: out}, nil
+}
+
+func TestHandleLQLQueryLimitClampingAndExecution(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, service VARCHAR, collector VARCHAR, environment VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	for _, row := range [][4]string{
+		{"a-1", "checkout", "collector-a", "production"},
+		{"a-2", "billing", "collector-a", "production"},
+		{"b-1", "checkout", "collector-b", "production"},
+	} {
+		if _, err := db.Exec(`INSERT INTO events VALUES (?, ?, ?, ?)`, row[0], row[1], row[2], row[3]); err != nil {
+			t.Fatalf("insert event: %v", err)
+		}
+	}
+
+	conn := &sqlDBConnection{
+		db:   db,
+		meta: database.Metadata{Name: "primary", Backend: "duckdb"},
+	}
+
+	tests := []struct {
+		name          string
+		body          string
+		wantPlanLimit int
+	}{
+		{name: "limit_10", body: `{"query":"FROM events","limit":10}`, wantPlanLimit: 10},
+		{name: "limit_0_clamped", body: `{"query":"FROM events","limit":0}`, wantPlanLimit: 1000},
+		{name: "limit_2000_clamped", body: `{"query":"FROM events","limit":2000}`, wantPlanLimit: 1000},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			compiler := &eventsRecordingLQLCompiler{}
+			state := &collectorState{
+				cfg: collectorConfig{
+					authEnabled: false,
+				},
+				queryConnection: conn,
+				lqlCompiler:     compiler,
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(tc.body))
+			req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), "collector-a", "production"))
+			rec := httptest.NewRecorder()
+
+			state.HandleLQLQuery(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+			if rec.Body.Len() == 0 {
+				t.Fatal("expected JSON response body, got empty response")
+			}
+			if len(compiler.requests) != 1 {
+				t.Fatalf("expected 1 compiler invocation, got %d", len(compiler.requests))
+			}
+			if got := compiler.requests[0].Limit; got != tc.wantPlanLimit {
+				t.Fatalf("compiler limit = %d, want %d", got, tc.wantPlanLimit)
+			}
+			if compiler.requests[0].Scope.Collector != "collector-a" || compiler.requests[0].Scope.Environment != "production" {
+				t.Fatalf("unexpected compiler scope: %+v", compiler.requests[0].Scope)
+			}
+
+			var resp struct {
+				Columns  []string         `json:"columns"`
+				Rows     []map[string]any `json:"rows"`
+				RowCount int              `json:"row_count"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response %q: %v", rec.Body.String(), err)
+			}
+			if len(resp.Columns) == 0 {
+				t.Fatalf("expected non-empty columns in response: %s", rec.Body.String())
+			}
+			if resp.RowCount != 2 || len(resp.Rows) != 2 {
+				t.Fatalf("row_count=%d len(rows)=%d, want 2; body=%s", resp.RowCount, len(resp.Rows), rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "b-1") {
+				t.Fatalf("response leaked cross-collector row: %s", rec.Body.String())
+			}
+		})
+	}
+}
 
 type recordingLQLCompiler struct {
 	lastReq LQLCompileRequest
@@ -40,12 +198,19 @@ func (c *recordingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest)
 
 func (*recordingLQLCompiler) Close(context.Context) error { return nil }
 
-func newTestLQLHandlerState(compiler LQLCompiler) (*collectorState, *fakeDatabaseConnection) {
-	connection := &fakeDatabaseConnection{info: database.Metadata{
-		Name:    "analytics",
-		Backend: "duckdb",
-	}}
-	state := &collectorState{
+type multiRowDatabaseConnection struct {
+	fakeDatabaseConnection
+	result database.Result
+}
+
+func (m *multiRowDatabaseConnection) QueryWithLimit(_ context.Context, limit int, _ string, _ ...any) (database.Result, error) {
+	m.lastLimit = limit
+	m.queries++
+	return m.result, nil
+}
+
+func newLQLTestState(connection database.Connection, compiler LQLCompiler) *collectorState {
+	return &collectorState{
 		cfg: collectorConfig{
 			authEnabled:         false,
 			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
@@ -53,6 +218,19 @@ func newTestLQLHandlerState(compiler LQLCompiler) (*collectorState, *fakeDatabas
 		databaseConnections: map[string]database.Connection{"analytics": connection},
 		lqlCompiler:         compiler,
 	}
+}
+
+func newAuthorizedLQLRequest(body string) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(body))
+	return request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+}
+
+func newTestLQLHandlerState(compiler LQLCompiler) (*collectorState, *fakeDatabaseConnection) {
+	connection := &fakeDatabaseConnection{info: database.Metadata{
+		Name:    "analytics",
+		Backend: "duckdb",
+	}}
+	state := newLQLTestState(connection, compiler)
 	return state, connection
 }
 
@@ -125,7 +303,6 @@ func TestHandleLQLQueryLimits(t *testing.T) {
 		})
 	}
 }
-
 func TestHandleLQLQueryLimitHandling(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -145,21 +322,12 @@ func TestHandleLQLQueryLimitHandling(t *testing.T) {
 			connection := &fakeDatabaseConnection{
 				info: database.Metadata{Name: "analytics", Backend: "duckdb"},
 			}
-			state := &collectorState{
-				cfg: collectorConfig{
-					authEnabled:         false,
-					databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
-				},
-				databaseConnections: map[string]database.Connection{"analytics": connection},
-				lqlCompiler:         fakeLQLCompiler{},
-			}
+			state := newLQLTestState(connection, fakeLQLCompiler{})
 
 			body := fmt.Sprintf(`{"connection":"analytics","query":"from events","limit":%d}`, tt.limit)
-			request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(body))
-			request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
 			recorder := httptest.NewRecorder()
 
-			state.HandleLQLQuery(recorder, request)
+			state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(body))
 
 			if recorder.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
@@ -189,6 +357,258 @@ func TestHandleLQLQueryLimitHandling(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScopedQueryEventIDFilterEnforcesOwnership(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, service VARCHAR, collector VARCHAR, environment VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	for _, row := range [][4]string{
+		{"a-1", "checkout", "collector-a", "production"},
+		{"a-2", "billing", "collector-a", "production"},
+		{"a-1", "staging-checkout", "collector-a", "staging"},
+		{"a-1", "other-checkout", "collector-b", "production"},
+		{"b-1", "other-billing", "collector-b", "production"},
+	} {
+		if _, err := db.Exec(`INSERT INTO events VALUES (?, ?, ?, ?)`, row[0], row[1], row[2], row[3]); err != nil {
+			t.Fatalf("insert event: %v", err)
+		}
+	}
+	state := &collectorState{
+		cfg:     collectorConfig{duckDBTable: "events"},
+		queryDB: db,
+	}
+
+	t.Run("matching_event_in_authorized_scope", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		state.handleQuery(rec, legacyScopedRequest("collector-a", "production", `{"event_id":"a-1","limit":1}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Columns  []string         `json:"columns"`
+			Rows     []map[string]any `json:"rows"`
+			RowCount int              `json:"row_count"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.RowCount != 1 || len(resp.Rows) != 1 {
+			t.Fatalf("expected 1 row, got row_count=%d rows=%v", resp.RowCount, resp.Rows)
+		}
+		if resp.Rows[0]["event_id"] != "a-1" || resp.Rows[0]["collector"] != "collector-a" || resp.Rows[0]["environment"] != "production" || resp.Rows[0]["service"] != "checkout" {
+			t.Fatalf("unexpected row: %#v", resp.Rows[0])
+		}
+	})
+
+	t.Run("cross_collector_event_not_leaked", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		state.handleQuery(rec, legacyScopedRequest("collector-a", "production", `{"event_id":"b-1","limit":1}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Rows     []map[string]any `json:"rows"`
+			RowCount int              `json:"row_count"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.RowCount != 0 || len(resp.Rows) != 0 {
+			t.Fatalf("expected 0 rows for cross-collector event_id, got %s", rec.Body.String())
+		}
+	})
+
+	t.Run("event_id_is_parameterized_against_sql_injection", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		state.handleQuery(rec, legacyScopedRequest("collector-a", "production", `{"event_id":"' OR '1'='1","limit":10}`))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			RowCount int `json:"row_count"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp.RowCount != 0 {
+			t.Fatalf("SQL injection payload matched %d rows; body=%s", resp.RowCount, rec.Body.String())
+		}
+	})
+
+	t.Run("raw_sql_with_event_id_is_still_rejected", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		state.handleQuery(rec, legacyScopedRequest("collector-a", "production", `{"event_id":"a-1","sql":"SELECT * FROM events"}`))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%s", rec.Code, rec.Body.String())
+		}
+		if got := queryErrorBody(t, rec)["error"]; got != "scoped_raw_sql_unsupported" {
+			t.Fatalf("error = %#v, want scoped_raw_sql_unsupported", got)
+		}
+	})
+}
+
+func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
+	cliDir, err := filepath.Abs(filepath.Join("..", "..", "..", "cli"))
+	if err != nil {
+		t.Fatalf("resolve cli dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cliDir, "cmd", "loza")); err != nil {
+		t.Skipf("cli directory unavailable: %v", err)
+	}
+
+	cliBin := filepath.Join(t.TempDir(), "loza")
+	buildCmd := exec.Command("go", "build", "-o", cliBin, "./cmd/loza")
+	buildCmd.Dir = cliDir
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build loza cli: %v\n%s", err, string(out))
+	}
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, service VARCHAR, collector VARCHAR, environment VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	for _, row := range [][4]string{
+		{"a-1", "checkout", "collector-a", "production"},
+		{"a-2", "billing", "collector-a", "production"},
+		{"a-1", "staging-checkout", "collector-a", "staging"},
+		{"b-1", "other-service", "collector-b", "production"},
+	} {
+		if _, err := db.Exec(`INSERT INTO events VALUES (?, ?, ?, ?)`, row[0], row[1], row[2], row[3]); err != nil {
+			t.Fatalf("insert event: %v", err)
+		}
+	}
+
+	conn := &sqlDBConnection{
+		db:   db,
+		meta: database.Metadata{Name: "primary", Backend: "duckdb"},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			duckDBTable: "events",
+		},
+		queryDB:         db,
+		queryConnection: conn,
+		lqlCompiler:     &eventsRecordingLQLCompiler{},
+	}
+
+	mux := http.NewServeMux()
+	withScope := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			next(w, r.WithContext(publichttp.WithAuthorizedCollector(r.Context(), "collector-a", "production")))
+		}
+	}
+	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "loza-cli.yaml")
+	if err := os.WriteFile(cfgPath, []byte("collector_url: "+srv.URL+"\n"), 0o600); err != nil {
+		t.Fatalf("write cli config: %v", err)
+	}
+
+	runCLI := func(args ...string) ([]byte, error) {
+		cmd := exec.Command(cliBin, args...)
+		cmd.Dir = cliDir
+		cmd.Env = append(os.Environ(), "LOZA_CLI_CONFIG="+cfgPath)
+		return cmd.CombinedOutput()
+	}
+
+	t.Run("query_lql_json", func(t *testing.T) {
+		out, err := runCLI("query", "-q", "FROM events", "--limit", "10", "--format", "json")
+		if err != nil {
+			t.Fatalf("loza query failed: %v\n%s", err, string(out))
+		}
+		var resp struct {
+			Columns  []string         `json:"columns"`
+			Rows     []map[string]any `json:"rows"`
+			RowCount int              `json:"row_count"`
+		}
+		if err := json.Unmarshal(out, &resp); err != nil {
+			t.Fatalf("decode loza query json %q: %v", string(out), err)
+		}
+		if resp.RowCount != 2 || len(resp.Rows) != 2 || len(resp.Columns) == 0 {
+			t.Fatalf("unexpected query result: %s", string(out))
+		}
+		if strings.Contains(string(out), "b-1") || strings.Contains(string(out), "staging-checkout") {
+			t.Fatalf("loza query leaked out-of-scope row: %s", string(out))
+		}
+	})
+
+	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
+		state.lqlCompiler = nil
+
+		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
+		out, err := runCLI("export", "--output", exportPath)
+		if err != nil {
+			t.Fatalf("loza export failed with lql disabled: %v\n%s", err, string(out))
+		}
+		raw, err := os.ReadFile(exportPath)
+		if err != nil {
+			t.Fatalf("read exported file: %v", err)
+		}
+		scanner := bufio.NewScanner(strings.NewReader(string(raw)))
+		exported := 0
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			var row map[string]any
+			if err := json.Unmarshal([]byte(line), &row); err != nil {
+				t.Fatalf("export line is not valid NDJSON %q: %v", line, err)
+			}
+			if row["collector"] != "collector-a" || row["environment"] != "production" {
+				t.Fatalf("exported out-of-scope row: %#v", row)
+			}
+			exported++
+		}
+		if exported != 2 {
+			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
+		}
+
+		debugOut, err := runCLI("debug", "event", "a-1")
+		if err != nil {
+			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
+		}
+		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
+			t.Fatalf("unexpected debug event output: %s", string(debugOut))
+		}
+		if strings.Contains(string(debugOut), "staging-checkout") || strings.Contains(string(debugOut), "collector-b") {
+			t.Fatalf("debug event leaked out-of-scope data: %s", string(debugOut))
+		}
+
+		missingOut, err := runCLI("debug", "event", "b-1")
+		if err != nil {
+			t.Fatalf("loza debug event for cross-collector ID failed: %v\n%s", err, string(missingOut))
+		}
+		if !strings.Contains(string(missingOut), "Event not found") {
+			t.Fatalf("expected Event not found for cross-collector event_id, got: %s", string(missingOut))
+		}
+	})
+
+	t.Run("raw_sql_exits_nonzero_with_lql_guidance", func(t *testing.T) {
+		out, err := runCLI("query", "-q", "SELECT * FROM events", "--raw-sql")
+		if err == nil {
+			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
+		}
+		msg := string(out)
+		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
+			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		}
+	})
 }
 
 func TestHandleLQLQueryRejectsOversizedBodyWith413(t *testing.T) {
@@ -260,20 +680,10 @@ func TestHandleLQLQueryRespectsStricterPlanLimit(t *testing.T) {
 	connection := &fakeDatabaseConnection{
 		info: database.Metadata{Name: "analytics", Backend: "duckdb"},
 	}
-	state := &collectorState{
-		cfg: collectorConfig{
-			authEnabled:         false,
-			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
-		},
-		databaseConnections: map[string]database.Connection{"analytics": connection},
-		lqlCompiler:         fakeLQLCompiler{planLimit: 3},
-	}
+	state := newLQLTestState(connection, fakeLQLCompiler{planLimit: 3})
 
-	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(`{"connection":"analytics","query":"from events","limit":50}`))
-	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
 	recorder := httptest.NewRecorder()
-
-	state.HandleLQLQuery(recorder, request)
+	state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events","limit":50}`))
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
@@ -283,5 +693,352 @@ func TestHandleLQLQueryRespectsStricterPlanLimit(t *testing.T) {
 	}
 	if connection.lastLimit != 3 {
 		t.Fatalf("connection limit = %d, want plan limit 3", connection.lastLimit)
+	}
+}
+
+func TestHandleLQLQueryValidLimitsExecuteAndPreserveLimit(t *testing.T) {
+	for _, limit := range []int{1, 10, 1000} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			compiler := &recordingLQLCompiler{}
+			state, conn := newTestLQLHandlerState(compiler)
+
+			body := fmt.Sprintf(`{"connection":"analytics","query":"from events | take %d","limit":%d}`, limit, limit)
+			recorder := httptest.NewRecorder()
+			state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(body))
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+			}
+			if compiler.calls != 1 {
+				t.Fatalf("compiler calls = %d, want 1", compiler.calls)
+			}
+			if compiler.lastReq.Limit != limit {
+				t.Fatalf("compiler limit = %d, want %d", compiler.lastReq.Limit, limit)
+			}
+			if conn.queries != 1 {
+				t.Fatalf("connection queries = %d, want 1", conn.queries)
+			}
+			if conn.lastLimit != limit {
+				t.Fatalf("connection lastLimit = %d, want %d", conn.lastLimit, limit)
+			}
+
+			var payload struct {
+				Connection string           `json:"connection"`
+				Backend    string           `json:"backend"`
+				Columns    []string         `json:"columns"`
+				Rows       []map[string]any `json:"rows"`
+				RowCount   int              `json:"row_count"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode response JSON: %v; body=%q", err, recorder.Body.String())
+			}
+			if payload.Connection != "analytics" || payload.Backend != "duckdb" {
+				t.Fatalf("unexpected connection metadata: %+v", payload)
+			}
+			if payload.RowCount != 1 || len(payload.Rows) != 1 || payload.Rows[0]["value"] != "ok" {
+				t.Fatalf("unexpected rows payload: %+v", payload)
+			}
+		})
+	}
+}
+
+func TestHandleLQLQueryValidLimits(t *testing.T) {
+	for _, limit := range []int{1, 50, 1000} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "duckdb"}}
+			compiler := &recordingLQLCompiler{}
+			state := newLQLTestState(connection, compiler)
+
+			body := fmt.Sprintf(`{"connection":"analytics","query":"from events | take %d","limit":%d}`, limit, limit)
+			recorder := httptest.NewRecorder()
+			state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(body))
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+			}
+			if recorder.Body.Len() == 0 {
+				t.Fatal("expected JSON response body, got empty body")
+			}
+
+			var payload struct {
+				Connection string           `json:"connection"`
+				Backend    string           `json:"backend"`
+				Columns    []string         `json:"columns"`
+				Rows       []map[string]any `json:"rows"`
+				RowCount   int              `json:"row_count"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode response JSON: %v (body=%s)", err, recorder.Body.String())
+			}
+			if payload.Connection != "analytics" || payload.Backend != "duckdb" {
+				t.Fatalf("unexpected metadata: connection=%q backend=%q", payload.Connection, payload.Backend)
+			}
+			if payload.RowCount != 1 || len(payload.Rows) != 1 || payload.Rows[0]["value"] != "ok" {
+				t.Fatalf("unexpected rows payload: %+v", payload)
+			}
+			if compiler.calls != 1 {
+				t.Fatalf("compiler calls = %d, want 1", compiler.calls)
+			}
+			if compiler.lastReq.Limit != limit {
+				t.Fatalf("compiled limit = %d, want %d", compiler.lastReq.Limit, limit)
+			}
+			if compiler.lastReq.Scope != (LQLScope{Collector: "acme", Environment: "prod"}) {
+				t.Fatalf("compiled scope = %+v, want acme/prod", compiler.lastReq.Scope)
+			}
+			if connection.queries != 1 {
+				t.Fatalf("connection queries = %d, want 1", connection.queries)
+			}
+			if connection.lastLimit != limit {
+				t.Fatalf("QueryWithLimit limit = %d, want %d", connection.lastLimit, limit)
+			}
+		})
+	}
+}
+
+func TestHandleLQLQueryDefaultedAndClampedLimits(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "limit_zero", body: `{"connection":"analytics","query":"from events","limit":0}`},
+		{name: "limit_omitted", body: `{"connection":"analytics","query":"from events"}`},
+		{name: "limit_negative", body: `{"connection":"analytics","query":"from events","limit":-1}`},
+		{name: "limit_over_max", body: `{"connection":"analytics","query":"from events","limit":1001}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			compiler := &recordingLQLCompiler{}
+			state, conn := newTestLQLHandlerState(compiler)
+
+			recorder := httptest.NewRecorder()
+			state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(tc.body))
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+			}
+			if compiler.calls != 1 {
+				t.Fatalf("compiler calls = %d, want 1", compiler.calls)
+			}
+			if compiler.lastReq.Limit != 1000 {
+				t.Fatalf("compiler limit = %d, want 1000", compiler.lastReq.Limit)
+			}
+			if conn.queries != 1 || conn.lastLimit != 1000 {
+				t.Fatalf("connection queries=%d lastLimit=%d, want 1 and 1000", conn.queries, conn.lastLimit)
+			}
+		})
+	}
+}
+
+func TestHandleLQLQueryClampsOutOfRangeLimits(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "omitted", body: `{"connection":"analytics","query":"from events"}`},
+		{name: "zero", body: `{"connection":"analytics","query":"from events","limit":0}`},
+		{name: "negative", body: `{"connection":"analytics","query":"from events","limit":-5}`},
+		{name: "above_max", body: `{"connection":"analytics","query":"from events","limit":2000}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "duckdb"}}
+			compiler := &recordingLQLCompiler{}
+			state := newLQLTestState(connection, compiler)
+
+			recorder := httptest.NewRecorder()
+			state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(tc.body))
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+			}
+			if compiler.calls != 1 {
+				t.Fatalf("compiler calls = %d, want 1", compiler.calls)
+			}
+			if compiler.lastReq.Limit != 1000 {
+				t.Fatalf("compiled limit = %d, want clamped 1000", compiler.lastReq.Limit)
+			}
+			if connection.lastLimit != 1000 {
+				t.Fatalf("QueryWithLimit limit = %d, want 1000", connection.lastLimit)
+			}
+		})
+	}
+}
+
+func TestHandleLQLQueryMapsClientRPCErrorsToHTTP400(t *testing.T) {
+	compiler := &recordingLQLCompiler{
+		err: NewLQLCompileError(LQLDiagnostic{
+			Code:     "invalid_target",
+			Severity: "error",
+			Message:  "unsupported target",
+		}),
+	}
+	state, _ := newTestLQLHandlerState(compiler)
+
+	recorder := httptest.NewRecorder()
+	state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events","limit":10}`))
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+	}
+	var payload struct {
+		Error       string          `json:"error"`
+		Diagnostics []LQLDiagnostic `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error payload: %v; body=%q", err, recorder.Body.String())
+	}
+	if payload.Error != "lql_compile_failed" {
+		t.Fatalf("error = %q, want %q", payload.Error, "lql_compile_failed")
+	}
+	if len(payload.Diagnostics) != 1 || payload.Diagnostics[0].Code != "invalid_target" || payload.Diagnostics[0].Message != "unsupported target" {
+		t.Fatalf("unexpected diagnostics: %+v", payload.Diagnostics)
+	}
+}
+
+func TestHandleLQLQueryReturnsCompilerDiagnostics(t *testing.T) {
+	connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "duckdb"}}
+	compiler := &recordingLQLCompiler{
+		err: NewLQLCompileError(LQLDiagnostic{
+			Code:     "E1001",
+			Severity: "error",
+			Message:  "unknown column foo",
+		}),
+	}
+	state := newLQLTestState(connection, compiler)
+
+	recorder := httptest.NewRecorder()
+	state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events | select foo","limit":25}`))
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if connection.queries != 0 {
+		t.Fatalf("expected 0 database queries on compile error, got %d", connection.queries)
+	}
+
+	var payload struct {
+		Error       string          `json:"error"`
+		Diagnostics []LQLDiagnostic `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v (body=%s)", err, recorder.Body.String())
+	}
+	if payload.Error != "lql_compile_failed" {
+		t.Fatalf("error = %q, want lql_compile_failed", payload.Error)
+	}
+	if len(payload.Diagnostics) != 1 || payload.Diagnostics[0].Code != "E1001" || payload.Diagnostics[0].Message != "unknown column foo" {
+		t.Fatalf("unexpected diagnostics: %+v", payload.Diagnostics)
+	}
+}
+
+func TestHandleLQLQueryMapsUnavailableErrorsToHTTP503(t *testing.T) {
+	cases := []struct {
+		name     string
+		compiler LQLCompiler
+	}{
+		{
+			name:     "compiler_unavailable_error",
+			compiler: &recordingLQLCompiler{err: NewLQLCompilerUnavailable(errors.New("protocol or language version mismatch"))},
+		},
+		{
+			name:     "generic_compiler_error",
+			compiler: &recordingLQLCompiler{err: errors.New("unexpected io failure")},
+		},
+		{
+			name:     "nil_compiler",
+			compiler: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state, _ := newTestLQLHandlerState(tc.compiler)
+			recorder := httptest.NewRecorder()
+			state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events","limit":10}`))
+
+			if recorder.Code != http.StatusServiceUnavailable {
+				t.Fatalf("status = %d, want 503; body=%s", recorder.Code, recorder.Body.String())
+			}
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode error payload: %v; body=%q", err, recorder.Body.String())
+			}
+			if payload.Error != "lql_compiler_unavailable" {
+				t.Fatalf("error = %q, want %q", payload.Error, "lql_compiler_unavailable")
+			}
+		})
+	}
+}
+
+func TestHandleLQLQueryReturnsCompilerUnavailable(t *testing.T) {
+	connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "duckdb"}}
+	compiler := &recordingLQLCompiler{
+		err: NewLQLCompilerUnavailable(errors.New("process exited")),
+	}
+	state := newLQLTestState(connection, compiler)
+
+	recorder := httptest.NewRecorder()
+	state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events","limit":10}`))
+
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"lql_compiler_unavailable"`) {
+		t.Fatalf("unexpected body: %s", recorder.Body.String())
+	}
+}
+
+func TestHandleLQLQueryThreadsPlanLimitToConnection(t *testing.T) {
+	connection := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: "duckdb"}}
+	state := newLQLTestState(connection, fakeLQLCompiler{planLimit: 3})
+
+	recorder := httptest.NewRecorder()
+	state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events","limit":50}`))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if connection.queries != 1 {
+		t.Fatalf("queries = %d, want 1", connection.queries)
+	}
+	if connection.lastLimit != 3 {
+		t.Fatalf("QueryWithLimit limit = %d, want plan limit 3", connection.lastLimit)
+	}
+}
+
+func TestHandleLQLQueryTruncatesRowsAboveRequestLimit(t *testing.T) {
+	connection := &multiRowDatabaseConnection{
+		fakeDatabaseConnection: fakeDatabaseConnection{
+			info: database.Metadata{Name: "analytics", Backend: "duckdb"},
+		},
+		result: database.Result{
+			Columns: []string{"id"},
+			Rows:    [][]any{{1}, {2}, {3}, {4}, {5}},
+		},
+	}
+	state := newLQLTestState(connection, fakeLQLCompiler{})
+
+	recorder := httptest.NewRecorder()
+	state.HandleLQLQuery(recorder, newAuthorizedLQLRequest(`{"connection":"analytics","query":"from events","limit":2}`))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	var payload struct {
+		Rows     []map[string]any `json:"rows"`
+		RowCount int              `json:"row_count"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response JSON: %v (body=%s)", err, recorder.Body.String())
+	}
+	if payload.RowCount != 2 || len(payload.Rows) != 2 {
+		t.Fatalf("got %d rows (row_count=%d), want 2", len(payload.Rows), payload.RowCount)
+	}
+	if payload.Rows[0]["id"] != float64(1) || payload.Rows[1]["id"] != float64(2) {
+		t.Fatalf("unexpected truncated rows: %+v", payload.Rows)
 	}
 }

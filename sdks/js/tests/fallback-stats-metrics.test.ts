@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Logger } from '../src/core/logger.ts';
 import {
+  DeliveryError,
   MetricsCollector,
   MemorySink,
   HTTPBatchSink,
@@ -96,9 +97,11 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
     const logger = new Logger(cfg);
     const ctx = logger.startEvent({ event: 'order.failed' });
     logger.finish(ctx, 'success');
-    const encoded = await logger.emit(ctx);
+    await assert.rejects(
+      () => logger.emit(ctx),
+      (err: unknown) => err instanceof DeliveryError && /fallback down/.test(err.message),
+    );
 
-    assert.equal(encoded, null);
     assert.equal(fallback.calls, 1);
     assert.equal(emits.length, 0);
     assert.equal(errors.length, 2);
@@ -270,7 +273,10 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
     );
     const ctxFail = throwingFailLogger.startEvent({ event: 'safe.fail' });
     throwingFailLogger.finish(ctxFail, 'success');
-    assert.equal(await throwingFailLogger.emit(ctxFail), null);
+    await assert.rejects(
+      () => throwingFailLogger.emit(ctxFail),
+      (err: unknown) => err instanceof DeliveryError && /primary boom/.test(err.message),
+    );
   });
 
   it('covers MetricsCollector edge cases, labeled counters, custom buckets, and HTTPBatchSink overflow metrics', async () => {

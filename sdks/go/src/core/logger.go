@@ -536,7 +536,7 @@ func (l *Logger) EmitEvent(ev *Event) error {
 }
 
 // EmitEventWithContext encodes and delivers ev with the given context.
-func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
+func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) (retErr error) {
 	l.mu.RLock()
 	cfg := l.cfg
 	pipeline := l.pipeline
@@ -570,6 +570,18 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 			safeStatsCall(func() { stats.OnError(err) })
 		}
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := fmt.Errorf("loza: emit panic: %v", r)
+			notifyError(panicErr)
+			if ev != nil && ev.markDeliveryFailed() {
+				notifyDeliveryFailed(panicErr)
+				releaseEventSlot()
+			}
+			retErr = panicErr
+		}
+	}()
 
 	state := ev.State()
 	switch state {
@@ -640,7 +652,7 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 
 	deliverEv := ev
 	needRedact := cfg.Redactor != nil
-	needSecurity := cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII)
+	needSecurity := cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || cfg.Security.MaxAttrsDepth > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII)
 	if needRedact || needSecurity {
 		ev.MuLock()
 		srcAttrs := ev.Attrs

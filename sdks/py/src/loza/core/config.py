@@ -7,7 +7,14 @@ from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import quote
 
 from ..sinks.stdout import StdoutSink
-from ..generated.spec_contract import LOZA_EVENT_VERSION, LOZA_INGEST_API_VERSION, LOZA_SPEC_VERSION
+from ..generated.spec_contract import (
+    LOZA_EVENT_VERSION,
+    LOZA_INGEST_API_VERSION,
+    LOZA_SPEC_VERSION,
+    MAX_ATTRS_DEPTH,
+    MAX_ATTR_VALUE_LENGTH,
+    MAX_EVENT_BYTES,
+)
 from .env import get_env, get_env_bool, get_env_int
 
 __all__ = [
@@ -120,9 +127,10 @@ class AsyncConfig:
 class SecurityConfig:
     redact_by_default: bool = True
     allow_pii: bool = False
-    max_field_bytes: int = 4096
-    max_event_bytes: int = 256 * 1024
+    max_field_bytes: int = MAX_ATTR_VALUE_LENGTH
+    max_event_bytes: int = MAX_EVENT_BYTES
     max_attr_count: int = 512
+    max_attrs_depth: int = MAX_ATTRS_DEPTH
     drop_oversized_events: bool = True
     # Secret salt for keyed pseudonymization of sensitive values. Kept out of
     # repr() so it is never leaked by logging the config.
@@ -629,12 +637,14 @@ def _merge_code_config(base: Config, code: Config) -> Config:
         base.security.redact_by_default = code.security.redact_by_default
     if code.security.allow_pii:
         base.security.allow_pii = code.security.allow_pii
-    if code.security.max_field_bytes != 4096:
+    if code.security.max_field_bytes != MAX_ATTR_VALUE_LENGTH:
         base.security.max_field_bytes = code.security.max_field_bytes
-    if code.security.max_event_bytes != 256 * 1024:
+    if code.security.max_event_bytes != MAX_EVENT_BYTES:
         base.security.max_event_bytes = code.security.max_event_bytes
     if code.security.max_attr_count != 512:
         base.security.max_attr_count = code.security.max_attr_count
+    if code.security.max_attrs_depth != MAX_ATTRS_DEPTH:
+        base.security.max_attrs_depth = code.security.max_attrs_depth
     if not code.security.drop_oversized_events:
         base.security.drop_oversized_events = code.security.drop_oversized_events
     if code.security.hash_salt:
@@ -717,9 +727,10 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
         security=SecurityConfig(
             redact_by_default=bool(security_map.get("redact_by_default", True)),
             allow_pii=bool(security_map.get("allow_pii", False)),
-            max_field_bytes=int(security_map.get("max_field_bytes", 4096)),
-            max_event_bytes=int(security_map.get("max_event_bytes", 256 * 1024)),
+            max_field_bytes=int(security_map.get("max_field_bytes", MAX_ATTR_VALUE_LENGTH)),
+            max_event_bytes=int(security_map.get("max_event_bytes", MAX_EVENT_BYTES)),
             max_attr_count=int(security_map.get("max_attr_count", 512)),
+            max_attrs_depth=int(security_map.get("max_attrs_depth", MAX_ATTRS_DEPTH)),
             drop_oversized_events=bool(security_map.get("drop_oversized_events", True)),
             hash_salt=str(security_map.get("hash_salt", "")),
         ),

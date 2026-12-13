@@ -125,10 +125,12 @@ from .core import (  # noqa: F403
     TimeoutAwareSink,
     Logger,
     sanitize_event,
+    DeliveryError,
     DuplicateEmitError,
     EventAlreadyFinishedError,
     EventClosedError,
     EventValidationError,
+    MAX_ERROR_STACK_LENGTH,
     LevelDebug,
     LevelInfo,
     LevelNotice,
@@ -1174,7 +1176,7 @@ def ErrorStack(value: str) -> Attr:
 
 
 def Retryable(value: bool) -> Attr:
-    return Bool("error.retryable", value)
+    return Bool("error.retriable", value)
 
 
 # ---------------------------------------------------------------------------
@@ -1316,7 +1318,9 @@ __all__ = [
     "DuplicateEmitError",
     "EventAlreadyFinishedError",
     "EventClosedError",
+    "DeliveryError",
     "EventValidationError",
+    "MAX_ERROR_STACK_LENGTH",
     "SinkTimeoutUnsupportedError",
     # Core types
     "Attr",
