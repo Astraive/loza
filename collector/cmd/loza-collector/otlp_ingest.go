@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -71,6 +72,11 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 	}
 	accepted, err := s.handleIngestBatch(r.Context(), events)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		logJSON("error", "collector_otlp_ingest_failed", map[string]any{"error": err.Error()})
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "otlp_ingest_failed", "message": "OTLP ingestion temporarily unavailable"})
 		return

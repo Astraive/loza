@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -331,6 +332,11 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 	}
 	accepted, err := s.handleIngestBatch(r.Context(), req.Events)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
 		return
 	}
@@ -398,6 +404,11 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 			}
 			accepted, err := s.handleIngestBatch(r.Context(), [][]byte{[]byte(raw)})
 			if err != nil {
+				var gerr *governanceError
+				if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+					return
+				}
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
 				return
 			}
@@ -433,6 +444,11 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 	}
 	accepted, err := s.handleIngestBatch(r.Context(), rawEvents)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "replay_failed", "message": err.Error()})
 		return
 	}
