@@ -5,7 +5,7 @@ from typing import Callable, Iterable
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
 from ...core.http_context import extract_wsgi_headers
-from ...core.logger import _current_event
+from ...core.logger import reset_current_event, set_current_event
 
 
 class Middleware:
@@ -61,6 +61,7 @@ class Middleware:
         response_bytes = 0
         started = time.perf_counter()
         ctx = self.wrap_scope(environ)
+        token = None
 
         def capture_start_response(status, response_headers, exc_info=None):
             nonlocal status_code
@@ -73,8 +74,8 @@ class Middleware:
             ctx.params.status_code = accepted_status_code
             return response_writer
 
-        token = _current_event.set(ctx)
         try:
+            token = set_current_event(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", environ.get("HTTP_USER_AGENT", "")),
@@ -87,15 +88,45 @@ class Middleware:
             _emit_best_effort(ctx)
             raise
         finally:
-            _current_event.reset(token)
+            if token is not None:
+                _reset_best_effort(token)
 
         def stream_response() -> Iterable[bytes]:
             nonlocal response_bytes
             finalized = False
             aborted = False
+            closed = False
             stream_error: BaseException | None = None
+
+            def close_response() -> None:
+                nonlocal closed
+                if closed:
+                    return
+                closed = True
+                close = getattr(response, "close", None)
+                if callable(close):
+                    close_token = set_current_event(ctx)
+                    try:
+                        close()
+                    finally:
+                        _reset_best_effort(close_token)
+
             try:
-                for chunk in response:
+                iter_token = set_current_event(ctx)
+                try:
+                    iterator = iter(response)
+                finally:
+                    _reset_best_effort(iter_token)
+
+                while True:
+                    chunk_token = set_current_event(ctx)
+                    try:
+                        chunk = next(iterator)
+                    except StopIteration:
+                        break
+                    finally:
+                        _reset_best_effort(chunk_token)
+
                     if isinstance(chunk, bytes):
                         response_bytes += len(chunk)
                         yield chunk
@@ -103,6 +134,7 @@ class Middleware:
                         encoded_chunk = chunk.encode("utf-8")
                         response_bytes += len(encoded_chunk)
                         yield encoded_chunk
+                close_response()
                 Finish(
                     ctx,
                     "error" if status_code >= 500 else "success",
@@ -130,6 +162,7 @@ class Middleware:
                 raise
             finally:
                 try:
+                    close_response()
                     if not finalized:
                         # "cancelled" is the canonical outcome for a response
                         # whose consumer went away before it finished.
@@ -141,9 +174,6 @@ class Middleware:
                             Int("response_bytes", response_bytes),
                             Int("duration_ms", int((time.perf_counter() - started) * 1000)),
                         )
-                    close = getattr(response, "close", None)
-                    if callable(close):
-                        close()
                 except BaseException:
                     if stream_error is None:
                         raise
@@ -153,6 +183,13 @@ class Middleware:
                     _emit_best_effort(ctx)
 
         return stream_response()
+
+
+def _reset_best_effort(token: object) -> None:
+    try:
+        reset_current_event(token)  # type: ignore[arg-type]
+    except BaseException:
+        pass
 
 
 def _finish_error_best_effort(ctx: object, exc: BaseException, *attrs: object) -> None:
