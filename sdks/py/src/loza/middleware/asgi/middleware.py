@@ -4,6 +4,9 @@ import time
 from typing import Any, Awaitable, Callable
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.http_context import extract_headers
+from ...core.logger import _current_event
+from ...core.w3c_trace import generate_span_id
 from .response import ResponseCapture
 
 
@@ -18,6 +21,17 @@ class Middleware:
         self.route_resolver = route_resolver
 
     def _event_context(self, scope: dict[str, Any], route: str) -> object:
+        extracted = extract_headers(_headers_dict(scope))
+        trace_id = extracted.get("trace_id", "")
+        parent_span_id = extracted.get("span_id", "")
+        trace_flags = extracted.get("trace_flags", "")
+        tracestate = extracted.get("tracestate", "")
+        trace_version = extracted.get("trace_version", "")
+        request_id = extracted.get("request_id", "")
+
+        span_id = generate_span_id() if trace_flags or trace_id else ""
+        parent_id = parent_span_id if trace_flags else ""
+
         return StartHTTPEvent(
             None,
             Params(
@@ -27,6 +41,13 @@ class Middleware:
                 path=scope.get("path", ""),
                 route=route,
                 service=self.service,
+                request_id=request_id,
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_id=parent_id,
+                trace_flags=trace_flags,
+                tracestate=tracestate,
+                trace_version=trace_version,
             ),
         )
 
@@ -49,6 +70,7 @@ class Middleware:
         capture = ResponseCapture()
         started = time.perf_counter()
         ctx: object | None = None
+        token = None
 
         async def capture_send(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
@@ -59,6 +81,7 @@ class Middleware:
 
         try:
             ctx = self.wrap_scope(scope)
+            token = _current_event.set(ctx)
             Enrich(
                 ctx,
                 String("http.user_agent", _header(scope, b"user-agent")),
@@ -89,12 +112,29 @@ class Middleware:
                 pass
             raise
         finally:
+            if token is not None:
+                _current_event.reset(token)
             if ctx is not None:
                 try:
                     Emit(ctx)
                 except BaseException:
                     # Telemetry failure must not replace an in-flight request error.
                     pass
+
+
+def _headers_dict(scope: dict[str, Any]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for key, value in scope.get("headers", []):
+        if isinstance(key, bytes):
+            key_str = key.decode("latin1")
+        else:
+            key_str = str(key)
+        if isinstance(value, bytes):
+            val_str = value.decode("latin1")
+        else:
+            val_str = str(value)
+        headers[key_str] = val_str
+    return headers
 
 
 def _header(scope: dict[str, Any], wanted: bytes) -> str:
