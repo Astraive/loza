@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -11,27 +12,51 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
+	chdriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	collectorconfig "github.com/astraive/loza/collector/internal/config"
 	"github.com/astraive/loza/collector/internal/database"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	_ "github.com/marcboeker/go-duckdb"
 )
 
-func findSchemaField(t *testing.T, doc *LQLSchemaDocument, name string) (LQLSchemaField, bool) {
+func findSchemaField(t *testing.T, doc map[string]any, name string) (map[string]any, bool) {
 	t.Helper()
 	if doc == nil {
 		t.Fatal("schema document is nil")
 	}
-	src, ok := doc.Sources["events"]
+	sources, ok := doc["sources"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema document missing 'sources': %#v", doc)
+	}
+	events, ok := sources["events"].(map[string]any)
 	if !ok {
 		t.Fatalf("schema document missing 'events' source: %#v", doc)
 	}
-	for _, field := range src.Fields {
-		if field.Name == name {
+	fields, ok := events["fields"].([]map[string]any)
+	if !ok {
+		t.Fatalf("schema document missing 'fields': %#v", events)
+	}
+	for _, field := range fields {
+		if field["name"] == name {
 			return field, true
 		}
 	}
-	return LQLSchemaField{}, false
+	return nil, false
+}
+
+func schemaPhysicalTable(t *testing.T, doc map[string]any) string {
+	t.Helper()
+	sources := doc["sources"].(map[string]any)
+	events := sources["events"].(map[string]any)
+	return events["physical"].(string)
+}
+
+func schemaFields(t *testing.T, doc map[string]any) []map[string]any {
+	t.Helper()
+	sources := doc["sources"].(map[string]any)
+	events := sources["events"].(map[string]any)
+	return events["fields"].([]map[string]any)
 }
 
 func TestBuildActiveLQLSchemaBackends(t *testing.T) {
@@ -52,10 +77,10 @@ func TestBuildActiveLQLSchemaBackends(t *testing.T) {
 		conn := &fakeDatabaseConnection{info: database.Metadata{Name: "primary", Backend: "duckdb", Table: "custom_duck_events"}}
 		doc := buildActiveLQLSchema(cfg, conn)
 
-		if doc.SchemaVersion != "v1" {
-			t.Fatalf("schema_version = %q, want v1", doc.SchemaVersion)
+		if doc["schema_version"] != "v1" {
+			t.Fatalf("schema_version = %v, want v1", doc["schema_version"])
 		}
-		if got := doc.Sources["events"].Physical; got != "custom_duck_events" {
+		if got := schemaPhysicalTable(t, doc); got != "custom_duck_events" {
 			t.Fatalf("physical table = %q, want custom_duck_events", got)
 		}
 		for _, check := range []struct {
@@ -74,11 +99,12 @@ func TestBuildActiveLQLSchemaBackends(t *testing.T) {
 			if !ok {
 				t.Fatalf("expected field %q in schema", check.logical)
 			}
-			if field.Physical.Column != check.physical || field.Physical.Storage != check.storage {
-				t.Fatalf("field %q physical = %+v, want column=%q storage=%q", check.logical, field.Physical, check.physical, check.storage)
+			phys := field["physical"].(map[string]any)
+			if phys["column"] != check.physical || phys["storage"] != check.storage {
+				t.Fatalf("field %q physical = %+v, want column=%q storage=%q", check.logical, phys, check.physical, check.storage)
 			}
-			if field.FieldType != check.typ {
-				t.Fatalf("field %q type = %q, want %q", check.logical, field.FieldType, check.typ)
+			if field["field_type"] != check.typ {
+				t.Fatalf("field %q type = %v, want %q", check.logical, field["field_type"], check.typ)
 			}
 		}
 	})
@@ -106,9 +132,10 @@ func TestBuildActiveLQLSchemaBackends(t *testing.T) {
 				if _, ok := findSchemaField(t, doc, "message"); ok {
 					t.Fatalf("expected raw-only field 'message' to be omitted when %s", tc.name)
 				}
-				for _, field := range doc.Sources["events"].Fields {
-					if field.Physical.Storage == "raw" {
-						t.Fatalf("unexpected raw field %q when %s", field.Name, tc.name)
+				for _, field := range schemaFields(t, doc) {
+					phys := field["physical"].(map[string]any)
+					if phys["storage"] == "raw" {
+						t.Fatalf("unexpected raw field %v when %s", field["name"], tc.name)
 					}
 				}
 				if _, ok := findSchemaField(t, doc, "collector"); !ok {
@@ -133,16 +160,25 @@ func TestBuildActiveLQLSchemaBackends(t *testing.T) {
 				conn := &fakeDatabaseConnection{info: database.Metadata{Name: "analytics", Backend: backend}}
 				doc := buildActiveLQLSchema(cfg, conn)
 
-				if got := doc.Sources["events"].Physical; got != "loza_events" {
+				if got := schemaPhysicalTable(t, doc); got != "loza_events" {
 					t.Fatalf("%s physical table = %q, want loza_events", backend, got)
 				}
-				for _, logical := range []string{"collector", "environment", "level", "timestamp", "message"} {
+				tsField, ok := findSchemaField(t, doc, "timestamp")
+				if !ok {
+					t.Fatalf("%s expected field 'timestamp'", backend)
+				}
+				tsPhys := tsField["physical"].(map[string]any)
+				if tsPhys["storage"] != "projection" || tsPhys["column"] != "ts" {
+					t.Fatalf("%s timestamp physical = %+v, want ts/projection", backend, tsPhys)
+				}
+				for _, logical := range []string{"collector", "environment", "level", "message"} {
 					field, ok := findSchemaField(t, doc, logical)
 					if !ok {
 						t.Fatalf("%s expected field %q", backend, logical)
 					}
-					if field.Physical.Storage != "raw" || field.Physical.Column != "raw" {
-						t.Fatalf("%s field %q physical = %+v, want raw/raw", backend, logical, field.Physical)
+					phys := field["physical"].(map[string]any)
+					if phys["storage"] != "raw" || phys["column"] != "raw" {
+						t.Fatalf("%s field %q physical = %+v, want raw/raw", backend, logical, phys)
 					}
 				}
 			})
@@ -167,11 +203,11 @@ func TestBuildActiveLQLSchemaBackends(t *testing.T) {
 		conn := &fakeDatabaseConnection{info: database.Metadata{Name: "ch_main", Backend: "clickhouse"}}
 		doc := buildActiveLQLSchema(cfg, conn)
 
-		if got := doc.Sources["events"].Physical; got != "custom_ch_events" {
+		if got := schemaPhysicalTable(t, doc); got != "custom_ch_events" {
 			t.Fatalf("physical table = %q, want custom_ch_events", got)
 		}
 		levelField, ok := findSchemaField(t, doc, "level")
-		if !ok || levelField.Physical.Storage != "projection" {
+		if !ok || levelField["physical"].(map[string]any)["storage"] != "projection" {
 			t.Fatalf("expected level projection, got %+v (ok=%v)", levelField, ok)
 		}
 		if _, ok := findSchemaField(t, doc, "message"); ok {
@@ -200,7 +236,7 @@ func TestLQLStdioCompilerSendsSchemaDocumentAndPreservesClickHouseParamNames(t *
 			// Provide a dummy non-nil cmd so ensureStartedLocked uses the framed pipes.
 			compiler.cmd = &exec.Cmd{}
 
-			schema := buildLQLSchemaDocument(tt.table, "raw", map[string]string{
+			schema := buildLQLSchemaDocumentWithOptions(tt.target, tt.table, "raw", map[string]string{
 				"level":       "level",
 				"collector":   "collector",
 				"environment": "environment",
@@ -220,8 +256,8 @@ func TestLQLStdioCompilerSendsSchemaDocumentAndPreservesClickHouseParamNames(t *
 			var rpcReq struct {
 				Method string `json:"method"`
 				Params struct {
-					Target string             `json:"target"`
-					Schema *LQLSchemaDocument `json:"schema"`
+					Target string         `json:"target"`
+					Schema map[string]any `json:"schema"`
 				} `json:"params"`
 			}
 			if err := json.Unmarshal(written.Bytes(), &rpcReq); err != nil {
@@ -233,28 +269,24 @@ func TestLQLStdioCompilerSendsSchemaDocumentAndPreservesClickHouseParamNames(t *
 			if rpcReq.Params.Schema == nil {
 				t.Fatal("expected non-nil schema document in compile RPC request")
 			}
-			if rpcReq.Params.Schema.SchemaVersion != "v1" {
-				t.Fatalf("schema_version = %q, want v1", rpcReq.Params.Schema.SchemaVersion)
+			if rpcReq.Params.Schema["schema_version"] != "v1" {
+				t.Fatalf("schema_version = %v, want v1", rpcReq.Params.Schema["schema_version"])
 			}
-			if got := rpcReq.Params.Schema.Sources["events"].Physical; got != tt.table {
-				t.Fatalf("sent physical table = %q, want %q", got, tt.table)
+			events := rpcReq.Params.Schema["sources"].(map[string]any)["events"].(map[string]any)
+			if got := events["physical"]; got != tt.table {
+				t.Fatalf("sent physical table = %v, want %q", got, tt.table)
 			}
 
 			if len(plan.Args) != 2 {
 				t.Fatalf("len(plan.Args) = %d, want 2", len(plan.Args))
 			}
 			if tt.wantNamed {
-				p0, ok0 := plan.Args[0].(sql.NamedArg)
-				p1, ok1 := plan.Args[1].(sql.NamedArg)
-				if !ok0 || !ok1 {
-					t.Fatalf("expected ClickHouse args to be sql.NamedArg, got %#v", plan.Args)
-				}
-				if p0.Name != "p0" || p0.Value != "error" || p1.Name != "p1" || p1.Value != int64(42) {
+				if plan.Args[0] != clickhouse.Named("p0", "error") || plan.Args[1] != clickhouse.Named("p1", int64(42)) {
 					t.Fatalf("unexpected ClickHouse named args: %#v", plan.Args)
 				}
 			} else {
-				if _, isNamed := plan.Args[0].(sql.NamedArg); isNamed {
-					t.Fatalf("expected positional args for %s, got %#v", tt.target, plan.Args)
+				if plan.Args[0] != "error" || plan.Args[1] != int64(42) {
+					t.Fatalf("unexpected positional args for %s: %#v", tt.target, plan.Args)
 				}
 			}
 		})
@@ -475,9 +507,9 @@ func TestLiveDuckDBLQLQueriesAcrossSchemaConfigurations(t *testing.T) {
 						t.Fatalf("ClickHouse expected at least 3 named args, got %#v", plan.Args)
 					}
 					for i, arg := range plan.Args {
-						named, ok := arg.(sql.NamedArg)
-						if !ok || named.Name != "p"+string(rune('0'+i)) {
-							t.Fatalf("ClickHouse arg[%d] = %#v, want sql.NamedArg p%d", i, arg, i)
+						named, ok := arg.(chdriver.NamedValue)
+						if !ok || named.Name != fmt.Sprintf("p%d", i) {
+							t.Fatalf("ClickHouse arg[%d] = %#v, want driver.NamedValue p%d", i, arg, i)
 						}
 					}
 				}
