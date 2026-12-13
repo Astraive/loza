@@ -340,7 +340,7 @@ func (t *HTTPTransport) calculateBackoff(attempt int, retryAfter time.Duration) 
 	}
 
 	// Exponential backoff: base_delay * 2^attempt
-	baseDelay := 1 * time.Second
+	baseDelay := time.Duration(speccontract.DefaultBaseDelayMS) * time.Millisecond
 	exponentialDelay := float64(baseDelay) * math.Pow(2, float64(attempt))
 
 	// Cap the exponential term before adding jitter. At high attempt counts
