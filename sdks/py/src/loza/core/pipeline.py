@@ -9,7 +9,7 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Condition, Event, Lock, RLock, Thread
-from typing import Any, Callable, Iterable, Protocol
+from typing import Callable, Iterable, Protocol, cast
 
 from ..version import SDK_VERSION
 from .diagnostics import StderrDiagnostics
@@ -28,6 +28,13 @@ class WritableSink(Protocol):
 
 class BatchWritableSink(Protocol):
     def write_batch(self, encoded_events: list[str]) -> None: ...
+
+
+class PipelineMetrics(Protocol):
+    def on_backpressure(self) -> None: ...
+    def on_event_dropped(self, reason: str) -> None: ...
+    def set_buffer_size(self, size: int) -> None: ...
+    def on_retry(self, attempt: int) -> None: ...
 
 
 def _remaining(deadline: float | None, operation: str) -> float | None:
@@ -310,7 +317,7 @@ class Pipeline:
         retry_policy: RetryPolicy | None = None,
         offline_buffer: MemoryOfflineBuffer | DiskOfflineBuffer | None = None,
         error_handler: Callable[[Exception], None] | None = None,
-        metrics: object | None = None,
+        metrics: PipelineMetrics | None = None,
         *,
         environment: str = "",
         silent_errors: bool = False,
@@ -489,8 +496,8 @@ class Pipeline:
             try:
                 with self._work_condition:
                     while self._inflight and self._worker_timeout is None:
-                        remaining = _remaining(deadline, "pipeline flush")
-                        self._work_condition.wait(remaining)
+                        wait_timeout = _remaining(deadline, "pipeline flush")
+                        self._work_condition.wait(wait_timeout)
                     if self._worker_timeout is not None:
                         error = self._worker_timeout
                         self._worker_timeout = None
@@ -794,8 +801,9 @@ class Pipeline:
                     if callable(write_batch):
                         write_batch(encoded_events)
                     else:
+                        writable = cast(WritableSink, sink)
                         for encoded in encoded_events:
-                            sink.write(encoded)
+                            writable.write(encoded)
                 else:
                     write_batch = getattr(sink, "write_batch_until", None)
                     write = getattr(sink, "write_until", None)
