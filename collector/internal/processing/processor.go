@@ -131,6 +131,7 @@ type Result struct {
 	Invalid     bool
 	Quarantined bool
 	Deduped     bool
+	DLQWritten  bool
 	Outcome     DeliveryOutcome
 	Err         error
 }
@@ -338,8 +339,8 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	if p.cfg.ValidateJSONObjects {
 		payload, ok := validation.DecodeJSONObject(raw)
 		if !ok {
-			p.writeDLQ(raw, ErrInvalidEvent)
-			return Result{Invalid: true, Err: ErrInvalidEvent}
+			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+			return Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}
 		}
 		return p.ProcessParsed(ctx, raw, payload, false)
 	}
@@ -449,13 +450,14 @@ func (p *Processor) ProcessParsed(ctx context.Context, raw []byte, payload map[s
 	}
 
 	outcome, err := p.deliverWithRetry(ctx, deliverRaw)
+	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
-		p.writeDLQ(deliverRaw, outcome.FirstError())
+		dlqWritten = p.writeDLQ(deliverRaw, outcome.FirstError())
 	}
 	if err != nil {
-		return Result{Outcome: outcome, Err: err}
+		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 	}
-	return Result{Accepted: true, Outcome: outcome}
+	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 }
 
 func (p *Processor) validateSchemaMap(data map[string]any) (bool, error) {
@@ -726,13 +728,13 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *Processor) writeDLQ(raw []byte, err error) {
-	p.writeDLQWithWait(raw, err, time.Sleep)
+func (p *Processor) writeDLQ(raw []byte, err error) bool {
+	return p.writeDLQWithWait(raw, err, time.Sleep)
 }
 
-func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) bool {
 	if !p.cfg.DLQEnabled {
-		return
+		return false
 	}
 	errMsg := "delivery_failed"
 	if err != nil {
@@ -746,7 +748,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	b, mErr := json.Marshal(record)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] DLQ marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
-		return
+		return false
 	}
 	data := make([]byte, len(b)+1)
 	copy(data, b)
@@ -757,7 +759,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	if writeErr == nil {
 		if p.dlqFile == nil {
 			p.dlqMu.Unlock()
-			return
+			return false
 		}
 		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
 	}
@@ -767,11 +769,12 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}
-		return
+		return false
 	}
 	if p.cfg.OnDLQWrite != nil {
 		p.cfg.OnDLQWrite(1)
 	}
+	return true
 }
 
 // maxDedupeEntries caps the in-memory dedupe map to prevent unbounded growth.

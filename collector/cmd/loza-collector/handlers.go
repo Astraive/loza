@@ -65,6 +65,28 @@ func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bo
 	return true
 }
 
+func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
+	}
+	if payload == nil {
+		return raw, &governanceError{Code: "invalid_json", Message: "expected JSON object"}
+	}
+	changed, gerr := stampAuthorizedOwnershipMap(payload, scope)
+	if gerr != nil {
+		return raw, gerr
+	}
+	if !changed {
+		return raw, nil
+	}
+	stamped, err := json.Marshal(payload)
+	if err != nil {
+		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
+	}
+	return stamped, nil
+}
+
 func stampAuthorizedOwnershipMap(payload map[string]any, scope publichttp.AuthorizedCollector) (bool, *governanceError) {
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
 		return false, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
@@ -245,7 +267,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				dirty = false
 			}
 
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
+			if err := s.appendAndEnqueueSpool(r.Context(), raw); err != nil {
 				s.metrics.eventsRejected.Add(1)
 				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
 				if isDiskFullErr(err) {
@@ -565,7 +587,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		}
 
 		if s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid" {
-			if err := s.appendAndEnqueueSpool(raw); err != nil {
+			if err := s.appendAndEnqueueSpool(ctx, raw); err != nil {
 				if isDiskFullErr(err) {
 					s.diskHealthy.Store(false)
 				}
