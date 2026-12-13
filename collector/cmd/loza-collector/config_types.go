@@ -16,6 +16,7 @@ import (
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/fanout"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
 	"golang.org/x/time/rate"
@@ -223,7 +224,7 @@ type collectorConfig struct {
 	retryJitter             bool
 	dlqEnabled              bool
 	dlqPath                 string
-	fanoutOutputs           []collectorFanoutOutput
+	fanoutOutputs           []fanout.Output
 	deliveryPolicy          string
 	fallbackEnabled         bool
 	fallbackOnPrimaryFail   bool
@@ -338,14 +339,17 @@ type collectorState struct {
 	spoolPosFile        string
 	spoolBadFile        string
 	spoolProcessedPos   int64
+	enqueueMu           sync.Mutex
 	spoolMu             sync.Mutex
 	deliveryQueue       chan spoolDelivery
+	deliverySlots       chan struct{}
 	deliverySpace       chan struct{}
+	ingestClosed        bool
 	deliveryWG          sync.WaitGroup
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
-	dedupeMu            sync.Mutex
-	dedupeSeenAt        map[string]time.Time
+	dedupeCacheOnce     sync.Once
+	dedupeCache         *processing.DedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
 	tailMu              sync.Mutex
@@ -354,14 +358,18 @@ type collectorState struct {
 	processor           *processing.Processor
 	processorClosed     bool
 	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
+	schemaFieldsCacheMu sync.Mutex
+	schemaFieldsCache   map[schemaFieldsCacheKey]schemaFieldsCacheEntry
 	cortexBridge        *cortexBridgeClient
 	queryDB             *sql.DB
 	queryConnection     database.Connection
 	databaseConnections map[string]database.Connection
 	databaseMetadata    map[string]database.Metadata
 	lqlCompiler         LQLCompiler
-	reliabilityCtx      context.Context
-	reliabilityCancel   context.CancelFunc
+	ingestCtx           context.Context
+	ingestCancel        context.CancelFunc
+	deliveryCtx         context.Context
+	deliveryCancel      context.CancelFunc
 	retentionStop       chan struct{}
 	closeOnce           sync.Once
 	eventBus            eventbus.Bus

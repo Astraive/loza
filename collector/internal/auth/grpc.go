@@ -46,9 +46,27 @@ func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []
 		if err != nil {
 			return nil, err
 		}
+		if info != nil {
+			if perm, required := grpcMethodPermission(info.FullMethod); required && !authCtx.HasPermission(perm) {
+				return nil, status.Errorf(codes.PermissionDenied, "missing required permission: %s", perm)
+			}
+		}
 
 		ctx = WithAuthContext(ctx, authCtx)
 		return handler(ctx, req)
+	}
+}
+
+func grpcMethodPermission(fullMethod string) (Permission, bool) {
+	switch fullMethod {
+	case "/opentelemetry.proto.collector.logs.v1.LogsService/Export":
+		return PermLogsWrite, true
+	case "/opentelemetry.proto.collector.trace.v1.TraceService/Export":
+		return PermTracesWrite, true
+	case "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export":
+		return PermMetricsWrite, true
+	default:
+		return "", false
 	}
 }
 
@@ -248,10 +266,16 @@ func extractIPFromPeer(ctx context.Context, trustedProxies []*net.IPNet) string 
 	if remoteIP != nil && isTrustedProxy(remoteIP, trustedProxies) {
 		md, ok := metadata.FromIncomingContext(ctx)
 		if ok {
-			if xff := getMetadataValue(md, "x-forwarded-for"); xff != "" {
-				parts := strings.Split(xff, ",")
-				for _, part := range parts {
-					ip := net.ParseIP(strings.TrimSpace(part))
+			if xffVals := md.Get("x-forwarded-for"); len(xffVals) > 0 {
+				parts := strings.Split(strings.Join(xffVals, ","), ",")
+				// Each proxy appends the address it observed to the right, so the
+				// rightmost entry is the closest hop and cannot be forged by the
+				// original client. Scanning left-to-right would let a client prepend
+				// an allowed IP that survives the proxy and gets selected here,
+				// bypassing AllowedIPs. Skip trusted proxy hops from the right and
+				// return the rightmost untrusted address.
+				for i := len(parts) - 1; i >= 0; i-- {
+					ip := net.ParseIP(strings.TrimSpace(parts[i]))
 					if ip != nil && !isTrustedProxy(ip, trustedProxies) {
 						return ip.String()
 					}

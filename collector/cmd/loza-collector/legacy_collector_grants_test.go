@@ -1,0 +1,286 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/astraive/loza/collector/internal/auth"
+	_ "github.com/marcboeker/go-duckdb"
+	"golang.org/x/time/rate"
+)
+
+func newLegacyGrantTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE TABLE events (
+		event_id VARCHAR,
+		tenant_id VARCHAR,
+		user_id VARCHAR,
+		collector VARCHAR,
+		environment VARCHAR,
+		raw VARCHAR
+	)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	rows := [][6]string{
+		{"shared-event", "tenant-1", "user-1", "collector-a", "prod", `{"user_id":"user-1"}`},
+		{"shared-event", "tenant-1", "user-1", "collector-b", "prod", `{"user_id":"user-1"}`},
+		{"shared-event", "tenant-1", "user-1", "collector-a", "staging", `{"user_id":"user-1"}`},
+		{"a-1", "tenant-a", "user-a", "collector-a", "prod", `{"user_id":"user-a"}`},
+		{"b-1", "tenant-b", "user-b", "collector-b", "prod", `{"user_id":"user-b"}`},
+	}
+	for _, r := range rows {
+		if _, err := db.Exec(
+			`INSERT INTO events (event_id, tenant_id, user_id, collector, environment, raw) VALUES (?, ?, ?, ?, ?, ?)`,
+			r[0], r[1], r[2], r[3], r[4], r[5],
+		); err != nil {
+			t.Fatalf("insert event %s: %v", r[0], err)
+		}
+	}
+	return db
+}
+
+func newLegacyGrantTestState(t *testing.T, db *sql.DB) *collectorState {
+	t.Helper()
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authServerSecret = "test-server-secret-for-legacy-grants-32bytes"
+	cfg.authDefaultCollector = "collector-a"
+	cfg.authCollectors = []string{"collector-a", "collector-b"}
+	cfg.duckDBTable = "events"
+	cfg.duckDBRawColumn = "raw"
+	cfg.authTokens = []collectorAuthToken{
+		{
+			name:        "token-b-read",
+			token:       "tok-b-read",
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectReadonly},
+			collector:   "collector-b",
+			permissions: []auth.Permission{auth.PermEventsRead},
+			allowedEnvs: []string{"prod"},
+		},
+		{
+			name:        "token-b-admin",
+			token:       "tok-b-admin",
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectAdmin},
+			collector:   "collector-b",
+			permissions: []auth.Permission{auth.PermEventsRead, auth.PermEventsWrite, auth.PermEventsDelete},
+			allowedEnvs: []string{"prod"},
+		},
+		{
+			name:        "token-a-read",
+			token:       "tok-a-read",
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectReadonly},
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermEventsRead},
+			allowedEnvs: []string{"prod"},
+		},
+		{
+			name:        "token-a-delete",
+			token:       "tok-a-delete",
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectAdmin},
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermEventsDelete},
+			allowedEnvs: []string{"prod"},
+		},
+		{
+			name:  "token-legacy-readonly",
+			token: "tok-legacy-readonly",
+			mode:  auth.ModePrivate,
+			roles: []auth.Role{auth.RoleProjectReadonly},
+		},
+	}
+
+	state := &collectorState{
+		cfg:         cfg,
+		queryDB:     db,
+		ingestSink:  &fakeSink{},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+	return state
+}
+
+func TestLegacyRoutesEnforceCollectorGrants(t *testing.T) {
+	db := newLegacyGrantTestDB(t)
+	state := newLegacyGrantTestState(t, db)
+	mux := buildMux(state)
+
+	doReq := func(method, path, token, env, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		if env != "" {
+			req.Header.Set("X-Loza-Env", env)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Cross-collector token must receive 403 on both canonical and legacy routes.
+	if rec := doReq(http.MethodPost, "/collectors/collector-a/query", "tok-b-read", "prod", `{"limit":10}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("canonical cross-collector query status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/query", "tok-b-read", "prod", `{"limit":10}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("legacy cross-collector query status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/events", "tok-b-admin", "prod", `{"event":"test.event"}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("legacy cross-collector ingest status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodDelete, "/events/shared-event", "tok-b-admin", "prod", ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("legacy cross-collector delete status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+
+	// Token scoped to collector-a succeeds on both canonical and legacy query routes for prod.
+	for _, path := range []string{"/collectors/collector-a/query", "/query"} {
+		rec := doReq(http.MethodPost, path, "tok-a-read", "prod", `{"limit":10}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s with collector-a token status = %d, want 200: %s", path, rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "a-1") || strings.Contains(body, "b-1") {
+			t.Fatalf("%s returned unexpected rows: %s", path, body)
+		}
+	}
+
+	// Token scoped to collector-a/prod must be rejected for wrong or missing environment (401 by authMW AllowedEnvs).
+	if rec := doReq(http.MethodPost, "/query", "tok-a-read", "staging", `{"limit":10}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy wrong-env query status = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/query", "tok-a-read", "", `{"limit":10}`); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy missing-env query status = %d, want 401: %s", rec.Code, rec.Body.String())
+	}
+	// Token scoped to collector-a with only events:delete grant (even with project_admin role)
+	// must be rejected with 403 on legacy /query because its collector grant lacks events:read.
+	if rec := doReq(http.MethodPost, "/query", "tok-a-delete", "prod", `{"limit":10}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("legacy query with delete-only collector-a grant status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+
+	// Unscoped legacy role-only token continues to work on legacy routes,
+	// while canonical routes still reject it unconditionally.
+	if rec := doReq(http.MethodPost, "/query", "tok-legacy-readonly", "prod", `{"limit":10}`); rec.Code != http.StatusOK {
+		t.Fatalf("legacy query with unscoped role token status = %d, want 200: %s", rec.Code, rec.Body.String())
+	} else if !strings.Contains(rec.Body.String(), "a-1") || strings.Contains(rec.Body.String(), "b-1") {
+		t.Fatalf("legacy query with unscoped role token returned unexpected rows: %s", rec.Body.String())
+	}
+	if rec := doReq(http.MethodPost, "/collectors/collector-a/query", "tok-legacy-readonly", "prod", `{"limit":10}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("canonical query with unscoped role token status = %d, want 403: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHandleQueryEnforcesCollectorGrantsOverRolePermissions(t *testing.T) {
+	db := newLegacyGrantTestDB(t)
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.duckDBTable = "events"
+	state := &collectorState{cfg: cfg, queryDB: db}
+
+	ac := &auth.AuthContext{
+		Roles:       []auth.Role{auth.RoleProjectReadonly},
+		Permissions: map[auth.Permission]bool{auth.PermEventsRead: true},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-b",
+			Environments: []string{"prod"},
+			Permissions:  map[auth.Permission]bool{auth.PermEventsRead: true},
+		}},
+	}
+
+	// Cross-collector scope must not short-circuit on HasPermission(PermEventsRead).
+	crossReq := legacyScopedRequest("collector-a", "prod", `{"limit":5}`)
+	crossReq = crossReq.WithContext(auth.WithAuthContext(crossReq.Context(), ac))
+	crossRec := httptest.NewRecorder()
+	state.handleQuery(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-collector direct handleQuery status = %d, want 403: %s", crossRec.Code, crossRec.Body.String())
+	}
+	if got := queryErrorBody(t, crossRec)["error"]; got != "query_permission_required" {
+		t.Fatalf("error = %#v, want query_permission_required", got)
+	}
+
+	// Missing scope must also fail closed when CollectorGrants are present.
+	unscopedReq := httptest.NewRequest(http.MethodPost, "/query", strings.NewReader(`{"limit":5}`))
+	unscopedReq = unscopedReq.WithContext(auth.WithAuthContext(unscopedReq.Context(), ac))
+	unscopedRec := httptest.NewRecorder()
+	state.handleQuery(unscopedRec, unscopedReq)
+	if unscopedRec.Code != http.StatusForbidden {
+		t.Fatalf("unscoped direct handleQuery status = %d, want 403: %s", unscopedRec.Code, unscopedRec.Body.String())
+	}
+
+	// Matching collector and environment succeeds.
+	okReq := legacyScopedRequest("collector-b", "prod", `{"limit":5}`)
+	okReq = okReq.WithContext(auth.WithAuthContext(okReq.Context(), ac))
+	okRec := httptest.NewRecorder()
+	state.handleQuery(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("matching collector direct handleQuery status = %d, want 200: %s", okRec.Code, okRec.Body.String())
+	}
+	if !strings.Contains(okRec.Body.String(), "b-1") || strings.Contains(okRec.Body.String(), "a-1") {
+		t.Fatalf("matching collector direct handleQuery returned unexpected rows: %s", okRec.Body.String())
+	}
+}
+
+func TestLegacyDeletionFiltersByAuthorizedCollectorAndEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "by_event_id", path: "/events/shared-event"},
+		{name: "by_tenant", path: "/events/by-tenant/tenant-1"},
+		{name: "by_user", path: "/events/by-user/user-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newLegacyGrantTestDB(t)
+			state := newLegacyGrantTestState(t, db)
+			mux := buildMux(state)
+
+			req := httptest.NewRequest(http.MethodDelete, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer tok-a-delete")
+			req.Header.Set("X-Loza-Env", "prod")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("legacy delete %s status = %d, want 200: %s", tc.path, rec.Code, rec.Body.String())
+			}
+			var resp DeletionResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode deletion response: %v", err)
+			}
+			if resp.Deleted != 1 {
+				t.Fatalf("deleted = %d, want 1", resp.Deleted)
+			}
+
+			var remainingAProd, remainingBProd, remainingAStaging int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE event_id = 'shared-event' AND collector = 'collector-a' AND environment = 'prod'`).Scan(&remainingAProd); err != nil {
+				t.Fatalf("count collector-a/prod: %v", err)
+			}
+			if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE event_id = 'shared-event' AND collector = 'collector-b' AND environment = 'prod'`).Scan(&remainingBProd); err != nil {
+				t.Fatalf("count collector-b/prod: %v", err)
+			}
+			if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE event_id = 'shared-event' AND collector = 'collector-a' AND environment = 'staging'`).Scan(&remainingAStaging); err != nil {
+				t.Fatalf("count collector-a/staging: %v", err)
+			}
+			if remainingAProd != 0 || remainingBProd != 1 || remainingAStaging != 1 {
+				t.Fatalf("remaining shared-event rows a/prod=%d b/prod=%d a/staging=%d, want 0, 1, 1",
+					remainingAProd, remainingBProd, remainingAStaging)
+			}
+		})
+	}
+}

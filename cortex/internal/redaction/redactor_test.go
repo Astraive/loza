@@ -62,6 +62,9 @@ func TestConstructorsNormalizeMode(t *testing.T) {
 		{"NewStrict unknown", NewStrict("bogus"), ModeEnforce},
 		{"NewWithConfig zero", NewWithConfig(Config{}), ModeEnforce},
 		{"NewWithConfig log", NewWithConfig(Config{Mode: ModeLog}), ModeLog},
+		{"NewWithConfig disabled", NewWithConfig(Config{Mode: ModeDisabled}), ModeDisabled},
+		{"New disabled", New(ModeDisabled), ModeDisabled},
+		{"NewStrict disabled", NewStrict(ModeDisabled), ModeDisabled},
 		{"New enforce", New(ModeEnforce), ModeEnforce},
 	}
 
@@ -158,5 +161,90 @@ func TestNewWithConfigDoesNotMutateBlocklist(t *testing.T) {
 
 	if blocklist[0] != "ApiKey" {
 		t.Fatalf("caller blocklist was mutated: got %q, want %q", blocklist[0], "ApiKey")
+	}
+}
+
+func TestRedactMultiPatternString(t *testing.T) {
+	r := NewWithConfig(Config{Mode: ModeEnforce})
+	input := "user alice@example.com from 10.20.30.40 ssn 123-45-6789 card 4111-2222-3333-4444 phone:555-123-4567"
+
+	got := r.RedactString("message", input)
+
+	for _, leaked := range []string{"alice@example.com", "10.20.30.40", "123-45-6789", "4111-2222-3333-4444", "555-123-4567"} {
+		if strings.Contains(got, leaked) {
+			t.Errorf("expected %q to be redacted in %q", leaked, got)
+		}
+	}
+	want := "user [REDACTED] from [REDACTED] ssn [REDACTED] card [REDACTED] phone:[REDACTED]"
+	if got != want {
+		t.Errorf("RedactString() = %q, want %q", got, want)
+	}
+
+	mapped := r.RedactMap(map[string]interface{}{"message": input})
+	if mapped["message"] != want {
+		t.Errorf("RedactMap()[\"message\"] = %q, want %q", mapped["message"], want)
+	}
+}
+
+func TestModeDisabledPassThrough(t *testing.T) {
+	cases := []struct {
+		name string
+		r    *Redactor
+	}{
+		{"New disabled", New(ModeDisabled)},
+		{"NewStrict disabled", NewStrict(ModeDisabled)},
+		{"NewWithConfig disabled", NewWithConfig(Config{Mode: ModeDisabled, Blocklist: []string{"custom_secret"}})},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := map[string]interface{}{
+				"email":         "alice@example.com",
+				"password":      "hunter2",
+				"custom_secret": "top-secret",
+				"message":       "contact alice@example.com from 10.0.0.1",
+			}
+
+			out := tc.r.RedactMap(input)
+			for k, want := range input {
+				if out[k] != want {
+					t.Errorf("RedactMap()[%q] = %q, want %q", k, out[k], want)
+				}
+			}
+
+			if got := tc.r.RedactString("password", "hunter2"); got != "hunter2" {
+				t.Errorf("RedactString sensitive key = %q, want %q", got, "hunter2")
+			}
+			if got := tc.r.RedactString("message", "alice@example.com 10.0.0.1"); got != "alice@example.com 10.0.0.1" {
+				t.Errorf("RedactString pattern = %q, want unchanged", got)
+			}
+		})
+	}
+}
+
+func TestRedactStringEdgeCases(t *testing.T) {
+	var nilRedactor *Redactor
+	if got := nilRedactor.RedactString("password", "hunter2"); got != "hunter2" {
+		t.Errorf("nil receiver RedactString = %q, want %q", got, "hunter2")
+	}
+
+	if got := (&Redactor{}).RedactString("password", "hunter2"); got != "[REDACTED]" {
+		t.Errorf("zero-value receiver RedactString = %q, want [REDACTED]", got)
+	}
+
+	logRedactor := NewWithConfig(Config{Mode: ModeLog})
+	msg := "contact bob@example.com ssn 123-45-6789"
+	if got := logRedactor.RedactString("message", msg); got != msg {
+		t.Errorf("ModeLog RedactString = %q, want %q", got, msg)
+	}
+	if got := logRedactor.RedactString("password", "hunter2"); got != "hunter2" {
+		t.Errorf("ModeLog RedactString sensitive key = %q, want %q", got, "hunter2")
+	}
+}
+
+func TestRedactMapPreservesNilMap(t *testing.T) {
+	r := NewWithConfig(Config{Mode: ModeEnforce})
+	if got := r.RedactMap(nil); got != nil {
+		t.Errorf("RedactMap(nil) = %#v, want nil", got)
 	}
 }

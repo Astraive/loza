@@ -1,6 +1,8 @@
 use crate::config::SinkConfig;
 use crate::core::client::CollectorHttpClient;
-use crate::generated::spec_contract::parse_collector_response_value;
+use crate::generated::spec_contract::{
+    self, clamp_retry_delay_ms, parse_collector_response_value, CollectorClassification,
+};
 use crate::internal::retry::RetryPolicy;
 use base64::Engine as _;
 use flate2::write::GzEncoder;
@@ -23,6 +25,8 @@ pub type CollectorAckHandler = Box<dyn Fn(&Value) + Send + Sync>;
 #[derive(Clone, Copy, Debug)]
 struct HttpSinkOptions {
     max_retries: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
     enable_compression: bool,
     max_batch_bytes: usize,
 }
@@ -31,6 +35,8 @@ impl Default for HttpSinkOptions {
     fn default() -> Self {
         Self {
             max_retries: 3,
+            base_delay_ms: spec_contract::DEFAULT_BASE_DELAY_MS,
+            max_delay_ms: spec_contract::DEFAULT_MAX_DELAY_MS,
             enable_compression: true,
             max_batch_bytes: 256 * 1024,
         }
@@ -95,9 +101,13 @@ pub fn sink_health(sink: &SinkConfig) -> bool {
                 *insecure,
             );
             let client = collector_http_client(endpoint, auth);
+            let auth_headers = collector_auth_headers(&client);
+            if validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).is_err() {
+                return false;
+            }
             let url = format!("{}/healthz", endpoint.trim_end_matches('/'));
             let mut request = crate::core::client::HTTPRequest::new("GET", &url);
-            for (name, value) in collector_auth_headers(&client) {
+            for (name, value) in auth_headers {
                 request = request.with_header(name, value);
             }
             crate::core::client::HTTPClient::with_timeout_ms(*timeout_ms)
@@ -165,6 +175,8 @@ pub fn write_sink_with_ack(
             );
             let options = HttpSinkOptions {
                 max_retries: *max_retries,
+                base_delay_ms: spec_contract::DEFAULT_BASE_DELAY_MS,
+                max_delay_ms: spec_contract::DEFAULT_MAX_DELAY_MS,
                 enable_compression: *enable_compression,
                 max_batch_bytes: *max_batch_bytes,
             };
@@ -189,6 +201,22 @@ pub fn write_batch_sink_with_ack(
     encoded_events: &[String],
     ack: Option<&CollectorAckHandler>,
 ) -> io::Result<()> {
+    write_batch_sink_with_delays(
+        sink,
+        encoded_events,
+        ack,
+        spec_contract::DEFAULT_BASE_DELAY_MS,
+        spec_contract::DEFAULT_MAX_DELAY_MS,
+    )
+}
+
+pub(crate) fn write_batch_sink_with_delays(
+    sink: &SinkConfig,
+    encoded_events: &[String],
+    ack: Option<&CollectorAckHandler>,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+) -> io::Result<()> {
     match sink {
         SinkConfig::HttpBatch {
             endpoint,
@@ -210,6 +238,8 @@ pub fn write_batch_sink_with_ack(
             );
             let options = HttpSinkOptions {
                 max_retries: *max_retries,
+                base_delay_ms,
+                max_delay_ms,
                 enable_compression: *enable_compression,
                 max_batch_bytes: *max_batch_bytes,
             };
@@ -254,6 +284,8 @@ fn post_http_batch_with_ack(
     options: &HttpSinkOptions,
 ) -> io::Result<()> {
     let client = collector_http_client(endpoint, auth);
+    let auth_headers = collector_auth_headers(&client);
+    validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).map_err(io::Error::other)?;
     let payload = client
         .try_envelope(encoded_events)
         .map_err(|err| io::Error::other(format!("collector envelope build failed: {err}")))?;
@@ -271,30 +303,38 @@ fn post_http_batch_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
-    for (name, value) in collector_auth_headers(&client) {
+    for (name, value) in auth_headers {
         request = request.set(&name, &value);
     }
-    let retry_policy = retry_policy(options.max_retries);
+    let retry_policy = retry_policy_with_delays(
+        options.max_retries,
+        options.base_delay_ms,
+        options.max_delay_ms,
+    );
 
     for attempt in 1..=retry_policy.max_attempts {
         let request = request.clone();
         match request.send_bytes(&payload) {
             Ok(response) => {
                 let status = response.status();
-                let retry_after = parse_retry_after(response.header("Retry-After"));
+                let header_retry_after = parse_retry_after(response.header("Retry-After"));
                 let raw = response.into_string().map_err(|err| {
                     io::Error::other(format!("collector response read failed: {err}"))
                 })?;
                 notify_ack(ack, &raw);
                 match classify_collector_response(status, &raw) {
                     Ok(()) => return Ok(()),
-                    Err(CollectorOutcome::Retryable(_detail))
+                    Err(CollectorOutcome::Retryable(_detail, body_retry_after))
                         if attempt < retry_policy.max_attempts =>
                     {
-                        sleep_before_retry(&retry_policy, attempt, retry_after);
+                        sleep_before_retry(
+                            &retry_policy,
+                            attempt,
+                            body_retry_after.or(header_retry_after),
+                        );
                         continue;
                     }
-                    Err(CollectorOutcome::Retryable(detail))
+                    Err(CollectorOutcome::Retryable(detail, _))
                     | Err(CollectorOutcome::Permanent(detail)) => {
                         return Err(io::Error::other(format!(
                             "collector rejected batch: status={status} {detail}"
@@ -303,20 +343,24 @@ fn post_http_batch_with_ack(
                 }
             }
             Err(ureq::Error::Status(status, response)) => {
-                let retry_after = parse_retry_after(response.header("Retry-After"));
+                let header_retry_after = parse_retry_after(response.header("Retry-After"));
                 let raw = response.into_string().map_err(|err| {
                     io::Error::other(format!("collector response read failed: {err}"))
                 })?;
                 notify_ack(ack, &raw);
                 match classify_collector_response(status, &raw) {
                     Ok(()) => return Ok(()),
-                    Err(CollectorOutcome::Retryable(_detail))
+                    Err(CollectorOutcome::Retryable(_detail, body_retry_after))
                         if attempt < retry_policy.max_attempts =>
                     {
-                        sleep_before_retry(&retry_policy, attempt, retry_after);
+                        sleep_before_retry(
+                            &retry_policy,
+                            attempt,
+                            body_retry_after.or(header_retry_after),
+                        );
                         continue;
                     }
-                    Err(CollectorOutcome::Retryable(detail))
+                    Err(CollectorOutcome::Retryable(detail, _))
                     | Err(CollectorOutcome::Permanent(detail)) => {
                         return Err(io::Error::other(format!(
                             "collector rejected batch: status={status} {detail}"
@@ -338,12 +382,25 @@ fn post_http_batch_with_ack(
 }
 
 /// Build the retry policy from the sink's configured retry count.
-/// A zero retry count still performs a single delivery attempt.
+/// `max_retries` is the number of retries after the initial attempt (total attempts = 1 + max_retries).
+#[allow(dead_code)]
 fn retry_policy(max_retries: u32) -> RetryPolicy {
+    retry_policy_with_delays(
+        max_retries,
+        spec_contract::DEFAULT_BASE_DELAY_MS,
+        spec_contract::DEFAULT_MAX_DELAY_MS,
+    )
+}
+
+fn retry_policy_with_delays(
+    max_retries: u32,
+    base_delay_ms: u64,
+    max_delay_ms: u64,
+) -> RetryPolicy {
     RetryPolicy {
-        max_attempts: max_retries.max(1),
-        base_delay: Duration::from_millis(100),
-        max_delay: Duration::from_secs(30),
+        max_attempts: max_retries.saturating_add(1),
+        base_delay: Duration::from_millis(base_delay_ms),
+        max_delay: Duration::from_millis(max_delay_ms),
     }
 }
 
@@ -395,6 +452,8 @@ fn post_http_ndjson_with_ack(
     options: &HttpSinkOptions,
 ) -> io::Result<()> {
     let client = collector_http_client(endpoint, auth);
+    let auth_headers = collector_auth_headers(&client);
+    validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).map_err(io::Error::other)?;
     let body = encoded_events.join("\n");
     let body_bytes = body.into_bytes();
 
@@ -406,30 +465,38 @@ fn post_http_ndjson_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
-    for (name, value) in collector_auth_headers(&client) {
+    for (name, value) in auth_headers {
         request = request.set(&name, &value);
     }
-    let retry_policy = retry_policy(options.max_retries);
+    let retry_policy = retry_policy_with_delays(
+        options.max_retries,
+        options.base_delay_ms,
+        options.max_delay_ms,
+    );
 
     for attempt in 1..=retry_policy.max_attempts {
         let request = request.clone();
         match request.send_bytes(&payload) {
             Ok(response) => {
                 let status = response.status();
-                let retry_after = parse_retry_after(response.header("Retry-After"));
+                let header_retry_after = parse_retry_after(response.header("Retry-After"));
                 let raw = response.into_string().map_err(|err| {
                     io::Error::other(format!("collector response read failed: {err}"))
                 })?;
                 notify_ack(ack, &raw);
                 match classify_collector_response(status, &raw) {
                     Ok(()) => return Ok(()),
-                    Err(CollectorOutcome::Retryable(_detail))
+                    Err(CollectorOutcome::Retryable(_detail, body_retry_after))
                         if attempt < retry_policy.max_attempts =>
                     {
-                        sleep_before_retry(&retry_policy, attempt, retry_after);
+                        sleep_before_retry(
+                            &retry_policy,
+                            attempt,
+                            body_retry_after.or(header_retry_after),
+                        );
                         continue;
                     }
-                    Err(CollectorOutcome::Retryable(detail))
+                    Err(CollectorOutcome::Retryable(detail, _))
                     | Err(CollectorOutcome::Permanent(detail)) => {
                         return Err(io::Error::other(format!(
                             "collector rejected ndjson: status={status} {detail}"
@@ -438,20 +505,24 @@ fn post_http_ndjson_with_ack(
                 }
             }
             Err(ureq::Error::Status(status, response)) => {
-                let retry_after = parse_retry_after(response.header("Retry-After"));
+                let header_retry_after = parse_retry_after(response.header("Retry-After"));
                 let raw = response.into_string().map_err(|err| {
                     io::Error::other(format!("collector response read failed: {err}"))
                 })?;
                 notify_ack(ack, &raw);
                 match classify_collector_response(status, &raw) {
                     Ok(()) => return Ok(()),
-                    Err(CollectorOutcome::Retryable(_detail))
+                    Err(CollectorOutcome::Retryable(_detail, body_retry_after))
                         if attempt < retry_policy.max_attempts =>
                     {
-                        sleep_before_retry(&retry_policy, attempt, retry_after);
+                        sleep_before_retry(
+                            &retry_policy,
+                            attempt,
+                            body_retry_after.or(header_retry_after),
+                        );
                         continue;
                     }
-                    Err(CollectorOutcome::Retryable(detail))
+                    Err(CollectorOutcome::Retryable(detail, _))
                     | Err(CollectorOutcome::Permanent(detail)) => {
                         return Err(io::Error::other(format!(
                             "collector rejected ndjson: status={status} {detail}"
@@ -473,46 +544,48 @@ fn post_http_ndjson_with_ack(
 }
 
 enum CollectorOutcome {
-    Retryable(String),
+    Retryable(String, Option<Duration>),
     Permanent(String),
 }
 
 fn classify_collector_response(status: u16, raw: &str) -> Result<(), CollectorOutcome> {
-    let parsed_value: Value = serde_json::from_str(raw).map_err(|err| {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if (200..300).contains(&status) {
+            return Ok(());
+        }
+        if spec_contract::RETRYABLE_HTTP_STATUSES.contains(&status) {
+            return Err(CollectorOutcome::Retryable(
+                format!("status={status}"),
+                None,
+            ));
+        }
+        return Err(CollectorOutcome::Permanent(format!("status={status}")));
+    }
+    let parsed_value: Value = serde_json::from_str(trimmed).map_err(|err| {
         CollectorOutcome::Permanent(format!("collector response decode failed: {err}"))
     })?;
     let ack = parse_collector_response_value(&parsed_value).map_err(|err| {
         CollectorOutcome::Permanent(format!("collector response decode failed: {err}"))
     })?;
+    let body_retry_after = ack.retry_after_ms.map(Duration::from_millis);
 
-    if let Some(detail) = ack
-        .retryable_error()
-        .or_else(|| retryable_error_message(&parsed_value))
-    {
-        return Err(CollectorOutcome::Retryable(detail));
+    match spec_contract::classify_collector_response(status, &ack) {
+        CollectorClassification::Success => Ok(()),
+        CollectorClassification::Retryable(detail) => {
+            Err(CollectorOutcome::Retryable(detail, body_retry_after))
+        }
+        CollectorClassification::Permanent(detail) => Err(CollectorOutcome::Permanent(detail)),
     }
-    if status == 429 || status == 503 {
-        return Err(CollectorOutcome::Retryable(format!(
-            "accepted={} rejected={} invalid={}",
-            ack.accepted, ack.rejected, ack.invalid
-        )));
-    }
-    if status >= 300 || ack.rejected > 0 || ack.invalid > 0 {
-        let detail = ack.permanent_failure().unwrap_or_else(|| {
-            format!(
-                "accepted={} rejected={} invalid={}",
-                ack.accepted, ack.rejected, ack.invalid
-            )
-        });
-        return Err(CollectorOutcome::Permanent(detail));
-    }
-
-    Ok(())
 }
 
 fn sleep_before_retry(policy: &RetryPolicy, attempt: u32, retry_after: Option<Duration>) {
-    let delay = retry_after.unwrap_or_else(|| policy.delay(attempt));
-    thread::sleep(delay.min(policy.max_delay));
+    let raw_delay = retry_after.unwrap_or_else(|| policy.delay(attempt));
+    let clamped_ms = clamp_retry_delay_ms(
+        raw_delay.as_millis().min(u64::MAX as u128) as u64,
+        policy.max_delay.as_millis().min(u64::MAX as u128) as u64,
+    );
+    thread::sleep(Duration::from_millis(clamped_ms));
 }
 
 fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
@@ -520,37 +593,33 @@ fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
     if raw.is_empty() {
         return None;
     }
-    if let Ok(seconds) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if seconds.is_finite() {
+            return Some(Duration::from_millis((seconds.max(0.0) * 1000.0) as u64));
+        }
     }
     let parsed = OffsetDateTime::parse(raw, &Rfc2822).ok()?;
     let now = OffsetDateTime::now_utc();
     if parsed <= now {
-        return None;
+        return Some(Duration::ZERO);
     }
     Some(Duration::from_secs((parsed - now).whole_seconds() as u64))
 }
 
-fn retryable_error_message(value: &Value) -> Option<String> {
-    value
-        .get("errors")
-        .and_then(Value::as_array)
-        .and_then(|items| {
-            items.iter().find_map(|item| {
-                if item.get("retryable").and_then(Value::as_bool) == Some(true) {
-                    return item
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            item.get("code")
-                                .and_then(Value::as_str)
-                                .map(ToString::to_string)
-                        });
-                }
-                None
-            })
-        })
+/// Reject embedded URL userinfo on all HTTP sink requests and require TLS for
+/// non-loopback hosts whenever credentials are attached.
+fn validate_http_sink_endpoint(endpoint: &str, has_credentials: bool) -> Result<(), String> {
+    let trimmed = endpoint.trim();
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return Err("collector credentials must not be embedded in the endpoint URL".into());
+        }
+    }
+    if has_credentials {
+        crate::core::client::validate_credentialed_endpoint(trimmed)?;
+    }
+    Ok(())
 }
 
 /// Auth headers for a collector request, shared by the write and health paths.
@@ -664,8 +733,9 @@ mod tests {
 
     #[test]
     fn retry_policy_uses_configured_retry_count() {
-        assert_eq!(retry_policy(5).max_attempts, 5);
-        assert_eq!(retry_policy(1).max_attempts, 1);
+        assert_eq!(retry_policy(5).max_attempts, 6);
+        assert_eq!(retry_policy(3).max_attempts, 4);
+        assert_eq!(retry_policy(1).max_attempts, 2);
         // Zero retries must still perform a single delivery attempt.
         assert_eq!(retry_policy(0).max_attempts, 1);
     }
@@ -708,5 +778,63 @@ mod tests {
             ]
         );
         assert!(batch_chunks(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn write_sink_and_write_batch_sink_reject_remote_plaintext_and_embedded_userinfo() {
+        let encoded = r#"{"event":"checkout.paid","service":"checkout"}"#;
+        for (endpoint, ndjson) in [
+            ("http://collector.example.com/events", false),
+            ("HTTP://collector.example.com/events", false),
+            ("http://collector.example.com/events", true),
+        ] {
+            let sink = SinkConfig::HttpBatch {
+                endpoint: endpoint.to_string(),
+                api_key: Some("lz_sec_live_secret".to_string()),
+                basic_username: None,
+                basic_password: None,
+                insecure: true,
+                timeout_ms: 500,
+                max_batch_bytes: 256 * 1024,
+                max_retries: 1,
+                enable_compression: false,
+                ndjson,
+            };
+            let err = write_sink(&sink, encoded)
+                .expect_err("write_sink must reject remote plaintext credentials");
+            assert!(
+                err.to_string().contains("credentialed HTTP requires TLS"),
+                "unexpected write_sink error for {endpoint}: {err}"
+            );
+            let batch_err = write_batch_sink(&sink, &[encoded.to_string()])
+                .expect_err("write_batch_sink must reject remote plaintext credentials");
+            assert!(
+                batch_err
+                    .to_string()
+                    .contains("credentialed HTTP requires TLS"),
+                "unexpected write_batch_sink error for {endpoint}: {batch_err}"
+            );
+            assert!(!sink_health(&sink));
+        }
+
+        let embedded = SinkConfig::HttpBatch {
+            endpoint: "http://user:pass@localhost:9308/events".to_string(),
+            api_key: None,
+            basic_username: None,
+            basic_password: None,
+            insecure: false,
+            timeout_ms: 500,
+            max_batch_bytes: 256 * 1024,
+            max_retries: 1,
+            enable_compression: false,
+            ndjson: false,
+        };
+        let err = write_sink(&embedded, encoded)
+            .expect_err("write_sink must reject embedded URL userinfo");
+        assert!(
+            err.to_string().contains("credentials must not be embedded"),
+            "unexpected embedded userinfo error: {err}"
+        );
+        assert!(!sink_health(&embedded));
     }
 }

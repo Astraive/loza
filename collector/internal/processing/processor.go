@@ -131,6 +131,7 @@ type Result struct {
 	Invalid     bool
 	Quarantined bool
 	Deduped     bool
+	DLQWritten  bool
 	Outcome     DeliveryOutcome
 	Err         error
 }
@@ -144,21 +145,21 @@ type appendWriter interface {
 }
 
 type Processor struct {
-	cfg            Config
-	primarySink    collectorevent.Sink
-	secondarySinks []NamedSink
-	fallbackSink   *NamedSink
-	rng            *rand.Rand
-	dlqFile        appendWriter
-	dlqErr         error
-	rngMu          sync.Mutex
-	dlqMu          sync.Mutex
-	quarantineFile appendWriter
-	quarantineMu   sync.Mutex
-	dedupeMu       sync.Mutex
-	dedupeSeenAt   map[string]time.Time
-	redisClient    *redis.Client
-	dedupePrefix   string
+	cfg             Config
+	primarySink     collectorevent.Sink
+	secondarySinks  []NamedSink
+	fallbackSink    *NamedSink
+	rng             *rand.Rand
+	dlqFile         appendWriter
+	dlqErr          error
+	rngMu           sync.Mutex
+	dlqMu           sync.Mutex
+	quarantineFile  appendWriter
+	quarantineMu    sync.Mutex
+	dedupeCacheOnce sync.Once
+	dedupeCache     *DedupeCache
+	redisClient     *redis.Client
+	dedupePrefix    string
 }
 
 // appendAll writes the whole buffer to an O_APPEND file, retrying failures.
@@ -214,7 +215,7 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		secondarySinks: append([]NamedSink(nil), secondary...),
 		fallbackSink:   fallback,
 		rng:            rng,
-		dedupeSeenAt:   make(map[string]time.Time),
+		dedupeCache:    NewDedupeCache(maxDedupeEntries),
 		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
 	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
@@ -336,8 +337,8 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
-		p.writeDLQ(raw, ErrInvalidEvent)
-		return Result{Invalid: true, Err: ErrInvalidEvent}
+		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+		return Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}
 	}
 
 	validated, err := p.validateSchema(raw)
@@ -390,13 +391,14 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	}
 
 	outcome, err := p.deliverWithRetry(ctx, raw)
+	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
-		p.writeDLQ(raw, outcome.FirstError())
+		dlqWritten = p.writeDLQ(raw, outcome.FirstError())
 	}
 	if err != nil {
-		return Result{Outcome: outcome, Err: err}
+		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 	}
-	return Result{Accepted: true, Outcome: outcome}
+	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 }
 
 func (p *Processor) validateSchema(raw []byte) ([]byte, error) {
@@ -676,13 +678,13 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *Processor) writeDLQ(raw []byte, err error) {
-	p.writeDLQWithWait(raw, err, time.Sleep)
+func (p *Processor) writeDLQ(raw []byte, err error) bool {
+	return p.writeDLQWithWait(raw, err, time.Sleep)
 }
 
-func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) bool {
 	if !p.cfg.DLQEnabled {
-		return
+		return false
 	}
 	errMsg := "delivery_failed"
 	if err != nil {
@@ -696,7 +698,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	b, mErr := json.Marshal(record)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] DLQ marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
-		return
+		return false
 	}
 	data := make([]byte, len(b)+1)
 	copy(data, b)
@@ -707,7 +709,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	if writeErr == nil {
 		if p.dlqFile == nil {
 			p.dlqMu.Unlock()
-			return
+			return false
 		}
 		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
 	}
@@ -717,11 +719,12 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}
-		return
+		return false
 	}
 	if p.cfg.OnDLQWrite != nil {
 		p.cfg.OnDLQWrite(1)
 	}
+	return true
 }
 
 // maxDedupeEntries caps the in-memory dedupe map to prevent unbounded growth.
@@ -731,6 +734,15 @@ const maxDedupeEntries = 100_000
 // Redis cannot block Process indefinitely. It is derived from the caller's
 // context so cancellation and earlier deadlines still take precedence.
 const redisDedupeTimeout = 3 * time.Second
+
+func (p *Processor) memoryDedupeCache() *DedupeCache {
+	p.dedupeCacheOnce.Do(func() {
+		if p.dedupeCache == nil {
+			p.dedupeCache = NewDedupeCache(maxDedupeEntries)
+		}
+	})
+	return p.dedupeCache
+}
 
 func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
@@ -749,30 +761,7 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 		}
 		return !ok, nil
 	}
-	p.dedupeMu.Lock()
-	defer p.dedupeMu.Unlock()
-	now := time.Now()
-	for k, ts := range p.dedupeSeenAt {
-		if now.Sub(ts) > p.cfg.DedupeWindow {
-			delete(p.dedupeSeenAt, k)
-		}
-	}
-	if ts, ok := p.dedupeSeenAt[value]; ok && now.Sub(ts) <= p.cfg.DedupeWindow {
-		return true, nil
-	}
-	// Evict oldest half if the map exceeds the cap.
-	if len(p.dedupeSeenAt) >= maxDedupeEntries {
-		count := 0
-		for k := range p.dedupeSeenAt {
-			delete(p.dedupeSeenAt, k)
-			count++
-			if count >= maxDedupeEntries/2 {
-				break
-			}
-		}
-	}
-	p.dedupeSeenAt[value] = now
-	return false, nil
+	return p.memoryDedupeCache().SeenOrAdd(value, p.cfg.DedupeWindow), nil
 }
 
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled.

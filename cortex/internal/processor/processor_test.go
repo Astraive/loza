@@ -6,11 +6,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/astraive/loza/cortex/internal/config"
+	"github.com/astraive/loza/cortex/internal/graph"
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/storage"
 )
@@ -253,23 +255,241 @@ func TestNewConfiguredEventProcessorRedactsSyncBatch(t *testing.T) {
 	}
 }
 
-func TestNewConfiguredEventProcessorDisabledFailsClosed(t *testing.T) {
+func TestNewConfiguredEventProcessorDisabledPassesThrough(t *testing.T) {
 	events := &fakeEventStore{}
 	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{Enabled: false})
 
 	event := &models.Event{
 		ID: "evt-plain", Timestamp: time.Now(), Kind: models.EventKindLog,
 		Service: "api", Provenance: "loza",
-		Raw: map[string]any{"email": "alice@example.com"},
+		User:  map[string]any{"email": "alice@example.com"},
+		HTTP:  &models.HttpContext{ClientIP: "10.0.0.1", URL: "https://example.com?email=alice@example.com"},
+		Error: &models.EventError{Message: "failed for alice@example.com from 10.0.0.1"},
+		Raw:   map[string]any{"email": "alice@example.com"},
 	}
 	if err := p.ProcessEvent(context.Background(), event); err != nil {
 		t.Fatalf("process event: %v", err)
 	}
-	// Redaction has no silent pass-through: a disabled config still yields a
-	// redactor built from an empty config, which fails closed to enforce mode.
-	// Previously this path attached a no-op redactor that leaked PII.
-	if got := events.saved[0].Raw["email"]; got != "[REDACTED]" {
-		t.Fatalf("disabled redaction must fail closed and still redact: %v", got)
+	saved := events.saved[0]
+	if got := saved.Raw["email"]; got != "alice@example.com" {
+		t.Fatalf("disabled redaction should preserve raw email, got: %v", got)
+	}
+	if got := saved.User["email"]; got != "alice@example.com" {
+		t.Fatalf("disabled redaction should preserve user email, got: %v", got)
+	}
+	if got := saved.HTTP.ClientIP; got != "10.0.0.1" {
+		t.Fatalf("disabled redaction should preserve HTTP client_ip, got: %v", got)
+	}
+	if got := saved.Error.Message; got != "failed for alice@example.com from 10.0.0.1" {
+		t.Fatalf("disabled redaction should preserve error message, got: %v", got)
+	}
+}
+
+func TestNewConfiguredEventProcessorRedactsStructuredFieldsAndPreservesCaller(t *testing.T) {
+	events := &fakeEventStore{}
+	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{
+		Enabled: true,
+		Mode:    "enforce",
+	})
+
+	origHTTP := &models.HttpContext{
+		Method:    "POST",
+		Path:      "/users/alice@example.com",
+		Route:     "/users/:email",
+		ClientIP:  "192.168.1.42",
+		UserAgent: "client/1.0 (bob@example.com 10.0.0.5)",
+		URL:       "https://api.example.com/users/alice@example.com?ip=10.0.0.5",
+		Host:      "10.0.0.9",
+	}
+	origErr := &models.EventError{
+		Type:    "AuthError",
+		Message: "login failed for alice@example.com from 10.0.0.1",
+		Code:    "123-45-6789",
+		Cause:   "card 4111-2222-3333-4444 declined",
+		Stack:   "panic at phone 555-123-4567",
+	}
+	origProcErr := &models.EventError{Message: "step failed for bob@example.com from 10.1.2.3"}
+	origGroupErr := &models.EventError{Message: "group failed for ssn 123-45-6789"}
+
+	event := &models.Event{
+		ID:         "evt-structured",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindHTTP,
+		Service:    "api",
+		Provenance: "loza",
+		User:       map[string]any{"email": "alice@example.com", "note": "ip 10.0.0.1 and bob@example.com"},
+		Tenant:     map[string]any{"api_key": "tenant-secret", "contact": "admin@example.com"},
+		Attrs:      map[string]any{"password": "hunter2", "detail": "alice@example.com 192.168.0.1"},
+		HTTP:       origHTTP,
+		Error:      origErr,
+		Checkpoints: []*models.EventCheckpoint{
+			{Name: "lookup alice@example.com", AtMs: 10, Attrs: map[string]any{"ssn": "123-45-6789"}},
+		},
+		Processes: []*models.EventProcess{
+			{Step: 1, Name: "charge 4111-2222-3333-4444", Outcome: "failed for alice@example.com", Attrs: map[string]any{"token": "tok-123"}, Error: origProcErr},
+		},
+		Groups: []*models.EventGroup{
+			{Name: "notify 555-123-4567", Outcome: "err from 10.0.0.2", Attrs: map[string]any{"secret": "grp-sec"}, Error: origGroupErr},
+		},
+		Timers: []*models.EventTimer{
+			{Name: "db-query 10.0.0.3", DurationMs: 42, Attrs: map[string]any{"email": "db@example.com"}},
+		},
+		Links: []*models.EventLink{
+			{Type: "caused_by", Target: "evt-target-10.0.0.4", Attrs: map[string]any{"authorization": "Bearer abc"}},
+		},
+		Raw: map[string]any{"message": "alice@example.com from 10.0.0.1"},
+	}
+
+	if err := p.ProcessEvent(context.Background(), event); err != nil {
+		t.Fatalf("process event: %v", err)
+	}
+
+	saved := events.saved[0]
+
+	// Verify Raw multi-pattern redaction
+	if got := saved.Raw["message"]; got != "[REDACTED] from [REDACTED]" {
+		t.Errorf("Raw message = %q, want redacted multi-pattern", got)
+	}
+
+	// Verify User, Tenant, Attrs
+	if saved.User["email"] != "[REDACTED]" || saved.User["note"] != "ip [REDACTED] and [REDACTED]" {
+		t.Errorf("User not properly redacted: %#v", saved.User)
+	}
+	if saved.Tenant["api_key"] != "[REDACTED]" || saved.Tenant["contact"] != "[REDACTED]" {
+		t.Errorf("Tenant not properly redacted: %#v", saved.Tenant)
+	}
+	if saved.Attrs["password"] != "[REDACTED]" || saved.Attrs["detail"] != "[REDACTED] [REDACTED]" {
+		t.Errorf("Attrs not properly redacted: %#v", saved.Attrs)
+	}
+
+	// Verify HTTP
+	if saved.HTTP.ClientIP != "[REDACTED]" || saved.HTTP.Host != "[REDACTED]" ||
+		strings.Contains(saved.HTTP.Path, "alice@example.com") ||
+		strings.Contains(saved.HTTP.UserAgent, "bob@example.com") ||
+		strings.Contains(saved.HTTP.UserAgent, "10.0.0.5") ||
+		strings.Contains(saved.HTTP.URL, "alice@example.com") ||
+		strings.Contains(saved.HTTP.URL, "10.0.0.5") {
+		t.Errorf("HTTP not properly redacted: %+v", saved.HTTP)
+	}
+
+	// Verify Error
+	if strings.Contains(saved.Error.Message, "alice@example.com") ||
+		strings.Contains(saved.Error.Message, "10.0.0.1") ||
+		saved.Error.Code != "[REDACTED]" ||
+		strings.Contains(saved.Error.Cause, "4111-2222-3333-4444") ||
+		strings.Contains(saved.Error.Stack, "555-123-4567") {
+		t.Errorf("Error not properly redacted: %+v", saved.Error)
+	}
+
+	// Verify lifecycle primitives
+	if strings.Contains(saved.Checkpoints[0].Name, "alice@example.com") || saved.Checkpoints[0].Attrs["ssn"] != "[REDACTED]" {
+		t.Errorf("Checkpoint not properly redacted: %+v", saved.Checkpoints[0])
+	}
+	if strings.Contains(saved.Processes[0].Name, "4111-2222-3333-4444") ||
+		strings.Contains(saved.Processes[0].Outcome, "alice@example.com") ||
+		saved.Processes[0].Attrs["token"] != "[REDACTED]" ||
+		strings.Contains(saved.Processes[0].Error.Message, "bob@example.com") ||
+		strings.Contains(saved.Processes[0].Error.Message, "10.1.2.3") {
+		t.Errorf("Process not properly redacted: %+v, err=%+v", saved.Processes[0], saved.Processes[0].Error)
+	}
+	if strings.Contains(saved.Groups[0].Name, "555-123-4567") ||
+		strings.Contains(saved.Groups[0].Outcome, "10.0.0.2") ||
+		saved.Groups[0].Attrs["secret"] != "[REDACTED]" ||
+		strings.Contains(saved.Groups[0].Error.Message, "123-45-6789") {
+		t.Errorf("Group not properly redacted: %+v, err=%+v", saved.Groups[0], saved.Groups[0].Error)
+	}
+	if strings.Contains(saved.Timers[0].Name, "10.0.0.3") || saved.Timers[0].Attrs["email"] != "[REDACTED]" {
+		t.Errorf("Timer not properly redacted: %+v", saved.Timers[0])
+	}
+	if strings.Contains(saved.Links[0].Target, "10.0.0.4") || saved.Links[0].Attrs["authorization"] != "[REDACTED]" {
+		t.Errorf("Link not properly redacted: %+v", saved.Links[0])
+	}
+
+	// Verify caller-owned structs and maps were NOT mutated
+	if origHTTP.ClientIP != "192.168.1.42" || origHTTP.Path != "/users/alice@example.com" {
+		t.Errorf("caller HTTP struct was mutated: %+v", origHTTP)
+	}
+	if origErr.Message != "login failed for alice@example.com from 10.0.0.1" {
+		t.Errorf("caller Error struct was mutated: %+v", origErr)
+	}
+	if origProcErr.Message != "step failed for bob@example.com from 10.1.2.3" {
+		t.Errorf("caller Process.Error was mutated: %+v", origProcErr)
+	}
+	if origGroupErr.Message != "group failed for ssn 123-45-6789" {
+		t.Errorf("caller Group.Error was mutated: %+v", origGroupErr)
+	}
+	if event.User["email"] != "alice@example.com" {
+		t.Errorf("caller User map was mutated: %#v", event.User)
+	}
+	if event.Checkpoints[0].Name != "lookup alice@example.com" {
+		t.Errorf("caller Checkpoint was mutated: %+v", event.Checkpoints[0])
+	}
+}
+
+func TestNormalizeEventPreservesNilStructuredFields(t *testing.T) {
+	events := &fakeEventStore{}
+	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{
+		Enabled: true,
+		Mode:    "enforce",
+	})
+
+	event := &models.Event{
+		ID:         "evt-nils",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindLog,
+		Service:    "api",
+		Provenance: "loza",
+	}
+
+	if err := p.ProcessEvent(context.Background(), event); err != nil {
+		t.Fatalf("process event: %v", err)
+	}
+
+	saved := events.saved[0]
+	if saved.HTTP != nil || saved.Error != nil || saved.User != nil || saved.Tenant != nil || saved.Attrs != nil {
+		t.Fatalf("expected nil rich/structured fields to stay nil, got HTTP=%v Error=%v User=%v Tenant=%v Attrs=%v",
+			saved.HTTP, saved.Error, saved.User, saved.Tenant, saved.Attrs)
+	}
+	if saved.Checkpoints != nil || saved.Processes != nil || saved.Groups != nil || saved.Timers != nil || saved.Links != nil {
+		t.Fatalf("expected nil lifecycle slices to stay nil")
+	}
+}
+
+func TestNewConfiguredEventProcessorLogModeObserveOnly(t *testing.T) {
+	events := &fakeEventStore{}
+	p := NewConfiguredEventProcessor(events, &fakeTopologyStoreForProcessor{}, &fakeGraphStoreForProcessor{}, config.PIIRedactionConfig{
+		Enabled: true,
+		Mode:    "log",
+	})
+
+	event := &models.Event{
+		ID:         "evt-log-mode",
+		Timestamp:  time.Now(),
+		Kind:       models.EventKindHTTP,
+		Service:    "api",
+		Provenance: "loza",
+		User:       map[string]any{"email": "alice@example.com"},
+		HTTP:       &models.HttpContext{ClientIP: "10.0.0.1", Path: "/users/alice@example.com"},
+		Error:      &models.EventError{Message: "failed for alice@example.com"},
+		Raw:        map[string]any{"email": "alice@example.com", "note": "contact bob@example.com"},
+	}
+
+	if err := p.ProcessEvent(context.Background(), event); err != nil {
+		t.Fatalf("process event: %v", err)
+	}
+
+	saved := events.saved[0]
+	if saved.Raw["email"] != "alice@example.com" || saved.Raw["note"] != "contact bob@example.com" {
+		t.Errorf("log mode mutated Raw: %#v", saved.Raw)
+	}
+	if saved.User["email"] != "alice@example.com" {
+		t.Errorf("log mode mutated User: %#v", saved.User)
+	}
+	if saved.HTTP.ClientIP != "10.0.0.1" || saved.HTTP.Path != "/users/alice@example.com" {
+		t.Errorf("log mode mutated HTTP: %+v", saved.HTTP)
+	}
+	if saved.Error.Message != "failed for alice@example.com" {
+		t.Errorf("log mode mutated Error: %+v", saved.Error)
 	}
 }
 
@@ -420,14 +640,17 @@ func TestProcessEventDeduplicatesRepeatedRelatedEdges(t *testing.T) {
 		t.Fatalf("process event: %v", err)
 	}
 
-	traceEdges := 0
+	traceEdgeIDs := map[string]bool{}
 	for _, edge := range graphStore.edges {
 		if edge.Type == models.EdgeTypeSameTrace {
-			traceEdges++
+			traceEdgeIDs[edge.ID] = true
 		}
 	}
-	if traceEdges != 1 {
-		t.Fatalf("expected exactly one deduplicated same-trace edge, got %d in %+v", traceEdges, graphStore.edges)
+	if len(traceEdgeIDs) != 2 {
+		t.Fatalf("expected exactly two deduplicated bidirectional same-trace edges, got %d in %+v", len(traceEdgeIDs), graphStore.edges)
+	}
+	if !traceEdgeIDs["evt-1->evt-related:same_trace"] || !traceEdgeIDs["evt-related->evt-1:same_trace"] {
+		t.Fatalf("expected bidirectional same-trace edges between evt-1 and evt-related, got %+v", traceEdgeIDs)
 	}
 }
 
@@ -472,8 +695,8 @@ func TestProcessBatchUsesCanonicalServiceForGraphNodes(t *testing.T) {
 			canonicalNodes++
 		}
 	}
-	if canonicalNodes != len(batch) {
-		t.Fatalf("expected %d canonical service nodes, got %d (nodes: %+v)", len(batch), canonicalNodes, graphStore.nodes)
+	if canonicalNodes != 1 {
+		t.Fatalf("expected 1 deduplicated canonical service node per batch, got %d (nodes: %+v)", canonicalNodes, graphStore.nodes)
 	}
 
 	dependsOnEdges := 0
@@ -1043,3 +1266,407 @@ func TestProcessBatchReturnsTopologyLookupError(t *testing.T) {
 }
 
 const linkType = "co_occurred"
+
+type batchCapableEventStore struct {
+	fakeEventStore
+	traceAnchors        map[string]string
+	incidentAnchors     map[string]string
+	traceAnchorCalls    int
+	incidentAnchorCalls int
+}
+
+func (b *batchCapableEventStore) FindTraceAnchorIDs(_ context.Context, traceIDs []string) (map[string]string, error) {
+	b.traceAnchorCalls++
+	out := make(map[string]string, len(traceIDs))
+	for _, id := range traceIDs {
+		if anchor, ok := b.traceAnchors[id]; ok {
+			out[id] = anchor
+		}
+	}
+	return out, nil
+}
+
+func (b *batchCapableEventStore) FindIncidentAnchorIDs(_ context.Context, incidentIDs []string) (map[string]string, error) {
+	b.incidentAnchorCalls++
+	out := make(map[string]string, len(incidentIDs))
+	for _, id := range incidentIDs {
+		if anchor, ok := b.incidentAnchors[id]; ok {
+			out[id] = anchor
+		}
+	}
+	return out, nil
+}
+
+type batchCapableTopologyStore struct {
+	fakeTopologyStoreForProcessor
+	aliasesByService map[string][]*models.ServiceAlias
+	batchCalls       int
+	singleCalls      int
+}
+
+func (b *batchCapableTopologyStore) GetAlias(ctx context.Context, alias, timestamp string) (*models.ServiceAlias, error) {
+	b.singleCalls++
+	return b.fakeTopologyStoreForProcessor.GetAlias(ctx, alias, timestamp)
+}
+
+func (b *batchCapableTopologyStore) GetAliasesBatch(_ context.Context, aliases []string) (map[string][]*models.ServiceAlias, error) {
+	b.batchCalls++
+	out := make(map[string][]*models.ServiceAlias, len(aliases))
+	for _, alias := range aliases {
+		if records, ok := b.aliasesByService[alias]; ok {
+			out[alias] = records
+		}
+	}
+	return out, nil
+}
+
+type batchCapableGraphStore struct {
+	fakeGraphStoreForProcessor
+	saveBatchCalls int
+	saveNodeCalls  int
+	saveEdgeCalls  int
+}
+
+func (b *batchCapableGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
+	b.saveNodeCalls++
+	return b.fakeGraphStoreForProcessor.SaveNode(ctx, node)
+}
+
+func (b *batchCapableGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
+	b.saveEdgeCalls++
+	return b.fakeGraphStoreForProcessor.SaveEdge(ctx, edge)
+}
+
+func (b *batchCapableGraphStore) SaveBatch(_ context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	b.saveBatchCalls++
+	b.nodes = append(b.nodes, nodes...)
+	b.edges = append(b.edges, edges...)
+	return nil
+}
+
+func outgoingReachableWithinHops(edges []*models.Edge, start string, maxHops int, edgeType models.EdgeType) map[string]int {
+	adj := make(map[string][]string)
+	for _, e := range edges {
+		if e.Type == edgeType {
+			adj[e.FromNodeID] = append(adj[e.FromNodeID], e.ToNodeID)
+		}
+	}
+	dist := map[string]int{start: 0}
+	queue := []string{start}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if dist[cur] >= maxHops {
+			continue
+		}
+		for _, next := range adj[cur] {
+			if _, seen := dist[next]; !seen {
+				dist[next] = dist[cur] + 1
+				queue = append(queue, next)
+			}
+		}
+	}
+	return dist
+}
+
+func TestProcessBatchAnchorStarLinkingLinearEdgesAndTwoHopReachability(t *testing.T) {
+	const groupSize = 50
+	events := &batchCapableEventStore{}
+	topology := &batchCapableTopologyStore{}
+	graphStore := &batchCapableGraphStore{}
+	p := NewEventProcessor(events, topology, graphStore)
+
+	baseTime := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	batch := make([]*models.Event, groupSize)
+	for i := range groupSize {
+		batch[i] = &models.Event{
+			ID:         fmt.Sprintf("evt-%03d", i),
+			Timestamp:  baseTime.Add(time.Duration(i) * time.Second),
+			Kind:       models.EventKindLog,
+			Service:    "checkout",
+			TraceID:    "trace-star",
+			IncidentID: "inc-star",
+			Provenance: "jsonl",
+		}
+	}
+
+	if err := p.ProcessBatch(context.Background(), batch); err != nil {
+		t.Fatalf("ProcessBatch failed: %v", err)
+	}
+
+	traceEdges := 0
+	incidentEdges := 0
+	for _, edge := range graphStore.edges {
+		switch edge.Type {
+		case models.EdgeTypeSameTrace:
+			traceEdges++
+		case models.EdgeTypeSameIncident:
+			incidentEdges++
+		}
+	}
+
+	wantEdges := 2 * (groupSize - 1)
+	if traceEdges != wantEdges {
+		t.Fatalf("same_trace edge count = %d, want %d (2*(G-1))", traceEdges, wantEdges)
+	}
+	if incidentEdges != wantEdges {
+		t.Fatalf("same_incident edge count = %d, want %d (2*(G-1))", incidentEdges, wantEdges)
+	}
+
+	// Any non-anchor event must reach every other event in at most 2 outgoing hops.
+	reached := outgoingReachableWithinHops(graphStore.edges, "evt-049", 2, models.EdgeTypeSameIncident)
+	if len(reached) != groupSize {
+		t.Fatalf("expected all %d events reachable within 2 outgoing hops from evt-049, got %d", groupSize, len(reached))
+	}
+
+	// Second batch arrives with a pre-existing persisted anchor evt-000.
+	events.traceAnchors = map[string]string{"trace-star": "evt-000"}
+	events.incidentAnchors = map[string]string{"inc-star": "evt-000"}
+	batch2 := []*models.Event{
+		{
+			ID:         "evt-100",
+			Timestamp:  baseTime.Add(100 * time.Second),
+			Kind:       models.EventKindLog,
+			Service:    "checkout",
+			TraceID:    "trace-star",
+			IncidentID: "inc-star",
+			Provenance: "jsonl",
+		},
+		{
+			ID:         "evt-101",
+			Timestamp:  baseTime.Add(101 * time.Second),
+			Kind:       models.EventKindLog,
+			Service:    "checkout",
+			TraceID:    "trace-star",
+			IncidentID: "inc-star",
+			Provenance: "jsonl",
+		},
+	}
+	if err := p.ProcessBatch(context.Background(), batch2); err != nil {
+		t.Fatalf("second ProcessBatch failed: %v", err)
+	}
+
+	// evt-101 should reach both evt-000 (1 hop) and evt-049 / evt-100 (2 hops).
+	reachedAfter := outgoingReachableWithinHops(graphStore.edges, "evt-101", 2, models.EdgeTypeSameIncident)
+	for _, id := range []string{"evt-000", "evt-049", "evt-100", "evt-101"} {
+		if _, ok := reachedAfter[id]; !ok {
+			t.Fatalf("expected %s reachable within 2 hops from evt-101", id)
+		}
+	}
+}
+
+func TestProcessBatchBatchedAliasesDeduplicatedServicesAndSingleGraphSaveBatch(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+	t2 := t0.Add(2 * time.Hour)
+
+	events := &batchCapableEventStore{}
+	topology := &batchCapableTopologyStore{
+		aliasesByService: map[string][]*models.ServiceAlias{
+			"legacy-api": {
+				// Overlapping windows: later valid_from must win for timestamps >= t1.
+				{ID: "a2", Alias: "legacy-api", Canonical: "api-v2", ValidFrom: t1, ValidTo: nil},
+				{ID: "a1", Alias: "legacy-api", Canonical: "api-v1", ValidFrom: t0, ValidTo: &t2},
+			},
+		},
+	}
+	graphStore := &batchCapableGraphStore{}
+	p := NewEventProcessor(events, topology, graphStore)
+
+	batch := []*models.Event{
+		{ID: "e1", Timestamp: t0.Add(10 * time.Minute), Kind: models.EventKindLog, Service: "legacy-api", IncidentID: "inc-1", Provenance: "jsonl"},
+		{ID: "e2", Timestamp: t0.Add(20 * time.Minute), Kind: models.EventKindLog, Service: "legacy-api", IncidentID: "inc-1", Provenance: "jsonl"},
+		{ID: "e3", Timestamp: t1.Add(10 * time.Minute), Kind: models.EventKindLog, Service: "legacy-api", IncidentID: "inc-1", Provenance: "jsonl"},
+		{ID: "e4", Timestamp: t1.Add(20 * time.Minute), Kind: models.EventKindLog, Service: "legacy-api", IncidentID: "inc-1", Provenance: "jsonl"},
+	}
+
+	if err := p.ProcessBatch(context.Background(), batch); err != nil {
+		t.Fatalf("ProcessBatch failed: %v", err)
+	}
+
+	if topology.batchCalls != 1 {
+		t.Fatalf("expected 1 GetAliasesBatch call, got %d", topology.batchCalls)
+	}
+	if topology.singleCalls != 0 {
+		t.Fatalf("expected 0 single GetAlias calls when BatchTopologyStore is available, got %d", topology.singleCalls)
+	}
+	if events.incidentAnchorCalls != 1 || events.incidentCalls != 0 {
+		t.Fatalf("expected 1 FindIncidentAnchorIDs call and 0 FindByIncidentID calls, got anchor=%d full=%d", events.incidentAnchorCalls, events.incidentCalls)
+	}
+	if graphStore.saveBatchCalls != 1 {
+		t.Fatalf("expected 1 graph SaveBatch call, got %d", graphStore.saveBatchCalls)
+	}
+	if graphStore.saveNodeCalls != 0 || graphStore.saveEdgeCalls != 0 {
+		t.Fatalf("expected 0 single-row SaveNode/SaveEdge calls, got nodes=%d edges=%d", graphStore.saveNodeCalls, graphStore.saveEdgeCalls)
+	}
+
+	// Service nodes should be deduplicated: 1 for api-v1 and 1 for api-v2 (not 4).
+	serviceNodes := map[string]int{}
+	for _, n := range graphStore.nodes {
+		if n.Type == models.NodeTypeService {
+			serviceNodes[n.ID]++
+		}
+	}
+	if serviceNodes["api-v1"] != 1 || serviceNodes["api-v2"] != 1 || len(serviceNodes) != 2 {
+		t.Fatalf("expected deduplicated service nodes {api-v1:1, api-v2:1}, got %+v", serviceNodes)
+	}
+}
+
+func TestProcessEventUsesAnchorLookupAndBidirectionalEdges(t *testing.T) {
+	events := &batchCapableEventStore{
+		traceAnchors:    map[string]string{"trace-1": "anchor-trace"},
+		incidentAnchors: map[string]string{"inc-1": "anchor-inc"},
+	}
+	graphStore := &batchCapableGraphStore{}
+	p := NewEventProcessor(events, &fakeTopologyStoreForProcessor{}, graphStore)
+
+	evt := &models.Event{
+		ID:         "evt-single",
+		Timestamp:  time.Now().UTC(),
+		Kind:       models.EventKindLog,
+		Service:    "svc-a",
+		TraceID:    "trace-1",
+		IncidentID: "inc-1",
+		Provenance: "jsonl",
+	}
+	if err := p.ProcessEvent(context.Background(), evt); err != nil {
+		t.Fatalf("ProcessEvent failed: %v", err)
+	}
+
+	if events.traceAnchorCalls != 1 || events.traceCalls != 0 {
+		t.Fatalf("expected 1 FindTraceAnchorIDs call and 0 FindByTraceID calls, got anchor=%d full=%d", events.traceAnchorCalls, events.traceCalls)
+	}
+	if events.incidentAnchorCalls != 1 || events.incidentCalls != 0 {
+		t.Fatalf("expected 1 FindIncidentAnchorIDs call and 0 FindByIncidentID calls, got anchor=%d full=%d", events.incidentAnchorCalls, events.incidentCalls)
+	}
+	if graphStore.saveBatchCalls != 1 {
+		t.Fatalf("expected 1 graph SaveBatch call for single event, got %d", graphStore.saveBatchCalls)
+	}
+
+	edgeIDs := map[string]bool{}
+	for _, e := range graphStore.edges {
+		edgeIDs[e.ID] = true
+	}
+	for _, want := range []string{
+		"anchor-trace->evt-single:same_trace",
+		"evt-single->anchor-trace:same_trace",
+		"anchor-inc->evt-single:same_incident",
+		"evt-single->anchor-inc:same_incident",
+	} {
+		if !edgeIDs[want] {
+			t.Fatalf("missing expected edge %q in %+v", want, edgeIDs)
+		}
+	}
+}
+
+func TestProcessBatch500EventsDuckDBRegression(t *testing.T) {
+	ctx := context.Background()
+	stor, err := storage.NewDuckDBStorage(filepath.Join(t.TempDir(), "batch500.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	versionedGraph := graph.NewVersionedGraphStore(stor.Graph())
+	builder := graph.NewBuilder(versionedGraph)
+	proc := NewEventProcessor(stor.Events(), stor.Topology(), versionedGraph)
+
+	const batchSize = 500
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	batch := make([]*models.Event, batchSize)
+	for i := range batchSize {
+		batch[i] = &models.Event{
+			ID:         fmt.Sprintf("inc500-evt-%04d", i),
+			Timestamp:  baseTime.Add(time.Duration(i) * time.Millisecond),
+			Kind:       models.EventKindLog,
+			Service:    "payments",
+			IncidentID: "inc-burst-500",
+			Provenance: "jsonl",
+		}
+	}
+
+	start := time.Now()
+	if err := proc.ProcessBatch(ctx, batch); err != nil {
+		t.Fatalf("ProcessBatch(500) failed: %v", err)
+	}
+	elapsed := time.Since(start)
+	t.Logf("ProcessBatch(500 events in 1 incident) on DuckDB took %s", elapsed)
+
+	if got := versionedGraph.Version(); got != 1 {
+		t.Fatalf("VersionedGraphStore.Version() = %d, want 1 (single batch lock/revision increment)", got)
+	}
+
+	// Verify linear edge count: anchor has 499 outgoing + 499 incoming = 998 same_incident edges.
+	anchorEdges, err := stor.Graph().GetEdges(ctx, "inc500-evt-0000", string(models.EdgeTypeSameIncident))
+	if err != nil {
+		t.Fatalf("GetEdges on anchor: %v", err)
+	}
+	wantSameIncident := 2 * (batchSize - 1)
+	if len(anchorEdges) != wantSameIncident {
+		t.Fatalf("same_incident edges touching anchor = %d, want %d", len(anchorEdges), wantSameIncident)
+	}
+
+	// Non-anchor event has only 2 same_incident edges (to/from anchor), not 499+.
+	leafEdges, err := stor.Graph().GetEdges(ctx, "inc500-evt-0499", string(models.EdgeTypeSameIncident))
+	if err != nil {
+		t.Fatalf("GetEdges on leaf: %v", err)
+	}
+	if len(leafEdges) != 2 {
+		t.Fatalf("same_incident edges touching non-anchor leaf = %d, want 2 (quadratic regression?)", len(leafEdges))
+	}
+
+	// Verify fastDepth = 3 traversal from a non-anchor leaf reaches all 500 events.
+	view, err := builder.TraverseGraph(ctx, "inc500-evt-0499", models.TraversalOptions{
+		MaxDepth:  3,
+		EdgeTypes: []models.EdgeType{models.EdgeTypeSameIncident},
+	})
+	if err != nil {
+		t.Fatalf("TraverseGraph: %v", err)
+	}
+	if len(view.Nodes) != batchSize {
+		t.Fatalf("TraverseGraph(MaxDepth=3) reached %d nodes, want all %d incident events", len(view.Nodes), batchSize)
+	}
+}
+
+func BenchmarkProcessBatch500EventsDuckDB(b *testing.B) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	for iter := range b.N {
+		b.StopTimer()
+		stor, err := storage.NewDuckDBStorage(filepath.Join(b.TempDir(), fmt.Sprintf("bench-%d.duckdb", iter)))
+		if err != nil {
+			b.Fatalf("open duckdb: %v", err)
+		}
+		if err := stor.Init(ctx); err != nil {
+			_ = stor.Close()
+			b.Fatalf("init duckdb: %v", err)
+		}
+		versionedGraph := graph.NewVersionedGraphStore(stor.Graph())
+		proc := NewEventProcessor(stor.Events(), stor.Topology(), versionedGraph)
+
+		batch := make([]*models.Event, 500)
+		for i := range batch {
+			batch[i] = &models.Event{
+				ID:         fmt.Sprintf("bench-evt-%04d", i),
+				Timestamp:  baseTime.Add(time.Duration(i) * time.Millisecond),
+				Kind:       models.EventKindLog,
+				Service:    "payments",
+				IncidentID: "inc-bench-500",
+				Provenance: "jsonl",
+			}
+		}
+
+		b.StartTimer()
+		if err := proc.ProcessBatch(ctx, batch); err != nil {
+			b.StopTimer()
+			_ = stor.Close()
+			b.Fatalf("ProcessBatch failed: %v", err)
+		}
+		b.StopTimer()
+		_ = stor.Close()
+	}
+}

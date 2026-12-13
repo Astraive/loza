@@ -17,6 +17,8 @@ func New(cfg internalserver.HTTPConfig, state internalserver.State) *internalser
 type PublicHandlerSet interface {
 	HandleIngest(http.ResponseWriter, *http.Request)
 	HandleOTLPLogs(http.ResponseWriter, *http.Request)
+	HandleOTLPTraces(http.ResponseWriter, *http.Request)
+	HandleOTLPMetrics(http.ResponseWriter, *http.Request)
 	HandleHealth(http.ResponseWriter, *http.Request)
 	HandleReady(http.ResponseWriter, *http.Request)
 	HandleVersion(http.ResponseWriter, *http.Request)
@@ -26,6 +28,7 @@ type PublicHandlerSet interface {
 	HandleSink(http.ResponseWriter, *http.Request)
 	HandleSinkTest(http.ResponseWriter, *http.Request)
 	HandleSchemaList(http.ResponseWriter, *http.Request)
+	HandleSchemaFields(http.ResponseWriter, *http.Request)
 	HandleSchemaDiff(http.ResponseWriter, *http.Request)
 	HandleSchemaCheck(http.ResponseWriter, *http.Request)
 	HandleSchemaPublish(http.ResponseWriter, *http.Request)
@@ -195,7 +198,10 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("POST", "/events/batch", http.HandlerFunc(handlers.HandleIngest), "events:write", "events:write")
 	dataRoute("POST", "/events/ndjson", http.HandlerFunc(handlers.HandleIngest), "events:write", "events:write")
 	dataRoute("POST", "/validate", http.HandlerFunc(handlers.HandleValidate), "schema:read", "events:read")
-	registerDataRoute("POST", "/otlp/logs", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
+	dataRoute("POST", "/otlp/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
+	dataRoute("POST", "/v1/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
+	dataRoute("POST", "/v1/traces", http.HandlerFunc(handlers.HandleOTLPTraces), "traces:write", "traces:write")
+	dataRoute("POST", "/v1/metrics", http.HandlerFunc(handlers.HandleOTLPMetrics), "metrics:write", "metrics:write")
 
 	// ── Public (no auth) ─────────────────────────────────────────────────
 	// Custom health/ready paths are registered at the end of BuildMux so
@@ -212,6 +218,7 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/sinks/{name}", http.HandlerFunc(handlers.HandleSink), "events:read", "events:read")
 	dataRoute("POST", "/sinks/{name}/test", http.HandlerFunc(handlers.HandleSinkTest), "events:write", "events:write")
 	dataRoute("GET", "/schema", http.HandlerFunc(handlers.HandleSchemaList), "schema:read", "events:read")
+	dataRoute("GET", "/schema/fields", http.HandlerFunc(handlers.HandleSchemaFields), "schema:read", "events:read")
 	dataRoute("POST", "/schema/check", http.HandlerFunc(handlers.HandleSchemaCheck), "schema:read", "events:read")
 	dataRoute("POST", "/schema/diff", http.HandlerFunc(handlers.HandleSchemaDiff), "schema:read", "events:read")
 	dataRoute("POST", "/query", http.HandlerFunc(handlers.HandleQuery), "events:read", "events:read")
@@ -232,8 +239,8 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/tail", http.HandlerFunc(handlers.HandleTail), "events:read", "events:read")
 
 	// ── Write endpoints ──────────────────────────────────────────────────
-	dataRoute("POST", "/schema/publish", http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
-	dataRoute("POST", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
+	registerDataRoute("POST", "/schema/publish", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
+	registerDataRoute("POST", "/schema/blueprint", http.HandlerFunc(scopedOperationUnsupported), http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
 
 	// ── Replay ───────────────────────────────────────────────────────────
 	dataRoute("POST", "/replay", http.HandlerFunc(handlers.HandleReplay), "events:write", "events:write")
