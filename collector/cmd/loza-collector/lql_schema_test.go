@@ -231,10 +231,17 @@ func TestLQLStdioCompilerSendsSchemaDocumentAndPreservesClickHouseParamNames(t *
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reply := `{"id":1,"result":{"plan":{"sql":"SELECT 1 WHERE a = {p0:String} AND b = {p1:Int64}","parameters":[{"logical_type":"string","value":"error"},{"logical_type":"int","value":42}],"output_schema":[{"name":"a","field_type":"string","nullable":true}]}}}`
-			compiler, written := newFramedTestCompiler(t, []string{reply}, 0)
-			compiler.sem = make(chan struct{}, 1)
+			worker, written := newFramedTestWorker(t, []string{reply}, 0)
 			// Provide a dummy non-nil cmd so ensureStartedLocked uses the framed pipes.
-			compiler.cmd = &exec.Cmd{}
+			worker.cmd = &exec.Cmd{}
+			worker.timeout = time.Second
+			pool := make(chan *lqlStdioWorker, 1)
+			pool <- worker
+			compiler := &lqlStdioCompiler{
+				workers: []*lqlStdioWorker{worker},
+				pool:    pool,
+				closeCh: make(chan struct{}),
+			}
 
 			schema := buildLQLSchemaDocumentWithOptions(tt.target, tt.table, "raw", map[string]string{
 				"level":       "level",

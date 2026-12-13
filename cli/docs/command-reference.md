@@ -342,26 +342,24 @@ loza emit sample --service payment-service --event payment.failed --kind http_re
 
 ### loza query
 
-The `-q` value is LQL by default. Add `--raw-sql` to execute explicit SQL against
-the collector's DuckDB storage; `--engine` selects the SQL engine.
+Execute an LQL (LOZA Query Language) query against the collector. The collector
+compiles and executes the query within your authorized collector and environment
+scope.
 
 **Flags**
 
 | Flag | Description |
 |---|---|
-| `-q` | LQL query or, with `--raw-sql`, explicit SQL (required) |
-| `--raw-sql` | Interpret `-q` as SQL instead of LQL |
-| `--engine` | SQL engine for `--raw-sql` (default: `duckdb`) |
+| `-q` | LQL query (required) |
 | `--format` | Output format: `table`, `json`, or `csv` |
-| `--limit` | Maximum rows for LQL queries (0 uses the collector default) |
+| `--limit` | Maximum rows for LQL queries (0 uses the collector default of 1000) |
 | `--param` | Typed LQL parameter in `key=value` form (repeatable) |
 
 **Examples**
 
 ```bash
 loza query -q "FROM events" --limit 10 --format json
-loza query -q "SELECT service, count(*) FROM events GROUP BY service ORDER BY count(*) DESC" \
-  --raw-sql --engine duckdb --format json
+loza query -q 'FROM events | summarize count() by service | sort count desc' --limit 10 --format json
 ```
 
 ---
@@ -388,7 +386,7 @@ loza tail --service payment-service --kind http_request --level error
 
 ### loza watch
 
-Watch matching events in real time.
+Deprecated alias for `loza tail`. Emits a deprecation warning to stderr and forwards all flags to `loza tail`.
 
 **Flags**
 
@@ -449,7 +447,7 @@ loza sinks test duckdb
 
 ### loza doctor
 
-Run health checks against the collector, local repos, DuckDB, and Cortex (when configured).
+Run read-only health checks against the collector (and Cortex when configured or `--cortex` is passed).
 
 ```bash
 loza doctor
@@ -460,12 +458,15 @@ loza doctor
 | Flag | Description |
 |---|---|
 | `--metrics` | Check metrics endpoints (default: `true`) |
+| `--cortex` | Run Cortex checks even if Cortex is not configured (default: `false`) |
+| `--probe-ingest` | Send a synthetic probe event to `POST /events` (default: `false`) |
 
 **Example**
 
 ```bash
 loza doctor --verbose
 loza doctor --metrics=false
+loza doctor --cortex --probe-ingest
 ```
 
 ---
@@ -492,26 +493,6 @@ loza dlq show dlq-001
 loza dlq replay dlq-001
 loza dlq replay-all
 loza dlq delete dlq-001
-```
-
----
-
-### loza quarantine
-
-Manage quarantined events on the collector.
-
-```bash
-loza quarantine list
-loza quarantine replay <id>
-loza quarantine delete <id>
-```
-
-**Examples**
-
-```bash
-loza quarantine list --output json
-loza quarantine replay q-001
-loza quarantine delete q-001
 ```
 
 ---
