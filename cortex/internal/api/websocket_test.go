@@ -382,16 +382,24 @@ func TestWebSocket_PerFrameRateLimit(t *testing.T) {
 
 func TestWebSocket_PerFrameRateLimitEnforcesAPIKeyLimit(t *testing.T) {
 	// Per-API-key RPM = 10 -> burst = 2; per-IP RPM = 1000 -> burst = 101.
-	// This verifies that the API key from the upgrade request is applied per frame.
+	// This verifies that the canonical AuthResult.KeyName from Auth.Middleware
+	// is applied per frame and shared across X-API-Key and Authorization variants.
 	rl := middleware.NewRateLimiter(10, 1000)
 	defer rl.Stop()
+
+	auth := middleware.NewAuth(&config.AuthenticationConfig{
+		Enabled: true,
+		APIKeys: []config.APIKey{
+			{Name: "ws-reader", Key: "ws-test-key", Role: "reader"},
+		},
+	})
 
 	srv := &Server{
 		config:    &config.Config{Server: config.ServerConfig{}},
 		rateLimit: rl,
 		ready:     true,
 	}
-	ts := httptest.NewServer(srv.WebSocketHandler())
+	ts := httptest.NewServer(auth.Middleware(srv.WebSocketHandler()))
 	defer ts.Close()
 
 	headers := http.Header{}
@@ -421,5 +429,24 @@ func TestWebSocket_PerFrameRateLimitEnforcesAPIKeyLimit(t *testing.T) {
 	}
 	if limited.Type != "error" || limited.Error != "rate limit exceeded" {
 		t.Fatalf("rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited)
+	}
+
+	// Reconnecting with a differently formatted Authorization header for the same
+	// key must share the exhausted canonical key bucket.
+	bearerHeaders := http.Header{}
+	bearerHeaders.Set("Authorization", "bearer   ws-test-key")
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, bearerHeaders)
+	if err != nil {
+		t.Fatalf("dial bearer: %v", err)
+	}
+	defer conn2.Close()
+
+	sendFrameOrFail(t, conn2.WriteMessage, websocket.TextMessage, []byte(`{"action":"healthz"}`))
+	var limited2 transportcontracts.WebSocketResponse
+	if err := conn2.ReadJSON(&limited2); err != nil {
+		t.Fatalf("bearer rate-limited frame read response: %v", err)
+	}
+	if limited2.Type != "error" || limited2.Error != "rate limit exceeded" {
+		t.Fatalf("bearer rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited2)
 	}
 }
