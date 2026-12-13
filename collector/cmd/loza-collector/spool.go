@@ -465,21 +465,57 @@ func (s *collectorState) releaseDeliveryBytes(size int64) {
 	}
 }
 
+const maxSpoolDeliveryBatchSize = 100
+
 func (s *collectorState) deliveryWorker() {
 	defer s.deliveryWG.Done()
-	for item := range s.deliveryQueue {
-		s.releaseDeliverySlot()
-		s.releaseDeliveryBytes(int64(len(item.payload)))
-		if item.skip {
-			s.markSpoolDelivered(item)
-			continue
+	for {
+		first, ok := <-s.deliveryQueue
+		if !ok {
+			return
 		}
-		s.processSpoolEvent(item)
+		batch := make([]spoolDelivery, 0, maxSpoolDeliveryBatchSize)
+		batch = append(batch, first)
+	drain:
+		for len(batch) < maxSpoolDeliveryBatchSize {
+			select {
+			case item, ok := <-s.deliveryQueue:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, item)
+			default:
+				break drain
+			}
+		}
+
+		for _, item := range batch {
+			s.releaseDeliverySlot()
+			s.releaseDeliveryBytes(int64(len(item.payload)))
+		}
+		s.processSpoolBatch(batch)
 	}
 }
 
 func (s *collectorState) processSpoolEvent(item spoolDelivery) {
-	raw := item.payload
+	s.processSpoolBatch([]spoolDelivery{item})
+}
+
+func (s *collectorState) processSpoolBatch(batch []spoolDelivery) {
+	deliverRaws := make([][]byte, 0, len(batch))
+	for _, item := range batch {
+		if !item.skip {
+			deliverRaws = append(deliverRaws, item.payload)
+		}
+	}
+
+	if len(deliverRaws) == 0 {
+		for _, item := range batch {
+			s.markSpoolDelivered(item)
+		}
+		return
+	}
+
 	ctx := s.deliveryCtx
 	if ctx == nil {
 		ctx = context.Background()
@@ -487,28 +523,42 @@ func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 	// Events in the spool were already deduplicated (reserved and committed)
 	// at ingest time; skip deduplication during asynchronous delivery so the
 	// shared dedupe store does not drop them as duplicates.
-	result, err := s.processWithProcessor(processing.WithSkipDedupe(ctx), raw)
+	results, err := s.processBatchWithProcessor(processing.WithSkipDedupe(ctx), deliverRaws)
 	if err != nil {
-		s.metrics.sinkWriteErrors.Add(1)
 		s.sinkHealthy.Store(false)
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
-		// DLQ fallback for pipeline init failure
-		s.maybeWriteDLQ(raw, err)
-		return
-	}
-	if failures := result.Outcome.FailureCount(); failures > 0 {
-		s.metrics.sinkWriteErrors.Add(int64(failures))
-	}
-
-	if result.Err != nil {
-		s.sinkHealthy.Store(false)
-		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
-		s.maybeWriteDLQ(raw, result.Err)
+		for _, item := range batch {
+			if item.skip {
+				s.markSpoolDelivered(item)
+				continue
+			}
+			s.metrics.sinkWriteErrors.Add(1)
+			// DLQ fallback for pipeline init failure
+			s.maybeWriteDLQ(item.payload, err)
+		}
 		return
 	}
 
-	s.sinkHealthy.Store(true)
-	s.markSpoolDelivered(item)
+	di := 0
+	for _, item := range batch {
+		if item.skip {
+			s.markSpoolDelivered(item)
+			continue
+		}
+		result := results[di]
+		di++
+		if failures := result.Outcome.FailureCount(); failures > 0 {
+			s.metrics.sinkWriteErrors.Add(int64(failures))
+		}
+		if result.Err != nil {
+			s.sinkHealthy.Store(false)
+			logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
+			s.maybeWriteDLQ(item.payload, result.Err)
+			continue
+		}
+		s.sinkHealthy.Store(true)
+		s.markSpoolDelivered(item)
+	}
 }
 
 func (s *collectorState) maybeWriteDLQ(raw []byte, err error) {

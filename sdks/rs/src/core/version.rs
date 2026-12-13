@@ -10,13 +10,13 @@ const FALLBACK_VERSION: &str = "0.4.1";
 fn parse_version(content: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct VersionMetadata {
-        version: Option<serde_yaml::Value>,
+        version: Option<serde_yaml_ng::Value>,
     }
 
-    let metadata: VersionMetadata = serde_yaml::from_str(content).ok()?;
+    let metadata: VersionMetadata = serde_yaml_ng::from_str(content).ok()?;
     let raw = match metadata.version? {
-        serde_yaml::Value::String(value) => value,
-        serde_yaml::Value::Number(value) => value.to_string(),
+        serde_yaml_ng::Value::String(value) => value,
+        serde_yaml_ng::Value::Number(value) => value.to_string(),
         _ => return None,
     };
 

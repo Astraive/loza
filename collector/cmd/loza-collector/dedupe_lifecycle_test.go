@@ -601,13 +601,10 @@ func TestOTLPAndGRPCRetryAndInFlightBehavior(t *testing.T) {
 			}},
 		}
 
-		// 1. Failed sink write -> accepted=0, reservation released.
-		pushResp, err := client.Push(context.Background(), batch)
-		if err != nil {
-			t.Fatalf("Push(fail): %v", err)
-		}
-		if pushResp.Accepted != 0 {
-			t.Fatalf("expected 0 accepted on sink failure, got %+v", pushResp)
+		// 1. Failed sink write -> codes.Unavailable, reservation released.
+		_, err = client.Push(context.Background(), batch)
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("expected codes.Unavailable on sink failure, got %v", err)
 		}
 
 		// 2. Sink recovers and blocks -> concurrent gRPC Push receives codes.Unavailable.

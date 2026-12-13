@@ -2,10 +2,12 @@ package commands
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -64,5 +66,184 @@ func TestDoctorCommandStopsHealthChecksOnCanceledContext(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("DoctorCommand did not stop after the caller canceled the context")
+	}
+}
+
+func TestDoctorReadOnlyCollectorOnlySkipsCortexAndAvoidsWrites(t *testing.T) {
+	t.Setenv("LOZA_CORTEX_URL", "")
+
+	var (
+		mu             sync.Mutex
+		pathsHit       = map[string]int{}
+		querySQL       string
+		validateCalled bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		pathsHit[r.URL.Path]++
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/health", "/ready":
+			w.WriteHeader(http.StatusOK)
+		case "/status":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/validate":
+			mu.Lock()
+			validateCalled = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		case "/query":
+			var req struct {
+				Engine string `json:"engine"`
+				Query  string `json:"query"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			querySQL = req.Query
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
+		case "/metrics":
+			_, _ = w.Write([]byte("loza_collector_events_accepted_total 0\n"))
+		case "/events":
+			t.Errorf("default doctor must not write synthetic events to POST /events")
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			t.Errorf("unexpected collector path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Point DuckDBPath at a non-existent directory path that would fail if
+	// doctor tried to open DuckDB directly.
+	cfg := config.Config{
+		CollectorRepoPath: t.TempDir(),
+		SpecRepoPath:      t.TempDir(),
+		CollectorURL:      srv.URL,
+		DuckDBPath:        filepath.Join(t.TempDir(), "nonexistent-dir", "locked.db"),
+	}
+
+	out, err := captureStdout(t, func() error {
+		return DoctorCommand(context.Background(), cfg, nil)
+	})
+	if err != nil {
+		t.Fatalf("DoctorCommand failed on collector-only workspace: %v\noutput:\n%s", err, out)
+	}
+	if !validateCalled {
+		t.Fatal("expected doctor to call POST /validate")
+	}
+	if querySQL != "SELECT 1" {
+		t.Fatalf("query SQL = %q, want %q", querySQL, "SELECT 1")
+	}
+	if pathsHit["/events"] != 0 {
+		t.Fatalf("expected zero POST /events calls, got %d", pathsHit["/events"])
+	}
+	if !strings.Contains(out, "SKIP  cortex health") || !strings.Contains(out, "SKIP  cortex ready") {
+		t.Fatalf("expected SKIP output for unconfigured Cortex checks, got:\n%s", out)
+	}
+}
+
+func TestDoctorProbeIngestFlagSendsSyntheticEvent(t *testing.T) {
+	t.Setenv("LOZA_CORTEX_URL", "")
+
+	var ingestHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health", "/ready":
+			w.WriteHeader(http.StatusOK)
+		case "/status":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/validate":
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		case "/query":
+			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
+		case "/events":
+			ingestHits++
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"accepted"}`))
+		case "/metrics":
+			_, _ = w.Write([]byte("loza_collector_events_accepted_total 1\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		CollectorRepoPath: t.TempDir(),
+		SpecRepoPath:      t.TempDir(),
+		CollectorURL:      srv.URL,
+	}
+
+	if _, err := captureStdout(t, func() error {
+		return DoctorCommand(context.Background(), cfg, []string{"--probe-ingest"})
+	}); err != nil {
+		t.Fatalf("DoctorCommand --probe-ingest: %v", err)
+	}
+	if ingestHits != 1 {
+		t.Fatalf("expected 1 POST /events call with --probe-ingest, got %d", ingestHits)
+	}
+}
+
+func TestDoctorCortexFlagForcesCortexChecks(t *testing.T) {
+	collectorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health", "/ready":
+			w.WriteHeader(http.StatusOK)
+		case "/status":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/validate":
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		case "/query":
+			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
+		case "/metrics":
+			_, _ = w.Write([]byte("loza_collector_events_accepted_total 0\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer collectorSrv.Close()
+
+	var cortexHits int
+	cortexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cortexHits++
+		switch r.URL.Path {
+		case "/healthz", "/readyz":
+			w.WriteHeader(http.StatusOK)
+		case "/metrics":
+			_, _ = w.Write([]byte("loza_cortex_events_total 0\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer cortexSrv.Close()
+
+	// Set LOZA_CORTEX_URL so getCortexURL resolves to our mock server while
+	// cfg.Cortex remains nil.
+	t.Setenv("LOZA_CORTEX_URL", cortexSrv.URL)
+	cfg := config.Config{
+		CollectorRepoPath: t.TempDir(),
+		SpecRepoPath:      t.TempDir(),
+		CollectorURL:      collectorSrv.URL,
+	}
+
+	out, err := captureStdout(t, func() error {
+		return DoctorCommand(context.Background(), cfg, []string{"--cortex"})
+	})
+	if err != nil {
+		t.Fatalf("DoctorCommand --cortex: %v\noutput:\n%s", err, out)
+	}
+	if cortexHits != 3 {
+		t.Fatalf("expected 3 Cortex requests (healthz, readyz, metrics), got %d", cortexHits)
+	}
+	if strings.Contains(out, "SKIP  cortex") {
+		t.Fatalf("did not expect SKIP for Cortex checks when --cortex is passed, got:\n%s", out)
 	}
 }
