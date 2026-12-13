@@ -1,6 +1,42 @@
 # Repository Agent & Developer Testing Guide
 
-Use the commands below to run the same automated test suites locally that GitHub Actions enforces on pull requests and `main` pushes.
+Use the commands below to run the same automated test suites and verification checks locally that GitHub Actions enforces on pull requests and `main` pushes.
+
+## Go Module Unit Tests
+
+Run unit tests from the respective module directory:
+
+- **Collector** (`.github/workflows/collector-ci.yml`):
+  ```bash
+  cd collector && go test ./...
+  ```
+- **Cortex** (`.github/workflows/collector-ci.yml`):
+  ```bash
+  cd cortex && go test ./...
+  ```
+- **CLI** (`.github/workflows/cli-ci.yml`):
+  ```bash
+  cd cli && go test ./...
+  ```
+- **Spec** (`.github/workflows/spec-ci.yml`):
+  ```bash
+  cd spec && go test ./...
+  ```
+
+### Additional Go Module Checks
+
+- **CLI standalone build** (ensures `cli` builds without `go.work`, matching `.github/workflows/cli-ci.yml` and `.github/workflows/publish-cli.yml`):
+  ```bash
+  cd cli && GOWORK=off go build ./cmd/loza
+  ```
+- **Cortex integration test compilation check** (integration tests are guarded by `//go:build integration` and excluded from default unit runs):
+  ```bash
+  cd cortex && go test -tags=integration -run '^$' ./internal/collectorsync
+  ```
+- **Go formatting check**:
+  ```bash
+  bash scripts/fmt-check.sh
+  ```
 
 ## Go Formatting and Static Analysis
 
