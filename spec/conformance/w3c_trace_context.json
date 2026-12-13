@@ -1,0 +1,218 @@
+{
+  "version": "v1",
+  "description": "Shared W3C Trace Context conformance test vectors across Go, Python, Rust, and JavaScript SDKs.",
+  "valid_traceparent": [
+    {
+      "name": "standard_v00_sampled",
+      "header": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+      "expected": {
+        "version": "00",
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "span_id": "b7ad6b7169203331",
+        "trace_flags": "01",
+        "sampled": true,
+        "formatted": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+      }
+    },
+    {
+      "name": "standard_v00_unsampled",
+      "header": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+      "expected": {
+        "version": "00",
+        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "span_id": "00f067aa0ba902b7",
+        "trace_flags": "00",
+        "sampled": false,
+        "formatted": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+      }
+    },
+    {
+      "name": "future_version_v01_unsampled",
+      "header": "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00",
+      "expected": {
+        "version": "01",
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "span_id": "b7ad6b7169203331",
+        "trace_flags": "00",
+        "sampled": false,
+        "formatted": "01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"
+      }
+    },
+    {
+      "name": "uppercase_hex_normalized_and_trimmed",
+      "header": "  00-0AF7651916CD43DD8448EB211C80319C-B7AD6B7169203331-03  ",
+      "expected": {
+        "version": "00",
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "span_id": "b7ad6b7169203331",
+        "trace_flags": "03",
+        "sampled": true,
+        "formatted": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-03"
+      }
+    },
+    {
+      "name": "non_zero_flags_unsampled_bit",
+      "header": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02",
+      "expected": {
+        "version": "00",
+        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "span_id": "00f067aa0ba902b7",
+        "trace_flags": "02",
+        "sampled": false,
+        "formatted": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02"
+      }
+    }
+  ],
+  "invalid_traceparent": [
+    {
+      "name": "reserved_version_ff_lower",
+      "header": "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    },
+    {
+      "name": "reserved_version_ff_upper",
+      "header": "FF-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+    },
+    {
+      "name": "all_zero_trace_id",
+      "header": "00-00000000000000000000000000000000-b7ad6b7169203331-01"
+    },
+    {
+      "name": "all_zero_span_id",
+      "header": "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01"
+    },
+    {
+      "name": "all_zero_ids_and_ff_version",
+      "header": "ff-00000000000000000000000000000000-0000000000000000-00"
+    },
+    {
+      "name": "short_trace_id",
+      "header": "00-0af7651916cd43dd-b7ad6b7169203331-01"
+    },
+    {
+      "name": "short_span_id",
+      "header": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b71-01"
+    },
+    {
+      "name": "invalid_hex_in_trace_id",
+      "header": "00-0af7651916cd43dd8448eb211c80319g-b7ad6b7169203331-01"
+    },
+    {
+      "name": "invalid_flags_length",
+      "header": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1"
+    },
+    {
+      "name": "too_few_parts",
+      "header": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331"
+    },
+    {
+      "name": "too_many_parts",
+      "header": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra"
+    },
+    {
+      "name": "empty_string",
+      "header": ""
+    },
+    {
+      "name": "raw_non_w3c_value",
+      "header": "not-a-valid-traceparent"
+    }
+  ],
+  "tracestate_preservation": [
+    {
+      "name": "single_vendor_mixed_case_headers",
+      "headers": {
+        "TraceParent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "TraceState": "rojo=00f067aa0ba902b7"
+      },
+      "expected": {
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "span_id": "b7ad6b7169203331",
+        "trace_flags": "01",
+        "tracestate": "rojo=00f067aa0ba902b7"
+      }
+    },
+    {
+      "name": "multi_vendor_tracestate",
+      "headers": {
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00",
+        "tracestate": "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7"
+      },
+      "expected": {
+        "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+        "span_id": "00f067aa0ba902b7",
+        "trace_flags": "00",
+        "tracestate": "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7"
+      }
+    }
+  ],
+  "middleware_extraction": [
+    {
+      "name": "valid_w3c_headers_with_request_id",
+      "headers": {
+        "TraceParent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "TraceState": "vendor=alpha",
+        "X-Request-ID": "req-polyglot-01"
+      },
+      "expected": {
+        "trace_id": "0af7651916cd43dd8448eb211c80319c",
+        "parent_span_id": "b7ad6b7169203331",
+        "child_span_differs_from_parent": true,
+        "trace_flags": "01",
+        "tracestate": "vendor=alpha",
+        "request_id": "req-polyglot-01"
+      }
+    },
+    {
+      "name": "invalid_traceparent_falls_back_to_legacy_headers",
+      "headers": {
+        "traceparent": "ff-00000000000000000000000000000000-0000000000000000-00",
+        "X-Trace-ID": "legacy-trace-123",
+        "X-Request-ID": "req-legacy-02"
+      },
+      "expected": {
+        "trace_id": "legacy-trace-123",
+        "request_id": "req-legacy-02",
+        "rejects_raw_traceparent": true
+      }
+    },
+    {
+      "name": "invalid_traceparent_alone_is_rejected_safely",
+      "headers": {
+        "traceparent": "00-00000000000000000000000000000000-b7ad6b7169203331-01"
+      },
+      "expected": {
+        "rejects_raw_traceparent": true
+      }
+    }
+  ],
+  "sampled_bit_decisions": [
+    {
+      "name": "inbound_unsampled_overrides_sample_all",
+      "inbound_traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00",
+      "local_sampler": "sample_all",
+      "expected_emitted": false,
+      "expected_trace_flags": "00"
+    },
+    {
+      "name": "inbound_sampled_overrides_sample_zero",
+      "inbound_traceparent": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+      "local_sampler": "sample_random_0",
+      "expected_emitted": true,
+      "expected_trace_flags": "01"
+    },
+    {
+      "name": "no_parent_sample_all_sets_01",
+      "inbound_traceparent": null,
+      "local_sampler": "sample_all",
+      "expected_emitted": true,
+      "expected_trace_flags": "01"
+    },
+    {
+      "name": "no_parent_sample_zero_sets_00",
+      "inbound_traceparent": null,
+      "local_sampler": "sample_random_0",
+      "expected_emitted": false,
+      "expected_trace_flags": "00"
+    }
+  ]
+}

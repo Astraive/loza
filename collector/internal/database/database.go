@@ -257,7 +257,18 @@ func (c *ClickHouse) QueryWithLimit(ctx context.Context, limit int, query string
 		for i, arg := range args {
 			name := fmt.Sprintf("p%d", i)
 			value := arg
-			if named, ok := arg.(NamedParameter); ok {
+			switch named := arg.(type) {
+			case NamedParameter:
+				if trimmed := strings.TrimSpace(named.Name); trimmed != "" {
+					name = trimmed
+				}
+				value = named.Value
+			case driver.NamedValue:
+				if trimmed := strings.TrimSpace(named.Name); trimmed != "" {
+					name = trimmed
+				}
+				value = named.Value
+			case sql.NamedArg:
 				if trimmed := strings.TrimSpace(named.Name); trimmed != "" {
 					name = trimmed
 				}
@@ -418,6 +429,11 @@ func containsPlaceholder(sql string) bool {
 	return false
 }
 
+// containsClickHouseNamedPlaceholder is an alias for containsClickHousePlaceholder.
+func containsClickHouseNamedPlaceholder(sql string) bool {
+	return containsClickHousePlaceholder(sql)
+}
+
 // containsClickHousePlaceholder reports whether sql contains at least one
 // ClickHouse {name:Type} parameter placeholder outside single-quoted literals.
 func containsClickHousePlaceholder(sql string) bool {
@@ -510,7 +526,11 @@ func isValidClickHouseParamType(typ string) bool {
 }
 
 func isPlaceholderName(b byte) bool {
-	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+	return b == '_' || isASCIIAlpha(b)
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func isPlaceholderNamePart(b byte) bool {

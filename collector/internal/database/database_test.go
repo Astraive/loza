@@ -441,6 +441,9 @@ func TestValidateQuery(t *testing.T) {
 		{name: "named placeholder", query: "SELECT * FROM events WHERE name = @name", args: []any{"acme"}, wantErr: false},
 		{name: "clickhouse typed placeholder", query: "SELECT * FROM loza_events WHERE JSONExtractString(`loza_events`.`raw`, 'collector') = {p0:String}", args: []any{"acme"}, wantErr: false},
 		{name: "clickhouse datetime64 placeholder", query: "SELECT * FROM loza_events WHERE ts >= {p0:DateTime64(3)} LIMIT {p1:Int64}", args: []any{"2026-01-01T00:00:00Z", int64(10)}, wantErr: false},
+		{name: "clickhouse named string placeholder", query: "SELECT * FROM loza_events WHERE JSONExtractString(`raw`, 'service') = {p0:String}", args: []any{clickhouse.Named("p0", "api")}, wantErr: false},
+		{name: "clickhouse named int placeholder", query: "SELECT * FROM loza_events LIMIT {p0:Int64}", args: []any{clickhouse.Named("p0", int64(10))}, wantErr: false},
+		{name: "clickhouse named parameterized type placeholder", query: "SELECT * FROM loza_events WHERE ts > {p0:DateTime64(3)}", args: []any{clickhouse.Named("p0", "2026-01-01T00:00:00Z")}, wantErr: false},
 		{name: "stacked statements", query: "SELECT 1; DROP TABLE events", wantErr: true},
 		{name: "line comment", query: "SELECT 1 -- trailing", wantErr: true},
 		{name: "block comment", query: "SELECT /* x */ 1", wantErr: true},
@@ -453,6 +456,8 @@ func TestValidateQuery(t *testing.T) {
 		{name: "malformed clickhouse placeholder numeric name", query: "SELECT * FROM loza_events WHERE x = {123:String}", args: []any{"acme"}, wantErr: true},
 		{name: "malformed clickhouse placeholder missing type", query: "SELECT * FROM loza_events WHERE x = {p0:}", args: []any{"acme"}, wantErr: true},
 		{name: "quoted clickhouse placeholder is literal", query: "SELECT '{p0:String}' FROM loza_events", args: []any{"acme"}, wantErr: true},
+		{name: "args with empty braces", query: "SELECT '{}'", args: []any{"injected"}, wantErr: true},
+		{name: "args with json object literal", query: `SELECT '{"key": "val"}'`, args: []any{"injected"}, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -535,16 +540,20 @@ func TestClickHouseQueryWithLimitHonorsExplicitNamedParameters(t *testing.T) {
 	conn := &recordingClickHouseConn{}
 	ch := &ClickHouse{Conn: conn, Info: Metadata{Name: "ch", Backend: "clickhouse"}}
 
-	query := "SELECT 1 FROM `loza_events` WHERE a = {p0:String} AND b = {p1:Float64}"
+	query := "SELECT 1 FROM `loza_events` WHERE a = {p0:String} AND b = {p1:Float64} AND c = {p2:String} AND d = {p3:Int64}"
 	_, err := ch.QueryWithLimit(context.Background(), 5, query,
 		NamedParameter{Name: "p0", Value: "prod"},
 		NamedParameter{Name: "p1", Value: float64(3.25)},
+		clickhouse.Named("p2", "api"),
+		sql.Named("p3", int64(7)),
 	)
 	require.NoError(t, err)
 	require.Empty(t, conn.gotArgs)
 	require.Equal(t, map[string]string{
 		"p0": "prod",
 		"p1": "3.25",
+		"p2": "api",
+		"p3": "7",
 	}, extractClickHouseParameters(t, conn.gotCtx))
 }
 
@@ -557,4 +566,15 @@ func TestClickHouseQueryWithLimitPreservesPositionalQuestionPlaceholders(t *test
 	require.NoError(t, err)
 	require.Equal(t, []any{"loza_events"}, conn.gotArgs)
 	require.Empty(t, extractClickHouseParameters(t, conn.gotCtx))
+}
+
+func TestContainsClickHouseNamedPlaceholder(t *testing.T) {
+	require.True(t, containsClickHouseNamedPlaceholder("SELECT * FROM t WHERE x = {p0:String}"))
+	require.True(t, containsClickHouseNamedPlaceholder("SELECT * FROM t WHERE ts > {p12:DateTime64(3)}"))
+	require.False(t, containsClickHouseNamedPlaceholder("SELECT * FROM t WHERE x = ?"))
+	require.False(t, containsClickHouseNamedPlaceholder("SELECT * FROM t WHERE x = $1"))
+	require.False(t, containsClickHouseNamedPlaceholder(`SELECT '{"a": "b"}' FROM t`))
+	require.False(t, containsClickHouseNamedPlaceholder("SELECT '{p0:}' FROM t"))
+	require.False(t, containsClickHouseNamedPlaceholder("SELECT '{:String}' FROM t"))
+	require.False(t, containsClickHouseNamedPlaceholder("SELECT '{p0:String' FROM t"))
 }

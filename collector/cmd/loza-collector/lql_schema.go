@@ -168,14 +168,32 @@ func isValidLQLFieldName(value string) bool {
 	return true
 }
 
+// buildLQLSchemaDocument builds a v1 LQL schema document from explicit backend,
+// table, rawColumn, projections, and columnTypes values.
+func buildLQLSchemaDocument(backend, table, rawColumn string, projections map[string]string, columnTypes map[string]string) map[string]any {
+	doc, err := buildConnectionLQLSchema(backend, databaseConnectionConfig{
+		backend:     backend,
+		table:       table,
+		rawColumn:   rawColumn,
+		schema:      projections,
+		columnTypes: columnTypes,
+	})
+	if err != nil {
+		return nil
+	}
+	return doc
+}
+
 // buildConnectionLQLSchema synthesizes a v1 LQL schema document for the given
 // connection configuration. Configured schema columns are mapped with
 // storage="projection"; all remaining canonical fields fall back to
-// storage="raw" on rawColumn.
+// storage="raw" on rawColumn. For default PostgreSQL and ClickHouse sink tables
+// (loza_events), timestamp maps to the projected ts column created by the sink DDL.
 func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) (map[string]any, error) {
+	normalizedBackend := strings.ToLower(strings.TrimSpace(backend))
 	table := strings.TrimSpace(connCfg.table)
 	if table == "" {
-		table = defaultTableForBackend(backend)
+		table = defaultTableForBackend(normalizedBackend)
 	}
 	if !isValidLQLFieldName(table) {
 		return nil, fmt.Errorf("unsafe physical table name %q", table)
@@ -210,6 +228,9 @@ func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) 
 		}
 	}
 
+	isDefaultRawSinkTable := (normalizedBackend == "postgres" || normalizedBackend == "postgresql" || normalizedBackend == "clickhouse") &&
+		table == defaultTableForBackend(normalizedBackend) && len(projections) == 0
+
 	fields := make([]map[string]any, 0, len(canonicalLQLV1Fields)+len(projections))
 	seen := make(map[string]struct{}, len(canonicalLQLV1Fields)+len(projections))
 	for _, canonical := range canonicalLQLV1Fields {
@@ -218,6 +239,9 @@ func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) 
 		storage := "raw"
 		if projectedCol, ok := projections[canonical.Name]; ok {
 			column = projectedCol
+			storage = "projection"
+		} else if isDefaultRawSinkTable && canonical.Name == "timestamp" {
+			column = "ts"
 			storage = "projection"
 		}
 		fields = append(fields, map[string]any{
@@ -244,7 +268,12 @@ func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) 
 	}
 	slices.Sort(customFields)
 	for _, logicalField := range customFields {
-		fieldType := inferLQLFieldType(connCfg.columnTypes[logicalField])
+		physCol := projections[logicalField]
+		sqlType := connCfg.columnTypes[logicalField]
+		if sqlType == "" {
+			sqlType = connCfg.columnTypes[physCol]
+		}
+		fieldType := inferLQLFieldType(sqlType)
 		fields = append(fields, map[string]any{
 			"name":        logicalField,
 			"field_type":  fieldType,
@@ -254,7 +283,7 @@ func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) 
 			"description": "",
 			"physical": map[string]any{
 				"source":  "events",
-				"column":  projections[logicalField],
+				"column":  physCol,
 				"storage": "projection",
 			},
 		})

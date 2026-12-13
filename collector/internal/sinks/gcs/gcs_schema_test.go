@@ -5,28 +5,35 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/storage"
 )
 
 func TestWriteEventAppliesSchemaProjection(t *testing.T) {
-	s := &sink{
-		cfg: Config{
-			Schema: map[string]string{
-				"id":     "event_id",
-				"status": "status_code",
-			},
+	gotSink, err := New(Config{
+		Client: &storage.Client{},
+		Bucket: "bucket",
+		Schema: map[string]string{
+			"id":     "event_id",
+			"status": "status_code",
 		},
-		columns:   []string{"id", "status"},
-		batchSize: 10,
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new sink failed: %v", err)
 	}
+	s := gotSink.(*sink)
+	s.putObjectFn = func(context.Context, []byte) error { return nil }
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	err := s.WriteEvent(context.Background(), []byte(`{"event_id":"e1","status_code":200,"ignored":"x"}`), nil)
+	err = s.WriteEvent(context.Background(), []byte(`{"event_id":"e1","status_code":200,"ignored":"x"}`), nil)
 	if err != nil {
 		t.Fatalf("write event failed: %v", err)
 	}
 
-	got := s.buf.String()
+	got := s.bufferedPayload()
 	if !strings.Contains(got, `"id":"e1"`) || !strings.Contains(got, `"status":200`) {
 		t.Fatalf("projected payload missing fields: %s", got)
 	}

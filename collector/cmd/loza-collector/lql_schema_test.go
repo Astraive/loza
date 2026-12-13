@@ -64,6 +64,12 @@ func TestBuildConnectionLQLSchemaDefaultsAndProjections(t *testing.T) {
 		}
 		for _, field := range fields {
 			physical := field["physical"].(map[string]any)
+			if field["name"] == "timestamp" {
+				if physical["storage"] != "projection" || physical["column"] != "ts" {
+					t.Fatalf("field timestamp has physical=%v, want ts/projection", physical)
+				}
+				continue
+			}
 			if physical["storage"] != "raw" || physical["column"] != "raw" {
 				t.Fatalf("field %v has physical=%v, want raw/raw", field["name"], physical)
 			}
