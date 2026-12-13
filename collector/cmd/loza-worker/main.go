@@ -258,6 +258,7 @@ func runWorker(cfg workerConfig) error {
 
 	processor, err := processing.New(processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
+		ConcurrentFanout:        true,
 		RetryEnabled:            cfg.retryEnabled,
 		RetryMaxAttempts:        cfg.retryMaxAttempts,
 		RetryInitialBackoff:     cfg.retryInitialBackoff,

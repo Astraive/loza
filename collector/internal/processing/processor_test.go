@@ -387,6 +387,7 @@ func TestProcessorRunsPrimaryAndSecondaryFanoutConcurrently(t *testing.T) {
 
 	p, err := New(Config{
 		DeliveryPolicy:      "require_all",
+		ConcurrentFanout:    true,
 		ValidateJSONObjects: true,
 	}, primary, []NamedSink{
 		{Name: "sec1", Sink: sec1},
@@ -420,6 +421,50 @@ func TestProcessorRunsPrimaryAndSecondaryFanoutConcurrently(t *testing.T) {
 	}
 	if res.Outcome.SecondarySuccess != 2 {
 		t.Fatalf("SecondarySuccess = %d, want 2", res.Outcome.SecondarySuccess)
+	}
+}
+
+func TestProcessBatchFanoutConcurrently(t *testing.T) {
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+
+	primary := &barrierSink{name: "primary", entered: entered, release: release}
+	sec1 := &barrierSink{name: "sec1", entered: entered, release: release}
+	sec2 := &barrierSink{name: "sec2", entered: entered, release: release}
+
+	p, err := New(Config{
+		DeliveryPolicy:      "require_all",
+		ValidateJSONObjects: true,
+	}, primary, []NamedSink{
+		{Name: "sec1", Sink: sec1},
+		{Name: "sec2", Sink: sec2},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	done := make(chan []Result, 1)
+	go func() {
+		done <- p.ProcessBatch(context.Background(), [][]byte{[]byte(`{"event_id":"e1"}`)})
+	}()
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("only %d of 3 sinks started concurrently; ProcessBatch fanout is not parallel", i)
+		}
+	}
+	close(release)
+
+	results := <-done
+	if len(results) != 1 || !results[0].Accepted || results[0].Err != nil {
+		t.Fatalf("unexpected results: %+v", results)
+	}
+	if results[0].Outcome.SecondarySuccess != 2 {
+		t.Fatalf("SecondarySuccess = %d, want 2", results[0].Outcome.SecondarySuccess)
 	}
 }
 

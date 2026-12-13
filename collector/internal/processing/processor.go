@@ -24,7 +24,10 @@ var ErrDedupeUnavailable = errors.New("dedupe backend unavailable")
 var compiledPatternCache sync.Map
 
 type Config struct {
-	DeliveryPolicy          string
+	DeliveryPolicy string
+	// ConcurrentFanout runs primary and secondary sinks concurrently on
+	// single-event Process calls. ProcessBatch always fans out concurrently.
+	ConcurrentFanout        bool
 	RetryEnabled            bool
 	RetryMaxAttempts        int
 	RetryInitialBackoff     time.Duration
@@ -335,11 +338,10 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 	return nil
 }
 
-func (p *Processor) prepareEvent(ctx context.Context, raw []byte) ([]byte, *Result) {
+func (p *Processor) prepareEvent(ctx context.Context, raw []byte) ([]byte, Result, bool) {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
 		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-		res := Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}
-		return nil, &res
+		return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 	}
 
 	validated, err := p.validateSchema(raw)
@@ -353,12 +355,10 @@ func (p *Processor) prepareEvent(ctx context.Context, raw []byte) ([]byte, *Resu
 				fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", err)
 			}
 		case "reject", "enforce":
-			res := Result{Invalid: true, Err: err}
-			return nil, &res
+			return nil, Result{Invalid: true, Err: err}, false
 		case "quarantine":
 			p.writeQuarantine(raw, err)
-			res := Result{Accepted: true, Quarantined: true, Err: err}
-			return nil, &res
+			return nil, Result{Accepted: true, Quarantined: true, Err: err}, false
 		}
 	}
 	if validated != nil {
@@ -375,8 +375,7 @@ func (p *Processor) prepareEvent(ctx context.Context, raw []byte) ([]byte, *Resu
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": redactErr.Error()})
 			}
-			res := Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", redactErr)}
-			return nil, &res
+			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", redactErr)}, false
 		}
 		raw = redacted
 	}
@@ -386,17 +385,15 @@ func (p *Processor) prepareEvent(ctx context.Context, raw []byte) ([]byte, *Resu
 		if ok {
 			duplicate, dedupeErr := p.isDuplicate(ctx, eventID)
 			if dedupeErr != nil {
-				res := Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}
-				return nil, &res
+				return nil, Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
 			}
 			if duplicate {
-				res := Result{Accepted: true, Deduped: true}
-				return nil, &res
+				return nil, Result{Accepted: true, Deduped: true}, false
 			}
 		}
 	}
 
-	return raw, nil
+	return raw, Result{}, true
 }
 
 // SupportsBatch reports whether any configured sink implements BatchSink.
@@ -418,12 +415,27 @@ func (p *Processor) SupportsBatch() bool {
 }
 
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
-	prepared, early := p.prepareEvent(ctx, raw)
-	if early != nil {
-		return *early
+	prepared := raw
+	if p.cfg.ValidateJSONObjects || p.cfg.Schema.Mode != "" || p.cfg.Privacy.Mode != "" || p.cfg.DedupeEnabled {
+		var (
+			early Result
+			ok    bool
+		)
+		prepared, early, ok = p.prepareEvent(ctx, raw)
+		if !ok {
+			return early
+		}
 	}
 
-	outcome, err := p.deliverWithRetry(ctx, [][]byte{prepared})
+	var (
+		outcome DeliveryOutcome
+		err     error
+	)
+	if p.cfg.ConcurrentFanout && len(p.secondarySinks) > 0 {
+		outcome, err = p.deliverWithRetry(ctx, [][]byte{prepared})
+	} else {
+		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
+	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
@@ -446,9 +458,9 @@ func (p *Processor) ProcessBatch(ctx context.Context, rawEvents [][]byte) []Resu
 	deliverPayloads := make([][]byte, 0, len(rawEvents))
 
 	for i, raw := range rawEvents {
-		prepared, early := p.prepareEvent(ctx, raw)
-		if early != nil {
-			results[i] = *early
+		prepared, early, ok := p.prepareEvent(ctx, raw)
+		if !ok {
+			results[i] = early
 			continue
 		}
 		deliverIndices = append(deliverIndices, i)
@@ -758,6 +770,155 @@ func (p *Processor) runDeliveryAttempt(ctx context.Context, events [][]byte, sta
 	return outcome
 }
 
+func (p *Processor) runSingleDeliveryOnce(ctx context.Context, raw []byte) DeliveryOutcome {
+	outcome := DeliveryOutcome{}
+	if err := p.primarySink.WriteEvent(ctx, raw, nil); err != nil {
+		outcome.PrimaryErr = err
+		if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+			p.cfg.OnDiskFull()
+		}
+	}
+
+	for _, secondary := range p.secondarySinks {
+		if err := secondary.Sink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.SecondaryFailures = append(outcome.SecondaryFailures, SinkDeliveryFailure{Name: secondary.Name, Err: err})
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+			continue
+		}
+		outcome.SecondarySuccess++
+	}
+
+	p.evaluatePolicy(&outcome)
+
+	if p.shouldAttemptFallback(outcome) {
+		outcome.FallbackAttempted = true
+		if err := p.fallbackSink.Sink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.FallbackErr = err
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		}
+	}
+
+	return outcome
+}
+
+func (p *Processor) runSingleDeliveryAttempt(ctx context.Context, raw []byte, primaryDone *bool, secondaryDone []bool) DeliveryOutcome {
+	outcome := DeliveryOutcome{}
+
+	if !*primaryDone {
+		if err := p.primarySink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.PrimaryErr = err
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		} else {
+			*primaryDone = true
+		}
+	}
+
+	for i, secondary := range p.secondarySinks {
+		if len(secondaryDone) > i && secondaryDone[i] {
+			outcome.SecondarySuccess++
+			continue
+		}
+		if err := secondary.Sink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.SecondaryFailures = append(outcome.SecondaryFailures, SinkDeliveryFailure{Name: secondary.Name, Err: err})
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+			continue
+		}
+		if len(secondaryDone) > i {
+			secondaryDone[i] = true
+		}
+		outcome.SecondarySuccess++
+	}
+
+	p.evaluatePolicy(&outcome)
+
+	if p.shouldAttemptFallback(outcome) {
+		outcome.FallbackAttempted = true
+		if err := p.fallbackSink.Sink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.FallbackErr = err
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		}
+	}
+
+	return outcome
+}
+
+func (p *Processor) sleepRetryBackoff(ctx context.Context, backoff time.Duration) error {
+	sleep := backoff
+	if sleep > 0 && p.cfg.RetryJitter {
+		// math/rand.Rand is not safe for concurrent use. Process() may be
+		// called by multiple request handlers under a shared read lock, so
+		// guard the RNG access with a mutex.
+		p.rngMu.Lock()
+		jitter := p.rng.Float64()
+		p.rngMu.Unlock()
+		sleep = time.Duration(float64(sleep) * (0.8 + 0.4*jitter))
+	}
+	if sleep > 0 {
+		return sleepContext(ctx, sleep)
+	}
+	return nil
+}
+
+func (p *Processor) deliverSingleWithRetry(ctx context.Context, raw []byte) (DeliveryOutcome, error) {
+	attempts := 1
+	if p.cfg.RetryEnabled {
+		attempts = p.cfg.RetryMaxAttempts
+		if attempts <= 0 {
+			attempts = 1
+		}
+	}
+	if attempts == 1 {
+		last := p.runSingleDeliveryOnce(ctx, raw)
+		if last.PolicyErr == nil {
+			return last, nil
+		}
+		return last, last.PolicyErr
+	}
+
+	backoff := p.cfg.RetryInitialBackoff
+	maxBackoff := p.cfg.RetryMaxBackoff
+
+	primaryDone := false
+	var secondaryDone []bool
+	if len(p.secondarySinks) > 0 {
+		secondaryDone = make([]bool, len(p.secondarySinks))
+	}
+
+	var last DeliveryOutcome
+	for i := 0; i < attempts; i++ {
+		last = p.runSingleDeliveryAttempt(ctx, raw, &primaryDone, secondaryDone)
+		if last.PolicyErr == nil {
+			return last, nil
+		}
+		if i == attempts-1 {
+			break
+		}
+		if err := p.sleepRetryBackoff(ctx, backoff); err != nil {
+			return last, err
+		}
+		if backoff > 0 {
+			backoff *= 2
+		}
+		if maxBackoff > 0 && backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+	if last.PolicyErr == nil {
+		last.PolicyErr = errors.New("delivery failed")
+	}
+	return last, last.PolicyErr
+}
+
 func (p *Processor) deliverWithRetry(ctx context.Context, events [][]byte) (DeliveryOutcome, error) {
 	attempts := 1
 	if p.cfg.RetryEnabled {
@@ -782,20 +943,8 @@ func (p *Processor) deliverWithRetry(ctx context.Context, events [][]byte) (Deli
 		if i == attempts-1 {
 			break
 		}
-		sleep := backoff
-		if sleep > 0 && p.cfg.RetryJitter {
-			// math/rand.Rand is not safe for concurrent use. Process() may be
-			// called by multiple request handlers under a shared read lock, so
-			// guard the RNG access with a mutex.
-			p.rngMu.Lock()
-			jitter := p.rng.Float64()
-			p.rngMu.Unlock()
-			sleep = time.Duration(float64(sleep) * (0.8 + 0.4*jitter))
-		}
-		if sleep > 0 {
-			if err := sleepContext(ctx, sleep); err != nil {
-				return last, err
-			}
+		if err := p.sleepRetryBackoff(ctx, backoff); err != nil {
+			return last, err
 		}
 		if backoff > 0 {
 			backoff *= 2

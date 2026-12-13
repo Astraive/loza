@@ -83,6 +83,7 @@ func (s *collectorState) ensureProcessor() error {
 	cfg := s.config()
 	processor, err := processing.New(processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
+		ConcurrentFanout:        true,
 		RetryEnabled:            cfg.retryEnabled,
 		RetryMaxAttempts:        cfg.retryMaxAttempts,
 		RetryInitialBackoff:     cfg.retryInitialBackoff,
