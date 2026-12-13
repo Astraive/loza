@@ -381,7 +381,7 @@ func NewDuckDBSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, *sql.
 		WriterLoop:      cfg.DuckDBWriterLoop,
 		WriterQueueSize: cfg.DuckDBWriterQueueSize,
 		UseAppender:     cfg.DuckDBUseAppender,
-		EncryptRaw:      true,
+		EncryptRaw:      strings.TrimSpace(cfg.StorageEncryptionKey) != "",
 		EncryptKey:      cfg.StorageEncryptionKey,
 	})
 	if err != nil {
@@ -434,7 +434,7 @@ func NewClickHouseSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, e
 		Schema:     output.ClickHouseSchema,
 		StoreRaw:   output.ClickHouseStoreRaw,
 		RawColumn:  output.ClickHouseRawCol,
-		EncryptRaw: true,
+		EncryptRaw: strings.TrimSpace(cfg.StorageEncryptionKey) != "",
 		EncryptKey: cfg.StorageEncryptionKey,
 	})
 }
@@ -450,7 +450,7 @@ func NewPostgresSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, err
 		Schema:     output.PostgresSchema,
 		StoreRaw:   output.PostgresStoreRaw,
 		RawColumn:  output.PostgresRawColumn,
-		EncryptRaw: true,
+		EncryptRaw: strings.TrimSpace(cfg.StorageEncryptionKey) != "",
 		EncryptKey: cfg.StorageEncryptionKey,
 	})
 }
