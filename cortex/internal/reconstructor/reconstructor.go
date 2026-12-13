@@ -153,6 +153,9 @@ func (r *IncidentReconstructor) reconstruct(ctx context.Context, incidentID stri
 
 	if incident != nil {
 		context.Timestamp = incident.Timestamp
+		context.Severity = incident.Severity
+		context.Status = incident.Status
+		context.ResolvedAt = incident.ResolvedAt
 	}
 
 	causalChain := r.buildCausalChain(graphView)
@@ -607,6 +610,9 @@ func (r *IncidentReconstructor) reconstructAdaptive(ctx context.Context, inciden
 	}
 	if incident != nil {
 		result.Timestamp = incident.Timestamp
+		result.Severity = incident.Severity
+		result.Status = incident.Status
+		result.ResolvedAt = incident.ResolvedAt
 	}
 
 	causalChain := r.buildCausalChain(graphView)

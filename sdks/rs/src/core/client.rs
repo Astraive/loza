@@ -393,20 +393,11 @@ impl CollectorHttpClient {
         // keys are as sensitive as Basic credentials and must not be sent over
         // plaintext HTTP to a non-loopback host.
         if self.api_key.is_some() || self.basic_username.is_some() {
-            validate_credentialed_endpoint(&self.endpoint, self.insecure)?;
+            validate_credentialed_endpoint(&self.endpoint)?;
         }
         let url = format!("{}{}", self.endpoint.trim_end_matches('/'), path);
         let client = HTTPClient::with_timeout_ms_and_insecure(self.timeout_ms, self.insecure);
         let mut request = HTTPRequest::new(method, &url);
-
-        // Any configured credential (Bearer API key or Basic auth) must never be
-        // transmitted to a remote collector over plaintext HTTP. Validate the
-        // endpoint before either auth branch adds the credential to the request.
-        let has_api_key = self.api_key.is_some();
-        let has_basic_auth = self.basic_username.is_some() && self.basic_password.is_some();
-        if has_api_key || has_basic_auth {
-            validate_credentialed_endpoint(&self.endpoint, self.insecure)?;
-        }
 
         if let Some(api_key) = &self.api_key {
             request = request.with_header(&self.auth_header, format!("Bearer {}", api_key));
@@ -735,17 +726,20 @@ pub struct CollectorResponse {
 
 /// Inject trace context into HTTP headers for propagation.
 pub fn inject_http_headers(request: &mut HTTPRequest, event: &crate::EventContext) {
-    if let (Some(trace_id), Some(span_id)) = (&event.trace_id, &event.span_id) {
-        if trace_id.len() == 32 && span_id.len() == 16 {
-            let traceparent = format!(
-                "00-{}-{}-01",
-                trace_id.to_lowercase(),
-                span_id.to_lowercase()
-            );
-            request
-                .headers
-                .insert("traceparent".to_string(), traceparent);
-        }
+    if let Some(traceparent) = event.traceparent() {
+        request
+            .headers
+            .insert("traceparent".to_string(), traceparent);
+    }
+    if let Some(tracestate) = event
+        .tracestate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        request
+            .headers
+            .insert("tracestate".to_string(), tracestate.to_string());
     }
     if let Some(trace_id) = &event.trace_id {
         request
@@ -778,7 +772,8 @@ fn validate_basic_auth_username(username: &str) -> Result<(), String> {
 }
 
 /// Reject credentialed requests over plaintext HTTP to non-loopback hosts.
-fn validate_credentialed_endpoint(endpoint: &str, insecure: bool) -> Result<(), String> {
+pub(crate) fn validate_credentialed_endpoint(endpoint: &str) -> Result<(), String> {
+    let endpoint = endpoint.trim();
     let Some((scheme, rest)) = endpoint.split_once("://") else {
         return Ok(());
     };
@@ -786,7 +781,7 @@ fn validate_credentialed_endpoint(endpoint: &str, insecure: bool) -> Result<(), 
     if authority.contains('@') {
         return Err("collector credentials must not be embedded in the endpoint URL".into());
     }
-    if !scheme.eq_ignore_ascii_case("http") || insecure {
+    if !scheme.eq_ignore_ascii_case("http") {
         return Ok(());
     }
     let host = if let Some(ipv6) = authority.strip_prefix('[') {
@@ -794,19 +789,61 @@ fn validate_credentialed_endpoint(endpoint: &str, insecure: bool) -> Result<(), 
     } else {
         authority.split(':').next().unwrap_or(authority)
     };
-    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+    if host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "::1") {
         return Ok(());
     }
-    Err("credentialed HTTP requires TLS (set insecure explicitly for local development)".into())
+    Err("credentialed HTTP requires TLS (HTTP is allowed only for loopback hosts)".into())
+}
+
+fn get_header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    if let Some(value) = headers.get(name) {
+        return Some(value.as_str());
+    }
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Extract W3C Trace Context (`traceparent`, `tracestate`) and legacy correlation
+/// headers (`x-trace-id`, `x-span-id`, `x-request-id`) case-insensitively.
+pub fn extract_http_trace_context(headers: &BTreeMap<String, String>) -> crate::ContextCarrier {
+    let request_id = get_header_ci(headers, "x-request-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let tracestate = get_header_ci(headers, "tracestate")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if let Some(raw_tp) = get_header_ci(headers, "traceparent") {
+        if let Some(mut carrier) = crate::ContextCarrier::from_traceparent(raw_tp) {
+            carrier.tracestate = tracestate;
+            carrier.request_id = request_id;
+            return carrier;
+        }
+    }
+
+    let mut carrier = crate::ContextCarrier::new();
+    carrier.trace_id = get_header_ci(headers, "x-trace-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    carrier.span_id = get_header_ci(headers, "x-span-id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    carrier.request_id = request_id;
+    carrier.tracestate = tracestate;
+    carrier
 }
 
 pub fn extract_http_headers(
     headers: &BTreeMap<String, String>,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let trace_id = headers.get("x-trace-id").cloned();
-    let span_id = headers.get("x-span-id").cloned();
-    let request_id = headers.get("x-request-id").cloned();
-    (trace_id, span_id, request_id)
+    let carrier = extract_http_trace_context(headers);
+    (carrier.trace_id, carrier.span_id, carrier.request_id)
 }
 
 fn infer_service(events: &[Value]) -> Option<String> {
