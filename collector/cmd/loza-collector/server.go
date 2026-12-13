@@ -619,6 +619,7 @@ func buildMux(state *collectorState) *http.ServeMux {
 	var authMW func(http.Handler) http.Handler
 	collectorProtector := func(next http.Handler, permission string, resolve publichttp.CollectorResolver, mode publichttp.CollectorRouteMode) http.Handler {
 		guard := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth.PrepareWebSocketRequest(r)
 			collector, ok := resolve(r)
 			if !ok {
 				http.NotFound(w, r)
@@ -643,7 +644,11 @@ func buildMux(state *collectorState) *http.ServeMux {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 		if state.config().authEnabled && mode == publichttp.CanonicalCollectorRoute {
-			return authMW(guard)
+			protected := authMW(guard)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth.PrepareWebSocketRequest(r)
+				protected.ServeHTTP(w, r)
+			})
 		}
 		return guard
 	}
@@ -653,10 +658,14 @@ func buildMux(state *collectorState) *http.ServeMux {
 				log.Fatal().Err(err).Msg("invalid collector authentication configuration")
 			}
 		}
+		if state.wsTickets == nil {
+			state.wsTickets = auth.NewWebSocketTicketStore(0)
+		}
 		authMW = auth.Middleware(state.keyStore, state.keyCache, state.serverSecret,
 			auth.WithAllowLocalDevKeys(state.config().authAllowLocalDevKeys),
 			auth.WithTrustedProxies(state.trustedCIDRs),
 			auth.WithRateLimiter(state.keyRateLimiter),
+			auth.WithWebSocketTicketStore(state.wsTickets, state.config().authDefaultCollector),
 		)
 		protector = func(next http.Handler, perm string) http.Handler {
 			return authMW(auth.RequirePermission(next, auth.Permission(perm)))
@@ -695,6 +704,7 @@ func initializeAuthState(state *collectorState) error {
 	state.keyStore = newMemoryKeyStoreFromConfig(state.cfg, state.serverSecret)
 	state.keyCache = auth.NewMemoryKeyCache(state.config().authCacheTTL, state.config().authNegativeCacheTTL)
 	state.keyRateLimiter = auth.NewKeyRateLimiter()
+	state.wsTickets = auth.NewWebSocketTicketStore(0)
 	return nil
 }
 
