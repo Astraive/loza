@@ -125,9 +125,9 @@ Prints a sample envelope without sending it. Omit `--print` to send it to the co
 | Collector | `collector run`, `collector config`, `collector version` | Run and manage the collector |
 | Worker | `worker run`, `worker version` | Run the queue worker |
 | Schema | `schema validate`, `schema fetch`, `schema list`, `schema diff`, `schema publish`, `schema blueprint` | Validate, fetch, and manage event schemas |
-| Query | `query`, `tail`, `watch` | Query and stream events |
+| Query | `query`, `tail` | Query and stream events |
 | Status | `status`, `sinks`, `doctor` | Check system health |
-| DLQ & Quarantine | `dlq`, `quarantine`, `replay` | Inspect and replay dead letter queue and quarantined events |
+| DLQ | `dlq`, `replay` | Inspect and replay dead letter queue events |
 | Security | `keys create`, `keys revoke`, `keys rotate` | Manage API keys |
 | GDPR | `delete tenant`, `delete user`, `delete event` | Data deletion |
 | Audit | `audit pii`, `export` | PII audit and data export |

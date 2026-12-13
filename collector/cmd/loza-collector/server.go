@@ -363,6 +363,8 @@ func runCollector(cfg collectorConfig) error {
 			grpcSrv.WithAuth(state.keyStore, state.keyCache, state.serverSecret)
 			grpcSrv.WithAllowLocalDevKeys(cfg.authAllowLocalDevKeys)
 			grpcSrv.WithTrustedProxies(trustedCIDRs)
+			grpcSrv.WithDefaultCollector(cfg.authDefaultCollector)
+			grpcSrv.WithCollectors(cfg.authCollectors)
 		}
 		auxServers = append(auxServers, grpcSrv)
 	}
@@ -930,6 +932,20 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 	// Auto-migrate: add any missing blueprint columns via ALTER TABLE
 	if err := autoMigrateBlueprintColumnsContext(ctx, db, cfg); err != nil {
 		return err
+	}
+
+	if _, hasUserID := cfg.duckDBSchema["user_id"]; hasUserID {
+		idxIdent, err := quoteSQLIdent("idx_" + cfg.duckDBTable + "_user_id")
+		if err != nil {
+			return err
+		}
+		userIDIdent, err := quoteSQLIdent("user_id")
+		if err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s(%s)", idxIdent, tableIdent, userIDIdent)); err != nil {
+			return err
+		}
 	}
 
 	return nil
