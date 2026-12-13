@@ -367,22 +367,22 @@ func TestLQLStdioCompilerSendsSchemaInRPCRequest(t *testing.T) {
 	}
 }
 
-type recordingLQLCompiler struct {
+type schemaRecordingLQLCompiler struct {
 	requests []LQLCompileRequest
 }
 
-func (r *recordingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+func (r *schemaRecordingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
 	r.requests = append(r.requests, req)
 	return ParameterizedPlan{SQL: "SELECT 1", Args: []any{}, Limit: req.Limit}, nil
 }
 
-func (*recordingLQLCompiler) Close(context.Context) error { return nil }
+func (*schemaRecordingLQLCompiler) Close(context.Context) error { return nil }
 
 func TestHandlersPassIdenticalConnectionSchema(t *testing.T) {
 	conn := &fakeDatabaseConnection{
 		info: database.Metadata{Name: "pg-analytics", Backend: "postgres", Table: "custom_pg_events"},
 	}
-	recorderCompiler := &recordingLQLCompiler{}
+	recorderCompiler := &schemaRecordingLQLCompiler{}
 	state := &collectorState{
 		cfg: collectorConfig{
 			authEnabled: false,

@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/astraive/loza/collector/internal/database"
 	_ "github.com/marcboeker/go-duckdb"
 )
 
@@ -490,11 +492,13 @@ func TestLQLRequestLockedRejectsMismatchedReply(t *testing.T) {
 
 const lqlMockServerEnv = "LOZA_LQL_MOCK_STDIO"
 const lqlMockCompilerVersionEnv = "LOZA_LQL_MOCK_COMPILER_VERSION"
+const lqlMockHandshakeCrashEnv = "LOZA_LQL_MOCK_HANDSHAKE_CRASH"
 
 // init turns the test binary into a minimal LQL stdio subprocess when it is
 // re-executed with lqlMockServerEnv set. It speaks just enough of the protocol
 // for the adapter: a handshake, an immediately answered "compile" request, and
-// a deliberately slow "slow" request used to exercise cancellation.
+// fault-injection queries used to exercise cancellation, crashes, stderr
+// capture, oversized stdout, RPC errors, and policy transmission.
 func init() {
 	if os.Getenv(lqlMockServerEnv) != "1" || len(os.Args) < 3 || os.Args[1] != "serve" || os.Args[2] != "--stdio" {
 		return
@@ -511,30 +515,95 @@ func runLQLMockStdioServer() {
 			ID     int64  `json:"id"`
 			Method string `json:"method"`
 			Params struct {
-				Query string `json:"query"`
+				Query  string         `json:"query"`
+				Policy map[string]any `json:"policy"`
 			} `json:"params"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
 			continue
 		}
-		var result any
 		switch req.Method {
 		case "handshake":
-			result = map[string]any{
-				"compiler_version": os.Getenv(lqlMockCompilerVersionEnv),
-				"language_version": "0.1",
-				"protocol_version": 1,
+			if os.Getenv(lqlMockHandshakeCrashEnv) == "1" {
+				_, _ = io.WriteString(os.Stderr, "handshake fatal stderr diagnostic\n")
+				os.Exit(2)
 			}
+			line, _ := json.Marshal(map[string]any{
+				"id": req.ID,
+				"result": map[string]any{
+					"compiler_version": os.Getenv(lqlMockCompilerVersionEnv),
+					"language_version": "0.1",
+					"protocol_version": 1,
+				},
+			})
+			_, _ = writer.Write(line)
+			_ = writer.WriteByte('\n')
+			_ = writer.Flush()
 		case "slow":
 			time.Sleep(300 * time.Millisecond)
-			result = map[string]any{"plan": lqlMockPlan("slow")}
+			line, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"plan": lqlMockPlan("slow")}})
+			_, _ = writer.Write(line)
+			_ = writer.WriteByte('\n')
+			_ = writer.Flush()
 		default:
-			result = map[string]any{"plan": lqlMockPlan(req.Params.Query)}
+			switch {
+			case req.Params.Query == "__crash__":
+				_, _ = io.WriteString(os.Stderr, "fatal: simulated compile crash\n")
+				os.Exit(2)
+			case req.Params.Query == "__crash_large_stderr__":
+				_, _ = io.WriteString(os.Stderr, strings.Repeat("E", 16*1024)+"\n")
+				os.Exit(2)
+			case req.Params.Query == "__bad_result__":
+				_, _ = io.WriteString(os.Stderr, "stderr before invalid result\n")
+				line, _ := json.Marshal(map[string]any{"id": req.ID, "result": "not-an-object"})
+				_, _ = writer.Write(line)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
+			case req.Params.Query == "__oversized_stdout__":
+				prefix := `{"id":1,"result":{"pad":"`
+				suffix := `"}}`
+				_, _ = writer.WriteString(prefix)
+				chunk := strings.Repeat("x", 64*1024)
+				for written := 0; written < lqlMaxStdoutLineBytes+64*1024; written += len(chunk) {
+					_, _ = writer.WriteString(chunk)
+				}
+				_, _ = writer.WriteString(suffix)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
+			case strings.HasPrefix(req.Params.Query, "__rpc_error__:"):
+				code := strings.TrimPrefix(req.Params.Query, "__rpc_error__:")
+				line, _ := json.Marshal(map[string]any{
+					"id": req.ID,
+					"error": map[string]any{
+						"code":    code,
+						"message": "mock rpc error: " + code,
+					},
+				})
+				_, _ = writer.Write(line)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
+			case req.Params.Query == "__echo_policy__":
+				policyJSON, _ := json.Marshal(req.Params.Policy)
+				line, _ := json.Marshal(map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"plan": map[string]any{
+							"sql":           "SELECT 1",
+							"parameters":    []map[string]any{{"logical_type": "string", "value": string(policyJSON)}},
+							"output_schema": []any{},
+						},
+					},
+				})
+				_, _ = writer.Write(line)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
+			default:
+				line, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"plan": lqlMockPlan(req.Params.Query)}})
+				_, _ = writer.Write(line)
+				_ = writer.WriteByte('\n')
+				_ = writer.Flush()
+			}
 		}
-		line, _ := json.Marshal(map[string]any{"id": req.ID, "result": result})
-		_, _ = writer.Write(line)
-		_ = writer.WriteByte('\n')
-		_ = writer.Flush()
 	}
 }
 
@@ -543,6 +612,277 @@ func lqlMockPlan(query string) map[string]any {
 		"sql":           "SELECT '" + query + "'",
 		"parameters":    []any{},
 		"output_schema": []any{},
+	}
+}
+
+func newMockLQLStdioCompiler(t *testing.T) *lqlStdioCompiler {
+	t.Helper()
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler, err := newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = compiler.Close(context.Background())
+	})
+	return compiler
+}
+
+func TestLQLStdioCompilerEscalatesBackoffAcrossCompileCrashesAndResetsOnSuccess(t *testing.T) {
+	compiler := newMockLQLStdioCompiler(t)
+
+	crashReq := LQLCompileRequest{Source: "__crash__", Target: "duckdb", Limit: 10}
+	_, err := compiler.Compile(context.Background(), crashReq)
+	if err == nil {
+		t.Fatal("expected first crash to fail")
+	}
+	if !strings.Contains(err.Error(), "fatal: simulated compile crash") {
+		t.Fatalf("expected captured stderr in crash error, got %v", err)
+	}
+
+	compiler.mu.Lock()
+	failuresAfterFirst := compiler.restartFailures
+	backoffAfterFirst := time.Until(compiler.restartNotBefore)
+	compiler.mu.Unlock()
+	if failuresAfterFirst != 1 {
+		t.Fatalf("restartFailures = %d, want 1", failuresAfterFirst)
+	}
+	if backoffAfterFirst <= 0 {
+		t.Fatalf("expected active restart backoff after first crash, got %v", backoffAfterFirst)
+	}
+
+	// Immediate retry must be blocked by backoff without launching a process.
+	_, err = compiler.Compile(context.Background(), crashReq)
+	if err == nil || !strings.Contains(err.Error(), "restart backoff active") {
+		t.Fatalf("expected restart backoff error on immediate retry, got %v", err)
+	}
+
+	// Wait past the first 100ms backoff; next call restarts, passes handshake,
+	// and crashes on compile again. restartFailures must escalate to 2 (200ms).
+	time.Sleep(130 * time.Millisecond)
+	_, err = compiler.Compile(context.Background(), crashReq)
+	if err == nil {
+		t.Fatal("expected second crash to fail")
+	}
+	compiler.mu.Lock()
+	failuresAfterSecond := compiler.restartFailures
+	backoffAfterSecond := time.Until(compiler.restartNotBefore)
+	compiler.mu.Unlock()
+	if failuresAfterSecond != 2 {
+		t.Fatalf("restartFailures after second crash = %d, want 2", failuresAfterSecond)
+	}
+	if backoffAfterSecond <= 100*time.Millisecond {
+		t.Fatalf("expected escalated (>100ms) backoff after second crash, got %v", backoffAfterSecond)
+	}
+
+	// A decode failure also escalates backoff instead of resetting it.
+	time.Sleep(230 * time.Millisecond)
+	_, err = compiler.Compile(context.Background(), LQLCompileRequest{Source: "__bad_result__", Target: "duckdb", Limit: 10})
+	if err == nil {
+		t.Fatal("expected decode failure to return error")
+	}
+	if !strings.Contains(err.Error(), "stderr before invalid result") {
+		t.Fatalf("expected stderr in decode error, got %v", err)
+	}
+	compiler.mu.Lock()
+	failuresAfterDecode := compiler.restartFailures
+	compiler.mu.Unlock()
+	if failuresAfterDecode != 3 {
+		t.Fatalf("restartFailures after decode failure = %d, want 3", failuresAfterDecode)
+	}
+
+	// After waiting out the backoff, a healthy compile clears backoff state.
+	time.Sleep(450 * time.Millisecond)
+	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{Source: "healthy", Target: "duckdb", Limit: 10})
+	if err != nil {
+		t.Fatalf("healthy compile after backoff: %v", err)
+	}
+	if plan.SQL != "SELECT 'healthy'" {
+		t.Fatalf("unexpected plan SQL: %q", plan.SQL)
+	}
+	compiler.mu.Lock()
+	failuresAfterSuccess := compiler.restartFailures
+	notBeforeAfterSuccess := compiler.restartNotBefore
+	lastErrAfterSuccess := compiler.lastRestartError
+	compiler.mu.Unlock()
+	if failuresAfterSuccess != 0 || !notBeforeAfterSuccess.IsZero() || lastErrAfterSuccess != nil {
+		t.Fatalf("expected healthy compile to reset backoff state, got failures=%d notBefore=%v lastErr=%v",
+			failuresAfterSuccess, notBeforeAfterSuccess, lastErrAfterSuccess)
+	}
+}
+
+func TestLQLStdioCompilerCapturesBoundedStderr(t *testing.T) {
+	t.Run("boundedBuffer caps and marks truncation", func(t *testing.T) {
+		buf := newBoundedBuffer(16)
+		n, err := buf.Write([]byte("0123456789abcdefXYZ"))
+		if err != nil || n != 19 {
+			t.Fatalf("Write returned (%d, %v), want (19, nil)", n, err)
+		}
+		got := buf.String()
+		if got != "0123456789abcdef (truncated)" {
+			t.Fatalf("String() = %q, want truncated 16-byte prefix", got)
+		}
+	})
+
+	t.Run("compile crash stderr is bounded", func(t *testing.T) {
+		compiler := newMockLQLStdioCompiler(t)
+		_, err := compiler.Compile(context.Background(), LQLCompileRequest{Source: "__crash_large_stderr__", Target: "duckdb", Limit: 10})
+		if err == nil {
+			t.Fatal("expected crash error")
+		}
+		if !strings.Contains(err.Error(), "(truncated)") {
+			t.Fatalf("expected truncated marker in stderr error, got len=%d", len(err.Error()))
+		}
+		if len(err.Error()) > lqlMaxStderrBytes+512 {
+			t.Fatalf("stderr error was not bounded: len=%d", len(err.Error()))
+		}
+	})
+
+	t.Run("startup handshake crash captures stderr", func(t *testing.T) {
+		t.Setenv(lqlMockServerEnv, "1")
+		t.Setenv(lqlMockHandshakeCrashEnv, "1")
+		binary, err := filepath.Abs(os.Args[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = newLQLStdioCompiler(context.Background(), testLQLConfig(t, binary))
+		if err == nil {
+			t.Fatal("expected handshake failure")
+		}
+		if !strings.Contains(err.Error(), "handshake fatal stderr diagnostic") {
+			t.Fatalf("expected startup stderr in handshake error, got %v", err)
+		}
+	})
+}
+
+func TestLQLStdioCompilerRejectsOversizedStdoutLine(t *testing.T) {
+	t.Run("readLineBounded enforces maxBytes", func(t *testing.T) {
+		reader := bufio.NewReaderSize(strings.NewReader("12345678\n"), 16)
+		line, err := readLineBounded(reader, 8)
+		if err != nil || string(line) != "12345678" {
+			t.Fatalf("exact-limit read = (%q, %v), want (\"12345678\", nil)", string(line), err)
+		}
+
+		oversized := bufio.NewReaderSize(strings.NewReader("123456789\n"), 16)
+		if _, err := readLineBounded(oversized, 8); !errors.Is(err, errLQLLineTooLong) {
+			t.Fatalf("oversized read err = %v, want errLQLLineTooLong", err)
+		}
+	})
+
+	t.Run("adapter kills subprocess and escalates backoff on oversized stdout", func(t *testing.T) {
+		compiler := newMockLQLStdioCompiler(t)
+		_, err := compiler.Compile(context.Background(), LQLCompileRequest{Source: "__oversized_stdout__", Target: "duckdb", Limit: 10})
+		if err == nil {
+			t.Fatal("expected error for oversized stdout line")
+		}
+		var compileErr *LQLCompileError
+		if !errors.As(err, &compileErr) || !compileErr.Unavailable {
+			t.Fatalf("expected unavailable compile error, got %#v", err)
+		}
+		if !errors.Is(err, errLQLLineTooLong) {
+			t.Fatalf("expected errLQLLineTooLong in error chain, got %v", err)
+		}
+		compiler.mu.Lock()
+		cmdAfter := compiler.cmd
+		failures := compiler.restartFailures
+		compiler.mu.Unlock()
+		if cmdAfter != nil {
+			t.Fatal("expected subprocess to be killed after oversized stdout line")
+		}
+		if failures != 1 {
+			t.Fatalf("restartFailures = %d, want 1", failures)
+		}
+	})
+}
+
+func TestLQLStdioCompilerMapsClientRPCErrorsToCompileError(t *testing.T) {
+	compiler := newMockLQLStdioCompiler(t)
+
+	clientCodes := []string{
+		"line_too_long",
+		"invalid_params",
+		"invalid_target",
+		"invalid_policy",
+		"invalid_schema",
+	}
+	for _, code := range clientCodes {
+		t.Run(code, func(t *testing.T) {
+			_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "__rpc_error__:" + code,
+				Target: "duckdb",
+				Limit:  10,
+			})
+			if err == nil {
+				t.Fatalf("expected error for RPC code %q", code)
+			}
+			var compileErr *LQLCompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("expected *LQLCompileError for %q, got %T: %v", code, err, err)
+			}
+			if compileErr.Unavailable {
+				t.Fatalf("expected client RPC error %q to have Unavailable=false (HTTP 400), got Unavailable=true", code)
+			}
+			if len(compileErr.Diagnostics) != 1 || compileErr.Diagnostics[0].Code != code {
+				t.Fatalf("unexpected diagnostics for %q: %+v", code, compileErr.Diagnostics)
+			}
+		})
+	}
+
+	t.Run("non-client RPC error stays unavailable", func(t *testing.T) {
+		_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: "__rpc_error__:method_not_found",
+			Target: "duckdb",
+			Limit:  10,
+		})
+		var compileErr *LQLCompileError
+		if !errors.As(err, &compileErr) || !compileErr.Unavailable {
+			t.Fatalf("expected Unavailable=true for non-client RPC error, got %#v", err)
+		}
+	})
+}
+
+func TestLQLStdioCompilerTransmitsPolicyLimits(t *testing.T) {
+	compiler := newMockLQLStdioCompiler(t)
+
+	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "__echo_policy__",
+		Target: "duckdb",
+		Limit:  42,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if len(plan.Args) != 1 {
+		t.Fatalf("expected 1 echoed policy arg, got %#v", plan.Args)
+	}
+	policyJSON, ok := plan.Args[0].(string)
+	if !ok {
+		t.Fatalf("expected string policy arg, got %T", plan.Args[0])
+	}
+	var policy struct {
+		AllowedSources []string `json:"allowed_sources"`
+		MaxResultRows  int      `json:"max_result_rows"`
+		MaxComplexity  int      `json:"max_complexity"`
+		MaxParameters  int      `json:"max_parameters"`
+	}
+	if err := json.Unmarshal([]byte(policyJSON), &policy); err != nil {
+		t.Fatalf("unmarshal echoed policy %q: %v", policyJSON, err)
+	}
+	if len(policy.AllowedSources) != 1 || policy.AllowedSources[0] != "events" {
+		t.Fatalf("allowed_sources = %#v, want [events]", policy.AllowedSources)
+	}
+	if policy.MaxResultRows != 42 {
+		t.Fatalf("max_result_rows = %d, want 42", policy.MaxResultRows)
+	}
+	if policy.MaxComplexity != lqlDefaultMaxComplexity {
+		t.Fatalf("max_complexity = %d, want %d", policy.MaxComplexity, lqlDefaultMaxComplexity)
+	}
+	if policy.MaxParameters != lqlDefaultMaxParameters {
+		t.Fatalf("max_parameters = %d, want %d", policy.MaxParameters, lqlDefaultMaxParameters)
 	}
 }
 
@@ -619,6 +959,137 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 		if want := "SELECT '" + query + "'"; body.Plan.SQL != want {
 			t.Fatalf("request %q got SQL %q, want %q (protocol desync)", query, body.Plan.SQL, want)
 		}
+	}
+}
+
+func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *testing.T) {
+	reply := `{"id":1,"result":{"plan":{"sql":"SELECT q.` + "`service`" + ` FROM (SELECT JSONExtractString(` + "`raw`" + `, 'service') AS ` + "`service`" + ` FROM ` + "`custom_events`" + `) AS q WHERE (q.` + "`service`" + ` = {p0:String}) LIMIT {p1:Int64}","parameters":[{"logical_type":"string","value":"api"},{"logical_type":"int","value":5}],"output_schema":[{"name":"service","field_type":"string","nullable":false}]}}}`
+	compiler, written := newFramedTestCompiler(t, []string{reply}, 0)
+	compiler.cmd = &exec.Cmd{}
+	compiler.sem = make(chan struct{}, 1)
+	compiler.timeout = time.Second
+
+	schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "custom_events",
+		RawColumn: "raw",
+		StoreRaw:  true,
+		Schema:    map[string]string{"svc": "service"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: `from events | where service = "api" | take 5`,
+		Target: "clickhouse",
+		Limit:  5,
+		Schema: schemaDoc,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if len(plan.Args) != 2 {
+		t.Fatalf("len(Args) = %d, want 2: %#v", len(plan.Args), plan.Args)
+	}
+	wantArg0 := clickhouse.Named("p0", "api")
+	wantArg1 := clickhouse.Named("p1", int64(5))
+	if plan.Args[0] != wantArg0 {
+		t.Fatalf("Args[0] = %#v, want %#v", plan.Args[0], wantArg0)
+	}
+	if plan.Args[1] != wantArg1 {
+		t.Fatalf("Args[1] = %#v, want %#v", plan.Args[1], wantArg1)
+	}
+	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+		t.Fatalf("ValidateQuery rejected compiled ClickHouse plan: %v\nSQL: %s", err, plan.SQL)
+	}
+
+	var sent struct {
+		Method string `json:"method"`
+		Params struct {
+			Schema map[string]any `json:"schema"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(written.Bytes(), &sent); err != nil {
+		t.Fatalf("unmarshal compile RPC request: %v", err)
+	}
+	if sent.Params.Schema == nil {
+		t.Fatal("compile RPC request sent nil schema instead of connection-aware schema document")
+	}
+	if sent.Params.Schema["schema_version"] != "v1" {
+		t.Fatalf("schema_version = %v, want v1", sent.Params.Schema["schema_version"])
+	}
+	sources, _ := sent.Params.Schema["sources"].(map[string]any)
+	events, _ := sources["events"].(map[string]any)
+	if events["physical"] != "custom_events" {
+		t.Fatalf("sources.events.physical = %v, want custom_events", events["physical"])
+	}
+}
+
+func TestBuildLQLSchemaDocumentDefaultsAndOverrides(t *testing.T) {
+	for _, backend := range []string{"clickhouse", "postgres"} {
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:  backend,
+			StoreRaw: true,
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
+		}
+		events := doc.Sources["events"]
+		if events.Physical != "loza_events" {
+			t.Fatalf("%s default physical table = %v, want loza_events", backend, events.Physical)
+		}
+		for _, field := range events.Fields {
+			if field.Name == "timestamp" {
+				if field.Physical.Column != "ts" || field.Physical.Storage != "projection" {
+					t.Fatalf("%s timestamp mapping = %#v, want ts/projection", backend, field.Physical)
+				}
+			} else {
+				if field.Physical.Column != "raw" || field.Physical.Storage != "raw" {
+					t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field.Name, field.Physical)
+				}
+			}
+		}
+	}
+
+	custom, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "audit_events",
+		RawColumn: "payload",
+		StoreRaw:  true,
+		Schema: map[string]string{
+			"svc_col":     "service",
+			"custom_attr": "custom.attr",
+		},
+		ColumnTypes: map[string]string{"custom.attr": "INT64"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument(custom): %v", err)
+	}
+	events := custom.Sources["events"]
+	if events.Physical != "audit_events" {
+		t.Fatalf("custom physical table = %v, want audit_events", events.Physical)
+	}
+	foundSvc, foundCustom := false, false
+	for _, field := range events.Fields {
+		switch field.Name {
+		case "service":
+			foundSvc = true
+			if field.Physical.Column != "svc_col" || field.Physical.Storage != "projection" {
+				t.Fatalf("custom service mapping = %#v, want svc_col/projection", field.Physical)
+			}
+		case "custom.attr":
+			foundCustom = true
+			if field.Physical.Column != "custom_attr" || field.Physical.Storage != "projection" || field.FieldType != "int" {
+				t.Fatalf("custom.attr field = %#v", field)
+			}
+		case "error.code":
+			if field.Physical.Column != "payload" || field.Physical.Storage != "raw" {
+				t.Fatalf("unprojected field mapping = %#v, want payload/raw", field.Physical)
+			}
+		}
+	}
+	if !foundSvc || !foundCustom {
+		t.Fatalf("missing expected projected fields: foundSvc=%v foundCustom=%v", foundSvc, foundCustom)
 	}
 }
 
