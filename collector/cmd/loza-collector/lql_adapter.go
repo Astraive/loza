@@ -91,7 +91,13 @@ func wrapLQLStderr(err error, stderr *boundedBuffer) error {
 
 func isLQLClientRPCErrorCode(code string) bool {
 	switch code {
-	case "line_too_long", "invalid_params", "invalid_target", "invalid_policy", "invalid_schema":
+	case "invalid_params",
+		"invalid_target",
+		"invalid_policy",
+		"invalid_schema",
+		"invalid_request",
+		"line_too_long",
+		"compile_failed":
 		return true
 	default:
 		return false
@@ -148,6 +154,7 @@ type lqlStdioWorker struct {
 	language           string
 	timeout            time.Duration
 	startupTimeout     time.Duration
+	schema             map[string]any
 	nextID             int64
 	restartFailures    uint
 	restartNotBefore   time.Time
@@ -223,6 +230,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 	if language == "" {
 		language = "0.1"
 	}
+	schema := buildCollectorLQLSchema(cfg, true)
 	compiler := &lqlStdioCompiler{
 		workers: make([]*lqlStdioWorker, 0, maxConcurrent),
 		pool:    make(chan *lqlStdioWorker, maxConcurrent),
@@ -238,6 +246,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 			language:       language,
 			timeout:        compileTimeout,
 			startupTimeout: startup,
+			schema:         schema,
 		}
 		if err := worker.start(startCtx); err != nil {
 			_ = compiler.Close(context.Background())
@@ -361,11 +370,18 @@ func (w *lqlStdioWorker) compile(ctx context.Context, req LQLCompileRequest, sou
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	var schema any
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if req.Schema != nil {
+		schema = req.Schema
+	} else if target == "" || target == "duckdb" {
+		schema = w.schema
+	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     req.Schema,
+		"schema":     schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
@@ -385,18 +401,25 @@ func (w *lqlStdioWorker) compile(ctx context.Context, req LQLCompileRequest, sou
 		if len(response.Error.Diagnostics) > 0 {
 			return ParameterizedPlan{}, &LQLCompileError{Diagnostics: response.Error.Diagnostics}
 		}
-		if isLQLClientRPCErrorCode(response.Error.Code) {
-			msg := strings.TrimSpace(response.Error.Message)
-			if msg == "" {
-				msg = response.Error.Code
+		code := strings.TrimSpace(response.Error.Code)
+		message := strings.TrimSpace(response.Error.Message)
+		if isLQLClientRPCErrorCode(code) {
+			if message == "" {
+				message = code
 			}
 			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
-				Code:     response.Error.Code,
+				Code:     code,
 				Severity: "error",
-				Message:  msg,
+				Message:  message,
 			})
 		}
-		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
+		if message == "" {
+			message = code
+		}
+		if message == "" {
+			message = "lql compiler error"
+		}
+		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(message))
 	}
 	var body struct {
 		Plan struct {
