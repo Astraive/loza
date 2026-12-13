@@ -169,7 +169,7 @@ func postBatch(ctx context.Context, client *http.Client, url string, batch [][]b
 		return batchOutcome{}, fmt.Errorf("read Collector acknowledgement: %w", err)
 	}
 	if len(responseBody) > maxAcknowledgementBytes {
-		return batchOutcome{}, fmt.Errorf("Collector acknowledgement exceeds %d bytes", maxAcknowledgementBytes)
+		return batchOutcome{}, fmt.Errorf("collector acknowledgement exceeds %d bytes", maxAcknowledgementBytes)
 	}
 	outcome, err := parseAcknowledgement(responseBody, len(batch))
 	if err != nil {

@@ -417,6 +417,17 @@ func TestGRPCAuthInterceptors_CollectorGrants(t *testing.T) {
 				Kind:       KeyKindSecret,
 				Roles:      []Role{RoleIngestServer},
 			},
+			"kgrantr": {
+				ID:         "id_gr",
+				KeyID:      "kgrantr",
+				SecretHash: secretHash,
+				Kind:       KeyKindSecret,
+				CollectorGrants: []CollectorGrant{{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions:  map[Permission]bool{PermEventsRead: true},
+				}},
+			},
 		},
 	}
 
@@ -494,6 +505,13 @@ func TestGRPCAuthInterceptors_CollectorGrants(t *testing.T) {
 		{
 			name:     "role-only key denied when collectors are configured",
 			token:    "lz_sec_live_kroleonly_" + secret,
+			method:   "/loza.core.LozaIngest/Ingest",
+			md:       []string{"x-loza-collector", "payments", "x-loza-env", "prod"},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name:     "roleless read-only grant denied on LozaIngest.Ingest",
+			token:    "lz_sec_live_kgrantr_" + secret,
 			method:   "/loza.core.LozaIngest/Ingest",
 			md:       []string{"x-loza-collector", "payments", "x-loza-env", "prod"},
 			wantCode: codes.PermissionDenied,

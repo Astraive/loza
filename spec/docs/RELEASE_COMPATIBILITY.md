@@ -13,17 +13,21 @@ Release tasks:
 
 Compatibility matrix:
 
-| Package | Compatibility |
-|---|---|
-| Go SDK 1.0.x (`sdks/go`) | supports ingest API v1 and stable-v1 SDK parity |
-| Python SDK 1.0.x (`sdks/py`) | supports ingest API v1 and stable-v1 SDK parity |
-| Rust SDK 1.0.x (`sdks/rs`) | supports ingest API v1 and stable-v1 SDK parity |
-| JavaScript SDK 1.0.x (`sdks/js`) | supports ingest API v1 and stable-v1 SDK parity |
-| Collector 1.0.x (`collector/`) | accepts ingest API v1 |
-| CLI 1.0.x (`cli/`) | operates collector/cortex API v1 surfaces |
-| Cortex 1.0.x (`cortex/`) | accepts cortex API v1 surfaces |
+<!-- BEGIN:COMPATIBILITY_MATRIX -->
+| Component | Repository | Version | Compatibility |
+|---|---|---|---|
+| Loza Umbrella (`loza.yaml`, Collector, CLI, Cortex, SDKs) | `Astraive/loza` | `0.4.1` | Event schema `v1`, ingest API `v1`, LQL protocol `1` |
+| LQL Compiler & Client (`lql.yaml`) | `Astraive/lql` | `0.5.1` | LQL protocol `1`, language `0.1`, event schema `v1` |
+| Lozana Dashboard (`lozana.yaml`) | `Astraive/lozana` | `0.3.1` | Collector HTTP/LQL API `v1`, LQL `0.5.1` |
 
-Current required SDKs are Go, Python, Rust, and JavaScript.
+Supported cross-repository release combinations (source of truth: `spec/compatibility-matrix.json`):
 
-Future SDKs such as Java/Kotlin and .NET are outside the v0.0.1 stable parity
+| Loza | LQL | Lozana | Event Schema | LQL Protocol | LQL Language | Status |
+|---|---|---|---|---|---|---|
+| `0.4.1` | `0.5.1` | `0.3.1` | `v1` | `1` | `0.1` | Active |
+<!-- END:COMPATIBILITY_MATRIX -->
+
+Current required SDKs are Go (`sdks/go`), Python (`sdks/py`), Rust (`sdks/rs`), and JavaScript (`sdks/js`), all released with the `loza` `0.4.1` umbrella line and validated against ingest API `v1`.
+
+Future SDKs such as Java/Kotlin and .NET are outside the `v1` stable parity
 gate until repositories and conformance tests exist for them.

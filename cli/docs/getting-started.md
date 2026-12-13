@@ -23,11 +23,31 @@ The `loza` binary embeds default configuration (`loza-cli.defaults.yaml`) at bui
 
 By default, the CLI uses its embedded `loza-cli.defaults.yaml` (or a `loza-cli.defaults.yaml` file in the current/parent directory when running inside a checkout) and overlays `.loza-cli.yaml` (or `LOZA_CLI_CONFIG`) when present. Set `LOZA_CLI_DEFAULTS` to point to an explicit defaults file override.
 
-To start the local Collector (and Cortex, if present) from the repository root:
+### Local Development
+
+To start both the local Collector (`:9308`) and Cortex (`127.0.0.1:9312`) from the repository root with local DuckDB storage and no external database or API keys:
 
 ```bash
 loza dev
 ```
+
+`loza dev` launches Collector in `--dev` mode and Cortex with `cortex/configs/local/config.yaml` (authentication disabled, bound to loopback).
+
+To start Cortex standalone in local development mode:
+
+```bash
+# Uses cortex/configs/local/config.yaml by default
+loza cortex run
+
+# Or run the Cortex binary directly with built-in local dev settings
+cd cortex && go run ./cmd/server --dev
+```
+
+Pass `--config <path>` to `loza cortex run` to use an explicit configuration file (for example, `configs/loza-cortex.defaults.yaml` for production-like PostgreSQL + API key authentication).
+
+### Production & Remote Collectors
+
+For production Cortex deployments, use `cortex/configs/loza-cortex.defaults.yaml` (which requires PostgreSQL with TLS and API key authentication) and configure `CORTEX_API_KEYS` (and `CORTEX_HMAC_SECRET` when `CORTEX_ENV=production`).
 
 For remote collectors, configure top-level flat YAML keys such as `collector_url` in `.loza-cli.yaml` (or a custom file pointed to by `LOZA_CLI_CONFIG`):
 
@@ -65,7 +85,7 @@ The CLI authenticates with the collector using `Authorization: Bearer <key>`. Se
 # Production
 export LOZA_CLI_CONFIG=./loza-prod.yaml
 export LOZA_API_KEY=lz_sec_live_k_xxx_yyyy
-loza query -q "SELECT * FROM events LIMIT 10" --raw-sql --engine duckdb
+loza query -q "FROM events" --limit 10 --format json
 
 # Local dev (defaults to collector_url: http://127.0.0.1:9308)
 loza status
@@ -97,7 +117,7 @@ Shows the collector's uptime, version, configured sinks, and current event count
 loza query -q "FROM events" --limit 10 --format json
 ```
 
-Queries use LQL by default. Add `--raw-sql` to run SQL explicitly.
+Queries use LQL (LOZA Query Language), which the collector compiles and executes within your authorized collector and environment scope.
 
 ### Tail Events
 

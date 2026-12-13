@@ -75,7 +75,7 @@ def test_httpbatch_sink_default_retries_executes_four_attempts_and_clamps_retry_
 
     server, url = _start_server(RetryHandler)
     try:
-        sink = HTTPBatchSink(url, service="checkout", base_delay=0.005, max_delay=0.025)
+        sink = HTTPBatchSink(url, service="checkout", base_delay=0.005, max_delay=0.025, batch_size=1)
         assert sink.retries == 3
         started = time.monotonic()
         with pytest.raises(RuntimeError, match="retryable"):
