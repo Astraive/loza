@@ -64,20 +64,24 @@ func (r *eventbusQueueReader) Poll(ctx context.Context, timeout time.Duration) (
 					})
 					return err
 				},
-				nack: func(cCtx context.Context, reason error) error {
+				nack: func(cCtx context.Context, cause error) error {
 					var err error
 					settleOnce.Do(func() {
-						if reason == nil {
-							reason = errors.New("record not committed")
+						err = msg.Nack(cCtx, cause)
+						handlerErr := cause
+						if handlerErr == nil {
+							handlerErr = err
 						}
-						err = msg.Nack(cCtx, reason)
-						settled <- reason
+						if handlerErr == nil {
+							handlerErr = errors.New("message nacked")
+						}
+						settled <- handlerErr
 					})
 					return err
 				},
 			}
 			// Some adapters acknowledge when the handler returns nil, so keep
-			// it open until the worker invokes commit or nack.
+			// it open until the worker settles the record via commit or nack.
 			select {
 			case r.ch <- rec:
 				select {

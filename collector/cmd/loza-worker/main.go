@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,9 +34,10 @@ const (
 )
 
 type queueRecord struct {
-	value  []byte
-	commit func(context.Context) error
-	nack   func(context.Context, error) error
+	value            []byte
+	commit           func(context.Context) error
+	nack             func(context.Context, error) error
+	abortBatchOnNack bool
 }
 
 type queueReader interface {
@@ -59,8 +61,15 @@ func (r *closeOnceReader) Close() error {
 	return r.err
 }
 
+type kafkaClient interface {
+	PollFetches(ctx context.Context) kgo.Fetches
+	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+	SetOffsets(setOffsets map[string]map[int32]kgo.EpochOffset)
+	Close()
+}
+
 type kafkaQueueReader struct {
-	client *kgo.Client
+	client kafkaClient
 }
 
 func newKafkaQueueReader(cfg workerConfig) (*kafkaQueueReader, error) {
@@ -100,21 +109,53 @@ func (r *kafkaQueueReader) Poll(ctx context.Context, timeout time.Duration) ([]q
 		return nil, err
 	}
 
-	records := make([]queueRecord, 0, 64)
+	var batchRecs []*kgo.Record
+	var values [][]byte
 	fetches.EachRecord(func(rec *kgo.Record) {
-		value := append([]byte(nil), rec.Value...)
-		commitRec := &kgo.Record{
-			Topic:     rec.Topic,
-			Partition: rec.Partition,
-			Offset:    rec.Offset,
-		}
-		records = append(records, queueRecord{
-			value: value,
-			commit: func(commitCtx context.Context) error {
-				return r.client.CommitRecords(commitCtx, commitRec)
-			},
+		values = append(values, append([]byte(nil), rec.Value...))
+		batchRecs = append(batchRecs, &kgo.Record{
+			Topic:       rec.Topic,
+			Partition:   rec.Partition,
+			Offset:      rec.Offset,
+			LeaderEpoch: rec.LeaderEpoch,
 		})
 	})
+
+	var batchAborted atomic.Bool
+	records := make([]queueRecord, 0, len(batchRecs))
+	for i, commitRec := range batchRecs {
+		idx := i
+		rec := commitRec
+		records = append(records, queueRecord{
+			value:            values[idx],
+			abortBatchOnNack: true,
+			commit: func(commitCtx context.Context) error {
+				if batchAborted.Load() {
+					return errors.New("kafka batch aborted after earlier uncommitted failure")
+				}
+				return r.client.CommitRecords(commitCtx, rec)
+			},
+			nack: func(_ context.Context, _ error) error {
+				batchAborted.Store(true)
+				rewind := make(map[string]map[int32]kgo.EpochOffset)
+				for _, rem := range batchRecs[idx:] {
+					parts, ok := rewind[rem.Topic]
+					if !ok {
+						parts = make(map[int32]kgo.EpochOffset)
+						rewind[rem.Topic] = parts
+					}
+					if cur, exists := parts[rem.Partition]; !exists || rem.Offset < cur.Offset {
+						parts[rem.Partition] = kgo.EpochOffset{
+							Epoch:  rem.LeaderEpoch,
+							Offset: rem.Offset,
+						}
+					}
+				}
+				r.client.SetOffsets(rewind)
+				return nil
+			},
+		})
+	}
 	return records, nil
 }
 
@@ -372,8 +413,36 @@ func nextPollErrorBackoff(current time.Duration) time.Duration {
 	return next
 }
 
+type recordOutcome uint8
+
+const (
+	recordCommitted recordOutcome = iota
+	recordNacked
+	recordCanceled
+)
+
+func shouldCommitResult(result processing.Result) bool {
+	if errors.Is(result.Err, context.Canceled) {
+		return false
+	}
+	if result.Accepted && result.Err == nil {
+		return true
+	}
+	if result.Accepted && result.Quarantined {
+		return true
+	}
+	if result.Invalid {
+		return true
+	}
+	if result.DLQWritten {
+		return true
+	}
+	return false
+}
+
 func (s *workerState) run(ctx context.Context, reader queueReader) error {
 	backoff := workerPollErrorBackoff
+	nackBackoff := workerPollErrorBackoff
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -396,9 +465,18 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 		}
 		// A successful poll clears the consecutive-failure streak.
 		backoff = workerPollErrorBackoff
-		s.processBatch(ctx, records)
+		committed, batchAborted, _ := s.processBatch(ctx, records)
+		if committed > 0 {
+			nackBackoff = workerPollErrorBackoff
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if batchAborted {
+			if waitErr := sleepWithContext(ctx, nackBackoff); waitErr != nil {
+				return waitErr
+			}
+			nackBackoff = nextPollErrorBackoff(nackBackoff)
 		}
 	}
 }
@@ -446,13 +524,25 @@ func (s *workerState) nackRecord(record queueRecord, reason error) {
 	nackCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
 	defer cancel()
 	if err := record.nack(nackCtx, reason); err != nil {
-		logJSON("error", "worker_offset_nack_failed", map[string]any{"error": err.Error()})
+		logJSON("error", "worker_record_nack_failed", map[string]any{"error": err.Error()})
 	}
 }
 
-func (s *workerState) processBatch(ctx context.Context, records []queueRecord) {
+func (s *workerState) nackBatchTail(records []queueRecord, reason error) bool {
+	aborted := false
+	for _, rec := range records {
+		s.nackRecord(rec, reason)
+		if rec.abortBatchOnNack {
+			aborted = true
+			break
+		}
+	}
+	return aborted
+}
+
+func (s *workerState) processBatch(ctx context.Context, records []queueRecord) (committed int, batchAborted bool, lastOutcome recordOutcome) {
 	if len(records) == 0 {
-		return
+		return 0, false, recordCommitted
 	}
 
 	pendingCommits := make([]queueRecord, 0, len(records))
@@ -462,10 +552,22 @@ func (s *workerState) processBatch(ctx context.Context, records []queueRecord) {
 
 	for i, record := range records {
 		if ctx.Err() != nil {
+			lastOutcome = recordCanceled
 			break
 		}
-		committable, delivered, err := s.processRecord(ctx, record)
-		if !committable {
+		outcome, delivered, err := s.processRecord(ctx, record)
+		lastOutcome = outcome
+		if outcome == recordCanceled {
+			if ctx.Err() != nil {
+				break
+			}
+			if record.abortBatchOnNack {
+				batchAborted = true
+				break
+			}
+			continue
+		}
+		if outcome == recordNacked {
 			failErr = err
 			failIndex = i
 			break
@@ -479,36 +581,35 @@ func (s *workerState) processBatch(ctx context.Context, records []queueRecord) {
 	if len(pendingCommits) > 0 {
 		if needsFlush {
 			if flushErr := s.flushSinks(); flushErr != nil {
+				lastOutcome = recordNacked
 				if ctx.Err() == nil {
-					for _, rec := range pendingCommits {
-						s.nackRecord(rec, flushErr)
-					}
-					if failIndex >= 0 {
-						for _, rec := range records[failIndex:] {
-							s.nackRecord(rec, flushErr)
-						}
+					if s.nackBatchTail(records, flushErr) {
+						batchAborted = true
 					}
 				}
-				return
+				return 0, batchAborted, lastOutcome
 			}
 		}
 		for _, rec := range pendingCommits {
 			s.commitRecord(rec)
+			committed++
 		}
 	}
 
 	if failIndex >= 0 && ctx.Err() == nil {
 		reason := failErr
 		if reason == nil {
-			reason = errors.New("worker record processing failed")
+			reason = errors.New("record processing failed")
 		}
-		for _, rec := range records[failIndex:] {
-			s.nackRecord(rec, reason)
+		if s.nackBatchTail(records[failIndex:], reason) {
+			batchAborted = true
 		}
 	}
+
+	return committed, batchAborted, lastOutcome
 }
 
-func (s *workerState) processRecord(ctx context.Context, record queueRecord) (committable bool, delivered bool, err error) {
+func (s *workerState) processRecord(ctx context.Context, record queueRecord) (outcome recordOutcome, delivered bool, err error) {
 	result := s.processor.Process(ctx, record.value)
 	if result.Invalid {
 		logJSON("warn", "worker_event_invalid", nil)
@@ -523,20 +624,32 @@ func (s *workerState) processRecord(ctx context.Context, record queueRecord) (co
 		logJSON("error", "worker_event_process_failed", map[string]any{"error": result.Err.Error()})
 	}
 
-	if ctx.Err() != nil {
-		return false, false, ctx.Err()
+	if ctx.Err() != nil || errors.Is(result.Err, context.Canceled) {
+		cancelErr := ctx.Err()
+		if cancelErr == nil {
+			cancelErr = result.Err
+		}
+		return recordCanceled, false, cancelErr
 	}
-	if result.Invalid || result.Quarantined || result.Deduped {
-		return true, false, nil
+
+	if shouldCommitResult(result) {
+		delivered = result.Accepted && !result.Quarantined && !result.Deduped && result.Err == nil
+		return recordCommitted, delivered, nil
 	}
-	if result.Err != nil {
-		return false, false, result.Err
+
+	cause := result.Err
+	if cause == nil {
+		cause = result.Outcome.FirstError()
 	}
-	return true, true, nil
+	if cause == nil {
+		cause = errors.New("record processing failed")
+	}
+	return recordNacked, false, cause
 }
 
-func (s *workerState) handleRecord(ctx context.Context, record queueRecord) {
-	s.processBatch(ctx, []queueRecord{record})
+func (s *workerState) handleRecord(ctx context.Context, record queueRecord) recordOutcome {
+	_, _, outcome := s.processBatch(ctx, []queueRecord{record})
+	return outcome
 }
 
 func logJSON(level, message string, fields map[string]any) {
