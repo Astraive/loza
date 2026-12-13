@@ -437,6 +437,29 @@ def _sanitize_value(
     return value, False
 
 
+def _sanitize_error_mapping(
+    error: dict[str, Any],
+    *,
+    max_field_bytes: int,
+    max_attrs_depth: int,
+) -> tuple[dict[str, Any], bool]:
+    changed = False
+    out: dict[str, Any] = {}
+    for k, v in error.items():
+        # error.stack is bounded separately by MAX_ERROR_STACK_LENGTH (16384).
+        field_limit = 0 if k == "stack" else max_field_bytes
+        sanitized_v, v_changed = _sanitize_value(
+            v,
+            max_field_bytes=field_limit,
+            max_attrs_depth=max_attrs_depth,
+            depth=1,
+        )
+        if v_changed:
+            changed = True
+        out[k] = sanitized_v
+    return (out, True) if changed else (error, False)
+
+
 def _needs_value_sanitization(
     ctx: EventContext,
     *,
@@ -444,19 +467,24 @@ def _needs_value_sanitization(
     max_attrs_depth: int,
 ) -> bool:
     for mapping in (ctx.attrs, ctx.user, ctx.tenant, ctx.resource, ctx.http):
-        if mapping and _sanitize_value(
-            mapping,
+        if (
+            mapping
+            and _sanitize_value(
+                mapping,
+                max_field_bytes=max_field_bytes,
+                max_attrs_depth=max_attrs_depth,
+                depth=1,
+            )[1]
+        ):
+            return True
+    if (
+        ctx.error
+        and _sanitize_error_mapping(
+            ctx.error,
             max_field_bytes=max_field_bytes,
             max_attrs_depth=max_attrs_depth,
-            depth=1,
-        )[1]:
-            return True
-    if ctx.error and _sanitize_value(
-        ctx.error,
-        max_field_bytes=max_field_bytes,
-        max_attrs_depth=max_attrs_depth,
-        depth=1,
-    )[1]:
+        )[1]
+    ):
         return True
     for entries in (ctx.checkpoints, ctx.processes, ctx.groups, ctx.timers):
         for entry in entries:
@@ -521,9 +549,7 @@ def sanitize_event(
                 _RESERVED_EVENT_KEYS,
             )
 
-    return apply_value_limits(
-        safe, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth
-    )
+    return apply_value_limits(safe, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth)
 
 
 def apply_value_limits(
@@ -533,24 +559,18 @@ def apply_value_limits(
     max_attrs_depth: int = 0,
 ) -> EventContext:
     """Scrub non-finite floats and enforce max_field_bytes / max_attrs_depth in place on a sanitized copy."""
-    ctx.attrs, _ = _sanitize_value(
-        ctx.attrs, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
-    )
-    ctx.user, _ = _sanitize_value(
-        ctx.user, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
-    )
+    ctx.attrs, _ = _sanitize_value(ctx.attrs, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)
+    ctx.user, _ = _sanitize_value(ctx.user, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)
     ctx.tenant, _ = _sanitize_value(
         ctx.tenant, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
     )
     ctx.resource, _ = _sanitize_value(
         ctx.resource, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
     )
-    ctx.http, _ = _sanitize_value(
-        ctx.http, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
-    )
+    ctx.http, _ = _sanitize_value(ctx.http, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)
     if ctx.error:
-        ctx.error, _ = _sanitize_value(
-            ctx.error, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1
+        ctx.error, _ = _sanitize_error_mapping(
+            ctx.error, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth
         )
     ctx.checkpoints = [
         _sanitize_value(cp, max_field_bytes=max_field_bytes, max_attrs_depth=max_attrs_depth, depth=1)[0]

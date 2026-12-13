@@ -1,7 +1,8 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Logger } from '../src/core/logger.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
@@ -53,7 +54,8 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(dir, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +139,25 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 500 status, rejected replies, and optional fields', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-edge').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-edge', logger });
+
+    // 500 response without request.url
+    await simulateFastifyRequest(hook, { method: 'GET', headers: {} }, async () => 500);
+    // Rejected reply
+    const rejReply: any = Object.assign(Promise.reject(new Error('reply failed')), { statusCode: 500 });
+    rejReply.catch(() => {});
+    hook({ method: 'POST', url: '/fail?secret=1' }, rejReply);
+    await new Promise((r) => setImmediate(r));
+
+    // Default options without custom logger
+    const defaultHook = lozaFastifyPlugin();
+    defaultHook({ method: 'GET', url: '/default' }, undefined);
+
+    assert.ok(sink.getLength() >= 2);
   });
 });

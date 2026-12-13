@@ -238,4 +238,62 @@ describe('HTTPBatchSink transport parity', () => {
       await srv.close();
     }
   });
+
+  it('notifies onDeliveryFailed on scheduled flush errors and parses HTTP-date Retry-After', async () => {
+    let attempts = 0;
+    const srv = await startServer((_req, res) => {
+      attempts++;
+      if (attempts === 1) {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': new Date(Date.now() + 20).toUTCString() });
+        res.end(JSON.stringify({ request_id: 'r1', status: 'rejected', accepted: 0, rejected: 1, invalid: 0, acks: [] }));
+        return;
+      }
+      if (attempts === 2) {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': 'not-a-date' });
+        res.end(JSON.stringify({ request_id: 'r2', status: 'rejected', accepted: 0, rejected: 1, invalid: 0, acks: [] }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ request_id: 'r3', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }));
+    });
+    try {
+      const sink = new HTTPBatchSink({
+        endpoint: srv.url,
+        service: 'checkout',
+        retries: 2,
+        baseDelay: 5,
+        maxDelay: 50,
+        enableCompression: false,
+      });
+      await sink.write(JSON.stringify({ event: 'test.retry_date' }));
+      await sink.flush();
+      assert.equal(attempts, 3);
+      assert.equal(sink.metrics.queued, 0);
+      assert.equal(sink.droppedEvents, 0);
+
+      let failedNotified = 0;
+      const failSink = new HTTPBatchSink({
+        endpoint: 'http://127.0.0.1:1/unreachable',
+        service: 'checkout',
+        retries: 0,
+        flushIntervalMs: 10,
+        batchSize: 10,
+        enableCompression: false,
+        statsHandler: {
+          onDeliveryFailed: () => {
+            failedNotified++;
+            throw new Error('stats callback error');
+          },
+        },
+      });
+      await failSink.write(JSON.stringify({ event: 'test.scheduled_fail' }));
+      failSink.pause();
+      failSink.resume();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(failedNotified >= 1);
+      failSink.pause();
+    } finally {
+      await srv.close();
+    }
+  });
 });
