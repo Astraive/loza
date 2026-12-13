@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime/debug"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/astraive/loza/collector/internal/otlpconv"
 	"github.com/astraive/loza/collector/internal/version"
 	lozav1 "github.com/astraive/loza/gen/go/loza/core"
+	"github.com/rs/zerolog/log"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -121,16 +123,22 @@ func (s *GRPCServer) Start(ctx context.Context) error {
 		opts = append(opts, grpc.Creds(creds))
 	}
 
+	unaryInterceptors := []grpc.UnaryServerInterceptor{unaryRecoveryInterceptor}
+	streamInterceptors := []grpc.StreamServerInterceptor{streamRecoveryInterceptor}
+
 	if s.authEnabled {
 		grpcOpts := []auth.GRPCAuthOption{auth.GRPCWithAllowLocalDevKeys(s.allowLocalDevKeys)}
 		if len(s.trustedProxies) > 0 {
 			grpcOpts = append(grpcOpts, auth.GRPCWithTrustedProxies(s.trustedProxies))
 		}
-		opts = append(opts,
-			grpc.ChainUnaryInterceptor(auth.UnaryAuthInterceptor(s.keyStore, s.keyCache, s.serverSecret, grpcOpts...)),
-			grpc.ChainStreamInterceptor(auth.StreamAuthInterceptor(s.keyStore, s.keyCache, s.serverSecret, grpcOpts...)),
-		)
+		unaryInterceptors = append(unaryInterceptors, auth.UnaryAuthInterceptor(s.keyStore, s.keyCache, s.serverSecret, grpcOpts...))
+		streamInterceptors = append(streamInterceptors, auth.StreamAuthInterceptor(s.keyStore, s.keyCache, s.serverSecret, grpcOpts...))
 	}
+
+	opts = append(opts,
+		grpc.ChainUnaryInterceptor(unaryInterceptors...),
+		grpc.ChainStreamInterceptor(streamInterceptors...),
+	)
 
 	s.srv = grpc.NewServer(opts...)
 
@@ -190,6 +198,52 @@ func gracefulStopWithContext(ctx context.Context, srv *grpc.Server) {
 	case <-ctx.Done():
 		srv.Stop()
 	}
+}
+
+func unaryRecoveryInterceptor(
+	ctx context.Context,
+	req any,
+	info *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			method := ""
+			if info != nil {
+				method = info.FullMethod
+			}
+			log.Error().
+				Str("method", method).
+				Interface("panic", r).
+				Bytes("stack", debug.Stack()).
+				Msg("gRPC unary handler panicked")
+			err = status.Error(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(ctx, req)
+}
+
+func streamRecoveryInterceptor(
+	srv any,
+	ss grpc.ServerStream,
+	info *grpc.StreamServerInfo,
+	handler grpc.StreamHandler,
+) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			method := ""
+			if info != nil {
+				method = info.FullMethod
+			}
+			log.Error().
+				Str("method", method).
+				Interface("panic", r).
+				Bytes("stack", debug.Stack()).
+				Msg("gRPC stream handler panicked")
+			err = status.Error(codes.Internal, "internal server error")
+		}
+	}()
+	return handler(srv, ss)
 }
 
 type collectorSvcServer struct {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,8 +21,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 type mockState struct {
@@ -922,5 +925,102 @@ func TestMultiServerIsReady(t *testing.T) {
 		ms.servers = []Server{&stubServer{ready: true}}
 		ms.mu.Unlock()
 		assert.False(t, ms.IsReady(), "must not report ready after shutdown")
+	})
+}
+
+type panickingIngestState struct {
+	mockState
+	shouldPanic atomic.Bool
+	panicMsg    string
+}
+
+func (s *panickingIngestState) Ingest(ctx context.Context, events [][]byte) (int, error) {
+	if s.shouldPanic.Load() {
+		panic(s.panicMsg)
+	}
+	return s.mockState.Ingest(ctx, events)
+}
+
+func TestGRPCServerPanicRecovery(t *testing.T) {
+	state := &panickingIngestState{
+		mockState: mockState{ready: true, healthy: true},
+		panicMsg:  "boom: simulated ingest panic",
+	}
+
+	srv := NewGRPCServer(GRPCConfig{
+		Enabled:              true,
+		Port:                 "127.0.0.1:0",
+		MaxConcurrentStreams: 100,
+		MaxRecvMsgSize:       1 << 20,
+		MaxSendMsgSize:       1 << 20,
+	}, state)
+	srv.shutdownGracePeriod = 200 * time.Millisecond
+
+	startCtx, startCancel := context.WithCancel(context.Background())
+	t.Cleanup(startCancel)
+	go func() { _ = srv.Start(startCtx) }()
+
+	require.Eventually(t, func() bool {
+		return srv.IsReady() && srv.lis != nil
+	}, 2*time.Second, 10*time.Millisecond)
+
+	conn, err := grpc.NewClient(srv.lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ingestClient := lozav1.NewLozaIngestClient(conn)
+	statusClient := lozav1.NewCollectorServiceClient(conn)
+
+	t.Run("unary handler panic returns Internal and server stays alive", func(t *testing.T) {
+		originalLogger := log.Logger
+		var logs bytes.Buffer
+		log.Logger = zerolog.New(&logs)
+		t.Cleanup(func() { log.Logger = originalLogger })
+
+		state.shouldPanic.Store(true)
+		_, err := ingestClient.Ingest(context.Background(), &lozav1.RawEventBatch{
+			Events: []*lozav1.RawEvent{{RawJson: `{"id":"1"}`}},
+		})
+		require.Error(t, err)
+		st, ok := status.FromError(err)
+		require.True(t, ok)
+		assert.Equal(t, codes.Internal, st.Code())
+		assert.Equal(t, "internal server error", st.Message())
+		assert.Contains(t, logs.String(), state.panicMsg)
+		assert.Contains(t, logs.String(), "goroutine ")
+
+		state.shouldPanic.Store(false)
+		resp, err := ingestClient.Ingest(context.Background(), &lozav1.RawEventBatch{
+			Events: []*lozav1.RawEvent{{RawJson: `{"id":"2"}`}},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), resp.Accepted)
+	})
+
+	t.Run("stream handler panic returns Internal and server stays alive", func(t *testing.T) {
+		originalLogger := log.Logger
+		var logs bytes.Buffer
+		log.Logger = zerolog.New(&logs)
+		t.Cleanup(func() { log.Logger = originalLogger })
+
+		state.shouldPanic.Store(true)
+		stream, err := ingestClient.IngestStream(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&lozav1.RawEventBatch{
+			Events: []*lozav1.RawEvent{{RawJson: `{"id":"3"}`}},
+		}))
+		_, err = stream.CloseAndRecv()
+		require.Error(t, err)
+		st, ok := status.FromError(err)
+		require.True(t, ok)
+		assert.Equal(t, codes.Internal, st.Code())
+		assert.Equal(t, "internal server error", st.Message())
+		assert.Contains(t, logs.String(), state.panicMsg)
+		assert.Contains(t, logs.String(), "goroutine ")
+
+		state.shouldPanic.Store(false)
+		healthResp, err := statusClient.Health(context.Background(), &lozav1.CollectorStatusRequest{})
+		require.NoError(t, err)
+		assert.Equal(t, "ok", healthResp.Status)
 	})
 }

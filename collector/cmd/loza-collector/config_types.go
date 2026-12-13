@@ -349,7 +349,7 @@ type collectorState struct {
 	dedupeCache         *processing.DedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
-	tailMu              sync.Mutex
+	tailMu              sync.RWMutex
 	tailSubscribers     map[chan []byte]struct{}
 	processorMu         sync.RWMutex
 	processor           *processing.Processor

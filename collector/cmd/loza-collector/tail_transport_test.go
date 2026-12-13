@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -445,4 +446,88 @@ func TestHandleTailWebSocketRemovesSubscriberOnClientDisconnect(t *testing.T) {
 	// error), since r.Context() is unreliable once the connection is hijacked.
 	_ = conn.Close()
 	waitForTailSubscriberCount(t, state, 0)
+}
+
+func TestTailRemoveSubscriberIdempotentAndUnregistered(t *testing.T) {
+	state := &collectorState{}
+
+	// Removing from a nil subscriber map must be a safe no-op and must not close ch.
+	unregistered := make(chan []byte, 1)
+	state.removeTailSubscriber(unregistered)
+	select {
+	case unregistered <- []byte("still-open"):
+	default:
+		t.Fatal("expected unregistered channel to remain open")
+	}
+
+	// Registering and removing twice must close ch once without panicking.
+	registered := make(chan []byte, 1)
+	state.addTailSubscriber(registered)
+	state.removeTailSubscriber(registered)
+	if _, ok := <-registered; ok {
+		t.Fatal("expected registered channel to be closed after removal")
+	}
+	state.removeTailSubscriber(registered)
+
+	// Removing another unregistered channel after the map is initialized must be a no-op.
+	other := make(chan []byte, 1)
+	state.removeTailSubscriber(other)
+	select {
+	case other <- []byte("still-open"):
+	default:
+		t.Fatal("expected unregistered channel to remain open after map initialization")
+	}
+}
+
+func TestTailBroadcastAndDisconnectConcurrent(t *testing.T) {
+	state := &collectorState{}
+
+	const (
+		broadcasters = 8
+		churners     = 8
+		iterations   = 300
+	)
+
+	payload := []byte(`{"id":"evt-race","service":"checkout"}`)
+	var wg sync.WaitGroup
+
+	for i := 0; i < broadcasters; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				state.broadcastTail(payload)
+			}
+		}()
+	}
+
+	for i := 0; i < churners; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				ch := make(chan []byte, 1)
+				state.addTailSubscriber(ch)
+				if id%2 == 0 {
+					// Drain one item when available to mix active and full-buffer subscribers.
+					select {
+					case <-ch:
+					default:
+					}
+				}
+				state.removeTailSubscriber(ch)
+				// Duplicate removal must remain a safe no-op under concurrency.
+				state.removeTailSubscriber(ch)
+			}
+		}(i)
+	}
+
+	wg.Wait()
+
+	state.tailMu.RLock()
+	remaining := len(state.tailSubscribers)
+	state.tailMu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("remaining tail subscribers = %d, want 0", remaining)
+	}
 }
