@@ -130,6 +130,7 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
       const deliveryFailuresOk: unknown[] = [];
       const sinkOk = new HTTPBatchSink({
         endpoint,
+        service: 'js-async-fb-ok',
         batchSize: 1,
         retries: 1,
         baseDelay: 1,
@@ -169,6 +170,7 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
       const deliveryFailuresFail: unknown[] = [];
       const sinkFail = new HTTPBatchSink({
         endpoint,
+        service: 'js-async-fb-fail',
         batchSize: 10,
         flushIntervalMs: 15,
         retries: 0,
@@ -349,6 +351,7 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
       const sinkMetrics = new MetricsCollector();
       const sink = new HTTPBatchSink({
         endpoint,
+        service: 'js-overflow-metrics',
         batchSize: 10,
         maxQueueSize: 1,
         overflowPolicy: 'drop-oldest',
@@ -380,6 +383,7 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
     const netMetrics = new MetricsCollector();
     const netSink = new HTTPBatchSink({
       endpoint: 'http://127.0.0.1:1/events',
+      service: 'js-net-retry',
       batchSize: 1,
       retries: 1,
       baseDelay: 1,
@@ -413,6 +417,7 @@ describe('FallbackSink, StatsHandler, and MetricsCollector alignment', () => {
       const retryMetrics = new MetricsCollector();
       const retrySink = new HTTPBatchSink({
         endpoint: `http://127.0.0.1:${retryAddr.port}/events`,
+        service: 'js-429-retry',
         batchSize: 1,
         retries: 1,
         baseDelay: 1,
