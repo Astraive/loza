@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,4 +246,109 @@ func BenchmarkProcessorFullPipeline(b *testing.B) {
 			b.Fatalf("unexpected pipeline result: %+v", res)
 		}
 	}
+}
+
+type latencyBatchBenchSink struct {
+	name       string
+	latency    time.Duration
+	roundTrips atomic.Int64
+}
+
+func (s *latencyBatchBenchSink) Name() string { return s.name }
+func (s *latencyBatchBenchSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
+	s.roundTrips.Add(1)
+	if s.latency > 0 {
+		time.Sleep(s.latency)
+	}
+	return nil
+}
+func (s *latencyBatchBenchSink) WriteBatch(context.Context, [][]byte) error {
+	s.roundTrips.Add(1)
+	if s.latency > 0 {
+		time.Sleep(s.latency)
+	}
+	return nil
+}
+func (s *latencyBatchBenchSink) Flush(context.Context) error { return nil }
+func (s *latencyBatchBenchSink) Close(context.Context) error { return nil }
+
+// BenchmarkProcessBatchVsProcess measures before-and-after latency, throughput,
+// and sink round-trips for 100-event batches across one primary and two
+// secondary sinks with simulated network round-trip latency.
+func BenchmarkProcessBatchVsProcess(b *testing.B) {
+	const (
+		batchSize   = 100
+		sinkLatency = 100 * time.Microsecond
+	)
+	batch := make([][]byte, batchSize)
+	for i := range batch {
+		batch[i] = []byte(fmt.Sprintf(`{"event_id":"evt_batch_%d","event":"checkout.completed","service":"checkout-api"}`, i))
+	}
+
+	b.Run("before_sequential_process_100_events", func(b *testing.B) {
+		primary := &latencyBatchBenchSink{name: "primary", latency: sinkLatency}
+		sec1 := &latencyBatchBenchSink{name: "secondary-1", latency: sinkLatency}
+		sec2 := &latencyBatchBenchSink{name: "secondary-2", latency: sinkLatency}
+		p, err := New(Config{
+			DeliveryPolicy:      "require_all",
+			ValidateJSONObjects: true,
+		}, primary, []NamedSink{
+			{Name: "secondary-1", Sink: sec1},
+			{Name: "secondary-2", Sink: sec2},
+		}, nil, rand.New(rand.NewSource(1)))
+		if err != nil {
+			b.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		ctx := context.Background()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for _, raw := range batch {
+				res := p.Process(ctx, raw)
+				if !res.Accepted || res.Err != nil {
+					b.Fatalf("unexpected result: %+v", res)
+				}
+			}
+		}
+		b.StopTimer()
+		totalRT := primary.roundTrips.Load() + sec1.roundTrips.Load() + sec2.roundTrips.Load()
+		b.ReportMetric(float64(totalRT)/float64(b.N), "roundtrips/batch")
+	})
+
+	b.Run("after_parallel_process_batch_100_events", func(b *testing.B) {
+		primary := &latencyBatchBenchSink{name: "primary", latency: sinkLatency}
+		sec1 := &latencyBatchBenchSink{name: "secondary-1", latency: sinkLatency}
+		sec2 := &latencyBatchBenchSink{name: "secondary-2", latency: sinkLatency}
+		p, err := New(Config{
+			DeliveryPolicy:      "require_all",
+			ValidateJSONObjects: true,
+		}, primary, []NamedSink{
+			{Name: "secondary-1", Sink: sec1},
+			{Name: "secondary-2", Sink: sec2},
+		}, nil, rand.New(rand.NewSource(1)))
+		if err != nil {
+			b.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		ctx := context.Background()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			results := p.ProcessBatch(ctx, batch)
+			if len(results) != batchSize {
+				b.Fatalf("unexpected results len: %d", len(results))
+			}
+			for _, res := range results {
+				if !res.Accepted || res.Err != nil {
+					b.Fatalf("unexpected result: %+v", res)
+				}
+			}
+		}
+		b.StopTimer()
+		totalRT := primary.roundTrips.Load() + sec1.roundTrips.Load() + sec2.roundTrips.Load()
+		b.ReportMetric(float64(totalRT)/float64(b.N), "roundtrips/batch")
+	})
 }

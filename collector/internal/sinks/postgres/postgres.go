@@ -140,18 +140,17 @@ func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
 
 func (s *sink) Name() string { return "postgres" }
 
-func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
+func (s *sink) prepareInsert(encoded []byte) (string, []any, error) {
 	if len(s.columns) == 0 {
 		value := string(encoded)
 		if s.encryptRaw {
 			enc, err := atrest.EncryptString(encoded, s.encryptKey)
 			if err != nil {
-				return err
+				return "", nil, err
 			}
 			value = enc
 		}
-		_, err := s.pool.Exec(ctx, s.rawQuery, value)
-		return err
+		return s.rawQuery, []any{value}, nil
 	}
 
 	var (
@@ -164,80 +163,52 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		values, err = projection.ProjectValues(encoded, s.schema, s.columns)
 	}
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	if s.storeRaw {
 		if s.encryptRaw {
 			enc, err := atrest.EncryptString(encoded, s.encryptKey)
 			if err != nil {
-				return err
+				return "", nil, err
 			}
 			values = append(values, enc)
 		} else {
 			values = append(values, string(encoded))
 		}
 	}
-	_, err = s.pool.Exec(ctx, s.schemaQuery, values...)
+	return s.schemaQuery, values, nil
+}
+
+func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
+	query, args, err := s.prepareInsert(encoded)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, query, args...)
 	return err
 }
 
+// WriteBatch sends all events in a single pgx.Batch round-trip.
 func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 	if len(events) == 0 {
 		return nil
 	}
 	batch := &pgx.Batch{}
-	if len(s.columns) == 0 {
-		for _, encoded := range events {
-			value := string(encoded)
-			if s.encryptRaw {
-				enc, err := atrest.EncryptString(encoded, s.encryptKey)
-				if err != nil {
-					return err
-				}
-				value = enc
-			}
-			batch.Queue(s.rawQuery, value)
+	for _, encoded := range events {
+		query, args, err := s.prepareInsert(encoded)
+		if err != nil {
+			return err
 		}
-	} else {
-		for _, encoded := range events {
-			var (
-				values []any
-				err    error
-			)
-			if s.projector != nil {
-				values, err = s.projector.ProjectValues(encoded)
-			} else {
-				values, err = projection.ProjectValues(encoded, s.schema, s.columns)
-			}
-			if err != nil {
-				return err
-			}
-			if s.storeRaw {
-				if s.encryptRaw {
-					enc, err := atrest.EncryptString(encoded, s.encryptKey)
-					if err != nil {
-						return err
-					}
-					values = append(values, enc)
-				} else {
-					values = append(values, string(encoded))
-				}
-			}
-			batch.Queue(s.schemaQuery, values...)
-		}
+		batch.Queue(query, args...)
 	}
-
 	br := s.pool.SendBatch(ctx, batch)
-	var firstErr error
 	for range events {
-		if _, err := br.Exec(); err != nil && firstErr == nil {
-			firstErr = err
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return err
 		}
 	}
-	if closeErr := br.Close(); closeErr != nil && firstErr == nil {
-		firstErr = closeErr
-	}
-	return firstErr
+	return br.Close()
 }
 
 func (s *sink) Flush(_ context.Context) error { return nil }

@@ -12,7 +12,7 @@ import (
 )
 
 // newCortexWSUpgrader creates a websocket upgrader with origin allowlist.
-func newCortexWSUpgrader(allowedOrigins []string) websocket.Upgrader {
+func newCortexWSUpgrader(allowedOrigins []string, allowLocalhost bool) websocket.Upgrader {
 	return websocket.Upgrader{
 		ReadBufferSize:  16 * 1024,
 		WriteBufferSize: 16 * 1024,
@@ -21,13 +21,19 @@ func newCortexWSUpgrader(allowedOrigins []string) websocket.Upgrader {
 			if origin == "" {
 				return true // Non-browser clients (curl, SDKs)
 			}
-			return middleware.IsAllowedOrigin(origin, allowedOrigins)
+			return middleware.IsAllowedOrigin(origin, allowedOrigins, allowLocalhost)
 		},
 	}
 }
 
 func (s *Server) WebSocketHandler() http.Handler {
-	upgrader := newCortexWSUpgrader(s.config.Server.AllowedOrigins)
+	var allowedOrigins []string
+	var allowLocalhost bool
+	if s.config != nil {
+		allowedOrigins = s.config.Server.AllowedOrigins
+		allowLocalhost = s.config.Server.DevAllowLocalhostOrigins
+	}
+	upgrader := newCortexWSUpgrader(allowedOrigins, allowLocalhost)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {

@@ -464,43 +464,18 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 		}
 		// A successful poll clears the consecutive-failure streak.
 		backoff = workerPollErrorBackoff
-		batchAborted := false
-		if len(records) > 0 && s.processor != nil && s.processor.SupportsBatch() {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			committedAny, aborted, batchErr := s.handleRecords(ctx, records)
-			if batchErr != nil {
-				return batchErr
-			}
-			if committedAny {
-				nackBackoff = workerPollErrorBackoff
-			}
-			batchAborted = aborted
-		} else {
-			for _, record := range records {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				outcome := s.handleRecord(ctx, record)
-				if outcome == recordCanceled {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if record.abortBatchOnNack {
-						batchAborted = true
-						break
-					}
-					continue
-				}
-				if outcome == recordNacked && record.abortBatchOnNack {
-					batchAborted = true
-					break
-				}
-				if outcome == recordCommitted {
-					nackBackoff = workerPollErrorBackoff
-				}
-			}
+		if len(records) == 0 {
+			continue
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		committedAny, batchAborted, batchErr := s.handleRecords(ctx, records)
+		if batchErr != nil {
+			return batchErr
+		}
+		if committedAny {
+			nackBackoff = workerPollErrorBackoff
 		}
 		if batchAborted {
 			if waitErr := sleepWithContext(ctx, nackBackoff); waitErr != nil {
@@ -513,7 +488,7 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 
 func (s *workerState) handleRecord(ctx context.Context, record queueRecord) recordOutcome {
 	result := s.processor.Process(ctx, record.value)
-	return s.finalizeRecord(ctx, record, result)
+	return s.handleRecordResult(ctx, record, result)
 }
 
 func (s *workerState) handleRecords(ctx context.Context, records []queueRecord) (committedAny bool, aborted bool, err error) {
@@ -529,7 +504,7 @@ func (s *workerState) handleRecords(ctx context.Context, records []queueRecord) 
 		if ctx.Err() != nil {
 			return committedAny, aborted, ctx.Err()
 		}
-		outcome := s.finalizeRecord(ctx, record, results[i])
+		outcome := s.handleRecordResult(ctx, record, results[i])
 		if outcome == recordCanceled {
 			if ctx.Err() != nil {
 				return committedAny, aborted, ctx.Err()
@@ -549,7 +524,7 @@ func (s *workerState) handleRecords(ctx context.Context, records []queueRecord) 
 	return committedAny, false, nil
 }
 
-func (s *workerState) finalizeRecord(ctx context.Context, record queueRecord, result processing.Result) recordOutcome {
+func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord, result processing.Result) recordOutcome {
 	if result.Invalid {
 		logJSON("warn", "worker_event_invalid", nil)
 	}

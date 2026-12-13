@@ -75,14 +75,14 @@ type Config struct {
 	TLSConfig *tls.Config
 }
 
-type kafkaClient interface {
+type kafkaProducer interface {
 	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
 	Flush(ctx context.Context) error
 	Close()
 }
 
 type sink struct {
-	client kafkaClient
+	client kafkaProducer
 	topic  string
 }
 
@@ -148,6 +148,8 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	return res.FirstErr()
 }
 
+// WriteBatch produces all events in a single ProduceSync call while preserving
+// the client's configured acks and idempotence semantics.
 func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 	if len(events) == 0 {
 		return nil

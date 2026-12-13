@@ -59,53 +59,95 @@ func TestExecuteWebSocketAction_IngestBatchIsNotRoleGated(t *testing.T) {
 }
 
 func TestWebSocket_CheckOriginAllowlist(t *testing.T) {
-	upgrader := newCortexWSUpgrader([]string{"https://app.example.com"})
+	t.Run("fail-closed when allowLocalhost is false", func(t *testing.T) {
+		upgrader := newCortexWSUpgrader([]string{"https://app.example.com", "http://localhost:5173"}, false)
 
-	check := func(origin string) bool {
-		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
-		if origin != "" {
-			req.Header.Set("Origin", origin)
+		check := func(origin string) bool {
+			req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			return upgrader.CheckOrigin(req)
 		}
-		return upgrader.CheckOrigin(req)
-	}
 
-	allowed := []string{
-		"", // Non-browser clients without an Origin header.
-		"https://app.example.com",
-		"http://localhost",
-		"http://localhost:8080",
-		"http://127.0.0.1",
-		"http://127.0.0.1:9000",
-		"http://[::1]",
-		"http://[::1]:3000",
-	}
-	for _, origin := range allowed {
-		if !check(origin) {
-			t.Errorf("CheckOrigin(%q) = false, want true", origin)
+		allowed := []string{
+			"", // Non-browser clients without an Origin header.
+			"https://app.example.com",
+			"http://localhost:5173", // Explicitly listed loopback origin.
 		}
-	}
+		for _, origin := range allowed {
+			if !check(origin) {
+				t.Errorf("CheckOrigin(%q) = false, want true", origin)
+			}
+		}
 
-	// Crafted origins that a HasPrefix check would wrongly accept, plus
-	// origins that differ in scheme, host, userinfo, path or port.
-	denied := []string{
-		"http://localhost:80@evil.com",
-		"http://localhost:8080@evil.com",
-		"http://localhost.evil.com",
-		"http://localhost:evil.com",
-		"http://127.0.0.1.evil.com",
-		"http://127.0.0.1.evil.com:8080",
-		"http://[::1].evil.com",
-		"http://evil.com",
-		"https://localhost:8080",
-		"http://user@localhost",
-		"http://localhost/path",
-		"https://app.example.com.evil.com",
-	}
-	for _, origin := range denied {
-		if check(origin) {
-			t.Errorf("CheckOrigin(%q) = true, want false", origin)
+		denied := []string{
+			"http://localhost",
+			"http://localhost:8080",
+			"http://localhost:9999",
+			"http://127.0.0.1",
+			"http://127.0.0.1:9000",
+			"http://[::1]",
+			"http://[::1]:3000",
+			"http://evil.com",
+			"https://app.example.com.evil.com",
 		}
-	}
+		for _, origin := range denied {
+			if check(origin) {
+				t.Errorf("CheckOrigin(%q) = true, want false", origin)
+			}
+		}
+	})
+
+	t.Run("development loopback allowed when allowLocalhost is true", func(t *testing.T) {
+		upgrader := newCortexWSUpgrader([]string{"https://app.example.com"}, true)
+
+		check := func(origin string) bool {
+			req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			if origin != "" {
+				req.Header.Set("Origin", origin)
+			}
+			return upgrader.CheckOrigin(req)
+		}
+
+		allowed := []string{
+			"", // Non-browser clients without an Origin header.
+			"https://app.example.com",
+			"http://localhost",
+			"http://localhost:8080",
+			"http://127.0.0.1",
+			"http://127.0.0.1:9000",
+			"http://[::1]",
+			"http://[::1]:3000",
+		}
+		for _, origin := range allowed {
+			if !check(origin) {
+				t.Errorf("CheckOrigin(%q) = false, want true", origin)
+			}
+		}
+
+		// Crafted origins that a HasPrefix check would wrongly accept, plus
+		// origins that differ in scheme, host, userinfo, path or port.
+		denied := []string{
+			"http://localhost:80@evil.com",
+			"http://localhost:8080@evil.com",
+			"http://localhost.evil.com",
+			"http://localhost:evil.com",
+			"http://127.0.0.1.evil.com",
+			"http://127.0.0.1.evil.com:8080",
+			"http://[::1].evil.com",
+			"http://evil.com",
+			"https://localhost:8080",
+			"http://user@localhost",
+			"http://localhost/path",
+			"https://app.example.com.evil.com",
+		}
+		for _, origin := range denied {
+			if check(origin) {
+				t.Errorf("CheckOrigin(%q) = true, want false", origin)
+			}
+		}
+	})
 }
 
 // Removing the dead ingest_batch gate must not weaken the gate on the real
@@ -382,16 +424,24 @@ func TestWebSocket_PerFrameRateLimit(t *testing.T) {
 
 func TestWebSocket_PerFrameRateLimitEnforcesAPIKeyLimit(t *testing.T) {
 	// Per-API-key RPM = 10 -> burst = 2; per-IP RPM = 1000 -> burst = 101.
-	// This verifies that the API key from the upgrade request is applied per frame.
+	// This verifies that the canonical AuthResult.KeyName from Auth.Middleware
+	// is applied per frame and shared across X-API-Key and Authorization variants.
 	rl := middleware.NewRateLimiter(10, 1000)
 	defer rl.Stop()
+
+	auth := middleware.NewAuth(&config.AuthenticationConfig{
+		Enabled: true,
+		APIKeys: []config.APIKey{
+			{Name: "ws-reader", Key: "ws-test-key", Role: "reader"},
+		},
+	})
 
 	srv := &Server{
 		config:    &config.Config{Server: config.ServerConfig{}},
 		rateLimit: rl,
 		ready:     true,
 	}
-	ts := httptest.NewServer(srv.WebSocketHandler())
+	ts := httptest.NewServer(auth.Middleware(srv.WebSocketHandler()))
 	defer ts.Close()
 
 	headers := http.Header{}
@@ -421,5 +471,24 @@ func TestWebSocket_PerFrameRateLimitEnforcesAPIKeyLimit(t *testing.T) {
 	}
 	if limited.Type != "error" || limited.Error != "rate limit exceeded" {
 		t.Fatalf("rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited)
+	}
+
+	// Reconnecting with a differently formatted Authorization header for the same
+	// key must share the exhausted canonical key bucket.
+	bearerHeaders := http.Header{}
+	bearerHeaders.Set("Authorization", "bearer   ws-test-key")
+	conn2, _, err := websocket.DefaultDialer.Dial(wsURL, bearerHeaders)
+	if err != nil {
+		t.Fatalf("dial bearer: %v", err)
+	}
+	defer conn2.Close()
+
+	sendFrameOrFail(t, conn2.WriteMessage, websocket.TextMessage, []byte(`{"action":"healthz"}`))
+	var limited2 transportcontracts.WebSocketResponse
+	if err := conn2.ReadJSON(&limited2); err != nil {
+		t.Fatalf("bearer rate-limited frame read response: %v", err)
+	}
+	if limited2.Type != "error" || limited2.Error != "rate limit exceeded" {
+		t.Fatalf("bearer rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited2)
 	}
 }

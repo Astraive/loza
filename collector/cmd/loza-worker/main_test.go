@@ -553,10 +553,12 @@ func TestLoadWorkerConfigFromArgsQueueOverrides(t *testing.T) {
 }
 
 type batchTestSink struct {
-	mu         sync.Mutex
-	batchCalls int
-	batchSizes []int
-	eventCalls int
+	mu           sync.Mutex
+	batchCalls   int
+	batchSizes   []int
+	totalEvents  int
+	eventCalls   int
+	onWriteBatch func()
 }
 
 func (s *batchTestSink) Name() string { return "batch-test" }
@@ -570,9 +572,14 @@ func (s *batchTestSink) WriteEvent(context.Context, []byte, *collectorevent.Even
 
 func (s *batchTestSink) WriteBatch(_ context.Context, events [][]byte) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.batchCalls++
 	s.batchSizes = append(s.batchSizes, len(events))
+	s.totalEvents += len(events)
+	fn := s.onWriteBatch
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 	return nil
 }
 
@@ -836,5 +843,66 @@ func TestKafkaQueueReaderAbortsBatchRewindsOffsetsAndBacksOffOnFailure(t *testin
 		if got.Partition != want.partition || got.Offset != want.offset {
 			t.Fatalf("committed[%d] = p%d@%d, want p%d@%d", i, got.Partition, got.Offset, want.partition, want.offset)
 		}
+	}
+}
+
+func TestRunDeliversPolledBatchViaWriteBatchBeforeCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var committedBeforeBatch bool
+	var commits int
+	sink := &batchTestSink{
+		onWriteBatch: func() {
+			if commits > 0 {
+				committedBeforeBatch = true
+			}
+		},
+	}
+
+	processor, err := processing.New(processing.Config{
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	batch := make([]queueRecord, 5)
+	for i := range batch {
+		batch[i] = queueRecord{
+			value: []byte(`{"event":"batch-item"}`),
+			commit: func(context.Context) error {
+				commits++
+				return nil
+			},
+		}
+	}
+
+	reader := &stubQueueReader{
+		poll: func(call int) ([]queueRecord, error) {
+			if call == 1 {
+				return batch, nil
+			}
+			cancel()
+			return nil, context.Canceled
+		},
+	}
+
+	state := &workerState{processor: processor}
+	if err := state.run(ctx, reader); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run error = %v, want context.Canceled", err)
+	}
+	if committedBeforeBatch {
+		t.Fatal("offsets were committed before WriteBatch completed")
+	}
+	if sink.eventCalls != 0 {
+		t.Fatalf("expected 0 WriteEvent calls on BatchSink, got %d", sink.eventCalls)
+	}
+	if sink.batchCalls != 1 || sink.totalEvents != 5 {
+		t.Fatalf("expected 1 WriteBatch call with 5 events, got calls=%d events=%d", sink.batchCalls, sink.totalEvents)
+	}
+	if commits != 5 {
+		t.Fatalf("commits = %d, want 5", commits)
 	}
 }

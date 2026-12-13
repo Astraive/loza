@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/ingest"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverruntime "github.com/astraive/loza/collector/internal/server"
@@ -178,212 +179,307 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		defer release()
 	}
 
-	resp := ingest.Response{RequestID: requestID}
-	acceptedForCortex := make([][]byte, 0, len(rawEvents))
-	isSpoolOrHybrid := s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid"
+	type ingestOutcomeKind uint8
+	const (
+		outcomeAccepted ingestOutcomeKind = iota + 1
+		outcomeDuplicate
+		outcomeInvalid
+		outcomeQuarantined
+		outcomeRejected
+	)
+	type ingestEventOutcome struct {
+		kind      ingestOutcomeKind
+		eventID   string
+		code      string
+		message   string
+		retryable bool
+		raw       []byte
+	}
+	type preparedIngestEvent struct {
+		index   int
+		eventID string
+		raw     []byte
+	}
 
-	if isSpoolOrHybrid {
-		for i, raw := range rawEvents {
-			if !validation.IsJSONObject(raw) {
-				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, "", "expected_json_object", "event payload must be a JSON object")
-				continue
-			}
+	cfg := s.config()
+	outcomes := make([]ingestEventOutcome, len(rawEvents))
+	prepared := make([]preparedIngestEvent, 0, len(rawEvents))
 
-			eventID, _ := validation.ExtractStringPath(raw, "event_id")
-			if reason, ok := s.validateEventContract(raw, s.config().schemaSchemaVersion, s.config().schemaEventVersion); ok {
-				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, eventID, reason, reason)
-				continue
+	for i, raw := range rawEvents {
+		if !validation.IsJSONObject(raw) {
+			s.metrics.eventsInvalid.Add(1)
+			outcomes[i] = ingestEventOutcome{
+				kind:    outcomeInvalid,
+				code:    "expected_json_object",
+				message: "event payload must be a JSON object",
 			}
-			if prepared, gerr := s.prepareEvent(raw); gerr != nil {
-				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-				continue
-			} else {
-				raw = prepared
-			}
+			continue
+		}
 
-			if scoped {
-				stamped, gerr := stampAuthorizedOwnership(raw, scope)
-				if gerr != nil {
-					s.metrics.eventsInvalid.Add(1)
-					resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-					continue
+		eventID, _ := validation.ExtractStringPath(raw, "event_id")
+		if reason, ok := s.validateEventContract(raw, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
+			s.metrics.eventsInvalid.Add(1)
+			outcomes[i] = ingestEventOutcome{
+				kind:    outcomeInvalid,
+				eventID: eventID,
+				code:    reason,
+				message: reason,
+			}
+			continue
+		}
+		if prep, gerr := s.prepareEvent(raw); gerr != nil {
+			s.metrics.eventsInvalid.Add(1)
+			outcomes[i] = ingestEventOutcome{
+				kind:    outcomeInvalid,
+				eventID: eventID,
+				code:    gerr.Code,
+				message: gerr.Message,
+			}
+			continue
+		} else {
+			raw = prep
+		}
+
+		if scoped {
+			stamped, gerr := stampAuthorizedOwnership(raw, scope)
+			if gerr != nil {
+				s.metrics.eventsInvalid.Add(1)
+				outcomes[i] = ingestEventOutcome{
+					kind:    outcomeInvalid,
+					eventID: eventID,
+					code:    gerr.Code,
+					message: gerr.Message,
 				}
-				raw = stamped
+				continue
 			}
+			raw = stamped
+		}
 
+		prepared = append(prepared, preparedIngestEvent{
+			index:   i,
+			eventID: eventID,
+			raw:     raw,
+		})
+	}
+
+	if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
+		spooled := make([]preparedIngestEvent, 0, len(prepared))
+		for _, ev := range prepared {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
 			if s.dedupeEnabled() {
-				dedupeValue, ok := validation.ExtractStringPath(raw, s.config().dedupeKey)
+				dedupeValue, ok := validation.ExtractStringPath(ev.raw, cfg.dedupeKey)
 				if ok {
 					duplicate, err := s.isDuplicate(dedupeValue)
 					if err != nil {
 						s.metrics.eventsRejected.Add(1)
-						resp.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
+						outcomes[ev.index] = ingestEventOutcome{
+							kind:      outcomeRejected,
+							eventID:   ev.eventID,
+							code:      "dedupe_unavailable",
+							message:   err.Error(),
+							retryable: true,
+						}
 						logJSON("error", "collector_dedupe_failed", map[string]any{"error": err.Error()})
 						continue
 					}
 					if duplicate {
 						s.metrics.eventsDeduped.Add(1)
 						s.metrics.eventsAccepted.Add(1)
-						resp.AddDuplicate(i, eventID)
+						outcomes[ev.index] = ingestEventOutcome{
+							kind:    outcomeDuplicate,
+							eventID: ev.eventID,
+						}
 						continue
 					}
 				}
 			}
 
-			if err := s.appendAndEnqueueSpool(r.Context(), raw); err != nil {
+			if err := s.appendAndEnqueueSpool(r.Context(), ev.raw); err != nil {
 				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
+				outcomes[ev.index] = ingestEventOutcome{
+					kind:      outcomeRejected,
+					eventID:   ev.eventID,
+					code:      "spool_write_failed",
+					message:   err.Error(),
+					retryable: true,
+				}
 				if isDiskFullErr(err) {
 					s.diskHealthy.Store(false)
 				}
 				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
 				continue
 			}
-			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
-				if err := s.hybridQueueSink.WriteEvent(r.Context(), raw, nil); err != nil {
-					s.metrics.eventsRejected.Add(1)
-					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
-					continue
-				}
-			}
-			resp.AddAccepted(i, eventID)
-			s.metrics.eventsAccepted.Add(1)
-			s.broadcastTail(raw)
-			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
-		}
-	} else {
-		// Direct / queue mode: validate each event, batch-deliver surviving events
-		// via Processor.ProcessBatch, and emit response acks in original index order.
-		type preparedEntry struct {
-			eventID    string
-			raw        []byte
-			invalid    bool
-			errCode    string
-			errMessage string
-			batchPos   int
-		}
-		entries := make([]preparedEntry, len(rawEvents))
-		batch := make([][]byte, 0, len(rawEvents))
-
-		for i, raw := range rawEvents {
-			entries[i].batchPos = -1
-			if !validation.IsJSONObject(raw) {
-				entries[i].invalid = true
-				entries[i].errCode = "expected_json_object"
-				entries[i].errMessage = "event payload must be a JSON object"
-				continue
-			}
-
-			eventID, _ := validation.ExtractStringPath(raw, "event_id")
-			entries[i].eventID = eventID
-			if reason, ok := s.validateEventContract(raw, s.config().schemaSchemaVersion, s.config().schemaEventVersion); ok {
-				entries[i].invalid = true
-				entries[i].errCode = reason
-				entries[i].errMessage = reason
-				continue
-			}
-			if prepared, gerr := s.prepareEvent(raw); gerr != nil {
-				entries[i].invalid = true
-				entries[i].errCode = gerr.Code
-				entries[i].errMessage = gerr.Message
-				continue
-			} else {
-				raw = prepared
-			}
-
-			if scoped {
-				stamped, gerr := stampAuthorizedOwnership(raw, scope)
-				if gerr != nil {
-					entries[i].invalid = true
-					entries[i].errCode = gerr.Code
-					entries[i].errMessage = gerr.Message
-					continue
-				}
-				raw = stamped
-			}
-
-			entries[i].raw = raw
-			entries[i].batchPos = len(batch)
-			batch = append(batch, raw)
+			spooled = append(spooled, ev)
 		}
 
-		var initErr error
-		var results []processing.Result
-		if len(batch) > 0 {
-			var err error
-			results, err = s.processBatchWithProcessor(r.Context(), batch)
-			if err != nil {
-				initErr = err
-				s.sinkHealthy.Store(false)
-				logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
-			}
-		}
-
-		for i, entry := range entries {
-			if entry.invalid {
-				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, entry.eventID, entry.errCode, entry.errMessage)
-				continue
-			}
-			if initErr != nil {
-				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(i, entry.eventID, "pipeline_not_initialized", initErr.Error(), true)
-				continue
-			}
-			result := results[entry.batchPos]
-			if failures := result.Outcome.FailureCount(); failures > 0 {
-				s.metrics.sinkWriteErrors.Add(int64(failures))
-			}
-			if result.Deduped {
-				s.metrics.eventsDeduped.Add(1)
-				s.metrics.eventsAccepted.Add(1)
-				resp.AddDuplicate(i, entry.eventID)
-				continue
-			}
-			if result.Quarantined {
-				s.metrics.eventsInvalid.Add(1)
-				message := "schema validation failed"
-				if result.Err != nil {
-					message = result.Err.Error()
+		if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil && len(spooled) > 0 {
+			if bs, ok := s.hybridQueueSink.(collectorevent.BatchSink); ok {
+				batchRaws := make([][]byte, len(spooled))
+				for j, ev := range spooled {
+					batchRaws[j] = ev.raw
 				}
-				resp.AddQuarantined(i, entry.eventID, "schema_quarantined", message)
-				continue
-			}
-			if result.Invalid {
-				s.metrics.eventsInvalid.Add(1)
-				message := "schema validation failed"
-				if result.Err != nil {
-					message = result.Err.Error()
-				}
-				resp.AddInvalid(i, entry.eventID, "schema_invalid", message)
-				continue
-			}
-			if result.Err != nil {
-				s.metrics.eventsRejected.Add(1)
-				code := "delivery_failed"
-				if errors.Is(result.Err, processing.ErrDedupeUnavailable) {
-					code = "dedupe_unavailable"
-				}
-				resp.AddRejected(i, entry.eventID, code, result.Err.Error(), true)
-				s.sinkHealthy.Store(false)
-				if code == "dedupe_unavailable" {
-					logJSON("error", "collector_dedupe_failed", map[string]any{"error": result.Err.Error()})
-				} else if s.config().reliabilityMode == "queue" {
-					logJSON("error", "collector_kafka_enqueue_failed", map[string]any{"error": result.Err.Error()})
+				if err := bs.WriteBatch(r.Context(), batchRaws); err != nil {
+					for _, ev := range spooled {
+						s.metrics.eventsRejected.Add(1)
+						outcomes[ev.index] = ingestEventOutcome{
+							kind:      outcomeRejected,
+							eventID:   ev.eventID,
+							code:      "hybrid_queue_failed",
+							message:   err.Error(),
+							retryable: true,
+						}
+					}
 				} else {
-					logJSON("error", "collector_sink_write_failed", map[string]any{"error": result.Err.Error()})
+					for _, ev := range spooled {
+						outcomes[ev.index] = ingestEventOutcome{
+							kind:    outcomeAccepted,
+							eventID: ev.eventID,
+							raw:     ev.raw,
+						}
+					}
 				}
-				continue
+			} else {
+				for _, ev := range spooled {
+					if err := s.hybridQueueSink.WriteEvent(r.Context(), ev.raw, nil); err != nil {
+						s.metrics.eventsRejected.Add(1)
+						outcomes[ev.index] = ingestEventOutcome{
+							kind:      outcomeRejected,
+							eventID:   ev.eventID,
+							code:      "hybrid_queue_failed",
+							message:   err.Error(),
+							retryable: true,
+						}
+						continue
+					}
+					outcomes[ev.index] = ingestEventOutcome{
+						kind:    outcomeAccepted,
+						eventID: ev.eventID,
+						raw:     ev.raw,
+					}
+				}
 			}
-			s.sinkHealthy.Store(true)
-			resp.AddAccepted(i, entry.eventID)
+		} else {
+			for _, ev := range spooled {
+				outcomes[ev.index] = ingestEventOutcome{
+					kind:    outcomeAccepted,
+					eventID: ev.eventID,
+					raw:     ev.raw,
+				}
+			}
+		}
+	} else if len(prepared) > 0 {
+		// Direct or queue mode - processor handles batched parallel delivery with deduplication
+		batchRaws := make([][]byte, len(prepared))
+		for j, ev := range prepared {
+			batchRaws[j] = ev.raw
+		}
+		results, err := s.processBatchWithProcessor(r.Context(), batchRaws)
+		if err != nil {
+			s.sinkHealthy.Store(false)
+			logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})
+			for _, ev := range prepared {
+				s.metrics.eventsRejected.Add(1)
+				outcomes[ev.index] = ingestEventOutcome{
+					kind:      outcomeRejected,
+					eventID:   ev.eventID,
+					code:      "pipeline_not_initialized",
+					message:   err.Error(),
+					retryable: true,
+				}
+			}
+		} else {
+			for j, ev := range prepared {
+				result := results[j]
+				if failures := result.Outcome.FailureCount(); failures > 0 {
+					s.metrics.sinkWriteErrors.Add(int64(failures))
+				}
+				if result.Deduped {
+					s.metrics.eventsDeduped.Add(1)
+					s.metrics.eventsAccepted.Add(1)
+					outcomes[ev.index] = ingestEventOutcome{
+						kind:    outcomeDuplicate,
+						eventID: ev.eventID,
+					}
+					continue
+				}
+				if result.Quarantined {
+					s.metrics.eventsInvalid.Add(1)
+					message := "schema validation failed"
+					if result.Err != nil {
+						message = result.Err.Error()
+					}
+					outcomes[ev.index] = ingestEventOutcome{
+						kind:    outcomeQuarantined,
+						eventID: ev.eventID,
+						code:    "schema_quarantined",
+						message: message,
+					}
+					continue
+				}
+				if result.Invalid {
+					s.metrics.eventsInvalid.Add(1)
+					message := "schema validation failed"
+					if result.Err != nil {
+						message = result.Err.Error()
+					}
+					outcomes[ev.index] = ingestEventOutcome{
+						kind:    outcomeInvalid,
+						eventID: ev.eventID,
+						code:    "schema_invalid",
+						message: message,
+					}
+					continue
+				}
+				if result.Err != nil {
+					s.metrics.eventsRejected.Add(1)
+					code := "delivery_failed"
+					if errors.Is(result.Err, processing.ErrDedupeUnavailable) {
+						code = "dedupe_unavailable"
+					}
+					outcomes[ev.index] = ingestEventOutcome{
+						kind:      outcomeRejected,
+						eventID:   ev.eventID,
+						code:      code,
+						message:   result.Err.Error(),
+						retryable: true,
+					}
+					s.sinkHealthy.Store(false)
+					if code == "dedupe_unavailable" {
+						logJSON("error", "collector_dedupe_failed", map[string]any{"error": result.Err.Error()})
+					} else if cfg.reliabilityMode == "queue" {
+						logJSON("error", "collector_kafka_enqueue_failed", map[string]any{"error": result.Err.Error()})
+					} else {
+						logJSON("error", "collector_sink_write_failed", map[string]any{"error": result.Err.Error()})
+					}
+					continue
+				}
+				s.sinkHealthy.Store(true)
+				outcomes[ev.index] = ingestEventOutcome{
+					kind:    outcomeAccepted,
+					eventID: ev.eventID,
+					raw:     ev.raw,
+				}
+			}
+		}
+	}
+
+	resp := ingest.Response{RequestID: requestID}
+	acceptedForCortex := make([][]byte, 0, len(rawEvents))
+	for i, out := range outcomes {
+		switch out.kind {
+		case outcomeInvalid:
+			resp.AddInvalid(i, out.eventID, out.code, out.message)
+		case outcomeQuarantined:
+			resp.AddQuarantined(i, out.eventID, out.code, out.message)
+		case outcomeRejected:
+			resp.AddRejected(i, out.eventID, out.code, out.message, out.retryable)
+		case outcomeDuplicate:
+			resp.AddDuplicate(i, out.eventID)
+		case outcomeAccepted:
+			resp.AddAccepted(i, out.eventID)
 			s.metrics.eventsAccepted.Add(1)
-			s.broadcastTail(entry.raw)
-			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), entry.raw...))
+			s.broadcastTail(out.raw)
+			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), out.raw...))
 		}
 	}
 	s.forwardAcceptedToCortex(r.Context(), acceptedForCortex)

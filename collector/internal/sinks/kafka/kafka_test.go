@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -114,63 +115,85 @@ func TestRetryBackoffFnJittersAndGrows(t *testing.T) {
 	}
 }
 
-type fakeKafkaClient struct {
+type fakeKafkaProducer struct {
 	calls   int
 	records []*kgo.Record
 	err     error
 }
 
-func (c *fakeKafkaClient) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
-	c.calls++
-	c.records = append([]*kgo.Record(nil), rs...)
+func (f *fakeKafkaProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	f.calls++
+	f.records = append(f.records[:0], rs...)
 	results := make(kgo.ProduceResults, len(rs))
 	for i, r := range rs {
-		results[i] = kgo.ProduceResult{Record: r, Err: c.err}
+		results[i] = kgo.ProduceResult{Record: r, Err: f.err}
 	}
 	return results
 }
 
-func (c *fakeKafkaClient) Flush(context.Context) error { return nil }
-func (c *fakeKafkaClient) Close()                      {}
+func (f *fakeKafkaProducer) Flush(context.Context) error { return nil }
+func (f *fakeKafkaProducer) Close()                      {}
 
-func TestWriteBatchSendsSingleProduceSyncAndPropagatesErrors(t *testing.T) {
-	t.Run("success", func(t *testing.T) {
-		client := &fakeKafkaClient{}
-		s := &sink{client: client, topic: "events"}
-		events := [][]byte{
-			[]byte(`{"event_id":"e1"}`),
-			[]byte(`{"event_id":"e2"}`),
-			[]byte(`{"event_id":"e3"}`),
-		}
-		if err := s.WriteBatch(context.Background(), events); err != nil {
-			t.Fatalf("WriteBatch failed: %v", err)
-		}
-		if client.calls != 1 {
-			t.Fatalf("ProduceSync calls = %d, want 1", client.calls)
-		}
-		if len(client.records) != 3 {
-			t.Fatalf("ProduceSync record count = %d, want 3", len(client.records))
-		}
-		for i, rec := range client.records {
-			if rec.Topic != "events" {
-				t.Fatalf("record %d topic = %q, want %q", i, rec.Topic, "events")
-			}
-			if string(rec.Value) != string(events[i]) {
-				t.Fatalf("record %d value = %q, want %q", i, string(rec.Value), string(events[i]))
-			}
-		}
+func TestNewSatisfiesBatchSink(t *testing.T) {
+	got, err := New(Config{
+		Brokers:           []string{"127.0.0.1:9092"},
+		Topic:             "events",
+		Acks:              "all",
+		EnableIdempotence: true,
 	})
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	t.Cleanup(func() { _ = got.Close(context.Background()) })
+	if _, ok := got.(collectorevent.BatchSink); !ok {
+		t.Fatalf("expected Kafka sink to satisfy collectorevent.BatchSink")
+	}
+}
 
-	t.Run("error propagation", func(t *testing.T) {
-		wantErr := errors.New("broker down")
-		client := &fakeKafkaClient{err: wantErr}
-		s := &sink{client: client, topic: "events"}
-		err := s.WriteBatch(context.Background(), [][]byte{[]byte(`{"a":1}`), []byte(`{"a":2}`)})
-		if !errors.Is(err, wantErr) {
-			t.Fatalf("WriteBatch err = %v, want %v", err, wantErr)
+func TestWriteBatchProducesSingleSyncBatch(t *testing.T) {
+	prod := &fakeKafkaProducer{}
+	s := &sink{client: prod, topic: "loza.events"}
+	events := [][]byte{
+		[]byte(`{"event_id":"evt-1"}`),
+		[]byte(`{"event_id":"evt-2"}`),
+		[]byte(`{"event_id":"evt-3"}`),
+	}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch failed: %v", err)
+	}
+	if prod.calls != 1 {
+		t.Fatalf("expected 1 ProduceSync call, got %d", prod.calls)
+	}
+	if len(prod.records) != len(events) {
+		t.Fatalf("expected %d records, got %d", len(events), len(prod.records))
+	}
+	for i, rec := range prod.records {
+		if rec.Topic != "loza.events" {
+			t.Fatalf("record[%d] topic = %q, want loza.events", i, rec.Topic)
 		}
-		if client.calls != 1 {
-			t.Fatalf("ProduceSync calls = %d, want 1", client.calls)
+		if string(rec.Value) != string(events[i]) {
+			t.Fatalf("record[%d] value = %q, want %q", i, string(rec.Value), string(events[i]))
 		}
-	})
+	}
+}
+
+func TestWriteBatchEmptyIsNoop(t *testing.T) {
+	prod := &fakeKafkaProducer{}
+	s := &sink{client: prod, topic: "loza.events"}
+	if err := s.WriteBatch(context.Background(), nil); err != nil {
+		t.Fatalf("WriteBatch(nil) failed: %v", err)
+	}
+	if prod.calls != 0 {
+		t.Fatalf("expected 0 ProduceSync calls for empty batch, got %d", prod.calls)
+	}
+}
+
+func TestWriteBatchReturnsProduceSyncError(t *testing.T) {
+	wantErr := errors.New("broker unavailable")
+	prod := &fakeKafkaProducer{err: wantErr}
+	s := &sink{client: prod, topic: "loza.events"}
+	err := s.WriteBatch(context.Background(), [][]byte{[]byte(`{"event_id":"evt-1"}`)})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("WriteBatch error = %v, want %v", err, wantErr)
+	}
 }

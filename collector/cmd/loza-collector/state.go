@@ -162,13 +162,14 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 }
 
 // processBatchWithProcessor processes a batch of events under a shared
-// processorMu read lock on the steady-state path. If the processor has not yet
-// been initialized (or was cleared by a concurrent reload or schema publish),
-// it initializes the processor and retries until either processing runs or
-// teardown marks the processor closed.
-func (s *collectorState) processBatchWithProcessor(ctx context.Context, rawEvents [][]byte) ([]processing.Result, error) {
+// processorMu read lock on the steady-state path, initializing the processor if
+// needed and stopping cleanly if teardown has closed it.
+func (s *collectorState) processBatchWithProcessor(ctx context.Context, raws [][]byte) ([]processing.Result, error) {
+	if len(raws) == 0 {
+		return nil, nil
+	}
 	for {
-		results, ok, err := s.tryProcessBatchWithProcessor(ctx, rawEvents)
+		results, ok, err := s.tryProcessBatchWithProcessor(ctx, raws)
 		if err != nil {
 			return nil, err
 		}
@@ -181,7 +182,7 @@ func (s *collectorState) processBatchWithProcessor(ctx context.Context, rawEvent
 	}
 }
 
-func (s *collectorState) tryProcessBatchWithProcessor(ctx context.Context, rawEvents [][]byte) ([]processing.Result, bool, error) {
+func (s *collectorState) tryProcessBatchWithProcessor(ctx context.Context, raws [][]byte) ([]processing.Result, bool, error) {
 	s.processorMu.RLock()
 	defer s.processorMu.RUnlock()
 	if s.processorClosed {
@@ -190,14 +191,7 @@ func (s *collectorState) tryProcessBatchWithProcessor(ctx context.Context, rawEv
 	if s.processor == nil {
 		return nil, false, nil
 	}
-	if !s.processor.SupportsBatch() {
-		results := make([]processing.Result, len(rawEvents))
-		for i, raw := range rawEvents {
-			results[i] = s.processor.Process(ctx, raw)
-		}
-		return results, true, nil
-	}
-	return s.processor.ProcessBatch(ctx, rawEvents), true, nil
+	return s.processor.ProcessBatch(ctx, raws), true, nil
 }
 
 func schemaModeForProcessor(s *collectorState) string {

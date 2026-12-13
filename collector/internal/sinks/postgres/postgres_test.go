@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -113,18 +115,18 @@ func TestNewBuildsRawQueryFromQuotedTable(t *testing.T) {
 
 type fakeBatchResults struct {
 	execCalls int
-	execErrs  []error
-	closed    bool
+	execErrAt int
+	execErr   error
 	closeErr  error
+	closed    bool
 }
 
 func (f *fakeBatchResults) Exec() (pgconn.CommandTag, error) {
-	idx := f.execCalls
 	f.execCalls++
-	if idx < len(f.execErrs) && f.execErrs[idx] != nil {
-		return pgconn.CommandTag{}, f.execErrs[idx]
+	if f.execErr != nil && f.execCalls == f.execErrAt {
+		return pgconn.CommandTag{}, f.execErr
 	}
-	return pgconn.NewCommandTag("INSERT 0 1"), nil
+	return pgconn.CommandTag{}, nil
 }
 
 func (f *fakeBatchResults) Query() (pgx.Rows, error) { return nil, nil }
@@ -140,81 +142,199 @@ type fakePgxPool struct {
 	results        *fakeBatchResults
 }
 
-func (p *fakePgxPool) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+func (p *fakePgxPool) Exec(_ context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
 	return pgconn.CommandTag{}, nil
 }
 
 func (p *fakePgxPool) SendBatch(_ context.Context, b *pgx.Batch) pgx.BatchResults {
 	p.sendBatchCalls++
 	p.lastBatch = b
+	if p.results == nil {
+		p.results = &fakeBatchResults{}
+	}
 	return p.results
 }
 
 func (p *fakePgxPool) Close() {}
 
-func TestWriteBatchSendsSingleSendBatchAndPropagatesErrors(t *testing.T) {
-	t.Run("raw mode", func(t *testing.T) {
-		br := &fakeBatchResults{}
-		pool := &fakePgxPool{results: br}
-		s := &sink{
-			pool:     pool,
-			rawQuery: `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
-		}
-		events := [][]byte{
-			[]byte(`{"event_id":"e1"}`),
-			[]byte(`{"event_id":"e2"}`),
-			[]byte(`{"event_id":"e3"}`),
-		}
-		if err := s.WriteBatch(context.Background(), events); err != nil {
-			t.Fatalf("WriteBatch failed: %v", err)
-		}
-		if pool.sendBatchCalls != 1 {
-			t.Fatalf("SendBatch calls = %d, want 1", pool.sendBatchCalls)
-		}
-		if pool.lastBatch.Len() != 3 {
-			t.Fatalf("batch len = %d, want 3", pool.lastBatch.Len())
-		}
-		if br.execCalls != 3 || !br.closed {
-			t.Fatalf("expected 3 Exec calls and Close, got execCalls=%d closed=%t", br.execCalls, br.closed)
-		}
+func TestNewSatisfiesBatchSink(t *testing.T) {
+	got, err := New(context.Background(), Config{
+		DSN: "postgres://user:pass@localhost:5432/test?sslmode=disable",
 	})
+	if err != nil {
+		t.Fatalf("New() error: %v", err)
+	}
+	t.Cleanup(func() { _ = got.Close(context.Background()) })
+	if _, ok := got.(collectorevent.BatchSink); !ok {
+		t.Fatalf("expected Postgres sink to satisfy collectorevent.BatchSink")
+	}
+}
 
-	t.Run("schema mode with storeRaw", func(t *testing.T) {
-		br := &fakeBatchResults{}
-		pool := &fakePgxPool{results: br}
+func TestWriteBatchEmptyIsNoop(t *testing.T) {
+	pool := &fakePgxPool{}
+	s := &sink{
+		pool:     pool,
+		rawQuery: `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
+	}
+	if err := s.WriteBatch(context.Background(), nil); err != nil {
+		t.Fatalf("WriteBatch(nil) error: %v", err)
+	}
+	if pool.sendBatchCalls != 0 {
+		t.Fatalf("expected 0 SendBatch calls for empty batch, got %d", pool.sendBatchCalls)
+	}
+}
+
+func TestWriteBatchRawMode(t *testing.T) {
+	pool := &fakePgxPool{}
+	s := &sink{
+		pool:     pool,
+		rawQuery: `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
+	}
+	events := [][]byte{
+		[]byte(`{"event_id":"evt-1"}`),
+		[]byte(`{"event_id":"evt-2"}`),
+	}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch failed: %v", err)
+	}
+	if pool.sendBatchCalls != 1 {
+		t.Fatalf("expected 1 SendBatch round-trip, got %d", pool.sendBatchCalls)
+	}
+	if pool.lastBatch.Len() != 2 {
+		t.Fatalf("expected 2 queued statements, got %d", pool.lastBatch.Len())
+	}
+	if pool.results.execCalls != 2 || !pool.results.closed {
+		t.Fatalf("expected 2 Exec calls and Close(), got execCalls=%d closed=%v", pool.results.execCalls, pool.results.closed)
+	}
+	for i, qq := range pool.lastBatch.QueuedQueries {
+		if qq.SQL != s.rawQuery {
+			t.Fatalf("query[%d] SQL = %q, want %q", i, qq.SQL, s.rawQuery)
+		}
+		wantArgs := []any{string(events[i])}
+		if !reflect.DeepEqual(qq.Arguments, wantArgs) {
+			t.Fatalf("query[%d] args = %#v, want %#v", i, qq.Arguments, wantArgs)
+		}
+	}
+}
+
+func TestWriteBatchEncryptedRawMode(t *testing.T) {
+	pool := &fakePgxPool{}
+	s := &sink{
+		pool:       pool,
+		rawQuery:   `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
+		encryptRaw: true,
+		encryptKey: "test-storage-encryption-key",
+	}
+	events := [][]byte{
+		[]byte(`{"event_id":"evt-enc-1"}`),
+		[]byte(`{"event_id":"evt-enc-2"}`),
+	}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch encrypted failed: %v", err)
+	}
+	if pool.sendBatchCalls != 1 || pool.lastBatch.Len() != 2 {
+		t.Fatalf("expected 1 SendBatch with 2 rows, got calls=%d len=%d", pool.sendBatchCalls, pool.lastBatch.Len())
+	}
+	for i, qq := range pool.lastBatch.QueuedQueries {
+		if len(qq.Arguments) != 1 {
+			t.Fatalf("query[%d] unexpected arg count: %#v", i, qq.Arguments)
+		}
+		val, ok := qq.Arguments[0].(string)
+		if !ok || !strings.HasPrefix(val, "enc:") {
+			t.Fatalf("query[%d] expected encrypted payload, got %#v", i, qq.Arguments[0])
+		}
+	}
+}
+
+func TestWriteBatchSchemaMode(t *testing.T) {
+	schema := map[string]string{
+		"status_code": "http.status",
+		"event_id":    "event_id",
+	}
+	proj, err := projection.NewProjector(schema)
+	if err != nil {
+		t.Fatalf("NewProjector: %v", err)
+	}
+	cols := proj.Columns()
+	rawEvents := [][]byte{
+		[]byte(`{"event_id":"evt-1","http":{"status":"200"}}`),
+		[]byte(`{"event_id":"evt-2","http":{"status":"404"}}`),
+	}
+
+	t.Run("without storeRaw", func(t *testing.T) {
+		pool := &fakePgxPool{}
+		query := buildSchemaInsertQuery(`"loza_events"`, cols, false, `"raw"`)
 		s := &sink{
 			pool:        pool,
-			schema:      map[string]string{"event_id": "event_id"},
-			columns:     []string{"event_id"},
-			schemaQuery: `INSERT INTO "loza_events" ("event_id", "raw") VALUES ($1, $2)`,
-			storeRaw:    true,
+			schema:      schema,
+			columns:     cols,
+			projector:   proj,
+			schemaQuery: query,
+			storeRaw:    false,
 		}
-		events := [][]byte{
-			[]byte(`{"event_id":"e1"}`),
-			[]byte(`{"event_id":"e2"}`),
+		if err := s.WriteBatch(context.Background(), rawEvents); err != nil {
+			t.Fatalf("WriteBatch failed: %v", err)
 		}
-		if err := s.WriteBatch(context.Background(), events); err != nil {
-			t.Fatalf("WriteBatch schema mode failed: %v", err)
+		if pool.sendBatchCalls != 1 || pool.lastBatch.Len() != 2 {
+			t.Fatalf("expected 1 SendBatch with 2 rows, got calls=%d len=%d", pool.sendBatchCalls, pool.lastBatch.Len())
 		}
-		if pool.sendBatchCalls != 1 || pool.lastBatch.Len() != 2 || !br.closed {
-			t.Fatalf("unexpected batch stats: calls=%d len=%d closed=%t", pool.sendBatchCalls, pool.lastBatch.Len(), br.closed)
+		wantArgs := [][]any{{"evt-1", "200"}, {"evt-2", "404"}}
+		for i, qq := range pool.lastBatch.QueuedQueries {
+			if qq.SQL != query {
+				t.Fatalf("query[%d] SQL = %q, want %q", i, qq.SQL, query)
+			}
+			if !reflect.DeepEqual(qq.Arguments, wantArgs[i]) {
+				t.Fatalf("query[%d] args = %#v, want %#v", i, qq.Arguments, wantArgs[i])
+			}
 		}
 	})
 
-	t.Run("propagates exec error", func(t *testing.T) {
-		wantErr := errors.New("pg insert failed")
-		br := &fakeBatchResults{execErrs: []error{nil, wantErr}}
-		pool := &fakePgxPool{results: br}
+	t.Run("with storeRaw", func(t *testing.T) {
+		pool := &fakePgxPool{}
+		query := buildSchemaInsertQuery(`"loza_events"`, cols, true, `"raw"`)
 		s := &sink{
-			pool:     pool,
-			rawQuery: `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
+			pool:        pool,
+			schema:      schema,
+			columns:     cols,
+			projector:   proj,
+			schemaQuery: query,
+			storeRaw:    true,
 		}
-		err := s.WriteBatch(context.Background(), [][]byte{[]byte(`{"a":1}`), []byte(`{"a":2}`)})
-		if !errors.Is(err, wantErr) {
-			t.Fatalf("WriteBatch err = %v, want %v", err, wantErr)
+		if err := s.WriteBatch(context.Background(), rawEvents); err != nil {
+			t.Fatalf("WriteBatch failed: %v", err)
 		}
-		if !br.closed {
-			t.Fatal("expected BatchResults.Close to be called on error")
+		wantArgs := [][]any{
+			{"evt-1", "200", string(rawEvents[0])},
+			{"evt-2", "404", string(rawEvents[1])},
+		}
+		for i, qq := range pool.lastBatch.QueuedQueries {
+			if !reflect.DeepEqual(qq.Arguments, wantArgs[i]) {
+				t.Fatalf("query[%d] args = %#v, want %#v", i, qq.Arguments, wantArgs[i])
+			}
 		}
 	})
+}
+
+func TestWriteBatchReturnsExecErrorAndClosesBatch(t *testing.T) {
+	wantErr := errors.New("insert failed")
+	pool := &fakePgxPool{
+		results: &fakeBatchResults{
+			execErrAt: 2,
+			execErr:   wantErr,
+		},
+	}
+	s := &sink{
+		pool:     pool,
+		rawQuery: `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
+	}
+	err := s.WriteBatch(context.Background(), [][]byte{
+		[]byte(`{"event_id":"1"}`),
+		[]byte(`{"event_id":"2"}`),
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("WriteBatch error = %v, want %v", err, wantErr)
+	}
+	if !pool.results.closed {
+		t.Fatalf("expected BatchResults.Close() to be called on error")
+	}
 }
