@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -47,7 +46,7 @@ func FetchEventsFromURL(ctx context.Context, rawURL string) ([]map[string]any, e
 
 // RunCortexCommand executes the local cortex binary from the cortex repo.
 func RunCortexCommand(ctx context.Context, cortexRepoPath string, args []string) error {
-	return runGoCommand(ctx, cortexRepoPath, filepath.Join(".", "cmd", "server"), args)
+	return runGoCommand(ctx, cortexRepoPath, "./cmd/server", args)
 }
 
 // CheckCortexHealth checks the cortex health endpoint.

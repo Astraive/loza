@@ -424,6 +424,74 @@ func TestIngestBatchClassifiesValidationFailuresAsClientErrors(t *testing.T) {
 	}
 }
 
+func TestIngestEndpointsAcceptExternalLinksWithRealDuckDB(t *testing.T) {
+	ctx := context.Background()
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatalf("Default: %v", err)
+	}
+	cfg.Storage.DuckDB.Path = filepath.Join(t.TempDir(), "ingest-links.duckdb")
+	stor, err := storage.NewStorage(cfg)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	srv := &Server{
+		processor: processor.NewEventProcessor(stor.Events(), stor.Topology(), stor.Graph()),
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 1. IngestEvent with external link returns 202 Accepted.
+	singleBody, err := json.Marshal(models.Event{
+		ID:         "http-evt-1",
+		Timestamp:  now,
+		Kind:       models.EventKindLog,
+		Service:    "checkout",
+		Provenance: "loza",
+		Links:      []*models.EventLink{{Type: string(models.EdgeTypeDependsOn), Target: "external-target-1"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal single event: %v", err)
+	}
+	rec1 := httptest.NewRecorder()
+	srv.IngestEvent(rec1, httptest.NewRequest(http.MethodPost, "/events", bytes.NewReader(singleBody)))
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("IngestEvent status = %d, want 202: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. IngestBatch with external link returns 202 Accepted.
+	batchBody, err := json.Marshal(map[string]any{
+		"events": []models.Event{{
+			ID:         "http-evt-2",
+			Timestamp:  now.Add(time.Second),
+			Kind:       models.EventKindLog,
+			Service:    "checkout",
+			Provenance: "loza",
+			Links:      []*models.EventLink{{Type: string(models.EdgeTypeDependsOn), Target: "external-target-2"}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal batch: %v", err)
+	}
+	rec2 := httptest.NewRecorder()
+	srv.IngestBatch(rec2, httptest.NewRequest(http.MethodPost, "/events/batch", bytes.NewReader(batchBody)))
+	if rec2.Code != http.StatusAccepted {
+		t.Fatalf("IngestBatch status = %d, want 202: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// 3. IngestJSONL with external link returns 202 Accepted.
+	jsonlBody := `{"id":"http-evt-3","timestamp":"2026-01-01T00:00:02Z","kind":"log","service":"checkout","provenance":"jsonl","links":[{"type":"depends_on","target":"external-target-3"}]}` + "\n"
+	rec3 := httptest.NewRecorder()
+	srv.IngestJSONL(rec3, httptest.NewRequest(http.MethodPost, "/events/jsonl", strings.NewReader(jsonlBody)))
+	if rec3.Code != http.StatusAccepted {
+		t.Fatalf("IngestJSONL status = %d, want 202: %s", rec3.Code, rec3.Body.String())
+	}
+}
+
 type graphQLSignatureStore struct {
 	signatures map[string]*models.IncidentSignature
 	getErr     error
