@@ -6,6 +6,14 @@ from typing import Protocol
 
 
 class Sink(Protocol):
+    """Target interface for emitted events.
+
+    Built-in sinks (``HTTPBatchSink``, ``RotatingFileSink``, ``StdoutSink``,
+    ``MemorySink``) manage their own internal locking. Custom sinks attached to
+    a multi-threaded ``Logger`` must be thread-safe because ``Logger.emit``
+    releases its lifecycle lock before invoking ``write()``.
+    """
+
     def write(self, encoded: str) -> None: ...
     def flush(self) -> None: ...
     def close(self) -> None: ...

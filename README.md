@@ -92,18 +92,19 @@ go get github.com/astraive/loza/sdks/go
 
 ```txt
 .
-├── collector/   # Ingest runtime, query surface, durability layer, and sink fanout
-├── cortex/      # Incident intelligence, graph reconstruction, and analysis
+├── collector/          # Ingest runtime, query surface, durability layer, and sink fanout
+│   └── deploy/         # Collector Docker, Compose, Kubernetes, and Helm deployment assets
+├── cortex/             # Incident intelligence, graph reconstruction, and analysis
 ├── sdks/
-│   ├── go/      # Reference SDK for emitting canonical events
-│   ├── py/      # Lightweight Python SDK using HTTPBatchSink
-│   ├── rs/      # Lightweight Rust SDK using HttpBatch
-│   └── js/      # Lightweight JavaScript/TypeScript SDK using HTTPBatchSink
-├── cli/         # Local operator CLI
-│   └── install/ # CLI-only install scripts
-├── spec/        # Shared wire and schema contract
-├── docs/        # Architecture, configuration, deployment, and security docs
-└── deploy/      # Docker, Kubernetes, and Helm deployment assets
+│   ├── go/             # Reference SDK for emitting canonical events
+│   ├── py/             # Lightweight Python SDK using HTTPBatchSink
+│   ├── rs/             # Lightweight Rust SDK using HttpBatch
+│   └── js/             # Lightweight JavaScript/TypeScript SDK using HTTPBatchSink
+├── cli/                # Local operator CLI
+│   └── install/        # CLI-only install scripts
+├── spec/               # Shared wire and schema contract
+│   └── charts/loza/    # Canonical Helm chart for schema-service and stager
+└── docs/               # Architecture, configuration, deployment, and security docs
 ```
 
 For the current release contract, treat [`spec/docs/MVP_CUT.md`](spec/docs/MVP_CUT.md) plus the package READMEs as authoritative.
@@ -355,7 +356,7 @@ await loza.shutdown();
 
 ```bash
 cd cli
-go run ./cmd/loza query --sql "SELECT * FROM events LIMIT 10"
+go run ./cmd/loza query -q "SELECT * FROM events LIMIT 10" --raw-sql
 ```
 
 ## Docker
@@ -399,18 +400,19 @@ docker run --rm \
 
 ```bash
 cd collector/deploy
-docker compose up -d
+GF_ADMIN_PASSWORD=change-me docker compose up -d
 ```
 
-Typical local services:
+Services started by `collector/deploy/docker-compose.yml`:
 
 | Service    |   Port | Purpose                                    |
 | ---------- | -----: | ------------------------------------------ |
 | Collector  | `9308` | Ingest, query, tail, DLQ, replay, deletion |
-| Cortex     | `9312` | Incident intelligence and graph analysis   |
-| Prometheus | `9090` | Metrics                                    |
+| Prometheus | `9091` | Metrics                                    |
 | Loki       | `3100` | Logs                                       |
 | Grafana    | `3000` | Dashboards                                 |
+
+Cortex (`9312`) is not part of the collector Compose stack; run it separately using the `docker run` command in [Cortex](#cortex) above.
 
 ## Deployment Flow
 
@@ -464,26 +466,34 @@ The following are not guaranteed by the current release contract unless claimed 
 
 Use `loza maturity` to view current command stability levels.
 
-| Command     | Maturity     | Notes                                            |
-| ----------- | ------------ | ------------------------------------------------ |
-| `init`      | stable       | Core initialization working reliably             |
-| `dev`       | stable       | Development server fully tested                  |
-| `config`    | stable       | Configuration management solid                   |
-| `schema`    | stable       | Schema validation complete                       |
-| `collector` | stable       | Collector CLI fully functional                   |
-| `emit`      | stable       | Event emission tested                            |
-| `query`     | stable       | SQL query support production-ready               |
-| `tail`      | stable       | Log tail functionality complete                  |
-| `bench`     | stable       | Load generation validated                        |
-| `worker`    | beta         | Worker mode working, distribution may be refined |
-| `dlq`       | beta         | DLQ replay available, refinements planned        |
-| `replay`    | beta         | DLQ/spool replay working                         |
-| `delete`    | beta         | GDPR deletion available, SLOs TBD                |
-| `audit`     | beta         | Audit/PII discovery available                    |
-| `deploy`    | beta         | Docker/Helm/K8s support, multi-cloud TBD         |
-| `export`    | experimental | Format support may change                        |
-| `doctor`    | experimental | Environment checks in progress                   |
-| `dashboard` | experimental | Web UI under active development                  |
+| Command      | Maturity     | Notes                                            |
+| ------------ | ------------ | ------------------------------------------------ |
+| `init`       | stable       | Core initialization working reliably             |
+| `dev`        | stable       | Development server fully tested                  |
+| `config`     | stable       | Configuration management solid                   |
+| `schema`     | stable       | Schema validation complete                       |
+| `collector`  | stable       | Collector CLI fully functional                   |
+| `emit`       | stable       | Event emission tested                            |
+| `query`      | stable       | LQL and raw SQL query support production-ready   |
+| `tail`       | stable       | Live event tail functionality complete           |
+| `status`     | stable       | Collector status reporting complete              |
+| `bench`      | stable       | Load generation validated                        |
+| `cortex`     | beta         | Cortex operational memory subcommands            |
+| `worker`     | beta         | Worker mode working, distribution may be refined |
+| `sinks`      | beta         | Sink listing, inspection, and test checks        |
+| `dlq`        | beta         | DLQ inspection, deletion, and replay             |
+| `keys`       | beta         | API key creation, revocation, and rotation       |
+| `replay`     | beta         | DLQ/spool replay working                         |
+| `delete`     | beta         | GDPR deletion available, SLOs TBD                |
+| `audit`      | beta         | Audit/PII discovery available                    |
+| `deploy`     | beta         | Docker/Compose/K8s/Helm asset management         |
+| `incident`   | beta         | Cortex incident reconstruction                   |
+| `export`     | experimental | Format support may change                        |
+| `doctor`     | experimental | Environment checks in progress                   |
+| `dashboard`  | experimental | Grafana dashboard asset installation             |
+| `graph`      | experimental | Service and incident dependency graphs           |
+| `signatures` | experimental | Incident signature catalog                       |
+| `debug`      | experimental | Event, pipeline, and Cortex diagnostics          |
 
 ### Stability Definitions
 

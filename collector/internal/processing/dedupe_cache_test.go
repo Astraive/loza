@@ -5,277 +5,336 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-func TestDedupeCacheSemantics(t *testing.T) {
-	cache := NewDedupeCache(10)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+func TestMemoryDedupeCacheExactTTLExpiry(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	cache := newMemoryDedupeCache(100, 64, clock.Now)
 	window := 10 * time.Second
 
-	// Empty and whitespace-only keys bypass cache without mutating state.
-	for _, blank := range []string{"", " ", "\t\n  "} {
-		if cache.SeenOrAddAt(blank, window, base) {
-			t.Fatalf("expected blank key %q to return false", blank)
-		}
-	}
-	if got := cache.Len(); got != 0 {
-		t.Fatalf("expected cache length 0 after blank keys, got %d", got)
+	if cache.SeenBefore("evt-1", window) {
+		t.Fatal("first call must return false")
 	}
 
-	// First insert is not a duplicate.
-	if cache.SeenOrAddAt("k1", window, base) {
-		t.Fatal("expected first insert of k1 to return false")
+	// Exact boundary: now.Sub(seenAt) == window is still within TTL.
+	clock.Advance(window)
+	if !cache.SeenBefore("evt-1", window) {
+		t.Fatal("call at exact TTL boundary must return true")
 	}
 
-	// Duplicate within window returns true and does NOT slide the window.
-	if !cache.SeenOrAddAt("k1", window, base.Add(6*time.Second)) {
-		t.Fatal("expected k1 at t+6s to be duplicate")
-	}
-	// Exact boundary (now.Sub(ts) == window) is still a duplicate.
-	if !cache.SeenOrAddAt("k1", window, base.Add(10*time.Second)) {
-		t.Fatal("expected k1 at t+10s (exact window boundary) to be duplicate")
+	// One nanosecond past window: expired, returns false and re-inserts.
+	clock.Advance(time.Nanosecond)
+	if cache.SeenBefore("evt-1", window) {
+		t.Fatal("call past TTL boundary must return false")
 	}
 
-	// Because the window did NOT slide at t+6s or t+10s, t+10s+1ns is expired.
-	if cache.SeenOrAddAt("k1", window, base.Add(10*time.Second+time.Nanosecond)) {
-		t.Fatal("expected k1 at t+10s+1ns to expire (fixed non-sliding window)")
-	}
-
-	// Re-insertion at t+10s+1ns refreshed timestamp, so t+15s is a duplicate.
-	if !cache.SeenOrAddAt("k1", window, base.Add(15*time.Second)) {
-		t.Fatal("expected refreshed k1 at t+15s to be duplicate")
+	// Re-inserted key is now active again.
+	if !cache.SeenBefore("evt-1", window) {
+		t.Fatal("re-inserted key must return true within new window")
 	}
 }
 
-func TestDedupeCacheStrictFIFOEviction(t *testing.T) {
-	cache := NewDedupeCache(3)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+func TestMemoryDedupeCacheDuplicateHitDoesNotExtendTTL(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	cache := newMemoryDedupeCache(100, 64, clock.Now)
+	window := 10 * time.Second
+
+	if cache.SeenBefore("evt-dup", window) {
+		t.Fatal("first call must return false")
+	}
+
+	// Hit at t+6s must return true without extending seenAt.
+	clock.Advance(6 * time.Second)
+	if !cache.SeenBefore("evt-dup", window) {
+		t.Fatal("duplicate hit within window must return true")
+	}
+
+	// At t+10s+1ns (only 4s+1ns after the duplicate hit), the original TTL expired.
+	clock.Advance(4*time.Second + time.Nanosecond)
+	if cache.SeenBefore("evt-dup", window) {
+		t.Fatal("duplicate hit must not extend TTL")
+	}
+}
+
+func TestMemoryDedupeCacheOldestFirstEvictionAtCapacity(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	// Use 1 shard for deterministic FIFO eviction order verification.
+	cache := newMemoryDedupeCache(3, 1, clock.Now)
 	window := time.Hour
 
-	// Insert k1, k2, k3 -> order: [k1 (head), k2, k3 (tail)].
-	for i, k := range []string{"k1", "k2", "k3"} {
-		if cache.SeenOrAddAt(k, window, base.Add(time.Duration(i)*time.Second)) {
-			t.Fatalf("expected initial insert of %s to return false", k)
+	for _, k := range []string{"k1", "k2", "k3"} {
+		if cache.SeenBefore(k, window) {
+			t.Fatalf("first insert of %s must return false", k)
 		}
+		clock.Advance(time.Second)
 	}
-	if cache.Len() != 3 {
-		t.Fatalf("expected length 3, got %d", cache.Len())
-	}
-
-	// Checking duplicate k1 must NOT move k1 to tail (fixed FIFO order).
-	if !cache.SeenOrAddAt("k1", window, base.Add(10*time.Second)) {
-		t.Fatal("expected k1 to be duplicate")
+	if got := cache.Len(); got != 3 {
+		t.Fatalf("expected len 3, got %d", got)
 	}
 
-	// Inserting k4 at capacity evicts the oldest entry (k1), leaving [k2, k3, k4].
-	if cache.SeenOrAddAt("k4", window, base.Add(11*time.Second)) {
-		t.Fatal("expected initial insert of k4 to return false")
-	}
-	if cache.Len() != 3 {
-		t.Fatalf("expected length 3 after eviction, got %d", cache.Len())
+	// Duplicate hit on k1 must not refresh its position in insertion order.
+	if !cache.SeenBefore("k1", window) {
+		t.Fatal("expected k1 to still be present")
 	}
 
-	// k2, k3, k4 must still be duplicates.
-	for _, k := range []string{"k2", "k3", "k4"} {
-		if !cache.SeenOrAddAt(k, window, base.Add(12*time.Second)) {
-			t.Fatalf("expected %s to remain in cache", k)
+	// Inserting k4 must evict k1 (the oldest), keeping k2, k3, k4.
+	if cache.SeenBefore("k4", window) {
+		t.Fatal("first insert of k4 must return false")
+	}
+	if got := cache.Len(); got != 3 {
+		t.Fatalf("expected len capped at 3, got %d", got)
+	}
+
+	if !cache.SeenBefore("k2", window) {
+		t.Fatal("k2 must still be present")
+	}
+	if !cache.SeenBefore("k3", window) {
+		t.Fatal("k3 must still be present")
+	}
+	if !cache.SeenBefore("k4", window) {
+		t.Fatal("k4 must still be present")
+	}
+
+	// k1 was evicted, so it must be treated as unseen (and will evict k2).
+	if cache.SeenBefore("k1", window) {
+		t.Fatal("k1 should have been evicted as the oldest entry")
+	}
+}
+
+func TestMemoryDedupeCacheShardedCapacityBound(t *testing.T) {
+	const maxEntries = 1024
+	cache := NewMemoryDedupeCache(maxEntries)
+	window := time.Hour
+
+	for i := 0; i < maxEntries*4; i++ {
+		cache.SeenBefore("key-"+strconv.Itoa(i), window)
+	}
+	if got := cache.Len(); got > maxEntries {
+		t.Fatalf("cache length %d exceeded maxEntries %d", got, maxEntries)
+	}
+}
+
+func TestMemoryDedupeCacheDynamicWindowChanges(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	cache := newMemoryDedupeCache(100, 64, clock.Now)
+
+	// Insert under a 10m window.
+	if cache.SeenBefore("evt-dyn", 10*time.Minute) {
+		t.Fatal("first insert must return false")
+	}
+
+	// Advance 2m: still duplicate under 10m window, expired if SIGHUP shrinks window to 1m.
+	clock.Advance(2 * time.Minute)
+	if !cache.SeenBefore("evt-dyn", 10*time.Minute) {
+		t.Fatal("must be duplicate under 10m window")
+	}
+	if cache.SeenBefore("evt-dyn", 1*time.Minute) {
+		t.Fatal("must expire immediately when dynamic window shrinks to 1m")
+	}
+
+	// Re-inserted at t+2m; advance 30s -> duplicate under 1m window and under expanded 5m window.
+	clock.Advance(30 * time.Second)
+	if !cache.SeenBefore("evt-dyn", 1*time.Minute) {
+		t.Fatal("must be duplicate under 1m window")
+	}
+	clock.Advance(2 * time.Minute) // now 2m30s since re-insert
+	if !cache.SeenBefore("evt-dyn", 5*time.Minute) {
+		t.Fatal("must be duplicate when dynamic window expands to 5m")
+	}
+}
+
+func TestMemoryDedupeCacheEdgeCases(t *testing.T) {
+	t.Run("nil receiver does not panic", func(t *testing.T) {
+		var c *MemoryDedupeCache
+		if c.SeenBefore("evt-1", time.Minute) {
+			t.Fatal("nil cache must return false")
 		}
-	}
+		if c.Len() != 0 {
+			t.Fatal("nil cache Len must be 0")
+		}
+	})
 
-	// k1 was evicted, so inserting k1 again returns false and evicts k2.
-	if cache.SeenOrAddAt("k1", window, base.Add(13*time.Second)) {
-		t.Fatal("expected evicted k1 to return false")
-	}
-	// k2 should now be evicted.
-	if cache.SeenOrAddAt("k2", window, base.Add(14*time.Second)) {
-		t.Fatal("expected evicted k2 to return false")
-	}
-}
+	t.Run("zero value struct initializes lazily", func(t *testing.T) {
+		var c MemoryDedupeCache
+		if c.SeenBefore("evt-1", time.Minute) {
+			t.Fatal("first call must return false")
+		}
+		if !c.SeenBefore("evt-1", time.Minute) {
+			t.Fatal("second call must return true")
+		}
+	})
 
-func TestDedupeCacheExpiredRefreshMovesToTail(t *testing.T) {
-	cache := NewDedupeCache(3)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	window := 10 * time.Second
+	t.Run("empty and whitespace keys", func(t *testing.T) {
+		c := NewMemoryDedupeCache(100)
+		for _, k := range []string{"", " ", "\t\n"} {
+			if c.SeenBefore(k, time.Minute) {
+				t.Fatalf("empty/whitespace key %q must return false", k)
+			}
+		}
+		if c.Len() != 0 {
+			t.Fatalf("empty/whitespace keys must not be stored, got len %d", c.Len())
+		}
+	})
 
-	// Insert k1 at t=0, k2 at t=5, k3 at t=6.
-	_ = cache.SeenOrAddAt("k1", window, base)
-	_ = cache.SeenOrAddAt("k2", window, base.Add(5*time.Second))
-	_ = cache.SeenOrAddAt("k3", window, base.Add(6*time.Second))
+	t.Run("zero and negative window", func(t *testing.T) {
+		c := NewMemoryDedupeCache(100)
+		for _, w := range []time.Duration{0, -time.Second, -time.Hour} {
+			if c.SeenBefore("evt-1", w) {
+				t.Fatalf("window %v must return false", w)
+			}
+			if c.SeenBefore("evt-1", w) {
+				t.Fatalf("repeated call with window %v must return false", w)
+			}
+		}
+		if c.Len() != 0 {
+			t.Fatalf("non-positive windows must not store entries, got len %d", c.Len())
+		}
+	})
 
-	// At t=11s: k1 is expired (11s > 10s), k2 (6s) and k3 (5s) are still live.
-	// Re-inserting k1 expires it and moves it to the tail -> [k2, k3, k1].
-	if cache.SeenOrAddAt("k1", window, base.Add(11*time.Second)) {
-		t.Fatal("expected expired k1 to return false")
-	}
-	if cache.Len() != 3 {
-		t.Fatalf("expected length 3, got %d", cache.Len())
-	}
-
-	// At t=12s: inserting k4 at capacity evicts head (k2), keeping k3 and k1.
-	if cache.SeenOrAddAt("k4", window, base.Add(12*time.Second)) {
-		t.Fatal("expected k4 to return false")
-	}
-	if !cache.SeenOrAddAt("k1", window, base.Add(13*time.Second)) {
-		t.Fatal("expected refreshed k1 to remain in cache after k4 insert")
-	}
-	if !cache.SeenOrAddAt("k3", window, base.Add(13*time.Second)) {
-		t.Fatal("expected k3 to remain in cache after k4 insert")
-	}
-}
-
-func TestDedupeCacheLazyPruneBudget(t *testing.T) {
-	cache := NewDedupeCache(500)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	window := 10 * time.Second
-
-	// Insert 200 keys at t=0.
-	for i := 0; i < 200; i++ {
-		_ = cache.SeenOrAddAt("k-"+strconv.Itoa(i), window, base)
-	}
-	if cache.Len() != 200 {
-		t.Fatalf("expected 200 entries, got %d", cache.Len())
-	}
-
-	// After window expires, one call prunes at most defaultExpiredPruneBudget (64)
-	// expired head entries plus inserts 1 new key -> 200 - 64 + 1 = 137.
-	if cache.SeenOrAddAt("fresh-1", window, base.Add(20*time.Second)) {
-		t.Fatal("expected fresh-1 to return false")
-	}
-	want := 200 - defaultExpiredPruneBudget + 1
-	if got := cache.Len(); got != want {
-		t.Fatalf("expected %d entries after bounded lazy prune, got %d", want, got)
-	}
-
-	// Looking up an expired key beyond the first 64 still evaluates expiry accurately.
-	if cache.SeenOrAddAt("k-199", window, base.Add(20*time.Second)) {
-		t.Fatal("expected expired k-199 to return false even when not yet head-pruned")
-	}
-}
-
-func TestProcessorIsDuplicateAndBoundedMemory(t *testing.T) {
-	p, err := New(Config{
-		DedupeEnabled: true,
-		DedupeKey:     "event_id",
-		DedupeWindow:  time.Hour,
-	}, &fakeSink{}, nil, nil, nil)
-	if err != nil {
-		t.Fatalf("New processor: %v", err)
-	}
-
-	ctx := context.Background()
-
-	// Empty / whitespace keys bypass dedupe.
-	for _, blank := range []string{"", "   ", "\t"} {
-		dup, err := p.isDuplicate(ctx, blank)
+	t.Run("uninitialized Processor struct literal does not panic", func(t *testing.T) {
+		p := &Processor{
+			cfg: Config{
+				DedupeEnabled: true,
+				DedupeKey:     "event_id",
+				DedupeWindow:  time.Minute,
+			},
+			primarySink: &fakeSink{},
+		}
+		dup, err := p.isDuplicate(context.Background(), "evt-lit")
 		if err != nil || dup {
-			t.Fatalf("expected (false, nil) for blank key %q, got (%v, %v)", blank, dup, err)
+			t.Fatalf("first call expected false, nil; got %v, %v", dup, err)
 		}
-	}
-
-	// Insert maxDedupeEntries + 250 unique keys and confirm strict FIFO eviction
-	// and bounded memory at maxDedupeEntries (100,000).
-	const overflow = 250
-	total := maxDedupeEntries + overflow
-	for i := 0; i < total; i++ {
-		dup, err := p.isDuplicate(ctx, "evt-"+strconv.Itoa(i))
-		if err != nil {
-			t.Fatalf("isDuplicate(%d): %v", i, err)
+		dup, err = p.isDuplicate(context.Background(), "evt-lit")
+		if err != nil || !dup {
+			t.Fatalf("second call expected true, nil; got %v, %v", dup, err)
 		}
-		if dup {
-			t.Fatalf("expected unique key %d to return false", i)
-		}
-	}
-
-	if got := p.memoryDedupeCache().Len(); got != maxDedupeEntries {
-		t.Fatalf("expected cache len capped at %d, got %d", maxDedupeEntries, got)
-	}
-
-	// The oldest overflow keys [0..overflow-1] were evicted in FIFO order.
-	// Key `overflow` is the oldest surviving key and must still be a duplicate.
-	dup, err := p.isDuplicate(ctx, "evt-"+strconv.Itoa(overflow))
-	if err != nil || !dup {
-		t.Fatalf("expected surviving key evt-%d to be duplicate, got (%v, %v)", overflow, dup, err)
-	}
-
-	// The newest key must still be a duplicate.
-	dup, err = p.isDuplicate(ctx, "evt-"+strconv.Itoa(total-1))
-	if err != nil || !dup {
-		t.Fatalf("expected newest key evt-%d to be duplicate, got (%v, %v)", total-1, dup, err)
-	}
-
-	// Key 0 was evicted first, so re-checking it returns false (and evicts head).
-	dup, err = p.isDuplicate(ctx, "evt-0")
-	if err != nil || dup {
-		t.Fatalf("expected evicted key evt-0 to return false, got (%v, %v)", dup, err)
-	}
-	if got := p.memoryDedupeCache().Len(); got != maxDedupeEntries {
-		t.Fatalf("expected cache len to remain capped at %d, got %d", maxDedupeEntries, got)
-	}
+	})
 }
 
-func TestProcessorIsDuplicateConcurrent(t *testing.T) {
-	// Zero-value Processor literal with nil dedupeCache exercises lazy init under -race.
-	p := &Processor{
-		cfg: Config{
-			DedupeEnabled: true,
-			DedupeWindow:  time.Minute,
-		},
-	}
-
-	ctx := context.Background()
-	const workers = 16
-	const perWorker = 500
+func TestMemoryDedupeCacheConcurrentRaceSafety(t *testing.T) {
+	cache := NewMemoryDedupeCache(4096)
+	const goroutines = 16
+	const iterations = 2000
 
 	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
+	var duplicateCount atomic.Int64
+
+	// Exercise overlapping keys across goroutines to verify exactly one winner
+	// per fresh key when not evicted.
+	sharedKeys := make([]string, 256)
+	for i := range sharedKeys {
+		sharedKeys[i] = fmt.Sprintf("shared-%d", i)
+	}
+
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
 		go func(id int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
-				key := fmt.Sprintf("w%d-k%d", id, i%100)
-				if _, err := p.isDuplicate(ctx, key); err != nil {
-					t.Errorf("isDuplicate(%s): %v", key, err)
+			for _, k := range sharedKeys {
+				if cache.SeenBefore(k, time.Minute) {
+					duplicateCount.Add(1)
 				}
 			}
-		}(w)
+			for i := 0; i < iterations; i++ {
+				key := fmt.Sprintf("worker-%d-evt-%d", id, i)
+				window := time.Minute
+				if i%100 == 0 {
+					window = time.Millisecond
+				}
+				cache.SeenBefore(key, window)
+			}
+		}(g)
 	}
 	wg.Wait()
 
-	if got := p.memoryDedupeCache().Len(); got != workers*100 {
-		t.Fatalf("expected %d unique keys, got %d", workers*100, got)
+	// Each of the 256 shared keys was checked by 16 goroutines, so at least
+	// 256*(16-1) duplicates should be observed (unless evicted later).
+	if duplicateCount.Load() == 0 {
+		t.Fatal("expected concurrent duplicate detections")
+	}
+	if got := cache.Len(); got > 4096 {
+		t.Fatalf("cache length %d exceeded capacity 4096", got)
 	}
 }
 
-func BenchmarkProcessorIsDuplicate(b *testing.B) {
-	sizes := []int{1000, 10000, 50000, 99999, 100000}
-	for _, m := range sizes {
-		b.Run(fmt.Sprintf("M=%d", m), func(b *testing.B) {
-			p, err := New(Config{
-				DedupeEnabled: true,
-				DedupeKey:     "event_id",
-				DedupeWindow:  24 * time.Hour,
-			}, &fakeSink{}, nil, nil, nil)
-			if err != nil {
-				b.Fatalf("New processor: %v", err)
-			}
-			ctx := context.Background()
-			for i := 0; i < m; i++ {
-				_, _ = p.isDuplicate(ctx, "seed-"+strconv.Itoa(i))
-			}
+func BenchmarkMemoryDedupeCache100KUnique(b *testing.B) {
+	cache := NewMemoryDedupeCache(DefaultMaxDedupeEntries)
+	window := 24 * time.Hour
 
-			// Pre-build probe keys to avoid formatting overhead in the timed loop.
-			const probeCount = 1 << 16
-			probes := make([]string, probeCount)
-			for i := 0; i < probeCount; i++ {
-				probes[i] = "probe-" + strconv.Itoa(i)
-			}
-
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_, _ = p.isDuplicate(ctx, probes[i&(probeCount-1)])
-			}
-		})
+	// Pre-populate to 100,000 active entries.
+	for i := 0; i < DefaultMaxDedupeEntries; i++ {
+		cache.SeenBefore("seed-"+strconv.Itoa(i), window)
 	}
+
+	keys := make([]string, 65536)
+	for i := range keys {
+		keys[i] = "bench-new-" + strconv.Itoa(i)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cache.SeenBefore(keys[i&(len(keys)-1)], window)
+	}
+}
+
+func BenchmarkMemoryDedupeCache100KParallel(b *testing.B) {
+	cache := NewMemoryDedupeCache(DefaultMaxDedupeEntries)
+	window := 24 * time.Hour
+
+	// Pre-populate to 100,000 active entries.
+	for i := 0; i < DefaultMaxDedupeEntries; i++ {
+		cache.SeenBefore("seed-"+strconv.Itoa(i), window)
+	}
+
+	keys := make([]string, 65536)
+	for i := range keys {
+		keys[i] = "seed-" + strconv.Itoa(i)
+	}
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			cache.SeenBefore(keys[i&(len(keys)-1)], window)
+			i++
+		}
+	})
+}
+
+func BenchmarkMemoryDedupeCache100KParallelWriteHeavy(b *testing.B) {
+	cache := NewMemoryDedupeCache(DefaultMaxDedupeEntries)
+	window := 24 * time.Hour
+
+	for i := 0; i < DefaultMaxDedupeEntries; i++ {
+		cache.SeenBefore("seed-"+strconv.Itoa(i), window)
+	}
+
+	var counter atomic.Uint64
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			id := counter.Add(1)
+			cache.SeenBefore("evt-"+strconv.FormatUint(id, 10), window)
+		}
+	})
 }

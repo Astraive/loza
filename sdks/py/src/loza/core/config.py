@@ -186,6 +186,7 @@ class Config:
     timeout: float = 0.0
     logger: Any = None
     _deprecation_warning: str = field(default="", init=False, repr=False, compare=False)
+    _preset_strict: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def dev(cls, service: str = "") -> "Config":
@@ -193,11 +194,18 @@ class Config:
 
     @classmethod
     def production(cls, service: str = "") -> "Config":
-        return cls(service=service, environment="production", level="info", strict=_PRESET_TRUE, sinks=[StdoutSink()])
+        return cls(
+            service=service,
+            environment="production",
+            level="info",
+            strict=True,
+            _preset_strict=True,
+            sinks=[StdoutSink()],
+        )
 
     @classmethod
     def test(cls, service: str = "") -> "Config":
-        return cls(service=service, environment="test", level="debug", strict=_PRESET_TRUE, sinks=[])
+        return cls(service=service, environment="test", level="debug", strict=True, _preset_strict=True, sinks=[])
 
     def with_service(self, service: str) -> "Config":
         return replace(self, service=service)
@@ -267,7 +275,12 @@ class Config:
                     file=sys.stderr,
                 )
             return mapped
-        if self.strict is not _UNSET_FALSE and self.strict is not _PRESET_TRUE and bool(self.strict):
+        if (
+            self.strict is not _UNSET_FALSE
+            and self.strict is not _PRESET_TRUE
+            and not self._preset_strict
+            and bool(self.strict)
+        ):
             if warn:
                 print(
                     "[loza] DEPRECATED: strict=True is deprecated; "
@@ -360,7 +373,12 @@ def _resolve_unset(cfg: Config) -> Config:
                 f"[loza] DEPRECATED: duplicate_policy={cfg.duplicate_policy!r} is deprecated; "
                 f"mapping to strict_mode={mapped!r}. Use with_strict_mode({mapped!r}) or LOZA_STRICT_MODE instead."
             )
-        elif cfg.strict is not _UNSET_FALSE and cfg.strict is not _PRESET_TRUE and bool(cfg.strict):
+        elif (
+            cfg.strict is not _UNSET_FALSE
+            and cfg.strict is not _PRESET_TRUE
+            and not cfg._preset_strict
+            and bool(cfg.strict)
+        ):
             cfg.strict_mode = StrictModeEnforce
             cfg._deprecation_warning = (
                 "[loza] DEPRECATED: strict=True is deprecated; "
@@ -504,7 +522,10 @@ def _apply_env_vars(cfg: Config) -> Config:
             setattr(cfg, cfg_field, val)
 
     # Strict mode from env
-    cfg.strict = get_env_bool("LOZA_STRICT", default=cfg.strict)
+    env_strict = get_env_bool("LOZA_STRICT", default=cfg.strict)
+    if env_strict is not cfg.strict or get_env("LOZA_STRICT") != "":
+        cfg.strict = env_strict
+        cfg._preset_strict = False
 
     # Async from env
     cfg.async_config.enabled = get_env_bool("LOZA_ASYNC_ENABLED", default=cfg.async_config.enabled)
@@ -591,6 +612,7 @@ def _merge_file_config(base: Config, file_cfg: Config) -> Config:
         base.level = file_cfg.level
     if file_cfg.strict is not _UNSET_FALSE:
         base.strict = file_cfg.strict
+        base._preset_strict = False
     if file_cfg.strict_mode is not _UNSET_WARN:
         base.strict_mode = file_cfg.strict_mode
     if file_cfg.collector_endpoint and not base.collector_endpoint:
@@ -633,6 +655,7 @@ def _merge_code_config(base: Config, code: Config) -> Config:
         base.level = code.level
     if code.strict is not _UNSET_FALSE:
         base.strict = code.strict
+        base._preset_strict = code._preset_strict
     if code.strict_mode is not _UNSET_WARN:
         base.strict_mode = code.strict_mode
     if code.collector_endpoint:

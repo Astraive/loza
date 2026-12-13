@@ -16,7 +16,9 @@ import generate  # noqa: E402
 STUBS = (
     "build_contract",
     "build_cortex_contract",
+    "first_existing",
     "format_go_source",
+    "load_json",
     "render_conformance_manifest",
     "render_contract_json",
     "render_cortex_contract_json",
@@ -24,6 +26,7 @@ STUBS = (
     "render_python_contract",
     "render_rust_contract",
     "render_typescript_contract",
+    "render_typescript_event_contract",
 )
 
 
