@@ -16,17 +16,20 @@ func (h *routeTestHandlers) handle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *routeTestHandlers) HandleIngest(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
-func (h *routeTestHandlers) HandleOTLPLogs(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
-func (h *routeTestHandlers) HandleHealth(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
-func (h *routeTestHandlers) HandleReady(w http.ResponseWriter, r *http.Request)       { h.handle(w, r) }
-func (h *routeTestHandlers) HandleVersion(w http.ResponseWriter, r *http.Request)     { h.handle(w, r) }
-func (h *routeTestHandlers) HandleStatus(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
-func (h *routeTestHandlers) HandleValidate(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
-func (h *routeTestHandlers) HandleSinks(w http.ResponseWriter, r *http.Request)       { h.handle(w, r) }
-func (h *routeTestHandlers) HandleSink(w http.ResponseWriter, r *http.Request)        { h.handle(w, r) }
-func (h *routeTestHandlers) HandleSinkTest(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
-func (h *routeTestHandlers) HandleSchemaList(w http.ResponseWriter, r *http.Request)  { h.handle(w, r) }
+func (h *routeTestHandlers) HandleIngest(w http.ResponseWriter, r *http.Request)     { h.handle(w, r) }
+func (h *routeTestHandlers) HandleOTLPLogs(w http.ResponseWriter, r *http.Request)   { h.handle(w, r) }
+func (h *routeTestHandlers) HandleHealth(w http.ResponseWriter, r *http.Request)     { h.handle(w, r) }
+func (h *routeTestHandlers) HandleReady(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
+func (h *routeTestHandlers) HandleVersion(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
+func (h *routeTestHandlers) HandleStatus(w http.ResponseWriter, r *http.Request)     { h.handle(w, r) }
+func (h *routeTestHandlers) HandleValidate(w http.ResponseWriter, r *http.Request)   { h.handle(w, r) }
+func (h *routeTestHandlers) HandleSinks(w http.ResponseWriter, r *http.Request)      { h.handle(w, r) }
+func (h *routeTestHandlers) HandleSink(w http.ResponseWriter, r *http.Request)       { h.handle(w, r) }
+func (h *routeTestHandlers) HandleSinkTest(w http.ResponseWriter, r *http.Request)   { h.handle(w, r) }
+func (h *routeTestHandlers) HandleSchemaList(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
+func (h *routeTestHandlers) HandleSchemaFields(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r)
+}
 func (h *routeTestHandlers) HandleSchemaDiff(w http.ResponseWriter, r *http.Request)  { h.handle(w, r) }
 func (h *routeTestHandlers) HandleSchemaCheck(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandleSchemaPublish(w http.ResponseWriter, r *http.Request) {
