@@ -26,6 +26,11 @@ CONTRACT = {
     "tricky": 'a quote " and a backslash \\ and a hash #',
     # A quote immediately followed by '#' would close an r#"..."# literal.
     "terminator_like": 'value "# not a real terminator',
+    "limits": {
+        "max_event_size_bytes": 65536,
+        "max_batch_events": 1000,
+        "max_batch_size_bytes": 5242880,
+    },
     "transport": {
         "default_content_type": "application/json",
         "default_encoding": "gzip",
@@ -38,11 +43,6 @@ CONTRACT = {
         "default_base_delay_ms": 100,
         "default_max_delay_ms": 30000,
         "default_timeout_ms": 5000,
-    },
-    "limits": {
-        "max_event_size_bytes": 65536,
-        "max_batch_events": 1000,
-        "max_batch_size_bytes": 1048576,
     },
 }
 
