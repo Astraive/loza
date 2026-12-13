@@ -346,3 +346,50 @@ func TestProcessorConcurrentRetryJitter(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestProcessorDLQEnrichmentAndSuppression(t *testing.T) {
+	dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+	primary := &alwaysFailSink{err: errors.New("sink outage")}
+	p, err := New(Config{
+		DeliveryPolicy:   "require_primary",
+		DLQEnabled:       true,
+		DLQPath:          dlqPath,
+		DLQOnPrimaryFail: true,
+	}, primary, nil, nil, rand.New(rand.NewSource(1)))
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	raw := []byte(`{"collector":"collector-a","environment":"prod","event_id":"evt-1","service":"checkout","event":"order.failed"}`)
+	res := p.Process(context.Background(), raw)
+	if res.Err == nil {
+		t.Fatal("expected delivery error")
+	}
+
+	// Replaying with WithSuppressDLQ must not append a duplicate DLQ record.
+	res2 := p.Process(WithSuppressDLQ(context.Background()), raw)
+	if res2.Err == nil {
+		t.Fatal("expected delivery error on suppressed replay")
+	}
+
+	content, err := os.ReadFile(dlqPath)
+	if err != nil {
+		t.Fatalf("read dlq: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(content)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 DLQ line (suppressed replay must not duplicate), got %d: %s", len(lines), content)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("unmarshal dlq record: %v", err)
+	}
+	dlqID, _ := rec["dlq_id"].(string)
+	if !strings.HasPrefix(dlqID, "dlq_") || len(dlqID) < 12 {
+		t.Fatalf("expected persistent dlq_id, got %q", dlqID)
+	}
+	if rec["collector"] != "collector-a" || rec["environment"] != "prod" || rec["event_id"] != "evt-1" || rec["service"] != "checkout" {
+		t.Fatalf("expected promoted top-level metadata fields, got %#v", rec)
+	}
+}

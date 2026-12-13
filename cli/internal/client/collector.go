@@ -310,8 +310,63 @@ func ReplayEvents(baseURL string, payload []byte) error {
 	return PostIngest(baseURL, "application/x-ndjson", payload)
 }
 
+// DLQListOptions configures filtering and pagination for GET /dlq.
+type DLQListOptions struct {
+	Limit   int
+	Offset  int
+	Cursor  string
+	Service string
+	Error   string
+	EventID string
+	Since   string
+	Until   string
+}
+
+// DLQReplayOptions configures filtering, pagination, and safety flags for DLQ replay.
+type DLQReplayOptions struct {
+	Limit   int
+	Offset  int
+	Cursor  string
+	Service string
+	Error   string
+	EventID string
+	Since   string
+	Until   string
+	DryRun  bool
+	Keep    bool
+}
+
 func FetchDLQ(baseURL string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"dlq"}, nil))
+	return FetchDLQWithOptions(baseURL, DLQListOptions{})
+}
+
+func FetchDLQWithOptions(baseURL string, opts DLQListOptions) ([]byte, error) {
+	params := map[string]string{}
+	if opts.Limit > 0 {
+		params["limit"] = strconv.Itoa(opts.Limit)
+	}
+	if opts.Offset > 0 {
+		params["offset"] = strconv.Itoa(opts.Offset)
+	}
+	if strings.TrimSpace(opts.Cursor) != "" {
+		params["cursor"] = strings.TrimSpace(opts.Cursor)
+	}
+	if strings.TrimSpace(opts.Service) != "" {
+		params["service"] = strings.TrimSpace(opts.Service)
+	}
+	if strings.TrimSpace(opts.Error) != "" {
+		params["error"] = strings.TrimSpace(opts.Error)
+	}
+	if strings.TrimSpace(opts.EventID) != "" {
+		params["event_id"] = strings.TrimSpace(opts.EventID)
+	}
+	if strings.TrimSpace(opts.Since) != "" {
+		params["since"] = strings.TrimSpace(opts.Since)
+	}
+	if strings.TrimSpace(opts.Until) != "" {
+		params["until"] = strings.TrimSpace(opts.Until)
+	}
+	return getJSON(buildURL(baseURL, []string{"dlq"}, valuesFromStringMap(params)))
 }
 
 func FetchDLQItem(baseURL, id string) ([]byte, error) {
@@ -319,11 +374,65 @@ func FetchDLQItem(baseURL, id string) ([]byte, error) {
 }
 
 func ReplayDLQ(ctx context.Context, baseURL string) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"dlq", "replay"}, nil), nil)
+	return ReplayDLQWithOptions(ctx, baseURL, DLQReplayOptions{})
+}
+
+func ReplayDLQWithOptions(ctx context.Context, baseURL string, opts DLQReplayOptions) ([]byte, error) {
+	payload, err := marshalDLQReplayOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return postJSON(ctx, buildURL(baseURL, []string{"dlq", "replay"}, nil), payload)
 }
 
 func ReplayDLQItem(ctx context.Context, baseURL, id string) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"dlq", id, "replay"}, nil), nil)
+	return ReplayDLQItemWithOptions(ctx, baseURL, id, DLQReplayOptions{})
+}
+
+func ReplayDLQItemWithOptions(ctx context.Context, baseURL, id string, opts DLQReplayOptions) ([]byte, error) {
+	payload, err := marshalDLQReplayOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	return postJSON(ctx, buildURL(baseURL, []string{"dlq", id, "replay"}, nil), payload)
+}
+
+func marshalDLQReplayOptions(opts DLQReplayOptions) ([]byte, error) {
+	body := map[string]any{}
+	if opts.Limit > 0 {
+		body["limit"] = opts.Limit
+	}
+	if opts.Offset > 0 {
+		body["offset"] = opts.Offset
+	}
+	if strings.TrimSpace(opts.Cursor) != "" {
+		body["cursor"] = strings.TrimSpace(opts.Cursor)
+	}
+	if strings.TrimSpace(opts.Service) != "" {
+		body["service"] = strings.TrimSpace(opts.Service)
+	}
+	if strings.TrimSpace(opts.Error) != "" {
+		body["error"] = strings.TrimSpace(opts.Error)
+	}
+	if strings.TrimSpace(opts.EventID) != "" {
+		body["event_id"] = strings.TrimSpace(opts.EventID)
+	}
+	if strings.TrimSpace(opts.Since) != "" {
+		body["since"] = strings.TrimSpace(opts.Since)
+	}
+	if strings.TrimSpace(opts.Until) != "" {
+		body["until"] = strings.TrimSpace(opts.Until)
+	}
+	if opts.DryRun {
+		body["dry_run"] = true
+	}
+	if opts.Keep {
+		body["keep"] = true
+	}
+	if len(body) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(body)
 }
 
 func FetchSchema(baseURL string) ([]byte, error) {

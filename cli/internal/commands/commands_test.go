@@ -150,6 +150,142 @@ func TestDLQCommandsEscapeIDInRequestPath(t *testing.T) {
 	}
 }
 
+func TestReplayCommandUsesCollectorDLQAPIWithoutLocalDLQFile(t *testing.T) {
+	var gotPath, gotMethod string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMethod = r.Method
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"accepted":3,"deduped":0,"removed":3,"remaining":0}`))
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		CollectorURL: srv.URL,
+		DLQPath:      filepath.Join(t.TempDir(), "does-not-exist-dlq.ndjson"),
+	}
+	out, err := captureStdout(t, func() error {
+		return ReplayCommand(cfg, []string{"--service", "checkout", "--limit", "50", "--dry-run", "--keep"})
+	})
+	if err != nil {
+		t.Fatalf("replay command failed when local DLQPath missing: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/dlq/replay" {
+		t.Fatalf("request = %s %s, want POST /dlq/replay", gotMethod, gotPath)
+	}
+	if gotBody["service"] != "checkout" || gotBody["limit"] != float64(50) || gotBody["dry_run"] != true || gotBody["keep"] != true {
+		t.Fatalf("unexpected replay request body: %#v", gotBody)
+	}
+	if !strings.Contains(out, `"accepted":3`) {
+		t.Fatalf("expected collector response in output, got %s", out)
+	}
+}
+
+func TestReplayCommandSourceFlagReadsLocalNDJSON(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"accepted","accepted":1}`))
+	}))
+	defer srv.Close()
+
+	srcPath := filepath.Join(t.TempDir(), "events.ndjson")
+	if err := os.WriteFile(srcPath, []byte(`{"event":"order.created","service":"checkout"}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	cfg := config.Config{CollectorURL: srv.URL}
+	if _, err := captureStdout(t, func() error {
+		return ReplayCommand(cfg, []string{"--source", srcPath})
+	}); err != nil {
+		t.Fatalf("replay --source: %v", err)
+	}
+	if gotPath != "/events" {
+		t.Fatalf("expected --source replay to hit /events, got %s", gotPath)
+	}
+}
+
+func TestDLQCommandFlagsForListReplayAndReplayAll(t *testing.T) {
+	t.Run("list sends filter and pagination query params", func(t *testing.T) {
+		var gotQuery url.Values
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/dlq" {
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+			gotQuery = r.URL.Query()
+			_, _ = w.Write([]byte(`{"events":[{"dlq_id":"dlq_1","event_id":"e1","error":"timeout","service":"checkout"}],"count":1,"has_more":true,"next_cursor":"tok123"}`))
+		}))
+		defer srv.Close()
+
+		cfg := config.Config{CollectorURL: srv.URL}
+		out, err := captureStdout(t, func() error {
+			return DLQCommand(context.Background(), cfg, []string{
+				"list", "--service", "checkout", "--limit", "25", "--cursor", "prev", "--error", "timeout", "--event-id", "e1",
+			})
+		})
+		if err != nil {
+			t.Fatalf("dlq list: %v", err)
+		}
+		if gotQuery.Get("service") != "checkout" || gotQuery.Get("limit") != "25" || gotQuery.Get("cursor") != "prev" || gotQuery.Get("error") != "timeout" || gotQuery.Get("event_id") != "e1" {
+			t.Fatalf("unexpected query params: %v", gotQuery)
+		}
+		if !strings.Contains(out, "Next cursor: tok123") {
+			t.Fatalf("expected next cursor in table output, got %s", out)
+		}
+	})
+
+	t.Run("replay item sends dry-run and keep", func(t *testing.T) {
+		var gotPath string
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			_, _ = w.Write([]byte(`{"dry_run":true,"matched":1}`))
+		}))
+		defer srv.Close()
+
+		cfg := config.Config{CollectorURL: srv.URL}
+		if _, err := captureStdout(t, func() error {
+			return DLQCommand(context.Background(), cfg, []string{"replay", "dlq_9", "--dry-run", "--keep"})
+		}); err != nil {
+			t.Fatalf("dlq replay: %v", err)
+		}
+		if gotPath != "/dlq/dlq_9/replay" {
+			t.Fatalf("path = %s, want /dlq/dlq_9/replay", gotPath)
+		}
+		if gotBody["dry_run"] != true || gotBody["keep"] != true {
+			t.Fatalf("unexpected replay item body: %#v", gotBody)
+		}
+	})
+
+	t.Run("replay-all sends filters dry-run and keep", func(t *testing.T) {
+		var gotBody map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/dlq/replay" {
+				t.Fatalf("unexpected path %s", r.URL.Path)
+			}
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			_, _ = w.Write([]byte(`{"accepted":1,"removed":0}`))
+		}))
+		defer srv.Close()
+
+		cfg := config.Config{CollectorURL: srv.URL}
+		if _, err := captureStdout(t, func() error {
+			return DLQCommand(context.Background(), cfg, []string{
+				"replay-all", "--service", "checkout", "--error", "timeout", "--limit", "10", "--keep", "--dry-run",
+			})
+		}); err != nil {
+			t.Fatalf("dlq replay-all: %v", err)
+		}
+		if gotBody["service"] != "checkout" || gotBody["error"] != "timeout" || gotBody["limit"] != float64(10) || gotBody["keep"] != true || gotBody["dry_run"] != true {
+			t.Fatalf("unexpected replay-all body: %#v", gotBody)
+		}
+	})
+}
+
 func TestEmitSampleSendsAPIKeyFromEnv(t *testing.T) {
 	t.Setenv("LOZA_API_KEY", "test-key")
 

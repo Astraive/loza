@@ -181,32 +181,137 @@ func TestEnsureSchemaMigratesOwnershipProjectionColumns(t *testing.T) {
 	}
 }
 
-func TestScopedTailAndReplayAreRejected(t *testing.T) {
-	state := &collectorState{cfg: testCollectorConfig()}
-	for _, tc := range []struct {
-		name   string
-		method string
-		path   string
-		body   string
-		handle func(http.ResponseWriter, *http.Request)
-	}{
-		{name: "tail", method: http.MethodGet, path: "/collectors/collector-a/tail", handle: state.handleTail},
-		{name: "replay", method: http.MethodPost, path: "/collectors/collector-a/replay", body: `{"events":[]}`, handle: state.handleReplay},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := httptest.NewRecorder()
-			tc.handle(rec, scopedRequest(tc.method, tc.path, "collector-a", "production", tc.body))
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("expected scoped operation to be rejected, got %d: %s", rec.Code, rec.Body.String())
-			}
-			var response map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-				t.Fatalf("decode response: %v", err)
-			}
-			if response["error"] != "scoped_operation_unsupported" {
-				t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
-			}
-		})
+func TestScopedTailIsRejectedAndScopedReplayEnforcesOwnership(t *testing.T) {
+	sink := &fakeSink{}
+	state := &collectorState{cfg: testCollectorConfig(), ingestSink: sink}
+
+	t.Run("tail rejected", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		state.handleTail(rec, scopedRequest(http.MethodGet, "/collectors/collector-a/tail", "collector-a", "production", ""))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected scoped tail to be rejected, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var response map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if response["error"] != "scoped_operation_unsupported" {
+			t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
+		}
+	})
+
+	t.Run("replay filters and stamps authorized ownership", func(t *testing.T) {
+		body := `{"events":[{"event_id":"a1","service":"checkout","event":"order.created"},{"event_id":"b1","service":"checkout","collector":"collector-b","environment":"production"},{"event_id":"a2","service":"billing"}],"filter":"service=checkout"}`
+		rec := httptest.NewRecorder()
+		state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", body))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected scoped replay to succeed, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if resp["accepted"] != float64(1) || resp["invalid"] != float64(1) || resp["matched"] != float64(2) {
+			t.Fatalf("unexpected scoped replay counts: %#v", resp)
+		}
+		if len(sink.events) != 1 {
+			t.Fatalf("expected 1 accepted event, got %d", len(sink.events))
+		}
+		var stored map[string]any
+		if err := json.Unmarshal(sink.events[0], &stored); err != nil {
+			t.Fatalf("decode stored event: %v", err)
+		}
+		if stored[collectorOwnershipColumn] != "collector-a" || stored[environmentOwnershipColumn] != "production" {
+			t.Fatalf("expected stamped ownership collector-a/production, got %#v", stored)
+		}
+	})
+}
+
+func TestScopedDLQMultiTenantIsolation(t *testing.T) {
+	dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+	writeTestDLQ(t, dlqPath,
+		`{"dlq_id":"dlq_a1","collector":"collector-a","environment":"production","event_id":"evt-a1","service":"checkout","timestamp":"2026-12-12T10:00:00Z","error":"sink down","raw":"{\"event_id\":\"evt-a1\",\"service\":\"checkout\",\"collector\":\"collector-a\",\"environment\":\"production\"}"}`,
+		`{"dlq_id":"dlq_b1","collector":"collector-b","environment":"production","event_id":"evt-b1","service":"checkout","timestamp":"2026-12-12T10:01:00Z","error":"sink down","raw":"{\"event_id\":\"evt-b1\",\"service\":\"checkout\",\"collector\":\"collector-b\",\"environment\":\"production\"}"}`,
+		`{"timestamp":"2026-12-12T10:02:00Z","error":"legacy err","raw":"{\"event_id\":\"evt-a-legacy\",\"service\":\"payments\",\"collector\":\"collector-a\",\"environment\":\"production\"}"}`,
+		`{"dlq_id":"dlq_a_staging","collector":"collector-a","environment":"staging","event_id":"evt-a-stg","service":"checkout","timestamp":"2026-12-12T10:03:00Z","error":"sink down","raw":"{\"event_id\":\"evt-a-stg\",\"service\":\"checkout\",\"collector\":\"collector-a\",\"environment\":\"staging\"}"}`,
+	)
+
+	sink := &fakeSink{}
+	cfg := testCollectorConfig()
+	cfg.dlqPath = dlqPath
+	state := &collectorState{cfg: cfg, ingestSink: sink}
+
+	// 1. GET /collectors/collector-a/dlq must return only collector-a/production records (including legacy fallback).
+	listRec := httptest.NewRecorder()
+	state.handleDLQList(listRec, scopedRequest(http.MethodGet, "/collectors/collector-a/dlq", "collector-a", "production", ""))
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("scoped dlq list status = %d, want 200: %s", listRec.Code, listRec.Body.String())
+	}
+	if strings.Contains(listRec.Body.String(), "dlq_b1") || strings.Contains(listRec.Body.String(), "dlq_a_staging") {
+		t.Fatalf("scoped dlq list leaked foreign collector/env records: %s", listRec.Body.String())
+	}
+	if !strings.Contains(listRec.Body.String(), "dlq_a1") || !strings.Contains(listRec.Body.String(), "evt-a-legacy") {
+		t.Fatalf("scoped dlq list missing expected collector-a records: %s", listRec.Body.String())
+	}
+
+	// 2. GET /collectors/collector-a/dlq/dlq_b1 must return 404.
+	showReq := scopedRequest(http.MethodGet, "/collectors/collector-a/dlq/dlq_b1", "collector-a", "production", "")
+	showReq.SetPathValue("id", "dlq_b1")
+	showRec := httptest.NewRecorder()
+	state.handleDLQShow(showRec, showReq)
+	if showRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant dlq show status = %d, want 404: %s", showRec.Code, showRec.Body.String())
+	}
+
+	// 3. DELETE /collectors/collector-a/dlq/dlq_b1 must return 404 and preserve dlq_b1.
+	delReq := scopedRequest(http.MethodDelete, "/collectors/collector-a/dlq/dlq_b1", "collector-a", "production", "")
+	delReq.SetPathValue("id", "dlq_b1")
+	delRec := httptest.NewRecorder()
+	state.handleDLQDelete(delRec, delReq)
+	if delRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant dlq delete status = %d, want 404: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// 4. POST /collectors/collector-a/dlq/dlq_b1/replay must return 404.
+	replayItemReq := scopedRequest(http.MethodPost, "/collectors/collector-a/dlq/dlq_b1/replay", "collector-a", "production", "")
+	replayItemReq.SetPathValue("id", "dlq_b1")
+	replayItemRec := httptest.NewRecorder()
+	state.handleDLQReplay(replayItemRec, replayItemReq)
+	if replayItemRec.Code != http.StatusNotFound {
+		t.Fatalf("cross-tenant dlq replay status = %d, want 404: %s", replayItemRec.Code, replayItemRec.Body.String())
+	}
+
+	// 5. POST /collectors/collector-a/dlq/replay must replay and remove only collector-a/production records.
+	replayAllRec := httptest.NewRecorder()
+	state.handleDLQReplayAll(replayAllRec, scopedRequest(http.MethodPost, "/collectors/collector-a/dlq/replay", "collector-a", "production", ""))
+	if replayAllRec.Code != http.StatusAccepted {
+		t.Fatalf("scoped dlq replay-all status = %d, want 202: %s", replayAllRec.Code, replayAllRec.Body.String())
+	}
+	var replayResp map[string]any
+	if err := json.Unmarshal(replayAllRec.Body.Bytes(), &replayResp); err != nil {
+		t.Fatalf("decode replay-all response: %v", err)
+	}
+	if replayResp["accepted"] != float64(2) || replayResp["removed"] != float64(2) || replayResp["remaining"] != float64(0) {
+		t.Fatalf("unexpected replay-all counts: %#v", replayResp)
+	}
+	if len(sink.events) != 2 {
+		t.Fatalf("expected 2 replayed events for collector-a, got %d", len(sink.events))
+	}
+
+	// Verify collector-b and collector-a/staging records are still intact on disk.
+	remainingIDs := readTestDLQIDs(t, dlqPath)
+	if len(remainingIDs) != 2 || remainingIDs[0] != "dlq_b1" || remainingIDs[1] != "dlq_a_staging" {
+		t.Fatalf("expected collector-b and staging records preserved, got %v", remainingIDs)
+	}
+
+	// Second replay for collector-a must replay 0 records.
+	secondRec := httptest.NewRecorder()
+	state.handleDLQReplayAll(secondRec, scopedRequest(http.MethodPost, "/collectors/collector-a/dlq/replay", "collector-a", "production", ""))
+	if secondRec.Code != http.StatusAccepted {
+		t.Fatalf("second scoped dlq replay-all status = %d, want 202: %s", secondRec.Code, secondRec.Body.String())
+	}
+	if len(sink.events) != 2 {
+		t.Fatalf("second replay produced duplicate deliveries: total sink events = %d, want 2", len(sink.events))
 	}
 }
 
