@@ -23,10 +23,12 @@ export type { CollectorAck, CollectorError, CollectorResponse } from './generate
 // --- Errors ---
 export {
   LozaError,
+  DeliveryError,
   DuplicateEmitError,
   EventClosedError,
   EventAlreadyFinishedError,
   EventValidationError,
+  MAX_ERROR_STACK_LENGTH,
   extractError,
 } from './core/errors.ts';
 

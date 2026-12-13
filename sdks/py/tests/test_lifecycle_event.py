@@ -80,7 +80,8 @@ def test_retry_reopens_delivery_failed_event_for_reemission():
     ctx = logger.start_event(loza.Params(event="retry.delivery"))
     logger.finish(ctx, "success")
 
-    assert logger.emit(ctx) == ""
+    with pytest.raises(loza.DeliveryError):
+        logger.emit(ctx)
     assert ctx.event_state == "delivery_failed"
     assert not ctx.emitted
 
@@ -102,7 +103,8 @@ def test_retry_on_delivery_failed_event_without_prior_finish():
     logger = loza.New(loza.Test("retry").with_sink(sink))
     ctx = logger.start_event(loza.Params(event="retry.unfinished"))
 
-    assert logger.emit(ctx) == ""
+    with pytest.raises(loza.DeliveryError):
+        logger.emit(ctx)
     assert ctx.event_state == "delivery_failed"
     assert ctx.finished_at is None
 

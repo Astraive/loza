@@ -10,9 +10,21 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/astraive/loza/sdks/go/src/core"
 )
+
+type bufferInspector interface {
+	Size() int
+	DroppedCount() int64
+}
+
+type batchWriter interface {
+	WriteBatch(ctx context.Context, encoded [][]byte, events []*core.Event) error
+}
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
@@ -113,6 +125,7 @@ func TestBatchSinkReturnsRequestErrors(t *testing.T) {
 
 func TestBatchSinkFlushesBatchesAndHonorsHeaders(t *testing.T) {
 	var mu sync.Mutex
+	var methods []string
 	var bodies [][]byte
 	var encodings []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,6 +141,7 @@ func TestBatchSinkFlushesBatchesAndHonorsHeaders(t *testing.T) {
 			t.Errorf("X-Test = %q", r.Header.Get("X-Test"))
 		}
 		mu.Lock()
+		methods = append(methods, r.Method)
 		bodies = append(bodies, body)
 		encodings = append(encodings, r.Header.Get("Content-Encoding"))
 		mu.Unlock()
@@ -155,7 +169,10 @@ func TestBatchSinkFlushesBatchesAndHonorsHeaders(t *testing.T) {
 	if err := got.WriteEvent(ctx, []byte("two\n"), nil); err != nil {
 		t.Fatalf("second WriteEvent: %v", err)
 	}
-	impl := got.(*sink)
+	impl, ok := got.(batchWriter)
+	if !ok {
+		t.Fatalf("sink %T does not implement WriteBatch", got)
+	}
 	if err := impl.WriteBatch(ctx, nil, nil); err != nil {
 		t.Fatalf("empty WriteBatch: %v", err)
 	}
@@ -173,6 +190,9 @@ func TestBatchSinkFlushesBatchesAndHonorsHeaders(t *testing.T) {
 	defer mu.Unlock()
 	if len(bodies) != 2 {
 		t.Fatalf("request count = %d, want 2", len(bodies))
+	}
+	if methods[0] != http.MethodPut || methods[1] != http.MethodPut {
+		t.Fatalf("request methods = %v, want [%s %s]", methods, http.MethodPut, http.MethodPut)
 	}
 	if string(bodies[0]) != "one\ntwo\n" || string(bodies[1]) != "three\n" {
 		t.Fatalf("request bodies = %q and %q", bodies[0], bodies[1])
@@ -309,7 +329,10 @@ func TestBatchSinkWriteBatchPreservesOrderAfterFailedFlush(t *testing.T) {
 	fail = false
 	mu.Unlock()
 
-	impl := got.(*sink)
+	impl, ok := got.(batchWriter)
+	if !ok {
+		t.Fatalf("sink %T does not implement WriteBatch", got)
+	}
 	if err := impl.WriteBatch(ctx, [][]byte{[]byte("second\n")}, nil); err != nil {
 		t.Fatalf("WriteBatch: %v", err)
 	}
@@ -331,24 +354,31 @@ func TestBatchSinkWriteBatchPreservesOrderAfterFailedFlush(t *testing.T) {
 // reported in mass-scan finding MASS-0514: every failed send used to fold all
 // concurrently buffered events back into the retained batch with no size cap.
 func TestBatchSinkCapsBufferOnSustainedFailures(t *testing.T) {
-	fail := true
+	var fail atomic.Bool
+	fail.Store(true)
+	var mu sync.Mutex
+	var delivered string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		if fail {
+		body, _ := io.ReadAll(r.Body)
+		if fail.Load() {
 			http.Error(w, "retry", http.StatusServiceUnavailable)
 			return
 		}
+		mu.Lock()
+		delivered += string(body)
+		mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer server.Close()
 
 	const events = 200
+	const maxBuffer = 4
 	dropped := make(chan struct{}, events)
 	got, err := New(Config{
 		URL:           server.URL,
 		BatchSize:     2,
 		FlushInterval: time.Hour,
-		MaxBufferSize: 4,
+		MaxBufferSize: maxBuffer,
 		OnDrop:        func(string) { dropped <- struct{}{} },
 	})
 	if err != nil {
@@ -361,28 +391,31 @@ func TestBatchSinkCapsBufferOnSustainedFailures(t *testing.T) {
 		_ = got.WriteEvent(context.Background(), []byte(fmt.Sprintf("event-%03d\n", i)), nil)
 	}
 
-	impl := got.(*sink)
-	impl.mu.Lock()
-	buffered := len(impl.buf)
-	var last string
-	if buffered > 0 {
-		last = string(impl.buf[buffered-1])
+	inspector, ok := got.(bufferInspector)
+	if !ok {
+		t.Fatalf("sink %T does not expose Size/DroppedCount", got)
 	}
-	cap := impl.cfg.MaxBufferSize
-	impl.mu.Unlock()
-
-	if buffered > cap {
-		t.Fatalf("buffered events = %d, want <= cap %d (unbounded growth on sustained failures)", buffered, cap)
+	buffered := inspector.Size()
+	if buffered > maxBuffer {
+		t.Fatalf("buffered events = %d, want <= cap %d (unbounded growth on sustained failures)", buffered, maxBuffer)
 	}
-	if last != fmt.Sprintf("event-%03d\n", events-1) {
-		t.Fatalf("newest retained event = %q, want %q (oldest should be dropped first)", last, fmt.Sprintf("event-%03d\n", events-1))
-	}
-
 	if len(dropped) == 0 {
 		t.Fatal("no OnDrop notification for dropped events")
 	}
-	if got := impl.DroppedCount(); got != int64(len(dropped)) {
-		t.Fatalf("DroppedCount = %d, want %d OnDrop notifications", got, len(dropped))
+	if gotDrops := inspector.DroppedCount(); gotDrops != int64(len(dropped)) {
+		t.Fatalf("DroppedCount = %d, want %d OnDrop notifications", gotDrops, len(dropped))
+	}
+
+	fail.Store(false)
+	if err := got.Flush(context.Background()); err != nil {
+		t.Fatalf("Flush after recovery: %v", err)
+	}
+	mu.Lock()
+	gotDelivered := delivered
+	mu.Unlock()
+	wantNewest := fmt.Sprintf("event-%03d\n", events-1)
+	if !strings.HasSuffix(gotDelivered, wantNewest) {
+		t.Fatalf("delivered retained events = %q, want suffix %q (oldest should be dropped first)", gotDelivered, wantNewest)
 	}
 }
 
@@ -471,7 +504,11 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 			var bodies []*drainTrackingBody
 			client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 				calls++
-				body := &drainTrackingBody{reader: strings.NewReader("collector response payload")}
+				payload := `{"status":"accepted","accepted":1}`
+				if tc.wantErr {
+					payload = "collector response payload"
+				}
+				body := &drainTrackingBody{reader: strings.NewReader(payload)}
 				bodies = append(bodies, body)
 				return &http.Response{
 					StatusCode: tc.statusCode,
@@ -490,7 +527,7 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 			}
 
 			if tc.wantErr {
-				if err := got.(*sink).WriteEvent(context.Background(), []byte("event\n"), nil); err == nil || !strings.Contains(err.Error(), "502") {
+				if err := got.WriteEvent(context.Background(), []byte("event\n"), nil); err == nil || !strings.Contains(err.Error(), "502") {
 					t.Fatalf("WriteEvent error = %v, want 502", err)
 				}
 				if calls != 1 {
@@ -500,7 +537,11 @@ func TestBatchSinkDrainsResponseBodyForConnectionReuse(t *testing.T) {
 					t.Fatalf("Close error = %v, want 502", err)
 				}
 			} else {
-				if err := got.(*sink).WriteBatch(context.Background(), [][]byte{[]byte("event\n")}, nil); err != nil {
+				bw, ok := got.(batchWriter)
+				if !ok {
+					t.Fatalf("sink %T does not implement WriteBatch", got)
+				}
+				if err := bw.WriteBatch(context.Background(), [][]byte{[]byte("event\n")}, nil); err != nil {
 					t.Fatalf("WriteBatch: %v", err)
 				}
 				if err := got.Close(context.Background()); err != nil {

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	lozacortex "github.com/astraive/loza/cortex"
+	"github.com/astraive/loza/cortex/internal/alerts"
+	"github.com/astraive/loza/cortex/internal/collectorbridge"
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/correlation"
 	"github.com/astraive/loza/cortex/internal/graph"
@@ -46,21 +48,26 @@ const (
 )
 
 type Server struct {
-	config      *config.Config
-	processor   *processor.EventProcessor
-	analyzer    *correlation.Analyzer
-	topology    *topology.Resolver
-	graph       *graph.Builder
-	match       matcher.SignatureService
-	remediation *learner.Learner
-	recon       *reconstructor.IncidentReconstructor
-	graphql     *GraphQLServer
-	storage     storage.Storage
-	incidents   storage.IncidentStore
-	signatures  storage.SignatureStore
-	auth        *middleware.AuthMiddleware
-	rateLimit   *middleware.RateLimiter
-	ready       bool
+	config         *config.Config
+	processor      *processor.EventProcessor
+	analyzer       *correlation.Analyzer
+	topology       *topology.Resolver
+	graph          *graph.Builder
+	match          matcher.SignatureService
+	remediation    *learner.Learner
+	recon          *reconstructor.IncidentReconstructor
+	graphql        *GraphQLServer
+	storage        storage.Storage
+	incidents      storage.IncidentStore
+	signatures     storage.SignatureStore
+	alertStore     storage.AlertStore
+	alertNotifier  *alerts.Notifier
+	alertEvaluator *alerts.Evaluator
+	alertScheduler *alerts.Scheduler
+	alertHub       *wsAlertHub
+	auth           *middleware.AuthMiddleware
+	rateLimit      *middleware.RateLimiter
+	ready          bool
 }
 
 func NewServer(cfg *config.Config, stor storage.Storage, graphStore ...storage.GraphStore) *Server {
@@ -132,25 +139,70 @@ func NewServer(cfg *config.Config, stor storage.Storage, graphStore ...storage.G
 		rateLimit = middleware.NewRateLimiter(cfg.RateLimit.PerAPIKeyRPM, cfg.RateLimit.PerIPRPM, rlOpts...)
 	}
 
+	alertHub := newWSAlertHub()
+	alertStore := stor.Alerts()
+	var (
+		alertNotifier  *alerts.Notifier
+		alertEvaluator *alerts.Evaluator
+		alertScheduler *alerts.Scheduler
+	)
+	if alertStore != nil {
+		alertNotifier = alerts.NewNotifier(cfg.Alerts, alertStore)
+		var bridgeClient *collectorbridge.Client
+		if strings.TrimSpace(cfg.Collector.URL) != "" || strings.TrimSpace(cfg.Collector.DSN) != "" {
+			bridgeClient = collectorbridge.NewClient(cfg.Collector)
+		}
+		alertEvaluator = alerts.NewEvaluator(
+			cfg.Alerts,
+			alertStore,
+			stor.Incidents(),
+			alerts.NewBridgeQueryExecutor(bridgeClient),
+			alertNotifier,
+			alertHub.broadcast,
+		)
+		alertScheduler = alerts.NewScheduler(cfg.Alerts, alertStore, alertEvaluator)
+	}
+
 	s := &Server{
-		config:      cfg,
-		processor:   eventProc,
-		analyzer:    analyzer,
-		topology:    topology,
-		graph:       graphBuilder,
-		match:       matching,
-		remediation: remediation,
-		recon:       recon,
-		graphql:     graphqlServer,
-		storage:     stor,
-		incidents:   stor.Incidents(),
-		signatures:  stor.Signatures(),
-		auth:        authMiddleware,
-		rateLimit:   rateLimit,
-		ready:       true,
+		config:         cfg,
+		processor:      eventProc,
+		analyzer:       analyzer,
+		topology:       topology,
+		graph:          graphBuilder,
+		match:          matching,
+		remediation:    remediation,
+		recon:          recon,
+		graphql:        graphqlServer,
+		storage:        stor,
+		incidents:      stor.Incidents(),
+		signatures:     stor.Signatures(),
+		alertStore:     alertStore,
+		alertNotifier:  alertNotifier,
+		alertEvaluator: alertEvaluator,
+		alertScheduler: alertScheduler,
+		alertHub:       alertHub,
+		auth:           authMiddleware,
+		rateLimit:      rateLimit,
+		ready:          true,
 	}
 
 	return s
+}
+
+// SetAlertQueryExecutor overrides the alert LQL query executor (used in tests).
+func (s *Server) SetAlertQueryExecutor(exec alerts.QueryExecutor) {
+	if s.alertStore == nil {
+		return
+	}
+	s.alertEvaluator = alerts.NewEvaluator(
+		s.config.Alerts,
+		s.alertStore,
+		s.incidents,
+		exec,
+		s.alertNotifier,
+		s.alertHub.broadcast,
+	)
+	s.alertScheduler = alerts.NewScheduler(s.config.Alerts, s.alertStore, s.alertEvaluator)
 }
 
 // Stop releases background resources owned by the server. It stops the rate
@@ -185,14 +237,38 @@ func (s *Server) analyzerState() string {
 	return string(s.analyzer.State())
 }
 
+// StartAlertScheduler launches the background alert scheduler under ctx and
+// returns a channel that closes when the scheduler stops.
+func (s *Server) StartAlertScheduler(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	if s.alertScheduler == nil || !s.alertScheduler.Enabled() {
+		close(done)
+		return done
+	}
+	go func() {
+		defer close(done)
+		s.alertScheduler.Run(ctx)
+	}()
+	return done
+}
+
+func (s *Server) alertSchedulerState() string {
+	if s.alertScheduler == nil {
+		return "not configured"
+	}
+	return string(s.alertScheduler.State())
+}
+
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 
 	var allowedOrigins []string
+	var allowLocalhost bool
 	if s.config != nil {
 		allowedOrigins = s.config.Server.AllowedOrigins
+		allowLocalhost = s.config.Server.DevAllowLocalhostOrigins
 	}
-	r.Use(middleware.CORS(allowedOrigins))
+	r.Use(middleware.CORS(allowedOrigins, allowLocalhost))
 	r.Use(middleware.SecurityHeaders)
 	r.Use(httpmiddleware.RequestID)
 	// NOTE: Do not install chi's RealIP middleware here. It unconditionally
@@ -254,6 +330,24 @@ func (s *Server) Router() http.Handler {
 		rg.With(requireReader).Get("/graph/service/{service}", s.ServiceGraph)
 		rg.With(requireReader).Get("/graph/incident/{incident_id}", s.IncidentGraph)
 
+		// Alert monitors, history, silences, and notification channels
+		rg.With(requireReader).Get("/alerts/monitors", s.ListAlertMonitors)
+		rg.With(requireWriter).Post("/alerts/monitors", s.CreateAlertMonitor)
+		rg.With(requireReader).Get("/alerts/monitors/{monitor_id}", s.GetAlertMonitor)
+		rg.With(requireWriter).Put("/alerts/monitors/{monitor_id}", s.UpdateAlertMonitor)
+		rg.With(requireWriter).Delete("/alerts/monitors/{monitor_id}", s.DeleteAlertMonitor)
+		rg.With(requireWriter).Post("/alerts/monitors/{monitor_id}/test", s.TestAlertMonitor)
+		rg.With(requireWriter).Post("/alerts/monitors/{monitor_id}/silence", s.SilenceAlertMonitor)
+		rg.With(requireWriter).Delete("/alerts/monitors/{monitor_id}/silence", s.UnsilenceAlertMonitor)
+		rg.With(requireReader).Get("/alerts/monitors/{monitor_id}/history", s.GetAlertMonitorHistory)
+		rg.With(requireReader).Get("/alerts/history", s.ListAlertHistory)
+
+		rg.With(requireReader).Get("/alerts/channels", s.ListAlertChannels)
+		rg.With(requireWriter).Post("/alerts/channels", s.CreateAlertChannel)
+		rg.With(requireWriter).Put("/alerts/channels/{channel_id}", s.UpdateAlertChannel)
+		rg.With(requireWriter).Delete("/alerts/channels/{channel_id}", s.DeleteAlertChannel)
+		rg.With(requireWriter).Post("/alerts/channels/{channel_id}/test", s.TestAlertChannel)
+
 		// GraphQL and WebSocket: reader role required
 		rg.With(requireReader).Handle("/graphql", s.graphql.Handler())
 		rg.With(requireReader).Handle("/ws", s.WebSocketHandler())
@@ -291,8 +385,9 @@ func (s *Server) Readyz(w http.ResponseWriter, r *http.Request) {
 		checks["processor"] = "not initialized"
 	}
 
-	// Report the correlation analyzer lifecycle state (informational).
+	// Report the correlation analyzer and alert scheduler lifecycle states (informational).
 	checks["correlation_analyzer"] = s.analyzerState()
+	checks["alert_scheduler"] = s.alertSchedulerState()
 
 	// Verify storage is responsive with a lightweight query.
 	if s.incidents == nil {

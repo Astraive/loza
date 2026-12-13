@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/spec/dsn"
+	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
 // ── Field naming ──────────────────────────────────────────────────────────────
@@ -556,6 +557,12 @@ func (c Config) WithMaxAttrCount(max int) Config {
 	return c
 }
 
+// WithMaxAttrsDepth sets the maximum nesting depth for event attributes.
+func (c Config) WithMaxAttrsDepth(max int) Config {
+	c.Security.MaxAttrsDepth = max
+	return c
+}
+
 // WithDropOversizedEvents enables or disables dropping of events that exceed max_event_bytes.
 func (c Config) WithDropOversizedEvents(drop bool) Config {
 	c.Security.DropOversizedEvents = drop
@@ -702,6 +709,12 @@ func (c Config) Validate() error {
 		return &ConfigValidationError{
 			Field:   "Security.MaxAttrCount",
 			Problem: fmt.Sprintf("must be >= 0 (got %d)", c.Security.MaxAttrCount),
+		}
+	}
+	if c.Security.MaxAttrsDepth < 0 {
+		return &ConfigValidationError{
+			Field:   "Security.MaxAttrsDepth",
+			Problem: fmt.Sprintf("must be >= 0 (got %d)", c.Security.MaxAttrsDepth),
 		}
 	}
 	if endpointURL, err := url.Parse(strings.TrimSpace(c.CollectorURL)); err == nil &&
@@ -881,9 +894,10 @@ func Dev() Config {
 		Security: SecurityConfig{
 			RedactByDefault:     false,
 			AllowPII:            true,
-			MaxFieldBytes:       4096,
-			MaxEventBytes:       256 * 1024,
+			MaxFieldBytes:       speccontract.MaxAttrValueLength,
+			MaxEventBytes:       speccontract.MaxEventBytes,
 			MaxAttrCount:        512,
+			MaxAttrsDepth:       speccontract.MaxAttrsDepth,
 			DropOversizedEvents: true,
 		},
 		IDGen: getGlobalIDGen(),
@@ -930,9 +944,10 @@ func Production() Config {
 		Security: SecurityConfig{
 			RedactByDefault:     true,
 			AllowPII:            false,
-			MaxFieldBytes:       4096,
-			MaxEventBytes:       256 * 1024,
+			MaxFieldBytes:       speccontract.MaxAttrValueLength,
+			MaxEventBytes:       speccontract.MaxEventBytes,
 			MaxAttrCount:        512,
+			MaxAttrsDepth:       speccontract.MaxAttrsDepth,
 			DropOversizedEvents: true,
 		},
 		IDGen: getGlobalIDGen(),
@@ -972,9 +987,10 @@ func Test() Config {
 		Security: SecurityConfig{
 			RedactByDefault:     false,
 			AllowPII:            true,
-			MaxFieldBytes:       4096,
-			MaxEventBytes:       256 * 1024,
+			MaxFieldBytes:       speccontract.MaxAttrValueLength,
+			MaxEventBytes:       speccontract.MaxEventBytes,
 			MaxAttrCount:        512,
+			MaxAttrsDepth:       speccontract.MaxAttrsDepth,
 			DropOversizedEvents: true,
 		},
 		IDGen: getGlobalIDGen(),
@@ -1260,9 +1276,10 @@ func NewClient(cfg Config) (*Logger, error) {
 		Security: SecurityConfig{
 			RedactByDefault:     true,
 			AllowPII:            false,
-			MaxFieldBytes:       4096,
-			MaxEventBytes:       256 * 1024,
+			MaxFieldBytes:       speccontract.MaxAttrValueLength,
+			MaxEventBytes:       speccontract.MaxEventBytes,
 			MaxAttrCount:        512,
+			MaxAttrsDepth:       speccontract.MaxAttrsDepth,
 			DropOversizedEvents: true,
 		},
 		IDGen: getGlobalIDGen(),
@@ -1507,7 +1524,7 @@ func mergeCodeConfig(base, code Config) Config {
 		}
 	}
 	// Merge security config if any field is set
-	if code.Security.MaxFieldBytes != 0 || code.Security.MaxEventBytes != 0 || code.Security.MaxAttrCount != 0 {
+	if code.Security.MaxFieldBytes != 0 || code.Security.MaxEventBytes != 0 || code.Security.MaxAttrCount != 0 || code.Security.MaxAttrsDepth != 0 {
 		base.Security = code.Security
 	}
 	if code.codeSetRedactByDefault {
