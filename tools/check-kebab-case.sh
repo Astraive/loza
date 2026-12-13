@@ -13,7 +13,7 @@ VIOLATIONS=0
 is_exempt_basename() {
     local basename="$1"
     case "${basename}" in
-        CHANGELOG.md|README.md|RELEASE.md|LICENSE|LICENSE.md|SECURITY.md) return 0 ;;
+        AGENTS.md|CHANGELOG.md|README.md|RELEASE.md|LICENSE|LICENSE.md|SECURITY.md) return 0 ;;
         *) return 1 ;;
     esac
 }

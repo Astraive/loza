@@ -106,6 +106,7 @@ class CheckKebabCaseTests(unittest.TestCase):
     def test_exempt_standard_legacy_and_versioned_reports_pass(self) -> None:
         result = self.run_kebab_checker(
             (
+                "AGENTS.md",
                 "README.md",
                 "CHANGELOG.md",
                 "cortex/SECURITY.md",

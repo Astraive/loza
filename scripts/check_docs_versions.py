@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Check documentation for version drift and required historical banners.
+"""Check documentation for version drift, required historical banners, and broken links.
 
-The check has three parts:
+The check has five parts:
 
 1. Every report listed in ``HISTORICAL_DOCS`` must carry a
    ``Status: HISTORICAL`` banner so readers cannot mistake stale CRITICAL/BLOCK
@@ -10,6 +10,10 @@ The check has three parts:
    must not advertise a version older than the top entry in ``CHANGELOG.md``.
 3. Every component listed in ``release.yaml`` must have a manifest version
    that matches the top release entry in its component ``CHANGELOG.md``.
+4. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
+   declared package version (for example ``sdks/py/pyproject.toml``).
+5. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
+   files or directories with exact case sensitivity.
 
 Historical reports, migration guides and release notes intentionally mention
 old versions, so they are deliberately excluded from the claim scan.
@@ -20,9 +24,15 @@ Exit status is 0 when all checks pass, 1 otherwise. No third-party deps.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -39,6 +49,18 @@ HISTORICAL_DOCS = (
 CURRENT_FACING_DOCS = (
     "README.md",
     "docs/security.md",
+)
+
+SDK_VERSION_SOURCES = (
+    ("sdks/py/README.md", "sdks/py/pyproject.toml"),
+)
+
+LINK_CHECKED_DOCS = (
+    "sdks/py/README.md",
+    "docs/sdk-comparison.md",
+    "sdks/go/README.md",
+    "examples/README.md",
+    "sdks/py/examples/README.md",
 )
 
 CHANGELOG_VERSION_RE = re.compile(r"^##\s*\[(?P<version>\d+\.\d+\.\d+)\]", re.MULTILINE)
@@ -61,6 +83,13 @@ VERSION_CLAIM_PATTERNS = (
         re.IGNORECASE,
     ),
 )
+
+SDK_STATUS_VERSION_RE = re.compile(
+    r"\*\*Status\*\*:[^\n]*\(v(?P<version>\d+\.\d+\.\d+)\)"
+)
+PYPROJECT_VERSION_RE = re.compile(r'^version\s*=\s*"(?P<version>\d+\.\d+\.\d+)"', re.MULTILINE)
+INLINE_CODE_RE = re.compile(r"`[^`]*`")
+MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\((?P<target>[^)]+)\)")
 
 
 def parse_version(version: str) -> tuple[int, int, int]:
@@ -156,6 +185,22 @@ def check_component_versions(root: Path, release_file: str = "release.yaml") -> 
     return errors
 
 
+def pyproject_version(pyproject_text: str) -> str:
+    """Extract ``[project].version`` from a pyproject.toml string."""
+    if tomllib is not None:
+        data = tomllib.loads(pyproject_text)
+        project = data.get("project", {})
+        version = project.get("version")
+        if isinstance(version, str) and version:
+            return version
+        raise ValueError("could not find [project].version in pyproject.toml")
+
+    match = PYPROJECT_VERSION_RE.search(pyproject_text)
+    if match is None:
+        raise ValueError("could not find version = \"X.Y.Z\" in pyproject.toml")
+    return match.group("version")
+
+
 def check_historical_banners(root: Path, docs: tuple[str, ...] = HISTORICAL_DOCS) -> list[str]:
     """Return one error per historical report missing its banner."""
     errors: list[str] = []
@@ -194,6 +239,118 @@ def check_version_claims(
     return errors
 
 
+def check_sdk_readme_versions(
+    root: Path,
+    sources: tuple[tuple[str, str], ...] = SDK_VERSION_SOURCES,
+) -> list[str]:
+    """Return one error per SDK README whose status version drifts from pyproject.toml."""
+    errors: list[str] = []
+    for readme_rel, pyproject_rel in sources:
+        readme_path = root / readme_rel
+        pyproject_path = root / pyproject_rel
+        if not pyproject_path.is_file():
+            errors.append(f"{pyproject_rel}: version source file is missing")
+            continue
+        if not readme_path.is_file():
+            errors.append(f"{readme_rel}: SDK README is missing")
+            continue
+        try:
+            expected = pyproject_version(pyproject_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            errors.append(f"{pyproject_rel}: {exc}")
+            continue
+        match = SDK_STATUS_VERSION_RE.search(readme_path.read_text(encoding="utf-8"))
+        if match is None:
+            errors.append(
+                f"{readme_rel}: missing '**Status**: ... (vX.Y.Z)' version header"
+            )
+            continue
+        found = match.group("version")
+        if found != expected:
+            errors.append(
+                f"{readme_rel}: status version v{found} does not match "
+                f"{pyproject_rel} version v{expected}"
+            )
+    return errors
+
+
+def _exists_exact_case(target: Path, stop_at: Path) -> bool:
+    """Verify ``target`` exists on disk with exact case for every path component."""
+    if not target.exists():
+        return False
+    norm_target = Path(os.path.normpath(str(target)))
+    norm_stop = Path(os.path.normpath(str(stop_at)))
+    try:
+        rel_parts = norm_target.relative_to(norm_stop).parts
+        cur = norm_stop
+    except ValueError:
+        rel_parts = norm_target.parts[1:]
+        cur = Path(norm_target.anchor or "/")
+    for part in rel_parts:
+        try:
+            entries = os.listdir(cur)
+        except OSError:
+            return False
+        if part not in entries:
+            return False
+        cur = cur / part
+    return True
+
+
+def _normalize_link_target(raw_target: str) -> str:
+    """Strip surrounding angle brackets, optional title, query, and fragment."""
+    target = raw_target.strip()
+    if target.startswith("<") and ">" in target:
+        target = target[1 : target.index(">")].strip()
+    else:
+        target = target.split()[0] if target else ""
+    target = target.split("#", 1)[0].split("?", 1)[0]
+    return target
+
+
+def check_relative_links(
+    root: Path,
+    docs: tuple[str, ...] = LINK_CHECKED_DOCS,
+) -> list[str]:
+    """Return one error per broken or case-mismatched relative markdown link."""
+    errors: list[str] = []
+    resolved_root = root.resolve()
+    for rel in docs:
+        path = resolved_root / rel
+        if not path.is_file():
+            errors.append(f"{rel}: link-checked doc is missing")
+            continue
+        in_fence = False
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            cleaned = INLINE_CODE_RE.sub("", line)
+            for match in MARKDOWN_LINK_RE.finditer(cleaned):
+                raw_target = match.group("target").strip()
+                if (
+                    not raw_target
+                    or raw_target.startswith("#")
+                    or raw_target.startswith("http://")
+                    or raw_target.startswith("https://")
+                    or raw_target.startswith("mailto:")
+                    or raw_target.startswith("tel:")
+                ):
+                    continue
+                target = _normalize_link_target(raw_target)
+                if not target:
+                    continue
+                resolved_target = Path(os.path.normpath(str(path.parent / target)))
+                if not _exists_exact_case(resolved_target, resolved_root):
+                    errors.append(
+                        f"{rel}:{lineno}: broken relative link '{raw_target}'"
+                    )
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -217,14 +374,17 @@ def main(argv: list[str] | None = None) -> int:
     errors = check_historical_banners(args.root)
     errors += check_version_claims(args.root, version)
     errors += check_component_versions(args.root)
+    errors += check_sdk_readme_versions(args.root)
+    errors += check_relative_links(args.root)
     if errors:
-        print("FAIL: docs version-drift check")
+        print("FAIL: docs version-drift and link check")
         for error in errors:
             print(f"  - {error}")
         return 1
 
     print(
-        f"OK: historical banners present, current-version claims and component changelogs match v{version}"
+        f"OK: historical banners, version claims and component changelogs (v{version}), "
+        "SDK README versions, and relative links verified"
     )
     return 0
 
