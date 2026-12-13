@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/url"
 	"strconv"
@@ -270,6 +269,87 @@ func (s *PostgresStorage) Init(ctx context.Context) error {
 		timestamp TIMESTAMP NOT NULL,
 		notes TEXT
 	);
+
+	CREATE TABLE IF NOT EXISTS alert_monitors (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		description TEXT,
+		query TEXT NOT NULL,
+		operator TEXT NOT NULL,
+		threshold DOUBLE PRECISION NOT NULL,
+		recovery_threshold DOUBLE PRECISION,
+		window_expr TEXT NOT NULL,
+		interval_seconds INTEGER NOT NULL,
+		severity TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		icon TEXT,
+		channel_ids JSONB,
+		state TEXT NOT NULL,
+		last_value DOUBLE PRECISION,
+		last_evaluated_at TIMESTAMP,
+		last_transition_at TIMESTAMP,
+		last_error TEXT,
+		incident_id TEXT,
+		silenced_until TIMESTAMP,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_channels (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		config JSONB,
+		secrets JSONB,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_silences (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		reason TEXT,
+		created_by TEXT,
+		starts_at TIMESTAMP NOT NULL,
+		ends_at TIMESTAMP NOT NULL,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_silences_monitor ON alert_silences(monitor_id, ends_at);
+
+	CREATE TABLE IF NOT EXISTS alert_evaluations (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		monitor_name TEXT NOT NULL,
+		severity TEXT NOT NULL,
+		state TEXT NOT NULL,
+		previous_state TEXT NOT NULL,
+		transitioned BOOLEAN NOT NULL,
+		value DOUBLE PRECISION,
+		threshold DOUBLE PRECISION NOT NULL,
+		duration_ms BIGINT NOT NULL,
+		error TEXT,
+		incident_id TEXT,
+		silenced BOOLEAN NOT NULL,
+		evaluated_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_evaluations_monitor ON alert_evaluations(monitor_id, evaluated_at);
+
+	CREATE TABLE IF NOT EXISTS alert_deliveries (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		evaluation_id TEXT,
+		channel_id TEXT NOT NULL,
+		channel_name TEXT NOT NULL,
+		channel_type TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL,
+		http_status INTEGER,
+		error TEXT,
+		delivered_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_deliveries_monitor ON alert_deliveries(monitor_id, delivered_at);
 	`
 
 	_, err := s.db.ExecContext(ctx, schema)
@@ -308,77 +388,34 @@ func (s *PostgresStorage) Feedback() FeedbackStore {
 	return &PostgresFeedbackStore{db: s.db}
 }
 
+func (s *PostgresStorage) Alerts() AlertStore {
+	return &PostgresAlertStore{db: s.db}
+}
+
 type PostgresEventStore struct {
 	db *sql.DB
 }
 
+func (s *PostgresEventStore) sql() sqlEventStore {
+	return sqlEventStore{db: s.db, dialect: postgresDialect}
+}
 func (s *PostgresEventStore) Save(ctx context.Context, event *models.Event, lifecycle *LifecycleData) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
-			schema_version, event_version, event, kind, level, outcome, duration_ms,
-			trace_id, span_id, trace_flags, request_id,
-			http, "user", tenant, attrs, error,
-			checkpoints, processes, groups, timers, links,
-			sdk_name, sdk_version, sdk_language,
-			raw, provenance, incident_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)`,
-		eventInsertArgs(event, lifecycle)...)
-	return err
+	return s.sql().Save(ctx, event, lifecycle)
 }
-
 func (s *PostgresEventStore) SaveBatch(ctx context.Context, events []*models.Event, lifecycles []*LifecycleData) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
-			schema_version, event_version, event, kind, level, outcome, duration_ms,
-			trace_id, span_id, trace_flags, request_id,
-			http, "user", tenant, attrs, error,
-			checkpoints, processes, groups, timers, links,
-			sdk_name, sdk_version, sdk_language,
-			raw, provenance, incident_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for i, e := range events {
-		var lifecycle *LifecycleData
-		if i < len(lifecycles) {
-			lifecycle = lifecycles[i]
-		}
-
-		if _, err := stmt.ExecContext(ctx, eventInsertArgs(e, lifecycle)...); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return s.sql().SaveBatch(ctx, events, lifecycles)
 }
-
-var pgSelectCols = "id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, \"user\", tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at"
-
 func (s *PostgresEventStore) Get(ctx context.Context, id string) (*models.Event, error) {
-	query := "SELECT " + pgSelectCols + " FROM events WHERE id = $1"
-	row := s.db.QueryRowContext(ctx, query, id)
-	return scanRowEvent(row)
+	return s.sql().Get(ctx, id)
 }
-
 func (s *PostgresEventStore) List(ctx context.Context, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "ORDER BY timestamp DESC LIMIT $1 OFFSET $2", limit, offset)
+	return s.sql().List(ctx, limit, offset)
 }
-
 func (s *PostgresEventStore) FindByTraceID(ctx context.Context, traceID string) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE trace_id = $1 ORDER BY timestamp", traceID)
+	return s.sql().FindByTraceID(ctx, traceID)
 }
-
 func (s *PostgresEventStore) FindByIncidentID(ctx context.Context, incidentID string) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE incident_id = $1 ORDER BY timestamp", incidentID)
+	return s.sql().FindByIncidentID(ctx, incidentID)
 }
 
 func (s *PostgresEventStore) FindTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error) {
@@ -436,98 +473,34 @@ func (s *PostgresEventStore) FindIncidentAnchorIDs(ctx context.Context, incident
 }
 
 func (s *PostgresEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
-	clause := "WHERE service = $1"
-	args := []any{service}
-	argIdx := 2
-
-	if from != "" {
-		clause += fmt.Sprintf(" AND timestamp >= $%d", argIdx)
-		args = append(args, from)
-		argIdx++
-	}
-	if to != "" {
-		clause += fmt.Sprintf(" AND timestamp <= $%d", argIdx)
-		args = append(args, to)
-	}
-	clause += " ORDER BY timestamp"
-
-	return queryEventRows(ctx, s.db, pgSelectCols, clause, args...)
+	return s.sql().FindByService(ctx, service, from, to)
 }
-
-// Lifecycle-aware query methods
 func (s *PostgresEventStore) FindByEventName(ctx context.Context, eventName string, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE event = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", eventName, limit, offset)
+	return s.sql().FindByEventName(ctx, eventName, limit, offset)
 }
-
 func (s *PostgresEventStore) FindByOutcome(ctx context.Context, outcome string, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE outcome = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", outcome, limit, offset)
+	return s.sql().FindByOutcome(ctx, outcome, limit, offset)
 }
-
 func (s *PostgresEventStore) FindByLevel(ctx context.Context, level string, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE level = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", level, limit, offset)
+	return s.sql().FindByLevel(ctx, level, limit, offset)
 }
-
 func (s *PostgresEventStore) FindByDurationRange(ctx context.Context, minMs, maxMs float64, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE duration_ms >= $1 AND duration_ms <= $2 ORDER BY duration_ms DESC LIMIT $3 OFFSET $4", minMs, maxMs, limit, offset)
+	return s.sql().FindByDurationRange(ctx, minMs, maxMs, limit, offset)
 }
-
 func (s *PostgresEventStore) FindByEnvironment(ctx context.Context, env string, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE environment = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", env, limit, offset)
+	return s.sql().FindByEnvironment(ctx, env, limit, offset)
 }
-
 func (s *PostgresEventStore) FindByRelease(ctx context.Context, release string, limit, offset int) ([]*models.Event, error) {
-	return queryEventRows(ctx, s.db, pgSelectCols, "WHERE release = $1 ORDER BY timestamp DESC LIMIT $2 OFFSET $3", release, limit, offset)
+	return s.sql().FindByRelease(ctx, release, limit, offset)
 }
-
 func (s *PostgresEventStore) CountByOutcome(ctx context.Context, service string, from, to time.Time) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT outcome, COUNT(*) as cnt FROM events WHERE service = $1 AND timestamp >= $2 AND timestamp <= $3 GROUP BY outcome", service, from, to)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := make(map[string]int64)
-	for rows.Next() {
-		var outcome string
-		var count int64
-		if err := rows.Scan(&outcome, &count); err != nil {
-			return nil, err
-		}
-		result[outcome] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return s.sql().CountByOutcome(ctx, service, from, to)
 }
-
 func (s *PostgresEventStore) CountByEventName(ctx context.Context, service string, from, to time.Time) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT event, COUNT(*) as cnt FROM events WHERE service = $1 AND timestamp >= $2 AND timestamp <= $3 AND event IS NOT NULL GROUP BY event", service, from, to)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := make(map[string]int64)
-	for rows.Next() {
-		var eventName string
-		var count int64
-		if err := rows.Scan(&eventName, &count); err != nil {
-			return nil, err
-		}
-		result[eventName] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return s.sql().CountByEventName(ctx, service, from, to)
 }
-
 func (s *PostgresEventStore) AverageDuration(ctx context.Context, eventName string, from, to time.Time) (float64, error) {
-	var avg sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, "SELECT AVG(duration_ms) FROM events WHERE event = $1 AND timestamp >= $2 AND timestamp <= $3 AND duration_ms IS NOT NULL", eventName, from, to).Scan(&avg)
-	if err != nil || !avg.Valid {
-		return 0, err
-	}
-	return avg.Float64, nil
+	return s.sql().AverageDuration(ctx, eventName, from, to)
 }
 
 func (s *PostgresEventStore) PercentileDuration(ctx context.Context, eventName string, percentile float64, from, to time.Time) (float64, error) {
@@ -540,43 +513,10 @@ func (s *PostgresEventStore) PercentileDuration(ctx context.Context, eventName s
 }
 
 func (s *PostgresEventStore) DistinctServices(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT service FROM events ORDER BY service")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var services []string
-	for rows.Next() {
-		var svc string
-		if err := rows.Scan(&svc); err != nil {
-			return nil, err
-		}
-		services = append(services, svc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return services, nil
+	return s.sql().DistinctServices(ctx)
 }
-
 func (s *PostgresEventStore) DistinctEventNames(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT event FROM events WHERE event IS NOT NULL ORDER BY event")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return names, nil
+	return s.sql().DistinctEventNames(ctx)
 }
 
 func (s *PostgresEventStore) ListLifecycleSummaries(ctx context.Context, filter *LifecycleFilter) ([]*models.LifecycleSummary, int, error) {
@@ -687,23 +627,14 @@ type PostgresTopologyStore struct {
 	db *sql.DB
 }
 
-func (s *PostgresTopologyStore) SaveAlias(ctx context.Context, alias *models.ServiceAlias) error {
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO topology_aliases (id, alias, canonical, valid_from, valid_to, created_at) VALUES ($1, $2, $3, $4, $5, $6)",
-		alias.ID, alias.Alias, alias.Canonical, alias.ValidFrom, alias.ValidTo, time.Now())
-	return err
+func (s *PostgresTopologyStore) sql() sqlTopologyStore {
+	return sqlTopologyStore{db: s.db, dialect: postgresDialect}
 }
-
+func (s *PostgresTopologyStore) SaveAlias(ctx context.Context, alias *models.ServiceAlias) error {
+	return s.sql().SaveAlias(ctx, alias)
+}
 func (s *PostgresTopologyStore) GetAlias(ctx context.Context, alias string, timestamp string) (*models.ServiceAlias, error) {
-	ts, err := parseTopologyTimestamp(timestamp)
-	if err != nil {
-		return nil, err
-	}
-	var a models.ServiceAlias
-	err = s.db.QueryRowContext(ctx,
-		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = $1 AND valid_from <= $2 AND (valid_to IS NULL OR valid_to > $2) ORDER BY valid_from DESC LIMIT 1",
-		alias, ts).Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt)
-	return &a, err
+	return s.sql().GetAlias(ctx, alias, timestamp)
 }
 
 func (s *PostgresTopologyStore) GetAliasesBatch(ctx context.Context, aliases []string) (map[string][]*models.ServiceAlias, error) {
@@ -735,202 +666,33 @@ func (s *PostgresTopologyStore) GetAliasesBatch(ctx context.Context, aliases []s
 }
 
 func (s *PostgresTopologyStore) GetHistory(ctx context.Context, service string) ([]*models.ServiceAlias, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = $1 OR canonical = $1 ORDER BY valid_from",
-		service)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var aliases []*models.ServiceAlias
-	for rows.Next() {
-		var a models.ServiceAlias
-		if err := rows.Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt); err != nil {
-			return nil, err
-		}
-		aliases = append(aliases, &a)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return aliases, nil
+	return s.sql().GetHistory(ctx, service)
 }
 
 type PostgresGraphStore struct {
 	db *sql.DB
 }
 
+func (s *PostgresGraphStore) sql() sqlGraphStore {
+	return sqlGraphStore{db: s.db, dialect: postgresDialect}
+}
 func (s *PostgresGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
-	attrsJSON, _ := json.Marshal(node.Attributes)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at",
-		node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, time.Now())
-	return err
+	return s.sql().SaveNode(ctx, node)
 }
-
 func (s *PostgresGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
-	var node models.Node
-	var attrsJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes WHERE id = $1", id).
-		Scan(&node.ID, &node.Type, &node.Label, &attrsJSON, &node.CreatedAt, &node.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: graph node %q", ErrNotFound, id)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(attrsJSON, &node.Attributes); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal node attributes")
-	}
-	return &node, nil
+	return s.sql().GetNode(ctx, id)
 }
-
 func (s *PostgresGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
-	query := "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes"
-	var args []interface{}
-	if nodeType != "" {
-		query += " WHERE type = $1"
-		args = append(args, nodeType)
-	}
-	query += fmt.Sprintf(" LIMIT $%d", len(args)+1)
-	args = append(args, limit)
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var nodes []*models.Node
-	for rows.Next() {
-		var node models.Node
-		var attrsJSON []byte
-		if err := rows.Scan(&node.ID, &node.Type, &node.Label, &attrsJSON, &node.CreatedAt, &node.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(attrsJSON, &node.Attributes); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal node attributes")
-		}
-		nodes = append(nodes, &node)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return nodes, nil
+	return s.sql().ListNodes(ctx, nodeType, limit)
 }
-
 func (s *PostgresGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
-	attrsJSON, _ := json.Marshal(edge.Attributes)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (id) DO NOTHING",
-		edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, time.Now())
-	return err
+	return s.sql().SaveEdge(ctx, edge)
 }
-
 func (s *PostgresGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
-	dedupNodes := deduplicateNodesByID(nodes)
-	dedupEdges := deduplicateEdgesByID(edges)
-	if len(dedupNodes) == 0 && len(dedupEdges) == 0 {
-		return nil
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	now := time.Now()
-	for start := 0; start < len(dedupNodes); start += graphBatchChunkSize {
-		end := start + graphBatchChunkSize
-		if end > len(dedupNodes) {
-			end = len(dedupNodes)
-		}
-		chunk := dedupNodes[start:end]
-
-		var b strings.Builder
-		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*6)
-		for i, node := range chunk {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			base := i * 6
-			fmt.Fprintf(&b, "($%d, $%d, $%d, $%d, $%d, $%d)", base+1, base+2, base+3, base+4, base+5, base+6)
-			attrsJSON, _ := json.Marshal(node.Attributes)
-			args = append(args, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, now)
-		}
-		b.WriteString(" ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at")
-
-		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
-			return err
-		}
-	}
-
-	for start := 0; start < len(dedupEdges); start += graphBatchChunkSize {
-		end := start + graphBatchChunkSize
-		if end > len(dedupEdges) {
-			end = len(dedupEdges)
-		}
-		chunk := dedupEdges[start:end]
-
-		var b strings.Builder
-		b.WriteString("INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*7)
-		for i, edge := range chunk {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			base := i * 7
-			fmt.Fprintf(&b, "($%d, $%d, $%d, $%d, $%d, $%d, $%d)", base+1, base+2, base+3, base+4, base+5, base+6, base+7)
-			attrsJSON, _ := json.Marshal(edge.Attributes)
-			createdAt := edge.CreatedAt
-			if createdAt.IsZero() {
-				createdAt = now
-			}
-			args = append(args, edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, createdAt)
-		}
-		b.WriteString(" ON CONFLICT (id) DO NOTHING")
-
-		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return s.sql().SaveBatch(ctx, nodes, edges)
 }
-
 func (s *PostgresGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
-	args := []interface{}{nodeID}
-	query := "SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE (from_node_id = $1 OR to_node_id = $1)"
-	if edgeType != "" {
-		query += " AND type = $2"
-		args = append(args, edgeType)
-	}
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var edges []*models.Edge
-	for rows.Next() {
-		var edge models.Edge
-		var attrsJSON []byte
-		if err := rows.Scan(&edge.ID, &edge.FromNodeID, &edge.ToNodeID, &edge.Type, &edge.Weight, &attrsJSON, &edge.CreatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(attrsJSON, &edge.Attributes); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal edge attributes")
-		}
-		edges = append(edges, &edge)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return edges, nil
+	return s.sql().GetEdges(ctx, nodeID, edgeType)
 }
 
 func (s *PostgresGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
@@ -1025,228 +787,49 @@ type PostgresIncidentStore struct {
 	db *sql.DB
 }
 
+func (s *PostgresIncidentStore) sql() sqlIncidentStore {
+	return sqlIncidentStore{db: s.db, dialect: postgresDialect}
+}
 func (s *PostgresIncidentStore) Save(ctx context.Context, incident *models.Incident) error {
-	servicesJSON, _ := json.Marshal(incident.AffectedServices)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO incidents (id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, resolved_at = EXCLUDED.resolved_at",
-		incident.ID, incident.Timestamp, incident.SignatureID, incident.Status, incident.Severity, incident.PrimaryService, servicesJSON, time.Now(), incident.ResolvedAt)
-	return err
+	return s.sql().Save(ctx, incident)
 }
-
 func (s *PostgresIncidentStore) Get(ctx context.Context, id string) (*models.Incident, error) {
-	var inc models.Incident
-	var servicesJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE id = $1", id).
-		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: incident %q", ErrNotFound, id)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal incident affected services")
-	}
-	return &inc, nil
+	return s.sql().Get(ctx, id)
 }
-
 func (s *PostgresIncidentStore) GetBySignature(ctx context.Context, signatureID string) (*models.Incident, error) {
-	var inc models.Incident
-	var servicesJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE signature_id = $1 LIMIT 1", signatureID).
-		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: incident for signature %q", ErrNotFound, signatureID)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal incident affected services")
-	}
-	return &inc, nil
+	return s.sql().GetBySignature(ctx, signatureID)
 }
-
 func (s *PostgresIncidentStore) List(ctx context.Context, limit, offset int) ([]*models.Incident, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents ORDER BY timestamp DESC LIMIT $1 OFFSET $2", limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var incidents []*models.Incident
-	for rows.Next() {
-		var inc models.Incident
-		var servicesJSON []byte
-		if err := rows.Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal incident affected services")
-		}
-		incidents = append(incidents, &inc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return incidents, nil
+	return s.sql().List(ctx, limit, offset)
 }
 
 type PostgresSignatureStore struct {
 	db *sql.DB
 }
 
+func (s *PostgresSignatureStore) sql() sqlSignatureStore {
+	return sqlSignatureStore{db: s.db, dialect: postgresDialect}
+}
 func (s *PostgresSignatureStore) Save(ctx context.Context, sig *models.IncidentSignature) error {
-	rolesJSON, _ := json.Marshal(sig.ServiceRoles)
-	symptomsJSON, _ := json.Marshal(sig.Symptoms)
-	patternJSON, _ := json.Marshal(sig.TemporalPattern)
-	remediationJSON, _ := json.Marshal(sig.Remediation)
-	vectorJSON, _ := json.Marshal(sig.FeatureVector)
-	weightsJSON, _ := json.Marshal(sig.FeatureWeights)
-
-	if sig.DecayFactor == 0 {
-		sig.DecayFactor = 1.0
-	}
-
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO incident_signatures (signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) ON CONFLICT (signature_id) DO UPDATE SET
-		shape = EXCLUDED.shape, service_roles = EXCLUDED.service_roles, symptoms = EXCLUDED.symptoms, temporal_pattern = EXCLUDED.temporal_pattern, remediation = EXCLUDED.remediation, feature_vector = EXCLUDED.feature_vector, feature_weights = EXCLUDED.feature_weights, occurrence_count = EXCLUDED.occurrence_count, avg_resolution_time_seconds = EXCLUDED.avg_resolution_time_seconds, version = EXCLUDED.version, parent_signature_id = EXCLUDED.parent_signature_id, decay_factor = EXCLUDED.decay_factor, last_matched_at = EXCLUDED.last_matched_at, behavioral_hash = EXCLUDED.behavioral_hash, updated_at = EXCLUDED.updated_at`,
-		sig.SignatureID, sig.Shape, rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON, sig.OccurrenceCount, sig.AvgResolutionTime, sig.Version, sig.ParentSignatureID, sig.DecayFactor, sig.LastMatchedAt, sig.BehavioralHash, sig.CreatedAt, time.Now())
-	return err
+	return s.sql().Save(ctx, sig)
 }
-
 func (s *PostgresSignatureStore) Get(ctx context.Context, id string) (*models.IncidentSignature, error) {
-	var sig models.IncidentSignature
-	var rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON []byte
-	err := s.db.QueryRowContext(ctx,
-		"SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures WHERE signature_id = $1",
-		id).Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: signature %q", ErrNotFound, id)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature service roles")
-	}
-	if err := json.Unmarshal(symptomsJSON, &sig.Symptoms); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature symptoms")
-	}
-	if err := json.Unmarshal(patternJSON, &sig.TemporalPattern); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature temporal pattern")
-	}
-	if err := json.Unmarshal(remediationJSON, &sig.Remediation); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature remediation")
-	}
-	if err := json.Unmarshal(vectorJSON, &sig.FeatureVector); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature feature vector")
-	}
-	if err := json.Unmarshal(weightsJSON, &sig.FeatureWeights); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature feature weights")
-	}
-	return &sig, nil
+	return s.sql().Get(ctx, id)
 }
-
 func (s *PostgresSignatureStore) List(ctx context.Context, limit int) ([]*models.IncidentSignature, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures ORDER BY occurrence_count DESC LIMIT $1", limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var sigs []*models.IncidentSignature
-	for rows.Next() {
-		var sig models.IncidentSignature
-		var rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON []byte
-		if err := rows.Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature service roles")
-		}
-		if err := json.Unmarshal(symptomsJSON, &sig.Symptoms); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature symptoms")
-		}
-		if err := json.Unmarshal(patternJSON, &sig.TemporalPattern); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature temporal pattern")
-		}
-		if err := json.Unmarshal(remediationJSON, &sig.Remediation); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature remediation")
-		}
-		if err := json.Unmarshal(vectorJSON, &sig.FeatureVector); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature vector")
-		}
-		if err := json.Unmarshal(weightsJSON, &sig.FeatureWeights); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature weights")
-		}
-		sigs = append(sigs, &sig)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return sigs, nil
+	return s.sql().List(ctx, limit)
 }
-
 func (s *PostgresSignatureStore) FindByBehavioralHash(ctx context.Context, hash string) ([]*models.IncidentSignature, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures WHERE behavioral_hash = $1 AND decay_factor >= 0.1 ORDER BY occurrence_count DESC", hash)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var sigs []*models.IncidentSignature
-	for rows.Next() {
-		var sig models.IncidentSignature
-		var rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON []byte
-		if err := rows.Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt); err != nil {
-			continue
-		}
-		if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature service roles")
-		}
-		if err := json.Unmarshal(symptomsJSON, &sig.Symptoms); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature symptoms")
-		}
-		if err := json.Unmarshal(patternJSON, &sig.TemporalPattern); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature temporal pattern")
-		}
-		if err := json.Unmarshal(remediationJSON, &sig.Remediation); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature remediation")
-		}
-		if err := json.Unmarshal(vectorJSON, &sig.FeatureVector); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature vector")
-		}
-		if err := json.Unmarshal(weightsJSON, &sig.FeatureWeights); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature weights")
-		}
-		sigs = append(sigs, &sig)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return sigs, nil
+	return s.sql().FindByBehavioralHash(ctx, hash)
 }
-
 func (s *PostgresSignatureStore) UpdateDecay(ctx context.Context, signatureID string, factor float64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE incident_signatures SET decay_factor = $1, updated_at = $2 WHERE signature_id = $3", factor, time.Now(), signatureID)
-	return err
+	return s.sql().UpdateDecay(ctx, signatureID, factor)
 }
-
 func (s *PostgresSignatureStore) ArchiveStale(ctx context.Context, threshold float64) (int, error) {
-	result, err := s.db.ExecContext(ctx, "DELETE FROM incident_signatures WHERE decay_factor < $1", threshold)
-	if err != nil {
-		return 0, err
-	}
-	rows, _ := result.RowsAffected()
-	return int(rows), nil
+	return s.sql().ArchiveStale(ctx, threshold)
 }
-
 func (s *PostgresSignatureStore) UpdateLastMatched(ctx context.Context, signatureID string) error {
-	now := time.Now()
-	_, err := s.db.ExecContext(ctx, "UPDATE incident_signatures SET last_matched_at = $1, updated_at = $2 WHERE signature_id = $3", now, now, signatureID)
-	return err
+	return s.sql().UpdateLastMatched(ctx, signatureID)
 }
 
 func (s *PostgresSignatureStore) FindSimilar(ctx context.Context, sig *models.IncidentSignature, limit int) ([]*models.SimilarIncident, error) {
@@ -1306,144 +889,38 @@ type PostgresRemediationStore struct {
 	db *sql.DB
 }
 
+func (s *PostgresRemediationStore) sql() sqlRemediationStore {
+	return sqlRemediationStore{db: s.db, dialect: postgresDialect}
+}
 func (s *PostgresRemediationStore) Save(ctx context.Context, rem *models.Remediation) error {
-	attrsJSON, _ := json.Marshal(rem.Attributes)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO remediations (remediation_id, incident_id, signature_id, action, timestamp, operator, attributes) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-		rem.RemediationID, rem.IncidentID, rem.SignatureID, rem.Action, rem.Timestamp, rem.Operator, attrsJSON)
-	return err
+	return s.sql().Save(ctx, rem)
 }
-
 func (s *PostgresRemediationStore) Get(ctx context.Context, id string) (*models.Remediation, error) {
-	var rem models.Remediation
-	var attrsJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT remediation_id, incident_id, signature_id, action, timestamp, operator, attributes FROM remediations WHERE remediation_id = $1", id).
-		Scan(&rem.RemediationID, &rem.IncidentID, &rem.SignatureID, &rem.Action, &rem.Timestamp, &rem.Operator, &attrsJSON)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(attrsJSON, &rem.Attributes); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal remediation attributes")
-	}
-	return &rem, nil
+	return s.sql().Get(ctx, id)
 }
-
 func (s *PostgresRemediationStore) ListByIncident(ctx context.Context, incidentID string) ([]*models.Remediation, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT remediation_id, incident_id, signature_id, action, timestamp, operator, attributes FROM remediations WHERE incident_id = $1 ORDER BY timestamp", incidentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var remediations []*models.Remediation
-	for rows.Next() {
-		var rem models.Remediation
-		var attrsJSON []byte
-		if err := rows.Scan(&rem.RemediationID, &rem.IncidentID, &rem.SignatureID, &rem.Action, &rem.Timestamp, &rem.Operator, &attrsJSON); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(attrsJSON, &rem.Attributes); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal remediation attributes")
-		}
-		remediations = append(remediations, &rem)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return remediations, nil
+	return s.sql().ListByIncident(ctx, incidentID)
 }
-
 func (s *PostgresRemediationStore) ListBySignature(ctx context.Context, signatureID string, limit int) ([]*models.RemediationStats, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.action, 
-		       COUNT(*) as total,
-		       SUM(CASE WHEN f.outcome_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) as successful,
-		       AVG(f.time_to_resolve_seconds) as avg_time
-		FROM remediations r
-		LEFT JOIN remediation_feedback f ON r.remediation_id = f.remediation_id
-		WHERE r.signature_id = $1
-		GROUP BY r.action
-		ORDER BY successful DESC
-		LIMIT $2`, signatureID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var stats []*models.RemediationStats
-	for rows.Next() {
-		var s models.RemediationStats
-		var avgTime sql.NullFloat64
-		if err := rows.Scan(&s.Action, &s.TotalAttempts, &s.SuccessfulCount, &avgTime); err != nil {
-			return nil, err
-		}
-		if s.TotalAttempts > 0 {
-			s.SuccessRate = float64(s.SuccessfulCount) / float64(s.TotalAttempts)
-		}
-		if avgTime.Valid {
-			// RemediationStats exposes whole seconds, so fractional averages
-			// are rounded to the nearest second.
-			s.AvgTimeToResolve = int64(math.Round(avgTime.Float64))
-		}
-		stats = append(stats, &s)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return stats, nil
+	return s.sql().ListBySignature(ctx, signatureID, limit)
 }
 
 type PostgresFeedbackStore struct {
 	db *sql.DB
 }
 
+func (s *PostgresFeedbackStore) sql() sqlFeedbackStore {
+	return sqlFeedbackStore{db: s.db, dialect: postgresDialect}
+}
 func (s *PostgresFeedbackStore) Save(ctx context.Context, fb *models.RemediationFeedback) error {
-	fb.OutcomeCategory = models.OutcomeCategory(fb.OutcomeCode)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO remediation_feedback (feedback_id, remediation_id, incident_id, outcome_code, outcome_category, time_to_resolve_seconds, timestamp, notes) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-		fb.FeedbackID, fb.RemediationID, fb.IncidentID, fb.OutcomeCode, fb.OutcomeCategory, fb.TimeToResolve, fb.Timestamp, fb.Notes)
-	return err
+	return s.sql().Save(ctx, fb)
 }
-
 func (s *PostgresFeedbackStore) GetByRemediation(ctx context.Context, remediationID string) ([]*models.RemediationFeedback, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT feedback_id, remediation_id, incident_id, outcome_code, outcome_category, time_to_resolve_seconds, timestamp, notes FROM remediation_feedback WHERE remediation_id = $1 ORDER BY timestamp", remediationID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var feedbacks []*models.RemediationFeedback
-	for rows.Next() {
-		var fb models.RemediationFeedback
-		if err := rows.Scan(&fb.FeedbackID, &fb.RemediationID, &fb.IncidentID, &fb.OutcomeCode, &fb.OutcomeCategory, &fb.TimeToResolve, &fb.Timestamp, &fb.Notes); err != nil {
-			return nil, err
-		}
-		feedbacks = append(feedbacks, &fb)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return feedbacks, nil
+	return s.sql().GetByRemediation(ctx, remediationID)
 }
-
 func (s *PostgresFeedbackStore) GetSuccessRate(ctx context.Context, action string, signatureID string) (float64, error) {
-	var rate float64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(AVG(CASE WHEN outcome_code BETWEEN 200 AND 299 THEN 1.0 ELSE 0.0 END), 0)
-		FROM remediation_feedback f
-		JOIN remediations r ON f.remediation_id = r.remediation_id
-		WHERE r.action = $1 AND r.signature_id = $2`, action, signatureID).Scan(&rate)
-	return rate, err
+	return s.sql().GetSuccessRate(ctx, action, signatureID)
 }
-
-// GetAverageTimeToResolve returns the average time to resolve for feedback
-// attached to remediations with the given action and signature.
 func (s *PostgresFeedbackStore) GetAverageTimeToResolve(ctx context.Context, action string, signatureID string) (int64, error) {
-	var avgTime int64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(CAST(AVG(f.time_to_resolve_seconds) AS BIGINT), 0)
-		FROM remediation_feedback f
-		JOIN remediations r ON f.remediation_id = r.remediation_id
-		WHERE r.action = $1 AND r.signature_id = $2`, action, signatureID).Scan(&avgTime)
-	return avgTime, err
+	return s.sql().GetAverageTimeToResolve(ctx, action, signatureID)
 }

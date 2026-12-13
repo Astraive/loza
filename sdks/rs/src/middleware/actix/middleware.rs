@@ -4,9 +4,9 @@ pub fn middleware_name() -> &'static str {
 
 #[cfg(feature = "actix")]
 pub mod actix_impl {
-    use crate::{Logger, Params};
+    use crate::{EventHandle, Logger, Params};
     use actix_web::dev::{forward_ready, Service, ServiceRequest, ServiceResponse, Transform};
-    use actix_web::Error;
+    use actix_web::{Error, HttpMessage};
     use futures_util::future::{ok, LocalBoxFuture, Ready};
     use std::sync::Arc;
     use std::time::Instant;
@@ -107,34 +107,46 @@ pub mod actix_impl {
             let remote_ip = req.peer_addr().map(|a| a.to_string()).unwrap_or_default();
 
             let started = Instant::now();
-            let fut = self.service.call(req);
+            let mut params = Params::new("http.request").with_kind("http");
+            params.method = Some(method);
+            params.path = Some(path);
+            // `route` is intentionally left unset: actix-web does not expose
+            // the matched route template to middleware, so aliasing it to the
+            // raw request path would give route-based grouping/sampling
+            // unbounded cardinality and false matches.
+            params.service = Some(service_name);
+            let mut ctx = logger.start_event(params);
+            append_request_attrs(logger.as_ref(), &mut ctx, &user_agent, &remote_ip);
+
+            let handle = EventHandle::new(ctx);
+            req.extensions_mut().insert(handle.clone());
+
+            let fut = crate::with_current_event(handle.clone(), || self.service.call(req));
 
             Box::pin(async move {
-                let mut params = Params::new("http.request").with_kind("http");
-                params.method = Some(method);
-                params.path = Some(path);
-                // `route` is intentionally left unset: actix-web does not expose
-                // the matched route template to middleware, so aliasing it to the
-                // raw request path would give route-based grouping/sampling
-                // unbounded cardinality and false matches.
-                params.service = Some(service_name);
-                let mut ctx = logger.start_event(params);
+                #[cfg(feature = "tokio")]
+                let res = crate::scope_event(handle.clone(), fut).await;
+                #[cfg(not(feature = "tokio"))]
+                let res = fut.await;
 
-                append_request_attrs(logger.as_ref(), &mut ctx, &user_agent, &remote_ip);
-
-                match fut.await {
+                match res {
                     Ok(res) => {
                         let status = res.status().as_u16();
                         let elapsed = started.elapsed().as_millis() as u64;
                         let outcome = if status >= 500 { "error" } else { "success" };
-                        append_response_attrs(logger.as_ref(), &mut ctx, status, elapsed as i64);
-                        let _ = logger.finish(&mut ctx, outcome);
-                        let _ = logger.emit(&ctx);
+                        handle.with_mut(|ctx| {
+                            append_response_attrs(logger.as_ref(), ctx, status, elapsed as i64);
+                            let _ = logger.finish(ctx, outcome);
+                            let _ = logger.emit(ctx);
+                        });
                         Ok(res)
                     }
                     Err(err) => {
-                        let _ = logger.finish_error(&mut ctx, err.to_string());
-                        let _ = logger.emit(&ctx);
+                        let err_msg = err.to_string();
+                        handle.with_mut(|ctx| {
+                            let _ = logger.finish_error(ctx, err_msg);
+                            let _ = logger.emit(ctx);
+                        });
                         Err(err)
                     }
                 }
