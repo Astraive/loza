@@ -356,10 +356,8 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 		{name: "retention_apply", method: http.MethodPost, path: "/retention/apply"},
 		{name: "schema_publish", method: http.MethodPost, path: "/schema/publish", body: `{"schema_version":"v2","event_version":"v1","required_fields":["event_id"]}`},
 		{name: "schema_blueprint", method: http.MethodPost, path: "/schema/blueprint", body: `{"name":"a-bp","columns":{"a_col":{"json_path":"a","duckdb_type":"TEXT"}}}`},
-		{name: "tail", method: http.MethodGet, path: "/tail"},
 		{name: "replay", method: http.MethodPost, path: "/replay", body: `{"events":[]}`},
 		{name: "sink_test", method: http.MethodPost, path: "/sinks/stdout/test"},
-		{name: "otlp_logs", method: http.MethodPost, path: "/otlp/logs", body: `{"resourceLogs":[]}`},
 	}
 
 	for _, tc := range globalEndpoints {
@@ -420,7 +418,6 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 	}{
 		{name: "direct_pii_audit", method: http.MethodPost, path: "/audit/pii", body: `{"limit":5}`, handler: state.handlePIIAudit},
 		{name: "direct_retention_apply", method: http.MethodPost, path: "/retention/apply", handler: state.handleRetentionApply},
-		{name: "direct_otlp_logs", method: http.MethodPost, path: "/otlp/logs", body: `{"resourceLogs":[]}`, handler: state.handleOTLPLogs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))

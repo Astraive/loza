@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,27 +37,30 @@ func putObjectOKResponse() *http.Response {
 	}
 }
 
-func newMockSink(httpClient *scriptedHTTPClient, batchSize int) *sink {
+func newMockSink(t *testing.T, httpClient *scriptedHTTPClient, batchSize int) *sink {
+	t.Helper()
 	client := s3.NewFromConfig(aws.Config{
 		Region:      "us-east-1",
 		Credentials: credentials.NewStaticCredentialsProvider("key", "secret", ""),
 		HTTPClient:  httpClient,
 	})
-	return &sink{
-		cfg: Config{
-			Client:      client,
-			Bucket:      "test-bucket",
-			ObjectKeyFn: func() string { return "archive/test.ndjson" },
-		},
-		batchSize: batchSize,
-		stop:      make(chan struct{}),
+	got, err := New(Config{
+		Client:        client,
+		Bucket:        "test-bucket",
+		ObjectKeyFn:   func() string { return "archive/test.ndjson" },
+		BatchSize:     batchSize,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
 	}
+	s := got.(*sink)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	return s
 }
 
 func bufferContents(s *sink) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
+	return s.bufferedPayload()
 }
 
 // TestFlushSerializesWithConcurrentWriteEvent reproduces the race behind
@@ -78,7 +82,7 @@ func TestFlushSerializesWithConcurrentWriteEvent(t *testing.T) {
 			return putObjectOKResponse(), nil
 		},
 	}
-	s := newMockSink(httpClient, 100) // large batch: only Flush uploads here
+	s := newMockSink(t, httpClient, 100) // large batch: only Flush uploads here
 	ctx := context.Background()
 
 	if err := s.WriteEvent(ctx, []byte("rec1\n"), nil); err != nil {
@@ -132,5 +136,58 @@ func TestFlushSerializesWithConcurrentWriteEvent(t *testing.T) {
 	// so no record is reordered or duplicated.
 	if got := bufferContents(s); got != "rec2\n" {
 		t.Fatalf("unexpected final buffer: %q", got)
+	}
+}
+
+func TestConcurrentWriteFlushCloseRace(t *testing.T) {
+	var delivered atomic.Int32
+	httpClient := &scriptedHTTPClient{
+		do: func(req *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(req.Body)
+			delivered.Add(int32(strings.Count(string(body), "\n")))
+			return putObjectOKResponse(), nil
+		},
+	}
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("key", "secret", ""),
+		HTTPClient:  httpClient,
+	})
+	got, err := New(Config{
+		Client:        client,
+		Bucket:        "test-bucket",
+		ObjectKeyFn:   func() string { return "archive/test.ndjson" },
+		BatchSize:     3,
+		FlushInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if err := got.WriteEvent(context.Background(), []byte(`{"event":"x"}`), nil); err == nil {
+					accepted.Add(1)
+				}
+				if i%5 == 0 {
+					_ = got.Flush(context.Background())
+				}
+			}
+		}()
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	if err := got.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+
+	if got, want := delivered.Load(), accepted.Load(); got != want {
+		t.Fatalf("delivered = %d, accepted = %d", got, want)
 	}
 }

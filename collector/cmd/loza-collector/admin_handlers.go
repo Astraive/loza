@@ -118,10 +118,14 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_env", "message": "env must be 'live', 'test', or 'dev'"})
 		return
 	}
-	keyID, err := generateKeyID()
 	scope, scoped := keyManagementScope(r)
-	if scoped && env != scope.Environment {
+	if scoped && (scope.Name == "" || scope.Environment == "" || env != scope.Environment) {
 		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_mismatch"})
+		return
+	}
+	keyID, err := generateKeyID()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "token_generation_failed"})
 		return
 	}
 	secret, err := randomToken(24)
@@ -143,7 +147,6 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 			KeyID:       keyID,
 			SecretHash:  secretHash,
 			Kind:        keyKind,
-			Roles:       []auth.Role{auth.RoleIngestServer},
 			AllowedEnvs: []string{env},
 		}
 		if scoped {
@@ -152,6 +155,8 @@ func (s *collectorState) handleKeyCreate(w http.ResponseWriter, r *http.Request)
 				Environments: []string{scope.Environment},
 				Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
 			}}
+		} else {
+			newKey.Roles = []auth.Role{auth.RoleIngestServer}
 		}
 		if err := s.keyStore.CreateKey(newKey); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "key_store_error"})
@@ -287,10 +292,19 @@ func (s *collectorState) handleKeyRotate(w http.ResponseWriter, r *http.Request)
 }
 
 func keyManagementScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
-	if strings.TrimSpace(r.PathValue("collector")) == "" {
+	ac := auth.GetAuthContext(r.Context())
+	if strings.TrimSpace(r.PathValue("collector")) == "" && (ac == nil || len(ac.CollectorGrants) == 0) {
 		return publichttp.AuthorizedCollector{}, false
 	}
-	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
+	scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context())
+	if !ok {
+		return publichttp.AuthorizedCollector{}, true
+	}
+	scope.Name = strings.TrimSpace(scope.Name)
+	scope.Environment = strings.TrimSpace(scope.Environment)
+	if scope.Name == "" || scope.Environment == "" {
+		return publichttp.AuthorizedCollector{}, true
+	}
 	return scope, true
 }
 
