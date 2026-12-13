@@ -381,17 +381,6 @@ fn post_http_batch_with_ack(
     Ok(())
 }
 
-/// Build the retry policy from the sink's configured retry count.
-/// `max_retries` is the number of retries after the initial attempt (total attempts = 1 + max_retries).
-#[allow(dead_code)]
-fn retry_policy(max_retries: u32) -> RetryPolicy {
-    retry_policy_with_delays(
-        max_retries,
-        spec_contract::DEFAULT_BASE_DELAY_MS,
-        spec_contract::DEFAULT_MAX_DELAY_MS,
-    )
-}
-
 fn retry_policy_with_delays(
     max_retries: u32,
     base_delay_ms: u64,
@@ -733,11 +722,25 @@ mod tests {
 
     #[test]
     fn retry_policy_uses_configured_retry_count() {
-        assert_eq!(retry_policy(5).max_attempts, 6);
-        assert_eq!(retry_policy(3).max_attempts, 4);
-        assert_eq!(retry_policy(1).max_attempts, 2);
+        let base_delay_ms = spec_contract::DEFAULT_BASE_DELAY_MS;
+        let max_delay_ms = spec_contract::DEFAULT_MAX_DELAY_MS;
+        assert_eq!(
+            retry_policy_with_delays(5, base_delay_ms, max_delay_ms).max_attempts,
+            6
+        );
+        assert_eq!(
+            retry_policy_with_delays(3, base_delay_ms, max_delay_ms).max_attempts,
+            4
+        );
+        assert_eq!(
+            retry_policy_with_delays(1, base_delay_ms, max_delay_ms).max_attempts,
+            2
+        );
         // Zero retries must still perform a single delivery attempt.
-        assert_eq!(retry_policy(0).max_attempts, 1);
+        assert_eq!(
+            retry_policy_with_delays(0, base_delay_ms, max_delay_ms).max_attempts,
+            1
+        );
     }
 
     #[test]
