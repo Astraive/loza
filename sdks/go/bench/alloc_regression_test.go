@@ -20,15 +20,15 @@ func TestAllocationCeilings(t *testing.T) {
 
 		for i := 0; i < 5; i++ {
 			ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.encode"})
-			loza.Enrich(ctx, loza.String("user.id", "u-1"), loza.Int("status_code", 200))
-			loza.Finish(ctx, "success")
+			_ = loza.Enrich(ctx, loza.String("user.id", "u-1"), loza.Int("status_code", 200))
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		}
 
 		allocs := testing.AllocsPerRun(50, func() {
 			ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.encode"})
-			loza.Enrich(ctx, loza.String("user.id", "u-1"), loza.Int("status_code", 200))
-			loza.Finish(ctx, "success")
+			_ = loza.Enrich(ctx, loza.String("user.id", "u-1"), loza.Int("status_code", 200))
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		})
 		// Baseline before optimization was 29 allocs/op; optimized is 17 allocs/op (~19 under -race).
@@ -49,23 +49,23 @@ func TestAllocationCeilings(t *testing.T) {
 
 		for i := 0; i < 5; i++ {
 			ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.auth.attrs"})
-			loza.Set(ctx, loza.String("http.method", "POST"))
-			loza.Set(ctx, loza.String("http.path", "/api/payments"))
-			loza.Set(ctx, loza.Int("http.status", 200))
-			loza.Set(ctx, loza.Float64("payment.amount", 99.99))
-			loza.Set(ctx, loza.Bool("payment.success", true))
-			loza.Finish(ctx, "success")
+			_ = loza.Set(ctx, loza.String("http.method", "POST"))
+			_ = loza.Set(ctx, loza.String("http.path", "/api/payments"))
+			_ = loza.Set(ctx, loza.Int("http.status", 200))
+			_ = loza.Set(ctx, loza.Float64("payment.amount", 99.99))
+			_ = loza.Set(ctx, loza.Bool("payment.success", true))
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		}
 
 		allocs := testing.AllocsPerRun(50, func() {
 			ctx := loza.StartEvent(context.Background(), loza.Params{Event: "bench.auth.attrs"})
-			loza.Set(ctx, loza.String("http.method", "POST"))
-			loza.Set(ctx, loza.String("http.path", "/api/payments"))
-			loza.Set(ctx, loza.Int("http.status", 200))
-			loza.Set(ctx, loza.Float64("payment.amount", 99.99))
-			loza.Set(ctx, loza.Bool("payment.success", true))
-			loza.Finish(ctx, "success")
+			_ = loza.Set(ctx, loza.String("http.method", "POST"))
+			_ = loza.Set(ctx, loza.String("http.path", "/api/payments"))
+			_ = loza.Set(ctx, loza.Int("http.status", 200))
+			_ = loza.Set(ctx, loza.Float64("payment.amount", 99.99))
+			_ = loza.Set(ctx, loza.Bool("payment.success", true))
+			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		})
 		// Baseline before optimization was 43 allocs/op; optimized is 24 allocs/op (~26 under -race).

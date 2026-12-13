@@ -181,6 +181,7 @@ type lqlStdioWorker struct {
 	language           string
 	timeout            time.Duration
 	startupTimeout     time.Duration
+	schema             map[string]any
 	nextID             int64
 	restartFailures    uint
 	restartNotBefore   time.Time
@@ -262,6 +263,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 	if language == "" {
 		language = "0.1"
 	}
+	schema := buildCollectorLQLSchema(cfg, true)
 	planCache, err := lru.New[string, ParameterizedPlan](defaultLQLPlanCacheSize)
 	if err != nil {
 		return nil, fmt.Errorf("initialize lql plan cache: %w", err)
@@ -281,6 +283,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 			language:       language,
 			timeout:        compileTimeout,
 			startupTimeout: startup,
+			schema:         schema,
 		}
 		workers[i] = worker
 		wg.Add(1)
@@ -394,7 +397,7 @@ func (p *lqlStdioPool) planCacheKey(source string, req LQLCompileRequest) (strin
 		Environment:     req.Scope.Environment,
 		Source:          source,
 	}
-	if len(req.Schema) > 0 {
+	if req.Schema != nil {
 		encodedSchema, err := json.Marshal(req.Schema)
 		if err != nil {
 			return "", false
@@ -525,11 +528,18 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	var schema any
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if req.Schema != nil {
+		schema = req.Schema
+	} else if target == "" || target == "duckdb" {
+		schema = w.schema
+	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
 		"query":      source,
 		"target":     req.Target,
 		"parameters": req.Parameters,
-		"schema":     req.Schema,
+		"schema":     schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
 			"max_result_rows": req.Limit,
