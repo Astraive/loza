@@ -107,41 +107,100 @@ impl SpanContext {
 
     /// Format as a W3C traceparent header value.
     pub fn traceparent(&self) -> Option<String> {
-        let trace_id = self.trace_id.as_deref()?;
-        let span_id = self.span_id.as_deref()?;
-        if trace_id.len() != 32
-            || span_id.len() != 16
-            || !trace_id.chars().all(|ch| ch.is_ascii_hexdigit())
-            || !span_id.chars().all(|ch| ch.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        let version = self.traceparent_version.as_deref().unwrap_or("00");
-        let flags = self.traceparent_flags.as_deref().unwrap_or("01");
-        if version.len() != 2
-            || flags.len() != 2
-            || !version.chars().all(|ch| ch.is_ascii_hexdigit())
-            || !flags.chars().all(|ch| ch.is_ascii_hexdigit())
-        {
-            return None;
-        }
-        Some(format!(
-            "{}-{}-{}-{}",
-            version.to_ascii_lowercase(),
-            trace_id.to_ascii_lowercase(),
-            span_id.to_ascii_lowercase(),
-            flags.to_ascii_lowercase()
-        ))
+        format_traceparent(
+            self.trace_id.as_deref()?,
+            self.span_id.as_deref()?,
+            self.traceparent_flags.as_deref(),
+            self.traceparent_version.as_deref(),
+        )
+    }
+
+    /// Return whether the W3C sampled bit (`flags & 0x01`) is set, or `None` if no valid flags are set.
+    pub fn is_sampled(&self) -> Option<bool> {
+        self.traceparent_flags
+            .as_deref()
+            .and_then(is_sampled_trace_flags)
     }
 }
 
-/// Generate a random 16-character hex span ID.
-fn generate_span_id() -> String {
-    let mut out = String::with_capacity(16);
-    for _ in 0..16 {
-        out.push_str(&format!("{:x}", fastrand::u8(0..16)));
+/// Validate a 2-character hex W3C `trace_flags` string.
+pub fn is_valid_trace_flags(flags: &str) -> bool {
+    let trimmed = flags.trim();
+    trimmed.len() == 2 && trimmed.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// Parse the W3C sampled bit (`flags & 0x01`). Returns `None` if `flags` is not a valid 2-char hex string.
+pub fn is_sampled_trace_flags(flags: &str) -> Option<bool> {
+    let trimmed = flags.trim();
+    if !is_valid_trace_flags(trimmed) {
+        return None;
     }
-    out
+    u8::from_str_radix(trimmed, 16)
+        .ok()
+        .map(|value| (value & 0x01) != 0)
+}
+
+/// Format and validate a W3C `traceparent` header value, normalizing hex to lowercase.
+pub fn format_traceparent(
+    trace_id: &str,
+    span_id: &str,
+    flags: Option<&str>,
+    version: Option<&str>,
+) -> Option<String> {
+    let trace_id = trace_id.trim();
+    let span_id = span_id.trim();
+    if trace_id.len() != 32
+        || span_id.len() != 16
+        || !trace_id.chars().all(|ch| ch.is_ascii_hexdigit())
+        || !span_id.chars().all(|ch| ch.is_ascii_hexdigit())
+        || trace_id.bytes().all(|b| b == b'0')
+        || span_id.bytes().all(|b| b == b'0')
+    {
+        return None;
+    }
+    let version = version.unwrap_or("00").trim();
+    let flags = flags.unwrap_or("01").trim();
+    if version.len() != 2
+        || flags.len() != 2
+        || !version.chars().all(|ch| ch.is_ascii_hexdigit())
+        || !flags.chars().all(|ch| ch.is_ascii_hexdigit())
+        || version.eq_ignore_ascii_case("ff")
+    {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}",
+        version.to_ascii_lowercase(),
+        trace_id.to_ascii_lowercase(),
+        span_id.to_ascii_lowercase(),
+        flags.to_ascii_lowercase()
+    ))
+}
+
+/// Generate a random non-zero 32-character lowercase hex trace ID.
+pub fn generate_trace_id() -> String {
+    loop {
+        let mut out = String::with_capacity(32);
+        for _ in 0..32 {
+            out.push_str(&format!("{:x}", fastrand::u8(0..16)));
+        }
+        if !out.bytes().all(|b| b == b'0') {
+            return out;
+        }
+    }
+}
+
+/// Generate a random non-zero 16-character lowercase hex span ID.
+pub fn generate_span_id() -> String {
+    loop {
+        let mut out = String::with_capacity(16);
+        for _ in 0..16 {
+            out.push_str(&format!("{:x}", fastrand::u8(0..16)));
+        }
+        if !out.bytes().all(|b| b == b'0') {
+            return out;
+        }
+    }
 }
 
 #[cfg(test)]

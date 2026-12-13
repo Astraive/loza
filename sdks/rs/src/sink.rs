@@ -103,9 +103,13 @@ pub fn sink_health(sink: &SinkConfig) -> bool {
                 *insecure,
             );
             let client = collector_http_client(endpoint, auth);
+            let auth_headers = collector_auth_headers(&client);
+            if validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).is_err() {
+                return false;
+            }
             let url = format!("{}/healthz", endpoint.trim_end_matches('/'));
             let mut request = crate::core::client::HTTPRequest::new("GET", &url);
-            for (name, value) in collector_auth_headers(&client) {
+            for (name, value) in auth_headers {
                 request = request.with_header(name, value);
             }
             crate::core::client::HTTPClient::with_timeout_ms(*timeout_ms)
@@ -295,6 +299,8 @@ fn post_http_batch_with_ack(
     if options.timeout_ms > 0 {
         client.timeout_ms = options.timeout_ms;
     }
+    let auth_headers = collector_auth_headers(&client);
+    validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).map_err(io::Error::other)?;
     let payload = client
         .try_envelope(encoded_events)
         .map_err(|err| io::Error::other(format!("collector envelope build failed: {err}")))?;
@@ -312,7 +318,7 @@ fn post_http_batch_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
-    for (name, value) in collector_auth_headers(&client) {
+    for (name, value) in auth_headers {
         request = request.set(&name, &value);
     }
     let retry_policy = retry_policy_with_delays(
@@ -464,6 +470,8 @@ fn post_http_ndjson_with_ack(
     if options.timeout_ms > 0 {
         client.timeout_ms = options.timeout_ms;
     }
+    let auth_headers = collector_auth_headers(&client);
+    validate_http_sink_endpoint(endpoint, !auth_headers.is_empty()).map_err(io::Error::other)?;
     let body = encoded_events.join("\n");
     let body_bytes = body.into_bytes();
 
@@ -475,7 +483,7 @@ fn post_http_ndjson_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
-    for (name, value) in collector_auth_headers(&client) {
+    for (name, value) in auth_headers {
         request = request.set(&name, &value);
     }
     let retry_policy = retry_policy_with_delays(
@@ -614,6 +622,22 @@ fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
         return Some(Duration::ZERO);
     }
     Some(Duration::from_secs((parsed - now).whole_seconds() as u64))
+}
+
+/// Reject embedded URL userinfo on all HTTP sink requests and require TLS for
+/// non-loopback hosts whenever credentials are attached.
+fn validate_http_sink_endpoint(endpoint: &str, has_credentials: bool) -> Result<(), String> {
+    let trimmed = endpoint.trim();
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if authority.contains('@') {
+            return Err("collector credentials must not be embedded in the endpoint URL".into());
+        }
+    }
+    if has_credentials {
+        crate::core::client::validate_credentialed_endpoint(trimmed)?;
+    }
+    Ok(())
 }
 
 /// Auth headers for a collector request, shared by the write and health paths.
@@ -772,5 +796,63 @@ mod tests {
             ]
         );
         assert!(batch_chunks(&[], 100).is_empty());
+    }
+
+    #[test]
+    fn write_sink_and_write_batch_sink_reject_remote_plaintext_and_embedded_userinfo() {
+        let encoded = r#"{"event":"checkout.paid","service":"checkout"}"#;
+        for (endpoint, ndjson) in [
+            ("http://collector.example.com/events", false),
+            ("HTTP://collector.example.com/events", false),
+            ("http://collector.example.com/events", true),
+        ] {
+            let sink = SinkConfig::HttpBatch {
+                endpoint: endpoint.to_string(),
+                api_key: Some("lz_sec_live_secret".to_string()),
+                basic_username: None,
+                basic_password: None,
+                insecure: true,
+                timeout_ms: 500,
+                max_batch_bytes: 256 * 1024,
+                max_retries: 1,
+                enable_compression: false,
+                ndjson,
+            };
+            let err = write_sink(&sink, encoded)
+                .expect_err("write_sink must reject remote plaintext credentials");
+            assert!(
+                err.to_string().contains("credentialed HTTP requires TLS"),
+                "unexpected write_sink error for {endpoint}: {err}"
+            );
+            let batch_err = write_batch_sink(&sink, &[encoded.to_string()])
+                .expect_err("write_batch_sink must reject remote plaintext credentials");
+            assert!(
+                batch_err
+                    .to_string()
+                    .contains("credentialed HTTP requires TLS"),
+                "unexpected write_batch_sink error for {endpoint}: {batch_err}"
+            );
+            assert!(!sink_health(&sink));
+        }
+
+        let embedded = SinkConfig::HttpBatch {
+            endpoint: "http://user:pass@localhost:9308/events".to_string(),
+            api_key: None,
+            basic_username: None,
+            basic_password: None,
+            insecure: false,
+            timeout_ms: 500,
+            max_batch_bytes: 256 * 1024,
+            max_retries: 1,
+            enable_compression: false,
+            ndjson: false,
+        };
+        let err = write_sink(&embedded, encoded)
+            .expect_err("write_sink must reject embedded URL userinfo");
+        assert!(
+            err.to_string().contains("credentials must not be embedded"),
+            "unexpected embedded userinfo error: {err}"
+        );
+        assert!(!sink_health(&embedded));
     }
 }

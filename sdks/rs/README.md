@@ -1,6 +1,6 @@
 # LOZA-RS
 
-**Status**: STABLE (v0.4.0) - Production-ready, full feature conformance
+**Status**: STABLE (v0.4.1) - Production-ready, full feature conformance
 
 `loza-rs` is a collector-first Rust SDK for wide events. It builds one structured event per operation (request, job, queue message, CLI run, cron run), then emits to your log/analytics backend.
 
@@ -14,7 +14,7 @@ credential is rejected before any request is sent.
 
 ## Quick Start
 
-```rust
+```rust,no_run
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure the default logger
     loza::configure(
@@ -23,10 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     // Lifecycle
-    let mut ctx = loza::start_event(loza::Params::new("checkout.request").with_kind("http"));
-    loza::enrich(&mut ctx, loza::UserID("u_123"));
-    loza::enrich(&mut ctx, loza::String("payment.provider", "stripe"));
-    loza::finish(&mut ctx, "success")?;
+    let mut ctx = loza::start_event(None, loza::Params::new("checkout.request").with_kind("http"));
+    loza::enrich(&mut ctx, [loza::UserID("u_123")]);
+    loza::enrich(&mut ctx, [loza::String("payment.provider", "stripe")]);
+    loza::finish(&mut ctx);
     loza::emit(&mut ctx)?;
     loza::shutdown();
     Ok(())
@@ -37,30 +37,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The main flow: `start_event` -> `enrich` -> `checkpoint` -> `finish`/`finish_error` -> `emit`
 
-```rust
-use loza::{Params, EventContext};
+```rust,no_run
+use loza::{EventContext, Params};
 
 // Start an event
-let mut ctx = loza::start_event(Params::new("checkout.request")
-    .with_kind("http")
-    .with_service("checkout"));
+let mut ctx: EventContext = loza::start_event(
+    None,
+    Params::new("checkout.request")
+        .with_kind("http")
+        .with_route("/checkout"),
+);
 
 // Typed starters
-let mut ctx = loza::start_http_event(Params::new("http.request"));
-let mut ctx = loza::start_job_event(Params::new("job.send_email"));
-let mut ctx = loza::start_queue_event(Params::new("queue.process"));
-let mut ctx = loza::start_cli_event(Params::new("cli.run"));
-let mut ctx = loza::start_cron_event(Params::new("cron.tick"));
+let mut ctx = loza::start_http_event("POST", "/checkout");
+let mut ctx = loza::start_job_event("job.send_email");
+let mut ctx = loza::start_queue_event("queue.process");
+let mut ctx = loza::start_cli_event("cli.run");
+let mut ctx = loza::start_cron_event("cron.tick");
 
 // Enrich (add attributes)
-loza::enrich(&mut ctx, loza::String("user.id", "u_123"));
-loza::enrich(&mut ctx, loza::Int("cart.items", 3));
+loza::enrich(&mut ctx, [loza::String("user.id", "u_123")]);
+loza::enrich(&mut ctx, [loza::Int("cart.items", 3)]);
 
 // Set (override)
-loza::set(&mut ctx, loza::String("status", "processing"));
+loza::set(&mut ctx, "status", "processing");
 
-// Merge into group
-loza::merge(&mut ctx, "payment", loza::String("provider", "stripe"));
+// Merge a map of attributes
+let mut payment = serde_json::Map::new();
+payment.insert("payment.provider".into(), serde_json::json!("stripe"));
+loza::merge(&mut ctx, payment);
 
 // Delete
 loza::delete(&mut ctx, "temp_field");
@@ -74,45 +79,53 @@ loza::checkpoint(&mut ctx, "payment_started");
 loza::checkpoint(&mut ctx, "payment_finished");
 
 // Finish
-loza::finish(&mut ctx, "success").unwrap();
+loza::finish(&mut ctx);
 
 // Finish with error
-loza::finish_error(&mut ctx, "payment failed").unwrap();
+loza::finish_error(&mut ctx, "payment failed");
 
 // Emit
-loza::emit(&ctx).unwrap();
+loza::emit(&mut ctx).unwrap();
 
 // Flush
-loza::flush().unwrap();
+loza::flush();
 
 // Shutdown
-loza::shutdown().unwrap();
+loza::shutdown();
 ```
 
 ## Attribute Constructors
 
 ```rust
 use loza::{
-    String, Int, Int64, Uint64, Float64, Bool, Time, Duration, Any, Null, Group,
+    Any, Bool, Duration, Float64, Group, Int, Int64, Null, String, Time, Uint64,
 };
+# let mut ctx = loza::start_event(None, loza::Params::new("checkout.request"));
 
-loza::enrich(&mut ctx,
-    String("user.id", "u_123"),
-    Int("cart.items", 3),
-    Int64("big_number", 9999999999),
-    Float64("price", 49.99),
-    Bool("premium", true),
-    Duration("timeout", std::time::Duration::from_secs(30)),
-    Any("metadata", serde_json::json!({"key": "value"})),
-    Null("optional_field"),
+loza::enrich(
+    &mut ctx,
+    [
+        String("user.id", "u_123"),
+        Int("cart.items", 3),
+        Int64("big_number", 9999999999),
+        Float64("price", 49.99),
+        Bool("premium", true),
+        Duration("timeout", std::time::Duration::from_secs(30)),
+        Any("metadata", serde_json::json!({"key": "value"})),
+        Null("optional_field"),
+    ],
 );
 
 // Groups (nested objects)
-loza::enrich(&mut ctx,
-    Group("user", vec![
-        String("id", "u_123"),
-        String("email", "user@example.com"),
-    ]),
+loza::enrich(
+    &mut ctx,
+    [Group(
+        "user",
+        vec![
+            String("id", "u_123"),
+            String("email", "user@example.com"),
+        ],
+    )],
 );
 ```
 
@@ -120,23 +133,26 @@ loza::enrich(&mut ctx,
 
 ```rust
 use loza::{
-    UserID, TenantID, WorkspaceID, OrganizationID, SessionID,
-    RequestID, TraceID, SpanID,
-    FeatureFlag, FeatureFlagBool, Experiment,
+    Experiment, FeatureFlag, FeatureFlagBool, OrganizationID, RequestID, SessionID,
+    SpanID, TenantID, TraceID, UserID, WorkspaceID,
 };
+# let mut ctx = loza::start_event(None, loza::Params::new("checkout.request"));
 
-loza::enrich(&mut ctx,
-    UserID("u_123"),
-    TenantID("t_456"),
-    WorkspaceID("w_789"),
-    OrganizationID("org_abc"),
-    SessionID("sess_xyz"),
-    RequestID("req_123"),
-    TraceID("trace_abc"),
-    SpanID("span_def"),
-    FeatureFlag("checkout_v2", "enabled"),
-    FeatureFlagBool("new_ui", true),
-    Experiment("pricing_test", "variant_b"),
+loza::enrich(
+    &mut ctx,
+    [
+        UserID("u_123"),
+        TenantID("t_456"),
+        WorkspaceID("w_789"),
+        OrganizationID("org_abc"),
+        SessionID("sess_xyz"),
+        RequestID("req_123"),
+        TraceID("trace_abc"),
+        SpanID("span_def"),
+        FeatureFlag("checkout_v2", "enabled"),
+        FeatureFlagBool("new_ui", true),
+        Experiment("pricing_test", "variant_b"),
+    ],
 );
 ```
 
@@ -144,37 +160,48 @@ loza::enrich(&mut ctx,
 
 ```rust
 use loza::{
-    OrderID, CartID, ProductID, CustomerID,
-    Plan, Currency, Amount, Country, Device, Platform, AppVersion,
+    Amount, AppVersion, CartID, Country, Currency, CustomerID, Device, OrderID,
+    Plan, Platform, ProductID,
 };
+# let mut ctx = loza::start_event(None, loza::Params::new("checkout.request"));
 
-loza::enrich(&mut ctx,
-    OrderID("ord_123"),
-    CartID("cart_456"),
-    ProductID("prod_789"),
-    CustomerID("cust_abc"),
-    Plan("pro"),
-    Currency("INR"),
-    Amount(4999),
-    Country("IN"),
-    Device("mobile"),
-    Platform("ios"),
-    AppVersion("2.1.0"),
+loza::enrich(
+    &mut ctx,
+    [
+        OrderID("ord_123"),
+        CartID("cart_456"),
+        ProductID("prod_789"),
+        CustomerID("cust_abc"),
+        Plan("pro"),
+        Currency("INR"),
+        Amount(4999.0),
+        Country("IN"),
+        Device("mobile"),
+        Platform("ios"),
+        AppVersion("2.1.0"),
+    ],
 );
 ```
 
 ## Error Helpers
 
 ```rust
-use loza::{ErrorType, ErrorCode, ErrorMessage, ErrorStack, Retryable};
+use loza::{ErrorCode, ErrorMessage, ErrorStack, ErrorType, Retryable};
+# let mut ctx = loza::start_event(None, loza::Params::new("checkout.request"));
+# fn process() -> Result<(), &'static str> { Ok(()) }
 
 match process() {
-    Ok(_) => loza::finish(&mut ctx, "success").unwrap(),
+    Ok(_) => loza::finish(&mut ctx),
     Err(e) => {
-        loza::finish_error(&mut ctx, &e.to_string()).unwrap();
-        loza::enrich(&mut ctx, ErrorType("ValidationError"));
-        loza::enrich(&mut ctx, ErrorCode("INVALID_INPUT"));
-        loza::enrich(&mut ctx, Retryable(false));
+        loza::finish_error(&mut ctx, &e.to_string());
+        loza::enrich(
+            &mut ctx,
+            [
+                ErrorType("ValidationError"),
+                ErrorCode("INVALID_INPUT"),
+                Retryable(false),
+            ],
+        );
     }
 }
 ```
@@ -183,30 +210,42 @@ match process() {
 
 One-shot events without requiring `start_event`:
 
-```rust
-loza::info("worker started").unwrap();
-loza::error("payment failed").unwrap();
+```rust,no_run
+loza::info("worker started");
+loza::error("payment failed");
 ```
 
 ## Logger Instances
 
-```rust
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
 // Default API -- configure once, use everywhere
-loza::configure(loza::Config::production("checkout").with_collector_endpoint("http://127.0.0.1:9308"))?;
+loza::configure(
+    loza::Config::production("checkout")
+        .with_collector_endpoint("http://127.0.0.1:9308"),
+)?;
 loza::info("server started");
 
 // Custom instance
-let logger = loza::create_loza(loza::Config::dev("checkout-api").with_collector_endpoint("http://127.0.0.1:9308"));
-logger.info("custom instance ready");
+let logger = loza::create_loza(
+    loza::Config::dev("checkout-api")
+        .with_collector_endpoint("http://127.0.0.1:9308"),
+);
+logger.info("custom instance ready")?;
 
 // Alias -- same config, loza.alias metadata
 let audit = loza::alias("audit-service");
-audit.info("audit trail started");
+audit.info("audit trail started")?;
 
-// Presets
-let cfg = loza::Dev("checkout");       // pretty JSON, stdout, sync, debug level
-let cfg = loza::Production("checkout"); // compact JSON, stdout, async, info level
-let cfg = loza::Test("checkout");       // sync, no sinks, debug level
+// Logger presets (return a configured Logger)
+let dev_logger = loza::Dev("checkout");         // pretty JSON, stdout, sync, debug level
+let prod_logger = loza::Production("checkout"); // compact JSON, stdout, async, info level
+let test_logger = loza::Test("checkout");       // sync, no sinks, debug level
+
+// Config presets (return a Config for further customization)
+let dev_cfg = loza::Config::dev("checkout");
+let prod_cfg = loza::Config::production("checkout");
+let test_cfg = loza::Config::test("checkout");
 
 // Get default
 let logger = loza::default();
@@ -217,23 +256,25 @@ logger.finish(&mut ctx, "success").unwrap();
 logger.emit(&ctx).unwrap();
 logger.flush().unwrap();
 logger.shutdown().unwrap();
+# Ok(())
+# }
 ```
 
 ## Config API
 
 ```rust
 use loza::{
-    Config, Production, Dev, Test,
-    WithService, WithVersion, WithEnvironment, WithSink, WithSampler,
-    WithRedactor, WithSchema, WithAsync, WithDuplicatePolicy,
+    Config, Dev, Production, Test,
+    WithAsync, WithDuplicatePolicy, WithEnvironment, WithRedactor, WithSampler,
+    WithSchema, WithService, WithSink, WithVersion,
 };
 
 let cfg = Config::production("checkout")
     .with_version("0.0.2")
     .with_environment("prod")
-    .with_sink(loza::StdoutSink)
-    .with_sampler(loza::SampleErrors)
-    .with_redactor(loza::DefaultRedactor)
+    .with_sink(loza::StdoutSink())
+    .with_sampler(loza::SampleErrors())
+    .with_redactor(loza::DefaultRedactor())
     .with_async(true);
 ```
 
@@ -246,9 +287,9 @@ use loza::{LevelDebug, LevelInfo, LevelWarn, LevelError, LevelFatal};
 ## Sinks
 
 ```rust
-use loza::{StdoutSink, StderrSink, FileSink, MemorySink, NoopSink, HttpBatchSink};
+use loza::{Config, FileSink, HttpBatchSink, MemorySink, NoopSink, StderrSink, StdoutSink};
 
-let cfg = Config::production("checkout").with_sink(StdoutSink);
+let cfg = Config::production("checkout").with_sink(StdoutSink());
 let cfg = Config::production("checkout").with_sink(FileSink("/var/log/app.log"));
 let cfg = Config::production("checkout").with_sink(HttpBatchSink("http://collector:9308/events"));
 ```
@@ -257,19 +298,18 @@ let cfg = Config::production("checkout").with_sink(HttpBatchSink("http://collect
 
 ```rust
 use loza::{
-    SampleAll, SampleNone, SampleRandom, SampleErrors,
-    SampleSlowRequests, SampleStatusCodes, SampleRoutes,
-    SampleUsers, SampleTenants, SampleFeatureFlag,
-    AnySampler, AllSampler, NotSampler,
+    AllSampler, AnySampler, Config, NotSampler, SampleAll, SampleErrors,
+    SampleFeatureFlag, SampleNone, SampleRandom, SampleRoutes, SampleSlowRequests,
+    SampleStatusCodes, SampleTenants, SampleUsers,
 };
 
-let cfg = Config::production("checkout").with_sampler(SampleAll);
+let cfg = Config::production("checkout").with_sampler(SampleAll());
 let cfg = Config::production("checkout").with_sampler(SampleRandom(0.01));
-let cfg = Config::production("checkout").with_sampler(SampleErrors);
+let cfg = Config::production("checkout").with_sampler(SampleErrors());
 
 // Combinators
 let cfg = Config::production("checkout").with_sampler(
-    AnySampler(vec![SampleErrors, SampleRandom(0.01)])
+    AnySampler(&[SampleErrors(), SampleRandom(0.01)]),
 );
 ```
 
@@ -277,38 +317,41 @@ let cfg = Config::production("checkout").with_sampler(
 
 ```rust
 use loza::{
-    DefaultRedactor, RedactKeys, HashKeys, DropKeys, ComposeRedactors,
-    SensitiveString, MarkSensitive, HashString,
+    ComposeRedactors, Config, DefaultRedactor, DropKeys, HashKeys, HashString,
+    MarkSensitive, RedactKeys, SensitiveString,
 };
+# let mut ctx = loza::start_event(None, loza::Params::new("checkout.request"));
+# let email = "user@example.com";
+# let ssn = "123-45-6789";
 
-let cfg = Config::production("checkout").with_redactor(DefaultRedactor);
-let cfg = Config::production("checkout").with_redactor(RedactKeys(vec!["password", "token"]));
-let cfg = Config::production("checkout").with_redactor(HashKeys(vec!["user.email"]));
+let cfg = Config::production("checkout").with_redactor(DefaultRedactor());
+let cfg = Config::production("checkout").with_redactor(RedactKeys(&["password", "token"]));
+let cfg = Config::production("checkout").with_redactor(HashKeys(&["user.email"]));
 
 // Compose
 let cfg = Config::production("checkout").with_redactor(
-    ComposeRedactors(vec![DefaultRedactor, RedactKeys(vec!["password"])])
+    ComposeRedactors(&[DefaultRedactor(), RedactKeys(&["password"])]),
 );
 
 // Mark fields
-loza::enrich(&mut ctx, SensitiveString("user.email", email));
-loza::enrich(&mut ctx, HashString("user.ssn", ssn));
+loza::enrich(&mut ctx, [SensitiveString("user.email", email)]);
+loza::enrich(&mut ctx, [HashString("user.ssn", ssn)]);
 ```
 
 ## Schema
 
 ```rust
-use loza::{DefaultSchema, FlatSchema, OTelLogSchema, ECSchema, CustomSchema};
+use loza::{Config, SchemaConfig};
 
-let cfg = Config::production("checkout").with_schema(DefaultSchema);
-let cfg = Config::production("checkout").with_schema(FlatSchema);
-let cfg = Config::production("checkout").with_schema(OTelLogSchema);
+let cfg = Config::production("checkout").with_schema(SchemaConfig::Default);
+let cfg = Config::production("checkout").with_schema(SchemaConfig::Flat);
+let cfg = Config::production("checkout").with_schema(SchemaConfig::OTel);
 ```
 
 ## Duplicate Policy
 
 ```rust
-use loza::{CanonicalWins, UserWins, FirstWins, LastWins, KeepBoth, ErrorOnDuplicate};
+use loza::{CanonicalWins, Config, ErrorOnDuplicate, FirstWins, KeepBoth, LastWins, UserWins};
 
 let cfg = Config::production("checkout").with_duplicate_policy(CanonicalWins);
 let cfg = Config::production("checkout").with_duplicate_policy(LastWins);
@@ -317,7 +360,8 @@ let cfg = Config::production("checkout").with_duplicate_policy(LastWins);
 ## Context Helpers
 
 ```rust
-use loza::{FromContext, HasEvent, EventID, RequestIDFromContext, TraceIDFromContext};
+use loza::{EventID, FromContext, HasEvent, RequestIDFromContext, TraceIDFromContext};
+# let ctx = loza::start_event(None, loza::Params::new("checkout.request"));
 
 let ev = loza::from_context(&ctx);
 let has = loza::has_event(&ctx);
@@ -328,11 +372,12 @@ let rid = loza::request_id_from_context(&ctx);
 ## Feature Flags
 
 ```rust
-use loza::{FeatureFlag, FeatureFlagBool, Experiment};
+use loza::{Experiment, FeatureFlag, FeatureFlagBool};
+# let mut ctx = loza::start_event(None, loza::Params::new("checkout.request"));
 
-loza::enrich(&mut ctx, FeatureFlag("checkout_v2", "enabled"));
-loza::enrich(&mut ctx, FeatureFlagBool("new_ui", true));
-loza::enrich(&mut ctx, Experiment("pricing_test", "variant_b"));
+loza::enrich(&mut ctx, [FeatureFlag("checkout_v2", "enabled")]);
+loza::enrich(&mut ctx, [FeatureFlagBool("new_ui", true)]);
+loza::enrich(&mut ctx, [Experiment("pricing_test", "variant_b")]);
 ```
 
 ## Middleware
@@ -341,41 +386,57 @@ loza::enrich(&mut ctx, Experiment("pricing_test", "variant_b"));
 
 ```toml
 [dependencies]
-loza = { version = "1.0", features = ["axum"] }
+loza = { version = "0.4.1", features = ["axum"] }
 ```
 
 ```rust
-use loza::middleware::axum::axum_impl::{LozaLayer, loza_middleware};
+# #[cfg(feature = "axum")]
+# {
+use loza::middleware::axum::{loza_middleware, LozaLayer};
+# let logger = loza::Test("checkout");
 
 let layer = LozaLayer::new(logger, "checkout");
+# }
 ```
 
 ### Actix-web (feature-gated)
 
 ```toml
 [dependencies]
-loza = { version = "1.0", features = ["actix"] }
+loza = { version = "0.4.1", features = ["actix"] }
 ```
 
 ```rust
-use loza::middleware::actix::actix_impl::LozaMiddleware;
+# #[cfg(feature = "actix")]
+# {
+use actix_web::App;
+use loza::middleware::actix::LozaMiddleware;
+# let logger = loza::Test("checkout");
 
-App::new()
-    .wrap(LozaMiddleware::new(logger, "checkout"))
+let _app = App::new()
+    .wrap(LozaMiddleware::new(logger, "checkout"));
+# }
 ```
 
 ### Tower (built-in)
 
 ```rust
-use loza::middleware::tower::{LozaLayer, MiddlewareConfig, capture_request};
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use loza::middleware::tower::{capture_request, LozaLayer, MiddlewareConfig};
+# let logger = loza::Test("checkout");
 
 let result = capture_request(&logger, "GET", "/health", 200)?;
+# Ok(())
+# }
 ```
 
 ## Testing
 
 ```rust
-use loza::testkit::{test_logger, assert_contains, capture, assert_event, assert_redacted, assert_has_checkpoint};
+use loza::Params;
+use loza::testkit::{
+    assert_contains, assert_event, assert_has_checkpoint, assert_redacted, capture, test_logger,
+};
 
 // Test logger
 let logger = test_logger("test");
@@ -383,6 +444,8 @@ let logger = test_logger("test");
 // Capture events
 let events = capture(|logger| {
     let mut ctx = logger.start_event(Params::new("test"));
+    logger.enrich(&mut ctx, "password", "secret");
+    logger.checkpoint(&mut ctx, "payment_started");
     logger.finish(&mut ctx, "success").unwrap();
     logger.emit(&ctx).unwrap();
 });
@@ -390,7 +453,7 @@ let events = capture(|logger| {
 // Assert
 assert_contains(&events[0], "test");
 assert_event(&events[0], "outcome", "success");
-assert_redacted(&events[0], "password");
+assert_redacted(&events[0], "attrs.password");
 assert_has_checkpoint(&events[0], "payment_started");
 ```
 
@@ -401,11 +464,11 @@ The same event lifecycle is available in every LOZA SDK:
 | Operation | Rust | Go | Python | JavaScript |
 |---|---|---|---|---|
 | Configure | `loza::configure(config)` | `loza.Configure(config)` | `loza.configure(config)` | `loza.configure(config)` |
-| Start event | `loza::start_event(params)` | `loza.StartEvent(ctx, params)` | `loza.start_event(params)` | `loza.startEvent(params)` |
+| Start event | `loza::start_event(None, params)` | `loza.StartEvent(ctx, params)` | `loza.start_event(params)` | `loza.startEvent(params)` |
 | Enrich | `loza::enrich(&mut ctx, attrs)` | `loza.Enrich(ctx, attrs...)` | `loza.enrich(ctx, attrs...)` | `loza.enrich(ctx, attrs...)` |
 | Checkpoint | `loza::checkpoint(&mut ctx, name)` | `loza.Checkpoint(ctx, name)` | `loza.checkpoint(ctx, name)` | `loza.checkpoint(ctx, name)` |
-| Finish | `loza::finish(&mut ctx, outcome)` | `loza.Finish(ctx, outcome)` | `loza.finish(ctx, outcome)` | `loza.finish(ctx, outcome)` |
-| Emit | `loza::emit(&ctx)` | `loza.Emit(ctx)` | `loza.emit(ctx)` | `await loza.emit(ctx)` |
+| Finish | `loza::finish(&mut ctx)` | `loza.Finish(ctx, outcome)` | `loza.finish(ctx, outcome)` | `loza.finish(ctx, outcome)` |
+| Emit | `loza::emit(&mut ctx)` | `loza.Emit(ctx)` | `loza.emit(ctx)` | `await loza.emit(ctx)` |
 | Info (immediate) | `loza::info("msg")` | `loza.Info("msg")` | `loza.info("msg")` | `await loza.info("msg")` |
 | Custom instance | `loza::create_loza(config)` | `loza.New(config)` | `loza.create_loza(config)` | `createLoza(config)` |
 | Alias | `loza::alias("name")` | `loza.Alias("name")` | `loza.alias("name")` | `loza.alias("name")` |
