@@ -8,8 +8,9 @@ use crate::{
 };
 use serde_json::Map;
 use serde_json::Value;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,7 @@ pub struct Logger {
     config: Config,
     async_runtime: Option<Arc<AsyncRuntime>>,
     metrics: Arc<MetricsCollector>,
+    init_error: Option<String>,
 }
 
 impl Clone for Logger {
@@ -47,6 +49,7 @@ impl Clone for Logger {
             config: self.config.clone(),
             async_runtime: self.async_runtime.clone(),
             metrics: self.metrics.clone(),
+            init_error: self.init_error.clone(),
         }
     }
 }
@@ -62,8 +65,32 @@ impl std::fmt::Debug for Logger {
 }
 
 impl Logger {
+    /// Construct a logger without panicking. If configuration validation fails,
+    /// notifies any configured `StatsHandler`, logs the error to stderr, and
+    /// returns a fallback logger that records the initialization error instead
+    /// of panicking. Prefer [`Logger::try_new`] when you want a `Result`.
     pub fn new(config: Config) -> Self {
-        Self::try_new(config).expect("invalid loza config")
+        let fallback_stats = config.stats_handler.clone();
+        match Self::try_new(config) {
+            Ok(logger) => logger,
+            Err(err) => {
+                let err_msg = err.to_string();
+                eprintln!("[loza] invalid config, using fallback error-sink logger: {err_msg}");
+                if let Some(handler) = &fallback_stats {
+                    handler.on_error(&err_msg);
+                }
+                let mut fallback_cfg = Config::base();
+                fallback_cfg.sinks = vec![crate::SinkConfig::Noop];
+                fallback_cfg.async_enabled = false;
+                fallback_cfg.stats_handler = fallback_stats;
+                Self {
+                    config: fallback_cfg,
+                    async_runtime: None,
+                    metrics: Arc::new(MetricsCollector::new()),
+                    init_error: Some(err_msg),
+                }
+            }
+        }
     }
 
     pub fn try_new(config: Config) -> Result<Self, LozaError> {
@@ -88,6 +115,7 @@ impl Logger {
             config,
             async_runtime,
             metrics,
+            init_error: None,
         })
     }
 
@@ -240,9 +268,21 @@ impl Logger {
         result
     }
 
+    pub fn finish_error_info(
+        &self,
+        ctx: &mut EventContext,
+        info: crate::core::error::ErrorInfo,
+    ) -> Result<(), LozaError> {
+        let result = ctx.finish_error_info(info);
+        if result.is_ok() {
+            self.metrics.record_event_finished();
+        }
+        result
+    }
+
     pub fn emit(&self, ctx: &EventContext) -> Result<String, LozaError> {
-        crate::set_current_event(Some(ctx.clone()));
-        let result = if self.config.panic_recovery {
+        let _guard = crate::push_current_event(Some(crate::EventHandle::new(ctx.clone())));
+        if self.config.panic_recovery {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.emit_inner(ctx)));
             match result {
@@ -253,19 +293,30 @@ impl Logger {
                         .map(|s| s.to_string())
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "panic in emit".to_string());
+                    ctx.mark_delivery_failed();
                     self.metrics.record_event_dropped("panic");
+                    self.notify_delivery_failed(ctx, &msg);
                     Err(LozaError::Transport(msg))
                 }
             }
         } else {
             self.emit_inner(ctx)
-        };
-        crate::set_current_event(None);
-        result
+        }
     }
 
     fn emit_inner(&self, ctx: &EventContext) -> Result<String, LozaError> {
         let started = Instant::now();
+        if let Some(init_err) = &self.init_error {
+            ctx.mark_validation_failed();
+            self.metrics.record_event_dropped("invalid_config");
+            self.notify_drop("invalid_config");
+            self.notify_delivery_failed(ctx, init_err);
+            return Err(LozaError::Validation(crate::errors::ValidationError::new(
+                None,
+                "invalid_config",
+                init_err.clone(),
+            )));
+        }
         match ctx.lifecycle_state().as_str() {
             crate::event::EVENT_EMITTED => {
                 self.metrics.record_event_emitted(true);
@@ -308,7 +359,7 @@ impl Logger {
             return Ok(String::new());
         }
         ctx.begin_emit()?;
-        let payload = match &self.config.schema {
+        let mut payload = match &self.config.schema {
             crate::SchemaConfig::Custom(schema) => {
                 let encoded = schema.encode(ctx);
                 let encoded = crate::event::apply_sensitive_to_value(encoded, ctx);
@@ -322,11 +373,18 @@ impl Logger {
                 schema::encode_schema_from_value(redacted, other)
             }
         };
+        apply_security_limits_to_payload(&mut payload, &self.config.security);
         if self.config.strict && schema_supports_strict_validation(&self.config.schema) {
             spec_contract::validate_event_value(&payload, true).map_err(LozaError::Validation)?;
         }
         let encoded = serde_json::to_string(&payload)?;
-        if encoded.len() > self.config.max_event_bytes {
+        if self.config.max_event_bytes > 0 && encoded.len() > self.config.max_event_bytes {
+            if self.config.security.drop_oversized_events {
+                ctx.mark_delivery_accepted(Some(""));
+                self.metrics.record_event_dropped("oversized_event");
+                self.notify_drop("oversized_event");
+                return Ok(String::new());
+            }
             ctx.mark_validation_failed();
             self.metrics.record_event_dropped("max_event_bytes");
             self.notify_drop("max_event_bytes");
@@ -338,8 +396,13 @@ impl Logger {
         }
         if let Some(runtime) = &self.async_runtime {
             match runtime.enqueue(encoded.clone()) {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(EnqueueOutcome::Enqueued) => {}
+                Ok(EnqueueOutcome::EvictedOldest) => {
+                    self.metrics.record_backpressure();
+                    self.metrics.record_event_dropped("backpressure");
+                    self.notify_drop("backpressure");
+                }
+                Ok(EnqueueOutcome::DroppedNewest) => {
                     self.metrics.record_backpressure();
                     self.metrics.record_event_dropped("backpressure");
                     self.notify_drop("backpressure");
@@ -680,14 +743,200 @@ impl Logger {
     }
 }
 
+enum EnqueueOutcome {
+    Enqueued,
+    DroppedNewest,
+    EvictedOldest,
+}
+
 enum AsyncCommand {
     Event(String),
     Flush(SyncSender<Result<(), String>>),
     Shutdown(SyncSender<Result<(), String>>),
 }
 
+struct AsyncQueueState {
+    items: VecDeque<AsyncCommand>,
+    event_count: usize,
+    closed: bool,
+}
+
+struct AsyncQueue {
+    capacity: usize,
+    state: Mutex<AsyncQueueState>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+impl AsyncQueue {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            state: Mutex::new(AsyncQueueState {
+                items: VecDeque::with_capacity(capacity),
+                event_count: 0,
+                closed: false,
+            }),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
+        }
+    }
+
+    fn push_event(
+        &self,
+        encoded: String,
+        policy: &crate::config::BackpressurePolicy,
+    ) -> Result<EnqueueOutcome, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "async queue lock poisoned".to_string())?;
+        if guard.closed {
+            return Err("async queue disconnected".to_string());
+        }
+        match policy {
+            crate::config::BackpressurePolicy::Block => {
+                while !guard.closed && guard.event_count >= self.capacity {
+                    guard = self
+                        .not_full
+                        .wait(guard)
+                        .map_err(|_| "async queue lock poisoned".to_string())?;
+                }
+                if guard.closed {
+                    return Err("async queue disconnected".to_string());
+                }
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                Ok(EnqueueOutcome::Enqueued)
+            }
+            crate::config::BackpressurePolicy::Error => {
+                if guard.event_count >= self.capacity {
+                    return Err("async queue is full".to_string());
+                }
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                Ok(EnqueueOutcome::Enqueued)
+            }
+            crate::config::BackpressurePolicy::DropNewest => {
+                if guard.event_count >= self.capacity {
+                    return Ok(EnqueueOutcome::DroppedNewest);
+                }
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                Ok(EnqueueOutcome::Enqueued)
+            }
+            crate::config::BackpressurePolicy::DropOldest => {
+                let evicted = if guard.event_count >= self.capacity {
+                    if let Some(pos) = guard
+                        .items
+                        .iter()
+                        .position(|cmd| matches!(cmd, AsyncCommand::Event(_)))
+                    {
+                        guard.items.remove(pos);
+                        guard.event_count = guard.event_count.saturating_sub(1);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                guard.items.push_back(AsyncCommand::Event(encoded));
+                guard.event_count += 1;
+                self.not_empty.notify_one();
+                if evicted {
+                    Ok(EnqueueOutcome::EvictedOldest)
+                } else {
+                    Ok(EnqueueOutcome::Enqueued)
+                }
+            }
+        }
+    }
+
+    fn push_control(&self, cmd: AsyncCommand) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "async queue lock poisoned".to_string())?;
+        if guard.closed {
+            return Err("async queue disconnected".to_string());
+        }
+        let closing = matches!(cmd, AsyncCommand::Shutdown(_));
+        if closing {
+            guard.closed = true;
+        }
+        guard.items.push_back(cmd);
+        self.not_empty.notify_one();
+        if closing {
+            self.not_full.notify_all();
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<AsyncCommand> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if let Some(cmd) = guard.items.pop_front() {
+                if matches!(cmd, AsyncCommand::Event(_)) {
+                    guard.event_count = guard.event_count.saturating_sub(1);
+                    self.not_full.notify_one();
+                }
+                return Some(cmd);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.not_empty.wait(guard).ok()?;
+        }
+    }
+
+    fn pop_timeout(&self, timeout: Duration) -> Result<AsyncCommand, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| RecvTimeoutError::Disconnected)?;
+        loop {
+            if let Some(cmd) = guard.items.pop_front() {
+                if matches!(cmd, AsyncCommand::Event(_)) {
+                    guard.event_count = guard.event_count.saturating_sub(1);
+                    self.not_full.notify_one();
+                }
+                return Ok(cmd);
+            }
+            if guard.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let (next_guard, wait_res) = self
+                .not_empty
+                .wait_timeout(guard, remaining)
+                .map_err(|_| RecvTimeoutError::Disconnected)?;
+            guard = next_guard;
+            if wait_res.timed_out() && guard.items.is_empty() && !guard.closed {
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
+    }
+}
+
 struct AsyncRuntime {
-    tx: SyncSender<AsyncCommand>,
+    queue: Arc<AsyncQueue>,
     backpressure: crate::config::BackpressurePolicy,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -712,7 +961,8 @@ impl AsyncRuntime {
         let batch_size = async_config.batch_size.max(1);
         let flush_interval = Duration::from_millis(async_config.flush_interval_ms);
         let backpressure = async_config.backpressure.clone();
-        let (tx, rx) = mpsc::sync_channel(queue_size);
+        let queue = Arc::new(AsyncQueue::new(queue_size));
+        let worker_queue = Arc::clone(&queue);
         let worker_ctx = AsyncWorker {
             sinks,
             metrics,
@@ -721,48 +971,22 @@ impl AsyncRuntime {
             batch_size,
             flush_interval,
         };
-        let worker = thread::spawn(move || run_async_worker(rx, worker_ctx));
+        let worker = thread::spawn(move || run_async_worker(worker_queue, worker_ctx));
         Ok(Self {
-            tx,
+            queue,
             backpressure,
             worker: Mutex::new(Some(worker)),
         })
     }
 
-    /// Returns `Ok(true)` if enqueued, `Ok(false)` if dropped without blocking under DropNewest/DropOldest,
-    /// or `Err` if backpressure policy is `Error` or the worker channel disconnected.
-    fn enqueue(&self, encoded: String) -> Result<bool, String> {
-        match self.backpressure {
-            crate::config::BackpressurePolicy::Block => self
-                .tx
-                .send(AsyncCommand::Event(encoded))
-                .map(|_| true)
-                .map_err(|err| format!("async queue send failed: {err}")),
-            crate::config::BackpressurePolicy::Error => match self
-                .tx
-                .try_send(AsyncCommand::Event(encoded))
-            {
-                Ok(()) => Ok(true),
-                Err(TrySendError::Full(_)) => Err("async queue is full".to_string()),
-                Err(TrySendError::Disconnected(_)) => Err("async queue disconnected".to_string()),
-            },
-            crate::config::BackpressurePolicy::DropNewest
-            | crate::config::BackpressurePolicy::DropOldest => {
-                match self.tx.try_send(AsyncCommand::Event(encoded)) {
-                    Ok(()) => Ok(true),
-                    Err(TrySendError::Full(_)) => Ok(false),
-                    Err(TrySendError::Disconnected(_)) => {
-                        Err("async queue disconnected".to_string())
-                    }
-                }
-            }
-        }
+    fn enqueue(&self, encoded: String) -> Result<EnqueueOutcome, String> {
+        self.queue.push_event(encoded, &self.backpressure)
     }
 
     fn flush(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(AsyncCommand::Flush(ack_tx))
+        self.queue
+            .push_control(AsyncCommand::Flush(ack_tx))
             .map_err(|err| format!("async flush send failed: {err}"))?;
         ack_rx
             .recv()
@@ -771,8 +995,8 @@ impl AsyncRuntime {
 
     fn shutdown(&self) -> Result<(), String> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(AsyncCommand::Shutdown(ack_tx))
+        self.queue
+            .push_control(AsyncCommand::Shutdown(ack_tx))
             .map_err(|err| format!("async shutdown send failed: {err}"))?;
         let result = ack_rx
             .recv()
@@ -786,6 +1010,17 @@ impl AsyncRuntime {
     }
 }
 
+impl Drop for AsyncRuntime {
+    fn drop(&mut self) {
+        self.queue.close();
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// State the async delivery worker needs in order to surface delivery failures.
 struct AsyncWorker {
     sinks: Vec<crate::SinkConfig>,
@@ -796,14 +1031,14 @@ struct AsyncWorker {
     flush_interval: Duration,
 }
 
-fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
+fn run_async_worker(queue: Arc<AsyncQueue>, worker: AsyncWorker) {
     let mut batcher = ByteBatcher::with_limits(worker.max_batch_bytes, worker.batch_size);
     let mut batch_deadline: Option<Instant> = None;
     loop {
         let command = if batcher.is_empty() || worker.flush_interval.is_zero() {
-            match rx.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => {
+            match queue.pop() {
+                Some(cmd) => cmd,
+                None => {
                     let tail = batcher.drain();
                     if !tail.is_empty() {
                         deliver_batch(&worker, &tail);
@@ -814,7 +1049,7 @@ fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
         } else {
             let deadline = batch_deadline.unwrap_or_else(|| Instant::now() + worker.flush_interval);
             let remaining = deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
+            match queue.pop_timeout(remaining) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
                     let flushed = batcher.drain();
@@ -875,8 +1110,20 @@ fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
 /// Fire-and-forget batch delivery for the `Event` path. Sink errors are recorded
 /// in metrics and reported to the stats handler because no caller can receive them.
 fn deliver_batch(worker: &AsyncWorker, encoded_events: &[String]) {
-    if let Err(err) = flush_batch(&worker.sinks, encoded_events) {
-        report_delivery_failure(worker, encoded_events, &err);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        flush_batch(&worker.sinks, encoded_events)
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => report_delivery_failure(worker, encoded_events, &err),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic in async worker".to_string());
+            report_delivery_failure(worker, encoded_events, &msg);
+        }
     }
 }
 
@@ -1020,4 +1267,95 @@ fn is_http_batch_sink(sink: &crate::SinkConfig) -> bool {
 
 fn is_default_terminal_sink(sink: &crate::SinkConfig) -> bool {
     matches!(sink, crate::SinkConfig::Stdout | crate::SinkConfig::Stderr)
+}
+
+fn truncate_str_utf8(s: &mut String, max_bytes: usize) {
+    if max_bytes == 0 || s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+}
+
+fn sanitize_json_value(
+    value: &mut Value,
+    max_field_bytes: usize,
+    max_attrs_depth: usize,
+    depth: usize,
+) {
+    match value {
+        Value::String(s) => truncate_str_utf8(s, max_field_bytes),
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_json_value(item, max_field_bytes, max_attrs_depth, depth);
+            }
+        }
+        Value::Object(map) => {
+            let mut drop_keys: Vec<String> = Vec::new();
+            for (k, v) in map.iter_mut() {
+                if v.is_object() {
+                    if max_attrs_depth > 0 && depth >= max_attrs_depth {
+                        drop_keys.push(k.clone());
+                        continue;
+                    }
+                    sanitize_json_value(v, max_field_bytes, max_attrs_depth, depth + 1);
+                    if v.as_object().map(|m| m.is_empty()).unwrap_or(false) {
+                        drop_keys.push(k.clone());
+                    }
+                } else {
+                    sanitize_json_value(v, max_field_bytes, max_attrs_depth, depth);
+                }
+            }
+            for k in drop_keys {
+                map.remove(&k);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_security_limits_to_payload(payload: &mut Value, security: &crate::config::SecurityConfig) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    if security.max_attr_count > 0 {
+        if let Some(Value::Object(attrs)) = obj.get_mut("attrs") {
+            if attrs.len() > security.max_attr_count {
+                let drop_keys: Vec<String> = attrs
+                    .keys()
+                    .skip(security.max_attr_count)
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    attrs.remove(&k);
+                }
+                attrs.insert("_truncated".to_string(), Value::Bool(true));
+            }
+        }
+    }
+    if security.max_field_bytes > 0 || security.max_attrs_depth > 0 {
+        for key in ["attrs", "user", "tenant", "resource", "http"] {
+            if let Some(section) = obj.get_mut(key) {
+                sanitize_json_value(
+                    section,
+                    security.max_field_bytes,
+                    security.max_attrs_depth,
+                    1,
+                );
+            }
+        }
+        for key in ["checkpoints", "processes", "groups", "timers"] {
+            if let Some(section) = obj.get_mut(key) {
+                sanitize_json_value(
+                    section,
+                    security.max_field_bytes,
+                    security.max_attrs_depth,
+                    1,
+                );
+            }
+        }
+    }
 }
