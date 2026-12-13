@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,8 +31,8 @@ func TestLocalExampleConfigLoadsWithoutCredentials(t *testing.T) {
 	if cfg.authEnabled {
 		t.Fatal("local example config must not require API keys")
 	}
-	if cfg.storageEncryptionKey != "" {
-		t.Fatalf("expected empty storage encryption key, got %q", cfg.storageEncryptionKey)
+	if cfg.lqlEnabled {
+		t.Fatal("local example config must disable LQL by default")
 	}
 	if !cfg.lqlOptional {
 		t.Fatal("local example config should treat LQL compiler as optional")
@@ -128,18 +130,70 @@ func TestProductionConfigRemainsFailClosedWithoutSecrets(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected default production config without secrets to fail validation")
 	}
-	if !strings.Contains(err.Error(), "secret") && !strings.Contains(err.Error(), "encryption_key") {
+	if !strings.Contains(err.Error(), "secret") && !strings.Contains(err.Error(), "encryption_key") && !strings.Contains(err.Error(), "LOZA_STORAGE_ENCRYPTION_KEY") {
 		t.Fatalf("expected secret/encryption validation error, got: %v", err)
 	}
 
-	// Even with auth disabled, non-dev config without allow_unencrypted must reject empty LOZA_STORAGE_ENCRYPTION_KEY.
+	// Even with auth disabled, non-dev config without allow_unencrypted/allow_ephemeral_key must reject empty LOZA_STORAGE_ENCRYPTION_KEY.
 	cfgPath := filepath.Join(t.TempDir(), "prod-no-auth.yaml")
 	content := "version: \"1.0\"\nauth:\n  enabled: false\n  server_secret: \"\"\n  keys: []\nstorage:\n  primary: duckdb\n  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY\n"
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	_, err = loadCollectorConfigFromArgs([]string{"-c", cfgPath})
-	if err == nil || !strings.Contains(err.Error(), "storage.encryption_key_env") {
-		t.Fatalf("expected storage.encryption_key_env validation error, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "LOZA_STORAGE_ENCRYPTION_KEY") {
+		t.Fatalf("expected LOZA_STORAGE_ENCRYPTION_KEY validation error, got: %v", err)
+	}
+}
+
+func TestLocalExampleConfigGeneratesEphemeralKeyWithWarningWhenUnset(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+
+	var buf bytes.Buffer
+	origOutput := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOutput) })
+
+	path := filepath.Join("..", "..", "configs", "loza.local.yaml")
+	cfg, err := loadCollectorConfigFromArgs([]string{"-c", path})
+	if err != nil {
+		t.Fatalf("load %s without LOZA_STORAGE_ENCRYPTION_KEY: %v", path, err)
+	}
+	if strings.TrimSpace(cfg.storageEncryptionKey) == "" {
+		t.Fatal("expected generated ephemeral storage encryption key, got empty")
+	}
+	if cfg.lqlEnabled {
+		t.Fatal("local example config must disable LQL by default")
+	}
+	logged := buf.String()
+	if !strings.Contains(logged, "storage_ephemeral_encryption_key") || !strings.Contains(logged, "local development only") {
+		t.Fatalf("expected prominent ephemeral key warning in logs, got: %q", logged)
+	}
+}
+
+func TestProductionDefaultsRequireExplicitEncryptionKey(t *testing.T) {
+	t.Setenv("COLLECTOR_AUTH_SERVER_SECRET", "test-auth-server-secret")
+	t.Setenv("COLLECTOR_INGEST_KEY_SECRET", "test-ingest-key-secret")
+	t.Setenv("COLLECTOR_ADMIN_KEY_SECRET", "test-admin-key-secret")
+	t.Setenv("LOZA_STORAGE_ENCRYPTION_KEY", "")
+
+	defaultsPath := filepath.Join("..", "..", "loza-collector.defaults.yaml")
+	if _, err := os.Stat(defaultsPath); err != nil {
+		t.Fatalf("defaults file missing: %v", err)
+	}
+	_, err := loadCollectorConfigFromArgs([]string{"-c", defaultsPath})
+	if err == nil {
+		t.Fatal("expected error when LOZA_STORAGE_ENCRYPTION_KEY is unset with production defaults")
+	}
+	if !strings.Contains(err.Error(), "LOZA_STORAGE_ENCRYPTION_KEY") {
+		t.Fatalf("expected error to explicitly name LOZA_STORAGE_ENCRYPTION_KEY, got: %v", err)
 	}
 }

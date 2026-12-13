@@ -164,7 +164,7 @@ Column types are configurable via `duckdb.column_types` for custom schemas.
 
 ### Retention
 
-DuckDB retention is managed by the `storage.duckdb.retention_days` config. Events older than the retention period are purged on a configurable schedule.
+DuckDB retention is managed by the top-level `retention.days` config. Events older than the retention period are purged on a configurable schedule.
 
 ### Collector-Owned Storage
 

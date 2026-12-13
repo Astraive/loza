@@ -73,21 +73,21 @@ func loadDefaults() (Config, error) {
 		if err != nil {
 			return Config{}, err
 		}
-		return parseDefaultsYAML(raw)
+		var cfg Config
+		if err := yaml.Unmarshal(raw, &cfg); err != nil {
+			return Config{}, err
+		}
+		return cfg, nil
 	}
 
-	if path, ok := findDefaultsFileOnDisk(); ok {
-		raw, err := os.ReadFile(path)
+	raw := lozacli.DefaultConfigYAML
+	if path, ok := findDefaultsFile(); ok {
+		fileRaw, err := os.ReadFile(path)
 		if err != nil {
 			return Config{}, err
 		}
-		return parseDefaultsYAML(raw)
+		raw = fileRaw
 	}
-
-	return parseDefaultsYAML(lozacli.DefaultConfigYAML)
-}
-
-func parseDefaultsYAML(raw []byte) (Config, error) {
 	var cfg Config
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, err
@@ -95,7 +95,7 @@ func parseDefaultsYAML(raw []byte) (Config, error) {
 	return cfg, nil
 }
 
-func findDefaultsFileOnDisk() (string, bool) {
+func findDefaultsFile() (string, bool) {
 	candidates := []string{
 		"loza-cli.defaults.yaml",
 		filepath.Join("..", "loza-cli.defaults.yaml"),

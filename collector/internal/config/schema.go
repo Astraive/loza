@@ -211,11 +211,12 @@ type RoutesConfig struct {
 }
 
 type StorageConfig struct {
-	Primary          string `yaml:"primary"`
-	Connection       string `yaml:"connection"`
-	EncryptionKeyEnv string `yaml:"encryption_key_env"`
-	EncryptionKey    string `yaml:"-"`
-	AllowUnencrypted bool   `yaml:"allow_unencrypted"`
+	Primary           string `yaml:"primary"`
+	Connection        string `yaml:"connection"`
+	EncryptionKeyEnv  string `yaml:"encryption_key_env"`
+	EncryptionKey     string `yaml:"-"`
+	AllowUnencrypted  bool   `yaml:"allow_unencrypted"`
+	AllowEphemeralKey bool   `yaml:"allow_ephemeral_key"`
 }
 
 // DatabaseConfig contains named, Collector-owned query connections.
@@ -602,20 +603,6 @@ var defaultsCWDCandidates = []string{
 	defaultsFileName,
 	filepath.Join("..", defaultsFileName),
 	filepath.Join("..", "..", defaultsFileName),
-}
-
-// Default returns the bundled collector defaults.
-//
-// Deprecated: startup paths must use LoadDefaults so that a missing or malformed
-// defaults file is surfaced as a descriptive error. This shim is retained for
-// library and test compatibility; it never panics, but it cannot report why the
-// defaults were unavailable and falls back to an empty Config.
-func Default() Config {
-	cfg, err := LoadDefaults()
-	if err != nil {
-		return Config{}
-	}
-	return cfg
 }
 
 // LoadDefaults reads and parses the bundled collector defaults file, falling
