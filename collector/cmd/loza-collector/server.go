@@ -585,6 +585,7 @@ func reloadCollectorState(state *collectorState) error {
 	next.duckDBTable = current.duckDBTable
 	next.duckDBRawColumn = current.duckDBRawColumn
 	next.duckDBStoreRaw = current.duckDBStoreRaw
+	next.errorTriageFile = current.errorTriageFile
 	next.reliabilityMode = current.reliabilityMode
 	next.spoolDir = current.spoolDir
 	next.spoolFile = current.spoolFile

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"container/list"
 	"net"
 	"net/http"
 	"strings"
@@ -10,16 +11,26 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const (
+	defaultMaxEntries = 10000
+	clientEntryTTL    = 10 * time.Minute
+)
+
 type clientLimiter struct {
+	key      string
 	limiter  *rate.Limiter
 	lastSeen time.Time
+	elem     *list.Element
 }
 
 type RateLimiter struct {
 	perAPIKeyRPM   int
 	perIPRPM       int
+	maxEntries     int
 	apiKeys        map[string]*clientLimiter
+	apiKeyOrder    *list.List
 	ips            map[string]*clientLimiter
+	ipOrder        *list.List
 	mu             sync.Mutex
 	cleanupTick    *time.Ticker
 	trustedProxies []*net.IPNet
@@ -37,12 +48,26 @@ func WithTrustedProxies(proxies []*net.IPNet) RateLimiterOption {
 	return func(rl *RateLimiter) { rl.trustedProxies = proxies }
 }
 
+// WithMaxEntries sets the maximum number of entries retained in each rate-limit
+// map (per-API-key and per-IP). Non-positive values are ignored so the default
+// cap (10,000 entries) remains in effect.
+func WithMaxEntries(maxEntries int) RateLimiterOption {
+	return func(rl *RateLimiter) {
+		if maxEntries > 0 {
+			rl.maxEntries = maxEntries
+		}
+	}
+}
+
 func NewRateLimiter(perAPIKeyRPM, perIPRPM int, opts ...RateLimiterOption) *RateLimiter {
 	rl := &RateLimiter{
 		perAPIKeyRPM: perAPIKeyRPM,
 		perIPRPM:     perIPRPM,
+		maxEntries:   defaultMaxEntries,
 		apiKeys:      make(map[string]*clientLimiter),
+		apiKeyOrder:  list.New(),
 		ips:          make(map[string]*clientLimiter),
+		ipOrder:      list.New(),
 		cleanupTick:  time.NewTicker(5 * time.Minute),
 		stopCh:       make(chan struct{}),
 		done:         make(chan struct{}),
@@ -66,37 +91,75 @@ func (rl *RateLimiter) Stop() {
 }
 
 func (rl *RateLimiter) getAPIKeyLimiter(key string) *rate.Limiter {
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
-
-	cl, exists := rl.apiKeys[key]
-	if !exists {
-		rps := rate.Limit(float64(rl.perAPIKeyRPM) / 60.0)
-		cl = &clientLimiter{
-			limiter:  rate.NewLimiter(rps, rl.perAPIKeyRPM/10+1),
-			lastSeen: time.Now(),
-		}
-		rl.apiKeys[key] = cl
-	}
-	cl.lastSeen = time.Now()
-	return cl.limiter
+	return rl.getOrCreateLimiter(&rl.apiKeys, &rl.apiKeyOrder, key, rl.perAPIKeyRPM)
 }
 
 func (rl *RateLimiter) getIPLimiter(ip string) *rate.Limiter {
+	return rl.getOrCreateLimiter(&rl.ips, &rl.ipOrder, ip, rl.perIPRPM)
+}
+
+func (rl *RateLimiter) getOrCreateLimiter(m *map[string]*clientLimiter, order **list.List, key string, rpm int) *rate.Limiter {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	cl, exists := rl.ips[ip]
-	if !exists {
-		rps := rate.Limit(float64(rl.perIPRPM) / 60.0)
-		cl = &clientLimiter{
-			limiter:  rate.NewLimiter(rps, rl.perIPRPM/10+1),
-			lastSeen: time.Now(),
-		}
-		rl.ips[ip] = cl
+	if *m == nil {
+		*m = make(map[string]*clientLimiter)
 	}
-	cl.lastSeen = time.Now()
+	if *order == nil {
+		*order = list.New()
+	}
+
+	now := time.Now()
+	if cl, exists := (*m)[key]; exists {
+		cl.lastSeen = now
+		(*order).MoveToFront(cl.elem)
+		return cl.limiter
+	}
+
+	maxEntries := rl.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxEntries
+	}
+
+	// Evict expired entries from the tail first, then evict the oldest-seen
+	// entry when the map is at capacity.
+	cutoff := now.Add(-clientEntryTTL)
+	for elem := (*order).Back(); elem != nil; {
+		cl := elem.Value.(*clientLimiter)
+		if !cl.lastSeen.Before(cutoff) && len(*m) < maxEntries {
+			break
+		}
+		prev := elem.Prev()
+		(*order).Remove(elem)
+		delete(*m, cl.key)
+		elem = prev
+	}
+
+	rps := rate.Limit(float64(rpm) / 60.0)
+	cl := &clientLimiter{
+		key:      key,
+		limiter:  rate.NewLimiter(rps, rpm/10+1),
+		lastSeen: now,
+	}
+	cl.elem = (*order).PushFront(cl)
+	(*m)[key] = cl
 	return cl.limiter
+}
+
+func (rl *RateLimiter) evictExpiredLocked(m map[string]*clientLimiter, order *list.List, cutoff time.Time) {
+	if order == nil {
+		return
+	}
+	for elem := order.Back(); elem != nil; {
+		cl := elem.Value.(*clientLimiter)
+		if !cl.lastSeen.Before(cutoff) {
+			break
+		}
+		prev := elem.Prev()
+		order.Remove(elem)
+		delete(m, cl.key)
+		elem = prev
+	}
 }
 
 func (rl *RateLimiter) cleanup() {
@@ -105,17 +168,9 @@ func (rl *RateLimiter) cleanup() {
 		select {
 		case <-rl.cleanupTick.C:
 			rl.mu.Lock()
-			cutoff := time.Now().Add(-10 * time.Minute)
-			for key, cl := range rl.apiKeys {
-				if cl.lastSeen.Before(cutoff) {
-					delete(rl.apiKeys, key)
-				}
-			}
-			for ip, cl := range rl.ips {
-				if cl.lastSeen.Before(cutoff) {
-					delete(rl.ips, ip)
-				}
-			}
+			cutoff := time.Now().Add(-clientEntryTTL)
+			rl.evictExpiredLocked(rl.apiKeys, rl.apiKeyOrder, cutoff)
+			rl.evictExpiredLocked(rl.ips, rl.ipOrder, cutoff)
 			rl.mu.Unlock()
 		case <-rl.stopCh:
 			return
@@ -138,12 +193,14 @@ func (rl *RateLimiter) Allow(apiKey, ip string) bool {
 	return true
 }
 
-// ClientIdentity extracts the rate-limiting API key and real client IP from an
-// HTTP request, matching the identity rules used by Middleware.
+// ClientIdentity extracts the canonical authenticated API key name from the
+// request context and the real client IP from an HTTP request, matching the
+// identity rules used by Middleware. When no authenticated AuthResult is
+// present in context, apiKey is empty so unauthenticated callers cannot inject
+// arbitrary map keys.
 func (rl *RateLimiter) ClientIdentity(r *http.Request) (apiKey, clientIP string) {
-	apiKey = r.Header.Get("X-API-Key")
-	if apiKey == "" {
-		apiKey = r.Header.Get("Authorization")
+	if result := GetAuthResult(r.Context()); result != nil && result.Authorized && result.KeyName != "" {
+		apiKey = result.KeyName
 	}
 	return apiKey, rl.extractClientIP(r)
 }
