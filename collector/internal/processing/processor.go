@@ -1010,31 +1010,86 @@ func (p *Processor) runBatchDeliveryAttempt(
 	n := len(active)
 	totalSinks := 1 + len(p.secondarySinks)
 
-	type sinkJob struct {
-		slot       int
-		sink       collectorevent.Sink
-		payloads   [][]byte
-		activePos  []int
-		fullActive bool
-	}
-
-	jobs := make([]sinkJob, 0, totalSinks)
+	sinkErrs := make([][]error, totalSinks)
 	if firstAttempt {
-		jobs = append(jobs, sinkJob{
-			slot:       0,
-			sink:       p.primarySink,
-			payloads:   allPayloads,
-			fullActive: true,
-		})
-		for idx, secondary := range p.secondarySinks {
-			jobs = append(jobs, sinkJob{
-				slot:       idx + 1,
-				sink:       secondary.Sink,
-				payloads:   allPayloads,
-				fullActive: true,
-			})
+		if totalSinks == 1 {
+			sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, allPayloads)
+		} else if totalSinks <= maxParallelSinkFanout {
+			var wg sync.WaitGroup
+			wg.Add(len(p.secondarySinks))
+			for idx, secondary := range p.secondarySinks {
+				slot := idx + 1
+				secSink := secondary.Sink
+				go func() {
+					defer wg.Done()
+					sinkErrs[slot] = p.writeSinkBatch(ctx, secSink, allPayloads)
+				}()
+			}
+			sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, allPayloads)
+			wg.Wait()
+		} else {
+			sem := make(chan struct{}, maxParallelSinkFanout)
+			var wg sync.WaitGroup
+			wg.Add(totalSinks)
+			sem <- struct{}{}
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, allPayloads)
+			}()
+			for idx, secondary := range p.secondarySinks {
+				slot := idx + 1
+				secSink := secondary.Sink
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					sinkErrs[slot] = p.writeSinkBatch(ctx, secSink, allPayloads)
+				}()
+			}
+			wg.Wait()
+		}
+
+		// Trigger OnDiskFull synchronously after fanout completes to avoid
+		// concurrent callback races.
+		if p.cfg.OnDiskFull != nil {
+			for _, errs := range sinkErrs {
+				for _, err := range errs {
+					if isDiskFullErr(err) {
+						p.cfg.OnDiskFull()
+						break
+					}
+				}
+			}
+		}
+
+		if primaryDone != nil {
+			errs := sinkErrs[0]
+			for ai, origIdx := range active {
+				if errs == nil || errs[ai] == nil {
+					primaryDone[origIdx] = true
+				}
+			}
+		}
+		if secondaryDone != nil {
+			for idx := range p.secondarySinks {
+				errs := sinkErrs[idx+1]
+				for ai, origIdx := range active {
+					if errs == nil || errs[ai] == nil {
+						secondaryDone[idx][origIdx] = true
+					}
+				}
+			}
 		}
 	} else {
+		type sinkJob struct {
+			slot      int
+			sink      collectorevent.Sink
+			payloads  [][]byte
+			activePos []int
+		}
+
+		jobs := make([]sinkJob, 0, totalSinks)
 		var pPayloads [][]byte
 		var pPos []int
 		for ai, origIdx := range active {
@@ -1069,85 +1124,65 @@ func (p *Processor) runBatchDeliveryAttempt(
 				})
 			}
 		}
-	}
 
-	jobErrs := make([][]error, len(jobs))
-	if len(jobs) == 1 {
-		jobErrs[0] = p.writeSinkBatch(ctx, jobs[0].sink, jobs[0].payloads)
-	} else if len(jobs) > 1 {
-		limit := len(jobs)
-		if limit > maxParallelSinkFanout {
-			limit = maxParallelSinkFanout
-		}
-		sem := make(chan struct{}, limit)
-		var wg sync.WaitGroup
-		wg.Add(len(jobs))
-		for ji := range jobs {
-			j := ji
-			sem <- struct{}{}
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				jobErrs[j] = p.writeSinkBatch(ctx, jobs[j].sink, jobs[j].payloads)
-			}()
-		}
-		wg.Wait()
-	}
-
-	// Trigger OnDiskFull synchronously after fanout completes to avoid
-	// concurrent callback races.
-	if p.cfg.OnDiskFull != nil {
-		for _, errs := range jobErrs {
-			for _, err := range errs {
-				if isDiskFullErr(err) {
-					p.cfg.OnDiskFull()
-					break
-				}
+		jobErrs := make([][]error, len(jobs))
+		if len(jobs) == 1 {
+			jobErrs[0] = p.writeSinkBatch(ctx, jobs[0].sink, jobs[0].payloads)
+		} else if len(jobs) > 1 {
+			limit := len(jobs)
+			if limit > maxParallelSinkFanout {
+				limit = maxParallelSinkFanout
 			}
+			sem := make(chan struct{}, limit)
+			var wg sync.WaitGroup
+			wg.Add(len(jobs))
+			for ji := range jobs {
+				j := ji
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					jobErrs[j] = p.writeSinkBatch(ctx, jobs[j].sink, jobs[j].payloads)
+				}()
+			}
+			wg.Wait()
 		}
-	}
 
-	// Map per-job errors back to [slot][activeIndex] and mark succeeded sinks done.
-	sinkErrs := make([][]error, totalSinks)
-	for ji, job := range jobs {
-		errs := jobErrs[ji]
-		if job.fullActive {
-			sinkErrs[job.slot] = errs
-			if job.slot == 0 && primaryDone != nil {
-				for ai, origIdx := range active {
-					if errs == nil || errs[ai] == nil {
-						primaryDone[origIdx] = true
-					}
-				}
-			} else if job.slot > 0 && secondaryDone != nil {
-				secIdx := job.slot - 1
-				for ai, origIdx := range active {
-					if errs == nil || errs[ai] == nil {
-						secondaryDone[secIdx][origIdx] = true
+		// Trigger OnDiskFull synchronously after fanout completes to avoid
+		// concurrent callback races.
+		if p.cfg.OnDiskFull != nil {
+			for _, errs := range jobErrs {
+				for _, err := range errs {
+					if isDiskFullErr(err) {
+						p.cfg.OnDiskFull()
+						break
 					}
 				}
 			}
-			continue
 		}
 
-		var mapped []error
-		for subIdx, ai := range job.activePos {
-			var err error
-			if errs != nil {
-				err = errs[subIdx]
-			}
-			if err != nil {
-				if mapped == nil {
-					mapped = make([]error, n)
+		// Map per-job errors back to [slot][activeIndex] and mark succeeded sinks done.
+		for ji, job := range jobs {
+			errs := jobErrs[ji]
+			var mapped []error
+			for subIdx, ai := range job.activePos {
+				var err error
+				if errs != nil {
+					err = errs[subIdx]
 				}
-				mapped[ai] = err
-			} else if job.slot == 0 && primaryDone != nil {
-				primaryDone[active[ai]] = true
-			} else if job.slot > 0 && secondaryDone != nil {
-				secondaryDone[job.slot-1][active[ai]] = true
+				if err != nil {
+					if mapped == nil {
+						mapped = make([]error, n)
+					}
+					mapped[ai] = err
+				} else if job.slot == 0 && primaryDone != nil {
+					primaryDone[active[ai]] = true
+				} else if job.slot > 0 && secondaryDone != nil {
+					secondaryDone[job.slot-1][active[ai]] = true
+				}
 			}
+			sinkErrs[job.slot] = mapped
 		}
-		sinkErrs[job.slot] = mapped
 	}
 
 	outcomes := make([]DeliveryOutcome, n)
