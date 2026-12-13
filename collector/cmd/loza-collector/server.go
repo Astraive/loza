@@ -34,6 +34,30 @@ import (
 func runCollector(cfg collectorConfig) error {
 	cfg = withOwnershipProjections(cfg)
 
+	if cfg.devMode {
+		encStatus := "DISABLED (plaintext)"
+		if encryptionEnabled(cfg.storageEncryptionKey) {
+			encStatus = "ENABLED"
+		}
+		fmt.Fprintf(os.Stderr, "\n"+
+			"======================================================================\n"+
+			"WARNING: LOZA COLLECTOR RUNNING IN DEV MODE (--dev)\n"+
+			"  - Listen address:     %s\n"+
+			"  - Authentication:     DISABLED\n"+
+			"  - Storage encryption: %s\n"+
+			"  - LQL compiler:       OPTIONAL (graceful degradation if unavailable)\n"+
+			"DO NOT USE --dev IN PRODUCTION.\n"+
+			"======================================================================\n\n",
+			cfg.addr, encStatus,
+		)
+		logJSON("warn", "dev_mode_enabled", map[string]any{
+			"addr":               cfg.addr,
+			"auth_enabled":       cfg.authEnabled,
+			"encryption_enabled": encryptionEnabled(cfg.storageEncryptionKey),
+			"lql_optional":       cfg.lqlOptional,
+		})
+	}
+
 	var (
 		db               *sql.DB
 		err              error
@@ -145,7 +169,7 @@ func runCollector(cfg collectorConfig) error {
 			FlushInterval:   cfg.duckDBFlushInterval,
 			WriterLoop:      cfg.duckDBWriterLoop,
 			WriterQueueSize: cfg.duckDBWriterQueueSize,
-			EncryptRaw:      true,
+			EncryptRaw:      encryptionEnabled(cfg.storageEncryptionKey),
 			EncryptKey:      cfg.storageEncryptionKey,
 		})
 		if err != nil {
@@ -232,10 +256,19 @@ func runCollector(cfg collectorConfig) error {
 	if cfg.lqlEnabled {
 		compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 		if err != nil {
-			return fmt.Errorf("failed to initialize lql compiler: %w", err)
+			if cfg.devMode || cfg.lqlOptional {
+				logJSON("warn", "lql_compiler_unavailable", map[string]any{
+					"binary": cfg.lqlBinary,
+					"error":  err.Error(),
+					"hint":   fmt.Sprintf("LQL compiler unavailable; continuing with LQL disabled (POST /lql/query will return HTTP 503). Install the LQL compiler binary at %s or configure lql.binary to enable LQL.", cfg.lqlBinary),
+				})
+			} else {
+				return fmt.Errorf("failed to initialize lql compiler: %w", err)
+			}
+		} else {
+			state.lqlCompiler = compiler
+			defer func() { _ = compiler.Close(context.Background()) }()
 		}
-		state.lqlCompiler = compiler
-		defer func() { _ = compiler.Close(context.Background()) }()
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
