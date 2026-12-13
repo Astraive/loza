@@ -81,14 +81,16 @@ When a new incident matches a signature, the learner ranks remediations by:
 
 ### Feedback Loop
 
-Operators submit feedback through the `/feedback/remediation` endpoint. Each feedback record includes:
+Operators record remediation actions and incident outcomes through two writer-protected HTTP endpoints:
 
-- Incident ID
-- Remediation action taken
-- Outcome (resolved, partially_resolved, not_resolved, worsened)
-- Optional confidence score
+1. **`POST /feedback/remediation`** — records a `Remediation` object (`remediation_id`, `incident_id`, optional `signature_id`, `action`, optional `timestamp`, optional `operator`, and `attributes`).
+2. **`POST /feedback/incident`** — records a `RemediationFeedback` object (`feedback_id`, `remediation_id`, `incident_id`, integer `outcome_code` from `100` to `599`, `time_to_resolve_seconds`, optional `timestamp`, and optional `notes`). The server derives and overwrites `outcome_category` from `outcome_code`:
+   - `100`–`199` → `pending`
+   - `200`–`299` → `success`
+   - `300`–`399` → `partial`
+   - `400`–`599` → `failed`
 
-The learner processes feedback and adjusts feature weights accordingly. The learning rate (default: 0.1) controls the magnitude of weight updates.
+Both endpoints return `{"status": "recorded"}`. The learner processes recorded feedback and adjusts feature weights accordingly. The learning rate (default: 0.1) controls the magnitude of weight updates.
 
 ## Confidence Scoring
 
@@ -135,10 +137,12 @@ flowchart TB
     style DeepPath fill:#533483,stroke:#e94560,color:#fff
 ```
 
-The response includes:
+The response (`IncidentContext`) includes:
 
-- The full causal chain DAG
-- Extracted symptoms
-- Ranked similar incidents with similarity scores
-- Suggested remediations with confidence scores
-- The reconstruction mode used and elapsed time
+- `incident_id` and `timestamp`
+- The `causal_chain` of `CausalEvent` entries (with `kind`, `causal_edge`, `signal_density`, and `attributes`)
+- `related_services` involved in the incident
+- Structured `symptoms` (`[]Symptom` with `type`, `service`, optional metric values, and `description`)
+- Ranked `similar_incidents` (with `similarity`, `shape`, `resolution`, `resolution_time_seconds`, and `success_rate`)
+- Ranked `suggested_actions` (`[]RemediationAction` with `success_rate`, `avg_time_to_resolve_seconds`, and `priority`)
+- Overall `confidence`, `explain` summary (plus optional structured `explain_report`), and optional `partial`/`warnings` diagnostics when an enrichment subsystem degrades

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	publichttp "github.com/astraive/loza/collector/server/http"
 )
 
 func newTestCollectorState() *collectorState {
@@ -568,6 +569,142 @@ func TestScopedKeyCreateRejectsEnvironmentOutsideRouteScope(t *testing.T) {
 	}
 }
 
+func TestHandleKeyRotate_PreservesAllPolicyFields(t *testing.T) {
+	state := newTestCollectorState()
+	store := state.keyStore.(*memoryKeyStore)
+
+	expiresAt := time.Date(2027, 6, 15, 0, 0, 0, 0, time.UTC)
+	oldKeyID := "origkey1234"
+	oldSecretHash := auth.HashSecret("old-secret-value", state.serverSecret)
+	oldRecord := &auth.KeyRecord{
+		ID:         oldKeyID,
+		OrgID:      "org-42",
+		ProjectID:  "proj-99",
+		KeyID:      oldKeyID,
+		SecretHash: oldSecretHash,
+		Kind:       auth.KeyKindSecret,
+		Mode:       auth.AccessMode("write"),
+		Roles:      []auth.Role{auth.RoleIngestServer, auth.RoleProjectReadonly},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"live", "test"},
+			Permissions: map[auth.Permission]bool{
+				auth.PermEventsWrite: true,
+				auth.PermEventsRead:  true,
+			},
+		}},
+		AllowedEnvs:          []string{"live", "test"},
+		AllowedServices:      []string{"checkout", "billing"},
+		AllowedOrigins:       []string{"https://app.example.com"},
+		AllowedIPs:           []string{"10.0.0.0/8", "192.168.1.10"},
+		MaxPayloadBytes:      65536,
+		MaxRequestsPerMinute: 120,
+		MaxEventsPerMinute:   1200,
+		SamplingRate:         0.25,
+		AllowPII:             true,
+		AllowAttachments:     true,
+		RevokedAt:            nil,
+		ExpiresAt:            &expiresAt,
+	}
+
+	// Ensure every field on auth.KeyRecord (except RevokedAt, since revoked keys
+	// are rejected by handleKeyRotate) is populated with a non-zero value so any
+	// future field added to auth.KeyRecord cannot silently slip past this test.
+	oldVal := reflect.ValueOf(*oldRecord)
+	recType := oldVal.Type()
+	for i := 0; i < recType.NumField(); i++ {
+		if recType.Field(i).Name == "RevokedAt" {
+			continue
+		}
+		if oldVal.Field(i).IsZero() {
+			t.Fatalf("test fixture left auth.KeyRecord.%s zero; populate it so rotation preservation is verified", recType.Field(i).Name)
+		}
+	}
+
+	if err := store.CreateKey(oldRecord); err != nil {
+		t.Fatalf("seed old key: %v", err)
+	}
+
+	rotateReq := httptest.NewRequest(http.MethodPost, "/keys/"+oldKeyID+"/rotate", nil)
+	rotateReq.SetPathValue("id", oldKeyID)
+	rotateRec := httptest.NewRecorder()
+	state.handleKeyRotate(rotateRec, rotateReq)
+
+	if rotateRec.Code != http.StatusOK {
+		t.Fatalf("rotate: expected 200, got %d: %s", rotateRec.Code, rotateRec.Body.String())
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(rotateRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode rotate response: %v", err)
+	}
+	newKeyID, _ := resp["key_id"].(string)
+	if newKeyID == "" || newKeyID == oldKeyID {
+		t.Fatalf("new key_id = %q, want distinct non-empty id", newKeyID)
+	}
+
+	newRecord, err := store.FindByKeyID(context.Background(), newKeyID)
+	if err != nil || newRecord == nil {
+		t.Fatalf("find rotated key: rec=%v err=%v", newRecord, err)
+	}
+
+	newVal := reflect.ValueOf(*newRecord)
+	for i := 0; i < recType.NumField(); i++ {
+		field := recType.Field(i)
+		oldField := oldVal.Field(i).Interface()
+		newField := newVal.Field(i).Interface()
+		switch field.Name {
+		case "ID", "KeyID":
+			if newField != newKeyID {
+				t.Errorf("field %s = %v, want %q", field.Name, newField, newKeyID)
+			}
+		case "SecretHash":
+			if reflect.DeepEqual(newField, oldField) || len(newRecord.SecretHash) == 0 {
+				t.Errorf("field SecretHash was not rotated to a fresh non-empty hash")
+			}
+		case "RevokedAt":
+			if newRecord.RevokedAt != nil {
+				t.Errorf("field RevokedAt = %v, want nil", newRecord.RevokedAt)
+			}
+		default:
+			if !reflect.DeepEqual(newField, oldField) {
+				t.Errorf("field %s = %#v, want %#v", field.Name, newField, oldField)
+			}
+		}
+	}
+
+	// Verify slices and pointers are deep-copied (mutating old record does not affect rotated record).
+	oldRecord.AllowedIPs[0] = "0.0.0.0/0"
+	oldRecord.AllowedServices[0] = "mutated"
+	oldRecord.AllowedOrigins[0] = "https://evil.example.com"
+	oldRecord.AllowedEnvs[0] = "dev"
+	oldRecord.Roles[0] = auth.RoleAdmin
+	oldRecord.CollectorGrants[0].Permissions[auth.PermEventsDelete] = true
+	*oldRecord.ExpiresAt = time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	if newRecord.AllowedIPs[0] != "10.0.0.0/8" {
+		t.Fatalf("AllowedIPs aliased old record: %v", newRecord.AllowedIPs)
+	}
+	if newRecord.AllowedServices[0] != "checkout" {
+		t.Fatalf("AllowedServices aliased old record: %v", newRecord.AllowedServices)
+	}
+	if newRecord.AllowedOrigins[0] != "https://app.example.com" {
+		t.Fatalf("AllowedOrigins aliased old record: %v", newRecord.AllowedOrigins)
+	}
+	if newRecord.AllowedEnvs[0] != "live" {
+		t.Fatalf("AllowedEnvs aliased old record: %v", newRecord.AllowedEnvs)
+	}
+	if newRecord.Roles[0] != auth.RoleIngestServer {
+		t.Fatalf("Roles aliased old record: %v", newRecord.Roles)
+	}
+	if newRecord.CollectorGrants[0].Permissions[auth.PermEventsDelete] {
+		t.Fatalf("CollectorGrants aliased old record: %#v", newRecord.CollectorGrants)
+	}
+	if !newRecord.ExpiresAt.Equal(time.Date(2027, 6, 15, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("ExpiresAt aliased old record: %v", newRecord.ExpiresAt)
+	}
+}
+
 func TestHandleKeyRotate_PreservesAllPolicyAndMetadataFields(t *testing.T) {
 	state := newTestCollectorState()
 	store := state.keyStore.(*memoryKeyStore)
@@ -843,5 +980,418 @@ func TestHandleKeyRotate_RejectsExpiredKey(t *testing.T) {
 	}
 	if len(store.keys) != 1 {
 		t.Errorf("store key count = %d, want 1 (no new key created)", len(store.keys))
+	}
+}
+
+func TestKeyManagementScope(t *testing.T) {
+	scopedAuthCtx := &auth.AuthContext{
+		Roles: []auth.Role{auth.RoleProjectAdmin},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"dev"},
+			Permissions:  map[auth.Permission]bool{auth.PermProjectAdmin: true},
+		}},
+	}
+	unscopedAuthCtx := &auth.AuthContext{
+		Roles: []auth.Role{auth.RoleProjectAdmin},
+	}
+
+	tests := []struct {
+		name       string
+		path       string
+		pathCol    string
+		authCtx    *auth.AuthContext
+		scope      *publichttp.AuthorizedCollector
+		wantScoped bool
+		wantScope  publichttp.AuthorizedCollector
+	}{
+		{
+			name:       "legacy_without_auth_context_is_unscoped",
+			path:       "/keys",
+			wantScoped: false,
+		},
+		{
+			name:       "legacy_with_unscoped_principal_is_unscoped",
+			path:       "/keys",
+			authCtx:    unscopedAuthCtx,
+			scope:      &publichttp.AuthorizedCollector{Name: "collector-a", Environment: "dev"},
+			wantScoped: false,
+		},
+		{
+			name:       "legacy_with_scoped_principal_uses_authorized_collector",
+			path:       "/keys",
+			authCtx:    scopedAuthCtx,
+			scope:      &publichttp.AuthorizedCollector{Name: "collector-a", Environment: "dev"},
+			wantScoped: true,
+			wantScope:  publichttp.AuthorizedCollector{Name: "collector-a", Environment: "dev"},
+		},
+		{
+			name:       "legacy_with_scoped_principal_missing_context_fails_closed",
+			path:       "/keys",
+			authCtx:    scopedAuthCtx,
+			wantScoped: true,
+			wantScope:  publichttp.AuthorizedCollector{},
+		},
+		{
+			name:       "legacy_with_scoped_principal_empty_env_fails_closed",
+			path:       "/keys",
+			authCtx:    scopedAuthCtx,
+			scope:      &publichttp.AuthorizedCollector{Name: "collector-a", Environment: "   "},
+			wantScoped: true,
+			wantScope:  publichttp.AuthorizedCollector{},
+		},
+		{
+			name:       "legacy_with_scoped_principal_empty_collector_fails_closed",
+			path:       "/keys",
+			authCtx:    scopedAuthCtx,
+			scope:      &publichttp.AuthorizedCollector{Name: "   ", Environment: "dev"},
+			wantScoped: true,
+			wantScope:  publichttp.AuthorizedCollector{},
+		},
+		{
+			name:       "canonical_route_without_auth_context_uses_authorized_collector",
+			path:       "/collectors/collector-a/keys",
+			pathCol:    "collector-a",
+			scope:      &publichttp.AuthorizedCollector{Name: "collector-a", Environment: "dev"},
+			wantScoped: true,
+			wantScope:  publichttp.AuthorizedCollector{Name: "collector-a", Environment: "dev"},
+		},
+		{
+			name:       "canonical_route_missing_context_fails_closed",
+			path:       "/collectors/collector-a/keys",
+			pathCol:    "collector-a",
+			wantScoped: true,
+			wantScope:  publichttp.AuthorizedCollector{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tt.path, nil)
+			if tt.pathCol != "" {
+				req.SetPathValue("collector", tt.pathCol)
+			}
+			ctx := req.Context()
+			if tt.authCtx != nil {
+				ctx = auth.WithAuthContext(ctx, tt.authCtx)
+			}
+			if tt.scope != nil {
+				ctx = publichttp.WithAuthorizedCollector(ctx, tt.scope.Name, tt.scope.Environment)
+			}
+			req = req.WithContext(ctx)
+
+			gotScope, gotScoped := keyManagementScope(req)
+			if gotScoped != tt.wantScoped {
+				t.Fatalf("scoped = %v, want %v", gotScoped, tt.wantScoped)
+			}
+			if gotScope != tt.wantScope {
+				t.Fatalf("scope = %+v, want %+v", gotScope, tt.wantScope)
+			}
+		})
+	}
+}
+
+func TestScopedPrincipalKeyHandlersFailClosedWithoutResolvedScope(t *testing.T) {
+	state := newTestCollectorState()
+	store := state.keyStore.(*memoryKeyStore)
+
+	targetKeyID := "ktarget01"
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          targetKeyID,
+		KeyID:       targetKeyID,
+		SecretHash:  auth.HashSecret("secret", state.serverSecret),
+		Kind:        auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleIngestServer},
+		AllowedEnvs: []string{"dev"},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"dev"},
+			Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+		}},
+	}); err != nil {
+		t.Fatalf("create target key: %v", err)
+	}
+
+	scopedAuthCtx := &auth.AuthContext{
+		Roles: []auth.Role{auth.RoleProjectAdmin},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"dev"},
+			Permissions:  map[auth.Permission]bool{auth.PermProjectAdmin: true},
+		}},
+	}
+
+	incompleteScopes := []struct {
+		name  string
+		scope *publichttp.AuthorizedCollector
+	}{
+		{name: "missing_authorized_collector", scope: nil},
+		{name: "empty_collector_name", scope: &publichttp.AuthorizedCollector{Name: "", Environment: "dev"}},
+		{name: "empty_environment", scope: &publichttp.AuthorizedCollector{Name: "collector-a", Environment: ""}},
+	}
+
+	for _, tc := range incompleteScopes {
+		t.Run(tc.name, func(t *testing.T) {
+			withCtx := func(req *http.Request) *http.Request {
+				ctx := auth.WithAuthContext(req.Context(), scopedAuthCtx)
+				if tc.scope != nil {
+					ctx = publichttp.WithAuthorizedCollector(ctx, tc.scope.Name, tc.scope.Environment)
+				}
+				return req.WithContext(ctx)
+			}
+
+			// Create must fail closed with 403 collector_scope_mismatch.
+			createReq := withCtx(httptest.NewRequest(http.MethodPost, "/keys", strings.NewReader(`{"kind":"sec","env":"dev"}`)))
+			createReq.Header.Set("Content-Type", "application/json")
+			createRec := httptest.NewRecorder()
+			state.handleKeyCreate(createRec, createReq)
+			if createRec.Code != http.StatusForbidden {
+				t.Fatalf("create: got %d, want 403: %s", createRec.Code, createRec.Body.String())
+			}
+
+			// Revoke must fail closed with 404 key_not_found.
+			revokeReq := withCtx(httptest.NewRequest(http.MethodPost, "/keys/"+targetKeyID+"/revoke", nil))
+			revokeReq.SetPathValue("id", targetKeyID)
+			revokeRec := httptest.NewRecorder()
+			state.handleKeyRevoke(revokeRec, revokeReq)
+			if revokeRec.Code != http.StatusNotFound {
+				t.Fatalf("revoke: got %d, want 404: %s", revokeRec.Code, revokeRec.Body.String())
+			}
+
+			// Rotate must fail closed with 404 key_not_found.
+			rotateReq := withCtx(httptest.NewRequest(http.MethodPost, "/keys/"+targetKeyID+"/rotate", nil))
+			rotateReq.SetPathValue("id", targetKeyID)
+			rotateRec := httptest.NewRecorder()
+			state.handleKeyRotate(rotateRec, rotateReq)
+			if rotateRec.Code != http.StatusNotFound {
+				t.Fatalf("rotate: got %d, want 404: %s", rotateRec.Code, rotateRec.Body.String())
+			}
+		})
+	}
+
+	// Target key must remain active and no extra keys should have been created.
+	rec, _ := store.FindByKeyID(context.Background(), targetKeyID)
+	if rec == nil || rec.RevokedAt != nil {
+		t.Fatalf("target key was unexpectedly modified: %#v", rec)
+	}
+	if len(store.keys) != 1 {
+		t.Fatalf("store key count = %d, want 1", len(store.keys))
+	}
+}
+
+func TestLegacyKeyManagementEnforcesPrincipalCollectorScope(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authServerSecret = "test-server-secret-for-key-scope-32bytes!"
+	cfg.authDefaultCollector = "collector-a"
+	cfg.authCollectors = []string{"collector-a", "collector-b"}
+	cfg.authKeys = []collectorAuthKey{
+		{
+			name:   "global-admin",
+			keyID:  "kadmin",
+			secret: "adminsecretvalue12345678",
+			kind:   auth.KeyKindSecret,
+			mode:   auth.ModePrivate,
+			roles:  []auth.Role{auth.RoleProjectAdmin},
+		},
+		{
+			name:        "victim-collector-b",
+			keyID:       "kvictimb",
+			secret:      "victimsecretvalue1234567",
+			kind:        auth.KeyKindSecret,
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleIngestServer},
+			collector:   "collector-b",
+			permissions: []auth.Permission{auth.PermEventsWrite},
+			allowedEnvs: []string{"dev"},
+		},
+	}
+	cfg.authTokens = []collectorAuthToken{
+		{
+			name:        "admin-collector-a-dev",
+			token:       "tok-admin-a-dev",
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectAdmin},
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin},
+			allowedEnvs: []string{"dev"},
+		},
+	}
+
+	state := &collectorState{cfg: cfg}
+	state.ready.Store(true)
+	mux := buildMux(state)
+
+	// Also seed a multi-grant key spanning both collector-a/dev and collector-b/dev
+	// to verify keyBelongsExclusivelyToScope remains strict on legacy routes.
+	store := state.keyStore.(*memoryKeyStore)
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          "kmulti",
+		KeyID:       "kmulti",
+		SecretHash:  auth.HashSecret("multisecretvalue12345678", state.serverSecret),
+		Kind:        auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleIngestServer},
+		AllowedEnvs: []string{"dev"},
+		CollectorGrants: []auth.CollectorGrant{
+			{
+				Collector:    "collector-a",
+				Environments: []string{"dev"},
+				Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+			},
+			{
+				Collector:    "collector-b",
+				Environments: []string{"dev"},
+				Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("seed multi-grant key: %v", err)
+	}
+
+	doReq := func(method, path, bearer, env, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if env != "" {
+			req.Header.Set("X-Loza-Env", env)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	assertErrorCode := func(rec *httptest.ResponseRecorder, wantStatus int, wantErr string) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Fatalf("status = %d, want %d: %s", rec.Code, wantStatus, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode error response: %v (%s)", err, rec.Body.String())
+		}
+		if resp["error"] != wantErr {
+			t.Fatalf("error = %v, want %q", resp["error"], wantErr)
+		}
+	}
+
+	// Baseline canonical route blocks global kadmin rotation with 404 key_not_found.
+	assertErrorCode(
+		doReq(http.MethodPost, "/collectors/collector-a/keys/kadmin/rotate", "tok-admin-a-dev", "dev", ""),
+		http.StatusNotFound,
+		"key_not_found",
+	)
+
+	// Legacy rotate/revoke with collector-a/dev token must block global kadmin,
+	// cross-collector kvictimb, and multi-grant kmulti with 404 key_not_found.
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{name: "legacy_rotate_global_kadmin", method: http.MethodPost, path: "/keys/kadmin/rotate"},
+		{name: "legacy_revoke_global_kadmin", method: http.MethodPost, path: "/keys/kadmin/revoke"},
+		{name: "legacy_delete_global_kadmin", method: http.MethodDelete, path: "/keys/kadmin"},
+		{name: "legacy_revoke_victim_b", method: http.MethodPost, path: "/keys/kvictimb/revoke"},
+		{name: "legacy_delete_victim_b", method: http.MethodDelete, path: "/keys/kvictimb"},
+		{name: "legacy_rotate_victim_b", method: http.MethodPost, path: "/keys/kvictimb/rotate"},
+		{name: "legacy_revoke_multi_grant", method: http.MethodPost, path: "/keys/kmulti/revoke"},
+		{name: "legacy_rotate_multi_grant", method: http.MethodPost, path: "/keys/kmulti/rotate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doReq(tc.method, tc.path, "tok-admin-a-dev", "dev", "")
+			assertErrorCode(rec, http.StatusNotFound, "key_not_found")
+		})
+	}
+
+	// Verify none of the protected keys were revoked.
+	for _, id := range []string{"kadmin", "kvictimb", "kmulti"} {
+		rec, _ := store.FindByKeyID(context.Background(), id)
+		if rec == nil || rec.RevokedAt != nil {
+			t.Fatalf("key %q should remain active, got %#v", id, rec)
+		}
+	}
+
+	// Legacy create for env=live with collector-a/dev token must return 403 collector_scope_mismatch.
+	assertErrorCode(
+		doReq(http.MethodPost, "/keys", "tok-admin-a-dev", "dev", `{"kind":"sec","env":"live","name":"unscoped-live-key"}`),
+		http.StatusForbidden,
+		"collector_scope_mismatch",
+	)
+
+	// Legacy create for env=dev with collector-a/dev token must succeed and attach collector-a/dev CollectorGrants.
+	createRec := doReq(http.MethodPost, "/keys", "tok-admin-a-dev", "dev", `{"kind":"sec","env":"dev","name":"scoped-dev-key"}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("legacy scoped create: status = %d, want 201: %s", createRec.Code, createRec.Body.String())
+	}
+	var createResp map[string]any
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	createdID, _ := createResp["key_id"].(string)
+	if createdID == "" {
+		t.Fatal("expected created key_id")
+	}
+	createdKey, _ := store.FindByKeyID(context.Background(), createdID)
+	if createdKey == nil {
+		t.Fatalf("created key %q not found in store", createdID)
+	}
+	wantGrants := []auth.CollectorGrant{{
+		Collector:    "collector-a",
+		Environments: []string{"dev"},
+		Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+	}}
+	if !reflect.DeepEqual(createdKey.CollectorGrants, wantGrants) {
+		t.Fatalf("created key CollectorGrants = %#v, want %#v", createdKey.CollectorGrants, wantGrants)
+	}
+
+	// Scoped token can rotate and revoke its own collector-a/dev key on legacy routes.
+	rotateOwnRec := doReq(http.MethodPost, "/keys/"+createdID+"/rotate", "tok-admin-a-dev", "dev", "")
+	if rotateOwnRec.Code != http.StatusOK {
+		t.Fatalf("legacy scoped rotate own key: status = %d, want 200: %s", rotateOwnRec.Code, rotateOwnRec.Body.String())
+	}
+	var rotateOwnResp map[string]any
+	if err := json.Unmarshal(rotateOwnRec.Body.Bytes(), &rotateOwnResp); err != nil {
+		t.Fatalf("decode rotate response: %v", err)
+	}
+	rotatedID, _ := rotateOwnResp["key_id"].(string)
+	if rotatedID == "" || rotatedID == createdID {
+		t.Fatalf("unexpected rotated key_id: %q", rotatedID)
+	}
+	rotatedKey, _ := store.FindByKeyID(context.Background(), rotatedID)
+	if rotatedKey == nil || !reflect.DeepEqual(rotatedKey.CollectorGrants, wantGrants) {
+		t.Fatalf("rotated key CollectorGrants = %#v, want %#v", rotatedKey, wantGrants)
+	}
+	revokeOwnRec := doReq(http.MethodPost, "/keys/"+rotatedID+"/revoke", "tok-admin-a-dev", "dev", "")
+	if revokeOwnRec.Code != http.StatusOK {
+		t.Fatalf("legacy scoped revoke own key: status = %d, want 200: %s", revokeOwnRec.Code, revokeOwnRec.Body.String())
+	}
+
+	// Unscoped global admin key continues to create and rotate unscoped keys on legacy routes.
+	globalAdminKey := "lz_sec_live_kadmin_adminsecretvalue12345678"
+	globalCreateRec := doReq(http.MethodPost, "/keys", globalAdminKey, "", `{"kind":"sec","env":"live","name":"global-live-key"}`)
+	if globalCreateRec.Code != http.StatusCreated {
+		t.Fatalf("legacy global admin create: status = %d, want 201: %s", globalCreateRec.Code, globalCreateRec.Body.String())
+	}
+	var globalCreateResp map[string]any
+	if err := json.Unmarshal(globalCreateRec.Body.Bytes(), &globalCreateResp); err != nil {
+		t.Fatalf("decode global create response: %v", err)
+	}
+	globalKeyID, _ := globalCreateResp["key_id"].(string)
+	globalKeyRecord, _ := store.FindByKeyID(context.Background(), globalKeyID)
+	if globalKeyRecord == nil {
+		t.Fatalf("global key %q not found in store", globalKeyID)
+	}
+	if len(globalKeyRecord.CollectorGrants) != 0 {
+		t.Fatalf("global admin created key unexpectedly has CollectorGrants: %#v", globalKeyRecord.CollectorGrants)
+	}
+
+	globalRotateRec := doReq(http.MethodPost, "/keys/"+globalKeyID+"/rotate", globalAdminKey, "", "")
+	if globalRotateRec.Code != http.StatusOK {
+		t.Fatalf("legacy global admin rotate: status = %d, want 200: %s", globalRotateRec.Code, globalRotateRec.Body.String())
 	}
 }

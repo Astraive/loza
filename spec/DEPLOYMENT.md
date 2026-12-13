@@ -11,16 +11,9 @@ Build images from the spec context:
   docker build -f spec/docker/schema-service/Dockerfile -t ghcr.io/astraive/loza-schema-service:latest spec
   docker build -f spec/docker/stager/Dockerfile -t ghcr.io/astraive/loza-stager:latest spec
 
-Run local compose stack:
+Local Docker Compose stack:
 
-  docker compose up --build
-
-The compose stack configures the stager for Kafka by default:
-- STAGER_QUEUE_BACKEND=kafka
-- KAFKA_BOOTSTRAP_SERVERS=kafka:9092
-- KAFKA_TOPIC=loza-events
-- KAFKA_GROUP_ID=loza-stager
-- KAFKA_DLQ_TOPIC=loza-events.dlq
+For a local Collector and observability Compose stack, use [collector/deploy/docker-compose.yml](../collector/deploy/docker-compose.yml).
 
 Kubernetes manifests (raw YAML)
 
@@ -40,15 +33,15 @@ Canonical chart path: spec/charts/loza
 
 Install or upgrade:
 
-  helm upgrade --install loza .\spec\charts\loza --namespace loza --create-namespace
+  helm upgrade --install loza ./spec/charts/loza --namespace loza --create-namespace
 
 Override image tags during rollout:
 
-  helm upgrade --install loza .\spec\charts\loza --namespace loza --set schemaService.image.tag=v0.0.1 --set stager.image.tag=v0.0.1
+  helm upgrade --install loza ./spec/charts/loza --namespace loza --set schemaService.image.tag=0.2.6 --set stager.image.tag=0.2.6
 
 Render templates without installing:
 
-  helm template loza .\spec\charts\loza --namespace loza
+  helm template loza ./spec/charts/loza --namespace loza
 
 Kafka-backed stager path (Python)
 
