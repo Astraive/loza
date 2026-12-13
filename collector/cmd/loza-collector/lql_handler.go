@@ -44,6 +44,7 @@ type LQLCompileRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
+	Schema     map[string]any        `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -53,6 +54,7 @@ type LQLCheckRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
+	Schema     map[string]any        `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -187,6 +189,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		Parameters: req.Parameters,
 		Limit:      req.Limit,
 		Target:     connection.Backend(),
+		Schema:     s.lqlSchemaForConnection(connection),
 		Scope: LQLScope{
 			Collector:   scope.Name,
 			Environment: scope.Environment,
@@ -308,6 +311,7 @@ func (s *collectorState) HandleLQLCheck(w http.ResponseWriter, r *http.Request) 
 		Parameters: req.Parameters,
 		Limit:      req.Limit,
 		Target:     connection.Backend(),
+		Schema:     s.lqlSchemaForConnection(connection),
 		Scope: LQLScope{
 			Collector:   scope.Name,
 			Environment: scope.Environment,
