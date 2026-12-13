@@ -90,6 +90,78 @@ func (s *VersionedGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) e
 	return nil
 }
 
+// SaveBatch persists nodes and edges without holding locks across storage I/O,
+// then records edge invalidations and increments the graph revision once.
+func (s *VersionedGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	if len(nodes) == 0 && len(edges) == 0 {
+		return nil
+	}
+	if batchStore, ok := s.store.(storage.BatchGraphStore); ok {
+		if err := batchStore.SaveBatch(ctx, nodes, edges); err != nil {
+			return err
+		}
+		s.commitBatchInvalidations(edges)
+		return nil
+	}
+
+	mutated := false
+	savedEdges := make([]*models.Edge, 0, len(edges))
+	for _, node := range nodes {
+		if err := s.store.SaveNode(ctx, node); err != nil {
+			if mutated {
+				s.commitBatchInvalidations(savedEdges)
+			}
+			return err
+		}
+		mutated = true
+	}
+	for _, edge := range edges {
+		if err := s.store.SaveEdge(ctx, edge); err != nil {
+			if mutated {
+				s.commitBatchInvalidations(savedEdges)
+			}
+			return err
+		}
+		mutated = true
+		if edge != nil {
+			savedEdges = append(savedEdges, edge)
+		}
+	}
+	if mutated {
+		s.commitBatchInvalidations(savedEdges)
+	}
+	return nil
+}
+
+func (s *VersionedGraphStore) commitBatchInvalidations(edges []*models.Edge) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nextRev := s.revision.Load() + 1
+	limit := s.maxHistoryEntries
+	if limit <= 0 {
+		limit = defaultInvalidationHistoryLimit
+	}
+	nonNilCount := 0
+	for _, edge := range edges {
+		if edge != nil {
+			nonNilCount++
+		}
+	}
+	if nonNilCount >= limit {
+		s.minTrackedRev = nextRev
+		clear(s.invalidations)
+		s.invalidations = s.invalidations[:0]
+	} else {
+		for _, edge := range edges {
+			if edge != nil {
+				s.recordInvalidationLocked(nextRev, edge.FromNodeID, edge.ToNodeID)
+			}
+		}
+	}
+	s.revision.Store(nextRev)
+}
+
 func (s *VersionedGraphStore) recordInvalidationLocked(revision uint64, fromNodeID, toNodeID string) {
 	limit := s.maxHistoryEntries
 	if limit <= 0 {

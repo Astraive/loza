@@ -9,7 +9,8 @@ import (
 
 const (
 	corsAllowedMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
-	corsAllowedHeaders = "Authorization, Content-Type, X-API-Key, X-Request-Id, X-Loza-Env, X-Loza-Collector"
+	corsAllowedHeaders = "Authorization, X-Loza-Env, X-Loza-Service, X-Loza-Collector, Content-Type, X-Request-Id, X-API-Key"
+	corsMaxAgeSeconds  = "600"
 )
 
 // withCORS enforces allowlisted CORS headers and handles OPTIONS preflight
@@ -36,8 +37,11 @@ func withCORS(cfg serverruntime.HTTPConfig, next http.Handler) http.Handler {
 
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		if r.Method == http.MethodOptions {
+			w.Header().Add("Vary", "Access-Control-Request-Method")
+			w.Header().Add("Vary", "Access-Control-Request-Headers")
 			w.Header().Set("Access-Control-Allow-Methods", corsAllowedMethods)
 			w.Header().Set("Access-Control-Allow-Headers", corsAllowedHeaders)
+			w.Header().Set("Access-Control-Max-Age", corsMaxAgeSeconds)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
