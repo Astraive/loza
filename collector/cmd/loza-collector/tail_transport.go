@@ -198,13 +198,18 @@ func (s *collectorState) queryEncryptedTailHistory(
 	}
 	defer rows.Close()
 
+	decryptor, err := duckdbsink.NewRawDecryptor(s.config().storageEncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([][]byte, 0, filters.Limit)
 	for rows.Next() {
 		encrypted, err := scanRawRow(rows)
 		if err != nil {
 			return nil, err
 		}
-		raw, err := duckdbsink.DecryptRaw(encrypted, s.config().storageEncryptionKey)
+		raw, err := decryptor.Decrypt(encrypted)
 		if err != nil {
 			// One corrupt row or a row encrypted with a stale key must not make
 			// the whole tail history unavailable. Log and skip it.

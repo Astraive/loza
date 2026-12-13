@@ -318,10 +318,11 @@ type collectorMetrics struct {
 }
 
 type collectorState struct {
-	// cfgMu guards cfg. Hot reload swaps the whole config while request
-	// handlers read individual fields, so readers must go through config().
+	// cfgMu guards cfg and spoolCipher. Hot reload swaps the whole config while
+	// request handlers read individual fields, so readers must go through config().
 	cfgMu               sync.RWMutex
 	cfg                 collectorConfig
+	spoolCipher         *blobCipher
 	startedAt           time.Time
 	ingestSink          collectorevent.Sink
 	hybridQueueSink     collectorevent.Sink

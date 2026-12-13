@@ -43,6 +43,7 @@ type sink struct {
 	batchSize int
 	columns   []string
 	projector *projection.Projector
+	cipher    *atrest.Cipher
 	count     int
 	closed    bool
 	stop      chan struct{}
@@ -73,9 +74,18 @@ func New(cfg Config) (collectorevent.Sink, error) {
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 5 * time.Second
 	}
+	var encCipher *atrest.Cipher
+	if strings.TrimSpace(cfg.EncryptKey) != "" {
+		var err error
+		encCipher, err = atrest.NewCipher(cfg.EncryptKey)
+		if err != nil {
+			return nil, fmt.Errorf("gcs: initialize encryption cipher: %w", err)
+		}
+	}
 	s := &sink{
 		cfg:       cfg,
 		batchSize: cfg.BatchSize,
+		cipher:    encCipher,
 		stop:      make(chan struct{}),
 	}
 	s.putObjectFn = s.putObject
@@ -252,9 +262,9 @@ func (s *sink) restore(payload []byte, n int) {
 
 func (s *sink) putObject(ctx context.Context, payload []byte) error {
 	key := s.cfg.ObjectKeyFn()
-	if strings.TrimSpace(s.cfg.EncryptKey) != "" {
+	if s.cipher != nil {
 		var err error
-		payload, err = atrest.EncryptBytes(payload, s.cfg.EncryptKey)
+		payload, err = s.cipher.EncryptBytes(payload)
 		if err != nil {
 			return err
 		}

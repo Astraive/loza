@@ -201,13 +201,18 @@ func (s *collectorState) appendSpoolLocked(raw []byte) (spoolDelivery, error) {
 		return spoolDelivery{}, errors.New("spool file is not initialized")
 	}
 
-	record := append([]byte(nil), raw...)
-	if encryptionEnabled(s.config().storageEncryptionKey) {
-		var err error
-		record, err = encryptBlob(record, s.config().storageEncryptionKey)
+	var record []byte
+	cipherHandle, err := s.spoolBlobCipher()
+	if err != nil {
+		return spoolDelivery{}, err
+	}
+	if cipherHandle != nil {
+		record, err = cipherHandle.encrypt(raw)
 		if err != nil {
 			return spoolDelivery{}, err
 		}
+	} else {
+		record = append([]byte(nil), raw...)
 	}
 	stored := append(record, '\n')
 
@@ -510,6 +515,11 @@ func (s *collectorState) replaySpool() error {
 	buf := make([]byte, 0, min(maxRecordBytes, 1024*1024))
 	sc.Buffer(buf, maxRecordBytes)
 
+	cipherHandle, err := s.spoolBlobCipher()
+	if err != nil {
+		return fmt.Errorf("initialize spool replay cipher: %w", err)
+	}
+
 	for sc.Scan() {
 		rawLine := sc.Bytes()
 		storedBytes := int64(len(rawLine) + 1)
@@ -534,8 +544,8 @@ func (s *collectorState) replaySpool() error {
 
 		decoded := append([]byte(nil), line...)
 		quarantineReason := ""
-		if encryptionEnabled(s.config().storageEncryptionKey) {
-			plain, err := decryptBlob(decoded, s.config().storageEncryptionKey)
+		if cipherHandle != nil {
+			plain, err := cipherHandle.decrypt(decoded)
 			if err != nil {
 				logJSON("warn", "spool_replay_decrypt_failed", map[string]any{
 					"error":        err.Error(),

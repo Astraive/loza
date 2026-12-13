@@ -25,6 +25,34 @@ func DecryptRaw(data []byte, key string) ([]byte, error) {
 	return atrest.DecryptBytes(data, key)
 }
 
+// RawDecryptor decodes raw events written with Config.EncryptRaw using a cached
+// AEAD cipher handle so multi-row scans avoid per-row key derivation.
+type RawDecryptor struct {
+	cipher *atrest.Cipher
+}
+
+// NewRawDecryptor constructs a reusable decryptor for raw DuckDB payloads.
+// When key is empty, Decrypt passes plaintext through and rejects encrypted
+// blobs, matching DecryptRaw.
+func NewRawDecryptor(key string) (*RawDecryptor, error) {
+	if strings.TrimSpace(key) == "" {
+		return &RawDecryptor{}, nil
+	}
+	c, err := atrest.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return &RawDecryptor{cipher: c}, nil
+}
+
+// Decrypt decodes a single raw event payload.
+func (d *RawDecryptor) Decrypt(data []byte) ([]byte, error) {
+	if d == nil || d.cipher == nil {
+		return atrest.DecryptBytes(data, "")
+	}
+	return d.cipher.DecryptBytes(data)
+}
+
 func retrySleep(base time.Duration) time.Duration {
 	if base <= 0 {
 		return 0
@@ -97,7 +125,7 @@ type sink struct {
 	writerLoop    bool
 	useAppender   bool
 	encryptRaw    bool
-	encryptKey    string
+	cipher        *atrest.Cipher
 	writeTimeout  time.Duration
 	retryAttempts int
 	retryBackoff  time.Duration
@@ -121,8 +149,16 @@ type sink struct {
 
 // New creates a DuckDB sink.
 func New(cfg Config) (collectorevent.Sink, error) {
-	if cfg.EncryptRaw && strings.TrimSpace(cfg.EncryptKey) == "" {
-		return nil, errors.New("duckdb: encrypt_key must not be empty when encrypt_raw is enabled")
+	var encCipher *atrest.Cipher
+	if cfg.EncryptRaw {
+		if strings.TrimSpace(cfg.EncryptKey) == "" {
+			return nil, errors.New("duckdb: encrypt_key must not be empty when encrypt_raw is enabled")
+		}
+		var err error
+		encCipher, err = atrest.NewCipher(cfg.EncryptKey)
+		if err != nil {
+			return nil, fmt.Errorf("duckdb: initialize encryption cipher: %w", err)
+		}
 	}
 	if cfg.Table == "" {
 		cfg.Table = "loza_events"
@@ -217,7 +253,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		writerLoop:    cfg.WriterLoop,
 		useAppender:   cfg.UseAppender,
 		encryptRaw:    cfg.EncryptRaw,
-		encryptKey:    cfg.EncryptKey,
+		cipher:        encCipher,
 		writeTimeout:  cfg.WriteTimeout,
 		retryAttempts: cfg.RetryAttempts,
 		retryBackoff:  cfg.RetryBackoff,
@@ -924,7 +960,7 @@ func (s *sink) writerWorkerAppender() {
 func (s *sink) buildArgs(encoded []byte) ([]any, error) {
 	if len(s.columns) == 0 {
 		if s.encryptRaw {
-			enc, err := atrest.EncryptString(encoded, s.encryptKey)
+			enc, err := s.cipher.EncryptString(encoded)
 			if err != nil {
 				return nil, err
 			}
@@ -949,7 +985,7 @@ func (s *sink) buildArgs(encoded []byte) ([]any, error) {
 	args = append(args, values...)
 	if s.storeRaw {
 		if s.encryptRaw {
-			enc, err := atrest.EncryptString(encoded, s.encryptKey)
+			enc, err := s.cipher.EncryptString(encoded)
 			if err != nil {
 				return nil, err
 			}
