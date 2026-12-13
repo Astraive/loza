@@ -283,9 +283,12 @@ func TestDoctorChecksCortexWhenConfigured(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		case "/status":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/events":
-			w.WriteHeader(http.StatusAccepted)
-			_, _ = w.Write([]byte(`{"status":"accepted","accepted":1}`))
+		case "/validate":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		case "/query":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
 		case "/metrics":
 			_, _ = w.Write([]byte("loza_collector_events_accepted_total 1\n"))
 		default:
@@ -989,8 +992,6 @@ func TestCommandsRejectPathInjectionIDs(t *testing.T) {
 	}{
 		{"keys revoke", func() error { return KeysCommand(ctx, cfg, []string{"revoke", maliciousID}) }},
 		{"keys rotate", func() error { return KeysCommand(ctx, cfg, []string{"rotate", maliciousID}) }},
-		{"quarantine replay", func() error { return QuarantineCommand(ctx, cfg, []string{"replay", maliciousID}) }},
-		{"quarantine delete", func() error { return QuarantineCommand(ctx, cfg, []string{"delete", maliciousID}) }},
 	}
 
 	for _, tt := range tests {
