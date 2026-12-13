@@ -647,7 +647,7 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) (retErr er
 
 	deliverEv := ev
 	needRedact := cfg.Redactor != nil
-	needSecurity := cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII)
+	needSecurity := cfg.Security.MaxAttrCount > 0 || cfg.Security.MaxFieldBytes > 0 || cfg.Security.MaxAttrsDepth > 0 || (cfg.Security.RedactByDefault && !cfg.Security.AllowPII)
 	if needRedact || needSecurity {
 		ev.MuLock()
 		srcAttrs := ev.Attrs

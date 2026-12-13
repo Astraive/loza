@@ -373,7 +373,7 @@ export type EventState =
 export interface Checkpoint {
   name: string;
   at_ms: number;
-  attrs?: Record<string, any>;
+  [key: string]: any;
 }
 
 // --- Params ---
@@ -679,11 +679,25 @@ export class Event {
   /** Record a checkpoint (breadcrumb). */
   checkpoint(name: string, attrs?: Record<string, any>): void {
     this.ensureMutable();
-    this.checkpoints.push({
+    const entry: Checkpoint = {
       name,
       at_ms: _now() - this.startedAt,
-      attrs,
-    });
+    };
+    if (attrs) {
+      for (const [key, value] of Object.entries(attrs)) {
+        if (
+          key === 'name' ||
+          key === 'at_ms' ||
+          key === '__proto__' ||
+          key === 'constructor' ||
+          key === 'prototype'
+        ) {
+          continue;
+        }
+        entry[key] = value;
+      }
+    }
+    this.checkpoints.push(entry);
   }
 
   /** Start a named process step and return a handle to finish it. */

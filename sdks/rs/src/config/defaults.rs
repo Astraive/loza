@@ -57,7 +57,7 @@ impl Config {
             basic_password: None,
             insecure: false,
             duplicate_policy: "canonical_wins".to_string(),
-            max_event_bytes: 256 * 1024,
+            max_event_bytes: crate::generated::spec_contract::MAX_EVENT_BYTES,
             sampler: SamplerConfig::All,
             redactor: RedactorConfig::Default,
             schema: SchemaConfig::Default,
