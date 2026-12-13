@@ -79,8 +79,9 @@ func TestCollectorStateIsDuplicateBoundedMemoryAndFIFO(t *testing.T) {
 	cfg.dedupeWindow = time.Hour
 	state := &collectorState{cfg: cfg}
 
-	const overflow = 250
-	total := processing.DefaultMaxDedupeEntries + overflow
+	// Insert 2x DefaultMaxDedupeEntries so every shard exceeds its per-shard cap
+	// and evicts its oldest entries.
+	total := processing.DefaultMaxDedupeEntries * 2
 	for i := 0; i < total; i++ {
 		dup, err := state.isDuplicate("evt-" + strconv.Itoa(i))
 		if err != nil {
@@ -91,20 +92,20 @@ func TestCollectorStateIsDuplicateBoundedMemoryAndFIFO(t *testing.T) {
 		}
 	}
 
-	if got := state.memoryDedupeCache().Len(); got != processing.DefaultMaxDedupeEntries {
+	if got := state.getDedupeCache().Len(); got != processing.DefaultMaxDedupeEntries {
 		t.Fatalf("expected cache length capped at %d, got %d", processing.DefaultMaxDedupeEntries, got)
 	}
 
-	// Oldest surviving key (index == overflow) is still present.
-	if dup, err := state.isDuplicate("evt-" + strconv.Itoa(overflow)); err != nil || !dup {
-		t.Fatalf("expected surviving key evt-%d to be duplicate, got (%v, %v)", overflow, dup, err)
+	// Newest key is still present.
+	if dup, err := state.isDuplicate("evt-" + strconv.Itoa(total-1)); err != nil || !dup {
+		t.Fatalf("expected newest key evt-%d to be duplicate, got (%v, %v)", total-1, dup, err)
 	}
 
 	// Oldest evicted key (index == 0) is no longer present.
 	if dup, err := state.isDuplicate("evt-0"); err != nil || dup {
 		t.Fatalf("expected evicted key evt-0 to return false, got (%v, %v)", dup, err)
 	}
-	if got := state.memoryDedupeCache().Len(); got != processing.DefaultMaxDedupeEntries {
+	if got := state.getDedupeCache().Len(); got != processing.DefaultMaxDedupeEntries {
 		t.Fatalf("expected cache length to remain capped at %d, got %d", processing.DefaultMaxDedupeEntries, got)
 	}
 }
@@ -156,7 +157,7 @@ func TestCollectorStateIsDuplicateConcurrentLazyInit(t *testing.T) {
 	}
 	wg.Wait()
 
-	if got := state.memoryDedupeCache().Len(); got != workers*100 {
+	if got := state.getDedupeCache().Len(); got != workers*100 {
 		t.Fatalf("expected %d unique keys, got %d", workers*100, got)
 	}
 }

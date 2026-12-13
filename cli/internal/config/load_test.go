@@ -88,11 +88,10 @@ func TestLoadUsesDefaultsThenUserConfig(t *testing.T) {
 	}
 }
 
-func TestLoadRejectsEmptyRequiredPaths(t *testing.T) {
+func TestLoadAllowsEmptyRepoPathsWhenCollectorURLSet(t *testing.T) {
 	tests := []struct {
-		name    string
-		config  string
-		wantErr string
+		name   string
+		config string
 	}{
 		{
 			name: "empty collector repo path",
@@ -100,7 +99,6 @@ func TestLoadRejectsEmptyRequiredPaths(t *testing.T) {
 				"collector_repo_path: \"\"\n" +
 				"spec_repo_path: defaults-spec\n" +
 				"collector_url: http://defaults:9308\n",
-			wantErr: "collector_repo_path must not be empty",
 		},
 		{
 			name: "empty spec repo path",
@@ -108,7 +106,13 @@ func TestLoadRejectsEmptyRequiredPaths(t *testing.T) {
 				"collector_repo_path: defaults-collector\n" +
 				"spec_repo_path: \"\"\n" +
 				"collector_url: http://defaults:9308\n",
-			wantErr: "spec_repo_path must not be empty",
+		},
+		{
+			name: "both repo paths empty",
+			config: "" +
+				"collector_repo_path: \"\"\n" +
+				"spec_repo_path: \"\"\n" +
+				"collector_url: http://defaults:9308\n",
 		},
 	}
 
@@ -125,13 +129,51 @@ func TestLoadRejectsEmptyRequiredPaths(t *testing.T) {
 			t.Setenv("LOZA_CLI_CONFIG", filepath.Join(dir, ".loza-cli.yaml"))
 
 			cfg, err := Load()
-			if err == nil {
-				t.Fatalf("Load() succeeded with cfg=%+v, want validation error for empty required path", cfg)
+			if err != nil {
+				t.Fatalf("Load() unexpected error for standalone config: %v", err)
 			}
-			if !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Load() error = %q, want it to contain %q", err.Error(), tt.wantErr)
+			if cfg.CollectorURL != "http://defaults:9308" {
+				t.Fatalf("collector url = %q, want http://defaults:9308", cfg.CollectorURL)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsEmptyCollectorURL(t *testing.T) {
+	dir := t.TempDir()
+	defaultsPath := filepath.Join(dir, "loza-cli.defaults.yaml")
+	if err := os.WriteFile(defaultsPath, []byte("collector_url: \"\"\n"), 0o600); err != nil {
+		t.Fatalf("write defaults: %v", err)
+	}
+	t.Setenv("LOZA_CLI_DEFAULTS", defaultsPath)
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(dir, ".loza-cli.yaml"))
+
+	_, err := Load()
+	if err == nil || !strings.Contains(err.Error(), "collector_url must not be empty") {
+		t.Fatalf("Load() error = %v, want collector_url validation error", err)
+	}
+}
+
+func TestDefaultFallsBackToEmbeddedWhenNoFileOnDisk(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	tmpDir := t.TempDir()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Setenv("LOZA_CLI_DEFAULTS", "")
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(tmpDir, ".loza-cli.yaml"))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() from temp dir without defaults file: %v", err)
+	}
+	if cfg.CollectorURL != "http://127.0.0.1:9308" {
+		t.Fatalf("collector url = %q, want embedded default http://127.0.0.1:9308", cfg.CollectorURL)
 	}
 }
 
