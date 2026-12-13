@@ -228,10 +228,7 @@ func BenchmarkHandleIngestDirectModeConcurrent(b *testing.B) {
 				go func() {
 					defer wg.Done()
 					localLat := make([]time.Duration, 0, 64)
-					for {
-						if int(nextIdx.Add(1)) > b.N {
-							break
-						}
+					for int(nextIdx.Add(1)) <= b.N {
 						req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(payload))
 						req.Header.Set("Content-Type", "application/json")
 						rec := httptest.NewRecorder()
