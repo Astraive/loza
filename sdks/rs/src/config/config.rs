@@ -937,7 +937,7 @@ fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error
         }
         Err(err) => return Err(err),
     };
-    serde_yaml::from_str::<FileConfig>(&raw)
+    serde_yaml_ng::from_str::<FileConfig>(&raw)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
