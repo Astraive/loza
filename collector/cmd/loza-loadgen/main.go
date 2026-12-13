@@ -6,16 +6,20 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	lozacollector "github.com/astraive/loza/collector"
+	"golang.org/x/time/rate"
 )
 
 var version = lozacollector.Version
@@ -27,14 +31,54 @@ type Config struct {
 	BatchSize int
 	APIKey    string
 	BodySize  int
+	Rate      int
+	Duration  time.Duration
 }
 
 type Stats struct {
-	accepted int64
-	invalid  int64
-	rejected int64
-	errors   int64
-	duration time.Duration
+	accepted  int64
+	invalid   int64
+	rejected  int64
+	errors    int64
+	duration  time.Duration
+	latMu     sync.Mutex
+	latencies []time.Duration
+}
+
+func (s *Stats) recordLatency(d time.Duration) {
+	s.latMu.Lock()
+	s.latencies = append(s.latencies, d)
+	s.latMu.Unlock()
+}
+
+func (s *Stats) snapshotLatencies() []time.Duration {
+	s.latMu.Lock()
+	defer s.latMu.Unlock()
+	out := make([]time.Duration, len(s.latencies))
+	copy(out, s.latencies)
+	return out
+}
+
+func computeLatencyPercentiles(latencies []time.Duration) (p50, p95, p99 time.Duration, ok bool) {
+	if len(latencies) == 0 {
+		return 0, 0, 0, false
+	}
+	sorted := make([]time.Duration, len(latencies))
+	copy(sorted, latencies)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+
+	percentile := func(p float64) time.Duration {
+		idx := int(math.Ceil(p*float64(len(sorted)))) - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(sorted) {
+			idx = len(sorted) - 1
+		}
+		return sorted[idx]
+	}
+
+	return percentile(0.50), percentile(0.95), percentile(0.99), true
 }
 
 func main() {
@@ -52,15 +96,19 @@ func run(args []string) error {
 		BatchSize: 100,
 		APIKey:    "",
 		BodySize:  512,
+		Rate:      0,
+		Duration:  0,
 	}
 
 	fs := flag.NewFlagSet("loza-loadgen", flag.ContinueOnError)
 	url := fs.String("url", cfg.URL, "collector URL")
-	events := fs.Int("events", cfg.Events, "total events to send")
+	events := fs.Int("events", cfg.Events, "total events to send (ignored when -duration > 0)")
 	workers := fs.Int("workers", cfg.Workers, "concurrent workers")
 	batchSize := fs.Int("batch", cfg.BatchSize, "batch size per request")
 	apiKey := fs.String("api-key", cfg.APIKey, "API key for auth")
 	bodySize := fs.Int("body-size", cfg.BodySize, "average body size in bytes")
+	targetRate := fs.Int("rate", cfg.Rate, "target events per second (0 = unlimited)")
+	duration := fs.Duration("duration", cfg.Duration, "run duration (e.g. 60s); overrides -events when > 0")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -71,6 +119,8 @@ func run(args []string) error {
 	cfg.BatchSize = *batchSize
 	cfg.APIKey = *apiKey
 	cfg.BodySize = *bodySize
+	cfg.Rate = *targetRate
+	cfg.Duration = *duration
 
 	if err := validateConfig(cfg); err != nil {
 		return err
@@ -78,7 +128,11 @@ func run(args []string) error {
 
 	fmt.Printf("LOZA Load Generator v%s\n", version)
 	fmt.Printf("Target: %s\n", cfg.URL)
-	fmt.Printf("Events: %d, Workers: %d, Batch: %d\n", cfg.Events, cfg.Workers, cfg.BatchSize)
+	if cfg.Duration > 0 {
+		fmt.Printf("Duration: %v, Rate: %d events/sec, Workers: %d, Batch: %d\n", cfg.Duration, cfg.Rate, cfg.Workers, cfg.BatchSize)
+	} else {
+		fmt.Printf("Events: %d, Rate: %d events/sec, Workers: %d, Batch: %d\n", cfg.Events, cfg.Rate, cfg.Workers, cfg.BatchSize)
+	}
 	fmt.Println()
 
 	return runLoadTest(cfg)
@@ -93,6 +147,15 @@ func validateConfig(cfg Config) error {
 	if cfg.Events < 0 {
 		return fmt.Errorf("events must be non-negative, got %d", cfg.Events)
 	}
+	if cfg.BatchSize < 0 {
+		return fmt.Errorf("batch must be non-negative, got %d", cfg.BatchSize)
+	}
+	if cfg.Rate < 0 {
+		return fmt.Errorf("rate must be non-negative, got %d", cfg.Rate)
+	}
+	if cfg.Duration < 0 {
+		return fmt.Errorf("duration must be non-negative, got %v", cfg.Duration)
+	}
 	return nil
 }
 
@@ -102,15 +165,32 @@ func runLoadTest(cfg Config) error {
 
 	// Graceful shutdown
 	ctx, cancel := context.WithCancel(context.Background())
+	if cfg.Duration > 0 {
+		ctx, cancel = context.WithTimeout(ctx, cfg.Duration)
+	}
 	defer cancel()
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	go func() {
-		<-sigCh
-		fmt.Println("\nShutting down...")
-		cancel()
+		select {
+		case <-sigCh:
+			fmt.Println("\nShutting down...")
+			cancel()
+		case <-ctx.Done():
+		}
 	}()
+
+	effectiveBatch := cfg.BatchSize
+	if effectiveBatch <= 0 {
+		effectiveBatch = 1
+	}
+
+	var limiter *rate.Limiter
+	if cfg.Rate > 0 {
+		limiter = rate.NewLimiter(rate.Limit(cfg.Rate), effectiveBatch)
+	}
 
 	start := time.Now()
 
@@ -120,7 +200,7 @@ func runLoadTest(cfg Config) error {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			runWorker(ctx, client, cfg, workerID, workerEventCount(cfg.Events, cfg.Workers, workerID), stats)
+			runWorker(ctx, client, cfg, workerID, workerEventCount(cfg.Events, cfg.Workers, workerID), limiter, stats)
 		}(w)
 	}
 
@@ -138,6 +218,15 @@ func runLoadTest(cfg Config) error {
 	fmt.Printf("Rejected:    %d\n", stats.rejected)
 	fmt.Printf("Errors:      %d\n", stats.errors)
 	fmt.Printf("Throughput:  %s events/sec\n", formatThroughput(stats.accepted, stats.duration))
+	if p50, p95, p99, ok := computeLatencyPercentiles(stats.snapshotLatencies()); ok {
+		fmt.Printf("Latency p50: %v\n", p50)
+		fmt.Printf("Latency p95: %v\n", p95)
+		fmt.Printf("Latency p99: %v\n", p99)
+	} else {
+		fmt.Println("Latency p50: n/a")
+		fmt.Println("Latency p95: n/a")
+		fmt.Println("Latency p99: n/a")
+	}
 
 	return nil
 }
@@ -168,15 +257,43 @@ func formatThroughput(accepted int64, d time.Duration) string {
 	return "n/a"
 }
 
-func runWorker(ctx context.Context, client *http.Client, cfg Config, workerID, count int, stats *Stats) {
+func runWorker(ctx context.Context, client *http.Client, cfg Config, workerID, count int, limiter *rate.Limiter, stats *Stats) {
 	rng := rand.New(rand.NewSource(int64(workerID)))
-	batch := make([][]byte, 0, cfg.BatchSize)
+	batchSize := cfg.BatchSize
+	if batchSize <= 0 {
+		batchSize = 1
+	}
+	batch := make([]json.RawMessage, 0, batchSize)
+
+	if cfg.Duration > 0 {
+		for ctx.Err() == nil {
+			for i := 0; i < batchSize && ctx.Err() == nil; i++ {
+				batch = append(batch, json.RawMessage(generateEvent(rng, cfg.BodySize)))
+			}
+			if len(batch) == 0 {
+				break
+			}
+			if limiter != nil {
+				if err := limiter.WaitN(ctx, len(batch)); err != nil {
+					break
+				}
+			}
+			sendBatch(ctx, client, cfg, batch, stats)
+			batch = batch[:0]
+		}
+		return
+	}
 
 	for i := 0; i < count && ctx.Err() == nil; i++ {
-		event := generateEvent(rng, cfg.BodySize)
+		event := json.RawMessage(generateEvent(rng, cfg.BodySize))
 		batch = append(batch, event)
 
-		if len(batch) >= cfg.BatchSize || i == count-1 {
+		if len(batch) >= batchSize || i == count-1 {
+			if limiter != nil {
+				if err := limiter.WaitN(ctx, len(batch)); err != nil {
+					break
+				}
+			}
 			sendBatch(ctx, client, cfg, batch, stats)
 			batch = batch[:0]
 		}
@@ -209,12 +326,16 @@ func randomString(rng *rand.Rand, n int) string {
 	return string(b)
 }
 
-func sendBatch(ctx context.Context, client *http.Client, cfg Config, batch [][]byte, stats *Stats) {
+func sendBatch(ctx context.Context, client *http.Client, cfg Config, batch []json.RawMessage, stats *Stats) {
 	if len(batch) == 0 {
 		return
 	}
 
-	body, _ := json.Marshal(map[string]any{"events": batch})
+	body, err := json.Marshal(map[string]any{"events": batch})
+	if err != nil {
+		atomic.AddInt64(&stats.errors, int64(len(batch)))
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, bytes.NewReader(body))
 	if err != nil {
 		atomic.AddInt64(&stats.errors, int64(len(batch)))
@@ -225,19 +346,34 @@ func sendBatch(ctx context.Context, client *http.Client, cfg Config, batch [][]b
 		req.Header.Set("X-API-Key", cfg.APIKey)
 	}
 
+	reqStart := time.Now()
 	resp, err := client.Do(req)
+	reqLatency := time.Since(reqStart)
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		atomic.AddInt64(&stats.errors, int64(len(batch)))
 		return
 	}
 	defer resp.Body.Close()
+	stats.recordLatency(reqLatency)
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		atomic.AddInt64(&stats.errors, int64(len(batch)))
+		return
+	}
 
 	var result struct {
 		Accepted int `json:"accepted"`
 		Invalid  int `json:"invalid"`
 		Rejected int `json:"rejected"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&result)
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		atomic.AddInt64(&stats.errors, int64(len(batch)))
+		return
+	}
 
 	atomic.AddInt64(&stats.accepted, int64(result.Accepted))
 	atomic.AddInt64(&stats.invalid, int64(result.Invalid))
