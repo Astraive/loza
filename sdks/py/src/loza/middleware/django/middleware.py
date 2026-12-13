@@ -4,14 +4,14 @@ import sys
 import time
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
-from ...core.http_context import extract_headers, extract_wsgi_headers
+from ...core.http_context import extract_middleware_headers, extract_wsgi_headers
 from ...core.logger import _current_event
 
 
 def _extract_django_headers(request) -> dict[str, str]:
     headers = getattr(request, "headers", None)
     if headers:
-        return extract_headers(headers)
+        return extract_middleware_headers(headers)
     meta = getattr(request, "META", None) or {}
     return extract_wsgi_headers(meta)
 
@@ -49,6 +49,7 @@ class LozaMiddleware:
                 parent_id=trace_ctx["parent_id"],
                 tracestate=trace_ctx["tracestate"],
                 trace_flags=trace_ctx["trace_flags"],
+                trace_version=trace_ctx["trace_version"],
             ),
         )
         token = _current_event.set(ctx)

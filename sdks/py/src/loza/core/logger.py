@@ -40,6 +40,7 @@ from .pipeline import EnqueueOutcome, MemoryOfflineBuffer, Pipeline
 from .sink import _call_with_timeout, _timeout_method
 from .redactor import default_redactor
 from .schema import DefaultSchema, EventView
+from .w3c_trace import is_sampled_trace_flags, is_valid_trace_flags
 from ..sinks.httpbatch import HTTPBatchSink
 from ..generated.spec_contract import ValidationErrors, validate_event_payload
 
@@ -66,7 +67,11 @@ class Logger:
             self._config = replace(self._config, sinks=Config.dev(config.service).sinks)
         if self._config.sampler is None:
             self._config.sampler = lambda event: True
-        if self._config.redactor is None:
+        if (
+            self._config.redactor is None
+            and self._config.security.redact_by_default
+            and not self._config.security.allow_pii
+        ):
             self._config.redactor = default_redactor()
         if self._config.schema is None:
             self._config.schema = DefaultSchema()
@@ -131,7 +136,11 @@ class Logger:
             self._config = replace(self._config, sinks=Config.dev(config.service).sinks)
         if self._config.sampler is None:
             self._config.sampler = lambda event: True
-        if self._config.redactor is None:
+        if (
+            self._config.redactor is None
+            and self._config.security.redact_by_default
+            and not self._config.security.allow_pii
+        ):
             self._config.redactor = default_redactor()
         if self._config.schema is None:
             self._config.schema = DefaultSchema()
@@ -173,9 +182,13 @@ class Logger:
             trace_id=params.trace_id,
             span_id=params.span_id,
             parent_id=params.parent_id,
-            tracestate=params.tracestate,
             trace_flags=params.trace_flags,
+            tracestate=params.tracestate,
+            trace_version=params.trace_version,
+            incident_id=params.incident_id,
         )
+        if params.request_id:
+            ctx.request_id = params.request_id
         ctx._max_checkpoints = self._config.max_checkpoints
         for attr in params.custom:
             self._apply_attr(ctx, attr)
@@ -317,11 +330,18 @@ class Logger:
         try:
             self._validate(ctx)
 
-            if not self._config.sampler(ctx):
+            effective_flags = ctx.trace_flags or ctx.params.trace_flags
+            if effective_flags and is_valid_trace_flags(effective_flags):
+                sampled = is_sampled_trace_flags(effective_flags)
+            else:
+                sampled = bool(self._config.sampler(ctx))
+                ctx.trace_flags = "01" if sampled else "00"
+
+            if not sampled:
                 ctx.event_state = EVENT_EMITTED
                 ctx.emitted = True
                 ctx.emitted_payload = ""
-                self._notify_drop("sampled_out")
+                self._notify_drop("sampled")
                 return ""
 
             ctx.event_state = EVENT_EMITTING
@@ -331,7 +351,8 @@ class Logger:
             safe_ctx = self._sanitize_event(ctx)
             view = EventView(safe_ctx)
             payload = self._config.schema.encode(view)
-            payload = self._config.redactor(payload)
+            if self._config.redactor is not None:
+                payload = self._config.redactor(payload)
             encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
             if len(encoded.encode("utf-8")) > self._config.security.max_event_bytes:
                 if self._config.security.drop_oversized_events:

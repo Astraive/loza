@@ -16,7 +16,7 @@ export function lozaMiddleware(opts: ExpressMiddlewareOptions = {}) {
   return (req: any, res: any, next: any) => {
     const startedAt = Date.now();
     const route = opts.routeExtractor?.(req) || req.route?.path || req.path || '';
-    const traceCtx = extractTraceContext(req.headers);
+    const traceCtx = extractTraceContext(req?.headers);
 
     const ctx = loza.startHTTPEvent({
       event: `${req.method} ${route}`,
@@ -29,8 +29,10 @@ export function lozaMiddleware(opts: ExpressMiddlewareOptions = {}) {
       traceId: traceCtx.traceId,
       spanId: traceCtx.spanId,
       parentId: traceCtx.parentId || undefined,
-      traceFlags: traceCtx.traceFlags,
+      traceFlags: traceCtx.traceFlags || undefined,
       traceState: traceCtx.traceState || undefined,
+      tracestate: traceCtx.traceState || undefined,
+      traceVersion: traceCtx.traceVersion || undefined,
     });
 
     loza.enrich(ctx,

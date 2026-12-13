@@ -11,9 +11,16 @@ import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
 import type { StatsHandler } from '../sinks/standard-sinks.ts';
 import { encodeJSON } from '../jsonenc/encoder.ts';
 import { getEvent, runWithEvent } from './context.ts';
+import {
+  extractHeaders,
+  generateSpanId,
+  isSampledTraceFlags,
+  isValidTraceFlags,
+} from './trace-context.ts';
 import { LevelDebug, LevelInfo, LevelNotice, LevelWarn, LevelError, LevelFatal, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
 import { sanitizeEvent } from './sanitize.ts';
+import { defaultRedactor, isAutoDefaultRedactor } from '../redaction/redactor.ts';
 import { EventView } from './event-view.ts';
 import type { ProcessHandle, GroupHandle, TimerHandle } from './timing.ts';
 import { extractTraceContext, getHeaderValue } from './trace-context.ts';
@@ -43,13 +50,32 @@ function resolveSink(cfg: Config): Sink | null {
   return null;
 }
 
+/** Resolve the effective config, activating defaultRedactor when security policy requires it. */
+function resolveConfig(cfg?: Partial<Config>): Config {
+  const base = defaultConfig();
+  const merged: Config = {
+    ...base,
+    ...cfg,
+    async: { ...base.async, ...cfg?.async },
+    security: { ...base.security, ...cfg?.security },
+  };
+  if (merged.security.redactByDefault && !merged.security.allowPII) {
+    if (merged.redactor === null) {
+      merged.redactor = defaultRedactor();
+    }
+  } else if (isAutoDefaultRedactor(merged.redactor)) {
+    merged.redactor = null;
+  }
+  return validateConfig(merged);
+}
+
 /** The core LOZA logger. */
 export class Logger {
   private cfg: Config;
   private _resolvedSink: Sink | null;
 
   constructor(cfg?: Partial<Config>) {
-    this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
+    this.cfg = resolveConfig(cfg);
     this._resolvedSink = resolveSink(this.cfg);
   }
 
@@ -181,8 +207,18 @@ export class Logger {
 
     if (!ctx.markEmitted()) return null;
 
-    // Apply sampler
-    if (this.cfg.sampler && !this.cfg.sampler(ctx)) {
+    // Apply W3C sampled bit when a valid parent traceparent flag is present;
+    // otherwise evaluate the configured SDK sampler and record its decision
+    // into traceFlags so outbound injection propagates it downstream.
+    let sampled: boolean;
+    if (ctx.traceFlags && isValidTraceFlags(ctx.traceFlags)) {
+      sampled = isSampledTraceFlags(ctx.traceFlags);
+    } else {
+      sampled = !this.cfg.sampler || this.cfg.sampler(ctx);
+      ctx.traceFlags = sampled ? '01' : '00';
+    }
+    if (!sampled) {
+      (this.cfg.statsHandler as { onDrop?: (reason: string) => void } | undefined)?.onDrop?.('sampled');
       ctx.markEmittedDone();
       return null;
     }
@@ -456,7 +492,7 @@ export class Logger {
 
   /** Reconfigure this logger in-place (used by configure() to update the exported loza instance). */
   _reconfigure(cfg: Config): void {
-    this.cfg = validateConfig({ ...defaultConfig(), ...cfg });
+    this.cfg = resolveConfig(cfg);
     this._resolvedSink = resolveSink(this.cfg);
   }
 }
@@ -501,8 +537,10 @@ export function fromRequest(req: any, logger?: Logger): Event {
     traceId,
     spanId: extracted.spanId,
     parentId: extracted.parentId || undefined,
-    traceFlags: extracted.traceFlags,
+    traceFlags: extracted.traceFlags || undefined,
     traceState: extracted.traceState || undefined,
+    tracestate: extracted.traceState || undefined,
+    traceVersion: extracted.traceVersion || undefined,
   });
   if (requestId) ev.enrich(StringAttr('request.id', requestId));
   if (traceId) ev.enrich(StringAttr('trace.id', traceId));

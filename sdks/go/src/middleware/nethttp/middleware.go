@@ -116,17 +116,20 @@ func MiddlewareWithConfig(cfg Config) func(http.Handler) http.Handler {
 			customAttrs = append(customAttrs, selectedHeaderAttrs(r, cfg.HeaderAttrs)...)
 
 			ctx = loza.StartHTTPEvent(baseCtx, loza.Params{
-				Event:     eventName,
-				Kind:      "http",
-				Method:    r.Method,
-				Path:      r.URL.Path,
-				Route:     route,
-				Host:      r.Host,
-				RequestID: extracted.RequestID,
-				TraceID:   extracted.TraceID,
-				SpanID:    extracted.SpanID,
-				ParentID:  extracted.ParentID,
-				Custom:    customAttrs,
+				Event:        eventName,
+				Kind:         "http",
+				Method:       r.Method,
+				Path:         r.URL.Path,
+				Route:        route,
+				Host:         r.Host,
+				RequestID:    extracted.RequestID,
+				TraceID:      extracted.TraceID,
+				SpanID:       extracted.SpanID,
+				ParentID:     extracted.ParentID,
+				TraceFlags:   extracted.TraceFlags,
+				TraceState:   extracted.TraceState,
+				TraceVersion: extracted.TraceVersion,
+				Custom:       customAttrs,
 			})
 			eventStarted = true
 

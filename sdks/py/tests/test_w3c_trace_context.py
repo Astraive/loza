@@ -9,12 +9,14 @@ import pytest
 import loza
 from loza.core.http_context import (
     extract_headers,
+    extract_middleware_headers,
     format_traceparent,
     inject_headers,
     is_valid_span_id,
     is_valid_trace_id,
     parse_traceparent,
 )
+from loza.core.w3c_trace import W3CTraceContext
 from loza.middleware.asgi import Middleware as ASGIMiddleware
 from loza.middleware.django import LozaMiddleware as DjangoMiddleware
 from loza.middleware.fastapi import Middleware as FastAPIMiddleware
@@ -32,18 +34,25 @@ async def _receive() -> dict:
 
 
 def test_parse_traceparent_valid_and_invalid() -> None:
-    assert parse_traceparent(f"  {VALID_TRACEPARENT}  ") == (
-        "00",
-        VALID_TRACE_ID,
-        VALID_PARENT_ID,
-        "01",
+    assert parse_traceparent(f"  {VALID_TRACEPARENT}  ") == W3CTraceContext(
+        version="00",
+        trace_id=VALID_TRACE_ID,
+        span_id=VALID_PARENT_ID,
+        trace_flags="01",
     )
-    # Future non-ff version with extra fields is valid per W3C Trace Context.
-    assert parse_traceparent(f"01-{VALID_TRACE_ID}-{VALID_PARENT_ID}-00-extra") == (
-        "01",
-        VALID_TRACE_ID,
-        VALID_PARENT_ID,
-        "00",
+    # Uppercase hex is normalized to lowercase per W3C conformance suite.
+    assert parse_traceparent(f"00-{VALID_TRACE_ID.upper()}-{VALID_PARENT_ID.upper()}-01") == W3CTraceContext(
+        version="00",
+        trace_id=VALID_TRACE_ID,
+        span_id=VALID_PARENT_ID,
+        trace_flags="01",
+    )
+    # Future non-ff version is valid.
+    assert parse_traceparent(f"01-{VALID_TRACE_ID}-{VALID_PARENT_ID}-00") == W3CTraceContext(
+        version="01",
+        trace_id=VALID_TRACE_ID,
+        span_id=VALID_PARENT_ID,
+        trace_flags="00",
     )
 
     invalid_values = [
@@ -56,7 +65,6 @@ def test_parse_traceparent_valid_and_invalid() -> None:
         f"00-{VALID_TRACE_ID}-{VALID_PARENT_ID}-01-extra",
         f"00-short-{VALID_PARENT_ID}-01",
         f"00-{VALID_TRACE_ID}-short-01",
-        f"00-{VALID_TRACE_ID.upper()}-{VALID_PARENT_ID}-01",
         f"00-{VALID_TRACE_ID}-{VALID_PARENT_ID}-1",
     ]
     for bad in invalid_values:
@@ -64,7 +72,20 @@ def test_parse_traceparent_valid_and_invalid() -> None:
 
 
 def test_extract_and_inject_headers_roundtrip_and_fallbacks() -> None:
-    extracted = extract_headers(
+    raw = extract_headers(
+        {
+            "TraceParent": VALID_TRACEPARENT,
+            "TraceState": VALID_TRACESTATE,
+            "X-Request-ID": "req-py-1",
+        }
+    )
+    assert raw["trace_id"] == VALID_TRACE_ID
+    assert raw["span_id"] == VALID_PARENT_ID
+    assert raw["tracestate"] == VALID_TRACESTATE
+    assert raw["trace_flags"] == "01"
+    assert raw["request_id"] == "req-py-1"
+
+    extracted = extract_middleware_headers(
         {
             "TraceParent": VALID_TRACEPARENT,
             "TraceState": VALID_TRACESTATE,
@@ -92,7 +113,7 @@ def test_extract_and_inject_headers_roundtrip_and_fallbacks() -> None:
     assert outbound["tracestate"] == VALID_TRACESTATE
     assert outbound["x-request-id"] == "req-py-1"
 
-    fallback = extract_headers(
+    fallback = extract_middleware_headers(
         {
             "traceparent": f"ff-{VALID_TRACE_ID}-{VALID_PARENT_ID}-01",
             "tracestate": VALID_TRACESTATE,
@@ -106,7 +127,7 @@ def test_extract_and_inject_headers_roundtrip_and_fallbacks() -> None:
     assert fallback["request_id"] == "req-legacy"
     assert is_valid_span_id(fallback["span_id"])
 
-    fresh = extract_headers({"traceparent": "00-00000000000000000000000000000000-0000000000000000-01"})
+    fresh = extract_middleware_headers({"traceparent": "00-00000000000000000000000000000000-0000000000000000-01"})
     assert is_valid_trace_id(fresh["trace_id"])
     assert is_valid_span_id(fresh["span_id"])
     assert fresh["parent_id"] == ""

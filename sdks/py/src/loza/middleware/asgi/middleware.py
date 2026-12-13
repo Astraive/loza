@@ -34,8 +34,9 @@ class Middleware:
                 trace_id=trace_ctx["trace_id"],
                 span_id=trace_ctx["span_id"],
                 parent_id=trace_ctx["parent_id"],
-                tracestate=trace_ctx["tracestate"],
                 trace_flags=trace_ctx["trace_flags"],
+                tracestate=trace_ctx["tracestate"],
+                trace_version=trace_ctx["trace_version"],
             ),
         )
 
@@ -58,6 +59,7 @@ class Middleware:
         capture = ResponseCapture()
         started = time.perf_counter()
         ctx: object | None = None
+        token = None
 
         async def capture_send(message: dict[str, Any]) -> None:
             if message.get("type") == "http.response.start":
@@ -66,7 +68,6 @@ class Middleware:
                 capture.record(body_bytes=len(message.get("body", b"")))
             await send(message)
 
-        token = None
         try:
             ctx = self.wrap_scope(scope)
             token = _current_event.set(ctx)
@@ -108,6 +109,21 @@ class Middleware:
                 except BaseException:
                     # Telemetry failure must not replace an in-flight request error.
                     pass
+
+
+def _headers_dict(scope: dict[str, Any]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for key, value in scope.get("headers", []):
+        if isinstance(key, bytes):
+            key_str = key.decode("latin1")
+        else:
+            key_str = str(key)
+        if isinstance(value, bytes):
+            val_str = value.decode("latin1")
+        else:
+            val_str = str(value)
+        headers[key_str] = val_str
+    return headers
 
 
 def _header(scope: dict[str, Any], wanted: bytes) -> str:

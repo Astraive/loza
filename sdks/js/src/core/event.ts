@@ -404,10 +404,12 @@ export interface Params {
   requestId?: string;
   traceId?: string;
   spanId?: string;
+  traceFlags?: string;
+  tracestate?: string;
+  traceState?: string;
+  traceVersion?: string;
   incidentId?: string;
   parentId?: string;
-  traceFlags?: string;
-  traceState?: string;
   outcome?: string;
   custom?: Attr[];
 }
@@ -473,10 +475,12 @@ export class Event {
   requestId: string;
   traceId: string;
   spanId: string;
+  traceFlags = '';
+  tracestate = '';
+  traceState = '';
+  traceVersion = '';
   incidentId = '';
   parentId = '';
-  traceFlags = '';
-  traceState = '';
 
   timestamp: string;
   service: string;
@@ -522,10 +526,13 @@ export class Event {
     this.requestId = params.requestId || uuidv7();
     this.traceId = params.traceId || '';
     this.spanId = params.spanId || '';
+    this.traceFlags = params.traceFlags || '';
+    const resolvedTraceState = params.tracestate || params.traceState || '';
+    this.tracestate = resolvedTraceState;
+    this.traceState = resolvedTraceState;
+    this.traceVersion = params.traceVersion || '';
     this.incidentId = params.incidentId || '';
     this.parentId = params.parentId || '';
-    this.traceFlags = params.traceFlags || '';
-    this.traceState = params.traceState || '';
 
     this.startedAt = _now();
     this.timestamp = new Date(this.startedAt).toISOString();

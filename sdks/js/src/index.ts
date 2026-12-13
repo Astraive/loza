@@ -145,10 +145,30 @@ export {
 
 // --- W3C Trace Context ---
 export {
-  parseTraceParent, formatTraceParent, extractTraceContext, injectTraceContext,
-  generateTraceId, generateSpanId, isValidTraceId, isValidSpanId,
+  parseTraceParent,
+  formatTraceParent,
+  extractTraceContext,
+  injectTraceContext,
+  parseTraceparent,
+  formatTraceparent,
+  isValidVersion,
+  isValidTraceId,
+  isValidSpanId,
+  isValidTraceFlags,
+  isSampledTraceFlags,
+  generateTraceId,
+  generateSpanId,
+  extractHeaders,
+  injectHeaders,
 } from './core/trace-context.ts';
-export type { ParsedTraceParent, ExtractedTraceContext, TraceContextSource } from './core/trace-context.ts';
+export type {
+  ParsedTraceParent,
+  ExtractedTraceContext,
+  TraceContextSource,
+  W3CTraceContext,
+  ExtractedTraceHeaders,
+  InjectableTraceContext,
+} from './core/trace-context.ts';
 
 // --- Sink ---
 export type { Sink } from './sinks/sink.ts';
@@ -167,16 +187,21 @@ export type { StatsHandler, DeliveryFailureHandler, HTTPBatchSinkOptions, KafkaS
 
 // --- Redactor ---
 export {
-  defaultRedactor, redactKeys, redact, dropKeys, maskKeys, composeRedactors, redactPatterns,
-  hashKeys,
+  defaultRedactor, noopRedactor, redactKeys, redact, dropKeys, maskKeys, composeRedactors,
+  redactPatterns, redactKeyPatterns, redactValuePatterns,
+  hashKeys, hashKeysWithSecret,
   defaultRedactor as DefaultRedactor,
+  noopRedactor as NoopRedactor,
   redactKeys as RedactKeys,
   redact as Redact,
   hashKeys as HashKeys,
+  hashKeysWithSecret as HashKeysWithSecret,
   dropKeys as DropKeys,
   maskKeys as MaskKeys,
   composeRedactors as ComposeRedactors,
   redactPatterns as RedactPatterns,
+  redactKeyPatterns as RedactKeyPatterns,
+  redactValuePatterns as RedactValuePatterns,
 } from './redaction/redactor.ts';
 export type { Redactor } from './redaction/redactor.ts';
 
