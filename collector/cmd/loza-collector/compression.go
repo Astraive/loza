@@ -277,6 +277,10 @@ func (w *compressedResponseWriter) Write(p []byte) (int, error) {
 	return w.writer.Write(p)
 }
 
+func (w *compressedResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *compressedResponseWriter) Flush() {
 	if flusher, ok := w.writer.(interface{ Flush() error }); ok {
 		_ = flusher.Flush()
