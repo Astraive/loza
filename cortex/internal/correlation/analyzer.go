@@ -240,6 +240,24 @@ func (a *Analyzer) synthesizeCoOccurrence(ctx context.Context, events []*models.
 			anomalies = append(anomalies, event)
 		}
 	}
+	if len(anomalies) < 2 {
+		return nil
+	}
+
+	existing, err := a.existingNodeIDs(ctx, anomalies)
+	if err != nil {
+		return err
+	}
+	materialized := make([]*models.Event, 0, len(anomalies))
+	for _, event := range anomalies {
+		if existing[event.ID] {
+			materialized = append(materialized, event)
+		}
+	}
+	anomalies = materialized
+	if len(anomalies) < 2 {
+		return nil
+	}
 
 	minimum := a.cfg.MinCoOccurrenceCount
 	if minimum < 1 {
@@ -338,17 +356,32 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 	var persistenceErrors []error
 	now := time.Now()
 
-	// Find deployment events
+	// Find deployment events and anomalous candidate events
 	var deploys []*models.Event
+	var candidates []*models.Event
 	for _, e := range events {
 		if e.Kind == models.EventKindDeploy {
 			deploys = append(deploys, e)
+			candidates = append(candidates, e)
+		} else if isAnomaly(e) {
+			candidates = append(candidates, e)
 		}
+	}
+	if len(deploys) == 0 {
+		return nil
+	}
+
+	existing, err := a.existingNodeIDs(ctx, candidates)
+	if err != nil {
+		return err
 	}
 
 	// For each deploy, find anomalous events on other services within the window
 	seen := make(map[string]bool)
 	for _, deploy := range deploys {
+		if !existing[deploy.ID] {
+			continue
+		}
 		for _, event := range events {
 			if event.Service == deploy.Service {
 				continue
@@ -357,6 +390,9 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 				continue
 			}
 			if !isAnomaly(event) {
+				continue
+			}
+			if !existing[event.ID] {
 				continue
 			}
 
@@ -396,6 +432,23 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 		}
 	}
 	return errors.Join(persistenceErrors...)
+}
+
+func (a *Analyzer) existingNodeIDs(ctx context.Context, events []*models.Event) (map[string]bool, error) {
+	ids := make([]string, 0, len(events))
+	for _, e := range events {
+		if e != nil && e.ID != "" {
+			ids = append(ids, e.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return map[string]bool{}, nil
+	}
+	existing, err := a.graphStore.NodesExist(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("check existing graph nodes for correlation: %w", err)
+	}
+	return existing, nil
 }
 
 func (a *Analyzer) saveEdge(ctx context.Context, edge *models.Edge) error {

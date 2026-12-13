@@ -57,6 +57,8 @@ func getCortexURL(cfg config.Config) string {
 	return "http://localhost:9312"
 }
 
+var runCortexCommand = client.RunCortexCommand
+
 func RunCortexServer(ctx context.Context, cfg config.Config, args []string) error {
 	output.PrintSection("Starting Cortex Server")
 	if strings.TrimSpace(cfg.CortexRepoPath) == "" {
@@ -66,18 +68,20 @@ func RunCortexServer(ctx context.Context, cfg config.Config, args []string) erro
 	if _, err := os.Stat(mainPath); err != nil {
 		return fmt.Errorf("cortex server not found at %s", cfg.CortexRepoPath)
 	}
-	cmdArgs := args
-	hasConfig := false
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--config" || args[i] == "-config" {
-			hasConfig = true
-			break
+	cmdArgs := buildCortexServerArgs(args)
+	return runCortexCommand(ctx, cfg.CortexRepoPath, cmdArgs)
+}
+
+func buildCortexServerArgs(args []string) []string {
+	for _, arg := range args {
+		if arg == "--config" || arg == "-config" ||
+			strings.HasPrefix(arg, "--config=") || strings.HasPrefix(arg, "-config=") ||
+			arg == "--dev" || arg == "-dev" ||
+			strings.HasPrefix(arg, "--dev=") || strings.HasPrefix(arg, "-dev=") {
+			return append([]string(nil), args...)
 		}
 	}
-	if !hasConfig {
-		cmdArgs = append([]string{"--config", filepath.Join(cfg.CortexRepoPath, "configs", "loza-cortex.defaults.yaml")}, cmdArgs...)
-	}
-	return client.RunCortexCommand(ctx, cfg.CortexRepoPath, cmdArgs)
+	return append([]string{"--config", filepath.Join("configs", "local", "config.yaml")}, args...)
 }
 
 func RunCortexIngest(ctx context.Context, cfg config.Config, args []string) error {
