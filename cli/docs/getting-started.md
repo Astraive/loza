@@ -29,12 +29,27 @@ To start the local Collector (and Cortex, if present) from the repository root:
 loza dev
 ```
 
-For remote collectors, set the collector URL and API key via environment variables:
+For remote collectors, configure top-level flat YAML keys such as `collector_url` in `.loza-cli.yaml` (or a custom file pointed to by `LOZA_CLI_CONFIG`):
+
+```yaml
+collector_url: https://collector.loza.dev
+cortex:
+  url: http://127.0.0.1:9312
+```
+
+Point the CLI at a custom config file and set your API key via environment variables:
 
 ```bash
-export LOZA_COLLECTOR_URL=https://collector.loza.dev
+export LOZA_CLI_CONFIG=/path/to/.loza-cli.yaml
 export LOZA_API_KEY=lz_sec_live_k_xxx_yyyy
 ```
+
+| Env Var | Description |
+|---|---|
+| `LOZA_CLI_CONFIG` | Path to CLI config override file (default: `.loza-cli.yaml`) |
+| `LOZA_CLI_DEFAULTS` | Path to CLI defaults file (default: `loza-cli.defaults.yaml`) |
+| `LOZA_CORTEX_URL` | Override Cortex URL when `cortex.url` is not set in config |
+| `NO_COLOR` | Disable ANSI colored output when set to any non-empty value |
 
 ### Authentication
 
@@ -48,11 +63,11 @@ The CLI authenticates with the collector using `Authorization: Bearer <key>`. Se
 
 ```bash
 # Production
+export LOZA_CLI_CONFIG=./loza-prod.yaml
 export LOZA_API_KEY=lz_sec_live_k_xxx_yyyy
 loza query -q "FROM events" --limit 10 --format json
 
-# Local dev (no auth)
-export LOZA_COLLECTOR_URL=http://localhost:9308
+# Local dev (defaults to collector_url: http://127.0.0.1:9308)
 loza status
 ```
 
@@ -109,12 +124,13 @@ Prints a sample envelope without sending it. Omit `--print` to send it to the co
 | Setup | `init`, `dev` | Initialize workspace, start local dev environment |
 | Collector | `collector run`, `collector config`, `collector version` | Run and manage the collector |
 | Worker | `worker run`, `worker version` | Run the queue worker |
-| Schema | `schema validate`, `schema fetch` | Validate and fetch event schemas |
-| Query | `query`, `tail`, `watch` | Query and stream events |
+| Schema | `schema validate`, `schema fetch`, `schema list`, `schema diff`, `schema publish`, `schema blueprint` | Validate, fetch, and manage event schemas |
+| Query | `query`, `tail` | Query and stream events |
 | Status | `status`, `sinks`, `doctor` | Check system health |
-| DLQ | `dlq`, `replay` | Inspect and replay dead letter queue |
+| DLQ | `dlq`, `replay` | Inspect and replay dead letter queue events |
+| Security | `keys create`, `keys revoke`, `keys rotate` | Manage API keys |
 | GDPR | `delete tenant`, `delete user`, `delete event` | Data deletion |
-| Audit | `audit`, `export` | PII audit and data export |
+| Audit | `audit pii`, `export` | PII audit and data export |
 | Cortex | `cortex`, `incident`, `graph`, `signatures` | Incident intelligence queries |
 | Deploy | `deploy`, `dashboard` | Deployment and dashboard management |
 | Debug | `debug`, `bench` | Debugging and benchmarking |

@@ -53,10 +53,8 @@ func writeExport(path string, data []byte, format string) error {
 			return err
 		}
 		return writeFile(path, ndjson)
-	case "parquet":
-		return fmt.Errorf("parquet export is not implemented; use --format ndjson")
 	default:
-		return fmt.Errorf("unsupported export format: %s", format)
+		return fmt.Errorf("unsupported export format: %s (supported: ndjson)", format)
 	}
 }
 

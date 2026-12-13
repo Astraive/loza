@@ -1,18 +1,23 @@
 import { Logger } from '../core/logger.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
 import { runWithEvent } from '../core/context.ts';
+import { extractHeaders, generateSpanId } from '../core/trace-context.ts';
 
 export interface ExpressMiddlewareOptions {
   service?: string;
   routeExtractor?: (req: any) => string;
+  logger?: Logger;
 }
 
 export function lozaMiddleware(opts: ExpressMiddlewareOptions = {}) {
-  const loza = new Logger({ service: opts.service });
+  const loza = opts.logger ?? new Logger({ service: opts.service });
 
   return (req: any, res: any, next: any) => {
     const startedAt = Date.now();
     const route = opts.routeExtractor?.(req) || req.route?.path || req.path || '';
+    const extracted = extractHeaders(req?.headers);
+    const parentId = extracted.hasTraceparent ? extracted.spanId : '';
+    const spanId = extracted.hasTraceparent ? generateSpanId() : (extracted.spanId || '');
 
     const ctx = loza.startHTTPEvent({
       event: `${req.method} ${route}`,
@@ -21,6 +26,13 @@ export function lozaMiddleware(opts: ExpressMiddlewareOptions = {}) {
       path: req.path,
       route,
       service: opts.service,
+      requestId: extracted.requestId || undefined,
+      traceId: extracted.traceId || undefined,
+      spanId: spanId || undefined,
+      parentId: parentId || undefined,
+      traceFlags: extracted.traceFlags || undefined,
+      tracestate: extracted.tracestate || undefined,
+      traceVersion: extracted.traceVersion || undefined,
     });
 
     loza.enrich(ctx,

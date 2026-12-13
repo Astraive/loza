@@ -16,7 +16,6 @@ loza watch
 loza status
 loza sinks list|show|test
 loza dlq list|show|delete|replay|replay-all
-loza quarantine list|replay|delete
 loza replay
 loza delete tenant|user|event
 loza audit pii
@@ -39,7 +38,7 @@ loza query --engine duckdb \
   --format table \
   --limit 100 \
   --param service=checkout \
-  -q 'from events where service = $service and level = "error" limit 100'
+  -q 'FROM events | WHERE service = $service AND level = "error" | LIMIT 100'
 ```
 
 Use a time window, service/event filter, and explicit limit. Prefer typed `--param key=value` values where supported. Use `--raw-sql` only when the selected engine and installed release explicitly support it; never concatenate untrusted user input into SQL.
@@ -55,7 +54,7 @@ Scope live streams with service, kind, level, trace, incident, cursor, or a boun
 
 ## Destructive and administrative commands
 
-`loza delete`, key rotation/revocation, schema publication, export, DLQ deletion, and quarantine deletion are privileged operations. Preview scope, use a separate admin credential, supply an audit reason where supported, and verify the Collector/environment before execution. Do not print credentials or raw sensitive event bodies into terminal captures.
+`loza delete`, key rotation/revocation, schema publication, export, and DLQ deletion are privileged operations. Preview scope, use a separate admin credential, supply an audit reason where supported, and verify the Collector/environment before execution. Do not print credentials or raw sensitive event bodies into terminal captures.
 
 ## Output modes
 
