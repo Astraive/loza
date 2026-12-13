@@ -157,7 +157,7 @@ type Processor struct {
 	quarantineFile  appendWriter
 	quarantineMu    sync.Mutex
 	dedupeCacheOnce sync.Once
-	dedupeCache     *DedupeCache
+	dedupeCache     *MemoryDedupeCache
 	redisClient     *redis.Client
 	dedupePrefix    string
 }
@@ -215,7 +215,7 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		secondarySinks: append([]NamedSink(nil), secondary...),
 		fallbackSink:   fallback,
 		rng:            rng,
-		dedupeCache:    NewDedupeCache(maxDedupeEntries),
+		dedupeCache:    NewMemoryDedupeCache(maxDedupeEntries),
 		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
 	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
@@ -727,18 +727,18 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	return true
 }
 
-// maxDedupeEntries caps the in-memory dedupe map to prevent unbounded growth.
-const maxDedupeEntries = 100_000
+// maxDedupeEntries caps the in-memory dedupe cache to prevent unbounded growth.
+const maxDedupeEntries = DefaultMaxDedupeEntries
 
 // redisDedupeTimeout bounds each Redis dedupe operation so a slow or hung
 // Redis cannot block Process indefinitely. It is derived from the caller's
 // context so cancellation and earlier deadlines still take precedence.
 const redisDedupeTimeout = 3 * time.Second
 
-func (p *Processor) memoryDedupeCache() *DedupeCache {
+func (p *Processor) getDedupeCache() *MemoryDedupeCache {
 	p.dedupeCacheOnce.Do(func() {
 		if p.dedupeCache == nil {
-			p.dedupeCache = NewDedupeCache(maxDedupeEntries)
+			p.dedupeCache = NewMemoryDedupeCache(maxDedupeEntries)
 		}
 	})
 	return p.dedupeCache
@@ -761,7 +761,7 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 		}
 		return !ok, nil
 	}
-	return p.memoryDedupeCache().SeenOrAdd(value, p.cfg.DedupeWindow), nil
+	return p.getDedupeCache().SeenBefore(value, p.cfg.DedupeWindow), nil
 }
 
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled and reports whether
