@@ -17,7 +17,7 @@ services:
     build:
       context: ../..
       dockerfile: collector/deploy/Dockerfile.collector
-    command: ["./loza-collector", "run", "-c", "/app/collector/configs/loza.local.yaml"]
+    command: ["loza-collector", "run", "-c", "/app/collector/configs/loza.local.yaml"]
     ports:
       - "9308:9308"
     volumes:
