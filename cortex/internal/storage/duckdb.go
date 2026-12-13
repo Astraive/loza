@@ -5,9 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -177,6 +175,87 @@ func (s *DuckDBStorage) Init(ctx context.Context) error {
 		timestamp TIMESTAMP NOT NULL,
 		notes TEXT
 	);
+
+	CREATE TABLE IF NOT EXISTS alert_monitors (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		description TEXT,
+		query TEXT NOT NULL,
+		operator TEXT NOT NULL,
+		threshold DOUBLE NOT NULL,
+		recovery_threshold DOUBLE,
+		window_expr TEXT NOT NULL,
+		interval_seconds INTEGER NOT NULL,
+		severity TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		icon TEXT,
+		channel_ids JSON,
+		state TEXT NOT NULL,
+		last_value DOUBLE,
+		last_evaluated_at TIMESTAMP,
+		last_transition_at TIMESTAMP,
+		last_error TEXT,
+		incident_id TEXT,
+		silenced_until TIMESTAMP,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_channels (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		config JSON,
+		secrets JSON,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_silences (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		reason TEXT,
+		created_by TEXT,
+		starts_at TIMESTAMP NOT NULL,
+		ends_at TIMESTAMP NOT NULL,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_silences_monitor ON alert_silences(monitor_id, ends_at);
+
+	CREATE TABLE IF NOT EXISTS alert_evaluations (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		monitor_name TEXT NOT NULL,
+		severity TEXT NOT NULL,
+		state TEXT NOT NULL,
+		previous_state TEXT NOT NULL,
+		transitioned BOOLEAN NOT NULL,
+		value DOUBLE,
+		threshold DOUBLE NOT NULL,
+		duration_ms BIGINT NOT NULL,
+		error TEXT,
+		incident_id TEXT,
+		silenced BOOLEAN NOT NULL,
+		evaluated_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_evaluations_monitor ON alert_evaluations(monitor_id, evaluated_at);
+
+	CREATE TABLE IF NOT EXISTS alert_deliveries (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		evaluation_id TEXT,
+		channel_id TEXT NOT NULL,
+		channel_name TEXT NOT NULL,
+		channel_type TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL,
+		http_status INTEGER,
+		error TEXT,
+		delivered_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_deliveries_monitor ON alert_deliveries(monitor_id, delivered_at);
 	`
 
 	_, err := s.db.ExecContext(ctx, schema)
@@ -215,87 +294,34 @@ func (s *DuckDBStorage) Feedback() FeedbackStore {
 	return &DuckDBFeedbackStore{db: s.db}
 }
 
+func (s *DuckDBStorage) Alerts() AlertStore {
+	return &DuckDBAlertStore{db: s.db}
+}
+
 type DuckDBEventStore struct {
 	db *sql.DB
 }
 
-const duckdbSelectCols = "id, event_id, timestamp, service, environment, release, schema_version, event_version, event, kind, level, outcome, duration_ms, trace_id, span_id, trace_flags, request_id, http, user, tenant, attrs, error, checkpoints, processes, groups, timers, links, sdk_name, sdk_version, sdk_language, raw, provenance, incident_id, created_at"
-
+func (s *DuckDBEventStore) sql() sqlEventStore {
+	return sqlEventStore{db: s.db, dialect: duckdbDialect}
+}
 func (s *DuckDBEventStore) Save(ctx context.Context, event *models.Event, lifecycle *LifecycleData) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
-			schema_version, event_version, event, kind, level, outcome, duration_ms,
-			trace_id, span_id, trace_flags, request_id,
-			http, user, tenant, attrs, error,
-			checkpoints, processes, groups, timers, links,
-			sdk_name, sdk_version, sdk_language,
-			raw, provenance, incident_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (id) DO NOTHING`,
-		eventInsertArgs(event, lifecycle)...)
-	return err
+	return s.sql().Save(ctx, event, lifecycle)
 }
-
 func (s *DuckDBEventStore) SaveBatch(ctx context.Context, events []*models.Event, lifecycles []*LifecycleData) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO events (id, event_id, timestamp, service, environment, release,
-			schema_version, event_version, event, kind, level, outcome, duration_ms,
-			trace_id, span_id, trace_flags, request_id,
-			http, user, tenant, attrs, error,
-			checkpoints, processes, groups, timers, links,
-			sdk_name, sdk_version, sdk_language,
-			raw, provenance, incident_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (id) DO NOTHING`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for i, e := range events {
-		var lifecycle *LifecycleData
-		if i < len(lifecycles) {
-			lifecycle = lifecycles[i]
-		}
-
-		if _, err := stmt.ExecContext(ctx, eventInsertArgs(e, lifecycle)...); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return s.sql().SaveBatch(ctx, events, lifecycles)
 }
-
-func queryAllEvents(ctx context.Context, db *sql.DB, query string, args ...interface{}) ([]*models.Event, error) {
-	return queryEventRows(ctx, db, duckdbSelectCols, query, args...)
-}
-
 func (s *DuckDBEventStore) Get(ctx context.Context, id string) (*models.Event, error) {
-	return querySingleEvent(ctx, s.db, "WHERE id = ?", id)
+	return s.sql().Get(ctx, id)
 }
-
-func querySingleEvent(ctx context.Context, db *sql.DB, where string, args ...interface{}) (*models.Event, error) {
-	query := "SELECT " + duckdbSelectCols + " FROM events " + where + " LIMIT 1"
-	row := db.QueryRowContext(ctx, query, args...)
-	return scanRowEvent(row)
-}
-
 func (s *DuckDBEventStore) List(ctx context.Context, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "ORDER BY timestamp DESC LIMIT ? OFFSET ?", limit, offset)
+	return s.sql().List(ctx, limit, offset)
 }
-
 func (s *DuckDBEventStore) FindByTraceID(ctx context.Context, traceID string) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE trace_id = ? ORDER BY timestamp", traceID)
+	return s.sql().FindByTraceID(ctx, traceID)
 }
-
 func (s *DuckDBEventStore) FindByIncidentID(ctx context.Context, incidentID string) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE incident_id = ? ORDER BY timestamp", incidentID)
+	return s.sql().FindByIncidentID(ctx, incidentID)
 }
 
 func (s *DuckDBEventStore) FindTraceAnchorIDs(ctx context.Context, traceIDs []string) (map[string]string, error) {
@@ -355,94 +381,34 @@ func (s *DuckDBEventStore) findGroupAnchorIDs(ctx context.Context, groupCol stri
 }
 
 func (s *DuckDBEventStore) FindByService(ctx context.Context, service string, from, to string) ([]*models.Event, error) {
-	query := "WHERE service = ?"
-	args := []interface{}{service}
-	if from != "" {
-		query += " AND timestamp >= ?"
-		args = append(args, from)
-	}
-	if to != "" {
-		query += " AND timestamp <= ?"
-		args = append(args, to)
-	}
-	query += " ORDER BY timestamp"
-	return queryAllEvents(ctx, s.db, query, args...)
+	return s.sql().FindByService(ctx, service, from, to)
 }
-
-// Lifecycle-aware query methods
 func (s *DuckDBEventStore) FindByEventName(ctx context.Context, eventName string, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE event = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?", eventName, limit, offset)
+	return s.sql().FindByEventName(ctx, eventName, limit, offset)
 }
-
 func (s *DuckDBEventStore) FindByOutcome(ctx context.Context, outcome string, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE outcome = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?", outcome, limit, offset)
+	return s.sql().FindByOutcome(ctx, outcome, limit, offset)
 }
-
 func (s *DuckDBEventStore) FindByLevel(ctx context.Context, level string, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE level = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?", level, limit, offset)
+	return s.sql().FindByLevel(ctx, level, limit, offset)
 }
-
 func (s *DuckDBEventStore) FindByDurationRange(ctx context.Context, minMs, maxMs float64, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE duration_ms >= ? AND duration_ms <= ? ORDER BY duration_ms DESC LIMIT ? OFFSET ?", minMs, maxMs, limit, offset)
+	return s.sql().FindByDurationRange(ctx, minMs, maxMs, limit, offset)
 }
-
 func (s *DuckDBEventStore) FindByEnvironment(ctx context.Context, env string, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE environment = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?", env, limit, offset)
+	return s.sql().FindByEnvironment(ctx, env, limit, offset)
 }
-
 func (s *DuckDBEventStore) FindByRelease(ctx context.Context, release string, limit, offset int) ([]*models.Event, error) {
-	return queryAllEvents(ctx, s.db, "WHERE release = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?", release, limit, offset)
+	return s.sql().FindByRelease(ctx, release, limit, offset)
 }
-
 func (s *DuckDBEventStore) CountByOutcome(ctx context.Context, service string, from, to time.Time) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT outcome, COUNT(*) as cnt FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? GROUP BY outcome", service, from, to)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := make(map[string]int64)
-	for rows.Next() {
-		var outcome string
-		var count int64
-		if err := rows.Scan(&outcome, &count); err != nil {
-			return nil, err
-		}
-		result[outcome] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return s.sql().CountByOutcome(ctx, service, from, to)
 }
-
 func (s *DuckDBEventStore) CountByEventName(ctx context.Context, service string, from, to time.Time) (map[string]int64, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT event, COUNT(*) as cnt FROM events WHERE service = ? AND timestamp >= ? AND timestamp <= ? AND event IS NOT NULL GROUP BY event", service, from, to)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	result := make(map[string]int64)
-	for rows.Next() {
-		var eventName string
-		var count int64
-		if err := rows.Scan(&eventName, &count); err != nil {
-			return nil, err
-		}
-		result[eventName] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return s.sql().CountByEventName(ctx, service, from, to)
 }
-
 func (s *DuckDBEventStore) AverageDuration(ctx context.Context, eventName string, from, to time.Time) (float64, error) {
-	var avg sql.NullFloat64
-	err := s.db.QueryRowContext(ctx, "SELECT AVG(duration_ms) FROM events WHERE event = ? AND timestamp >= ? AND timestamp <= ? AND duration_ms IS NOT NULL", eventName, from, to).Scan(&avg)
-	if err != nil || !avg.Valid {
-		return 0, err
-	}
-	return avg.Float64, nil
+	return s.sql().AverageDuration(ctx, eventName, from, to)
 }
 
 func (s *DuckDBEventStore) PercentileDuration(ctx context.Context, eventName string, percentile float64, from, to time.Time) (float64, error) {
@@ -456,43 +422,10 @@ func (s *DuckDBEventStore) PercentileDuration(ctx context.Context, eventName str
 }
 
 func (s *DuckDBEventStore) DistinctServices(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT service FROM events ORDER BY service")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var services []string
-	for rows.Next() {
-		var svc string
-		if err := rows.Scan(&svc); err != nil {
-			return nil, err
-		}
-		services = append(services, svc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return services, nil
+	return s.sql().DistinctServices(ctx)
 }
-
 func (s *DuckDBEventStore) DistinctEventNames(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT DISTINCT event FROM events WHERE event IS NOT NULL ORDER BY event")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var names []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		names = append(names, name)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return names, nil
+	return s.sql().DistinctEventNames(ctx)
 }
 
 func (s *DuckDBEventStore) ListLifecycleSummaries(ctx context.Context, filter *LifecycleFilter) ([]*models.LifecycleSummary, int, error) {
@@ -599,23 +532,14 @@ type DuckDBTopologyStore struct {
 	db *sql.DB
 }
 
-func (s *DuckDBTopologyStore) SaveAlias(ctx context.Context, alias *models.ServiceAlias) error {
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO topology_aliases (id, alias, canonical, valid_from, valid_to, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-		alias.ID, alias.Alias, alias.Canonical, alias.ValidFrom, alias.ValidTo, time.Now())
-	return err
+func (s *DuckDBTopologyStore) sql() sqlTopologyStore {
+	return sqlTopologyStore{db: s.db, dialect: duckdbDialect}
 }
-
+func (s *DuckDBTopologyStore) SaveAlias(ctx context.Context, alias *models.ServiceAlias) error {
+	return s.sql().SaveAlias(ctx, alias)
+}
 func (s *DuckDBTopologyStore) GetAlias(ctx context.Context, alias string, timestamp string) (*models.ServiceAlias, error) {
-	ts, err := parseTopologyTimestamp(timestamp)
-	if err != nil {
-		return nil, err
-	}
-	var a models.ServiceAlias
-	err = s.db.QueryRowContext(ctx,
-		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = ? AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?) ORDER BY valid_from DESC LIMIT 1",
-		alias, ts, ts).Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt)
-	return &a, err
+	return s.sql().GetAlias(ctx, alias, timestamp)
 }
 
 func (s *DuckDBTopologyStore) GetAliasesBatch(ctx context.Context, aliases []string) (map[string][]*models.ServiceAlias, error) {
@@ -667,32 +591,16 @@ func (s *DuckDBTopologyStore) GetAliasesBatch(ctx context.Context, aliases []str
 }
 
 func (s *DuckDBTopologyStore) GetHistory(ctx context.Context, service string) ([]*models.ServiceAlias, error) {
-	rows, err := s.db.QueryContext(ctx,
-		"SELECT id, alias, canonical, valid_from, valid_to, created_at FROM topology_aliases WHERE alias = ? OR canonical = ? ORDER BY valid_from",
-		service, service)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var aliases []*models.ServiceAlias
-	for rows.Next() {
-		var a models.ServiceAlias
-		if err := rows.Scan(&a.ID, &a.Alias, &a.Canonical, &a.ValidFrom, &a.ValidTo, &a.CreatedAt); err != nil {
-			return nil, err
-		}
-		aliases = append(aliases, &a)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return aliases, nil
+	return s.sql().GetHistory(ctx, service)
 }
 
 type DuckDBGraphStore struct {
 	db *sql.DB
 }
 
+func (s *DuckDBGraphStore) sql() sqlGraphStore {
+	return sqlGraphStore{db: s.db, dialect: duckdbDialect}
+}
 func (s *DuckDBGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	attrsJSON, _ := json.Marshal(node.Attributes)
 	now := time.Now()
@@ -814,16 +722,7 @@ func (s *DuckDBGraphStore) updateExistingNode(ctx context.Context, nodeID string
 }
 
 func (s *DuckDBGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
-	attrsJSON, _ := json.Marshal(node.Attributes)
-	now := time.Now()
-	createdAt := node.CreatedAt
-	if createdAt.IsZero() {
-		createdAt = now
-	}
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
-		node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
-	return err
+	return s.sql().EnsureNode(ctx, node)
 }
 
 func (s *DuckDBGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
@@ -841,7 +740,7 @@ func (s *DuckDBGraphStore) NodesExist(ctx context.Context, ids []string) (map[st
 		}
 		chunk := uniqueIDs[start:end]
 		placeholders := make([]string, len(chunk))
-		args := make([]interface{}, len(chunk))
+		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			placeholders[i] = "?"
 			args[i] = id
@@ -869,85 +768,15 @@ func (s *DuckDBGraphStore) NodesExist(ctx context.Context, ids []string) (map[st
 
 	return existing, nil
 }
-
-func uniqueNonEmptyIDs(ids []string) []string {
-	if len(ids) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(ids))
-	unique := make([]string, 0, len(ids))
-	for _, id := range ids {
-		if id == "" {
-			continue
-		}
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		unique = append(unique, id)
-	}
-	return unique
-}
-
 func (s *DuckDBGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
-	var node models.Node
-	var attrsJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes WHERE id = ?", id).
-		Scan(&node.ID, &node.Type, &node.Label, &attrsJSON, &node.CreatedAt, &node.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: graph node %q", ErrNotFound, id)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(attrsJSON, &node.Attributes); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal node attributes")
-	}
-	return &node, nil
+	return s.sql().GetNode(ctx, id)
 }
-
 func (s *DuckDBGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
-	query := "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes"
-	var args []interface{}
-	if nodeType != "" {
-		query += " WHERE type = ?"
-		args = append(args, nodeType)
-	}
-	query += " LIMIT ?"
-	args = append(args, limit)
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var nodes []*models.Node
-	for rows.Next() {
-		var node models.Node
-		var attrsJSON []byte
-		if err := rows.Scan(&node.ID, &node.Type, &node.Label, &attrsJSON, &node.CreatedAt, &node.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(attrsJSON, &node.Attributes); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal node attributes")
-		}
-		nodes = append(nodes, &node)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return nodes, nil
+	return s.sql().ListNodes(ctx, nodeType, limit)
 }
-
 func (s *DuckDBGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
-	attrsJSON, _ := json.Marshal(edge.Attributes)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
-		edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, time.Now())
-	return err
+	return s.sql().SaveEdge(ctx, edge)
 }
-
 func (s *DuckDBGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error {
 	dedupNodes := deduplicateNodesByID(nodes)
 	dedupEdges := deduplicateEdgesByID(edges)
@@ -955,71 +784,11 @@ func (s *DuckDBGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, 
 		return nil
 	}
 
-	now := time.Now()
-	if err := s.upgradeChangedNodeTypes(ctx, dedupNodes, now); err != nil {
+	if err := s.upgradeChangedNodeTypes(ctx, dedupNodes, time.Now()); err != nil {
 		return err
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	for start := 0; start < len(dedupNodes); start += duckDBGraphBatchChunkSize {
-		end := start + duckDBGraphBatchChunkSize
-		if end > len(dedupNodes) {
-			end = len(dedupNodes)
-		}
-		chunk := dedupNodes[start:end]
-
-		var b strings.Builder
-		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*6)
-		for i, node := range chunk {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			b.WriteString("(?, ?, ?, ?, ?, ?)")
-			attrsJSON, _ := json.Marshal(node.Attributes)
-			args = append(args, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, now)
-		}
-		b.WriteString(" ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at")
-
-		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
-			return err
-		}
-	}
-
-	for start := 0; start < len(dedupEdges); start += duckDBGraphBatchChunkSize {
-		end := start + duckDBGraphBatchChunkSize
-		if end > len(dedupEdges) {
-			end = len(dedupEdges)
-		}
-		chunk := dedupEdges[start:end]
-
-		var b strings.Builder
-		b.WriteString("INSERT INTO graph_edges (id, from_node_id, to_node_id, type, weight, attributes, created_at) VALUES ")
-		args := make([]interface{}, 0, len(chunk)*7)
-		for i, edge := range chunk {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			b.WriteString("(?, ?, ?, ?, ?, ?, ?)")
-			attrsJSON, _ := json.Marshal(edge.Attributes)
-			createdAt := edge.CreatedAt
-			if createdAt.IsZero() {
-				createdAt = now
-			}
-			args = append(args, edge.ID, edge.FromNodeID, edge.ToNodeID, edge.Type, edge.Weight, attrsJSON, createdAt)
-		}
-		b.WriteString(" ON CONFLICT (id) DO NOTHING")
-
-		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
-			return err
-		}
-	}
-
-	return tx.Commit()
+	return s.sql().SaveBatch(ctx, dedupNodes, dedupEdges)
 }
 
 func (s *DuckDBGraphStore) upgradeChangedNodeTypes(ctx context.Context, nodes []*models.Node, now time.Time) error {
@@ -1035,7 +804,7 @@ func (s *DuckDBGraphStore) upgradeChangedNodeTypes(ctx context.Context, nodes []
 		}
 		chunk := nodes[start:end]
 		placeholders := make([]string, len(chunk))
-		args := make([]interface{}, len(chunk))
+		args := make([]any, len(chunk))
 		for i, node := range chunk {
 			placeholders[i] = "?"
 			args[i] = node.ID
@@ -1072,38 +841,8 @@ func (s *DuckDBGraphStore) upgradeChangedNodeTypes(ctx context.Context, nodes []
 	}
 	return nil
 }
-
 func (s *DuckDBGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
-	var args []interface{}
-	args = append(args, nodeID, nodeID)
-	query := "SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE (from_node_id = ? OR to_node_id = ?)"
-	if edgeType != "" {
-		query += " AND type = ?"
-		args = append(args, edgeType)
-	}
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var edges []*models.Edge
-	for rows.Next() {
-		var edge models.Edge
-		var attrsJSON []byte
-		if err := rows.Scan(&edge.ID, &edge.FromNodeID, &edge.ToNodeID, &edge.Type, &edge.Weight, &attrsJSON, &edge.CreatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(attrsJSON, &edge.Attributes); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal edge attributes")
-		}
-		edges = append(edges, &edge)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return edges, nil
+	return s.sql().GetEdges(ctx, nodeID, edgeType)
 }
 
 func (s *DuckDBGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
@@ -1224,228 +963,49 @@ type DuckDBIncidentStore struct {
 	db *sql.DB
 }
 
+func (s *DuckDBIncidentStore) sql() sqlIncidentStore {
+	return sqlIncidentStore{db: s.db, dialect: duckdbDialect}
+}
 func (s *DuckDBIncidentStore) Save(ctx context.Context, incident *models.Incident) error {
-	servicesJSON, _ := json.Marshal(incident.AffectedServices)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO incidents (id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, resolved_at = EXCLUDED.resolved_at",
-		incident.ID, incident.Timestamp, incident.SignatureID, incident.Status, incident.Severity, incident.PrimaryService, servicesJSON, time.Now(), incident.ResolvedAt)
-	return err
+	return s.sql().Save(ctx, incident)
 }
-
 func (s *DuckDBIncidentStore) Get(ctx context.Context, id string) (*models.Incident, error) {
-	var inc models.Incident
-	var servicesJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE id = ?", id).
-		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: incident %q", ErrNotFound, id)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal incident affected services")
-	}
-	return &inc, nil
+	return s.sql().Get(ctx, id)
 }
-
 func (s *DuckDBIncidentStore) GetBySignature(ctx context.Context, signatureID string) (*models.Incident, error) {
-	var inc models.Incident
-	var servicesJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE signature_id = ? LIMIT 1", signatureID).
-		Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: incident for signature %q", ErrNotFound, signatureID)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal incident affected services")
-	}
-	return &inc, nil
+	return s.sql().GetBySignature(ctx, signatureID)
 }
-
 func (s *DuckDBIncidentStore) List(ctx context.Context, limit, offset int) ([]*models.Incident, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents ORDER BY timestamp DESC LIMIT ? OFFSET ?", limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var incidents []*models.Incident
-	for rows.Next() {
-		var inc models.Incident
-		var servicesJSON []byte
-		if err := rows.Scan(&inc.ID, &inc.Timestamp, &inc.SignatureID, &inc.Status, &inc.Severity, &inc.PrimaryService, &servicesJSON, &inc.CreatedAt, &inc.ResolvedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(servicesJSON, &inc.AffectedServices); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal incident affected services")
-		}
-		incidents = append(incidents, &inc)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return incidents, nil
+	return s.sql().List(ctx, limit, offset)
 }
 
 type DuckDBSignatureStore struct {
 	db *sql.DB
 }
 
+func (s *DuckDBSignatureStore) sql() sqlSignatureStore {
+	return sqlSignatureStore{db: s.db, dialect: duckdbDialect}
+}
 func (s *DuckDBSignatureStore) Save(ctx context.Context, sig *models.IncidentSignature) error {
-	rolesJSON, _ := json.Marshal(sig.ServiceRoles)
-	symptomsJSON, _ := json.Marshal(sig.Symptoms)
-	patternJSON, _ := json.Marshal(sig.TemporalPattern)
-	remediationJSON, _ := json.Marshal(sig.Remediation)
-	vectorJSON, _ := json.Marshal(sig.FeatureVector)
-	weightsJSON, _ := json.Marshal(sig.FeatureWeights)
-
-	if sig.DecayFactor == 0 {
-		sig.DecayFactor = 1.0
-	}
-
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO incident_signatures (signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (signature_id) DO UPDATE SET
-		shape = EXCLUDED.shape, service_roles = EXCLUDED.service_roles, symptoms = EXCLUDED.symptoms, temporal_pattern = EXCLUDED.temporal_pattern, remediation = EXCLUDED.remediation, feature_vector = EXCLUDED.feature_vector, feature_weights = EXCLUDED.feature_weights, occurrence_count = EXCLUDED.occurrence_count, avg_resolution_time_seconds = EXCLUDED.avg_resolution_time_seconds, version = EXCLUDED.version, parent_signature_id = EXCLUDED.parent_signature_id, decay_factor = EXCLUDED.decay_factor, last_matched_at = EXCLUDED.last_matched_at, behavioral_hash = EXCLUDED.behavioral_hash, updated_at = EXCLUDED.updated_at`,
-		sig.SignatureID, sig.Shape, rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON, sig.OccurrenceCount, sig.AvgResolutionTime, sig.Version, sig.ParentSignatureID, sig.DecayFactor, sig.LastMatchedAt, sig.BehavioralHash, sig.CreatedAt, time.Now())
-	return err
+	return s.sql().Save(ctx, sig)
 }
-
 func (s *DuckDBSignatureStore) Get(ctx context.Context, id string) (*models.IncidentSignature, error) {
-	var sig models.IncidentSignature
-	var rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON []byte
-	err := s.db.QueryRowContext(ctx,
-		"SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures WHERE signature_id = ?",
-		id).Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: signature %q", ErrNotFound, id)
-		}
-		return nil, err
-	}
-	if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature service roles")
-	}
-	if err := json.Unmarshal(symptomsJSON, &sig.Symptoms); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature symptoms")
-	}
-	if err := json.Unmarshal(patternJSON, &sig.TemporalPattern); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature temporal pattern")
-	}
-	if err := json.Unmarshal(remediationJSON, &sig.Remediation); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature remediation")
-	}
-	if err := json.Unmarshal(vectorJSON, &sig.FeatureVector); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature feature vector")
-	}
-	if err := json.Unmarshal(weightsJSON, &sig.FeatureWeights); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal signature feature weights")
-	}
-	return &sig, nil
+	return s.sql().Get(ctx, id)
 }
-
 func (s *DuckDBSignatureStore) List(ctx context.Context, limit int) ([]*models.IncidentSignature, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures ORDER BY occurrence_count DESC LIMIT ?", limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var sigs []*models.IncidentSignature
-	for rows.Next() {
-		var sig models.IncidentSignature
-		var rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON []byte
-		if err := rows.Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature service roles")
-		}
-		if err := json.Unmarshal(symptomsJSON, &sig.Symptoms); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature symptoms")
-		}
-		if err := json.Unmarshal(patternJSON, &sig.TemporalPattern); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature temporal pattern")
-		}
-		if err := json.Unmarshal(remediationJSON, &sig.Remediation); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature remediation")
-		}
-		if err := json.Unmarshal(vectorJSON, &sig.FeatureVector); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature vector")
-		}
-		if err := json.Unmarshal(weightsJSON, &sig.FeatureWeights); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature weights")
-		}
-		sigs = append(sigs, &sig)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return sigs, nil
+	return s.sql().List(ctx, limit)
 }
-
 func (s *DuckDBSignatureStore) FindByBehavioralHash(ctx context.Context, hash string) ([]*models.IncidentSignature, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT signature_id, shape, service_roles, symptoms, temporal_pattern, remediation, feature_vector, feature_weights, occurrence_count, avg_resolution_time_seconds, version, parent_signature_id, decay_factor, last_matched_at, behavioral_hash, created_at, updated_at FROM incident_signatures WHERE behavioral_hash = ? AND decay_factor >= 0.1 ORDER BY occurrence_count DESC", hash)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var sigs []*models.IncidentSignature
-	for rows.Next() {
-		var sig models.IncidentSignature
-		var rolesJSON, symptomsJSON, patternJSON, remediationJSON, vectorJSON, weightsJSON []byte
-		if err := rows.Scan(&sig.SignatureID, &sig.Shape, &rolesJSON, &symptomsJSON, &patternJSON, &remediationJSON, &vectorJSON, &weightsJSON, &sig.OccurrenceCount, &sig.AvgResolutionTime, &sig.Version, &sig.ParentSignatureID, &sig.DecayFactor, &sig.LastMatchedAt, &sig.BehavioralHash, &sig.CreatedAt, &sig.UpdatedAt); err != nil {
-			continue
-		}
-		if err := json.Unmarshal(rolesJSON, &sig.ServiceRoles); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature service roles")
-		}
-		if err := json.Unmarshal(symptomsJSON, &sig.Symptoms); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature symptoms")
-		}
-		if err := json.Unmarshal(patternJSON, &sig.TemporalPattern); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature temporal pattern")
-		}
-		if err := json.Unmarshal(remediationJSON, &sig.Remediation); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature remediation")
-		}
-		if err := json.Unmarshal(vectorJSON, &sig.FeatureVector); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature vector")
-		}
-		if err := json.Unmarshal(weightsJSON, &sig.FeatureWeights); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal signature feature weights")
-		}
-		sigs = append(sigs, &sig)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return sigs, nil
+	return s.sql().FindByBehavioralHash(ctx, hash)
 }
-
 func (s *DuckDBSignatureStore) UpdateDecay(ctx context.Context, signatureID string, factor float64) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE incident_signatures SET decay_factor = ?, updated_at = ? WHERE signature_id = ?", factor, time.Now(), signatureID)
-	return err
+	return s.sql().UpdateDecay(ctx, signatureID, factor)
 }
-
 func (s *DuckDBSignatureStore) ArchiveStale(ctx context.Context, threshold float64) (int, error) {
-	result, err := s.db.ExecContext(ctx, "DELETE FROM incident_signatures WHERE decay_factor < ?", threshold)
-	if err != nil {
-		return 0, err
-	}
-	rows, _ := result.RowsAffected()
-	return int(rows), nil
+	return s.sql().ArchiveStale(ctx, threshold)
 }
-
 func (s *DuckDBSignatureStore) UpdateLastMatched(ctx context.Context, signatureID string) error {
-	now := time.Now()
-	_, err := s.db.ExecContext(ctx, "UPDATE incident_signatures SET last_matched_at = ?, updated_at = ? WHERE signature_id = ?", now, now, signatureID)
-	return err
+	return s.sql().UpdateLastMatched(ctx, signatureID)
 }
 
 func (s *DuckDBSignatureStore) FindSimilar(ctx context.Context, sig *models.IncidentSignature, limit int) ([]*models.SimilarIncident, error) {
@@ -1576,144 +1136,38 @@ type DuckDBRemediationStore struct {
 	db *sql.DB
 }
 
+func (s *DuckDBRemediationStore) sql() sqlRemediationStore {
+	return sqlRemediationStore{db: s.db, dialect: duckdbDialect}
+}
 func (s *DuckDBRemediationStore) Save(ctx context.Context, rem *models.Remediation) error {
-	attrsJSON, _ := json.Marshal(rem.Attributes)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO remediations (remediation_id, incident_id, signature_id, action, timestamp, operator, attributes) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		rem.RemediationID, rem.IncidentID, rem.SignatureID, rem.Action, rem.Timestamp, rem.Operator, attrsJSON)
-	return err
+	return s.sql().Save(ctx, rem)
 }
-
 func (s *DuckDBRemediationStore) Get(ctx context.Context, id string) (*models.Remediation, error) {
-	var rem models.Remediation
-	var attrsJSON []byte
-	err := s.db.QueryRowContext(ctx, "SELECT remediation_id, incident_id, signature_id, action, timestamp, operator, attributes FROM remediations WHERE remediation_id = ?", id).
-		Scan(&rem.RemediationID, &rem.IncidentID, &rem.SignatureID, &rem.Action, &rem.Timestamp, &rem.Operator, &attrsJSON)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(attrsJSON, &rem.Attributes); err != nil {
-		log.Warn().Err(err).Msg("failed to unmarshal remediation attributes")
-	}
-	return &rem, nil
+	return s.sql().Get(ctx, id)
 }
-
 func (s *DuckDBRemediationStore) ListByIncident(ctx context.Context, incidentID string) ([]*models.Remediation, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT remediation_id, incident_id, signature_id, action, timestamp, operator, attributes FROM remediations WHERE incident_id = ? ORDER BY timestamp", incidentID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var remediations []*models.Remediation
-	for rows.Next() {
-		var rem models.Remediation
-		var attrsJSON []byte
-		if err := rows.Scan(&rem.RemediationID, &rem.IncidentID, &rem.SignatureID, &rem.Action, &rem.Timestamp, &rem.Operator, &attrsJSON); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(attrsJSON, &rem.Attributes); err != nil {
-			log.Warn().Err(err).Msg("failed to unmarshal remediation attributes")
-		}
-		remediations = append(remediations, &rem)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return remediations, nil
+	return s.sql().ListByIncident(ctx, incidentID)
 }
-
 func (s *DuckDBRemediationStore) ListBySignature(ctx context.Context, signatureID string, limit int) ([]*models.RemediationStats, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT r.action, 
-		       COUNT(*) as total,
-		       SUM(CASE WHEN f.outcome_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END) as successful,
-		       AVG(f.time_to_resolve_seconds) as avg_time
-		FROM remediations r
-		LEFT JOIN remediation_feedback f ON r.remediation_id = f.remediation_id
-		WHERE r.signature_id = ?
-		GROUP BY r.action
-		ORDER BY successful DESC
-		LIMIT ?`, signatureID, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var stats []*models.RemediationStats
-	for rows.Next() {
-		var s models.RemediationStats
-		var avgTime sql.NullFloat64
-		if err := rows.Scan(&s.Action, &s.TotalAttempts, &s.SuccessfulCount, &avgTime); err != nil {
-			return nil, err
-		}
-		if s.TotalAttempts > 0 {
-			s.SuccessRate = float64(s.SuccessfulCount) / float64(s.TotalAttempts)
-		}
-		if avgTime.Valid {
-			// RemediationStats exposes whole seconds, so fractional averages
-			// are rounded to the nearest second.
-			s.AvgTimeToResolve = int64(math.Round(avgTime.Float64))
-		}
-		stats = append(stats, &s)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return stats, nil
+	return s.sql().ListBySignature(ctx, signatureID, limit)
 }
 
 type DuckDBFeedbackStore struct {
 	db *sql.DB
 }
 
+func (s *DuckDBFeedbackStore) sql() sqlFeedbackStore {
+	return sqlFeedbackStore{db: s.db, dialect: duckdbDialect}
+}
 func (s *DuckDBFeedbackStore) Save(ctx context.Context, fb *models.RemediationFeedback) error {
-	fb.OutcomeCategory = models.OutcomeCategory(fb.OutcomeCode)
-	_, err := s.db.ExecContext(ctx,
-		"INSERT INTO remediation_feedback (feedback_id, remediation_id, incident_id, outcome_code, outcome_category, time_to_resolve_seconds, timestamp, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		fb.FeedbackID, fb.RemediationID, fb.IncidentID, fb.OutcomeCode, fb.OutcomeCategory, fb.TimeToResolve, fb.Timestamp, fb.Notes)
-	return err
+	return s.sql().Save(ctx, fb)
 }
-
 func (s *DuckDBFeedbackStore) GetByRemediation(ctx context.Context, remediationID string) ([]*models.RemediationFeedback, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT feedback_id, remediation_id, incident_id, outcome_code, outcome_category, time_to_resolve_seconds, timestamp, notes FROM remediation_feedback WHERE remediation_id = ? ORDER BY timestamp", remediationID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var feedbacks []*models.RemediationFeedback
-	for rows.Next() {
-		var fb models.RemediationFeedback
-		if err := rows.Scan(&fb.FeedbackID, &fb.RemediationID, &fb.IncidentID, &fb.OutcomeCode, &fb.OutcomeCategory, &fb.TimeToResolve, &fb.Timestamp, &fb.Notes); err != nil {
-			return nil, err
-		}
-		feedbacks = append(feedbacks, &fb)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return feedbacks, nil
+	return s.sql().GetByRemediation(ctx, remediationID)
 }
-
 func (s *DuckDBFeedbackStore) GetSuccessRate(ctx context.Context, action string, signatureID string) (float64, error) {
-	var rate float64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(AVG(CASE WHEN outcome_code BETWEEN 200 AND 299 THEN 1.0 ELSE 0.0 END), 0)
-		FROM remediation_feedback f
-		JOIN remediations r ON f.remediation_id = r.remediation_id
-		WHERE r.action = ? AND r.signature_id = ?`, action, signatureID).Scan(&rate)
-	return rate, err
+	return s.sql().GetSuccessRate(ctx, action, signatureID)
 }
-
-// GetAverageTimeToResolve returns the average time to resolve for feedback
-// attached to remediations with the given action and signature.
 func (s *DuckDBFeedbackStore) GetAverageTimeToResolve(ctx context.Context, action string, signatureID string) (int64, error) {
-	var avgTime int64
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(CAST(AVG(f.time_to_resolve_seconds) AS BIGINT), 0)
-		FROM remediation_feedback f
-		JOIN remediations r ON f.remediation_id = r.remediation_id
-		WHERE r.action = ? AND r.signature_id = ?`, action, signatureID).Scan(&avgTime)
-	return avgTime, err
+	return s.sql().GetAverageTimeToResolve(ctx, action, signatureID)
 }

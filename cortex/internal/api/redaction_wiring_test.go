@@ -160,6 +160,7 @@ func (s *redactionTestStorage) Signatures() storage.SignatureStore {
 }
 func (*redactionTestStorage) Remediations() storage.RemediationStore { return nil }
 func (*redactionTestStorage) Feedback() storage.FeedbackStore        { return nil }
+func (*redactionTestStorage) Alerts() storage.AlertStore             { return nil }
 
 func redactionTestConfig() *config.Config {
 	cfg, err := config.Default()

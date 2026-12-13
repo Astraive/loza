@@ -1029,13 +1029,72 @@ func TestRouterCORSPreflightAndOriginPolicy(t *testing.T) {
 		}
 	})
 
-	t.Run("development loopback origin allowed on GET /incidents", func(t *testing.T) {
+	t.Run("loopback origins rejected when dev_allow_localhost_origins is false", func(t *testing.T) {
+		for _, loopbackOrigin := range []string{
+			"http://localhost",
+			"http://localhost:5173",
+			"http://127.0.0.1:9999",
+			"http://[::1]:3000",
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/incidents?limit=20", nil)
+			req.Header.Set("Origin", loopbackOrigin)
+			req.Header.Set("Authorization", "Bearer reader-key")
+			rec := httptest.NewRecorder()
+
+			router.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("origin %q: status = %d, want 403: %s", loopbackOrigin, rec.Code, rec.Body.String())
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("origin %q: unexpected Access-Control-Allow-Origin = %q", loopbackOrigin, got)
+			}
+		}
+	})
+
+	t.Run("development loopback origin allowed when dev_allow_localhost_origins is true", func(t *testing.T) {
+		devSrv, _ := newTestCortexServer(t, func(cfg *config.Config) {
+			cfg.Server.AllowedOrigins = []string{"https://lozana.example.com", "*"}
+			cfg.Server.DevAllowLocalhostOrigins = true
+			cfg.Authentication.Enabled = true
+			cfg.Authentication.APIKeys = []config.APIKey{
+				{Key: "reader-key", Name: "reader", Role: "reader"},
+			}
+		})
+		devRouter := devSrv.Router()
+
 		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=20", nil)
 		req.Header.Set("Origin", "http://localhost:5173")
 		req.Header.Set("Authorization", "Bearer reader-key")
 		rec := httptest.NewRecorder()
 
-		router.ServeHTTP(rec, req)
+		devRouter.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+			t.Fatalf("Access-Control-Allow-Origin = %q, want http://localhost:5173", got)
+		}
+	})
+
+	t.Run("explicitly listed loopback origin allowed when dev_allow_localhost_origins is false", func(t *testing.T) {
+		explicitSrv, _ := newTestCortexServer(t, func(cfg *config.Config) {
+			cfg.Server.AllowedOrigins = []string{"http://localhost:5173"}
+			cfg.Server.DevAllowLocalhostOrigins = false
+			cfg.Authentication.Enabled = true
+			cfg.Authentication.APIKeys = []config.APIKey{
+				{Key: "reader-key", Name: "reader", Role: "reader"},
+			}
+		})
+		explicitRouter := explicitSrv.Router()
+
+		req := httptest.NewRequest(http.MethodGet, "/incidents?limit=20", nil)
+		req.Header.Set("Origin", "http://localhost:5173")
+		req.Header.Set("Authorization", "Bearer reader-key")
+		rec := httptest.NewRecorder()
+
+		explicitRouter.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
