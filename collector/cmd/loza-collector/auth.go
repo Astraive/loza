@@ -72,7 +72,7 @@ func (s *collectorState) authorizeJWT(r *http.Request) bool {
 		s.logAuthFailure(r, "jwt_verification_key_unconfigured")
 		return false
 	}
-	if s.cfg.jwtIssuer == "" || len(s.cfg.jwtAudience) == 0 {
+	if cfg.jwtIssuer == "" || len(cfg.jwtAudience) == 0 {
 		s.logAuthFailure(r, "jwt_expected_claims_unconfigured")
 		return false
 	}
@@ -90,9 +90,9 @@ func (s *collectorState) authorizeJWT(r *http.Request) bool {
 	}
 	expected := jwt.Expected{
 		Time:        time.Now(),
-		Issuer:      s.cfg.jwtIssuer,
-		AnyAudience: jwt.Audience(s.cfg.jwtAudience),
-		Subject:     s.cfg.jwtSubject,
+		Issuer:      cfg.jwtIssuer,
+		AnyAudience: jwt.Audience(cfg.jwtAudience),
+		Subject:     cfg.jwtSubject,
 	}
 	if err := claims.Validate(expected); err != nil {
 		s.logAuthFailure(r, "jwt_validation_failed")
@@ -119,36 +119,40 @@ func (s *collectorState) authorizeMTLS(r *http.Request) bool {
 		return false
 	}
 
-	for _, cert := range r.TLS.PeerCertificates {
-		if cert == nil {
-			continue
+	// Evaluate identity allowlists against only the verified leaf certificate.
+	// Clients can send extra unverified or intermediate certificates in the
+	// TLS handshake; inspecting PeerCertificates[1:] would let an attacker
+	// append a certificate matching the allowlist and bypass leaf identity checks.
+	cert := r.TLS.PeerCertificates[0]
+	if cert == nil {
+		s.logAuthFailure(r, "mtls_missing_client_certificate")
+		return false
+	}
+	cn := cert.Subject.CommonName
+	// Check CN against allowlist
+	if hasCNAllowlist && cn != "" {
+		for _, allowed := range cfg.mtlsAllowedCNs {
+			if cn == allowed {
+				return true
+			}
 		}
-		cn := cert.Subject.CommonName
-		// Check CN against allowlist
-		if hasCNAllowlist && cn != "" {
-			for _, allowed := range cfg.mtlsAllowedCNs {
-				if cn == allowed {
+	}
+	// Check DNS names against allowlist
+	if hasDNSAllowlist {
+		for _, dns := range cert.DNSNames {
+			for _, allowed := range cfg.mtlsAllowedDNS {
+				if dns == allowed {
 					return true
 				}
 			}
 		}
-		// Check DNS names against allowlist
-		if hasDNSAllowlist {
-			for _, dns := range cert.DNSNames {
-				for _, allowed := range cfg.mtlsAllowedDNS {
-					if dns == allowed {
-						return true
-					}
-				}
-			}
-		}
-		// Check email addresses against allowlist
-		if hasEmailAllowlist {
-			for _, email := range cert.EmailAddresses {
-				for _, allowed := range cfg.mtlsAllowedEmails {
-					if email == allowed {
-						return true
-					}
+	}
+	// Check email addresses against allowlist
+	if hasEmailAllowlist {
+		for _, email := range cert.EmailAddresses {
+			for _, allowed := range cfg.mtlsAllowedEmails {
+				if email == allowed {
+					return true
 				}
 			}
 		}
@@ -200,6 +204,11 @@ func extractCryptoKey(key any) any {
 func parseJWTVerificationKey(raw string) any {
 	block, _ := pem.Decode([]byte(raw))
 	if block == nil {
+		// Fail closed if the value looks like a PEM block (for example,
+		// truncated or malformed PEM) instead of treating it as an HMAC secret.
+		if strings.Contains(raw, "-----BEGIN ") {
+			return nil
+		}
 		return []byte(raw)
 	}
 
@@ -218,5 +227,7 @@ func parseJWTVerificationKey(raw string) any {
 			return k
 		}
 	}
-	return []byte(raw)
+	// Never fall back to HMAC when input decoded as a PEM block; doing so would
+	// allow algorithm-confusion attacks signing HS256/384/512 with public PEM text.
+	return nil
 }

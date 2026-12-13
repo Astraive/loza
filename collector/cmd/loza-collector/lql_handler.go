@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/database"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
 )
@@ -123,6 +125,19 @@ func NewLQLCompilerUnavailable(err error) error {
 	return &LQLCompileError{Unavailable: true, Err: err}
 }
 
+func writeLQLCompileError(w http.ResponseWriter, requestID string, err error) {
+	var compileErr *LQLCompileError
+	if errors.As(err, &compileErr) && !compileErr.Unavailable {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error":       "lql_compile_failed",
+			"diagnostics": compileErr.Diagnostics,
+		})
+		return
+	}
+	log.Error().Err(err).Str("request_id", requestID).Msg("lql compiler unavailable")
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
+}
+
 // HandleLQLQuery handles source-only POST /lql/query. It never executes the
 // caller's source as SQL; only a plan returned by LQLCompiler reaches DuckDB.
 func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) {
@@ -201,16 +216,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		Scope:      lqlScope,
 	})
 	if err != nil {
-		var compileErr *LQLCompileError
-		if errors.As(err, &compileErr) && !compileErr.Unavailable {
-			writeJSON(w, http.StatusBadRequest, map[string]any{
-				"error":       "lql_compile_failed",
-				"diagnostics": compileErr.Diagnostics,
-			})
-		} else {
-			log.Error().Err(err).Str("request_id", requestID).Msg("lql compiler unavailable")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
-		}
+		writeLQLCompileError(w, requestID, err)
 		return
 	}
 	if strings.TrimSpace(plan.SQL) == "" {
@@ -240,7 +246,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		effectiveLimit = pageLimit
 	}
 	start := time.Now()
-	queryResult, err := connection.QueryWithLimit(ctx, effectiveLimit+1, plan.SQL, plan.Args...)
+	queryResult, err := s.executeLQLPlan(ctx, connection, scope, plan, effectiveLimit+1)
 	if err != nil {
 		log.Error().Err(err).Str("request_id", requestID).Msg("lql query failed")
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed", "request_id": requestID})
@@ -277,4 +283,126 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	writeJSON(w, http.StatusOK, response)
+}
+
+func (s *collectorState) executeLQLPlan(
+	ctx context.Context,
+	connection database.Connection,
+	scope publichttp.AuthorizedCollector,
+	plan ParameterizedPlan,
+	rowLimit int,
+) (database.Result, error) {
+	cfg := s.config()
+	if connection.Backend() == "duckdb" &&
+		connection.Metadata().Primary &&
+		cfg.duckDBStoreRaw &&
+		strings.TrimSpace(cfg.storageEncryptionKey) != "" &&
+		s.queryDB != nil {
+		return s.queryEncryptedPrimaryDuckDB(ctx, connection.Metadata(), scope, plan, rowLimit)
+	}
+	return connection.QueryWithLimit(ctx, rowLimit, plan.SQL, plan.Args...)
+}
+
+func (s *collectorState) queryEncryptedPrimaryDuckDB(
+	ctx context.Context,
+	meta database.Metadata,
+	scope publichttp.AuthorizedCollector,
+	plan ParameterizedPlan,
+	rowLimit int,
+) (database.Result, error) {
+	cfg := s.config()
+	tableIdent, err := quoteSQLIdent(cfg.duckDBTable)
+	if err != nil {
+		return database.Result{}, err
+	}
+	rawIdent, err := quoteSQLIdent(cfg.duckDBRawColumn)
+	if err != nil {
+		return database.Result{}, err
+	}
+
+	memDB, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		return database.Result{}, err
+	}
+	defer memDB.Close()
+	if _, err := memDB.ExecContext(ctx, "SET enable_external_access=false"); err != nil {
+		return database.Result{}, err
+	}
+	if err := ensureSchemaContext(ctx, memDB, cfg); err != nil {
+		return database.Result{}, err
+	}
+
+	readSQL := fmt.Sprintf(
+		"SELECT * FROM %s WHERE %s = ? AND %s = ?",
+		tableIdent,
+		collectorOwnershipColumn,
+		environmentOwnershipColumn,
+	)
+	rows, err := s.queryDB.QueryContext(ctx, readSQL, scope.Name, scope.Environment)
+	if err != nil {
+		return database.Result{}, err
+	}
+	defer rows.Close()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		return database.Result{}, err
+	}
+	rawColIdx := -1
+	quotedCols := make([]string, len(cols))
+	placeholders := make([]string, len(cols))
+	for i, col := range cols {
+		if col == cfg.duckDBRawColumn {
+			rawColIdx = i
+		}
+		ident, err := quoteSQLIdent(col)
+		if err != nil {
+			return database.Result{}, err
+		}
+		quotedCols[i] = ident
+		placeholders[i] = "?"
+	}
+	insertSQL := fmt.Sprintf(
+		"INSERT INTO %s (%s) VALUES (%s)",
+		tableIdent,
+		strings.Join(quotedCols, ", "),
+		strings.Join(placeholders, ", "),
+	)
+	_ = rawIdent
+
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return database.Result{}, err
+		}
+		if rawColIdx >= 0 && vals[rawColIdx] != nil {
+			var encrypted []byte
+			switch v := vals[rawColIdx].(type) {
+			case string:
+				encrypted = []byte(v)
+			case []byte:
+				encrypted = v
+			}
+			if len(encrypted) > 0 {
+				decrypted, err := duckdbsink.DecryptRaw(encrypted, cfg.storageEncryptionKey)
+				if err != nil {
+					continue
+				}
+				vals[rawColIdx] = string(decrypted)
+			}
+		}
+		if _, err := memDB.ExecContext(ctx, insertSQL, vals...); err != nil {
+			return database.Result{}, err
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return database.Result{}, err
+	}
+
+	memConn := &database.SQL{DB: memDB, Info: meta}
+	return memConn.QueryWithLimit(ctx, rowLimit, plan.SQL, plan.Args...)
 }

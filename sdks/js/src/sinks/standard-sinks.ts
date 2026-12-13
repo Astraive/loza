@@ -5,6 +5,7 @@ import https from 'node:https';
 import { gzip as zlibGzip } from 'node:zlib';
 import { promisify } from 'node:util';
 import {
+  TRANSPORT_DEFAULTS,
   clampRetryDelayMs,
   classifyCollectorResponse,
   parseCollectorResponse,
@@ -265,18 +266,18 @@ export class HTTPBatchSink implements Sink {
     this.sdkName = opts.sdkName || 'loza-js';
     this.sdkVersion = opts.sdkVersion || SDK_VERSION;
     this.service = opts.service || '';
-    this.timeout = opts.timeout || 2000;
-    this.retries = opts.retries ?? 3;
-    this.baseDelay = opts.baseDelay ?? 100;
-    this.maxDelay = opts.maxDelay ?? 30000;
-    this.enableCompression = opts.enableCompression ?? true;
-    this.ndjson = opts.ndjson ?? false;
+    this.timeout = opts.timeout || TRANSPORT_DEFAULTS.defaultTimeoutMs;
+    this.retries = opts.retries ?? TRANSPORT_DEFAULTS.defaultMaxRetries;
+    this.baseDelay = opts.baseDelay ?? TRANSPORT_DEFAULTS.defaultBaseDelayMs;
+    this.maxDelay = opts.maxDelay ?? TRANSPORT_DEFAULTS.defaultMaxDelayMs;
+    this.enableCompression = opts.enableCompression ?? TRANSPORT_DEFAULTS.defaultCompression;
+    this.ndjson = opts.ndjson ?? TRANSPORT_DEFAULTS.defaultNdjson;
     const capacity = opts.maxQueueSize ?? opts.queueSize ?? 8192;
     this.maxQueueSize = Number.isFinite(capacity) && capacity > 0 ? Math.floor(capacity) : 8192;
     this.overflowPolicy = opts.overflowPolicy ?? 'drop-oldest';
     this.blockTimeoutMs = opts.blockTimeoutMs ?? 1000;
-    this.batchSize = opts.batchSize || 50;
-    this.flushIntervalMs = opts.flushIntervalMs || 5000;
+    this.batchSize = opts.batchSize || TRANSPORT_DEFAULTS.defaultBatchSize;
+    this.flushIntervalMs = opts.flushIntervalMs || TRANSPORT_DEFAULTS.defaultFlushIntervalMs;
     this.statsHandler = opts.statsHandler || null;
   }
 
@@ -397,13 +398,20 @@ export class HTTPBatchSink implements Sink {
     this.buffer = [];
     this.notifySpace();
     try {
-      const envelope = this.ndjson
-        ? events.join('\n')
-        : JSON.stringify({
-            api_version: 'v1',
-            source: { sdk: this.sdkName, version: this.sdkVersion, service: this.service },
-            events: events.map(e => JSON.parse(e)),
-          });
+      let envelope: string;
+      if (this.ndjson) {
+        envelope = events.join('\n');
+      } else {
+        const service = this.service.trim();
+        if (!service) {
+          throw new Error('invalid ingest envelope: source.service must be a non-empty string');
+        }
+        envelope = JSON.stringify({
+          api_version: 'v1',
+          source: { sdk: this.sdkName, version: this.sdkVersion, service },
+          events: events.map(e => JSON.parse(e)),
+        });
+      }
 
       const body = this.enableCompression
         ? await gzipAsync(Buffer.from(envelope, 'utf-8'))
@@ -574,6 +582,7 @@ export class HTTPBatchSink implements Sink {
         let data = '';
         res.on('data', (chunk: Buffer) => { data += chunk.toString(); });
         res.on('end', () => {
+          clearTimeout(timer);
           const statusCode = res.statusCode || 0;
           const retryAfterHeader = res.headers['retry-after'] || null;
 
@@ -617,8 +626,12 @@ export class HTTPBatchSink implements Sink {
         });
       });
 
-      req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+      const timer = setTimeout(() => {
+        req.destroy(new Error('timeout'));
+      }, this.timeout);
+
+      req.on('error', (err) => { clearTimeout(timer); reject(err); });
+      req.on('timeout', () => { clearTimeout(timer); req.destroy(); reject(new Error('timeout')); });
       req.write(body);
       req.end();
     });
@@ -680,9 +693,10 @@ export class MultiSink implements Sink {
 
 export class OtlpSink implements Sink {
   private delegate: HTTPBatchSink;
-  constructor(endpoint?: string) {
+  constructor(endpoint?: string, service = 'loza-otlp') {
     this.delegate = new HTTPBatchSink({
       endpoint: endpoint || 'http://127.0.0.1:9308/events',
+      service,
     });
   }
   name() { return 'otlp'; }
