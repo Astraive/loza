@@ -15,11 +15,14 @@ type Params struct {
 	LevelSet bool // Set when LevelDebug is explicitly requested; zero otherwise means omitted.
 
 	// ── Correlation IDs ──────────────────────────────────────────────────────
-	RequestID  string
-	TraceID    string
-	SpanID     string
-	ParentID   string
-	IncidentID string
+	RequestID    string
+	TraceID      string
+	SpanID       string
+	ParentID     string
+	TraceFlags   string
+	TraceState   string
+	TraceVersion string
+	IncidentID   string
 
 	// ── Service metadata ─────────────────────────────────────────────────────
 	Service      string
