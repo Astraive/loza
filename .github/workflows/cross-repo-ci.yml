@@ -1,0 +1,354 @@
+name: Cross-Repo Integration CI
+
+on:
+  workflow_call:
+    inputs:
+      loza_ref:
+        description: "Git ref of Astraive/loza to test (defaults to matrix ref or main)"
+        required: false
+        type: string
+        default: ""
+      lql_ref:
+        description: "Git ref of Astraive/lql to test (defaults to matrix ref)"
+        required: false
+        type: string
+        default: ""
+      lozana_ref:
+        description: "Git ref of Astraive/lozana to test (defaults to matrix ref)"
+        required: false
+        type: string
+        default: ""
+      build_lql_from_source:
+        description: "Build lql binary from source instead of downloading the pinned release binary"
+        required: false
+        type: boolean
+        default: false
+  pull_request:
+    branches: [main]
+    paths:
+      - "loza.yaml"
+      - "spec/**"
+      - "collector/**"
+      - "sdks/**"
+      - "clients/**"
+      - ".github/workflows/cross-repo-ci.yml"
+      - ".github/workflows/publish-docker.yml"
+  push:
+    branches: [main]
+    paths:
+      - "loza.yaml"
+      - "spec/**"
+      - "collector/**"
+      - "sdks/**"
+      - "clients/**"
+      - ".github/workflows/cross-repo-ci.yml"
+      - ".github/workflows/publish-docker.yml"
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility-matrix:
+    name: Validate compatibility matrix and pins
+    runs-on: ubuntu-latest
+    outputs:
+      lql_version: ${{ steps.matrix.outputs.lql_version }}
+      lql_sha256_x64: ${{ steps.matrix.outputs.lql_sha256_x64 }}
+      lql_ref: ${{ steps.matrix.outputs.lql_ref }}
+      lozana_ref: ${{ steps.matrix.outputs.lozana_ref }}
+      loza_ref: ${{ steps.matrix.outputs.loza_ref }}
+    steps:
+      - name: Checkout Astraive/loza
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Astraive/loza
+          ref: ${{ inputs.loza_ref || (github.repository == 'Astraive/loza' && github.sha || 'main') }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Verify compatibility matrix, LQL pins, and docs
+        run: |
+          python spec/scripts/check_compatibility_matrix.py
+          python -m unittest spec/tests/test_check_compatibility_matrix.py -v
+
+      - name: Export compatibility matrix metadata
+        id: matrix
+        env:
+          INPUT_LOZA_REF: ${{ inputs.loza_ref }}
+          INPUT_LQL_REF: ${{ inputs.lql_ref }}
+          INPUT_LOZANA_REF: ${{ inputs.lozana_ref }}
+          DEFAULT_LOZA_REF: ${{ github.repository == 'Astraive/loza' && github.sha || 'main' }}
+        run: |
+          python - <<'PY'
+          import json, os
+          with open("spec/compatibility-matrix.json", "r", encoding="utf-8") as fh:
+              matrix = json.load(fh)
+          lql = matrix["components"]["lql"]
+          lozana = matrix["components"]["lozana"]
+          loza = matrix["components"]["loza"]
+          outputs = {
+              "lql_version": lql["version"],
+              "lql_sha256_x64": lql["binaries"]["linux-x64"]["sha256"],
+              "lql_ref": os.environ.get("INPUT_LQL_REF") or lql.get("ref") or "main",
+              "lozana_ref": os.environ.get("INPUT_LOZANA_REF") or lozana.get("ref") or "main",
+              "loza_ref": os.environ.get("INPUT_LOZA_REF") or os.environ.get("DEFAULT_LOZA_REF") or loza.get("ref") or "main",
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, value in outputs.items():
+                  out.write(f"{key}={value}\n")
+          PY
+
+  cross-repo-integration:
+    name: Cross-repo schema, subprocess, live collector, and conformance checks
+    needs: [compatibility-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # External fork PRs do not have cross-repo checkout credentials; fast unit
+    # checks still run in each repository's own CI workflow.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Checkout Astraive/loza
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Astraive/loza
+          ref: ${{ needs.compatibility-matrix.outputs.loza_ref }}
+          path: loza
+
+      - name: Checkout Astraive/lql
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Astraive/lql
+          ref: ${{ needs.compatibility-matrix.outputs.lql_ref }}
+          path: lql
+
+      - name: Checkout Astraive/lozana
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Astraive/lozana
+          ref: ${{ needs.compatibility-matrix.outputs.lozana_ref }}
+          path: lozana
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+          cache-dependency-path: loza/collector/go.sum
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            lql
+            lql/clients/rust
+            loza/sdks/rs
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip pyyaml jsonschema pytest
+          python -m pip install -e loza/sdks/py
+
+      - name: Check LQL schema drift against loza spec and collector defaults
+        run: |
+          python lql/scripts/generate_loza_schema.py \
+            --loza-spec loza/spec \
+            --defaults loza/collector/loza-collector.defaults.yaml \
+            --output lql/schemas/loza-v1.json \
+            --check
+
+      - name: Provision Linux lql binary
+        env:
+          BUILD_FROM_SOURCE: ${{ inputs.build_lql_from_source }}
+          LQL_VERSION: ${{ needs.compatibility-matrix.outputs.lql_version }}
+          LQL_SHA256: ${{ needs.compatibility-matrix.outputs.lql_sha256_x64 }}
+        run: |
+          set -euo pipefail
+          LQL_BIN="$RUNNER_TEMP/lql"
+          if [ "$BUILD_FROM_SOURCE" = "true" ]; then
+            echo "Building candidate lql binary from source..."
+            (cd lql && cargo build --release --bin lql)
+            cp lql/target/release/lql "$LQL_BIN"
+            chmod 0755 "$LQL_BIN"
+          else
+            echo "Downloading pinned lql v${LQL_VERSION} release binary..."
+            if curl --fail --location --retry 3 \
+              "https://github.com/Astraive/lql/releases/download/v${LQL_VERSION}/lql-linux-x64" \
+              --output "$LQL_BIN"; then
+              printf '%s  %s\n' "$LQL_SHA256" "$LQL_BIN" | sha256sum --check --status
+              chmod 0755 "$LQL_BIN"
+            else
+              echo "Pinned release binary unavailable; falling back to source build..."
+              (cd lql && cargo build --release --bin lql)
+              cp lql/target/release/lql "$LQL_BIN"
+              chmod 0755 "$LQL_BIN"
+            fi
+          fi
+          echo "LOZA_LQL_BINARY=$LQL_BIN" >> "$GITHUB_ENV"
+          echo "LOZA_REQUIRE_LQL_BINARY=1" >> "$GITHUB_ENV"
+
+      - name: Run real LQL subprocess tests in loza-collector
+        working-directory: loza/collector
+        run: |
+          go test -v -run 'TestLQLStdioCompilerHandshakeAndScope|TestLQLStdioCompilerRestartsAfterProcessLoss|TestLQLStdioCompilerBacksOffFailedRestarts' ./cmd/loza-collector
+
+      - name: Build and start live loza-collector
+        run: |
+          set -euo pipefail
+          (cd loza/collector && go build -o "$RUNNER_TEMP/loza-collector" ./cmd/loza-collector)
+          cat > "$RUNNER_TEMP/collector.yaml" <<EOF
+          collector:
+            addr: "127.0.0.1:9308"
+            server:
+              http:
+                enabled: true
+                addr: "127.0.0.1:9308"
+              grpc:
+                enabled: false
+              graphql:
+                enabled: false
+          auth:
+            enabled: false
+          storage:
+            primary: duckdb
+          duckdb:
+            path: "$RUNNER_TEMP/loza.db"
+            store_raw: true
+          lql:
+            enabled: true
+            binary: "$LOZA_LQL_BINARY"
+            expected_protocol_version: 1
+            expected_compiler_version: "${{ needs.compatibility-matrix.outputs.lql_version }}"
+            expected_language_version: "0.1"
+            startup_timeout: 5s
+            compile_timeout: 5s
+            max_concurrent_requests: 1
+          EOF
+          LOZA_COLLECTOR_DEFAULTS="$GITHUB_WORKSPACE/loza/collector/loza-collector.defaults.yaml" \
+          COLLECTOR_AUTH_SERVER_SECRET="ci-server-secret-32-bytes-minimum" \
+          COLLECTOR_INGEST_KEY_SECRET="ci-ingest-secret-32-bytes-minimum" \
+          COLLECTOR_ADMIN_KEY_SECRET="ci-admin-secret-32-bytes-minimum" \
+          LOZA_STORAGE_ENCRYPTION_KEY="ci-storage-encryption-key" \
+            "$RUNNER_TEMP/loza-collector" -c "$RUNNER_TEMP/collector.yaml" > "$RUNNER_TEMP/collector.log" 2>&1 &
+          echo "COLLECTOR_PID=$!" >> "$GITHUB_ENV"
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9308/health >/dev/null 2>&1; then
+              echo "loza-collector is healthy on 127.0.0.1:9308"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/collector.log"
+          exit 1
+
+      - name: Run LQL Rust live-query fixtures against live collector
+        env:
+          LOZA_LIVE_COLLECTOR_URL: http://127.0.0.1:9308
+          LOZA_REQUIRE_LIVE_COLLECTOR: "1"
+        run: |
+          cargo test --manifest-path lql/clients/rust/Cargo.toml -- --nocapture
+
+      - name: Run Lozana live API smoke checks against live collector
+        working-directory: lozana
+        env:
+          LOZA_LIVE_COLLECTOR_URL: http://127.0.0.1:9308
+          INPUT_LOZANA_REF: ${{ inputs.lozana_ref }}
+        run: |
+          set -euo pipefail
+          if bun -e 'const pkg = JSON.parse(await Bun.file("package.json").text()); process.exit(pkg.scripts?.["test:live"] ? 0 : 1);'; then
+            bun run test:live
+          elif [ -n "${INPUT_LOZANA_REF:-}" ]; then
+            echo "ERROR: lozana/package.json at ref '${INPUT_LOZANA_REF}' does not define scripts['test:live']." >&2
+            exit 1
+          else
+            echo "::notice::Astraive/lozana at default ref does not yet define scripts['test:live']; running built-in live collector API smoke check."
+            bun -e '
+              const base = (process.env.LOZA_LIVE_COLLECTOR_URL || "http://127.0.0.1:9308").replace(/\/+$/, "");
+              const headers = { "Content-Type": "application/json", "X-Loza-Env": "default" };
+              const assert = (cond, msg) => { if (!cond) throw new Error(msg); };
+              const health = await fetch(`${base}/health`);
+              assert(health.ok, `GET /health -> ${health.status}`);
+              const eventId = `lozana-smoke-${Date.now()}`;
+              const ingest = await fetch(`${base}/collectors/demo/events`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  schema_version: "v1",
+                  event_version: "v1",
+                  event_id: eventId,
+                  timestamp: new Date().toISOString(),
+                  service: "lozana-live-smoke",
+                  event: "lozana.smoke_check",
+                  kind: "event",
+                  level: "info",
+                  outcome: "success",
+                }),
+              });
+              assert(ingest.ok, `POST /collectors/demo/events -> ${ingest.status}: ${await ingest.text()}`);
+              const qUrl = `${base}/collectors/demo/lql/query`;
+              const okRes = await fetch(qUrl, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  query: "from events | where event_id = $id | take 10",
+                  parameters: { id: { type: "string", value: eventId } },
+                  limit: 10,
+                }),
+              });
+              const okBody = JSON.parse(await okRes.text());
+              assert(okRes.ok && okBody.row_count === 1 && okBody.rows?.[0]?.event_id === eventId, `valid LQL query failed: ${JSON.stringify(okBody)}`);
+              const badRes = await fetch(qUrl, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                  query: "from events | where unknown_field_xyz = $id",
+                  parameters: { id: { type: "string", value: eventId } },
+                  limit: 10,
+                }),
+              });
+              const badBody = JSON.parse(await badRes.text());
+              assert(badRes.status === 400 && Array.isArray(badBody.diagnostics) && badBody.diagnostics.length > 0, `invalid LQL diagnostics failed: ${badRes.status} ${JSON.stringify(badBody)}`);
+              console.log("Fallback live collector API smoke check passed.");
+            '
+          fi
+
+      - name: Install JavaScript SDK dependencies for conformance
+        working-directory: loza/sdks/js
+        run: bun install --frozen-lockfile
+
+      - name: Run grouped SDK and LQL conformance with --fail-on-skip
+        working-directory: loza/spec
+        env:
+          LOZA_TEST_COLLECTOR_URL: http://127.0.0.1:9308
+        run: |
+          python conformance/runner.py --sdk all --group all --fail-on-skip
+
+      - name: Stop live loza-collector and dump logs on failure
+        if: always()
+        run: |
+          if [ -n "${COLLECTOR_PID:-}" ]; then
+            kill "$COLLECTOR_PID" 2>/dev/null || true
+          fi
+          if [ "${{ job.status }}" != "success" ] && [ -f "$RUNNER_TEMP/collector.log" ]; then
+            echo "=== loza-collector logs ==="
+            cat "$RUNNER_TEMP/collector.log"
+          fi

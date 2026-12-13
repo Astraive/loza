@@ -56,6 +56,60 @@ type lqlSchemaInput struct {
 	ColumnTypes map[string]string
 }
 
+var defaultIdentityDuckDBSchema = map[string]string{
+	"collector":   "collector",
+	"duration_ms": "duration_ms",
+	"environment": "environment",
+	"event":       "event",
+	"event_id":    "event_id",
+	"host":        "host",
+	"incident_id": "incident_id",
+	"level":       "level",
+	"method":      "method",
+	"outcome":     "outcome",
+	"path":        "path",
+	"region":      "region",
+	"request_id":  "request_id",
+	"service":     "service",
+	"span_id":     "span_id",
+	"status_code": "status_code",
+	"timestamp":   "timestamp",
+	"trace_id":    "trace_id",
+}
+
+var defaultIdentityDuckDBColumnTypes = map[string]string{
+	"duration_ms": "DOUBLE",
+	"status_code": "INTEGER",
+	"timestamp":   "TIMESTAMP",
+}
+
+// buildCollectorLQLSchema constructs a versioned v1 LQL schema document
+// matching the collector's active DuckDB table layout (withOwnershipProjections
+// and ensureSchemaContext). Raw-backed fields are excluded whenever encryptRaw
+// is true or store_raw is disabled.
+func buildCollectorLQLSchema(cfg collectorConfig, encryptRaw bool) *LQLSchemaDocument {
+	schemaMap := defaultIdentityDuckDBSchema
+	columnTypes := defaultIdentityDuckDBColumnTypes
+	if len(cfg.duckDBSchema) > 0 {
+		projectedCfg := withOwnershipProjections(cfg)
+		schemaMap = projectedCfg.duckDBSchema
+		columnTypes = projectedCfg.duckDBColumnTypes
+	}
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     "duckdb",
+		Table:       cfg.duckDBTable,
+		RawColumn:   cfg.duckDBRawColumn,
+		StoreRaw:    cfg.duckDBStoreRaw,
+		EncryptRaw:  encryptRaw,
+		Schema:      schemaMap,
+		ColumnTypes: columnTypes,
+	})
+	if err != nil {
+		return nil
+	}
+	return doc
+}
+
 type lqlCanonicalField struct {
 	name         string
 	fieldType    string

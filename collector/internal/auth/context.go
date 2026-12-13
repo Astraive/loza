@@ -4,6 +4,28 @@ import "context"
 
 type authContextKey struct{}
 
+type authorizedCollectorContextKey struct{}
+
+// AuthorizedCollector is the server-authorized collector scope for a request.
+type AuthorizedCollector struct {
+	Name        string
+	Environment string
+}
+
+// WithAuthorizedCollector attaches an already-authorized collector scope to ctx.
+func WithAuthorizedCollector(ctx context.Context, collector, environment string) context.Context {
+	return context.WithValue(ctx, authorizedCollectorContextKey{}, AuthorizedCollector{
+		Name:        collector,
+		Environment: environment,
+	})
+}
+
+// AuthorizedCollectorFromContext retrieves the authorized collector scope from ctx.
+func AuthorizedCollectorFromContext(ctx context.Context) (AuthorizedCollector, bool) {
+	scope, ok := ctx.Value(authorizedCollectorContextKey{}).(AuthorizedCollector)
+	return scope, ok
+}
+
 // CollectorGrant binds a principal to one named collector, its permitted
 // environments, and the collector-scoped actions it may perform.
 type CollectorGrant struct {
@@ -111,6 +133,28 @@ func (ac *AuthContext) AuthorizesCollector(collector, environment string, permis
 	}
 	for _, grant := range ac.CollectorGrants {
 		if grant.permits(collector, environment, permission) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasIngestWritePermission reports whether ac holds event or log write
+// permission. Role-bound credentials must satisfy their expanded role
+// permissions; roleless collector-scoped grants may satisfy write access
+// through their explicit collector grant permissions.
+func HasIngestWritePermission(ac *AuthContext) bool {
+	if ac == nil {
+		return false
+	}
+	if ac.HasAnyPermission(PermEventsWrite, PermLogsWrite) {
+		return true
+	}
+	if len(ac.Roles) > 0 {
+		return false
+	}
+	for _, grant := range ac.CollectorGrants {
+		if grant.Permissions[PermEventsWrite] || grant.Permissions[PermLogsWrite] {
 			return true
 		}
 	}
