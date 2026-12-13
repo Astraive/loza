@@ -181,6 +181,7 @@ type Result struct {
 	Invalid     bool
 	Quarantined bool
 	Deduped     bool
+	DLQWritten  bool
 	Outcome     DeliveryOutcome
 	Err         error
 }
@@ -206,7 +207,7 @@ type Processor struct {
 	quarantineFile  appendWriter
 	quarantineMu    sync.Mutex
 	dedupeCacheOnce sync.Once
-	dedupeCache     *DedupeCache
+	dedupeCache     *MemoryDedupeCache
 	redisClient     *redis.Client
 	dedupePrefix    string
 }
@@ -264,7 +265,7 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		secondarySinks: append([]NamedSink(nil), secondary...),
 		fallbackSink:   fallback,
 		rng:            rng,
-		dedupeCache:    NewDedupeCache(maxDedupeEntries),
+		dedupeCache:    NewMemoryDedupeCache(maxDedupeEntries),
 		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
 	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
@@ -386,8 +387,8 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
-		p.writeDLQ(raw, ErrInvalidEvent)
-		return Result{Invalid: true, Err: ErrInvalidEvent}
+		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+		return Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}
 	}
 
 	schemaMode := strings.ToLower(p.cfg.Schema.Mode)
@@ -397,13 +398,14 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 
 	if !schemaActive && !privacyActive && !p.cfg.DedupeEnabled {
 		outcome, err := p.deliverWithRetry(ctx, raw)
+		dlqWritten := false
 		if p.shouldWriteDLQ(outcome) {
-			p.writeDLQ(raw, outcome.FirstError())
+			dlqWritten = p.writeDLQ(raw, outcome.FirstError())
 		}
 		if err != nil {
-			return Result{Outcome: outcome, Err: err}
+			return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 		}
-		return Result{Accepted: true, Outcome: outcome}
+		return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 	}
 
 	ev, parseErr := ParseEventObject(raw)
@@ -432,13 +434,14 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 			return Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", parseErr)}
 		}
 		outcome, err := p.deliverWithRetry(ctx, raw)
+		dlqWritten := false
 		if p.shouldWriteDLQ(outcome) {
-			p.writeDLQ(raw, outcome.FirstError())
+			dlqWritten = p.writeDLQ(raw, outcome.FirstError())
 		}
 		if err != nil {
-			return Result{Outcome: outcome, Err: err}
+			return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 		}
-		return Result{Accepted: true, Outcome: outcome}
+		return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 	}
 
 	return p.ProcessParsed(ctx, ev)
@@ -454,8 +457,8 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 			raw = ev.Raw
 		}
 		if p.cfg.ValidateJSONObjects {
-			p.writeDLQ(raw, ErrInvalidEvent)
-			return Result{Invalid: true, Err: ErrInvalidEvent}
+			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+			return Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}
 		}
 		privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
 		if privacyMode != "" && privacyMode != "off" {
@@ -532,13 +535,14 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 	}
 
 	outcome, err := p.deliverWithRetry(ctx, raw)
+	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
-		p.writeDLQ(raw, outcome.FirstError())
+		dlqWritten = p.writeDLQ(raw, outcome.FirstError())
 	}
 	if err != nil {
-		return Result{Outcome: outcome, Err: err}
+		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 	}
-	return Result{Accepted: true, Outcome: outcome}
+	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 }
 
 func (p *Processor) validateSchema(raw []byte) ([]byte, error) {
@@ -834,13 +838,13 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *Processor) writeDLQ(raw []byte, err error) {
-	p.writeDLQWithWait(raw, err, time.Sleep)
+func (p *Processor) writeDLQ(raw []byte, err error) bool {
+	return p.writeDLQWithWait(raw, err, time.Sleep)
 }
 
-func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) {
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) bool {
 	if !p.cfg.DLQEnabled {
-		return
+		return false
 	}
 	errMsg := "delivery_failed"
 	if err != nil {
@@ -854,7 +858,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	b, mErr := json.Marshal(record)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] DLQ marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
-		return
+		return false
 	}
 	data := make([]byte, len(b)+1)
 	copy(data, b)
@@ -865,7 +869,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	if writeErr == nil {
 		if p.dlqFile == nil {
 			p.dlqMu.Unlock()
-			return
+			return false
 		}
 		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
 	}
@@ -875,25 +879,26 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}
-		return
+		return false
 	}
 	if p.cfg.OnDLQWrite != nil {
 		p.cfg.OnDLQWrite(1)
 	}
+	return true
 }
 
-// maxDedupeEntries caps the in-memory dedupe map to prevent unbounded growth.
-const maxDedupeEntries = 100_000
+// maxDedupeEntries caps the in-memory dedupe cache to prevent unbounded growth.
+const maxDedupeEntries = DefaultMaxDedupeEntries
 
 // redisDedupeTimeout bounds each Redis dedupe operation so a slow or hung
 // Redis cannot block Process indefinitely. It is derived from the caller's
 // context so cancellation and earlier deadlines still take precedence.
 const redisDedupeTimeout = 3 * time.Second
 
-func (p *Processor) memoryDedupeCache() *DedupeCache {
+func (p *Processor) getDedupeCache() *MemoryDedupeCache {
 	p.dedupeCacheOnce.Do(func() {
 		if p.dedupeCache == nil {
-			p.dedupeCache = NewDedupeCache(maxDedupeEntries)
+			p.dedupeCache = NewMemoryDedupeCache(maxDedupeEntries)
 		}
 	})
 	return p.dedupeCache
@@ -916,7 +921,7 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 		}
 		return !ok, nil
 	}
-	return p.memoryDedupeCache().SeenOrAdd(value, p.cfg.DedupeWindow), nil
+	return p.getDedupeCache().SeenBefore(value, p.cfg.DedupeWindow), nil
 }
 
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled.
