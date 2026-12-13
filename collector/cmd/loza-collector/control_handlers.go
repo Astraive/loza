@@ -180,10 +180,11 @@ func sinkStatus(name string, healthy bool, lastErr string) map[string]any {
 }
 
 type queryRequest struct {
-	Engine string `json:"engine"`
-	Query  string `json:"query"`
-	SQL    string `json:"sql"`
-	Limit  int    `json:"limit"`
+	Engine  string `json:"engine"`
+	Query   string `json:"query"`
+	SQL     string `json:"sql"`
+	EventID string `json:"event_id"`
+	Limit   int    `json:"limit"`
 }
 
 func (s *collectorState) handleQuery(w http.ResponseWriter, r *http.Request) {
@@ -260,17 +261,19 @@ func (s *collectorState) handleScopedQuery(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	var (
-		query string
-		args  []any
-	)
+	eventID := strings.TrimSpace(req.EventID)
+	clauses := []string{fmt.Sprintf("%s = ?", collectorOwnershipColumn)}
+	args := []any{scope.Name}
 	if scope.Environment != "" {
-		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
-		args = []any{scope.Name, scope.Environment, req.Limit}
-	} else {
-		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? LIMIT ?", table, collectorOwnershipColumn)
-		args = []any{scope.Name, req.Limit}
+		clauses = append(clauses, fmt.Sprintf("%s = ?", environmentOwnershipColumn))
+		args = append(args, scope.Environment)
 	}
+	if eventID != "" {
+		clauses = append(clauses, "event_id = ?")
+		args = append(args, eventID)
+	}
+	args = append(args, req.Limit)
+	query := fmt.Sprintf("SELECT * FROM %s WHERE %s LIMIT ?", table, strings.Join(clauses, " AND "))
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Error().Err(err).Msg("scoped query failed")

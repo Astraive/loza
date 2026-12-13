@@ -79,6 +79,12 @@ func (h *routeTestHandlers) HandleDatabaseQuery(w http.ResponseWriter, r *http.R
 	h.handle(w, r)
 }
 func (h *routeTestHandlers) HandleReplay(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
+func (h *routeTestHandlers) HandleErrorGroupsTriageList(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r)
+}
+func (h *routeTestHandlers) HandleErrorGroupTriageUpsert(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r)
+}
 
 func TestBuildMuxCollectorScopedAuthorization(t *testing.T) {
 	handlers := &routeTestHandlers{}
