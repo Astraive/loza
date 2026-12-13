@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
+	"github.com/astraive/loza/collector/internal/ingest"
 	lozav1 "github.com/astraive/loza/gen/go/loza/core"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -27,10 +28,15 @@ type panickingState struct {
 }
 
 func (s *panickingState) Ingest(ctx context.Context, events [][]byte) (int, error) {
+	res, err := s.IngestBatch(ctx, events)
+	return res.Accepted, err
+}
+
+func (s *panickingState) IngestBatch(ctx context.Context, events [][]byte) (ingest.Response, error) {
 	if s.panicIngest.Load() {
 		panic("unexpected ingest panic")
 	}
-	return len(events), nil
+	return ingest.Response{Accepted: len(events)}, nil
 }
 
 type syncBuffer struct {
