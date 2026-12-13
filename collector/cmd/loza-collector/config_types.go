@@ -106,6 +106,7 @@ type databaseConnectionConfig struct {
 type collectorConfig struct {
 	configFile              string
 	configArgs              []string
+	devMode                 bool
 	readHeaderTimeout       time.Duration
 	addr                    string
 	shutdownTimeout         time.Duration
@@ -128,6 +129,7 @@ type collectorConfig struct {
 	duckDBDriver            string
 	duckDBTable             string
 	lqlEnabled              bool
+	lqlOptional             bool
 	lqlBinary               string
 	lqlExpectedProtocol     int
 	lqlExpectedCompiler     string
@@ -376,6 +378,7 @@ type collectorState struct {
 	keyStore            adminKeyStore
 	keyCache            *auth.MemoryKeyCache
 	keyRateLimiter      *auth.KeyRateLimiter
+	wsTickets           *auth.WebSocketTicketStore
 	serverSecret        []byte
 	trustedCIDRs        []*net.IPNet
 }

@@ -5,14 +5,14 @@ on:
     branches: [main]
     paths:
       - "spec/**"
-      - "sdks/js/**"
+      - "sdks/**"
       - ".github/workflows/spec-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "spec/**"
+      - "sdks/**"
       - ".github/workflows/spec-ci.yml"
-      - "sdks/js/**"
 
 permissions:
   contents: read
@@ -148,6 +148,9 @@ jobs:
       - name: Check fixture conformance
         working-directory: spec
         run: python scripts/check_conformance.py
+      - name: Check cross-SDK fixture parity matrix
+        working-directory: spec
+        run: python conformance/runner.py --matrix
       - name: Run grouped SDK conformance
         working-directory: spec
         run: python conformance/runner.py --sdk all --group all
