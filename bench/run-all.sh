@@ -49,45 +49,39 @@ json.dump({
 }
 
 # ============================================================
-# 1. Collector Ingest + Auth Benchmarks
+# 1. Collector Benchmarks (bench, ingest, processing, eventbus, duckdb, projection, load)
 # ============================================================
 if command -v go &>/dev/null; then
-    echo "--- Collector Benchmarks (ingest + auth) ---"
-    cd "$REPO_ROOT/collector"
-    COLL_OUT="$RESULTS_DIR/collector-${TIMESTAMP}.json"
-    go test ./bench/ -run='^$' -bench=. -benchmem -count=1 2>/dev/null | \
-        parse_go_text "collector" "collector/bench" > "$COLL_OUT" \
-        && echo "  PASS: collector" && PASSED=$((PASSED+1)) || { echo "  FAIL: collector"; FAILED=$((FAILED+1)); }
-    cd "$REPO_ROOT"
+    BUDGET_FILE="$SCRIPT_DIR/budgets.json"
+    run_collector_suite() {
+        local suite="$1"
+        local pkg="$2"
+        shift 2
+        local out="$RESULTS_DIR/${suite}-${TIMESTAMP}.json"
+        echo "--- ${suite} ---"
+        cd "$REPO_ROOT/collector"
+        if go test "$pkg" -run='^$' "$@" -benchmem -count=1 -json 2>/dev/null | \
+            python3 "$SCRIPT_DIR/lib/parse-go-json.py" "$suite" "collector" "$TIMESTAMP" --budget "$BUDGET_FILE" \
+            > "$out"; then
+            echo "  PASS: ${suite}"
+            PASSED=$((PASSED+1))
+        else
+            echo "  FAIL: ${suite}"
+            FAILED=$((FAILED+1))
+        fi
+        cd "$REPO_ROOT"
+    }
+
+    run_collector_suite "collector-bench"      "./bench/"                             -bench=. -benchtime=100ms
+    run_collector_suite "collector-ingest"     "./internal/ingest"                    -bench=. -benchtime=100ms
+    run_collector_suite "collector-processing" "./internal/processing"                -bench=. -benchtime=100ms
+    run_collector_suite "collector-eventbus"   "./internal/eventbus"                  -bench=. -benchtime=100ms
+    run_collector_suite "collector-duckdb"     "./internal/sinks/duckdb"              -bench=. -benchtime=50ms
+    run_collector_suite "collector-projection" "./internal/sinks/internal/projection" -bench=. -benchtime=100ms
+    run_collector_suite "collector-load"       "./cmd/loza-collector"                 -bench='^BenchmarkLoad$' -benchtime=5s
 else
     echo "  SKIP: collector (go not found)"
     SKIPPED=$((SKIPPED+1))
-fi
-
-# ============================================================
-# 2. Collector DuckDB Benchmarks
-# ============================================================
-if command -v go &>/dev/null; then
-    echo "--- Collector DuckDB Benchmarks ---"
-    cd "$REPO_ROOT/collector"
-    DUCK_OUT="$RESULTS_DIR/collector-duckdb-${TIMESTAMP}.json"
-    go test ./internal/sinks/duckdb -run='^$' -bench=. -benchmem -count=1 2>/dev/null | \
-        parse_go_text "collector-duckdb" "collector/duckdb" > "$DUCK_OUT" \
-        && echo "  PASS: collector-duckdb" && PASSED=$((PASSED+1)) || { echo "  FAIL: collector-duckdb"; FAILED=$((FAILED+1)); }
-    cd "$REPO_ROOT"
-fi
-
-# ============================================================
-# 3. Collector Projection Benchmarks
-# ============================================================
-if command -v go &>/dev/null; then
-    echo "--- Collector Projection Benchmarks ---"
-    cd "$REPO_ROOT/collector"
-    PROJ_OUT="$RESULTS_DIR/collector-projection-${TIMESTAMP}.json"
-    go test ./internal/sinks/internal/projection -run='^$' -bench=. -benchmem -count=1 2>/dev/null | \
-        parse_go_text "collector-projection" "collector/projection" > "$PROJ_OUT" \
-        && echo "  PASS: collector-projection" && PASSED=$((PASSED+1)) || { echo "  FAIL: collector-projection"; FAILED=$((FAILED+1)); }
-    cd "$REPO_ROOT"
 fi
 
 # ============================================================

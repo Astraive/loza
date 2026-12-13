@@ -1,16 +1,7 @@
-from queue import Empty, SimpleQueue
+"""Compatibility shim re-exporting object pool symbols from ``loza.pool.pool``."""
 
+from __future__ import annotations
 
-class ObjectPool:
-    def __init__(self, factory):
-        self.factory = factory
-        self.items = SimpleQueue()
+from loza.pool.pool import ObjectPool
 
-    def get(self):
-        try:
-            return self.items.get_nowait()
-        except Empty:
-            return self.factory()
-
-    def put(self, item):
-        self.items.put(item)
+__all__ = ["ObjectPool"]
