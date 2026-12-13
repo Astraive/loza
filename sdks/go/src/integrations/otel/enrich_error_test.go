@@ -87,13 +87,14 @@ func TestEnrichTraceReturnsEnrichError(t *testing.T) {
 
 // TestEnrichHelpersReturnNilForNoAttrs documents that no-op paths return nil.
 func TestEnrichHelpersReturnNilForNoAttrs(t *testing.T) {
-	if err := EnrichBaggage(nil, "tenant"); err != nil {
+	var nilCtx context.Context
+	if err := EnrichBaggage(nilCtx, "tenant"); err != nil {
 		t.Fatalf("EnrichBaggage(nil): %v", err)
 	}
 	if err := EnrichBaggage(context.Background(), " "); err != nil {
 		t.Fatalf("EnrichBaggage(empty allowlist): %v", err)
 	}
-	if err := EnrichTrace(nil); err != nil {
+	if err := EnrichTrace(nilCtx); err != nil {
 		t.Fatalf("EnrichTrace(nil): %v", err)
 	}
 }

@@ -743,6 +743,7 @@ func gzipBody(body []byte) ([]byte, error) {
 // HTTPBatchSinkConfig configures the HTTP batch sink.
 type HTTPBatchSinkConfig struct {
 	Endpoint      string
+	Method        string
 	Headers       map[string]string
 	BasicUsername string
 	BasicPassword string
@@ -797,6 +798,9 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		return nil, err
 	}
 	cfg.Endpoint = safeCollectorEndpoint(cfg.Endpoint)
+	if strings.TrimSpace(cfg.Method) == "" {
+		cfg.Method = http.MethodPost
+	}
 	if cfg.BasicUsername != "" {
 		if cfg.Headers == nil {
 			cfg.Headers = make(map[string]string)
@@ -830,7 +834,7 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		cfg.Gzip = speccontract.DefaultCompression
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: 5 * time.Second}
+		cfg.Client = &http.Client{Timeout: time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond}
 	}
 	s := &httpBatchSink{
 		cfg:   cfg,
@@ -843,6 +847,20 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 }
 
 func (s *httpBatchSink) Name() string { return "httpbatch" }
+
+// BatchSize returns the resolved batch size for the sink.
+func (s *httpBatchSink) BatchSize() int { return s.cfg.BatchSize }
+
+// FlushInterval returns the resolved flush interval for the sink.
+func (s *httpBatchSink) FlushInterval() time.Duration { return s.cfg.FlushInterval }
+
+// Timeout returns the resolved HTTP client timeout for the sink.
+func (s *httpBatchSink) Timeout() time.Duration {
+	if s.cfg.Client != nil {
+		return s.cfg.Client.Timeout
+	}
+	return time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond
+}
 
 // enforceBufferLimitLocked drops the oldest buffered events until the buffer
 // fits MaxBufferSize. The caller must hold s.mu. It returns the number dropped.
@@ -865,6 +883,12 @@ func (s *httpBatchSink) notifyDrops(reason string, count int) {
 	}
 	for range count {
 		s.cfg.OnDrop(reason)
+	}
+}
+
+func (s *httpBatchSink) notifyDropped(dropped int) {
+	if dropped > 0 && s.cfg.OnError != nil {
+		s.cfg.OnError(fmt.Errorf("httpbatch: buffer full, dropped %d events", dropped))
 	}
 }
 
@@ -962,6 +986,7 @@ func (s *httpBatchSink) Flush(ctx context.Context) error {
 		flushLocked = false
 		s.flushMu.Unlock()
 		s.notifyDrops("buffer_overflow_drop_oldest", dropped)
+		s.notifyDropped(dropped)
 		return err
 	}
 	return nil
@@ -1023,7 +1048,7 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte, contentType st
 		}
 		body = b.Bytes()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, s.cfg.Method, s.cfg.Endpoint, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

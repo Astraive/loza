@@ -393,7 +393,7 @@ func TestHandleIngestSingleJSONObject(t *testing.T) {
 func TestPrepareEventNormalizesEventTypeAlias(t *testing.T) {
 	state := &collectorState{cfg: testCollectorConfig()}
 	raw := []byte(`{"schema_version":"v1","event_version":"v1","event_id":"evt-alias","service":"checkout","event_type":"checkout.request"}`)
-	next, govErr := state.prepareEvent(raw)
+	next, govErr := state.prepareEvent(context.Background(), raw)
 	if govErr != nil {
 		t.Fatalf("prepare event: %v", govErr)
 	}
@@ -419,7 +419,7 @@ func TestPrepareEventNullPayloadWithIdentityEnforcement(t *testing.T) {
 
 	// json.Unmarshal("null", &payload) succeeds and leaves payload nil. Before
 	// the fix, applyIdentity wrote into that nil map and panicked.
-	next, govErr := state.prepareEvent([]byte("null"))
+	next, govErr := state.prepareEvent(context.Background(), []byte("null"))
 	if govErr != nil {
 		t.Fatalf("prepare event: %v", govErr)
 	}
@@ -447,7 +447,7 @@ func TestPrepareEventNullPayloadPassesThroughWithoutGovernance(t *testing.T) {
 	cfg.processorRegistry = nil
 	state := &collectorState{cfg: cfg}
 
-	next, govErr := state.prepareEvent([]byte("null"))
+	next, govErr := state.prepareEvent(context.Background(), []byte("null"))
 	if govErr != nil {
 		t.Fatalf("prepare event: %v", govErr)
 	}
@@ -1414,9 +1414,10 @@ func TestTailStreamsAcceptedEvents(t *testing.T) {
 		t.Fatalf("expected acknowledgement for tail-event, got %+v", ingestResp.Acks)
 	}
 
+	wantEvent := `{"event_id":"tail-event","schema_version":"v1","event_version":"v1","timestamp":"2026-12-05T00:00:00Z","service":"test","event":"tail.event","kind":"event","collector":"default","environment":""}`
 	select {
 	case line := <-done:
-		if line != event {
+		if !equivalentJSON(line, wantEvent) {
 			t.Fatalf("unexpected tail line: %q", line)
 		}
 	case <-time.After(2 * time.Second):

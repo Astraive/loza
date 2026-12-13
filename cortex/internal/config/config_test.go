@@ -97,7 +97,7 @@ storage:
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("chdir: %v", err)
 	}
-	defer os.Chdir(origDir)
+	defer func() { _ = os.Chdir(origDir) }()
 
 	cfg, err := Default()
 	if err != nil {
@@ -133,7 +133,7 @@ func TestDefaultEnvOverridesUserFile(t *testing.T) {
 	if err := os.Chdir(dir); err != nil {
 		t.Fatalf("chdir: %v", err)
 	}
-	defer os.Chdir(origDir)
+	defer func() { _ = os.Chdir(origDir) }()
 
 	// Env should win over user file
 	t.Setenv("CORTEX_SERVER_PORT", "5555")
@@ -432,11 +432,12 @@ func TestApplyEnvOverridesBooleanToggles(t *testing.T) {
 	// Values the old `== "true"` / `EqualFold(v, "true")` comparisons rejected
 	// even though strconv.ParseBool considers them valid.
 	values := map[string]string{
-		"CORTEX_AUTH_ENABLED":           " true ",
-		"CORTEX_RATELIMIT_ENABLED":      "1",
-		"CORTEX_TLS_ENABLED":            "TRUE",
-		"CORTEX_PII_REDACTION_ENABLED":  "t",
-		"CORTEX_COLLECTOR_TAIL_ENABLED": "True",
+		"CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS": "true",
+		"CORTEX_AUTH_ENABLED":                " true ",
+		"CORTEX_RATELIMIT_ENABLED":           "1",
+		"CORTEX_TLS_ENABLED":                 "TRUE",
+		"CORTEX_PII_REDACTION_ENABLED":       "t",
+		"CORTEX_COLLECTOR_TAIL_ENABLED":      "True",
 	}
 	for name, value := range values {
 		t.Setenv(name, value)
@@ -447,6 +448,9 @@ func TestApplyEnvOverridesBooleanToggles(t *testing.T) {
 		t.Fatalf("applyEnvOverrides: %v", err)
 	}
 
+	if !cfg.Server.DevAllowLocalhostOrigins {
+		t.Error("CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS=true should enable dev_allow_localhost_origins")
+	}
 	if !cfg.Authentication.Enabled {
 		t.Error("CORTEX_AUTH_ENABLED=\" true \" should enable authentication")
 	}
@@ -466,6 +470,7 @@ func TestApplyEnvOverridesBooleanToggles(t *testing.T) {
 
 func TestApplyEnvOverridesRejectsInvalidBooleanToggle(t *testing.T) {
 	toggles := []string{
+		"CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS",
 		"CORTEX_AUTH_ENABLED",
 		"CORTEX_RATELIMIT_ENABLED",
 		"CORTEX_TLS_ENABLED",
@@ -989,13 +994,172 @@ func TestValidateProductionWithoutAuthentication(t *testing.T) {
 	}
 }
 
+func TestValidateProductionRejectsDevAllowLocalhostOrigins(t *testing.T) {
+	base := func() Config {
+		return Config{
+			Server:  ServerConfig{Port: 9312},
+			Storage: StorageConfig{Backend: "duckdb", DuckDB: DuckDBConfig{Path: "./cortex.db"}},
+			Matcher: MatcherConfig{Mode: "go"},
+			Logging: LoggingConfig{Level: "info", Format: "json"},
+		}
+	}
+
+	if defaultConfig().Server.DevAllowLocalhostOrigins {
+		t.Fatal("defaultConfig().Server.DevAllowLocalhostOrigins = true, want false")
+	}
+
+	tests := []struct {
+		name           string
+		environment    string
+		allowLocalhost bool
+		wantErr        bool
+	}{
+		{name: "production with dev_allow_localhost_origins true", environment: "production", allowLocalhost: true, wantErr: true},
+		{name: "prod with dev_allow_localhost_origins true", environment: "prod", allowLocalhost: true, wantErr: true},
+		{name: "production with dev_allow_localhost_origins false", environment: "production", allowLocalhost: false},
+		{name: "development with dev_allow_localhost_origins true", environment: "development", allowLocalhost: true},
+		{name: "environment unset with dev_allow_localhost_origins true", allowLocalhost: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			cfg.Environment = tc.environment
+			cfg.Server.DevAllowLocalhostOrigins = tc.allowLocalhost
+			err := cfg.Validate()
+			if tc.wantErr && err == nil {
+				t.Fatal("expected validation error when dev_allow_localhost_origins is enabled in production")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+		})
+	}
+}
+
 func TestCORTEXEnvOverride(t *testing.T) {
 	t.Setenv("CORTEX_ENV", " Production ")
 	cfg := &Config{}
-	applyEnvOverrides(cfg)
+	if err := applyEnvOverrides(cfg); err != nil {
+		t.Fatalf("applyEnvOverrides: %v", err)
+	}
 	if cfg.Environment != "production" {
 		t.Fatalf("Environment = %q, want production", cfg.Environment)
 	}
+}
+
+func TestLoadLocalConfigSucceedsWithStrictYAML(t *testing.T) {
+	localConfig := filepath.Join("..", "..", "configs", "local", "config.yaml")
+	cfg, err := Load(localConfig)
+	if err != nil {
+		t.Fatalf("Load(%s): %v", localConfig, err)
+	}
+	if cfg.Server.Host != "127.0.0.1" {
+		t.Fatalf("Server.Host = %q, want 127.0.0.1", cfg.Server.Host)
+	}
+	if cfg.Server.Port != 9312 {
+		t.Fatalf("Server.Port = %d, want 9312", cfg.Server.Port)
+	}
+	if cfg.Storage.Backend != "duckdb" {
+		t.Fatalf("Storage.Backend = %q, want duckdb", cfg.Storage.Backend)
+	}
+	if cfg.Storage.DuckDB.Path != "./cortex.local.db" {
+		t.Fatalf("Storage.DuckDB.Path = %q, want ./cortex.local.db", cfg.Storage.DuckDB.Path)
+	}
+	if cfg.Authentication.Enabled {
+		t.Fatal("Authentication.Enabled = true, want false for local dev config")
+	}
+}
+
+func TestLoadDevReturnsSelfContainedLocalConfig(t *testing.T) {
+	t.Setenv("CORTEX_ENV", "")
+	t.Setenv("CORTEX_API_KEYS", "")
+
+	cfg, err := LoadDev()
+	if err != nil {
+		t.Fatalf("LoadDev: %v", err)
+	}
+	if cfg.Server.Host != "127.0.0.1" {
+		t.Fatalf("Server.Host = %q, want 127.0.0.1", cfg.Server.Host)
+	}
+	if cfg.Server.Port != 9312 {
+		t.Fatalf("Server.Port = %d, want 9312", cfg.Server.Port)
+	}
+	if cfg.Storage.Backend != "duckdb" {
+		t.Fatalf("Storage.Backend = %q, want duckdb", cfg.Storage.Backend)
+	}
+	if cfg.Storage.DuckDB.Path != "./cortex.local.db" {
+		t.Fatalf("Storage.DuckDB.Path = %q, want ./cortex.local.db", cfg.Storage.DuckDB.Path)
+	}
+	if cfg.Authentication.Enabled {
+		t.Fatal("Authentication.Enabled = true, want false in dev mode")
+	}
+}
+
+func TestLoadDevAppliesEnvOverrides(t *testing.T) {
+	t.Setenv("CORTEX_ENV", "development")
+	t.Setenv("CORTEX_SERVER_PORT", "9412")
+	t.Setenv("CORTEX_DUCKDB_PATH", "/tmp/custom-dev.db")
+
+	cfg, err := LoadDev()
+	if err != nil {
+		t.Fatalf("LoadDev: %v", err)
+	}
+	if cfg.Server.Port != 9412 {
+		t.Fatalf("Server.Port = %d, want 9412", cfg.Server.Port)
+	}
+	if cfg.Storage.DuckDB.Path != "/tmp/custom-dev.db" {
+		t.Fatalf("Storage.DuckDB.Path = %q, want /tmp/custom-dev.db", cfg.Storage.DuckDB.Path)
+	}
+}
+
+func TestLoadDevRejectsProductionEnvironment(t *testing.T) {
+	for _, env := range []string{"production", "prod", " Production ", "PROD"} {
+		t.Run(strings.TrimSpace(env), func(t *testing.T) {
+			t.Setenv("CORTEX_ENV", env)
+			_, err := LoadDev()
+			if err == nil {
+				t.Fatalf("LoadDev() succeeded for CORTEX_ENV=%q, want error", env)
+			}
+			if !strings.Contains(err.Error(), "not allowed") {
+				t.Fatalf("LoadDev() error = %v, want production rejection message", err)
+			}
+		})
+	}
+}
+
+func TestBundledDefaultsKeepProductionSecurityAndActionableError(t *testing.T) {
+	defaultsPath := filepath.Join("..", "..", "configs", "loza-cortex.defaults.yaml")
+
+	t.Run("missing API keys fails with actionable guidance", func(t *testing.T) {
+		t.Setenv("CORTEX_API_KEYS", "")
+		_, err := Load(defaultsPath)
+		if err == nil {
+			t.Fatal("Load(defaults) succeeded without CORTEX_API_KEYS, want validation error")
+		}
+		for _, want := range []string{"at least one api key is required", "CORTEX_API_KEYS", "--dev", "configs/local/config.yaml"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected guidance %q", err.Error(), want)
+			}
+		}
+	})
+
+	t.Run("production defaults retain postgres TLS and auth", func(t *testing.T) {
+		t.Setenv("CORTEX_API_KEYS", "ops:test-key:admin")
+		cfg, err := Load(defaultsPath)
+		if err != nil {
+			t.Fatalf("Load(defaults) with CORTEX_API_KEYS: %v", err)
+		}
+		if cfg.Storage.Backend != "postgres" {
+			t.Fatalf("Storage.Backend = %q, want postgres", cfg.Storage.Backend)
+		}
+		if cfg.Storage.PostgreSQL.SSLMode != "require" {
+			t.Fatalf("Storage.PostgreSQL.SSLMode = %q, want require", cfg.Storage.PostgreSQL.SSLMode)
+		}
+		if !cfg.Authentication.Enabled {
+			t.Fatal("Authentication.Enabled = false, want true")
+		}
+	})
 }
 
 func writeBundledDefaults(t *testing.T) string {
