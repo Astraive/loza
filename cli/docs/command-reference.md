@@ -388,7 +388,7 @@ loza tail --service payment-service --kind http_request --level error
 
 ### loza watch
 
-Watch matching events in real time.
+Deprecated alias for `loza tail`. Emits a deprecation warning to stderr and forwards all flags to `loza tail`.
 
 **Flags**
 
@@ -449,7 +449,7 @@ loza sinks test duckdb
 
 ### loza doctor
 
-Run health checks against the collector, local repos, DuckDB, and Cortex (when configured).
+Run read-only health checks against the collector (and Cortex when configured or `--cortex` is passed).
 
 ```bash
 loza doctor
@@ -460,12 +460,15 @@ loza doctor
 | Flag | Description |
 |---|---|
 | `--metrics` | Check metrics endpoints (default: `true`) |
+| `--cortex` | Run Cortex checks even if Cortex is not configured (default: `false`) |
+| `--probe-ingest` | Send a synthetic probe event to `POST /events` (default: `false`) |
 
 **Example**
 
 ```bash
 loza doctor --verbose
 loza doctor --metrics=false
+loza doctor --cortex --probe-ingest
 ```
 
 ---
@@ -492,26 +495,6 @@ loza dlq show dlq-001
 loza dlq replay dlq-001
 loza dlq replay-all
 loza dlq delete dlq-001
-```
-
----
-
-### loza quarantine
-
-Manage quarantined events on the collector.
-
-```bash
-loza quarantine list
-loza quarantine replay <id>
-loza quarantine delete <id>
-```
-
-**Examples**
-
-```bash
-loza quarantine list --output json
-loza quarantine replay q-001
-loza quarantine delete q-001
 ```
 
 ---
