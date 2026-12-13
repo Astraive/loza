@@ -117,6 +117,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "error_conformance",
+            ("bun", "test", "tests/error-conformance.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "error recording, delivery failure propagation, and panic safety",
+        ),
+        Check(
+            "javascript",
             "config_precedence",
             ("bun", "test", "tests/facade.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
@@ -183,6 +190,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT,
             "shared mock-collector HTTP transport conformance",
         ),
+        Check(
+            "javascript",
+            "wire_parity",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "wire_parity.py"),
+                "--sdk",
+                "javascript",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK wire shape, security limits, and codegen freshness",
+        ),
     ],
     "go": [
         Check(
@@ -245,6 +264,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("go", "test", "./src/core"),
             WORKSPACE_ROOT / "sdks" / "go",
             "panic-safe error paths",
+        ),
+        Check(
+            "go",
+            "error_conformance",
+            ("go", "test", "./src/core", "-run", "TestErrorConformance"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "error recording, delivery failure propagation, and panic safety",
         ),
         Check(
             "go",
@@ -327,6 +353,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT,
             "shared mock-collector HTTP transport conformance",
         ),
+        Check(
+            "go",
+            "wire_parity",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "wire_parity.py"),
+                "--sdk",
+                "go",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK wire shape, security limits, and codegen freshness",
+        ),
     ],
     "python": [
         Check(
@@ -393,6 +431,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             (sys.executable, "-m", "pytest", "-q", "tests/test_panic_safety.py"),
             WORKSPACE_ROOT / "sdks" / "py",
             "panic-safe error behavior",
+        ),
+        Check(
+            "python",
+            "error_conformance",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_error_conformance.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "error recording, delivery failure propagation, and panic safety",
         ),
         Check(
             "python",
@@ -482,6 +527,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             WORKSPACE_ROOT,
             "shared mock-collector HTTP transport conformance",
         ),
+        Check(
+            "python",
+            "wire_parity",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "wire_parity.py"),
+                "--sdk",
+                "python",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK wire shape, security limits, and codegen freshness",
+        ),
     ],
     "rust": [
         Check(
@@ -542,6 +599,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--test", "smoke"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "panic-safe error behavior",
+        ),
+        Check(
+            "rust",
+            "error_conformance",
+            ("cargo", "test", "-q", "--test", "error_conformance"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "error recording, delivery failure propagation, and panic safety",
         ),
         Check(
             "rust",
@@ -626,6 +690,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ),
             WORKSPACE_ROOT,
             "shared mock-collector HTTP transport conformance",
+        ),
+        Check(
+            "rust",
+            "wire_parity",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "wire_parity.py"),
+                "--sdk",
+                "rust",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK wire shape, security limits, and codegen freshness",
         ),
     ],
     "lql": [

@@ -849,17 +849,30 @@ func TestGraphServiceHitsCortexAPI(t *testing.T) {
 }
 
 func TestDebugEventQueriesCollector(t *testing.T) {
+	var gotBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
-		_, _ = w.Write([]byte(`{"columns":["event_id","event"],"rows":[["evt_1","test.event"]]}`))
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode request body: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"columns":["event_id","event"],"rows":[{"event_id":"evt_1","event":"test.event"}],"row_count":1}`))
 	}))
 	defer srv.Close()
 
 	cfg := config.Config{CollectorURL: srv.URL}
 	if err := DebugCommand(context.Background(), cfg, []string{"event", "evt_1"}); err != nil {
 		t.Fatalf("debug event: %v", err)
+	}
+	if _, hasQuery := gotBody["query"]; hasQuery {
+		t.Fatalf("debug event must not send raw query field: %#v", gotBody)
+	}
+	if _, hasSQL := gotBody["sql"]; hasSQL {
+		t.Fatalf("debug event must not send raw sql field: %#v", gotBody)
+	}
+	if gotBody["event_id"] != "evt_1" || gotBody["limit"] != float64(1) {
+		t.Fatalf("unexpected debug event request body: %#v", gotBody)
 	}
 }
 
@@ -884,28 +897,34 @@ func TestDebugPipelineShowsStatus(t *testing.T) {
 
 func TestExportAcceptsOutputFlag(t *testing.T) {
 	var gotQuery string
+	var gotLimit int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/lql/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		var req struct {
 			Query string `json:"query"`
+			Limit int    `json:"limit"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
 		gotQuery = req.Query
+		gotLimit = req.Limit
 		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"}],"row_count":1,"truncated":false,"has_more":false}`))
 	}))
 	defer srv.Close()
 
 	path := filepath.Join(t.TempDir(), "events.ndjson")
 	cfg := config.Config{CollectorURL: srv.URL}
-	if err := ExportCommand(cfg, []string{"--output", path}); err != nil {
+	if err := ExportCommand(cfg, []string{"--output", path, "--limit", "50"}); err != nil {
 		t.Fatalf("export: %v", err)
 	}
 	if gotQuery != "from events" {
 		t.Fatalf("query = %q, want %q", gotQuery, "from events")
+	}
+	if gotLimit != 50 {
+		t.Fatalf("limit = %d, want 50", gotLimit)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -1130,8 +1149,7 @@ func TestOutputIncidentContextPrintsValidSuccessRate(t *testing.T) {
 		},
 	}
 	out, err := captureStdout(t, func() error {
-		outputIncidentContext(ctx)
-		return nil
+		return outputIncidentContext(ctx)
 	})
 	if err != nil {
 		t.Fatalf("outputIncidentContext: %v", err)
@@ -1333,8 +1351,7 @@ func TestStreamLinesMissingFieldsDoNotRenderNil(t *testing.T) {
 	}, "\n")
 
 	out, err := captureStdout(t, func() error {
-		streamLines(context.Background(), strings.NewReader(input))
-		return nil
+		return streamLines(context.Background(), strings.NewReader(input))
 	})
 	if err != nil {
 		t.Fatalf("streamLines: %v", err)

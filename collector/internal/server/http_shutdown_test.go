@@ -52,7 +52,8 @@ func TestHTTPServerStopWithConcurrentStart(t *testing.T) {
 	cancel() // guarantee shutdown even if Stop ran before Start installed the server
 
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		_ = err
 	case <-time.After(3 * time.Second):
 		t.Fatal("Start did not return after shutdown")
 	}

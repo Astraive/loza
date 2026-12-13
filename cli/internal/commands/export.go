@@ -51,7 +51,6 @@ func ExportCommand(cfg config.Config, args []string) error {
 	if *maxRows < 0 {
 		return fmt.Errorf("--max-rows must be non-negative")
 	}
-
 	query := strings.TrimSpace(*lqlQuery)
 	if query == "" {
 		safeTable := strings.TrimSpace(*table)

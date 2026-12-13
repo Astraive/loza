@@ -165,9 +165,14 @@ fn try_new_rejects_invalid_config() {
 
 #[test]
 fn oversized_events_return_validation_error() {
-    let logger = TryNew(Config::test("checkout")).expect("valid config");
+    let mut cfg = Config::test("checkout");
+    cfg.security.drop_oversized_events = false;
+    let logger = TryNew(cfg).expect("valid config");
     let mut ctx = logger.start_event(Params::new("oversized"));
-    logger.set(&mut ctx, "payload", "x".repeat(300_000));
+    let chunk = "x".repeat(4_000);
+    for i in 0..25 {
+        logger.set(&mut ctx, format!("payload_{i}"), chunk.clone());
+    }
     logger
         .finish(&mut ctx, "success")
         .expect("finish should work");

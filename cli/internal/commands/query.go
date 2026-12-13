@@ -72,7 +72,7 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 		return err
 	}
 	if *rawSQL {
-		return fmt.Errorf("--raw-sql is deprecated and no longer supported by scoped collectors; rewrite your query in LQL (for example: loza query -q \"from events | where level = 'error'\")")
+		return fmt.Errorf("--raw-sql is deprecated and no longer supported by scoped collectors; rewrite your query in LQL (for example: loza query -q \"FROM events | where level = 'error'\")")
 	}
 	if strings.TrimSpace(*lqlQuery) == "" {
 		return fmt.Errorf("-q flag is required")

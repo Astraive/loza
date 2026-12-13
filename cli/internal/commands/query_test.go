@@ -171,36 +171,59 @@ func TestQueryCommandSendsExactLargeInteger(t *testing.T) {
 
 func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 	const response = `{"columns":["service"],"rows":[["payment-service"]]}`
-	t.Run("LQL", func(t *testing.T) {
-		var gotBody string
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/lql/query" {
-				t.Errorf("request path = %q, want /lql/query", r.URL.Path)
-			}
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Errorf("read query request: %v", err)
-			}
-			gotBody = string(body)
-			_, _ = w.Write([]byte(response))
-		}))
-		defer srv.Close()
+	tests := []struct {
+		name  string
+		args  []string
+		path  string
+		query string
+	}{
+		{
+			name:  "LQL basic",
+			args:  []string{"-q", "FROM events", "--limit", "10", "--format", "json"},
+			path:  "/lql/query",
+			query: "FROM events",
+		},
+		{
+			name: "LQL summarize",
+			args: []string{
+				"-q",
+				"FROM events | summarize count() by service | sort count desc",
+				"--limit", "10", "--format", "json",
+			},
+			path:  "/lql/query",
+			query: "FROM events | summarize count() by service | sort count desc",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotBody string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tt.path {
+					t.Errorf("request path = %q, want %q", r.URL.Path, tt.path)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read query request: %v", err)
+				}
+				gotBody = string(body)
+				_, _ = w.Write([]byte(response))
+			}))
+			defer srv.Close()
 
-		out, err := captureStdout(t, func() error {
-			return QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
-				"-q", "FROM events", "--limit", "10", "--format", "json",
+			out, err := captureStdout(t, func() error {
+				return QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, tt.args)
 			})
+			if err != nil {
+				t.Fatalf("query: %v", err)
+			}
+			if out != response+"\n" {
+				t.Fatalf("query output = %q, want %q", out, response+"\n")
+			}
+			if !strings.Contains(gotBody, tt.query) {
+				t.Fatalf("request body %q does not contain query %q", gotBody, tt.query)
+			}
 		})
-		if err != nil {
-			t.Fatalf("query: %v", err)
-		}
-		if out != response+"\n" {
-			t.Fatalf("query output = %q, want %q", out, response+"\n")
-		}
-		if !strings.Contains(gotBody, "FROM events") {
-			t.Fatalf("request body %q does not contain query", gotBody)
-		}
-	})
+	}
 
 	t.Run("raw SQL fails fast with LQL migration error", func(t *testing.T) {
 		called := false
@@ -323,5 +346,27 @@ func TestQueryCommandPaginationAllTimeWindowAndOutputFile(t *testing.T) {
 	want := "{\"event_id\":\"evt_1\"}\n{\"event_id\":\"evt_2\"}\n"
 	if string(raw) != want {
 		t.Fatalf("output file = %q, want %q", string(raw), want)
+	}
+}
+
+func TestQueryCommandRejectsRawSQLWithActionableMessage(t *testing.T) {
+	requested := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = true
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	err := QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
+		"-q", "SELECT * FROM events", "--raw-sql",
+	})
+	if err == nil {
+		t.Fatal("expected --raw-sql to return an error")
+	}
+	if requested {
+		t.Fatal("--raw-sql must fail locally without sending a doomed request to the collector")
+	}
+	if !strings.Contains(err.Error(), "LQL") || !strings.Contains(err.Error(), "FROM events") {
+		t.Fatalf("expected actionable LQL migration message, got: %v", err)
 	}
 }
