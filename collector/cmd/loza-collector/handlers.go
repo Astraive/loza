@@ -63,7 +63,10 @@ func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, b
 
 func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bool {
 	if !isCanonicalCollectorRoute(r) {
-		return false
+		ac := auth.GetAuthContext(r.Context())
+		if ac == nil || len(ac.CollectorGrants) == 0 {
+			return false
+		}
 	}
 	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "scoped_operation_unsupported"})
 	return true
