@@ -69,24 +69,23 @@ func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bo
 	return true
 }
 
-func stampAuthorizedOwnership(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
-	}
+func stampAuthorizedOwnership(payload map[string]any, scope publichttp.AuthorizedCollector) (bool, *governanceError) {
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
+		return false, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
 	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return raw, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+		return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
 	}
-	payload[collectorOwnershipColumn] = scope.Name
-	payload[environmentOwnershipColumn] = scope.Environment
-	stamped, err := json.Marshal(payload)
-	if err != nil {
-		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
+	modified := false
+	if existing, exists := payload[collectorOwnershipColumn]; !exists || existing != scope.Name {
+		payload[collectorOwnershipColumn] = scope.Name
+		modified = true
 	}
-	return stamped, nil
+	if existing, exists := payload[environmentOwnershipColumn]; !exists || existing != scope.Environment {
+		payload[environmentOwnershipColumn] = scope.Environment
+		modified = true
+	}
+	return modified, nil
 }
 
 // ingestErrorStatus maps an error from ingest.ParseEvents to an HTTP status and
@@ -116,7 +115,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// Auth is handled by middleware (auth.Middleware + auth.RequirePermission).
 	// When auth is disabled, middleware is not applied and requests pass through.
 
-	scope, scoped := canonicalCollectorScope(r)
+	_, scoped := canonicalCollectorScope(r)
 	if isCanonicalCollectorRoute(r) && !scoped {
 		s.metrics.eventsRejected.Add(1)
 		writeJSON(w, http.StatusForbidden, ingestRejectResponse(requestID, "collector_scope_missing", "authorized collector scope is required", false))
@@ -230,7 +229,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if prep, gerr := s.prepareEvent(raw); gerr != nil {
+		if prep, gerr := s.prepareEvent(r.Context(), raw); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			outcomes[i] = ingestEventOutcome{
 				kind:    outcomeInvalid,
@@ -241,21 +240,6 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			continue
 		} else {
 			raw = prep
-		}
-
-		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(raw, scope)
-			if gerr != nil {
-				s.metrics.eventsInvalid.Add(1)
-				outcomes[i] = ingestEventOutcome{
-					kind:    outcomeInvalid,
-					eventID: eventID,
-					code:    gerr.Code,
-					message: gerr.Message,
-				}
-				continue
-			}
-			raw = stamped
 		}
 
 		prepared = append(prepared, preparedIngestEvent{
@@ -783,9 +767,13 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			resp.AddInvalid(i, eventID, reason, reason)
 			continue
 		}
-		if prepared, gerr := s.prepareEvent(raw); gerr != nil {
+		if prepared, gerr := s.prepareEvent(ctx, raw); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
+			if gerr.Code == "ownership_conflict" {
+				resp.Finalize()
+				return resp, gerr
+			}
 			continue
 		} else {
 			raw = prepared
