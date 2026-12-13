@@ -160,7 +160,9 @@ def test_ingest_does_not_forward_credentials_on_cross_origin_redirect(sender: st
     endpoint = f"http://127.0.0.1:{collector.server_address[1]}/ingest"
     try:
         if sender == "sink":
-            HTTPBatchSink(endpoint, api_key="super-secret", retries=0, enable_compression=False).write(_EVENT)
+            HTTPBatchSink(
+                endpoint, api_key="super-secret", retries=0, enable_compression=False, batch_size=1
+            ).write(_EVENT)
         else:
             CollectorClient(endpoint, api_key="super-secret", retries=0).send_batch([_EVENT])
     except RuntimeError:
@@ -202,6 +204,7 @@ def test_httpbatch_sink_follows_validated_same_origin_redirect() -> None:
             api_key="same-origin-key",
             retries=0,
             enable_compression=False,
+            batch_size=1,
         )
         sink.write(_EVENT)
     finally:
@@ -211,7 +214,7 @@ def test_httpbatch_sink_follows_validated_same_origin_redirect() -> None:
     assert received == ["Bearer same-origin-key"]
 
 
-def test_httpbatch_sink_retries_malformed_response_body() -> None:
+def test_httpbatch_sink_fails_permanently_on_malformed_response_body() -> None:
     request_count = {"n": 0}
 
     class MalformedHandler(_Handler):
@@ -231,12 +234,98 @@ def test_httpbatch_sink_retries_malformed_response_body() -> None:
             service="checkout",
             retries=2,
             base_delay=0.0,
+            batch_size=1,
         )
-        with pytest.raises(RuntimeError, match="collector send failed"):
+        with pytest.raises(RuntimeError, match="collector response decode failed"):
             sink.write(
                 '{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_1","service":"checkout","event":"payment.completed","kind":"http"}'
             )
-        assert request_count["n"] == 3  # initial attempt plus two retries
+        assert request_count["n"] == 1  # malformed 2xx JSON is permanent: no retries
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_httpbatch_sink_canonical_defaults() -> None:
+    sink = HTTPBatchSink("http://127.0.0.1:9999/v1/events", service="checkout")
+    assert sink.batch_size == 100
+    assert sink.flush_interval_ms == 5000
+    assert sink.timeout == 5.0
+    assert sink.retries == 3
+    assert sink.base_delay == 0.1
+    assert sink.max_delay == 30.0
+    assert sink.enable_compression is True
+    assert sink.ndjson is False
+
+
+def test_httpbatch_sink_bounded_buffer_eviction_and_requeue() -> None:
+    attempts = {"count": 0}
+    delivered_events: list[str] = []
+
+    class FailThenAcceptHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            attempts["count"] += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if attempts["count"] == 1:
+                body = b'{"request_id":"fail","status":"rejected","error":"unavailable"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            payload = json.loads(raw.decode("utf-8"))
+            delivered_events.extend(e["event"] for e in payload["events"])
+            body = b'{"request_id":"ok","status":"accepted","accepted":2,"rejected":0,"invalid":0,"acks":[]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FailThenAcceptHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        sink = HTTPBatchSink(
+            f"http://127.0.0.1:{server.server_address[1]}/v1/events",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+            max_queue_size=2,
+            overflow_policy="drop-oldest",
+            retries=0,
+            enable_compression=False,
+        )
+        for name in ("e1", "e2", "e3"):
+            sink.write(
+                json.dumps(
+                    {
+                        "schema_version": "v1",
+                        "event_version": "v1",
+                        "timestamp": "2026-05-12T00:00:00Z",
+                        "event_id": f"evt_{name}",
+                        "service": "checkout",
+                        "event": name,
+                        "kind": "event",
+                    }
+                )
+            )
+        assert sink.queue_size() == 2
+        assert sink.dropped_on_overflow == 1
+
+        with pytest.raises(RuntimeError):
+            sink.flush()
+        assert sink.queue_size() == 2
+
+        sink.flush()
+        assert sink.queue_size() == 0
+        assert attempts["count"] == 2
+        assert delivered_events == ["e2", "e3"]
     finally:
         server.shutdown()
         server.server_close()
