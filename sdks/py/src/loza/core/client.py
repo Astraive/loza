@@ -12,7 +12,7 @@ single implementation of ``Logger`` and no public API is broken.
 
 from __future__ import annotations
 
-from .duplicate_policy import apply_duplicate
+from .duplicate_policy import apply_duplicate as apply_duplicate
 from .logger import Logger
 
 __all__ = ["Logger"]
