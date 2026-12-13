@@ -205,10 +205,10 @@ func (s *collectorState) convertSchemaRegistry() []processing.SchemaRegistryEntr
 	return out
 }
 
-func (s *collectorState) memoryDedupeCache() *processing.DedupeCache {
+func (s *collectorState) getDedupeCache() *processing.MemoryDedupeCache {
 	s.dedupeCacheOnce.Do(func() {
 		if s.dedupeCache == nil {
-			s.dedupeCache = processing.NewDedupeCache(processing.DefaultMaxDedupeEntries)
+			s.dedupeCache = processing.NewMemoryDedupeCache(processing.DefaultMaxDedupeEntries)
 		}
 	})
 	return s.dedupeCache
@@ -226,5 +226,5 @@ func (s *collectorState) isDuplicate(value string) (bool, error) {
 		}
 		return seen, nil
 	}
-	return s.memoryDedupeCache().SeenOrAdd(value, window), nil
+	return s.getDedupeCache().SeenBefore(value, window), nil
 }
