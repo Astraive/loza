@@ -90,7 +90,13 @@ func wrapLQLStderr(err error, stderr *boundedBuffer) error {
 
 func isLQLClientRPCErrorCode(code string) bool {
 	switch code {
-	case "line_too_long", "invalid_params", "invalid_target", "invalid_policy", "invalid_schema":
+	case "invalid_params",
+		"invalid_target",
+		"invalid_policy",
+		"invalid_schema",
+		"invalid_request",
+		"line_too_long",
+		"compile_failed":
 		return true
 	default:
 		return false
@@ -384,18 +390,25 @@ func (w *lqlStdioWorker) compile(ctx context.Context, req LQLCompileRequest, sou
 		if len(response.Error.Diagnostics) > 0 {
 			return ParameterizedPlan{}, &LQLCompileError{Diagnostics: response.Error.Diagnostics}
 		}
-		if isLQLClientRPCErrorCode(response.Error.Code) {
-			msg := strings.TrimSpace(response.Error.Message)
-			if msg == "" {
-				msg = response.Error.Code
+		code := strings.TrimSpace(response.Error.Code)
+		message := strings.TrimSpace(response.Error.Message)
+		if isLQLClientRPCErrorCode(code) {
+			if message == "" {
+				message = code
 			}
 			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
-				Code:     response.Error.Code,
+				Code:     code,
 				Severity: "error",
-				Message:  msg,
+				Message:  message,
 			})
 		}
-		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(response.Error.Message))
+		if message == "" {
+			message = code
+		}
+		if message == "" {
+			message = "lql compiler error"
+		}
+		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(message))
 	}
 	var body struct {
 		Plan struct {
