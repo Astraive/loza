@@ -531,7 +531,7 @@ func (l *Logger) EmitEvent(ev *Event) error {
 }
 
 // EmitEventWithContext encodes and delivers ev with the given context.
-func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
+func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) (retErr error) {
 	l.mu.RLock()
 	cfg := l.cfg
 	pipeline := l.pipeline
@@ -565,6 +565,18 @@ func (l *Logger) EmitEventWithContext(ctx context.Context, ev *Event) error {
 			stats.OnError(err)
 		}
 	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := fmt.Errorf("loza: emit panic: %v", r)
+			notifyError(panicErr)
+			if ev != nil && ev.markDeliveryFailed() {
+				notifyDeliveryFailed(panicErr)
+				releaseEventSlot()
+			}
+			retErr = panicErr
+		}
+	}()
 
 	state := ev.State()
 	switch state {

@@ -3,6 +3,7 @@ import {
   Float64, Int64,
   String as StringAttr,
 } from './event.ts';
+import { DeliveryError } from './errors.ts';
 import type { Attr, Params } from './event.ts';
 import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
 import type { Config, ConfigOptions } from '../config/config.ts';
@@ -204,18 +205,26 @@ export class Logger {
   async emit(ctx: Event): Promise<string | null> {
     if (ctx.emitted) return null; // idempotent
 
+    // Apply W3C sampled bit when a valid parent traceparent flag is present;
+    // otherwise evaluate the configured SDK sampler inside try/catch BEFORE
+    // locking the event in `emitting`, transitioning to a terminal failed state
+    // if the sampler throws.
+    let sampled: boolean;
+    try {
+      if (ctx.traceFlags && isValidTraceFlags(ctx.traceFlags)) {
+        sampled = isSampledTraceFlags(ctx.traceFlags);
+      } else {
+        sampled = !this.cfg.sampler || this.cfg.sampler(ctx);
+        ctx.traceFlags = sampled ? '01' : '00';
+      }
+    } catch (err) {
+      ctx.markFailedValidation();
+      (this.cfg.statsHandler as { onError?: (err: unknown) => void } | undefined)?.onError?.(err);
+      throw err;
+    }
+
     if (!ctx.markEmitted()) return null;
 
-    // Apply W3C sampled bit when a valid parent traceparent flag is present;
-    // otherwise evaluate the configured SDK sampler and record its decision
-    // into traceFlags so outbound injection propagates it downstream.
-    let sampled: boolean;
-    if (ctx.traceFlags && isValidTraceFlags(ctx.traceFlags)) {
-      sampled = isSampledTraceFlags(ctx.traceFlags);
-    } else {
-      sampled = !this.cfg.sampler || this.cfg.sampler(ctx);
-      ctx.traceFlags = sampled ? '01' : '00';
-    }
     if (!sampled) {
       (this.cfg.statsHandler as { onDrop?: (reason: string) => void } | undefined)?.onDrop?.('sampled');
       ctx.markEmittedDone();
@@ -256,8 +265,13 @@ export class Logger {
         await sink.write(encoded);
       } catch (err) {
         ctx.markDeliveryFailed();
-        console.error('[loza] sink write failed:', err);
-        return null;
+        const stats = this.cfg.statsHandler as
+          | { onDeliveryFailed?: (event: Event, err: unknown) => void; onError?: (err: unknown) => void }
+          | undefined;
+        stats?.onError?.(err);
+        stats?.onDeliveryFailed?.(ctx, err);
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new DeliveryError(`sink write failed: ${detail}`, { cause: err });
       }
     }
 
@@ -276,7 +290,15 @@ export class Logger {
         ctx.finish('success', ...finishAttrs);
       }
     } catch (err) {
-      ctx.finishError(err, ...finishAttrs);
+      if (!ctx.getEventState().startsWith('finished')) {
+        ctx.finishError(err, ...finishAttrs);
+      }
+      try {
+        await this.emit(ctx);
+      } catch {
+        // Preserve and re-throw the original user callback exception.
+      }
+      throw err;
     }
     return this.emit(ctx);
   }
@@ -290,7 +312,15 @@ export class Logger {
         ctx.finish('success', ...finishAttrs);
       }
     } catch (err) {
-      ctx.finishError(err, ...finishAttrs);
+      if (!ctx.getEventState().startsWith('finished')) {
+        ctx.finishError(err, ...finishAttrs);
+      }
+      try {
+        await this.emit(ctx);
+      } catch {
+        // Preserve and re-throw the original user callback exception.
+      }
+      throw err;
     }
     return this.emit(ctx);
   }
@@ -561,7 +591,15 @@ export async function run(ctx: Event, fn: () => void | Promise<void>, ...finishA
       l.finish(ctx, 'success', ...finishAttrs);
     }
   } catch (err) {
-    l.finishError(ctx, err instanceof Error ? err : new Error(`${err}`), ...finishAttrs);
+    if (!ctx.getEventState().startsWith('finished')) {
+      l.finishError(ctx, err instanceof Error ? err : new Error(`${err}`), ...finishAttrs);
+    }
+    try {
+      await l.emit(ctx);
+    } catch {
+      // Preserve and re-throw the original user callback exception.
+    }
+    throw err;
   }
   return l.emit(ctx);
 }

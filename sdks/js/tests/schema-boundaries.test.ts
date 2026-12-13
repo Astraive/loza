@@ -24,7 +24,7 @@ describe('Schema boundaries', () => {
     event.processes = [{ step: 1, name: 'worker', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1 }];
     event.groups = [{ name: 'group', started_at_ms: 1, ended_at_ms: 2, duration_ms: 1 }];
     event.timers = [{ name: 'timer', duration_ms: 1 }];
-    event.error = { type: 'Error', message: 'failed', stack: 'stack', code: 'E_FAIL', retryable: true };
+    event.error = { type: 'Error', message: 'failed', stack: 'stack', code: 'E_FAIL', retriable: true };
     event.finishedAt = Date.parse('2025-01-01T00:00:00.000Z');
     const view = new EventView(event);
     const encoded = new DefaultSchema().encode(view);
@@ -53,13 +53,13 @@ describe('Schema boundaries', () => {
   it('encodes OTel, ECS, Datadog, flat, nested, and custom schemas', () => {
     const event = new Event({ event: 'query', service: 'svc', requestId: 'req', level: 'warn', durationMs: 3 }, 'svc', 'test');
     event.attrs = { plain: 'value', nested: { object: true } };
-    event.error = { type: 'Error', message: 'bad', stack: 'stack', code: 'E_BAD', retryable: false };
+    event.error = { type: 'Error', message: 'bad', stack: 'stack', code: 'E_BAD', retriable: false };
     const view = new EventView(event);
     const otel = new OTelLogSchema().encode(view);
     assert.equal(otel.body, 'query');
     assert.equal(otel['service.name'], 'svc');
     assert.equal(otel.request_id, 'req');
-    assert.deepEqual(otel.error, { type: 'Error', message: 'bad', code: 'E_BAD', retryable: false });
+    assert.deepEqual(otel.error, { type: 'Error', message: 'bad', code: 'E_BAD', retriable: false });
     assert.equal(new OTelSchema().encode(view).body, 'query');
 
     const ecs = new ECSchema().encode(view);
@@ -77,7 +77,7 @@ describe('Schema boundaries', () => {
     const flat = new FlatSchema().encode(view);
     assert.equal(flat.plain, 'value');
     assert.deepEqual(flat['nested.object'], true);
-    assert.deepEqual(flat.error, { type: 'Error', message: 'bad', code: 'E_BAD', stack: 'stack', retryable: false });
+    assert.deepEqual(flat.error, { type: 'Error', message: 'bad', code: 'E_BAD', stack: 'stack', retriable: false });
 
     const custom = CustomSchema(input => ({ name: input.event, attrs: input.attrs })).encode(view);
     assert.deepEqual(custom, { name: 'query', attrs: event.attrs });

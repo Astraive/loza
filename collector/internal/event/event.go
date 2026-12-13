@@ -2,6 +2,7 @@ package event
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -65,8 +66,30 @@ type ErrorInfo struct {
 	Type      string `json:"type,omitempty"`
 	Message   string `json:"message,omitempty"`
 	Code      string `json:"code,omitempty"`
-	Retryable bool   `json:"retryable,omitempty"`
+	Retriable bool   `json:"retriable,omitempty"`
+	Cause     string `json:"cause,omitempty"`
 	Stack     string `json:"stack,omitempty"`
+}
+
+// UnmarshalJSON decodes canonical "retriable" and accepts the legacy "retryable"
+// alias during rollout so older SDK clients ingest cleanly.
+func (e *ErrorInfo) UnmarshalJSON(data []byte) error {
+	type alias ErrorInfo
+	var raw struct {
+		alias
+		RetriableExplicit *bool `json:"retriable"`
+		RetryableAlias    *bool `json:"retryable"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*e = ErrorInfo(raw.alias)
+	if raw.RetriableExplicit != nil {
+		e.Retriable = *raw.RetriableExplicit
+	} else if raw.RetryableAlias != nil {
+		e.Retriable = *raw.RetryableAlias
+	}
+	return nil
 }
 
 // Event is the collector's optional typed view for sinks that benefit from

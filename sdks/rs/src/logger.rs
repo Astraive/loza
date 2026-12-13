@@ -39,6 +39,7 @@ pub struct Logger {
     config: Config,
     async_runtime: Option<Arc<AsyncRuntime>>,
     metrics: Arc<MetricsCollector>,
+    init_error: Option<String>,
 }
 
 impl Clone for Logger {
@@ -47,6 +48,7 @@ impl Clone for Logger {
             config: self.config.clone(),
             async_runtime: self.async_runtime.clone(),
             metrics: self.metrics.clone(),
+            init_error: self.init_error.clone(),
         }
     }
 }
@@ -62,8 +64,32 @@ impl std::fmt::Debug for Logger {
 }
 
 impl Logger {
+    /// Construct a logger without panicking. If configuration validation fails,
+    /// notifies any configured `StatsHandler`, logs the error to stderr, and
+    /// returns a fallback logger that records the initialization error instead
+    /// of panicking. Prefer [`Logger::try_new`] when you want a `Result`.
     pub fn new(config: Config) -> Self {
-        Self::try_new(config).expect("invalid loza config")
+        let fallback_stats = config.stats_handler.clone();
+        match Self::try_new(config) {
+            Ok(logger) => logger,
+            Err(err) => {
+                let err_msg = err.to_string();
+                eprintln!("[loza] invalid config, using fallback error-sink logger: {err_msg}");
+                if let Some(handler) = &fallback_stats {
+                    handler.on_error(&err_msg);
+                }
+                let mut fallback_cfg = Config::base();
+                fallback_cfg.sinks = vec![crate::SinkConfig::Noop];
+                fallback_cfg.async_enabled = false;
+                fallback_cfg.stats_handler = fallback_stats;
+                Self {
+                    config: fallback_cfg,
+                    async_runtime: None,
+                    metrics: Arc::new(MetricsCollector::new()),
+                    init_error: Some(err_msg),
+                }
+            }
+        }
     }
 
     pub fn try_new(config: Config) -> Result<Self, LozaError> {
@@ -88,6 +114,7 @@ impl Logger {
             config,
             async_runtime,
             metrics,
+            init_error: None,
         })
     }
 
@@ -240,6 +267,18 @@ impl Logger {
         result
     }
 
+    pub fn finish_error_info(
+        &self,
+        ctx: &mut EventContext,
+        info: crate::core::error::ErrorInfo,
+    ) -> Result<(), LozaError> {
+        let result = ctx.finish_error_info(info);
+        if result.is_ok() {
+            self.metrics.record_event_finished();
+        }
+        result
+    }
+
     pub fn emit(&self, ctx: &EventContext) -> Result<String, LozaError> {
         crate::set_current_event(Some(ctx.clone()));
         let result = if self.config.panic_recovery {
@@ -253,7 +292,9 @@ impl Logger {
                         .map(|s| s.to_string())
                         .or_else(|| panic.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "panic in emit".to_string());
+                    ctx.mark_delivery_failed();
                     self.metrics.record_event_dropped("panic");
+                    self.notify_delivery_failed(ctx, &msg);
                     Err(LozaError::Transport(msg))
                 }
             }
@@ -266,6 +307,17 @@ impl Logger {
 
     fn emit_inner(&self, ctx: &EventContext) -> Result<String, LozaError> {
         let started = Instant::now();
+        if let Some(init_err) = &self.init_error {
+            ctx.mark_validation_failed();
+            self.metrics.record_event_dropped("invalid_config");
+            self.notify_drop("invalid_config");
+            self.notify_delivery_failed(ctx, init_err);
+            return Err(LozaError::Validation(crate::errors::ValidationError::new(
+                None,
+                "invalid_config",
+                init_err.clone(),
+            )));
+        }
         match ctx.lifecycle_state().as_str() {
             crate::event::EVENT_EMITTED => {
                 self.metrics.record_event_emitted(true);
@@ -875,8 +927,20 @@ fn run_async_worker(rx: Receiver<AsyncCommand>, worker: AsyncWorker) {
 /// Fire-and-forget batch delivery for the `Event` path. Sink errors are recorded
 /// in metrics and reported to the stats handler because no caller can receive them.
 fn deliver_batch(worker: &AsyncWorker, encoded_events: &[String]) {
-    if let Err(err) = flush_batch(&worker.sinks, encoded_events) {
-        report_delivery_failure(worker, encoded_events, &err);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        flush_batch(&worker.sinks, encoded_events)
+    }));
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => report_delivery_failure(worker, encoded_events, &err),
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic in async worker".to_string());
+            report_delivery_failure(worker, encoded_events, &msg);
+        }
     }
 }
 
