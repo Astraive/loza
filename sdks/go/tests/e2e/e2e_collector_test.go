@@ -64,10 +64,6 @@ func ingestAPIKey() string {
 	return os.Getenv("LOZA_API_KEY")
 }
 
-func adminAPIKey() string {
-	return os.Getenv("LOZA_TEST_COLLECTOR_ADMIN_KEY")
-}
-
 // newTestClient creates a SDK Logger that auto-installs HTTPBatchSink
 // when CollectorURL is set — this is the production path.
 func newTestClient(t *testing.T, opts ...loza.ConfigOption) *loza.Logger {
@@ -84,7 +80,7 @@ func newTestClient(t *testing.T, opts ...loza.ConfigOption) *loza.Logger {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	t.Cleanup(func() { l.Shutdown(context.Background()) })
+	t.Cleanup(func() { _ = l.Shutdown(context.Background()) })
 	return l
 }
 
@@ -235,15 +231,6 @@ func TestE2E_HTTPBatchSink_MultipleFlushes(t *testing.T) {
 		recorder.waitForAcceptedEvents(t, eventIDs)
 		t.Logf("Collector accepted batch %d (%d events)", batch+1, len(eventIDs))
 	}
-}
-
-func getCollectorStatus(t *testing.T) []byte {
-	t.Helper()
-	body, err := fetchCollectorStatus(t, collectorHTTPClient(), collectorURL(), adminAPIKey())
-	if err != nil {
-		t.Fatalf("status: %v", err)
-	}
-	return body
 }
 
 type collectorAckRecorder struct {

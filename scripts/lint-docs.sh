@@ -11,11 +11,11 @@ echo ""
 FAIL=0
 
 echo "--- Checking doc links ---"
-"$REPO_ROOT/tools/check-doc-links.sh" || FAIL=1
+bash "$REPO_ROOT/tools/check-doc-links.sh" || FAIL=1
 echo ""
 
 echo "--- Checking kebab-case filenames ---"
-"$REPO_ROOT/tools/check-kebab-case.sh" || FAIL=1
+bash "$REPO_ROOT/tools/check-kebab-case.sh" || FAIL=1
 echo ""
 
 if [ "$FAIL" -ne 0 ]; then

@@ -240,8 +240,8 @@ func ErrorMessage(msg string) Attr { return String("error.message", msg) }
 // ErrorStack sets error.stack.
 func ErrorStack(stack string) Attr { return String("error.stack", stack) }
 
-// Retryable sets error.retryable.
-func Retryable(v bool) Attr { return Bool("error.retryable", v) }
+// Retryable sets error.retriable.
+func Retryable(v bool) Attr { return Bool("error.retriable", v) }
 
 // MarkSensitive marks attr key as sensitive metadata.
 func MarkSensitive(attr Attr) Attr {

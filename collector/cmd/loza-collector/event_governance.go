@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
 
+	publichttp "github.com/astraive/loza/collector/server/http"
 	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
@@ -19,11 +21,11 @@ type governanceError struct {
 
 func (e governanceError) Error() string { return e.Message }
 
-func (s *collectorState) prepareEvent(raw []byte) ([]byte, *governanceError) {
-	return s.prepareEventWithConfig(raw, s.config())
+func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, *governanceError) {
+	return s.prepareEventWithConfig(ctx, raw, s.config())
 }
 
-func (s *collectorState) prepareEventWithConfig(raw []byte, cfg *collectorConfig) ([]byte, *governanceError) {
+func (s *collectorState) prepareEventWithConfig(ctx context.Context, raw []byte, cfg *collectorConfig) ([]byte, *governanceError) {
 	limitsOn := cfg.limitsEnabled()
 	if limitsOn && cfg.maxEventBytes > 0 && int64(len(raw)) > cfg.maxEventBytes {
 		return raw, &governanceError{
@@ -46,15 +48,23 @@ func (s *collectorState) prepareEventWithConfig(raw []byte, cfg *collectorConfig
 		return raw, err
 	}
 
-	modified := false
-	if normalizeCanonicalAliases(payload) {
-		modified = true
-	}
+	modified := normalizeCanonicalAliases(payload)
 	if applyIdentityWithConfig(payload, cfg) {
 		modified = true
 	}
 	if applyCollectorRedactionWithConfig(payload, cfg) {
 		modified = true
+	}
+	if ctx != nil {
+		if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
+			stamped, gerr := stampAuthorizedOwnership(payload, scope)
+			if gerr != nil {
+				return raw, gerr
+			}
+			if stamped {
+				modified = true
+			}
+		}
 	}
 	if !modified {
 		return raw, nil
