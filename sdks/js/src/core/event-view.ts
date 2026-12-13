@@ -52,6 +52,7 @@ export class EventView {
   readonly requestId: string;
   readonly traceId: string;
   readonly spanId: string;
+  readonly traceFlags: string;
   readonly incidentId: string;
   readonly parentId: string;
   readonly timestamp: string;
@@ -91,6 +92,7 @@ export class EventView {
     this.requestId = event.requestId;
     this.traceId = event.traceId;
     this.spanId = event.spanId;
+    this.traceFlags = event.traceFlags;
     this.incidentId = event.incidentId;
     this.parentId = event.parentId;
     this.timestamp = event.timestamp;
