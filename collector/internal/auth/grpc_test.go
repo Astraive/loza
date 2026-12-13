@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -153,5 +154,80 @@ func TestGRPCAuthenticate_RejectedLocalDevKeyNotLogged(t *testing.T) {
 		if strings.Contains(output, leaked) {
 			t.Errorf("log output contains key material %q: %q", leaked, output)
 		}
+	}
+}
+
+func TestUnaryAuthInterceptor_OTLPRBACPermissions(t *testing.T) {
+	serverSecret := []byte("test-server-secret")
+	store := &testKeyStore{
+		keys: map[string]*KeyRecord{
+			"kserver": {
+				ID:         "id_server",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "kserver",
+				SecretHash: HashSecret("secret", serverSecret),
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleIngestServer},
+			},
+			"kclient": {
+				ID:         "id_client",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "kclient",
+				SecretHash: HashSecret("secret", serverSecret),
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleClient},
+			},
+			"kreadonly": {
+				ID:         "id_ro",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "kreadonly",
+				SecretHash: HashSecret("secret", serverSecret),
+				Kind:       KeyKindSecret,
+				Roles:      []Role{RoleProjectReadonly},
+			},
+		},
+	}
+
+	interceptor := UnaryAuthInterceptor(store, nil, serverSecret)
+	okHandler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return "ok", nil
+	}
+
+	methods := []string{
+		"/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+		"/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+		"/opentelemetry.proto.collector.metrics.v1.MetricsService/Export",
+	}
+
+	tests := []struct {
+		name     string
+		keyID    string
+		method   string
+		wantCode codes.Code
+	}{
+		{name: "ingest_server logs allowed", keyID: "kserver", method: methods[0], wantCode: codes.OK},
+		{name: "ingest_server traces allowed", keyID: "kserver", method: methods[1], wantCode: codes.OK},
+		{name: "ingest_server metrics allowed", keyID: "kserver", method: methods[2], wantCode: codes.OK},
+		{name: "client logs allowed", keyID: "kclient", method: methods[0], wantCode: codes.OK},
+		{name: "client traces denied", keyID: "kclient", method: methods[1], wantCode: codes.PermissionDenied},
+		{name: "client metrics denied", keyID: "kclient", method: methods[2], wantCode: codes.PermissionDenied},
+		{name: "readonly logs denied", keyID: "kreadonly", method: methods[0], wantCode: codes.PermissionDenied},
+		{name: "readonly traces denied", keyID: "kreadonly", method: methods[1], wantCode: codes.PermissionDenied},
+		{name: "readonly metrics denied", keyID: "kreadonly", method: methods[2], wantCode: codes.PermissionDenied},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+				"authorization", "Bearer lz_sec_live_"+tc.keyID+"_secret",
+			))
+			_, err := interceptor(ctx, nil, &grpc.UnaryServerInfo{FullMethod: tc.method}, okHandler)
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("method %s with key %s: code = %v, want %v (err=%v)", tc.method, tc.keyID, status.Code(err), tc.wantCode, err)
+			}
+		})
 	}
 }
