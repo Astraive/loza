@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/marcboeker/go-duckdb"
+	goduckdb "github.com/marcboeker/go-duckdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -1137,6 +1137,9 @@ type faultDriver struct {
 	commitCount  atomic.Int32
 	rollbackCnt  atomic.Int32
 	failAllExecs atomic.Bool
+	blockExec    chan struct{}
+	execStarted  chan struct{}
+	startOnce    sync.Once
 }
 
 func (d *faultDriver) Open(_ string) (driver.Conn, error) {
@@ -1204,6 +1207,26 @@ func (s *faultStmt) Close() error  { return nil }
 func (s *faultStmt) NumInput() int { return -1 }
 
 func (s *faultStmt) Exec(args []driver.Value) (driver.Result, error) {
+	named := make([]driver.NamedValue, len(args))
+	for i, v := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+	}
+	return s.ExecContext(context.Background(), named)
+}
+
+func (s *faultStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if s.conn.drv.execStarted != nil {
+		s.conn.drv.startOnce.Do(func() {
+			close(s.conn.drv.execStarted)
+		})
+	}
+	if s.conn.drv.blockExec != nil {
+		select {
+		case <-s.conn.drv.blockExec:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	call := s.conn.drv.execCalls.Add(1)
 	if s.conn.drv.failAllExecs.Load() {
 		return nil, errors.New("permanent write failure")
@@ -1213,7 +1236,7 @@ func (s *faultStmt) Exec(args []driver.Value) (driver.Result, error) {
 	}
 	val := ""
 	if len(args) > 0 {
-		val = fmt.Sprint(args[0])
+		val = fmt.Sprint(args[0].Value)
 	}
 	if s.conn.inTx {
 		s.conn.txBuf = append(s.conn.txBuf, val)
@@ -1377,10 +1400,21 @@ func TestSyncBatchRetentionIsBoundedOnPermanentErrors(t *testing.T) {
 	drv.failAllExecs.Store(true)
 	db := openFaultDB(t, drv)
 
+	var (
+		dropMu    sync.Mutex
+		dropTotal int
+		dropErrs  []error
+	)
 	rawSink, err := New(Config{
 		DB:        db,
 		Table:     "events",
 		BatchSize: 2,
+		OnDrop: func(dropped int, err error) {
+			dropMu.Lock()
+			dropTotal += dropped
+			dropErrs = append(dropErrs, err)
+			dropMu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatalf("new sink: %v", err)
@@ -1391,14 +1425,60 @@ func TestSyncBatchRetentionIsBoundedOnPermanentErrors(t *testing.T) {
 
 	ctx := context.Background()
 	for i := 0; i < 10; i++ {
-		_ = s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"id":%d}`, i)), nil)
+		err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"id":%d}`, i)), nil)
+		if i >= 1 && err == nil {
+			t.Fatalf("write %d: expected failure while DB is failing", i)
+		}
 	}
 
 	s.mu.Lock()
 	bufLen := len(s.buffer)
 	s.mu.Unlock()
-	if bufLen > s.maxRetained {
-		t.Fatalf("buffer exceeded maxRetained: len=%d max=%d", bufLen, s.maxRetained)
+	if bufLen != s.maxRetained {
+		t.Fatalf("buffer length mismatch: got=%d want=%d", bufLen, s.maxRetained)
+	}
+
+	const wantDropped = 6
+	dropMu.Lock()
+	gotDropTotal := dropTotal
+	gotDropErrs := len(dropErrs)
+	var firstDropErr error
+	if gotDropErrs > 0 {
+		firstDropErr = dropErrs[0]
+	}
+	dropMu.Unlock()
+	if gotDropTotal != wantDropped {
+		t.Fatalf("OnDrop total mismatch: got=%d want=%d", gotDropTotal, wantDropped)
+	}
+	if got := s.DroppedEvents(); got != wantDropped {
+		t.Fatalf("DroppedEvents mismatch: got=%d want=%d", got, wantDropped)
+	}
+	if firstDropErr == nil || !strings.Contains(firstDropErr.Error(), "dropped") {
+		t.Fatalf("expected descriptive drop error in OnDrop callback, got %v", firstDropErr)
+	}
+
+	// Sticky drop error must remain visible across repeated WriteEvent calls
+	// until a flush succeeds.
+	s.batchSize = 100
+	for i := 0; i < 2; i++ {
+		err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"sticky":%d}`, i)), nil)
+		if err == nil || !strings.Contains(err.Error(), "dropped") {
+			t.Fatalf("sticky WriteEvent #%d: expected sticky drop error, got %v", i, err)
+		}
+	}
+
+	// Recover DB and flush: Flush surfaces the sticky drop error while
+	// persisting the retained rows and clearing the error for future writes.
+	drv.failAllExecs.Store(false)
+	flushErr := s.Flush(ctx)
+	if flushErr == nil || !strings.Contains(flushErr.Error(), "dropped") {
+		t.Fatalf("expected Flush after recovery to surface prior drop error, got %v", flushErr)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"id":"recovered"}`), nil); err != nil {
+		t.Fatalf("WriteEvent after successful recovery flush should succeed, got %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("Flush after recovery should succeed, got %v", err)
 	}
 }
 
@@ -1795,5 +1875,396 @@ func TestConcurrentWriteEventAndCloseRaceFree(t *testing.T) {
 				t.Fatalf("dropped acknowledged events: persisted=%d acknowledged=%d", got, want)
 			}
 		})
+	}
+}
+
+func TestAppenderSQLFallbackSingleConnPoolNoDeadlock(t *testing.T) {
+	connector, err := goduckdb.NewConnector("", nil)
+	if err != nil {
+		t.Fatalf("new duckdb connector: %v", err)
+	}
+	defer connector.Close()
+
+	adminDB := sql.OpenDB(connector)
+	defer adminDB.Close()
+	mustExec(t, adminDB, `CREATE TABLE events (raw VARCHAR)`)
+
+	sinkDB := sql.OpenDB(connector)
+	defer sinkDB.Close()
+	sinkDB.SetMaxOpenConns(1)
+	sinkDB.SetMaxIdleConns(1)
+
+	s, err := New(Config{
+		DB:              sinkDB,
+		Table:           "events",
+		BatchSize:       10,
+		WriterLoop:      true,
+		UseAppender:     true,
+		WriterQueueSize: 32,
+		WriteTimeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	if err := s.WriteEvent(ctx, []byte(`{"id":"initial"}`), nil); err != nil {
+		t.Fatalf("write initial: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("initial flush: %v", err)
+	}
+	assertRowCount(t, adminDB, 1)
+
+	// Buffer a row in the open 1-column Appender, then evolve the table schema
+	// so appender.Flush() fails and replay AppendRow fails while connection-scoped
+	// SQL fallback (INSERT INTO "events" ("raw") VALUES (?)) succeeds.
+	if err := s.WriteEvent(ctx, []byte(`{"id":"fallback-1"}`), nil); err != nil {
+		t.Fatalf("write fallback-1: %v", err)
+	}
+	mustExec(t, adminDB, `ALTER TABLE events ADD COLUMN extra VARCHAR DEFAULT 'ok'`)
+
+	start := time.Now()
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("Flush via SQL fallback failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("SQL fallback blocked too long (%v), possible single-conn pool deadlock", elapsed)
+	}
+	assertRowCount(t, adminDB, 2)
+
+	// Subsequent writes should continue succeeding via fallback without deadlocking.
+	if err := s.WriteEvent(ctx, []byte(`{"id":"fallback-2"}`), nil); err != nil {
+		t.Fatalf("write fallback-2: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("second flush failed: %v", err)
+	}
+	assertRowCount(t, adminDB, 3)
+}
+
+func TestAppenderCloseRunsSQLFallbackOnFlushFailure(t *testing.T) {
+	connector, err := goduckdb.NewConnector("", nil)
+	if err != nil {
+		t.Fatalf("new duckdb connector: %v", err)
+	}
+	defer connector.Close()
+
+	adminDB := sql.OpenDB(connector)
+	defer adminDB.Close()
+	mustExec(t, adminDB, `CREATE TABLE events (raw VARCHAR)`)
+
+	sinkDB := sql.OpenDB(connector)
+	defer sinkDB.Close()
+	sinkDB.SetMaxOpenConns(1)
+	sinkDB.SetMaxIdleConns(1)
+
+	s, err := New(Config{
+		DB:              sinkDB,
+		Table:           "events",
+		BatchSize:       10,
+		WriterLoop:      true,
+		UseAppender:     true,
+		WriterQueueSize: 32,
+		WriteTimeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := s.WriteEvent(ctx, []byte(`{"id":"before-alter"}`), nil); err != nil {
+		t.Fatalf("write before-alter: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("initial flush: %v", err)
+	}
+	assertRowCount(t, adminDB, 1)
+
+	// Queue events that will only be flushed during Close(ctx).
+	if err := s.WriteEvent(ctx, []byte(`{"id":"close-1"}`), nil); err != nil {
+		t.Fatalf("write close-1: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"id":"close-2"}`), nil); err != nil {
+		t.Fatalf("write close-2: %v", err)
+	}
+
+	// Alter the table so appender.Flush() fails during stopCh drain, forcing
+	// Close(ctx) to fall through to connection-scoped SQL fallback.
+	mustExec(t, adminDB, `ALTER TABLE events ADD COLUMN extra VARCHAR DEFAULT 'ok'`)
+
+	closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.Close(closeCtx); err != nil {
+		t.Fatalf("Close failed during Appender SQL fallback drain: %v", err)
+	}
+	assertRowCount(t, adminDB, 3)
+}
+
+func TestCloseHonorsContextDeadlineAcrossModes(t *testing.T) {
+	t.Run("sync-batch", func(t *testing.T) {
+		drv := &faultDriver{
+			blockExec: make(chan struct{}),
+		}
+		defer close(drv.blockExec)
+		db := openFaultDB(t, drv)
+
+		s, err := New(Config{
+			DB:           db,
+			Table:        "events",
+			BatchSize:    10,
+			WriteTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+		if err := s.WriteEvent(context.Background(), []byte(`{"id":"1"}`), nil); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+	})
+
+	t.Run("sync-batch-periodic", func(t *testing.T) {
+		drv := &faultDriver{
+			blockExec:   make(chan struct{}),
+			execStarted: make(chan struct{}),
+		}
+		defer close(drv.blockExec)
+		db := openFaultDB(t, drv)
+
+		s, err := New(Config{
+			DB:            db,
+			Table:         "events",
+			BatchSize:     10,
+			FlushInterval: 5 * time.Millisecond,
+			WriteTimeout:  5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+		if err := s.WriteEvent(context.Background(), []byte(`{"id":"1"}`), nil); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+
+		select {
+		case <-drv.execStarted:
+		case <-time.After(time.Second):
+			t.Fatal("periodicFlush did not start executing")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+	})
+
+	t.Run("writer-loop", func(t *testing.T) {
+		drv := &faultDriver{
+			blockExec:   make(chan struct{}),
+			execStarted: make(chan struct{}),
+		}
+		defer close(drv.blockExec)
+		db := openFaultDB(t, drv)
+
+		rawSink, err := New(Config{
+			DB:              db,
+			Table:           "events",
+			BatchSize:       1,
+			WriterLoop:      true,
+			WriterQueueSize: 8,
+			WriteTimeout:    5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+		s := rawSink.(*sink)
+
+		if err := s.WriteEvent(context.Background(), []byte(`{"id":"1"}`), nil); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		select {
+		case <-drv.execStarted:
+		case <-time.After(time.Second):
+			t.Fatal("writerWorker did not start executing")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+
+		// Lifecycle cancellation should unblock writerWorker promptly.
+		select {
+		case <-s.workerDone:
+		case <-time.After(time.Second):
+			t.Fatal("writerWorker did not exit after Close deadline cancellation")
+		}
+	})
+
+	t.Run("writer-loop-appender", func(t *testing.T) {
+		db := openDuckDB(t)
+		db.SetMaxOpenConns(1)
+		mustExec(t, db, `CREATE TABLE events (raw VARCHAR)`)
+
+		// Hold the single connection so writerWorkerAppender blocks in s.db.Conn(s.lifecycleCtx).
+		holdConn, err := db.Conn(context.Background())
+		if err != nil {
+			t.Fatalf("acquire hold conn: %v", err)
+		}
+		defer holdConn.Close()
+
+		rawSink, err := New(Config{
+			DB:              db,
+			Table:           "events",
+			BatchSize:       10,
+			WriterLoop:      true,
+			UseAppender:     true,
+			WriterQueueSize: 8,
+			WriteTimeout:    5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+		s := rawSink.(*sink)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+
+		// Lifecycle cancellation should unblock s.db.Conn and exit writerWorkerAppender.
+		select {
+		case <-s.workerDone:
+		case <-time.After(time.Second):
+			t.Fatal("writerWorkerAppender did not exit after Close deadline cancellation")
+		}
+	})
+}
+
+func TestWriterLoopRetentionReportsDropsAndKeepsErrorStickyUntilRecovery(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	var (
+		dropMu    sync.Mutex
+		dropTotal int
+		dropErrs  []error
+	)
+	rawSink, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		BatchSize:       6,
+		WriterLoop:      true,
+		WriterQueueSize: 16,
+		OnDrop: func(dropped int, err error) {
+			dropMu.Lock()
+			dropTotal += dropped
+			dropErrs = append(dropErrs, err)
+			dropMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+	s.maxRetained = 4
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	for i := 0; i < 6; i++ {
+		if err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"id":%d}`, i)), nil); err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("expected Flush error while DB is failing")
+	}
+
+	const wantDropped = 2
+	dropMu.Lock()
+	gotDropTotal := dropTotal
+	gotDropErrs := len(dropErrs)
+	var firstDropErr error
+	if gotDropErrs > 0 {
+		firstDropErr = dropErrs[0]
+	}
+	dropMu.Unlock()
+
+	if gotDropTotal != wantDropped {
+		t.Fatalf("OnDrop total mismatch: got=%d want=%d", gotDropTotal, wantDropped)
+	}
+	if got := s.DroppedEvents(); got != wantDropped {
+		t.Fatalf("DroppedEvents mismatch: got=%d want=%d", got, wantDropped)
+	}
+	if firstDropErr == nil || !strings.Contains(firstDropErr.Error(), "dropped") {
+		t.Fatalf("expected descriptive drop error in OnDrop, got %v", firstDropErr)
+	}
+
+	// Multiple consecutive WriteEvent calls must all surface the sticky error
+	// rather than clearing it after the first caller.
+	for i := 0; i < 3; i++ {
+		err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"after_drop":%d}`, i)), nil)
+		if err == nil {
+			t.Fatalf("WriteEvent #%d: expected sticky error before recovery", i)
+		}
+		if !strings.Contains(err.Error(), "dropped") {
+			t.Fatalf("WriteEvent #%d: expected drop error to remain surfaced, got %v", i, err)
+		}
+	}
+
+	// Recover DB and flush; the 4 retained newest rows should commit and clear
+	// the sticky error for subsequent writes.
+	drv.failAllExecs.Store(false)
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("Flush after recovery failed: %v", err)
+	}
+	got := drv.committedRows()
+	if len(got) != 4 || got[0] != `{"id":2}` || got[3] != `{"id":5}` {
+		t.Fatalf("unexpected retained rows after recovery: %v", got)
+	}
+
+	if err := s.WriteEvent(ctx, []byte(`{"id":"recovered"}`), nil); err != nil {
+		t.Fatalf("WriteEvent after recovery should succeed, got %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("second Flush after recovery failed: %v", err)
+	}
+	if len(drv.committedRows()) != 5 {
+		t.Fatalf("expected 5 total committed rows, got %d", len(drv.committedRows()))
 	}
 }

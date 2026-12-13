@@ -3,10 +3,25 @@ package core
 import (
 	"errors"
 	"fmt"
+	"unicode/utf8"
 )
+
+// MaxErrorStackLength is the canonical maximum length (in bytes) of error.stack.
+const MaxErrorStackLength = 16384
 
 // ErrInvalidConfig is returned when configuration validation fails.
 var ErrInvalidConfig = errors.New("loza: invalid config")
+
+func truncateErrorStack(stack string) string {
+	if len(stack) <= MaxErrorStackLength {
+		return stack
+	}
+	cut := MaxErrorStackLength
+	for cut > 0 && !utf8.RuneStart(stack[cut]) {
+		cut--
+	}
+	return stack[:cut]
+}
 
 // ErrorInfo is the structured representation of an error attached to an event.
 type ErrorInfo struct {
@@ -156,7 +171,7 @@ func defaultErrorExtractor(err error, includeStack bool) *ErrorInfo {
 	if includeStack {
 		var stacked StackError
 		if errors.As(err, &stacked) {
-			info.Stack = stacked.StackTrace()
+			info.Stack = truncateErrorStack(stacked.StackTrace())
 		}
 	}
 
