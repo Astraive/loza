@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/astraive/loza/collector/internal/ingest"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/time/rate"
@@ -148,15 +150,34 @@ func (s *HTTPServer) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	accepted, err := s.state.Ingest(r.Context(), events)
+	res, err := s.state.IngestBatch(r.Context(), events)
 	if err != nil {
-		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		statusCode := http.StatusServiceUnavailable
+		errCode := "ingest_unavailable"
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+			errCode = "rate_limited"
+		}
+		log.Error().Err(err).Msg("ingest batch failed")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"accepted": res.Accepted,
+			"rejected": res.Rejected,
+			"invalid":  res.Invalid,
+			"error":    errCode,
+		})
 		return
 	}
 
+	statusCode := ingest.HTTPStatus(res, http.StatusOK)
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"accepted":` + itoa(accepted) + `}`))
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"accepted": res.Accepted,
+		"rejected": res.Rejected,
+		"invalid":  res.Invalid,
+	})
 }
 
 func (s *HTTPServer) handleHealth(w http.ResponseWriter, r *http.Request) {

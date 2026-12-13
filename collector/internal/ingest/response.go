@@ -1,5 +1,22 @@
 package ingest
 
+import (
+	"errors"
+	"net/http"
+)
+
+var (
+	// ErrRateLimited indicates that a batch was rejected due to rate limiting.
+	ErrRateLimited = errors.New("rate_limited")
+	// ErrCapacityExceeded indicates that a batch was rejected due to inflight or queue capacity limits.
+	ErrCapacityExceeded = errors.New("capacity_exceeded")
+)
+
+// IsThrottledError reports whether err represents rate limiting or capacity throttling.
+func IsThrottledError(err error) bool {
+	return errors.Is(err, ErrRateLimited) || errors.Is(err, ErrCapacityExceeded)
+}
+
 const (
 	StatusAccepted    = "accepted"
 	StatusPartial     = "partial"
@@ -125,4 +142,36 @@ func (r *Response) Finalize() {
 	default:
 		r.Status = StatusRejected
 	}
+}
+
+// HasRetryableError reports whether any recorded event error is retryable.
+func (r Response) HasRetryableError() bool {
+	for _, e := range r.Errors {
+		if e.Retryable {
+			return true
+		}
+	}
+	return r.Rejected > 0
+}
+
+// HTTPStatus maps ingest outcome counts to an HTTP status code using
+// successStatus (e.g., 200 or 202) when no events failed or the batch is empty.
+// A batch in which nothing was accepted due to failures never returns success.
+func HTTPStatus(resp Response, successStatus int) int {
+	status := successStatus
+	switch {
+	case resp.Accepted == 0 && resp.Invalid > 0 && resp.Rejected == 0 && resp.Quarantined == 0:
+		status = http.StatusBadRequest
+	case resp.Accepted == 0 && resp.Quarantined > 0 && resp.Invalid == 0 && resp.Rejected == 0:
+		status = http.StatusUnprocessableEntity
+	case resp.Accepted == 0 && resp.Rejected > 0:
+		status = http.StatusServiceUnavailable
+	case resp.Accepted > 0 && (resp.Invalid > 0 || resp.Rejected > 0 || resp.Quarantined > 0):
+		status = http.StatusMultiStatus
+	case resp.Accepted == 0 && (resp.Invalid > 0 || resp.Quarantined > 0):
+		// Every event failed with a mix of invalid and quarantined outcomes.
+		// Quarantined wins (matching Response.Finalize precedence), i.e. 422.
+		status = http.StatusUnprocessableEntity
+	}
+	return status
 }
