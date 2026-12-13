@@ -41,8 +41,8 @@ CONTRACT = {
         "default_max_retries": 3,
         "default_total_attempts": 4,
         "default_base_delay_ms": 100,
-        "default_max_delay_ms": 5000,
-        "default_timeout_ms": 10000,
+        "default_max_delay_ms": 30000,
+        "default_timeout_ms": 5000,
     },
 }
 
