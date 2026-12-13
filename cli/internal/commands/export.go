@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -35,7 +36,7 @@ func ExportCommand(cfg config.Config, args []string) error {
 		return fmt.Errorf("unsupported table %q: scoped collector export only supports \"events\"", safeTable)
 	}
 
-	result, err := client.QueryScoped(cfg.CollectorURL, client.ScopedQueryRequest{
+	result, err := client.QueryScopedContext(collectorScopeContext(context.Background(), cfg), cfg.CollectorURL, client.ScopedQueryRequest{
 		Limit: *limit,
 	})
 	if err != nil {

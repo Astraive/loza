@@ -75,7 +75,7 @@ func TestDoctorReadOnlyCollectorOnlySkipsCortexAndAvoidsWrites(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		pathsHit       = map[string]int{}
-		querySQL       string
+		queryBody      map[string]any
 		validateCalled bool
 	)
 
@@ -87,32 +87,32 @@ func TestDoctorReadOnlyCollectorOnlySkipsCortexAndAvoidsWrites(t *testing.T) {
 		switch r.URL.Path {
 		case "/health", "/ready":
 			w.WriteHeader(http.StatusOK)
-		case "/status":
+		case "/collectors/default/status":
+			if r.Header.Get("X-Loza-Env") != "default" {
+				t.Errorf("status missing X-Loza-Env=default, got %q", r.Header.Get("X-Loza-Env"))
+			}
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/validate":
+		case "/collectors/default/validate":
 			mu.Lock()
 			validateCalled = true
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"valid":true}`))
-		case "/query":
-			var req struct {
-				Engine string `json:"engine"`
-				Query  string `json:"query"`
-			}
+		case "/collectors/default/query":
+			var req map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			mu.Lock()
-			querySQL = req.Query
+			queryBody = req
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
 		case "/metrics":
 			_, _ = w.Write([]byte("loza_collector_events_accepted_total 0\n"))
-		case "/events":
-			t.Errorf("default doctor must not write synthetic events to POST /events")
+		case "/collectors/default/events":
+			t.Errorf("default doctor must not write synthetic events to POST /collectors/default/events")
 			w.WriteHeader(http.StatusAccepted)
 		default:
 			t.Errorf("unexpected collector path %s", r.URL.Path)
@@ -137,13 +137,19 @@ func TestDoctorReadOnlyCollectorOnlySkipsCortexAndAvoidsWrites(t *testing.T) {
 		t.Fatalf("DoctorCommand failed on collector-only workspace: %v\noutput:\n%s", err, out)
 	}
 	if !validateCalled {
-		t.Fatal("expected doctor to call POST /validate")
+		t.Fatal("expected doctor to call POST /collectors/default/validate")
 	}
-	if querySQL != "SELECT 1" {
-		t.Fatalf("query SQL = %q, want %q", querySQL, "SELECT 1")
+	if _, hasQuery := queryBody["query"]; hasQuery {
+		t.Fatalf("doctor query must not send raw query field: %#v", queryBody)
 	}
-	if pathsHit["/events"] != 0 {
-		t.Fatalf("expected zero POST /events calls, got %d", pathsHit["/events"])
+	if _, hasSQL := queryBody["sql"]; hasSQL {
+		t.Fatalf("doctor query must not send raw sql field: %#v", queryBody)
+	}
+	if queryBody["limit"] != float64(1) {
+		t.Fatalf("doctor query body = %#v, want limit=1", queryBody)
+	}
+	if pathsHit["/collectors/default/events"] != 0 {
+		t.Fatalf("expected zero POST /collectors/default/events calls, got %d", pathsHit["/collectors/default/events"])
 	}
 	if !strings.Contains(out, "SKIP  cortex health") || !strings.Contains(out, "SKIP  cortex ready") {
 		t.Fatalf("expected SKIP output for unconfigured Cortex checks, got:\n%s", out)
@@ -158,13 +164,13 @@ func TestDoctorProbeIngestFlagSendsSyntheticEvent(t *testing.T) {
 		switch r.URL.Path {
 		case "/health", "/ready":
 			w.WriteHeader(http.StatusOK)
-		case "/status":
+		case "/collectors/default/status":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/validate":
+		case "/collectors/default/validate":
 			_, _ = w.Write([]byte(`{"valid":true}`))
-		case "/query":
-			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
-		case "/events":
+		case "/collectors/default/query":
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
+		case "/collectors/default/events":
 			ingestHits++
 			w.WriteHeader(http.StatusAccepted)
 			_, _ = w.Write([]byte(`{"status":"accepted"}`))
@@ -197,12 +203,12 @@ func TestDoctorCortexFlagForcesCortexChecks(t *testing.T) {
 		switch r.URL.Path {
 		case "/health", "/ready":
 			w.WriteHeader(http.StatusOK)
-		case "/status":
+		case "/collectors/default/status":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/validate":
+		case "/collectors/default/validate":
 			_, _ = w.Write([]byte(`{"valid":true}`))
-		case "/query":
-			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
+		case "/collectors/default/query":
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
 		case "/metrics":
 			_, _ = w.Write([]byte("loza_collector_events_accepted_total 0\n"))
 		default:

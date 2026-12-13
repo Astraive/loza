@@ -32,6 +32,18 @@ func SetAllowedOrigins(rawURLs ...string) {
 	allowedOriginsMu.Unlock()
 }
 
+// AddAllowedOrigin adds a single origin to the existing allowlist without
+// removing previously configured origins.
+func AddAllowedOrigin(rawURL string) {
+	origin, ok := normalizeOrigin(rawURL)
+	if !ok {
+		return
+	}
+	allowedOriginsMu.Lock()
+	allowedOrigins[origin] = struct{}{}
+	allowedOriginsMu.Unlock()
+}
+
 // IsAllowedURL reports whether raw is an http(s) URL whose origin is in the
 // configured allowlist. It is used to gate arbitrary fetch targets such as
 // the cortex ingest --url flag, preventing SSRF to unconfigured hosts.

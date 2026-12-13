@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -118,6 +119,14 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 		fc.Auth.Tokens = nil
 		fc.Storage.AllowUnencrypted = true
 		fc.LQL.Optional = true
+		if lqlPath, lookErr := exec.LookPath("lql"); lookErr == nil && strings.TrimSpace(lqlPath) != "" {
+			if strings.TrimSpace(fc.LQL.Binary) == "" {
+				fc.LQL.Binary = lqlPath
+			} else if _, statErr := os.Stat(fc.LQL.Binary); statErr != nil {
+				fc.LQL.Binary = lqlPath
+			}
+			fc.LQL.Enabled = true
+		}
 	}
 
 	if set["addr"] && *addr != "" {
