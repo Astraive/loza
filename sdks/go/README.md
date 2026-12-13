@@ -32,7 +32,6 @@ Optional modules:
 ```bash
 go get github.com/astraive/loza/sdks/go/src/middleware
 go get github.com/astraive/loza/sdks/go/src/integrations
-go get github.com/astraive/loza/sdks/go/src/sinks/httpbatch
 ```
 
 ## Credential transport security
@@ -110,15 +109,15 @@ logger, _ := loza.CreateLoza(loza.Config{
     Service:      "checkout-api",
     CollectorURL: "http://localhost:9308",
 })
-logger.Info(ctx, "payment processed")
+logger.Info("payment processed")
 
 // Or use the idiomatic Go alias
 logger, _ := loza.New(loza.Config{Service: "checkout-api"})
-logger.Info(ctx, "payment processed")
+logger.Info("payment processed")
 
 // Alias -- same config as default, loza.alias metadata
 audit, _ := loza.Alias("audit-service")
-audit.Info(ctx, "permission changed")
+audit.Info("permission changed")
 ```
 
 ## API Stability (v1)

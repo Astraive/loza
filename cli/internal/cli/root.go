@@ -171,7 +171,7 @@ var commandRegistry = []CommandSpec{
 		Name:     "query",
 		Category: categoryDataPlane,
 		Maturity: "stable",
-		Summary:  "Query events via LQL or SQL",
+		Summary:  "Query events via LQL (or --raw-sql for SQL)",
 		Usage:    "loza query -q <query> [flags]",
 		Flags: []string{
 			"-q QUERY          LQL query (or raw SQL with --raw-sql)",

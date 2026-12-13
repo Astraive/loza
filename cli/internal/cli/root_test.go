@@ -542,3 +542,32 @@ func TestWatchAliasDeprecatesAndMatchesTail(t *testing.T) {
 		t.Fatalf("watch stdout = %q, want identical output to tail %q", watchOut, tailOut)
 	}
 }
+
+func TestPrintHelpDocumentsLQLQueryDefault(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "loza-help-")
+	if err != nil {
+		t.Fatalf("create output capture: %v", err)
+	}
+	originalStdout := os.Stdout
+	os.Stdout = file
+	t.Cleanup(func() {
+		os.Stdout = originalStdout
+		_ = file.Close()
+	})
+
+	printHelp()
+
+	os.Stdout = originalStdout
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatalf("rewind output capture: %v", err)
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatalf("read output capture: %v", err)
+	}
+	helpText := string(raw)
+	const want = "query        Query events via LQL (or --raw-sql for SQL)"
+	if !strings.Contains(helpText, want) {
+		t.Fatalf("printHelp() output does not contain %q:\n%s", want, helpText)
+	}
+}

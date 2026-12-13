@@ -211,6 +211,225 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
                     f"{path.name}:{lineno}: checker missed {ref!r}",
                 )
 
+    def test_write_job_without_dry_run_guard_is_rejected(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  publish:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA}\n"
+        )
+        findings = check_file(workflow, "release.yml")
+        self.assertTrue(
+            any("must be guarded by 'inputs.dry_run != true'" in f for f in findings),
+            findings,
+        )
+
+    def test_verify_job_with_write_permissions_is_rejected(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  verify:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA}\n"
+        )
+        findings = check_file(workflow, "verify.yml")
+        self.assertTrue(
+            any("verification job 'verify' must not request write permissions" in f for f in findings),
+            findings,
+        )
+
+    def test_write_job_with_dependency_install_or_tests_is_rejected(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  publish:\n"
+            "    if: inputs.dry_run != true\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "    steps:\n"
+            "      - run: python -m pip install pyyaml\n"
+            "      - name: Run tests\n"
+            "        run: |\n"
+            "          go test ./...\n"
+        )
+        findings = check_file(workflow, "mixed.yml")
+        self.assertTrue(any("pip install" in f for f in findings), findings)
+        self.assertTrue(any("go test" in f for f in findings), findings)
+
+    def test_job_level_secret_env_is_rejected(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  publish:\n"
+            "    if: inputs.dry_run != true\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "    env:\n"
+            "      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA}\n"
+        )
+        findings = check_file(workflow, "secret-env.yml")
+        self.assertTrue(
+            any("binds secret in job-level env 'DOCKERHUB_TOKEN'" in f for f in findings),
+            findings,
+        )
+
+    def test_unguarded_docker_login_is_rejected(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  verify:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - name: Login to GHCR\n"
+            f"        uses: docker/login-action@{SHA}\n"
+        )
+        findings = check_file(workflow, "ghcr.yml")
+        self.assertTrue(
+            any("docker/login-action" in f and "inputs.dry_run != true" in f for f in findings),
+            findings,
+        )
+
+    def test_unguarded_caller_secret_forwarding_is_rejected(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  publish-js:\n"
+            "    uses: ./.github/workflows/npm-publish.yml\n"
+            "    secrets:\n"
+            "      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}\n"
+        )
+        findings = check_file(workflow, "caller.yml")
+        self.assertTrue(
+            any("forwards secrets without an 'inputs.dry_run != true' guard" in f for f in findings),
+            findings,
+        )
+
+    def test_valid_split_workflow_is_accepted(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "        default: false\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  verify:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA}\n"
+            "      - run: python -m pip install pyyaml\n"
+            "      - run: go test ./...\n"
+            "  publish:\n"
+            "    needs: verify\n"
+            "    if: inputs.dry_run != true\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write\n"
+            "      packages: write\n"
+            "    steps:\n"
+            f"      - uses: actions/checkout@{SHA}\n"
+            "      - name: Login to GHCR\n"
+            f"        uses: docker/login-action@{SHA}\n"
+            "        with:\n"
+            "          registry: ghcr.io\n"
+            "          username: ${{ github.actor }}\n"
+            "          password: ${{ github.token }}\n"
+        )
+        self.assertEqual(check_file(workflow, "split.yml"), [])
+
+    def test_release_workflow_mutations_fail_security_check(self) -> None:
+        workflows_dir = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+        docker_wf = (workflows_dir / "publish-docker.yml").read_text(encoding="utf-8")
+
+        # 1. Adding write permission to verify job must fail.
+        mutated_verify = docker_wf.replace(
+            "  verify:\n"
+            "    if: inputs.component == 'collector' || inputs.component == 'cortex'\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: read",
+            "  verify:\n"
+            "    if: inputs.component == 'collector' || inputs.component == 'cortex'\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: write",
+            1,
+        )
+        self.assertNotEqual(mutated_verify, docker_wf)
+        self.assertTrue(check_file(mutated_verify, "publish-docker.yml"))
+
+        # 2. Exposing a secret in job-level env must fail.
+        mutated_env = docker_wf.replace(
+            "  publish:\n"
+            "    needs: verify\n"
+            "    if: inputs.dry_run != true\n",
+            "  publish:\n"
+            "    needs: verify\n"
+            "    if: inputs.dry_run != true\n"
+            "    env:\n"
+            "      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}\n",
+            1,
+        )
+        self.assertNotEqual(mutated_env, docker_wf)
+        self.assertTrue(
+            any(
+                "job-level env" in f
+                for f in check_file(mutated_env, "publish-docker.yml")
+            )
+        )
+
+        # 3. Removing the dry_run gate from publish (guarding Login to GHCR) must fail.
+        mutated_login = docker_wf.replace("    if: inputs.dry_run != true\n", "", 1)
+        self.assertNotEqual(mutated_login, docker_wf)
+        findings = check_file(mutated_login, "publish-docker.yml")
+        self.assertTrue(any("docker/login-action" in f for f in findings), findings)
+
 
 if __name__ == "__main__":
     unittest.main()
