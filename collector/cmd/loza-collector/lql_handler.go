@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -47,6 +46,7 @@ type LQLCompileRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
+	Schema     map[string]any        `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -137,7 +137,12 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	}
 	requestID := fmt.Sprintf("lql_%d", time.Now().UTC().UnixNano())
 	var req LQLRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "payload_too_large"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": err.Error()})
 		return
 	}
@@ -165,6 +170,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		Parameters: req.Parameters,
 		Limit:      req.Limit,
 		Target:     connection.Backend(),
+		Schema:     s.lqlSchemaForConnection(connection),
 		Scope: LQLScope{
 			Collector:   scope.Name,
 			Environment: scope.Environment,

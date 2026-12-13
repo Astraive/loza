@@ -6,7 +6,7 @@ on:
     paths:
       - "loza.yaml"
       - "spec/**"
-      - "sdks/js/**"
+      - "sdks/**"
       - "collector/loza-collector.defaults.yaml"
       - "collector/Dockerfile"
       - "collector/deploy/Dockerfile.collector"
@@ -19,14 +19,14 @@ on:
     paths:
       - "loza.yaml"
       - "spec/**"
-      - ".github/workflows/spec-ci.yml"
-      - "sdks/js/**"
+      - "sdks/**"
       - "collector/loza-collector.defaults.yaml"
       - "collector/Dockerfile"
       - "collector/deploy/Dockerfile.collector"
       - "collector/deploy/docker/Dockerfile.collector"
       - "collector/deploy/helm/loza/values.yaml"
       - ".github/workflows/publish-docker.yml"
+      - ".github/workflows/spec-ci.yml"
 
 permissions:
   contents: read
@@ -55,6 +55,22 @@ jobs:
       - name: Check generated artifacts
         working-directory: spec
         run: python codegen/generate.py --check
+
+  go-unit:
+    name: Run spec Go unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            spec/go.sum
+            go.work.sum
+      - name: Run spec Go unit tests
+        working-directory: spec
+        run: go test ./...
 
   mirror-check:
     name: Verify mirror folders are in sync
@@ -143,6 +159,9 @@ jobs:
       - name: Check fixture conformance
         working-directory: spec
         run: python scripts/check_conformance.py
+      - name: Check cross-SDK fixture parity matrix
+        working-directory: spec
+        run: python conformance/runner.py --matrix
       - name: Run grouped SDK conformance
         working-directory: spec
         run: python conformance/runner.py --sdk all --group all
