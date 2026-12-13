@@ -113,12 +113,20 @@ func (*redactionTestTopologyStore) GetHistory(context.Context, string) ([]*model
 
 type redactionTestGraphStore struct{}
 
-func (*redactionTestGraphStore) SaveNode(context.Context, *models.Node) error { return nil }
+func (*redactionTestGraphStore) SaveNode(context.Context, *models.Node) error   { return nil }
+func (*redactionTestGraphStore) EnsureNode(context.Context, *models.Node) error { return nil }
 func (*redactionTestGraphStore) GetNode(context.Context, string) (*models.Node, error) {
 	return nil, errors.New("not found")
 }
 func (*redactionTestGraphStore) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
+}
+func (*redactionTestGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		res[id] = true
+	}
+	return res, nil
 }
 func (*redactionTestGraphStore) SaveEdge(context.Context, *models.Edge) error { return nil }
 func (*redactionTestGraphStore) GetEdges(context.Context, string, string) ([]*models.Edge, error) {

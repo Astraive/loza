@@ -490,6 +490,9 @@ type collectorStartupAuthPolicy struct {
 	apiKey            string
 	trustedProxies    []string
 	identityMode      string
+	jwtIssuer         string
+	jwtAudience       []string
+	jwtSubject        string
 	mtlsAllowedCNs    []string
 	mtlsAllowedDNS    []string
 	mtlsAllowedEmails []string
@@ -511,6 +514,9 @@ func startupAuthPolicy(cfg collectorConfig) collectorStartupAuthPolicy {
 		apiKey:            cfg.apiKey,
 		trustedProxies:    cfg.trustedProxies,
 		identityMode:      cfg.identityMode,
+		jwtIssuer:         cfg.jwtIssuer,
+		jwtAudience:       cfg.jwtAudience,
+		jwtSubject:        cfg.jwtSubject,
 		mtlsAllowedCNs:    cfg.mtlsAllowedCNs,
 		mtlsAllowedDNS:    cfg.mtlsAllowedDNS,
 		mtlsAllowedEmails: cfg.mtlsAllowedEmails,
@@ -940,10 +946,6 @@ func backfillLegacyOwnershipContext(ctx context.Context, db *sql.DB, cfg collect
 		return err
 	}
 	return nil
-}
-
-func autoMigrateBlueprintColumns(db *sql.DB, cfg collectorConfig) error {
-	return autoMigrateBlueprintColumnsContext(context.Background(), db, cfg)
 }
 
 func autoMigrateBlueprintColumnsContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {

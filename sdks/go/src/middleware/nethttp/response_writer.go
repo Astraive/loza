@@ -89,7 +89,7 @@ func (w *responseWriter) flush() {
 	// the tracked response open for Flusher-only writers so a later WriteHeader
 	// can still set the actual final status.
 	if f, ok := w.ResponseWriter.(interface{ FlushError() error }); ok {
-		f.FlushError()
+		_ = f.FlushError()
 		if !w.wroteHeader {
 			w.wroteHeader = true
 		}

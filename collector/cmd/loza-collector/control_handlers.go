@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -345,6 +346,11 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.handleIngestBatch(r.Context(), req.Events)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		statusCode := http.StatusServiceUnavailable
 		if ingest.IsThrottledError(err) {
 			statusCode = http.StatusTooManyRequests
@@ -428,6 +434,11 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 			}
 			res, err := s.handleIngestBatch(r.Context(), [][]byte{[]byte(raw)})
 			if err != nil {
+				var gerr *governanceError
+				if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+					return
+				}
 				statusCode := http.StatusServiceUnavailable
 				if ingest.IsThrottledError(err) {
 					statusCode = http.StatusTooManyRequests
@@ -479,6 +490,11 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 	}
 	res, err := s.handleIngestBatch(r.Context(), rawEvents)
 	if err != nil {
+		var gerr *governanceError
+		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
+			return
+		}
 		statusCode := http.StatusServiceUnavailable
 		if ingest.IsThrottledError(err) {
 			statusCode = http.StatusTooManyRequests

@@ -454,7 +454,7 @@ func TestHandleLQLAndDatabaseQueryEndToEndWithDefaultSchema(t *testing.T) {
 
 	queries := []string{
 		`from events | sort timestamp desc | take 10`,
-		`from events | where level = "error" | summarize event_count = count() by error.type | sort event_count desc | take 10`,
+		`from events | where level = "error" | summarize event_count = count() by service | sort event_count desc | take 10`,
 		`from events | summarize event_count = count() by bin(timestamp, 5m) | sort bin asc`,
 	}
 	for _, query := range queries {

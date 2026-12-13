@@ -25,17 +25,17 @@ const (
 
 // RunCollectorCommand executes the local collector binary from the collector repo.
 func RunCollectorCommand(ctx context.Context, collectorRepoPath string, args []string) error {
-	return runGoCommand(ctx, collectorRepoPath, filepath.Join(".", "cmd", "loza-collector"), args)
+	return runGoCommand(ctx, collectorRepoPath, "./cmd/loza-collector", args)
 }
 
 // RunWorkerCommand executes the local worker binary from the collector repo.
 func RunWorkerCommand(ctx context.Context, collectorRepoPath string, args []string) error {
-	return runGoCommand(ctx, collectorRepoPath, filepath.Join(".", "cmd", "loza-worker"), args)
+	return runGoCommand(ctx, collectorRepoPath, "./cmd/loza-worker", args)
 }
 
 // RunLoadgenCommand executes the local load generator from the collector repo.
 func RunLoadgenCommand(ctx context.Context, collectorRepoPath string, args []string) error {
-	return runGoCommand(ctx, collectorRepoPath, filepath.Join(".", "cmd", "loza-loadgen"), args)
+	return runGoCommand(ctx, collectorRepoPath, "./cmd/loza-loadgen", args)
 }
 
 // CheckHealth checks the collector health endpoint.
@@ -471,10 +471,6 @@ func WatchStream(ctx context.Context, baseURL string, filters map[string]string)
 		return nil, fmt.Errorf("watch returned %d: %s", resp.StatusCode, string(body))
 	}
 	return resp.Body, nil
-}
-
-func expectStatus(url string, want int) error {
-	return expectStatusContext(context.Background(), url, want)
 }
 
 func expectStatusContext(ctx context.Context, url string, want int) error {

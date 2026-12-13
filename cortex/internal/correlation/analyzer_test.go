@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -30,12 +31,20 @@ type capturingGraphStore struct {
 	edges []*models.Edge
 }
 
-func (s *capturingGraphStore) SaveNode(context.Context, *models.Node) error { return nil }
+func (s *capturingGraphStore) SaveNode(context.Context, *models.Node) error   { return nil }
+func (s *capturingGraphStore) EnsureNode(context.Context, *models.Node) error { return nil }
 func (s *capturingGraphStore) GetNode(context.Context, string) (*models.Node, error) {
 	return nil, nil
 }
 func (s *capturingGraphStore) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
+}
+func (s *capturingGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		res[id] = true
+	}
+	return res, nil
 }
 func (s *capturingGraphStore) SaveEdge(_ context.Context, e *models.Edge) error {
 	s.edges = append(s.edges, e)
@@ -53,12 +62,20 @@ type failingGraphStore struct {
 	attempts int
 }
 
-func (s *failingGraphStore) SaveNode(context.Context, *models.Node) error { return nil }
+func (s *failingGraphStore) SaveNode(context.Context, *models.Node) error   { return nil }
+func (s *failingGraphStore) EnsureNode(context.Context, *models.Node) error { return nil }
 func (s *failingGraphStore) GetNode(context.Context, string) (*models.Node, error) {
 	return nil, nil
 }
 func (s *failingGraphStore) ListNodes(context.Context, string, int) ([]*models.Node, error) {
 	return nil, nil
+}
+func (s *failingGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		res[id] = true
+	}
+	return res, nil
 }
 func (s *failingGraphStore) SaveEdge(context.Context, *models.Edge) error {
 	s.attempts++
@@ -97,6 +114,14 @@ func (s *pagedEventStore) List(_ context.Context, limit, offset int) ([]*models.
 type recordingGraphStore struct {
 	storage.GraphStore
 	edges []*models.Edge
+}
+
+func (s *recordingGraphStore) NodesExist(_ context.Context, ids []string) (map[string]bool, error) {
+	res := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		res[id] = true
+	}
+	return res, nil
 }
 
 func (s *recordingGraphStore) SaveEdge(_ context.Context, edge *models.Edge) error {
@@ -518,4 +543,109 @@ func TestAnalyzeUsesDeploymentAdjacencyWindow(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected a deployment_adjacent edge from deploy-1 to anomaly-1, got %d edges: %+v", len(graph.edges), graph.edges)
+}
+
+func TestAnalyzerDuckDBSkipsUnmaterializedNodesAndCorrelatesOnceMaterialized(t *testing.T) {
+	ctx := context.Background()
+	stor, err := storage.NewDuckDBStorage(filepath.Join(t.TempDir(), "correlation-nodes.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	deployEvt := &models.Event{
+		ID:         "corr-deploy-1",
+		Timestamp:  now.Add(-2 * time.Minute),
+		Kind:       models.EventKindDeploy,
+		Service:    "api",
+		Provenance: "collector",
+	}
+	anomA := &models.Event{
+		ID:         "corr-anom-a",
+		Timestamp:  now.Add(-time.Minute),
+		Kind:       models.EventKindLog,
+		Level:      "error",
+		Service:    "payments",
+		Provenance: "collector",
+	}
+	anomB := &models.Event{
+		ID:         "corr-anom-b",
+		Timestamp:  now.Add(-50 * time.Second),
+		Kind:       models.EventKindLog,
+		Level:      "error",
+		Service:    "inventory",
+		Provenance: "collector",
+	}
+
+	// Simulate SourceOfTruth mode where events are visible in eventStore before
+	// sync has materialized all of them into graph_nodes.
+	eventStore := &stubEventStore{events: []*models.Event{deployEvt, anomA, anomB}}
+	cfg := DefaultConfig()
+	cfg.MinCoOccurrenceCount = 1
+	analyzer := NewAnalyzer(cfg, eventStore, stor.Graph())
+
+	// Materialize only anomA; deployEvt and anomB are still absent from graph_nodes.
+	if err := stor.Graph().SaveNode(ctx, &models.Node{
+		ID:        anomA.ID,
+		Type:      models.NodeTypeLog,
+		Label:     "log",
+		CreatedAt: anomA.Timestamp,
+	}); err != nil {
+		t.Fatalf("SaveNode(anomA): %v", err)
+	}
+
+	// First pass must succeed with zero errors and write zero edges.
+	if err := analyzer.analyze(ctx); err != nil {
+		t.Fatalf("analyze with unmaterialized endpoints returned error: %v", err)
+	}
+	edges, err := stor.Graph().GetEdges(ctx, anomA.ID, "")
+	if err != nil {
+		t.Fatalf("GetEdges(anomA): %v", err)
+	}
+	if len(edges) != 0 {
+		t.Fatalf("expected 0 edges while peer nodes are unmaterialized, got %+v", edges)
+	}
+
+	// Now materialize deployEvt and anomB.
+	if err := stor.Graph().SaveNode(ctx, &models.Node{
+		ID:        deployEvt.ID,
+		Type:      models.NodeTypeDeployment,
+		Label:     "deploy",
+		CreatedAt: deployEvt.Timestamp,
+	}); err != nil {
+		t.Fatalf("SaveNode(deployEvt): %v", err)
+	}
+	if err := stor.Graph().SaveNode(ctx, &models.Node{
+		ID:        anomB.ID,
+		Type:      models.NodeTypeLog,
+		Label:     "log",
+		CreatedAt: anomB.Timestamp,
+	}); err != nil {
+		t.Fatalf("SaveNode(anomB): %v", err)
+	}
+
+	// Second pass creates both co_occurred and deployment_adjacent edges.
+	if err := analyzer.analyze(ctx); err != nil {
+		t.Fatalf("analyze after materialization returned error: %v", err)
+	}
+
+	coEdges, err := stor.Graph().GetEdges(ctx, anomA.ID, string(models.EdgeTypeCoOccurred))
+	if err != nil {
+		t.Fatalf("GetEdges(co_occurred): %v", err)
+	}
+	if len(coEdges) != 1 {
+		t.Fatalf("expected 1 co_occurred edge once both nodes exist, got %+v", coEdges)
+	}
+
+	dadjEdges, err := stor.Graph().GetEdges(ctx, deployEvt.ID, string(models.EdgeTypeDeploymentAdjacent))
+	if err != nil {
+		t.Fatalf("GetEdges(deployment_adjacent): %v", err)
+	}
+	if len(dadjEdges) != 2 {
+		t.Fatalf("expected 2 deployment_adjacent edges once all nodes exist, got %+v", dadjEdges)
+	}
 }
