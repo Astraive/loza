@@ -29,7 +29,7 @@ CONTRACT = {
     "limits": {
         "max_event_size_bytes": 65536,
         "max_batch_events": 1000,
-        "max_batch_size_bytes": 1048576,
+        "max_batch_size_bytes": 5242880,
     },
     "transport": {
         "default_content_type": "application/json",
@@ -41,8 +41,8 @@ CONTRACT = {
         "default_max_retries": 3,
         "default_total_attempts": 4,
         "default_base_delay_ms": 100,
-        "default_max_delay_ms": 10000,
-        "default_timeout_ms": 10000,
+        "default_max_delay_ms": 30000,
+        "default_timeout_ms": 5000,
     },
 }
 
