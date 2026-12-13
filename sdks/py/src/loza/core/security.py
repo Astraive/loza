@@ -6,7 +6,6 @@ from typing import Any
 
 from .config import SecurityConfig
 from .event import Attr
-from .hashing import hash_sensitive_value
 from .hashing import secure_hash
 
 
