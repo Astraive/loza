@@ -177,6 +177,87 @@ func (s *DuckDBStorage) Init(ctx context.Context) error {
 		timestamp TIMESTAMP NOT NULL,
 		notes TEXT
 	);
+
+	CREATE TABLE IF NOT EXISTS alert_monitors (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		description TEXT,
+		query TEXT NOT NULL,
+		operator TEXT NOT NULL,
+		threshold DOUBLE NOT NULL,
+		recovery_threshold DOUBLE,
+		window_expr TEXT NOT NULL,
+		interval_seconds INTEGER NOT NULL,
+		severity TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		icon TEXT,
+		channel_ids JSON,
+		state TEXT NOT NULL,
+		last_value DOUBLE,
+		last_evaluated_at TIMESTAMP,
+		last_transition_at TIMESTAMP,
+		last_error TEXT,
+		incident_id TEXT,
+		silenced_until TIMESTAMP,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_channels (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		type TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL,
+		config JSON,
+		secrets JSON,
+		created_at TIMESTAMP NOT NULL,
+		updated_at TIMESTAMP NOT NULL
+	);
+
+	CREATE TABLE IF NOT EXISTS alert_silences (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		reason TEXT,
+		created_by TEXT,
+		starts_at TIMESTAMP NOT NULL,
+		ends_at TIMESTAMP NOT NULL,
+		created_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_silences_monitor ON alert_silences(monitor_id, ends_at);
+
+	CREATE TABLE IF NOT EXISTS alert_evaluations (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		monitor_name TEXT NOT NULL,
+		severity TEXT NOT NULL,
+		state TEXT NOT NULL,
+		previous_state TEXT NOT NULL,
+		transitioned BOOLEAN NOT NULL,
+		value DOUBLE,
+		threshold DOUBLE NOT NULL,
+		duration_ms BIGINT NOT NULL,
+		error TEXT,
+		incident_id TEXT,
+		silenced BOOLEAN NOT NULL,
+		evaluated_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_evaluations_monitor ON alert_evaluations(monitor_id, evaluated_at);
+
+	CREATE TABLE IF NOT EXISTS alert_deliveries (
+		id TEXT PRIMARY KEY,
+		monitor_id TEXT NOT NULL,
+		evaluation_id TEXT,
+		channel_id TEXT NOT NULL,
+		channel_name TEXT NOT NULL,
+		channel_type TEXT NOT NULL,
+		event_type TEXT NOT NULL,
+		status TEXT NOT NULL,
+		attempts INTEGER NOT NULL,
+		http_status INTEGER,
+		error TEXT,
+		delivered_at TIMESTAMP NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_alert_deliveries_monitor ON alert_deliveries(monitor_id, delivered_at);
 	`
 
 	_, err := s.db.ExecContext(ctx, schema)
@@ -213,6 +294,10 @@ func (s *DuckDBStorage) Remediations() RemediationStore {
 
 func (s *DuckDBStorage) Feedback() FeedbackStore {
 	return &DuckDBFeedbackStore{db: s.db}
+}
+
+func (s *DuckDBStorage) Alerts() AlertStore {
+	return &DuckDBAlertStore{db: s.db}
 }
 
 type DuckDBEventStore struct {

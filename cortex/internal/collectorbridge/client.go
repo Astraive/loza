@@ -443,6 +443,11 @@ func atomicWriteFile(path string, data []byte, mode os.FileMode) (err error) {
 	return os.Rename(tempPath, path)
 }
 
+// QueryLQL executes an LQL query against Collector and returns the raw result rows.
+func (c *Client) QueryLQL(ctx context.Context, source string, parameters map[string]lqlclient.QueryValue, limit int) ([]map[string]any, error) {
+	return c.queryLQLRows(ctx, source, parameters, limit)
+}
+
 func (c *Client) queryLQLRows(ctx context.Context, source string, parameters map[string]lqlclient.QueryValue, limit int) ([]map[string]any, error) {
 	if c.lqlClient == nil {
 		if c.initErr != nil {

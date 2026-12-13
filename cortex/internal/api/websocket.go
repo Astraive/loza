@@ -4,12 +4,78 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 
 	"github.com/astraive/loza/cortex/internal/eventconv"
 	"github.com/astraive/loza/cortex/internal/middleware"
 	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
 	"github.com/gorilla/websocket"
 )
+
+type wsAlertSubscriber struct {
+	conn *websocket.Conn
+	mu   *sync.Mutex
+}
+
+type wsAlertHub struct {
+	mu          sync.RWMutex
+	subscribers map[*wsAlertSubscriber]struct{}
+}
+
+func newWSAlertHub() *wsAlertHub {
+	return &wsAlertHub{
+		subscribers: make(map[*wsAlertSubscriber]struct{}),
+	}
+}
+
+func (h *wsAlertHub) subscribe(sub *wsAlertSubscriber) {
+	if h == nil || sub == nil {
+		return
+	}
+	h.mu.Lock()
+	h.subscribers[sub] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *wsAlertHub) unsubscribe(sub *wsAlertSubscriber) {
+	if h == nil || sub == nil {
+		return
+	}
+	h.mu.Lock()
+	delete(h.subscribers, sub)
+	h.mu.Unlock()
+}
+
+func (h *wsAlertHub) broadcast(payload map[string]any) {
+	if h == nil {
+		return
+	}
+	h.mu.RLock()
+	subs := make([]*wsAlertSubscriber, 0, len(h.subscribers))
+	for sub := range h.subscribers {
+		subs = append(subs, sub)
+	}
+	h.mu.RUnlock()
+
+	msg := transportcontracts.WebSocketResponse{
+		Type: "alert_update",
+		Data: payload,
+	}
+	for _, sub := range subs {
+		sub.mu.Lock()
+		err := sub.conn.WriteJSON(msg)
+		sub.mu.Unlock()
+		if err != nil {
+			h.unsubscribe(sub)
+		}
+	}
+}
+
+func (s *Server) broadcastAlertEvent(payload map[string]any) {
+	if s.alertHub != nil {
+		s.alertHub.broadcast(payload)
+	}
+}
 
 // newCortexWSUpgrader creates a websocket upgrader with origin allowlist.
 func newCortexWSUpgrader(allowedOrigins []string) websocket.Upgrader {
@@ -35,6 +101,20 @@ func (s *Server) WebSocketHandler() http.Handler {
 		}
 		defer conn.Close()
 
+		var writeMu sync.Mutex
+		sub := &wsAlertSubscriber{conn: conn, mu: &writeMu}
+		defer func() {
+			if s.alertHub != nil {
+				s.alertHub.unsubscribe(sub)
+			}
+		}()
+
+		writeJSONMsg := func(msg transportcontracts.WebSocketResponse) {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			_ = conn.WriteJSON(msg)
+		}
+
 		// Limit maximum frame size to prevent memory exhaustion
 		conn.SetReadLimit(1 * 1024 * 1024) // 1MB max frame
 
@@ -49,15 +129,22 @@ func (s *Server) WebSocketHandler() http.Handler {
 				return
 			}
 			if s.rateLimit != nil && !s.rateLimit.Allow(apiKey, clientIP) {
-				_ = conn.WriteJSON(transportcontracts.WebSocketResponse{Type: "error", Error: "rate limit exceeded"})
+				writeJSONMsg(transportcontracts.WebSocketResponse{Type: "error", Error: "rate limit exceeded"})
+				continue
+			}
+			if req.Action == "subscribe_alerts" {
+				if s.alertHub != nil {
+					s.alertHub.subscribe(sub)
+				}
+				writeJSONMsg(transportcontracts.WebSocketResponse{Type: "result", Data: map[string]any{"subscribed": true}})
 				continue
 			}
 			resp, err := s.executeWebSocketAction(r.Context(), req)
 			if err != nil {
-				_ = conn.WriteJSON(transportcontracts.WebSocketResponse{Type: "error", Error: err.Error()})
+				writeJSONMsg(transportcontracts.WebSocketResponse{Type: "error", Error: err.Error()})
 				continue
 			}
-			_ = conn.WriteJSON(transportcontracts.WebSocketResponse{Type: "result", Data: resp})
+			writeJSONMsg(transportcontracts.WebSocketResponse{Type: "result", Data: resp})
 		}
 	})
 }
