@@ -12,8 +12,8 @@ from emitters.cortex_contract import render_cortex_contract_json
 from emitters.go import render_go_contract
 from emitters.python import render_python_contract
 from emitters.rust import render_rust_contract
-from emitters.typescript import render_typescript_contract
-from model import build_contract, build_cortex_contract
+from emitters.typescript import render_typescript_contract, render_typescript_event_contract
+from model import build_contract, build_cortex_contract, first_existing, load_json
 
 
 def format_go_source(source: str) -> str:
@@ -40,6 +40,12 @@ def main() -> int:
     spec_root = Path(args.spec_root).resolve()
     loza_contract = build_contract(spec_root)
     cortex_contract = build_cortex_contract(spec_root)
+    event_schema = load_json(
+        first_existing(
+            spec_root / "schemas" / "json" / "event.schema.json",
+            spec_root / "schema" / "event.schema.json",
+        )
+    )
 
     python_contract = render_python_contract(loza_contract)
     typescript_contract = render_typescript_contract(loza_contract)
@@ -57,6 +63,7 @@ def main() -> int:
         ),
         spec_root / "generated" / "python" / "loza_contract.py": python_contract,
         spec_root / "generated" / "rust" / "contract.rs": render_rust_contract(loza_contract),
+        spec_root / "generated" / "typescript" / "event.ts": render_typescript_event_contract(event_schema),
         spec_root / "generated" / "typescript" / "spec-contract.ts": typescript_contract,
     }
     sdk_contract = spec_root.parent / "sdks" / "py" / "src" / "loza_contract.py"

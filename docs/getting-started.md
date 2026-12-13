@@ -272,7 +272,7 @@ audit.info("permission changed");
 Use the CLI to query events stored by the collector:
 
 ```bash
-loza query --event order.created --last 10
+loza query -q 'FROM events | WHERE event = "order.created" | LIMIT 10'
 ```
 
 Example output:
@@ -286,13 +286,13 @@ order.created    my-service    8ms        order_id=ORD-12346 customer_id=CUST-79
 Query with filters:
 
 ```bash
-loza query --event order.created --attr "total_cents>5000" --last 5 --format json
+loza query -q 'FROM events | WHERE event = "order.created" AND attrs.total_cents > 5000 | LIMIT 5' --format json
 ```
 
 Tail live events as they arrive:
 
 ```bash
-loza tail --event order.created
+loza tail --service my-service --kind http --level info
 ```
 
 ## 4. Next Steps
