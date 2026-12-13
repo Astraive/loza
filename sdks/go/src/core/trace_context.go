@@ -4,6 +4,8 @@ import (
 	cr "crypto/rand"
 	"encoding/hex"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -86,6 +88,12 @@ func GenerateTraceContext() TraceContext {
 			fillFallback(buf[:])
 		}
 	}
+	if isAllZero(buf[:16]) {
+		fillFallback(buf[:16])
+	}
+	if isAllZero(buf[16:24]) {
+		fillFallback(buf[16:24])
+	}
 	return TraceContext{
 		TraceID: hex.EncodeToString(buf[:16]),
 		SpanID:  hex.EncodeToString(buf[16:24]),
@@ -110,6 +118,9 @@ func GenerateTraceID() string {
 			fillFallback(b[:])
 		}
 	}
+	if isAllZero(b[:]) {
+		fillFallback(b[:])
+	}
 	return hex.EncodeToString(b[:])
 }
 
@@ -130,6 +141,9 @@ func GenerateSpanID() string {
 		if _, err := readEntropy(b[:]); err != nil {
 			fillFallback(b[:])
 		}
+	}
+	if isAllZero(b[:]) {
+		fillFallback(b[:])
 	}
 	return hex.EncodeToString(b[:])
 }
@@ -168,4 +182,115 @@ func IsValidSpanID(spanID string) bool {
 		}
 	}
 	return !allZeros
+}
+
+func isASCIIHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeHexLower(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func isValidTraceVersion(version string) bool {
+	v := strings.TrimSpace(version)
+	if len(v) != 2 || !isASCIIHex(v) {
+		return false
+	}
+	return !strings.EqualFold(v, "ff")
+}
+
+// IsValidTraceFlags reports whether flags is a valid 2-character hex W3C trace-flags value.
+func IsValidTraceFlags(flags string) bool {
+	f := strings.TrimSpace(flags)
+	return len(f) == 2 && isASCIIHex(f)
+}
+
+// IsSampledTraceFlags returns (sampled, true) if flags is a valid 2-character hex
+// W3C trace-flags value, checking bit 0 (`flags & 0x01`). Returns (false, false) if invalid.
+func IsSampledTraceFlags(flags string) (bool, bool) {
+	f := strings.TrimSpace(flags)
+	if !IsValidTraceFlags(f) {
+		return false, false
+	}
+	val, err := strconv.ParseUint(f, 16, 8)
+	if err != nil {
+		return false, false
+	}
+	return (val & 0x01) != 0, true
+}
+
+// W3CTraceContext represents a parsed W3C Trace Context (`traceparent` + optional `tracestate`).
+type W3CTraceContext struct {
+	Version    string
+	TraceID    string
+	SpanID     string
+	TraceFlags string
+	TraceState string
+}
+
+// IsSampled reports whether the W3C sampled bit (`trace_flags & 0x01`) is set.
+func (c W3CTraceContext) IsSampled() bool {
+	sampled, ok := IsSampledTraceFlags(c.TraceFlags)
+	return ok && sampled
+}
+
+// Traceparent formats the context as a canonical lowercase W3C traceparent header.
+func (c W3CTraceContext) Traceparent() (string, bool) {
+	return FormatTraceparent(c.TraceID, c.SpanID, c.TraceFlags, c.Version)
+}
+
+// ParseTraceparent parses and validates a W3C traceparent header value.
+// Returns (ctx, true) on valid input with all hex fields normalized to lowercase,
+// or (zero, false) on malformed input.
+func ParseTraceparent(header string) (W3CTraceContext, bool) {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return W3CTraceContext{}, false
+	}
+	parts := strings.Split(trimmed, "-")
+	if len(parts) != 4 {
+		return W3CTraceContext{}, false
+	}
+	version, traceID, spanID, flags := parts[0], parts[1], parts[2], parts[3]
+	if !isValidTraceVersion(version) || !IsValidTraceID(traceID) || !IsValidSpanID(spanID) || !IsValidTraceFlags(flags) {
+		return W3CTraceContext{}, false
+	}
+	return W3CTraceContext{
+		Version:    strings.ToLower(version),
+		TraceID:    strings.ToLower(traceID),
+		SpanID:     strings.ToLower(spanID),
+		TraceFlags: strings.ToLower(flags),
+	}, true
+}
+
+// FormatTraceparent formats a W3C traceparent header value, normalizing hex to lowercase.
+// Empty version defaults to "00" and empty traceFlags defaults to "01".
+func FormatTraceparent(traceID, spanID, traceFlags, version string) (string, bool) {
+	tid := strings.TrimSpace(traceID)
+	sid := strings.TrimSpace(spanID)
+	if !IsValidTraceID(tid) || !IsValidSpanID(sid) {
+		return "", false
+	}
+	ver := strings.TrimSpace(version)
+	if ver == "" {
+		ver = "00"
+	}
+	if !isValidTraceVersion(ver) {
+		return "", false
+	}
+	fl := strings.TrimSpace(traceFlags)
+	if fl == "" {
+		fl = "01"
+	}
+	if !IsValidTraceFlags(fl) {
+		return "", false
+	}
+	return strings.ToLower(ver) + "-" + strings.ToLower(tid) + "-" + strings.ToLower(sid) + "-" + strings.ToLower(fl), true
 }

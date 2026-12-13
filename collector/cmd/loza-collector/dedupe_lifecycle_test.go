@@ -541,8 +541,8 @@ func TestOTLPAndGRPCRetryAndInFlightBehavior(t *testing.T) {
 
 		close(block)
 		<-done
-		if firstCode.Load() != http.StatusAccepted {
-			t.Fatalf("expected 202 for retried OTLP request, got %d", firstCode.Load())
+		if firstCode.Load() != http.StatusOK {
+			t.Fatalf("expected 200 for retried OTLP request, got %d", firstCode.Load())
 		}
 		if sink.count() != 1 {
 			t.Fatalf("expected 1 sink write after OTLP retry, got %d", sink.count())

@@ -146,7 +146,7 @@ POST /graphql   reader
 GET  /ws        reader
 ```
 
-GraphQL supports release-provided incident/event/signature/graph/remediation queries. WebSocket clients subscribe to the live event stream using the protocol and message shape documented by the installed release. Do not expose either surface without authentication and connection/resource limits.
+GraphQL supports release-provided incident/event/signature/graph/remediation queries. WebSocket (`GET /ws` on the shared HTTP port `9312`) implements an action-based JSON RPC protocol supporting `healthz`, `ingest_event` (requires `writer` role), `reconstruct`, `service_graph`, `incident_graph`, and `graphql`, returning `{"type":"result","data":...}` or `{"type":"error","error":...}` frames. Do not expose either surface without authentication and connection/resource limits.
 
 ## CLI operations
 
