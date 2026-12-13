@@ -172,6 +172,14 @@ pub mod axum_impl {
             .to_string();
         let remote_ip = remote_ip_from_request(&req);
 
+        let mut header_map = std::collections::BTreeMap::new();
+        for (name, value) in req.headers() {
+            if let Ok(val) = value.to_str() {
+                header_map.insert(name.as_str().to_ascii_lowercase(), val.to_string());
+            }
+        }
+        let extracted = crate::core::client::extract_http_trace_context(&header_map);
+
         let started = Instant::now();
 
         let mut params = Params::new("http.request").with_kind("http");
@@ -179,6 +187,28 @@ pub mod axum_impl {
         params.path = Some(path);
         params.route = Some(route);
         params.service = Some(service_name);
+        if let Some(request_id) = extracted.request_id {
+            params.request_id = Some(request_id);
+        }
+        if let Some(trace_id) = extracted.trace_id {
+            params.trace_id = Some(trace_id);
+            if let Some(parent_span_id) = extracted.span_id {
+                let mut child_span_id = crate::core::span::generate_span_id();
+                while child_span_id == parent_span_id {
+                    child_span_id = crate::core::span::generate_span_id();
+                }
+                params.parent_id = Some(parent_span_id);
+                params.span_id = Some(child_span_id);
+            } else {
+                params.span_id = Some(crate::core::span::generate_span_id());
+            }
+        } else {
+            params.trace_id = Some(crate::core::span::generate_trace_id());
+            params.span_id = Some(crate::core::span::generate_span_id());
+        }
+        params.trace_flags = extracted.traceparent_flags;
+        params.tracestate = extracted.tracestate;
+        params.traceparent_version = extracted.traceparent_version;
         let mut ctx = logger.start_event(params);
 
         append_request_attrs(&logger, &mut ctx, &user_agent, &remote_ip);

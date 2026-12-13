@@ -69,6 +69,7 @@ impl Logger {
     pub fn try_new(config: Config) -> Result<Self, LozaError> {
         let mut config = config;
         config.validate_result()?;
+        config.redactor = config.redactor.compile_patterns()?;
         install_default_collector_sink(&mut config);
         // The metrics handle is created before the worker so the worker can report
         // asynchronous delivery failures through the same collector as the sync path.
@@ -288,7 +289,19 @@ impl Logger {
             self.notify_drop("validation");
             return Err(err);
         }
-        if !sampling::should_sample(ctx, &self.config.sampler) {
+        let sampled = match ctx
+            .effective_trace_flags()
+            .as_deref()
+            .and_then(crate::core::span::is_sampled_trace_flags)
+        {
+            Some(decision) => decision,
+            None => {
+                let decision = sampling::should_sample(ctx, &self.config.sampler);
+                ctx.set_local_trace_flags(if decision { "01" } else { "00" });
+                decision
+            }
+        };
+        if !sampled {
             ctx.mark_delivery_accepted(Some(""));
             self.metrics.record_event_dropped("sampled");
             self.notify_drop("sampled");
