@@ -560,11 +560,12 @@ func TestHandleLQLQueryValidLimits(t *testing.T) {
 			}
 
 			var payload struct {
-				Connection string           `json:"connection"`
-				Backend    string           `json:"backend"`
-				Columns    []string         `json:"columns"`
-				Rows       []map[string]any `json:"rows"`
-				RowCount   int              `json:"row_count"`
+				Connection   string           `json:"connection"`
+				Backend      string           `json:"backend"`
+				Columns      []string         `json:"columns"`
+				Rows         []map[string]any `json:"rows"`
+				RowCount     int              `json:"row_count"`
+				LimitApplied int              `json:"limit_applied"`
 			}
 			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
 				t.Fatalf("decode response JSON: %v (body=%s)", err, recorder.Body.String())
@@ -575,11 +576,14 @@ func TestHandleLQLQueryValidLimits(t *testing.T) {
 			if payload.RowCount != 1 || len(payload.Rows) != 1 || payload.Rows[0]["value"] != "ok" {
 				t.Fatalf("unexpected rows payload: %+v", payload)
 			}
+			if payload.LimitApplied != limit {
+				t.Fatalf("limit_applied = %d, want %d", payload.LimitApplied, limit)
+			}
 			if compiler.calls != 1 {
 				t.Fatalf("compiler calls = %d, want 1", compiler.calls)
 			}
-			if compiler.lastReq.Limit != limit {
-				t.Fatalf("compiled limit = %d, want %d", compiler.lastReq.Limit, limit)
+			if compiler.lastReq.Limit != limit+1 {
+				t.Fatalf("compiled limit = %d, want %d (page size + 1 probe)", compiler.lastReq.Limit, limit+1)
 			}
 			if compiler.lastReq.Scope != (LQLScope{Collector: "acme", Environment: "prod"}) {
 				t.Fatalf("compiled scope = %+v, want acme/prod", compiler.lastReq.Scope)
@@ -587,8 +591,8 @@ func TestHandleLQLQueryValidLimits(t *testing.T) {
 			if connection.queries != 1 {
 				t.Fatalf("connection queries = %d, want 1", connection.queries)
 			}
-			if connection.lastLimit != limit {
-				t.Fatalf("QueryWithLimit limit = %d, want %d", connection.lastLimit, limit)
+			if connection.lastLimit != limit+1 {
+				t.Fatalf("QueryWithLimit limit = %d, want %d (page size + 1 probe)", connection.lastLimit, limit+1)
 			}
 		})
 	}
@@ -617,14 +621,23 @@ func TestHandleLQLQueryClampsOutOfRangeLimits(t *testing.T) {
 			if recorder.Code != http.StatusOK {
 				t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
 			}
+			var payload struct {
+				LimitApplied int `json:"limit_applied"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode response JSON: %v (body=%s)", err, recorder.Body.String())
+			}
+			if payload.LimitApplied != 1000 {
+				t.Fatalf("limit_applied = %d, want clamped 1000", payload.LimitApplied)
+			}
 			if compiler.calls != 1 {
 				t.Fatalf("compiler calls = %d, want 1", compiler.calls)
 			}
-			if compiler.lastReq.Limit != 1000 {
-				t.Fatalf("compiled limit = %d, want clamped 1000", compiler.lastReq.Limit)
+			if compiler.lastReq.Limit != 1001 {
+				t.Fatalf("compiled limit = %d, want 1001 (clamped 1000 + 1 probe)", compiler.lastReq.Limit)
 			}
-			if connection.lastLimit != 1000 {
-				t.Fatalf("QueryWithLimit limit = %d, want 1000", connection.lastLimit)
+			if connection.lastLimit != 1001 {
+				t.Fatalf("QueryWithLimit limit = %d, want 1001 (clamped 1000 + 1 probe)", connection.lastLimit)
 			}
 		})
 	}
