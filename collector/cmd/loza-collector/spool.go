@@ -34,6 +34,7 @@ type spoolDelivery struct {
 	endOffset   int64
 	skip        bool
 	owned       bool
+	hasSlot     bool
 }
 
 type spoolPreparedRecord struct {
@@ -60,7 +61,9 @@ func (s *collectorState) initReliability() error {
 	if s.config().reliabilityMode != "spool" && s.config().reliabilityMode != "hybrid" {
 		return nil
 	}
-	s.reliabilityCtx, s.reliabilityCancel = context.WithCancel(context.Background())
+	s.ingestCtx, s.ingestCancel = context.WithCancel(context.Background())
+	s.deliveryCtx, s.deliveryCancel = context.WithCancel(context.Background())
+	s.ingestClosed = false
 	if err := os.MkdirAll(s.config().spoolDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir spool dir: %w", err)
 	}
@@ -98,7 +101,12 @@ func (s *collectorState) initReliability() error {
 
 	s.spoolCommitCond = sync.NewCond(&s.spoolCommitMu)
 	s.deliveryOrderCond = sync.NewCond(&s.deliveryOrderMu)
-	s.deliveryQueue = make(chan spoolDelivery, s.config().deliveryQueueSize)
+	queueSize := s.config().deliveryQueueSize
+	if queueSize <= 0 {
+		queueSize = 1
+	}
+	s.deliveryQueue = make(chan spoolDelivery, queueSize)
+	s.deliverySlots = make(chan struct{}, queueSize)
 	s.deliverySpace = make(chan struct{}, 1)
 	s.deliveryWG.Add(1)
 	go s.deliveryWorker()
@@ -219,9 +227,19 @@ func (s *collectorState) saveSpoolPosition() error {
 	return nil
 }
 
+func (s *collectorState) cancelIngest() {
+	if s.ingestCancel != nil {
+		s.ingestCancel()
+	}
+}
+
 func (s *collectorState) closeReliability() {
 	s.closeOnce.Do(func() {
-		// 1. Stop accepting new group commits and wait for all in-flight commits to flush.
+		// 1. Cancel ingest admission first without holding any mutex so all
+		// producers blocked on deliverySpace or deliverySlots exit immediately.
+		s.cancelIngest()
+
+		// 2. Stop accepting new group commits and wait for all in-flight commits to flush.
 		s.spoolCommitMu.Lock()
 		s.spoolClosing = true
 		if s.spoolCommitCond == nil {
@@ -232,7 +250,7 @@ func (s *collectorState) closeReliability() {
 		}
 		s.spoolCommitMu.Unlock()
 
-		// 2. Wait for all committed groups to finish enqueueing into deliveryQueue
+		// 3. Wait for all committed groups to finish enqueueing into deliveryQueue
 		// while deliveryWorker is still draining it.
 		s.spoolMu.Lock()
 		finalSeq := s.spoolNextCommitSeq
@@ -247,15 +265,23 @@ func (s *collectorState) closeReliability() {
 		}
 		s.deliveryOrderMu.Unlock()
 
-		// 3. Close deliveryQueue and wait for deliveryWorker to drain all queued items.
-		if s.deliveryQueue != nil {
+		// 4. Mark ingest closed and close deliveryQueue under enqueueMu so no
+		// producer can send on a closed channel.
+		s.enqueueMu.Lock()
+		s.ingestClosed = true
+		hasQueue := s.deliveryQueue != nil
+		if hasQueue {
 			close(s.deliveryQueue)
+		}
+		s.enqueueMu.Unlock()
+
+		// 5. Wait for deliveryWorker to finish draining all already-enqueued
+		// items while deliveryCtx remains active.
+		if hasQueue {
 			s.deliveryWG.Wait()
-			s.deliveryQueue = nil
-			s.deliverySpace = nil
 		}
 
-		// 4. Flush final .pos checkpoint before closing spool file and sinks.
+		// 6. Flush final .pos checkpoint before closing spool file and sinks.
 		s.spoolMu.Lock()
 		if s.spoolPosDirty && s.spoolFile != nil {
 			if err := s.flushSpoolPositionLocked(time.Now()); err != nil {
@@ -264,16 +290,22 @@ func (s *collectorState) closeReliability() {
 		}
 		s.spoolMu.Unlock()
 
-		if s.reliabilityCancel != nil {
-			s.reliabilityCancel()
-			s.reliabilityCancel = nil
+		// 7. Cancel deliveryCtx after deliveryWorker has exited.
+		if s.deliveryCancel != nil {
+			s.deliveryCancel()
 		}
+
+		// 5. Close spoolFile under spoolMu.
+		s.spoolMu.Lock()
 		if s.spoolFile != nil {
 			if err := s.spoolFile.Close(); err != nil {
 				logJSON("error", "spool_close_failed", map[string]any{"error": err.Error()})
 			}
 			s.spoolFile = nil
 		}
+		s.spoolMu.Unlock()
+
+		// 6. Close processor under processorMu.
 		// Hold the write lock for the whole teardown so it is mutually
 		// exclusive with the RLock-held Process/WriteDLQ call sites. Closing
 		// the processor while a request holds a reference to it would either
@@ -323,15 +355,15 @@ func (s *collectorState) appendSpool(raw []byte) (spoolDelivery, error) {
 	return s.appendPreparedSpoolLocked(rec)
 }
 
-func (s *collectorState) appendAndEnqueueSpool(raw []byte) error {
-	errs := s.appendAndEnqueueSpoolBatch([][]byte{raw})
+func (s *collectorState) appendAndEnqueueSpool(ctx context.Context, raw []byte) error {
+	errs := s.appendAndEnqueueSpoolBatch(ctx, [][]byte{raw})
 	if len(errs) > 0 {
 		return errs[0]
 	}
 	return nil
 }
 
-func (s *collectorState) appendAndEnqueueSpoolBatch(raws [][]byte) []error {
+func (s *collectorState) appendAndEnqueueSpoolBatch(ctx context.Context, raws [][]byte) []error {
 	if len(raws) == 0 {
 		return nil
 	}
@@ -356,12 +388,33 @@ func (s *collectorState) appendAndEnqueueSpoolBatch(raws [][]byte) []error {
 	if len(prepared) == 0 {
 		return errs
 	}
+	if s.deliveryQueue == nil {
+		initErr := errors.New("delivery queue is not initialized")
+		for _, rec := range prepared {
+			errs[rec.origIdx] = initErr
+		}
+		return errs
+	}
+
+	// Reserve capacity for the first record before committing to spool so
+	// request cancellation or shutdown aborts promptly without writing orphaned
+	// records to disk while the delivery queue is saturated.
+	firstSize := int64(len(prepared[0].payload))
+	if err := s.reserveDeliveryCapacity(ctx, firstSize, false); err != nil {
+		enqErr := fmt.Errorf("enqueue durable spool record: %w", err)
+		for _, rec := range prepared {
+			errs[rec.origIdx] = enqErr
+		}
+		return errs
+	}
 
 	req := &spoolCommitRequest{
 		records: prepared,
 		done:    make(chan struct{}),
 	}
 	if err := s.submitSpoolCommit(req); err != nil {
+		s.releaseDeliverySlot()
+		s.releaseDeliveryBytes(firstSize)
 		for _, rec := range prepared {
 			errs[rec.origIdx] = err
 		}
@@ -370,7 +423,10 @@ func (s *collectorState) appendAndEnqueueSpoolBatch(raws [][]byte) []error {
 
 	// Copy commit errors back and enqueue committed items in offset order outside spoolMu.
 	if req.hasSeq {
-		s.enqueueDeliveryOrdered(req.seq, req.items, req.errs)
+		s.enqueueDeliveryOrdered(ctx, req.seq, req.items, req.errs, firstSize)
+	} else {
+		s.releaseDeliverySlot()
+		s.releaseDeliveryBytes(firstSize)
 	}
 	for j, rec := range prepared {
 		if req.errs[j] != nil {
@@ -552,7 +608,7 @@ func (s *collectorState) commitSpoolGroup(batch []*spoolCommitRequest) {
 	}
 }
 
-func (s *collectorState) enqueueDeliveryOrdered(seq uint64, items []spoolDelivery, errs []error) {
+func (s *collectorState) enqueueDeliveryOrdered(ctx context.Context, seq uint64, items []spoolDelivery, errs []error, preReservedSize int64) {
 	s.deliveryOrderMu.Lock()
 	if s.deliveryOrderCond == nil {
 		s.deliveryOrderCond = sync.NewCond(&s.deliveryOrderMu)
@@ -569,13 +625,90 @@ func (s *collectorState) enqueueDeliveryOrdered(seq uint64, items []spoolDeliver
 		s.deliveryOrderMu.Unlock()
 	}()
 
+	preReservedConsumed := false
 	for j := range items {
 		if errs[j] != nil || items[j].endOffset <= items[j].startOffset {
+			if j == 0 && !preReservedConsumed {
+				preReservedConsumed = true
+				s.releaseDeliverySlot()
+				s.releaseDeliveryBytes(preReservedSize)
+			}
 			continue
 		}
-		if err := s.enqueueDeliveryOwned(items[j]); err != nil {
+		if j == 0 && !preReservedConsumed {
+			preReservedConsumed = true
+			if err := s.sendPreReservedDelivery(ctx, items[j], preReservedSize); err != nil {
+				errs[j] = fmt.Errorf("enqueue durable spool record: %w", err)
+			}
+			continue
+		}
+		if err := s.enqueueOrderedFollowupDelivery(ctx, items[j]); err != nil {
 			errs[j] = fmt.Errorf("enqueue durable spool record: %w", err)
 		}
+	}
+	if !preReservedConsumed {
+		s.releaseDeliverySlot()
+		s.releaseDeliveryBytes(preReservedSize)
+	}
+}
+
+func (s *collectorState) sendPreReservedDelivery(reqCtx context.Context, item spoolDelivery, reservedSize int64) error {
+	if s.deliveryQueue == nil {
+		s.releaseDeliverySlot()
+		s.releaseDeliveryBytes(reservedSize)
+		return errors.New("delivery queue is not initialized")
+	}
+	item.hasSlot = s.deliverySlots != nil
+	reqDone := doneChannel(reqCtx)
+	ingestDone := doneChannel(s.ingestCtx)
+	select {
+	case s.deliveryQueue <- item:
+		return nil
+	case <-reqDone:
+		if item.hasSlot {
+			s.releaseDeliverySlot()
+		}
+		s.releaseDeliveryBytes(reservedSize)
+		return reqCtx.Err()
+	case <-ingestDone:
+		if item.hasSlot {
+			s.releaseDeliverySlot()
+		}
+		s.releaseDeliveryBytes(reservedSize)
+		return s.ingestCtx.Err()
+	}
+}
+
+func (s *collectorState) enqueueOrderedFollowupDelivery(reqCtx context.Context, item spoolDelivery) error {
+	if err := s.validateDeliveryPayloadForQueue(item); err != nil {
+		return err
+	}
+	if s.deliveryQueue == nil {
+		return errors.New("delivery queue is not initialized")
+	}
+	if err := checkIngestCanceled(reqCtx, s.ingestCtx); err != nil {
+		return err
+	}
+
+	// Follow-up records in an already-committed batch hold the exclusive
+	// deliveryNextSeq turn. Account their bytes in queueBytes without blocking
+	// on deliverySpace so pre-spool waiters cannot starve the active sequence
+	// holder; deliveryQueue capacity still applies backpressure.
+	size := int64(len(item.payload))
+	s.metrics.queueBytes.Add(size)
+
+	item.hasSlot = false
+	reqDone := doneChannel(reqCtx)
+	ingestDone := doneChannel(s.ingestCtx)
+	select {
+	case s.deliveryQueue <- item:
+		return nil
+	case <-reqDone:
+		s.releaseDeliveryBytes(size)
+		return reqCtx.Err()
+	case <-ingestDone:
+		s.releaseDeliveryBytes(size)
+		return s.ingestCtx.Err()
 	}
 }
 
@@ -649,15 +782,109 @@ func (s *collectorState) validateDeliveryPayload(raw []byte) error {
 	return err
 }
 
+func doneChannel(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Done()
+}
+
+func checkIngestCanceled(reqCtx, ingestCtx context.Context) error {
+	if reqCtx != nil {
+		if err := reqCtx.Err(); err != nil {
+			return err
+		}
+	}
+	if ingestCtx != nil {
+		if err := ingestCtx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *collectorState) reserveDeliveryBytes(reqCtx context.Context, size int64, allowOversizeWhenEmpty bool) error {
+	ingestCtx := s.ingestCtx
+	reqDone := doneChannel(reqCtx)
+	ingestDone := doneChannel(ingestCtx)
+
+	for {
+		if err := checkIngestCanceled(reqCtx, ingestCtx); err != nil {
+			return err
+		}
+		current := s.metrics.queueBytes.Load()
+		maxBytes := s.config().maxQueueBytes
+		withinLimit := maxBytes <= 0 || current+size <= maxBytes
+		durableOversize := allowOversizeWhenEmpty && (current == 0 || len(s.deliveryQueue) == 0)
+		if withinLimit || durableOversize {
+			if s.metrics.queueBytes.CompareAndSwap(current, current+size) {
+				if maxBytes > 0 && current+size < maxBytes && s.deliverySpace != nil {
+					select {
+					case s.deliverySpace <- struct{}{}:
+					default:
+					}
+				}
+				break
+			}
+			continue
+		}
+
+		select {
+		case <-s.deliverySpace:
+		case <-reqDone:
+			return reqCtx.Err()
+		case <-ingestDone:
+			return ingestCtx.Err()
+		}
+	}
+	return nil
+}
+
+func (s *collectorState) reserveDeliveryCapacity(reqCtx context.Context, size int64, allowOversizeWhenEmpty bool) error {
+	if err := s.reserveDeliveryBytes(reqCtx, size, allowOversizeWhenEmpty); err != nil {
+		return err
+	}
+
+	ingestCtx := s.ingestCtx
+	reqDone := doneChannel(reqCtx)
+	ingestDone := doneChannel(ingestCtx)
+	if s.deliverySlots != nil {
+		if err := checkIngestCanceled(reqCtx, ingestCtx); err != nil {
+			s.releaseDeliveryBytes(size)
+			return err
+		}
+		select {
+		case s.deliverySlots <- struct{}{}:
+		case <-reqDone:
+			s.releaseDeliveryBytes(size)
+			return reqCtx.Err()
+		case <-ingestDone:
+			s.releaseDeliveryBytes(size)
+			return ingestCtx.Err()
+		}
+	}
+	return nil
+}
+
+func (s *collectorState) releaseDeliverySlot() {
+	if s.deliverySlots == nil {
+		return
+	}
+	select {
+	case <-s.deliverySlots:
+	default:
+	}
+}
+
 func (s *collectorState) enqueueDelivery(item spoolDelivery) error {
 	if !item.owned && len(item.payload) > 0 {
 		item.payload = append([]byte(nil), item.payload...)
 		item.owned = true
 	}
-	return s.enqueueDeliveryOwned(item)
+	return s.enqueueDeliveryOwned(context.Background(), item)
 }
 
-func (s *collectorState) enqueueDeliveryOwned(item spoolDelivery) error {
+func (s *collectorState) enqueueDeliveryOwned(ctx context.Context, item spoolDelivery) error {
 	if err := s.validateDeliveryPayloadForQueue(item); err != nil {
 		return err
 	}
@@ -666,36 +893,33 @@ func (s *collectorState) enqueueDeliveryOwned(item spoolDelivery) error {
 	}
 
 	size := int64(len(item.payload))
-	ctx := s.reliabilityCtx
-	if ctx == nil {
-		ctx = context.Background()
+	allowOversize := item.endOffset > item.startOffset
+	if err := s.reserveDeliveryCapacity(ctx, size, allowOversize); err != nil {
+		return err
 	}
-	for {
-		current := s.metrics.queueBytes.Load()
-		withinLimit := s.config().maxQueueBytes <= 0 ||
-			current+size <= s.config().maxQueueBytes
-		durableOversize := item.endOffset > item.startOffset && current == 0
-		if withinLimit || durableOversize {
-			if s.metrics.queueBytes.CompareAndSwap(current, current+size) {
-				break
-			}
-			continue
-		}
 
+	if s.deliverySlots == nil {
+		ingestDone := doneChannel(s.ingestCtx)
 		select {
-		case <-s.deliverySpace:
-		case <-ctx.Done():
-			return ctx.Err()
+		case s.deliveryQueue <- item:
+			return nil
+		case <-ingestDone:
+			s.releaseDeliveryBytes(size)
+			return s.ingestCtx.Err()
 		}
 	}
 
-	select {
-	case s.deliveryQueue <- item:
-		return nil
-	case <-ctx.Done():
+	item.hasSlot = true
+	s.enqueueMu.Lock()
+	if s.ingestClosed {
+		s.enqueueMu.Unlock()
+		s.releaseDeliverySlot()
 		s.releaseDeliveryBytes(size)
-		return ctx.Err()
+		return context.Canceled
 	}
+	s.deliveryQueue <- item
+	s.enqueueMu.Unlock()
+	return nil
 }
 
 func (s *collectorState) validateDeliveryPayloadForQueue(item spoolDelivery) error {
@@ -726,6 +950,9 @@ func (s *collectorState) deliveryWorker() {
 			if !ok {
 				return
 			}
+			if item.hasSlot {
+				s.releaseDeliverySlot()
+			}
 			s.releaseDeliveryBytes(int64(len(item.payload)))
 			if item.skip {
 				s.markSpoolDelivered(item)
@@ -754,7 +981,7 @@ func (s *collectorState) maybeFlushSpoolPosition(now time.Time) {
 
 func (s *collectorState) processSpoolEvent(item spoolDelivery) {
 	raw := item.payload
-	ctx := s.reliabilityCtx
+	ctx := s.deliveryCtx
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -981,7 +1208,7 @@ func (s *collectorState) replaySpool() error {
 
 		item.payload = decoded
 		item.owned = true
-		if err := s.enqueueDeliveryOwned(item); err != nil {
+		if err := s.enqueueDeliveryOwned(context.Background(), item); err != nil {
 			return fmt.Errorf("enqueue spool replay: %w", err)
 		}
 		replayCount++

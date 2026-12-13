@@ -251,7 +251,7 @@ func TestSpoolBackpressureNoDeadlockUnderRace(t *testing.T) {
 				for i := 0; i < eventsPerBatch; i++ {
 					events[i] = []byte(fmt.Sprintf(`{"event_id":"bp-%d-%d-%d","event":"x","timestamp":"2026-12-11T00:00:00Z"}`, workerID, b, i))
 				}
-				errs := state.appendAndEnqueueSpoolBatch(events)
+				errs := state.appendAndEnqueueSpoolBatch(context.Background(), events)
 				for i, err := range errs {
 					if err != nil {
 						errCh <- fmt.Errorf("worker %d batch %d event %d: %w", workerID, b, i, err)
@@ -475,7 +475,7 @@ func TestSpoolGroupCommitRollbackOnSyncFailure(t *testing.T) {
 		return f.Sync()
 	}
 
-	errs := state.appendAndEnqueueSpoolBatch([][]byte{
+	errs := state.appendAndEnqueueSpoolBatch(context.Background(), [][]byte{
 		[]byte(`{"event_id":"fail-1","event":"bad"}`),
 		[]byte(`{"event_id":"fail-2","event":"bad"}`),
 	})
@@ -500,7 +500,7 @@ func TestSpoolGroupCommitRollbackOnSyncFailure(t *testing.T) {
 	}
 
 	// Subsequent write after transient sync error succeeds cleanly.
-	errs2 := state.appendAndEnqueueSpoolBatch([][]byte{
+	errs2 := state.appendAndEnqueueSpoolBatch(context.Background(), [][]byte{
 		[]byte(`{"event_id":"recover-1","event":"good"}`),
 	})
 	if len(errs2) != 1 || errs2[0] != nil {
@@ -573,7 +573,7 @@ func BenchmarkSpoolGroupCommitFsync(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			errs := state.appendAndEnqueueSpoolBatch(batch)
+			errs := state.appendAndEnqueueSpoolBatch(context.Background(), batch)
 			for _, err := range errs {
 				if err != nil {
 					b.Errorf("appendAndEnqueueSpoolBatch: %v", err)

@@ -106,6 +106,7 @@ type databaseConnectionConfig struct {
 type collectorConfig struct {
 	configFile              string
 	configArgs              []string
+	devMode                 bool
 	readHeaderTimeout       time.Duration
 	addr                    string
 	shutdownTimeout         time.Duration
@@ -128,6 +129,7 @@ type collectorConfig struct {
 	duckDBDriver            string
 	duckDBTable             string
 	lqlEnabled              bool
+	lqlOptional             bool
 	lqlBinary               string
 	lqlExpectedProtocol     int
 	lqlExpectedCompiler     string
@@ -348,6 +350,7 @@ type collectorState struct {
 	spoolCheckpointBatchSize int
 	spoolCheckpointInterval  time.Duration
 	spoolNextCommitSeq       uint64
+	enqueueMu                sync.Mutex
 	spoolMu                  sync.Mutex
 	spoolCommitMu            sync.Mutex
 	spoolCommitCond          *sync.Cond
@@ -358,7 +361,9 @@ type collectorState struct {
 	deliveryOrderCond        *sync.Cond
 	deliveryNextSeq          uint64
 	deliveryQueue            chan spoolDelivery
+	deliverySlots            chan struct{}
 	deliverySpace            chan struct{}
+	ingestClosed             bool
 	deliveryWG               sync.WaitGroup
 	spoolFileSyncs           atomic.Int64
 	spoolPosSyncs            atomic.Int64
@@ -367,7 +372,7 @@ type collectorState struct {
 	metricsInit              sync.Once
 	metricsHTTP              http.Handler
 	dedupeCacheOnce          sync.Once
-	dedupeCache              *processing.DedupeCache
+	dedupeCache              *processing.MemoryDedupeCache
 	dedupeStore              dedupeStore
 	dlqMu                    sync.Mutex
 	tailMu                   sync.Mutex
@@ -384,8 +389,10 @@ type collectorState struct {
 	databaseConnections      map[string]database.Connection
 	databaseMetadata         map[string]database.Metadata
 	lqlCompiler              LQLCompiler
-	reliabilityCtx           context.Context
-	reliabilityCancel        context.CancelFunc
+	ingestCtx                context.Context
+	ingestCancel             context.CancelFunc
+	deliveryCtx              context.Context
+	deliveryCancel           context.CancelFunc
 	retentionStop            chan struct{}
 	closeOnce                sync.Once
 	eventBus                 eventbus.Bus

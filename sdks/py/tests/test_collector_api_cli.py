@@ -147,3 +147,42 @@ def test_cortex_client_family():
     assert hasattr(cortex, "reconstruct")
     assert hasattr(cortex, "service_graph")
     assert hasattr(cortex, "incident_graph")
+
+
+def test_tail_lines_uses_base_url_for_ingest_endpoints():
+    captured: list[tuple[str, str | None]] = []
+
+    class _TailHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            captured.append((self.path, self.headers.get("Authorization")))
+            if self.path.startswith("/tail"):
+                body = b'{"event":"tail.ok"}\n'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):  # noqa: A003
+            return
+
+    server = _serve(_TailHandler)
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        events_client = loza.CollectorClient(f"{base}/events", api_key="py-secret")
+        assert list(events_client.tail_lines(service="payments", kind="event")) == [{"event": "tail.ok"}]
+
+        ingest_client = loza.CollectorClient(f"{base}/ingest", api_key="py-secret")
+        assert list(ingest_client.tail_lines()) == [{"event": "tail.ok"}]
+
+        assert captured == [
+            ("/tail?service=payments&kind=event", "Bearer py-secret"),
+            ("/tail", "Bearer py-secret"),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
