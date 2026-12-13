@@ -237,12 +237,12 @@ func TestSpoolCrashBeforePeriodicCheckpointReplaysUnpersistedOnly(t *testing.T) 
 	for i := 0; i < 6; i++ {
 		batch[i] = []byte(fmt.Sprintf(`{"event_id":"crash-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok","seq":%d}`, i, i))
 	}
-	accepted, err := state1.handleIngestBatch(context.Background(), batch)
+	res, err := state1.handleIngestBatch(context.Background(), batch)
 	if err != nil {
 		t.Fatalf("handleIngestBatch: %v", err)
 	}
-	if accepted != 6 {
-		t.Fatalf("accepted = %d, want 6", accepted)
+	if res.Accepted != 6 {
+		t.Fatalf("accepted = %d, want 6", res.Accepted)
 	}
 
 	// Wait until event 5 is blocked in sink1 (meaning events 0..4 were delivered
@@ -339,8 +339,8 @@ func TestCloseReliabilityFlushesLatestCheckpoint(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		batch[i] = []byte(fmt.Sprintf(`{"event_id":"teardown-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok"}`, i))
 	}
-	if accepted, err := state1.handleIngestBatch(context.Background(), batch); err != nil || accepted != 4 {
-		t.Fatalf("handleIngestBatch = (%d, %v), want (4, nil)", accepted, err)
+	if res, err := state1.handleIngestBatch(context.Background(), batch); err != nil || res.Accepted != 4 {
+		t.Fatalf("handleIngestBatch = (%d, %v), want (4, nil)", res.Accepted, err)
 	}
 
 	// Wait until events 0..2 succeeded and event 3 failed.
@@ -446,12 +446,12 @@ func TestSpoolGroupCommitCoalescesAndPreservesOrder(t *testing.T) {
 				batch[i] = []byte(fmt.Sprintf(`{"event_id":"gc-%d-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok"}`, id, i))
 			}
 			<-start
-			accepted, err := state.handleIngestBatch(context.Background(), batch)
+			res, err := state.handleIngestBatch(context.Background(), batch)
 			if err != nil {
 				t.Errorf("goroutine %d handleIngestBatch error: %v", id, err)
 			}
-			if accepted != batchLen {
-				t.Errorf("goroutine %d accepted = %d, want %d", id, accepted, batchLen)
+			if res.Accepted != batchLen {
+				t.Errorf("goroutine %d accepted = %d, want %d", id, res.Accepted, batchLen)
 			}
 		}(g)
 	}
