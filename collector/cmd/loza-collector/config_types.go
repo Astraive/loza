@@ -349,7 +349,7 @@ type collectorState struct {
 	metricsInit         sync.Once
 	metricsHTTP         http.Handler
 	dedupeCacheOnce     sync.Once
-	dedupeCache         *processing.DedupeCache
+	dedupeCache         *processing.MemoryDedupeCache
 	dedupeStore         dedupeStore
 	dlqMu               sync.Mutex
 	tailMu              sync.Mutex

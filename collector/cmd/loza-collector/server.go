@@ -217,7 +217,7 @@ func runCollector(cfg collectorConfig) error {
 		fallbackSink:        fallbackSink,
 		rateLimiter:         rateLimiter,
 		rng:                 rand.New(rand.NewSource(time.Now().UnixNano())),
-		dedupeCache:         processing.NewDedupeCache(processing.DefaultMaxDedupeEntries),
+		dedupeCache:         processing.NewMemoryDedupeCache(processing.DefaultMaxDedupeEntries),
 		dedupeStore:         dedupeStore,
 		queryDB:             db,
 		queryConnection:     queryConnection,
