@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-CONTRACT = {
+CONTRACT: dict[str, Any] = {
   "product_version": "0.4.1",
   "spec_version": "v1",
   "api_version": "v1",
@@ -405,7 +405,8 @@ CONTRACT = {
   "../fixtures/behavioral/idempotency_duplicate_finish_emit.json"
 ],
   "behavioral_error_handling": [
-  "../fixtures/behavioral/error_handling_finish_error.json"
+  "../fixtures/behavioral/error_handling_finish_error.json",
+  "../fixtures/behavioral/error_handling_canonical_fields.json"
 ],
   "behavioral_config_precedence": [
   "../fixtures/behavioral/config_precedence_override.json"
@@ -450,6 +451,7 @@ CONTRACT = {
   "context_propagation_trace.json": "Behavioral contract for distributed trace and request correlation propagation",
   "idempotency_duplicate_finish_emit.json": "Behavioral contract for rejecting duplicate finish and emit calls",
   "error_handling_finish_error.json": "Behavioral contract for error outcome and error message capture",
+  "error_handling_canonical_fields.json": "Behavioral contract for canonical error fields, retriable key, 16384 stack limit, and level=error",
   "config_precedence_override.json": "Behavioral contract for explicit config overriding environment variables",
   "flush_shutdown_drain.json": "Behavioral contract for draining queued events on flush and shutdown"
 }
@@ -463,25 +465,29 @@ CONTRACT = {
   "manifest": "conformance/manifest.json"
 }
 }
-LOZA_SPEC_VERSION = CONTRACT['spec_version']
-LOZA_INGEST_API_VERSION = CONTRACT['api_version']
-LOZA_EVENT_VERSION = CONTRACT['event_version']
-MAX_EVENT_BYTES = CONTRACT['limits']['max_event_size_bytes']
-MAX_BATCH_EVENTS = CONTRACT['limits']['max_batch_events']
-MAX_BATCH_BYTES = CONTRACT['limits']['max_batch_size_bytes']
-TRANSPORT_DEFAULTS = CONTRACT['transport']
-DEFAULT_CONTENT_TYPE = TRANSPORT_DEFAULTS['default_content_type']
-DEFAULT_ENCODING = TRANSPORT_DEFAULTS['default_encoding']
-DEFAULT_COMPRESSION = TRANSPORT_DEFAULTS['default_compression']
-DEFAULT_NDJSON = TRANSPORT_DEFAULTS['default_ndjson']
-DEFAULT_BATCH_SIZE = TRANSPORT_DEFAULTS['default_batch_size']
-DEFAULT_FLUSH_INTERVAL_MS = TRANSPORT_DEFAULTS['default_flush_interval_ms']
-DEFAULT_MAX_RETRIES = TRANSPORT_DEFAULTS['default_max_retries']
-DEFAULT_TOTAL_ATTEMPTS = TRANSPORT_DEFAULTS['default_total_attempts']
-DEFAULT_BASE_DELAY_MS = TRANSPORT_DEFAULTS['default_base_delay_ms']
-DEFAULT_MAX_DELAY_MS = TRANSPORT_DEFAULTS['default_max_delay_ms']
-DEFAULT_TIMEOUT_MS = TRANSPORT_DEFAULTS['default_timeout_ms']
-RETRYABLE_HTTP_STATUSES = set(TRANSPORT_DEFAULTS['retryable_http_statuses'])
+LOZA_SPEC_VERSION: str = CONTRACT['spec_version']
+LOZA_INGEST_API_VERSION: str = CONTRACT['api_version']
+LOZA_EVENT_VERSION: str = CONTRACT['event_version']
+MAX_EVENT_BYTES: int = CONTRACT['limits']['max_event_size_bytes']
+MAX_BATCH_EVENTS: int = CONTRACT['limits']['max_batch_events']
+MAX_BATCH_BYTES: int = CONTRACT['limits']['max_batch_size_bytes']
+MAX_ATTRS_DEPTH: int = CONTRACT['limits']['max_attrs_depth']
+MAX_ATTR_KEY_LENGTH: int = CONTRACT['limits']['max_attr_key_length']
+MAX_ATTR_VALUE_LENGTH: int = CONTRACT['limits']['max_attr_value_length']
+MAX_ERROR_STACK_LENGTH: int = CONTRACT['limits']['max_error_stack_length']
+TRANSPORT_DEFAULTS: dict[str, Any] = CONTRACT['transport']
+DEFAULT_CONTENT_TYPE: str = TRANSPORT_DEFAULTS['default_content_type']
+DEFAULT_ENCODING: str = TRANSPORT_DEFAULTS['default_encoding']
+DEFAULT_COMPRESSION: bool = TRANSPORT_DEFAULTS['default_compression']
+DEFAULT_NDJSON: bool = TRANSPORT_DEFAULTS['default_ndjson']
+DEFAULT_BATCH_SIZE: int = TRANSPORT_DEFAULTS['default_batch_size']
+DEFAULT_FLUSH_INTERVAL_MS: int = TRANSPORT_DEFAULTS['default_flush_interval_ms']
+DEFAULT_MAX_RETRIES: int = TRANSPORT_DEFAULTS['default_max_retries']
+DEFAULT_TOTAL_ATTEMPTS: int = TRANSPORT_DEFAULTS['default_total_attempts']
+DEFAULT_BASE_DELAY_MS: int = TRANSPORT_DEFAULTS['default_base_delay_ms']
+DEFAULT_MAX_DELAY_MS: int = TRANSPORT_DEFAULTS['default_max_delay_ms']
+DEFAULT_TIMEOUT_MS: int = TRANSPORT_DEFAULTS['default_timeout_ms']
+RETRYABLE_HTTP_STATUSES: set[int] = set(TRANSPORT_DEFAULTS['retryable_http_statuses'])
 ALLOWED_TOP_LEVEL_FIELDS = set(CONTRACT['allowed_top_level_fields'])
 CANONICAL_FIELDS = set(CONTRACT['canonical_fields'])
 ALLOWED_KINDS = set(CONTRACT['enums']['kinds'])
