@@ -51,6 +51,12 @@ All notable changes to the LOZA Rust SDK are documented in this file.
   to preserve the old lenient behavior). `NdjsonError` is exported alongside
   `parse_lines` from `loza::utils`.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the Rust SDK release version with the v0.4.1 umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed

@@ -3,6 +3,7 @@ collector:
 auth:
   enabled: true
   header: "X-API-Key"
+  server_secret: "${COLLECTOR_AUTH_SERVER_SECRET}"
   value_env: "COLLECTOR_API_KEY"
 rate_limit:
   enabled: true

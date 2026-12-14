@@ -122,6 +122,97 @@ func InjectHTTPHeaderCarrier(ctx context.Context, header http.Header) http.Heade
 	return header
 }
 
+// ExtractedHTTPContext holds inbound HTTP correlation and W3C Trace Context fields.
+type ExtractedHTTPContext struct {
+	RequestID    string
+	TraceID      string
+	SpanID       string
+	ParentID     string
+	TraceFlags   string
+	TraceState   string
+	TraceVersion string
+	SpanContext  trace.SpanContext
+}
+
+// ExtractHTTPContextFromRequest extracts W3C traceparent/tracestate (with X-Trace-ID and
+// X-Request-ID fallback) from r and stores the active OpenTelemetry SpanContext on r.Context().
+func ExtractHTTPContextFromRequest(r *http.Request) (context.Context, ExtractedHTTPContext) {
+	if r == nil {
+		return ExtractHTTPContext(context.Background(), nil)
+	}
+	return ExtractHTTPContext(r.Context(), r.Header)
+}
+
+// ExtractHTTPContext parses W3C traceparent and tracestate headers, stores the active
+// OpenTelemetry SpanContext (including TraceState) on ctx for outbound propagation,
+// and falls back cleanly to X-Trace-ID / X-Request-ID or freshly generated IDs when
+// traceparent is absent or invalid.
+func ExtractHTTPContext(ctx context.Context, header http.Header) (context.Context, ExtractedHTTPContext) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var result ExtractedHTTPContext
+	if header != nil {
+		result.RequestID = getHeaderCI(header, "X-Request-ID")
+		if rawTP := getHeaderCI(header, "traceparent"); rawTP != "" {
+			if parsed, ok := ParseTraceparent(rawTP); ok {
+				result.TraceID = parsed.TraceID
+				result.ParentID = parsed.SpanID
+				result.SpanID = GenerateSpanID()
+				for result.SpanID == result.ParentID {
+					result.SpanID = GenerateSpanID()
+				}
+				result.TraceFlags = parsed.TraceFlags
+				result.TraceVersion = parsed.Version
+				result.TraceState = getHeaderCI(header, "tracestate")
+
+				otelCtx := propagation.TraceContext{}.Extract(ctx, propagation.HeaderCarrier(header))
+				remoteSC := trace.SpanContextFromContext(otelCtx)
+				if remoteSC.IsValid() {
+					if localSpanID, err := trace.SpanIDFromHex(result.SpanID); err == nil {
+						localSC := trace.NewSpanContext(trace.SpanContextConfig{
+							TraceID:    remoteSC.TraceID(),
+							SpanID:     localSpanID,
+							TraceFlags: remoteSC.TraceFlags(),
+							TraceState: remoteSC.TraceState(),
+							Remote:     false,
+						})
+						result.SpanContext = localSC
+						ctx = trace.ContextWithSpanContext(ctx, localSC)
+					} else {
+						result.SpanContext = remoteSC
+						ctx = trace.ContextWithSpanContext(ctx, remoteSC)
+					}
+				}
+				return ctx, result
+			}
+		}
+
+		result.TraceID = getHeaderCI(header, "X-Trace-ID")
+	}
+
+	if result.TraceID == "" {
+		result.TraceID = GenerateTraceID()
+	}
+	result.SpanID = GenerateSpanID()
+
+	if otelTraceID, err := trace.TraceIDFromHex(result.TraceID); err == nil {
+		if localSpanID, err := trace.SpanIDFromHex(result.SpanID); err == nil {
+			localSC := trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID:    otelTraceID,
+				SpanID:     localSpanID,
+				TraceFlags: trace.FlagsSampled,
+				Remote:     false,
+			})
+			result.SpanContext = localSC
+			ctx = trace.ContextWithSpanContext(ctx, localSC)
+		}
+	}
+
+	return ctx, result
+}
+
 // ExtractHTTPTraceContext extracts W3C Trace Context (`traceparent`, `tracestate`)
 // and legacy correlation headers (`X-Trace-ID`, `X-Span-ID`, `X-Request-ID`)
 // case-insensitively, interoperating with OpenTelemetry when present and falling
@@ -176,6 +267,9 @@ func ExtractHTTPHeaderAttrs(header http.Header) []Attr {
 func ExtractHTTPHeaderAttrsWithContext(ctx context.Context, header http.Header) []Attr {
 	if header == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	attrs := make([]Attr, 0, 3)
 	if rid := getHeaderCI(header, "X-Request-ID"); rid != "" {

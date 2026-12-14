@@ -406,6 +406,7 @@ export interface Params {
   spanId?: string;
   traceFlags?: string;
   tracestate?: string;
+  traceState?: string;
   traceVersion?: string;
   incidentId?: string;
   parentId?: string;
@@ -476,6 +477,7 @@ export class Event {
   spanId: string;
   traceFlags = '';
   tracestate = '';
+  traceState = '';
   traceVersion = '';
   incidentId = '';
   parentId = '';
@@ -525,7 +527,9 @@ export class Event {
     this.traceId = params.traceId || '';
     this.spanId = params.spanId || '';
     this.traceFlags = params.traceFlags || '';
-    this.tracestate = params.tracestate || '';
+    const resolvedTraceState = params.tracestate || params.traceState || '';
+    this.tracestate = resolvedTraceState;
+    this.traceState = resolvedTraceState;
     this.traceVersion = params.traceVersion || '';
     this.incidentId = params.incidentId || '';
     this.parentId = params.parentId || '';

@@ -29,6 +29,7 @@ func collectorFanoutRuntimeConfig(cfg collectorConfig) fanout.RuntimeConfig {
 		DuckDBFlushInterval:   cfg.duckDBFlushInterval,
 		DuckDBWriterLoop:      cfg.duckDBWriterLoop,
 		DuckDBWriterQueueSize: cfg.duckDBWriterQueueSize,
+		DuckDBUseAppender:     cfg.duckDBUseAppender,
 		Outputs:               cfg.fanoutOutputs,
 		EnsureSchema: func(db *sql.DB, table, rawColumn string, storeRaw bool) error {
 			schemaCfg := cfg

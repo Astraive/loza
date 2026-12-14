@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +37,9 @@ type Event struct {
 	// nextAttempt is the earliest time this event may be retried after a
 	// failed flush. It is internal state and is deliberately not serialized.
 	nextAttempt time.Time
+	// enqueuedAt records when this event entered the queue in-memory buffer
+	// so BatchTimeout is measured from the oldest ready event.
+	enqueuedAt time.Time
 }
 
 type QueueConfig struct {
@@ -108,6 +112,8 @@ type Queue struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	flushTimerWakeups atomic.Int64
+
 	wal *wal
 }
 
@@ -165,8 +171,10 @@ func NewQueue(cfg QueueConfig) (*Queue, error) {
 	q.cond = sync.NewCond(&q.mu)
 
 	if len(replayed) > 0 {
-		q.oldestEventAt = time.Now()
+		now := time.Now()
+		q.oldestEventAt = now
 		for _, evt := range replayed {
+			evt.enqueuedAt = now
 			q.events = append(q.events, evt)
 			q.queueBytes += int64(len(evt.Payload))
 			q.inflight[evt.ID] = evt
@@ -241,9 +249,11 @@ func (q *Queue) Enqueue(ctx context.Context, event Event) error {
 		}
 	}
 
+	now := time.Now()
 	if len(q.events) == 0 {
-		q.oldestEventAt = time.Now()
+		q.oldestEventAt = now
 	}
+	event.enqueuedAt = now
 	q.events = append(q.events, event)
 	q.queueBytes += payloadBytes
 	q.stateMu.Lock()
@@ -332,10 +342,12 @@ func (q *Queue) EnqueueBatch(ctx context.Context, events []Event) []error {
 		}
 	}
 
+	now := time.Now()
 	for _, event := range accepted {
 		if len(q.events) == 0 {
-			q.oldestEventAt = time.Now()
+			q.oldestEventAt = now
 		}
+		event.enqueuedAt = now
 		q.events = append(q.events, event)
 		q.queueBytes += int64(len(event.Payload))
 
@@ -386,12 +398,22 @@ func (q *Queue) flushLoop() {
 			continue
 		}
 
-		// Flush a partial batch once its oldest event has waited BatchTimeout.
-		wait := q.cfg.BatchTimeout - time.Since(q.oldestEventAt)
-		if wait < 0 {
-			wait = 0
-		}
+		readyCount, wait := q.nextFlushWaitLocked(time.Now())
+		overBatchSize := readyCount >= q.cfg.BatchSize
 		q.mu.Unlock()
+
+		if overBatchSize {
+			select {
+			case <-q.stopCh:
+				q.markClosed()
+				return
+			default:
+			}
+			if err := q.doFlush(); err != nil {
+				log.Printf("queue flush error: %v", err)
+			}
+			continue
+		}
 
 		timer := time.NewTimer(wait)
 		var timedFlush bool
@@ -402,32 +424,80 @@ func (q *Queue) flushLoop() {
 			return
 		case <-ticker.C:
 			q.mu.Lock()
-			if len(q.events) > 0 && q.hasReadyEvent() {
-				q.mu.Unlock()
-				if err := q.doFlush(); err != nil {
-					log.Printf("queue flush error: %v", err)
-				}
-			} else {
-				q.mu.Unlock()
+			hasReady := len(q.events) > 0 && q.hasReadyEvent()
+			q.mu.Unlock()
+			if hasReady {
 				timedFlush = true
 			}
 		case <-q.wakeCh:
-			// A new event arrived; recompute the deadline for the oldest one.
+			// Queue state changed; recompute the next deadline or flush immediately.
 		case <-timer.C:
+			q.flushTimerWakeups.Add(1)
 			timedFlush = true
 		}
 		stopTimer(timer)
 
-		q.mu.Lock()
-		overBatchSize := len(q.events) >= q.cfg.BatchSize
-		q.mu.Unlock()
-
-		if timedFlush || overBatchSize {
+		if timedFlush {
 			if err := q.doFlush(); err != nil {
 				log.Printf("queue flush error: %v", err)
 			}
 		}
 	}
+}
+
+// nextFlushWaitLocked returns the number of currently ready events and how long
+// flushLoop should wait before the next timed flush. When ready events exist,
+// the wait targets the oldest ready event's BatchTimeout. When only deferred
+// events exist, the wait targets the earliest retry deadline (and for partial
+// batches, at least BatchTimeout from the oldest queued event). Callers must
+// hold q.mu.
+func (q *Queue) nextFlushWaitLocked(now time.Time) (int, time.Duration) {
+	readyCount := 0
+	var oldestReadyAt time.Time
+	var oldestAnyAt time.Time
+
+	for _, e := range q.events {
+		enq := e.enqueuedAt
+		if enq.IsZero() {
+			enq = q.oldestEventAt
+		}
+		if !enq.IsZero() && (oldestAnyAt.IsZero() || enq.Before(oldestAnyAt)) {
+			oldestAnyAt = enq
+		}
+		if !e.nextAttempt.After(now) {
+			readyCount++
+			if !enq.IsZero() && (oldestReadyAt.IsZero() || enq.Before(oldestReadyAt)) {
+				oldestReadyAt = enq
+			}
+		}
+	}
+
+	if readyCount > 0 {
+		if oldestReadyAt.IsZero() {
+			return readyCount, q.cfg.BatchTimeout
+		}
+		wait := oldestReadyAt.Add(q.cfg.BatchTimeout).Sub(now)
+		if wait < 0 {
+			wait = 0
+		}
+		return readyCount, wait
+	}
+
+	earliest := q.earliestRetry()
+	if earliest.IsZero() {
+		return 0, 0
+	}
+	deadline := earliest
+	if len(q.events) < q.cfg.BatchSize && !oldestAnyAt.IsZero() {
+		if batchDeadline := oldestAnyAt.Add(q.cfg.BatchTimeout); batchDeadline.After(deadline) {
+			deadline = batchDeadline
+		}
+	}
+	wait := deadline.Sub(now)
+	if wait < 0 {
+		wait = 0
+	}
+	return 0, wait
 }
 
 // notifyFlush wakes the flush loop after an event is buffered. The wake
@@ -587,12 +657,8 @@ func (q *Queue) doFlush() error {
 		}
 		q.events = append(q.events, retryEvents...)
 	}
-	earliest := q.earliestRetry()
 	q.mu.Unlock()
 	if len(retryEvents) > 0 {
-		if !earliest.IsZero() {
-			time.AfterFunc(time.Until(earliest), q.notifyFlush)
-		}
 		q.notifyFlush()
 	}
 
@@ -744,18 +810,18 @@ func (q *Queue) State() State {
 
 func (q *Queue) Close() error {
 	q.closeOnce.Do(func() {
-		// Signal shutdown while holding q.mu so flushLoop cannot park in
-		// cond.Wait() after the broadcast and miss the wake-up entirely.
+		// Mark closed and signal shutdown while holding q.mu so concurrent
+		// Enqueue/EnqueueBatch calls immediately return ErrQueueClosed and
+		// flushLoop cannot park in cond.Wait() after the broadcast.
 		q.mu.Lock()
+		q.closed = true
 		close(q.stopCh)
-		q.cond.Broadcast()
+		if q.cond != nil {
+			q.cond.Broadcast()
+		}
 		q.mu.Unlock()
 
 		q.wg.Wait()
-
-		q.mu.Lock()
-		q.closed = true
-		q.mu.Unlock()
 
 		// Final flush of any remaining buffered events
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -767,25 +833,26 @@ func (q *Queue) Close() error {
 			walCloseErr = q.wal.Close()
 		}
 
+		var sinkCloseErr error
+		if q.cfg.Sink != nil {
+			sinkCloseErr = q.cfg.Sink.Close(ctx)
+		}
+
 		q.mu.Lock()
 		pendingEvents, pendingBytes := len(q.events), q.queueBytes
 		q.mu.Unlock()
+
+		var drainErr error
 		if pendingEvents > 0 {
 			if flushErr != nil {
-				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes): %w", pendingEvents, pendingBytes, flushErr)
+				drainErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes): %w", pendingEvents, pendingBytes, flushErr)
+				flushErr = nil
 			} else {
-				q.closeErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
+				drainErr = fmt.Errorf("incomplete queue close: %d pending events (%d bytes)", pendingEvents, pendingBytes)
 			}
-			if walCloseErr != nil {
-				q.closeErr = errors.Join(q.closeErr, walCloseErr)
-			}
-			return
 		}
-		if flushErr != nil {
-			q.closeErr = errors.Join(flushErr, walCloseErr)
-			return
-		}
-		q.closeErr = errors.Join(q.cfg.Sink.Close(ctx), walCloseErr)
+
+		q.closeErr = errors.Join(drainErr, flushErr, walCloseErr, sinkCloseErr)
 	})
 	return q.closeErr
 }
@@ -814,10 +881,11 @@ type DiskSinkConfig struct {
 }
 
 type DiskSink struct {
-	cfg  DiskSinkConfig
-	file *os.File
-	mu   sync.Mutex
-	pos  int64
+	cfg    DiskSinkConfig
+	file   *os.File
+	mu     sync.Mutex
+	pos    int64
+	closed bool
 
 	// Unexported test hooks; default to standard os.File / os operations when nil.
 	writeFn  func([]byte) (int, error)
@@ -882,6 +950,9 @@ func (s *DiskSink) writePayload(p []byte) (int, error) {
 // ensureOpenLocked lazily reopens cfg.Path when s.file is nil (e.g. after a
 // transient rotation failure) and restores s.pos from the file size.
 func (s *DiskSink) ensureOpenLocked() error {
+	if s.closed {
+		return os.ErrClosed
+	}
 	if s.file != nil {
 		return nil
 	}
@@ -1030,6 +1101,10 @@ func (s *DiskSink) Flush(ctx context.Context) error {
 func (s *DiskSink) Close(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
 	if s.file == nil {
 		return nil
 	}

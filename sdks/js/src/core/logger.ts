@@ -24,6 +24,7 @@ import { sanitizeEvent } from './sanitize.ts';
 import { defaultRedactor, isAutoDefaultRedactor } from '../redaction/redactor.ts';
 import { EventView } from './event-view.ts';
 import type { ProcessHandle, GroupHandle, TimerHandle } from './timing.ts';
+import { extractTraceContext, getHeaderValue } from './trace-context.ts';
 
 /** Resolve the effective sink: explicit sink > HTTPBatchSink from collectorUrl > null. */
 function resolveSink(cfg: Config): Sink | null {
@@ -45,6 +46,8 @@ function resolveSink(cfg: Config): Sink | null {
       timeout: cfg.timeoutMs,
       enableCompression: cfg.enableCompression,
       statsHandler: cfg.statsHandler as StatsHandler | undefined,
+      fallbackSink: cfg.fallbackSink ?? undefined,
+      metrics: cfg.metrics ?? undefined,
     });
   }
   return null;
@@ -77,6 +80,9 @@ export class Logger {
   constructor(cfg?: Partial<Config>) {
     this.cfg = resolveConfig(cfg);
     this._resolvedSink = resolveSink(this.cfg);
+    if (this.cfg.metrics) {
+      this.cfg.metrics.setBufferCapacity(this.cfg.async.queueSize);
+    }
   }
 
   /** Create a child logger with modified config. */
@@ -109,6 +115,7 @@ export class Logger {
     // Custom attrs are applied by the Event constructor via applyAttr,
     // which tracks sensitive/hash/drop keys. See event.ts:500-504.
 
+    this.cfg.metrics?.onEventCreated();
     return ev;
   }
 
@@ -194,11 +201,41 @@ export class Logger {
   /** Finish the event with an outcome. */
   finish(ctx: Event, outcome: string, ...attrs: Attr[]): void {
     ctx.finish(outcome, ...attrs);
+    this.cfg.metrics?.onEventFinished();
   }
 
   /** Finish the event with an error. */
   finishError(ctx: Event, err: unknown, ...attrs: Attr[]): void {
     ctx.finishError(err, ...attrs);
+    this.cfg.metrics?.onEventFinished();
+  }
+
+  private getStatsHandler(): StatsHandler | null {
+    return (this.cfg.statsHandler as StatsHandler | undefined) ?? null;
+  }
+
+  private notifyEmit(ctx: Event): void {
+    try {
+      this.getStatsHandler()?.onEmit?.(ctx);
+    } catch { /* stats callbacks cannot break emit */ }
+  }
+
+  private notifyDrop(reason: string): void {
+    try {
+      this.getStatsHandler()?.onDrop?.(reason);
+    } catch { /* stats callbacks cannot break emit */ }
+  }
+
+  private notifyError(err: unknown): void {
+    try {
+      this.getStatsHandler()?.onError?.(err);
+    } catch { /* stats callbacks cannot break emit */ }
+  }
+
+  private notifyDeliveryFailed(ctx: Event, err: unknown): void {
+    try {
+      this.getStatsHandler()?.onDeliveryFailed?.(ctx, err);
+    } catch { /* stats callbacks cannot break emit */ }
   }
 
   /** Emit the event — sanitize, encode, apply redactor, deliver to sink. */
@@ -219,78 +256,104 @@ export class Logger {
       }
     } catch (err) {
       ctx.markFailedValidation();
-      (this.cfg.statsHandler as { onError?: (err: unknown) => void } | undefined)?.onError?.(err);
+      this.notifyError(err);
       throw err;
     }
 
     if (!ctx.markEmitted()) return null;
 
-    if (!sampled) {
-      (this.cfg.statsHandler as { onDrop?: (reason: string) => void } | undefined)?.onDrop?.('sampled');
-      ctx.markEmittedDone();
-      return null;
-    }
-
-    // Sanitize -> encode -> redact -> serialize. `markEmitted()` has already set
-    // `_emitted`, so any failure here must transition the event to a terminal
-    // failed state; otherwise it stays stuck in `emitting` and later emit()
-    // calls short-circuit at the idempotency guard above.
-    let encoded: string;
+    const startedMs = performance.now();
     try {
-      // Sanitize: clone + apply sensitive/hash/drop + security limits
-      const sanitized = sanitizeEvent(ctx, this.cfg.security);
-
-      // Create immutable view for schema encoding
-      const view = new EventView(sanitized);
-
-      // Encode via schema
-      let payload = this.cfg.schema.encode(view);
-
-      // Apply redactor
-      if (this.cfg.redactor) {
-        payload = this.cfg.redactor(payload);
+      if (!sampled) {
+        ctx.markEmittedDone();
+        this.cfg.metrics?.onEventDropped('sampled_out');
+        this.notifyDrop('sampled_out');
+        return null;
       }
 
-      // Serialize
-      encoded = encodeJSON(payload);
+      // Sanitize -> encode -> redact -> serialize. `markEmitted()` has already set
+      // `_emitted`, so any failure here must transition the event to a terminal
+      // failed state; otherwise it stays stuck in `emitting` and later emit()
+      // calls short-circuit at the idempotency guard above.
+      let encoded: string;
+      try {
+        // Sanitize: clone + apply sensitive/hash/drop + security limits
+        const sanitized = sanitizeEvent(ctx, this.cfg.security);
 
-      // Enforce maxEventBytes
-      const maxEventBytes = this.cfg.security.maxEventBytes;
-      if (maxEventBytes > 0) {
-        const byteLen = new TextEncoder().encode(encoded).byteLength;
-        if (byteLen > maxEventBytes) {
-          if (this.cfg.security.dropOversizedEvents) {
-            (this.cfg.statsHandler as { onDrop?: (reason: string) => void } | undefined)?.onDrop?.('oversized_event');
-            ctx.markEmittedDone();
-            return null;
+        // Create immutable view for schema encoding
+        const view = new EventView(sanitized);
+
+        // Encode via schema
+        let payload = this.cfg.schema.encode(view);
+
+        // Apply redactor
+        if (this.cfg.redactor) {
+          payload = this.cfg.redactor(payload);
+        }
+
+        // Serialize
+        encoded = encodeJSON(payload);
+
+        // Enforce maxEventBytes
+        const maxEventBytes = this.cfg.security.maxEventBytes;
+        if (maxEventBytes > 0) {
+          const byteLen = new TextEncoder().encode(encoded).byteLength;
+          if (byteLen > maxEventBytes) {
+            if (this.cfg.security.dropOversizedEvents) {
+              this.cfg.metrics?.onEventDropped('oversized_event');
+              this.notifyDrop('oversized_event');
+              ctx.markEmittedDone();
+              return null;
+            }
+            throw new Error(`event exceeds max_event_bytes (${byteLen} > ${maxEventBytes})`);
           }
-          throw new Error(`event exceeds max_event_bytes (${byteLen} > ${maxEventBytes})`);
+        }
+      } catch (err) {
+        ctx.markFailedValidation();
+        this.cfg.metrics?.onEventDropped('validation');
+        this.cfg.metrics?.onEventEmitted(false);
+        this.notifyError(err);
+        throw err;
+      }
+
+      // Deliver to sink (with single fallback attempt if primary fails)
+      const sink = this._resolvedSink;
+      if (sink) {
+        try {
+          await sink.write(encoded);
+        } catch (primaryErr) {
+          this.notifyError(primaryErr);
+          const fallback = this.cfg.fallbackSink;
+          if (fallback) {
+            try {
+              await fallback.write(encoded);
+            } catch (fallbackErr) {
+              this.notifyError(fallbackErr);
+              ctx.markDeliveryFailed();
+              this.cfg.metrics?.onEventEmitted(false);
+              this.notifyDeliveryFailed(ctx, fallbackErr);
+              const detail = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+              throw new DeliveryError(`fallback sink write failed: ${detail}`, { cause: fallbackErr });
+            }
+          } else {
+            ctx.markDeliveryFailed();
+            this.cfg.metrics?.onEventEmitted(false);
+            this.notifyDeliveryFailed(ctx, primaryErr);
+            const detail = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+            throw new DeliveryError(`sink write failed: ${detail}`, { cause: primaryErr });
+          }
         }
       }
-    } catch (err) {
-      ctx.markFailedValidation();
-      throw err;
-    }
 
-    // Deliver to sink
-    const sink = this._resolvedSink;
-    if (sink) {
-      try {
-        await sink.write(encoded);
-      } catch (err) {
-        ctx.markDeliveryFailed();
-        const stats = this.cfg.statsHandler as
-          | { onDeliveryFailed?: (event: Event, err: unknown) => void; onError?: (err: unknown) => void }
-          | undefined;
-        stats?.onError?.(err);
-        stats?.onDeliveryFailed?.(ctx, err);
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new DeliveryError(`sink write failed: ${detail}`, { cause: err });
+      ctx.markEmittedDone();
+      this.cfg.metrics?.onEventEmitted(true);
+      this.notifyEmit(ctx);
+      return encoded;
+    } finally {
+      if (this.cfg.metrics) {
+        this.cfg.metrics.observeEmitDuration((performance.now() - startedMs) / 1000);
       }
     }
-
-    ctx.markEmittedDone();
-    return encoded;
   }
 
   /** Start, run fn, finish, and emit in one call. */
@@ -456,16 +519,20 @@ export class Logger {
     return getDefault().runEvent({ event: name }, fn);
   }
 
-  /** Flush the sink. */
-  flush(): Promise<void> {
+  /** Flush the sink (and fallback sink if configured). */
+  async flush(): Promise<void> {
     const sink = this._resolvedSink;
-    if (sink) return Promise.resolve(sink.flush()) as Promise<void>;
-    return Promise.resolve();
+    if (sink) await Promise.resolve(sink.flush());
+    const fallback = this.cfg.fallbackSink;
+    if (fallback) await Promise.resolve(fallback.flush());
   }
 
-  /** Drain pending work, then close the sink. */
+  /** Drain pending work, then close the sink (and fallback sink if configured). */
   async close(): Promise<void> {
     await this.closeSink(this._resolvedSink);
+    if (this.cfg.fallbackSink) {
+      await this.closeSink(this.cfg.fallbackSink);
+    }
   }
 
   /** @internal Reset this logger and retire the previous sink. */
@@ -537,6 +604,9 @@ export class Logger {
   _reconfigure(cfg: Config): void {
     this.cfg = resolveConfig(cfg);
     this._resolvedSink = resolveSink(this.cfg);
+    if (this.cfg.metrics) {
+      this.cfg.metrics.setBufferCapacity(this.cfg.async.queueSize);
+    }
   }
 }
 
@@ -562,13 +632,13 @@ export function fromRequest(req: any, logger?: Logger): Event {
   const method = req?.method ?? req?.httpMethod ?? 'GET';
   const path = req?.path ?? req?.url ?? req?.originalUrl ?? req?.pathname ?? '/';
   const route = req?.route?.path ?? req?.route ?? req?.urlPattern ?? path;
-  const extracted = extractHeaders(req?.headers);
+  const extracted = extractTraceContext(req?.headers);
   const requestId = extracted.requestId || req?.requestId || '';
-  const traceId = extracted.traceId || req?.traceId || '';
-  const parentId = extracted.hasTraceparent ? extracted.spanId : '';
-  const spanId = extracted.hasTraceparent ? generateSpanId() : (extracted.spanId || '');
-  const userAgent = req?.headers?.['user-agent'] ?? req?.headers?.['User-Agent'] ?? req?.userAgent ?? '';
-  const referer = req?.headers?.['referer'] ?? req?.headers?.['referrer'] ?? req?.headers?.['Referer'] ?? '';
+  const traceId = extracted.fromTraceParent
+    ? extracted.traceId
+    : (getHeaderValue(req?.headers, 'x-trace-id') || req?.traceId || extracted.traceId);
+  const userAgent = getHeaderValue(req?.headers, 'user-agent') || req?.userAgent || '';
+  const referer = getHeaderValue(req?.headers, 'referer') || getHeaderValue(req?.headers, 'referrer') || '';
   const ev = l.startEvent({
     event: 'http.request',
     kind: 'http',
@@ -577,11 +647,12 @@ export function fromRequest(req: any, logger?: Logger): Event {
     route: route,
     level: 'info',
     requestId: requestId || undefined,
-    traceId: traceId || undefined,
-    spanId: spanId || undefined,
-    parentId: parentId || undefined,
+    traceId,
+    spanId: extracted.spanId,
+    parentId: extracted.parentId || undefined,
     traceFlags: extracted.traceFlags || undefined,
-    tracestate: extracted.tracestate || undefined,
+    traceState: extracted.traceState || undefined,
+    tracestate: extracted.traceState || undefined,
     traceVersion: extracted.traceVersion || undefined,
   });
   if (requestId) ev.enrich(StringAttr('request.id', requestId));

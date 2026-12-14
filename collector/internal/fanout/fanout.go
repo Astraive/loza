@@ -104,6 +104,7 @@ type RuntimeConfig struct {
 	DuckDBFlushInterval   time.Duration
 	DuckDBWriterLoop      bool
 	DuckDBWriterQueueSize int
+	DuckDBUseAppender     bool
 	Outputs               []Output
 	EnsureSchema          func(db *sql.DB, table, rawColumn string, storeRaw bool) error
 	ResolveConnection     func(output *Output) error
@@ -379,6 +380,7 @@ func NewDuckDBSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, *sql.
 		FlushInterval:   cfg.DuckDBFlushInterval,
 		WriterLoop:      cfg.DuckDBWriterLoop,
 		WriterQueueSize: cfg.DuckDBWriterQueueSize,
+		UseAppender:     cfg.DuckDBUseAppender,
 		EncryptRaw:      strings.TrimSpace(cfg.StorageEncryptionKey) != "",
 		EncryptKey:      cfg.StorageEncryptionKey,
 	})

@@ -196,8 +196,12 @@ func unaryRecoveryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
 		defer func() {
 			if r := recover(); r != nil {
+				method := ""
+				if info != nil {
+					method = info.FullMethod
+				}
 				log.Error().
-					Str("method", info.FullMethod).
+					Str("method", method).
 					Interface("panic", r).
 					Bytes("stack", debug.Stack()).
 					Msg("grpc unary handler panicked")
@@ -212,8 +216,12 @@ func streamRecoveryInterceptor() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 		defer func() {
 			if r := recover(); r != nil {
+				method := ""
+				if info != nil {
+					method = info.FullMethod
+				}
 				log.Error().
-					Str("method", info.FullMethod).
+					Str("method", method).
 					Interface("panic", r).
 					Bytes("stack", debug.Stack()).
 					Msg("grpc stream handler panicked")

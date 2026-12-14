@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -246,5 +248,229 @@ func TestDefaultHelpersRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, plain) {
 		t.Fatalf("default helpers round trip mismatch: got %q, want %q", got, plain)
+	}
+}
+
+func TestNewCipherRejectsEmptyKey(t *testing.T) {
+	for _, key := range []string{"", "   ", "\t\n"} {
+		c, err := NewCipher(key)
+		if !errors.Is(err, errEmptyKey) {
+			t.Fatalf("NewCipher(%q): expected errEmptyKey, got %v", key, err)
+		}
+		if c != nil {
+			t.Fatalf("NewCipher(%q): expected nil cipher on error", key)
+		}
+	}
+}
+
+func TestCipherRoundTripAndCompatibility(t *testing.T) {
+	const key = "reusable-cipher-test-key"
+	c, err := NewCipher(key)
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+
+	plain := []byte(`{"event_id":"evt-42","secret":"sensitive"}`)
+
+	// Default context EncryptString / DecryptBytes round-trip and interop with package-level helpers.
+	encStr, err := c.EncryptString(plain)
+	if err != nil {
+		t.Fatalf("Cipher.EncryptString: %v", err)
+	}
+	if !strings.HasPrefix(encStr, ContextPrefix) {
+		t.Fatalf("expected prefix %q, got %q", ContextPrefix, encStr)
+	}
+	decFromCipher, err := c.DecryptBytes([]byte("  " + encStr + "\n"))
+	if err != nil {
+		t.Fatalf("Cipher.DecryptBytes: %v", err)
+	}
+	if !bytes.Equal(decFromCipher, plain) {
+		t.Fatalf("round trip mismatch: got %q, want %q", decFromCipher, plain)
+	}
+	decFromFunc, err := DecryptBytes([]byte(encStr), key)
+	if err != nil {
+		t.Fatalf("DecryptBytes interop: %v", err)
+	}
+	if !bytes.Equal(decFromFunc, plain) {
+		t.Fatalf("interop mismatch: got %q, want %q", decFromFunc, plain)
+	}
+
+	// Default context EncryptBytes / DecryptBytes round-trip.
+	encBytes, err := c.EncryptBytes(plain)
+	if err != nil {
+		t.Fatalf("Cipher.EncryptBytes: %v", err)
+	}
+	decBytes, err := c.DecryptBytes(encBytes)
+	if err != nil {
+		t.Fatalf("Cipher.DecryptBytes(EncryptBytes): %v", err)
+	}
+	if !bytes.Equal(decBytes, plain) {
+		t.Fatalf("bytes round trip mismatch: got %q, want %q", decBytes, plain)
+	}
+
+	// Custom context binding.
+	ctxBlob, err := c.EncryptStringWithContext(plain, "duckdb/events/raw")
+	if err != nil {
+		t.Fatalf("Cipher.EncryptStringWithContext: %v", err)
+	}
+	decCtx, err := c.DecryptBytesWithContext([]byte(ctxBlob), "duckdb/events/raw")
+	if err != nil {
+		t.Fatalf("Cipher.DecryptBytesWithContext: %v", err)
+	}
+	if !bytes.Equal(decCtx, plain) {
+		t.Fatalf("context round trip mismatch: got %q, want %q", decCtx, plain)
+	}
+	if _, err := c.DecryptBytesWithContext([]byte(ctxBlob), "duckdb/other/raw"); err == nil {
+		t.Fatal("expected authentication error under wrong context")
+	}
+
+	// Legacy enc: ciphertext remains decryptable.
+	legacy := sealLegacy(t, plain, key)
+	decLegacy, err := c.DecryptBytes(legacy)
+	if err != nil {
+		t.Fatalf("Cipher.DecryptBytes(legacy): %v", err)
+	}
+	if !bytes.Equal(decLegacy, plain) {
+		t.Fatalf("legacy mismatch: got %q, want %q", decLegacy, plain)
+	}
+
+	// Fail closed on unprefixed plaintext.
+	if _, err := c.DecryptBytes(plain); !errors.Is(err, ErrMissingPrefix) {
+		t.Fatalf("expected ErrMissingPrefix, got %v", err)
+	}
+
+	// Fail closed on nil receiver.
+	var nilCipher *Cipher
+	if _, err := nilCipher.EncryptString(plain); !errors.Is(err, errEmptyKey) {
+		t.Fatalf("nil Cipher.EncryptString: expected errEmptyKey, got %v", err)
+	}
+	if _, err := nilCipher.DecryptBytes([]byte(encStr)); !errors.Is(err, errEmptyKey) {
+		t.Fatalf("nil Cipher.DecryptBytes: expected errEmptyKey, got %v", err)
+	}
+}
+
+func TestCipherConcurrentEncryptDecrypt(t *testing.T) {
+	c, err := NewCipher("concurrent-cipher-key")
+	if err != nil {
+		t.Fatalf("NewCipher: %v", err)
+	}
+
+	const goroutines = 16
+	const iterations = 100
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, goroutines)
+	for g := range goroutines {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			seen := make(map[string]struct{}, iterations)
+			for i := range iterations {
+				plain := []byte(fmt.Sprintf(`{"goroutine":%d,"iter":%d}`, id, i))
+				enc, err := c.EncryptString(plain)
+				if err != nil {
+					errCh <- fmt.Errorf("encrypt: %w", err)
+					return
+				}
+				if _, dup := seen[enc]; dup {
+					errCh <- fmt.Errorf("duplicate ciphertext produced for distinct seal")
+					return
+				}
+				seen[enc] = struct{}{}
+
+				dec, err := c.DecryptBytes([]byte(enc))
+				if err != nil {
+					errCh <- fmt.Errorf("decrypt: %w", err)
+					return
+				}
+				if !bytes.Equal(dec, plain) {
+					errCh <- fmt.Errorf("round trip mismatch: got %q, want %q", dec, plain)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkEncryptString(b *testing.B) {
+	const key = "benchmark-storage-encryption-key"
+	for _, size := range []int{512, 1024, 4096} {
+		plain := bytes.Repeat([]byte("a"), size)
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for i := 0; i < b.N; i++ {
+				if _, err := EncryptString(plain, key); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCipherEncryptString(b *testing.B) {
+	c, err := NewCipher("benchmark-storage-encryption-key")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, size := range []int{512, 1024, 4096} {
+		plain := bytes.Repeat([]byte("a"), size)
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for i := 0; i < b.N; i++ {
+				if _, err := c.EncryptString(plain); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDecryptBytes(b *testing.B) {
+	const key = "benchmark-storage-encryption-key"
+	for _, size := range []int{512, 1024, 4096} {
+		plain := bytes.Repeat([]byte("a"), size)
+		enc, err := EncryptBytes(plain, key)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for i := 0; i < b.N; i++ {
+				if _, err := DecryptBytes(enc, key); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkCipherDecryptBytes(b *testing.B) {
+	c, err := NewCipher("benchmark-storage-encryption-key")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, size := range []int{512, 1024, 4096} {
+		plain := bytes.Repeat([]byte("a"), size)
+		enc, err := c.EncryptBytes(plain)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for i := 0; i < b.N; i++ {
+				if _, err := c.DecryptBytes(enc); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

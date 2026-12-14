@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/sinks/internal/atrest"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -219,11 +220,15 @@ func TestWriteBatchRawMode(t *testing.T) {
 
 func TestWriteBatchEncryptedRawMode(t *testing.T) {
 	pool := &fakePgxPool{}
+	encCipher, err := atrest.NewCipher("test-storage-encryption-key")
+	if err != nil {
+		t.Fatalf("atrest.NewCipher: %v", err)
+	}
 	s := &sink{
 		pool:       pool,
 		rawQuery:   `INSERT INTO "loza_events" ("raw") VALUES ($1)`,
 		encryptRaw: true,
-		encryptKey: "test-storage-encryption-key",
+		cipher:     encCipher,
 	}
 	events := [][]byte{
 		[]byte(`{"event_id":"evt-enc-1"}`),

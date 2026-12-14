@@ -14,7 +14,12 @@ LINT_DOCS = REPO_ROOT / "scripts" / "lint-docs.sh"
 
 
 class CheckDocLinksTests(unittest.TestCase):
-    def run_checker(self, markdown: str, targets: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+    def run_checker(
+        self,
+        markdown: str,
+        targets: tuple[str, ...] = (),
+        root_targets: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as temp_dir:
             repo_root = Path(temp_dir)
             tools_dir = repo_root / "tools"
@@ -24,7 +29,13 @@ class CheckDocLinksTests(unittest.TestCase):
             shutil.copy2(CHECKER, tools_dir / CHECKER.name)
             (docs_dir / "readme.md").write_text(markdown, encoding="utf-8")
             for target in targets:
-                (docs_dir / target).write_text("target", encoding="utf-8")
+                target_path = docs_dir / target
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text("target", encoding="utf-8")
+            for target in root_targets:
+                target_path = repo_root / target
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text("target", encoding="utf-8")
 
             return subprocess.run(
                 ["bash", str(tools_dir / CHECKER.name)],
@@ -46,6 +57,26 @@ class CheckDocLinksTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("BROKEN: docs/readme.md:1 -> missing.txt", result.stdout)
         self.assertIn("BROKEN: 1 broken link(s) found", result.stdout)
+
+    def test_root_only_link_fails_from_subdirectory(self) -> None:
+        result = self.run_checker(
+            "[root-only](root-only.txt)\n",
+            root_targets=("root-only.txt",),
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("BROKEN: docs/readme.md:1 -> root-only.txt", result.stdout)
+        self.assertIn("BROKEN: 1 broken link(s) found", result.stdout)
+
+    def test_parent_relative_link_to_repo_root_passes(self) -> None:
+        result = self.run_checker(
+            "[root-only](../root-only.txt)\n",
+            root_targets=("root-only.txt",),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Checked 1 links", result.stdout)
+        self.assertIn("OK: All links valid", result.stdout)
 
     def test_heading_before_valid_link_is_ordinary_text(self) -> None:
         result = self.run_checker("# Heading\n[target](target.txt)\n", ("target.txt",))
@@ -95,6 +126,9 @@ class CheckKebabCaseAndLintDocsTests(unittest.TestCase):
                 files={
                     "AGENTS.md": "# Agents\n",
                     "README.md": "# Readme\n",
+                    "CHANGELOG.md": "# Changelog\n",
+                    "cortex/SECURITY.md": "# Security\n",
+                    "docs/api-security-v0.2.4.md": "# Historical\n",
                     "docs/valid-doc.md": "# Valid\n",
                     "docs/LEGACY_DOC.md": "# Legacy\n",
                 },
@@ -126,6 +160,8 @@ class CheckKebabCaseAndLintDocsTests(unittest.TestCase):
                 files={
                     "docs/valid-doc.md": "# Valid\n",
                     "docs/NEW_BAD_NAME.md": "# Bad\n",
+                    "spec/docs/NEW_SPEC.md": "# Bad spec\n",
+                    "docs/CamelCase.md": "# CamelCase\n",
                 },
             )
 
@@ -137,6 +173,9 @@ class CheckKebabCaseAndLintDocsTests(unittest.TestCase):
             )
             self.assertNotEqual(kebab_result.returncode, 0, kebab_result.stdout + kebab_result.stderr)
             self.assertIn("VIOLATION: docs/NEW_BAD_NAME.md", kebab_result.stdout)
+            self.assertIn("VIOLATION: spec/docs/NEW_SPEC.md", kebab_result.stdout)
+            self.assertIn("VIOLATION: docs/CamelCase.md", kebab_result.stdout)
+            self.assertIn("VIOLATIONS: 3 file(s) not using kebab-case", kebab_result.stdout)
 
             lint_result = subprocess.run(
                 ["bash", str(repo_root / "scripts" / "lint-docs.sh")],

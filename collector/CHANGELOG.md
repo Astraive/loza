@@ -27,6 +27,12 @@ All notable changes to this project are documented in this file.
 
 - Correct the Go SDK connection example to handle HTTP sink construction errors.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the Collector release version with the v0.4.1 umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Security

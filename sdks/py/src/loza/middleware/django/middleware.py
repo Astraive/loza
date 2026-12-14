@@ -4,7 +4,16 @@ import sys
 import time
 
 from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.http_context import extract_middleware_headers, extract_wsgi_headers
 from ...core.logger import reset_current_event, set_current_event
+
+
+def _extract_django_headers(request) -> dict[str, str]:
+    headers = getattr(request, "headers", None)
+    if headers:
+        return extract_middleware_headers(headers)
+    meta = getattr(request, "META", None) or {}
+    return extract_wsgi_headers(meta)
 
 
 def _route_from_match(request) -> str:
@@ -24,6 +33,7 @@ class LozaMiddleware:
 
     def __call__(self, request):
         started = time.perf_counter()
+        trace_ctx = _extract_django_headers(request)
         ctx = StartHTTPEvent(
             None,
             Params(
@@ -33,6 +43,13 @@ class LozaMiddleware:
                 path=request.path,
                 route=_route_from_match(request) or request.path,
                 service=self.service,
+                request_id=trace_ctx["request_id"],
+                trace_id=trace_ctx["trace_id"],
+                span_id=trace_ctx["span_id"],
+                parent_id=trace_ctx["parent_id"],
+                tracestate=trace_ctx["tracestate"],
+                trace_flags=trace_ctx["trace_flags"],
+                trace_version=trace_ctx["trace_version"],
             ),
         )
         token = None

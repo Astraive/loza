@@ -13,6 +13,7 @@ import {
 import type { CollectorResponse } from '../generated/spec-contract.ts';
 import { isLocalhost, isPublicDSNUsername } from '../config/dsn.ts';
 import { SDK_VERSION } from '../config/version.ts';
+import type { MetricsCollector } from '../metrics.ts';
 const gzipAsync = promisify(zlibGzip);
 
 /** Policy applied when the batch buffer reaches its configured capacity. */
@@ -32,8 +33,12 @@ export interface SinkMetrics {
   droppedOnDeliveryFailure: number;
 }
 
-/** Stats handler for collector acknowledgements. */
+/** Stats handler for logger and collector pipeline telemetry. */
 export interface StatsHandler {
+  onEmit?(event: unknown): void;
+  onDrop?(reason: string): void;
+  onError?(error: unknown): void;
+  onDeliveryFailed?(event: unknown, error: unknown): void;
   onCollectorAck?(data: {
     acks: CollectorResponse['acks'];
     errors: CollectorResponse['errors'];
@@ -214,6 +219,8 @@ export class HTTPBatchSink implements Sink {
   private batchSize: number;
   private flushIntervalMs: number;
   private statsHandler: StatsHandler | null;
+  private fallbackSink: Sink | null;
+  private metricsCollector: MetricsCollector | null;
   private _lastResponse: CollectorResponse | null = null;
 
   constructor(opts: {
@@ -242,6 +249,8 @@ export class HTTPBatchSink implements Sink {
     /** How long the block policy waits for capacity before shedding an event (ms). */
     blockTimeoutMs?: number;
     statsHandler?: StatsHandler;
+    fallbackSink?: Sink;
+    metrics?: MetricsCollector;
   }) {
     this.endpoint = opts.endpoint;
     const endpoint = new URL(this.endpoint);
@@ -279,6 +288,9 @@ export class HTTPBatchSink implements Sink {
     this.batchSize = opts.batchSize || TRANSPORT_DEFAULTS.defaultBatchSize;
     this.flushIntervalMs = opts.flushIntervalMs || TRANSPORT_DEFAULTS.defaultFlushIntervalMs;
     this.statsHandler = opts.statsHandler || null;
+    this.fallbackSink = opts.fallbackSink || null;
+    this.metricsCollector = opts.metrics || null;
+    this.metricsCollector?.setBufferCapacity(this.maxQueueSize);
   }
 
   name() { return 'httpbatch'; }
@@ -310,6 +322,7 @@ export class HTTPBatchSink implements Sink {
     } else {
       this.buffer.push(encoded);
     }
+    this.metricsCollector?.setBufferSize(this.buffer.length);
 
     if (this.buffer.length >= this.batchSize) {
       await this.flush();
@@ -354,11 +367,20 @@ export class HTTPBatchSink implements Sink {
     this._droppedEvents += count;
     if (source === 'overflow') this._droppedOnOverflow += count;
     else this._droppedOnDeliveryFailure += count;
+    for (let i = 0; i < count; i++) {
+      this.metricsCollector?.onEventDropped(source === 'overflow' ? 'capacity' : 'transport');
+    }
+    if (source === 'overflow') {
+      this.metricsCollector?.onBackpressure();
+    }
     try {
       (this.statsHandler as DeliveryFailureHandler | null)?.onBufferOverflow?.({
         dropped: count,
         policy: this.overflowPolicy,
       });
+    } catch { /* stats callbacks cannot break delivery */ }
+    try {
+      this.statsHandler?.onDrop?.(source === 'overflow' ? 'capacity' : 'transport');
     } catch { /* stats callbacks cannot break delivery */ }
   }
 
@@ -396,6 +418,7 @@ export class HTTPBatchSink implements Sink {
 
     const events = this.buffer;
     this.buffer = [];
+    this.metricsCollector?.setBufferSize(0);
     this.notifySpace();
     try {
       let envelope: string;
@@ -437,7 +460,12 @@ export class HTTPBatchSink implements Sink {
             classification.reason
           );
 
+          if (result.statusCode === 429 || result.statusCode === 503) {
+            this.metricsCollector?.onBackpressure();
+          }
+
           if (classification.outcome === 'retryable' && attempt < this.retries) {
+            this.metricsCollector?.onRetry(attempt + 1);
             const delay = rawRetryAfterMs !== null
               ? clampRetryDelayMs(rawRetryAfterMs, this.maxDelay)
               : Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
@@ -452,6 +480,7 @@ export class HTTPBatchSink implements Sink {
           )) throw err;
           lastError = err instanceof Error ? err : new Error(String(err));
           if (attempt < this.retries) {
+            this.metricsCollector?.onRetry(attempt + 1);
             await sleep(Math.min(this.baseDelay * 2 ** attempt, this.maxDelay));
             continue;
           }
@@ -460,7 +489,21 @@ export class HTTPBatchSink implements Sink {
       }
       if (lastError) throw new Error(`collector send failed: ${lastError.message}`);
     } catch (error) {
+      if (this.fallbackSink) {
+        try {
+          for (const encoded of events) {
+            await this.fallbackSink.write(encoded);
+          }
+          return;
+        } catch (fallbackErr) {
+          try {
+            this.statsHandler?.onError?.(fallbackErr);
+          } catch { /* stats callbacks cannot break delivery */ }
+          error = fallbackErr;
+        }
+      }
       const dropped = this.restoreFailedBatch(events);
+      this.metricsCollector?.setBufferSize(this.buffer.length);
       if (dropped > 0) this.recordDrop(dropped, 'delivery-failure');
       throw error;
     }
@@ -508,6 +551,10 @@ export class HTTPBatchSink implements Sink {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       void this.flush().catch(error => {
+        this.metricsCollector?.onEventEmitted(false);
+        try {
+          this.statsHandler?.onError?.(error);
+        } catch { /* stats callbacks cannot break delivery */ }
         try {
           (this.statsHandler as DeliveryFailureHandler | null)?.onDeliveryFailed?.(undefined, error);
         } catch { /* stats callbacks cannot break delivery */ }
@@ -670,6 +717,8 @@ export interface HTTPBatchSinkOptions {
   /** How long the block policy waits for capacity before shedding an event (ms). */
   blockTimeoutMs?: number;
   statsHandler?: StatsHandler;
+  fallbackSink?: Sink;
+  metrics?: MetricsCollector;
 }
 
 // --- MultiSink — fans out to multiple sinks ---

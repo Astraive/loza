@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/astraive/loza/collector/internal/fanout"
@@ -23,6 +24,7 @@ func workerFanoutRuntimeConfig(cfg workerConfig) fanout.RuntimeConfig {
 		DuckDBFlushInterval:   cfg.duckDBFlushInterval,
 		DuckDBWriterLoop:      cfg.duckDBWriterLoop,
 		DuckDBWriterQueueSize: cfg.duckDBWriterQueueSize,
+		DuckDBUseAppender:     cfg.duckDBUseAppender,
 		Outputs:               cfg.fanoutOutputs,
 		EnsureSchema: func(db *sql.DB, table, rawColumn string, storeRaw bool) error {
 			schemaCfg := cfg
@@ -43,8 +45,15 @@ func createFanoutSinksWithFactories(cfg workerConfig, factories fanout.Factories
 }
 
 func ensureSchema(db *sql.DB, cfg workerConfig) error {
-	columns := make([]string, 0, len(cfg.duckDBSchema)+1)
-	for col, path := range cfg.duckDBSchema {
+	schemaCols := make([]string, 0, len(cfg.duckDBSchema))
+	for col := range cfg.duckDBSchema {
+		schemaCols = append(schemaCols, col)
+	}
+	sort.Strings(schemaCols)
+
+	columns := make([]string, 0, len(schemaCols)+1)
+	for _, col := range schemaCols {
+		path := cfg.duckDBSchema[col]
 		colIdent, err := quoteWorkerSQLIdent(col)
 		if err != nil {
 			return err

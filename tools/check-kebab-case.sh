@@ -29,13 +29,22 @@ if [ -f "$ALLOWLIST_FILE" ]; then
     done < "$ALLOWLIST_FILE"
 fi
 
-# Exempt filenames
-is_exempt() {
+# Exempt standard repository filenames
+is_exempt_basename() {
     local basename="$1"
     case "${basename}" in
-        AGENTS.md|CHANGELOG.md|README.md|RELEASE.md|LICENSE|LICENSE.md) return 0 ;;
+        AGENTS.md|CHANGELOG.md|README.md|RELEASE.md|LICENSE|LICENSE.md|SECURITY.md) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+# Exempt versioned historical reports in docs/ (e.g. docs/api-security-v0.2.4.md)
+is_exempt_path() {
+    local rel_path="$1"
+    if [[ "$rel_path" =~ ^docs/[a-z][a-z0-9-]*-v[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9-]+)*\.md$ ]]; then
+        return 0
+    fi
+    return 1
 }
 
 is_allowlisted() {
@@ -64,7 +73,7 @@ while IFS= read -r md_file; do
     rel_path="${md_file#${REPO_ROOT}/}"
 
     # Skip exempt files
-    if is_exempt "$filename"; then
+    if is_exempt_basename "$filename" || is_exempt_path "$rel_path"; then
         continue
     fi
 

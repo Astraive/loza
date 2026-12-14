@@ -4,9 +4,8 @@ import time
 from typing import Any, Awaitable, Callable
 
 from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
-from ...core.http_context import extract_headers
+from ...core.http_context import extract_asgi_headers
 from ...core.logger import reset_current_event, set_current_event
-from ...core.w3c_trace import generate_span_id
 from .response import ResponseCapture
 
 
@@ -21,16 +20,7 @@ class Middleware:
         self.route_resolver = route_resolver
 
     def _event_context(self, scope: dict[str, Any], route: str) -> EventContext:
-        extracted = extract_headers(_headers_dict(scope))
-        trace_id = extracted.get("trace_id", "")
-        parent_span_id = extracted.get("span_id", "")
-        trace_flags = extracted.get("trace_flags", "")
-        tracestate = extracted.get("tracestate", "")
-        trace_version = extracted.get("trace_version", "")
-        request_id = extracted.get("request_id", "")
-
-        span_id = generate_span_id() if trace_flags or trace_id else ""
-        parent_id = parent_span_id if trace_flags else ""
+        trace_ctx = extract_asgi_headers(scope)
         return StartHTTPEvent(
             None,
             Params(
@@ -40,13 +30,13 @@ class Middleware:
                 path=scope.get("path", ""),
                 route=route,
                 service=self.service,
-                request_id=request_id,
-                trace_id=trace_id,
-                span_id=span_id,
-                parent_id=parent_id,
-                trace_flags=trace_flags,
-                tracestate=tracestate,
-                trace_version=trace_version,
+                request_id=trace_ctx["request_id"],
+                trace_id=trace_ctx["trace_id"],
+                span_id=trace_ctx["span_id"],
+                parent_id=trace_ctx["parent_id"],
+                trace_flags=trace_ctx["trace_flags"],
+                tracestate=trace_ctx["tracestate"],
+                trace_version=trace_ctx["trace_version"],
             ),
         )
 

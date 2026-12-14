@@ -79,8 +79,11 @@ collector:
   addr: ":9308"
 auth:
   enabled: false
+  server_secret: ""
+  keys: []
 storage:
   primary: duckdb
+  allow_ephemeral_key: true
 duckdb:
   path: ./loza.db
 logging:
@@ -146,14 +149,20 @@ The current HTTP mux registers the following surfaces. Canonical forms are `/col
 |---|---|---|
 | `GET /health`, `/healthz`, `/ready`, `/readyz`, `/version` | public | Liveness/readiness/version |
 | `POST /events`, `/ingest`, `/events/batch`, `/events/ndjson` | `events:write` | JSON/batch/NDJSON ingest |
-| `POST /otlp/logs` | `logs:write` | OTLP logs where enabled |
+| `POST /validate` | `schema:read` (`events:read` scoped) | Validate event payloads against schema |
+| `POST /otlp/logs`, `POST /v1/logs` | `logs:write` | OTLP logs ingest |
+| `POST /v1/traces` | `traces:write` | OTLP traces ingest |
+| `POST /v1/metrics` | `metrics:write` | OTLP metrics ingest |
 | `GET /status`, `/sinks`, `/sinks/{name}` | `events:read` | Status and sink health |
 | `POST /sinks/{name}/test` | `events:write` | Test a sink |
-| `GET /schema`, `POST /schema/check`, `/schema/diff` | `schema:read` | Inspect/check schema |
+| `GET /schema`, `GET /schema/fields`, `POST /schema/check`, `/schema/diff` | `schema:read` (`events:read` scoped) | Inspect/check schema and fields |
 | `POST /schema/publish`, `POST /schema/blueprint` | `schema:write` / `project:admin` | Publish schema/blueprint |
-| `GET /schema/blueprint` | `schema:read` | List blueprints |
+| `GET /schema/blueprint` | `schema:read` (`events:read` scoped) | List blueprints |
 | `POST /query`, `POST /lql/query` | `events:read` | SQL/LQL query |
-| `GET /tail`, `GET /ws/tail` | `events:read` | HTTP/WebSocket live tail |
+| `GET /database/connections`, `POST /database/connections/{name}/test`, `POST /database/query` | `events:read` | Inspect, test, and query configured database connections |
+| `GET /error-groups/triage` | `events:read` | List error group triage state |
+| `PUT /error-groups/{fingerprint}/triage` | `schema:write` / `project:admin` | Update error group triage state |
+| `GET /tail`, `POST /ws/ticket`, `GET /ws/tail` | `events:read` | HTTP/WebSocket live tail and WS ticket |
 | `POST /replay` | `events:write` | Replay event payloads |
 | `DELETE /events`, `/events/{event_id}`, `/events/by-user/{user_id}`, `/events/by-tenant/{tenant_id}` | `events:delete` | Destructive deletion |
 | `GET /dlq`, `GET /dlq/{id}` | `events:read` | Inspect DLQ |
@@ -168,7 +177,7 @@ If the installed release advertises extra gRPC/GraphQL endpoints, enable and sec
 ## Ingest, query, and tail behavior
 
 - Ingest accepts canonical event envelopes; content type and envelope shape are release-validated.
-- `Content-Encoding: gzip` is supported in the checked-in path. Do not assume zstd or compressed responses.
+- `Content-Encoding: gzip` and `Content-Encoding: zstd` are supported for ingest request bodies, and `Accept-Encoding: zstd` / `gzip` are supported for compressed HTTP responses.
 - `loza query -q '...'` uses LQL by default; `--raw-sql` sends explicit SQL only where the selected engine supports it. Use `--param key=value` for typed values, not string concatenation.
 - Bound queries by time, service, event kind, and `limit`; query results are scoped by the authorized collector.
 - `tail` accepts filters such as `since`, `after_event_id`, `service`, `kind`, `level`, `trace_id`, `incident_id`, and `limit` where supported. WebSocket clients must authenticate during the upgrade using the release-documented mechanism.
@@ -199,8 +208,8 @@ For queue mode, configure `eventbus.type` and its backend fields (memory, Redis,
 
 ## Schema, privacy, dedupe, retention, and deletion
 
-- `schema_governance.mode`: `strict` rejects invalid events, `warn` records warnings, and `allow` bypasses enforcement where supported. Quarantine paths preserve rejected events for review.
-- `privacy.mode`: `enforce`, `warn`, or `allow`; keep Collector redaction and secret scanning enabled for sensitive data.
+- `schema_governance.mode`: `off` disables schema validation, `warn` records warnings, `enforce` or `reject` rejects invalid events, and `quarantine` preserves invalid events in the configured quarantine path for review.
+- `privacy.mode`: `off`, `warn`, or `enforce`; keep Collector redaction and secret scanning enabled for sensitive data.
 - Dedupe needs a stable key (normally `event_id`), bounded window, and a backend that survives the required process topology. Redis settings must be secret-managed.
 - Retention can delete by age and size. Confirm policy and backup implications before enabling.
 - Deletion routes are irreversible from the Collector's point of view. Confirm collector, environment, tenant/user/event selector, reason/audit requirements, and backups before running them.

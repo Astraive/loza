@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Event } from './event.ts';
+import { injectTraceContext } from './trace-context.ts';
+import type { TraceContextSource } from './trace-context.ts';
 
 const storage = new AsyncLocalStorage<Event>();
 
@@ -49,4 +51,36 @@ export function requestIdFromContext(): string {
 /** Get the trace ID from the current context. */
 export function traceIdFromContext(): string {
   return storage.getStore()?.traceId ?? '';
+}
+
+/** Get the span ID from the current context. */
+export function spanIdFromContext(): string {
+  return storage.getStore()?.spanId ?? '';
+}
+
+/** Get the parent span ID from the current context. */
+export function parentIdFromContext(): string {
+  return storage.getStore()?.parentId ?? '';
+}
+
+/** Get the W3C tracestate from the current context. */
+export function traceStateFromContext(): string {
+  return storage.getStore()?.traceState ?? '';
+}
+
+/** Get the W3C trace flags from the current context. */
+export function traceFlagsFromContext(): string {
+  return storage.getStore()?.traceFlags ?? '';
+}
+
+/**
+ * Inject active W3C Trace Context (`traceparent`, `tracestate`) and correlation
+ * headers into an outbound `Headers` or plain header object, defaulting to the
+ * event in the current async context.
+ */
+export function injectTraceHeaders<T extends Headers | Record<string, string>>(
+  headers: T,
+  source: TraceContextSource | null | undefined = storage.getStore(),
+): T {
+  return injectTraceContext(headers, source);
 }

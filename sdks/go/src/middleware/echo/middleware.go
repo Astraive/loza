@@ -33,11 +33,16 @@ func MiddlewareWithConfig(cfg Config) echopkg.MiddlewareFunc {
 	return func(next echopkg.HandlerFunc) echopkg.HandlerFunc {
 		return func(c echopkg.Context) (err error) {
 			req := c.Request()
-			ctx := loza.StartEvent(req.Context(), loza.Params{
-				Event:  eventName,
-				Method: req.Method,
-				Path:   req.URL.Path,
-				Route:  c.Path(),
+			baseCtx, extracted := loza.ExtractHTTPContext(req.Context(), req.Header)
+			ctx := loza.StartEvent(baseCtx, loza.Params{
+				Event:     eventName,
+				Method:    req.Method,
+				Path:      req.URL.Path,
+				Route:     c.Path(),
+				RequestID: extracted.RequestID,
+				TraceID:   extracted.TraceID,
+				SpanID:    extracted.SpanID,
+				ParentID:  extracted.ParentID,
 			})
 			c.SetRequest(req.WithContext(ctx))
 

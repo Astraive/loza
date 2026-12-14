@@ -53,7 +53,7 @@ Example:
 ```yaml
 auth:
   enabled: true
-  server_secret: "${COLLECTOR_SERVER_SECRET}"
+  server_secret: "${COLLECTOR_AUTH_SERVER_SECRET}"
   keys:
     - name: "prod"
       key_id: "k2M9aQp"
