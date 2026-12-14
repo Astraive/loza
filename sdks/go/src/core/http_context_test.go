@@ -118,3 +118,99 @@ func TestTraceFromOTel(t *testing.T) {
 		t.Fatalf("expected non-empty trace/span ids")
 	}
 }
+
+func TestExtractHTTPContextValidW3CAndOutboundPropagation(t *testing.T) {
+	const (
+		traceID    = "4bf92f3577b34da6a3ce929d0e0e4736"
+		parentID   = "00f067aa0ba902b7"
+		traceState = "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE"
+	)
+
+	hdr := make(http.Header)
+	hdr.Set("traceparent", "00-"+traceID+"-"+parentID+"-01")
+	hdr.Set("tracestate", traceState)
+	hdr.Set("X-Request-ID", "req-w3c")
+
+	ctx, extracted := ExtractHTTPContext(context.Background(), hdr)
+	if extracted.TraceID != traceID {
+		t.Fatalf("expected traceID=%q, got %q", traceID, extracted.TraceID)
+	}
+	if extracted.ParentID != parentID {
+		t.Fatalf("expected parentID=%q, got %q", parentID, extracted.ParentID)
+	}
+	if !IsValidSpanID(extracted.SpanID) || extracted.SpanID == parentID {
+		t.Fatalf("expected fresh valid spanID distinct from parent, got %q", extracted.SpanID)
+	}
+	if extracted.TraceState != traceState {
+		t.Fatalf("expected traceState=%q, got %q", traceState, extracted.TraceState)
+	}
+	if extracted.RequestID != "req-w3c" {
+		t.Fatalf("expected requestID=req-w3c, got %q", extracted.RequestID)
+	}
+
+	sc := trace.SpanContextFromContext(ctx)
+	if !sc.IsValid() {
+		t.Fatalf("expected valid OTel SpanContext on returned ctx")
+	}
+	if sc.TraceID().String() != traceID {
+		t.Fatalf("ctx SpanContext traceID mismatch: %q", sc.TraceID().String())
+	}
+	if sc.SpanID().String() != extracted.SpanID {
+		t.Fatalf("ctx SpanContext spanID mismatch: got %q want %q", sc.SpanID().String(), extracted.SpanID)
+	}
+	if sc.TraceState().String() != traceState {
+		t.Fatalf("ctx SpanContext traceState mismatch: %q", sc.TraceState().String())
+	}
+
+	out := InjectHTTPHeaderCarrier(ctx, nil)
+	wantTraceparent := "00-" + traceID + "-" + extracted.SpanID + "-01"
+	if got := out.Get("traceparent"); got != wantTraceparent {
+		t.Fatalf("outbound traceparent=%q, want %q", got, wantTraceparent)
+	}
+	if got := out.Get("tracestate"); got != traceState {
+		t.Fatalf("outbound tracestate=%q, want %q", got, traceState)
+	}
+}
+
+func TestExtractHTTPContextInvalidTraceparentFallbacks(t *testing.T) {
+	invalidHeaders := []string{
+		"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		"00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+		"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+		"00-short-00f067aa0ba902b7-01",
+		"not-a-traceparent",
+	}
+
+	for _, bad := range invalidHeaders {
+		hdr := make(http.Header)
+		hdr.Set("traceparent", bad)
+		hdr.Set("tracestate", "rojo=1")
+		hdr.Set("X-Trace-ID", "legacy-trace-id")
+		hdr.Set("X-Request-ID", "req-legacy")
+
+		_, extracted := ExtractHTTPContext(context.Background(), hdr)
+		if extracted.TraceID != "legacy-trace-id" {
+			t.Fatalf("bad=%q: expected fallback to X-Trace-ID, got %q", bad, extracted.TraceID)
+		}
+		if extracted.ParentID != "" {
+			t.Fatalf("bad=%q: expected empty parentID, got %q", bad, extracted.ParentID)
+		}
+		if extracted.TraceState != "" {
+			t.Fatalf("bad=%q: expected empty traceState on invalid traceparent, got %q", bad, extracted.TraceState)
+		}
+		if !IsValidSpanID(extracted.SpanID) {
+			t.Fatalf("bad=%q: expected valid generated spanID, got %q", bad, extracted.SpanID)
+		}
+
+		// Without X-Trace-ID, generates fresh valid W3C IDs
+		hdrNoLegacy := make(http.Header)
+		hdrNoLegacy.Set("traceparent", bad)
+		_, fresh := ExtractHTTPContext(context.Background(), hdrNoLegacy)
+		if !IsValidTraceID(fresh.TraceID) {
+			t.Fatalf("bad=%q: expected fresh valid traceID, got %q", bad, fresh.TraceID)
+		}
+		if !IsValidSpanID(fresh.SpanID) {
+			t.Fatalf("bad=%q: expected fresh valid spanID, got %q", bad, fresh.SpanID)
+		}
+	}
+}

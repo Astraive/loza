@@ -1,5 +1,7 @@
-import { Logger } from '../core/logger.ts';
+import type { Logger } from '../core/logger.ts';
+import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
+import { extractTraceContext } from '../core/trace-context.ts';
 import { runWithEvent } from '../core/context.ts';
 
 export interface FastifyPluginOptions {
@@ -8,7 +10,7 @@ export interface FastifyPluginOptions {
 }
 
 export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
-  const loza = opts.logger ?? new Logger({ service: opts.service });
+  const loza = opts.logger ?? defaultLogger();
 
   // Callback-based Fastify `onRequest` hook (non-async) so Fastify executes
   // the rest of the request lifecycle inside `done()`. Scoping `done()` with
@@ -26,6 +28,7 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
     // Prefer Fastify's stable route pattern (e.g. /users/:id) over the raw URL;
     // when it is unavailable, fall back to the query-stripped pathname.
     const route = request.routeOptions?.url || path;
+    const traceCtx = extractTraceContext(request.headers);
 
     const ev = loza.startHTTPEvent({
       event: `${request.method} ${route}`,
@@ -34,6 +37,12 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
       path,
       route,
       service: opts.service,
+      requestId: traceCtx.requestId || undefined,
+      traceId: traceCtx.traceId,
+      spanId: traceCtx.spanId,
+      parentId: traceCtx.parentId || undefined,
+      traceFlags: traceCtx.traceFlags,
+      traceState: traceCtx.traceState || undefined,
     });
 
     if (request && typeof request === 'object') {

@@ -24,6 +24,7 @@ import { sanitizeEvent } from './sanitize.ts';
 import { defaultRedactor, isAutoDefaultRedactor } from '../redaction/redactor.ts';
 import { EventView } from './event-view.ts';
 import type { ProcessHandle, GroupHandle, TimerHandle } from './timing.ts';
+import { extractTraceContext, getHeaderValue } from './trace-context.ts';
 
 /** Resolve the effective sink: explicit sink > HTTPBatchSink from collectorUrl > null. */
 function resolveSink(cfg: Config): Sink | null {
@@ -562,13 +563,13 @@ export function fromRequest(req: any, logger?: Logger): Event {
   const method = req?.method ?? req?.httpMethod ?? 'GET';
   const path = req?.path ?? req?.url ?? req?.originalUrl ?? req?.pathname ?? '/';
   const route = req?.route?.path ?? req?.route ?? req?.urlPattern ?? path;
-  const extracted = extractHeaders(req?.headers);
+  const extracted = extractTraceContext(req?.headers);
   const requestId = extracted.requestId || req?.requestId || '';
-  const traceId = extracted.traceId || req?.traceId || '';
-  const parentId = extracted.hasTraceparent ? extracted.spanId : '';
-  const spanId = extracted.hasTraceparent ? generateSpanId() : (extracted.spanId || '');
-  const userAgent = req?.headers?.['user-agent'] ?? req?.headers?.['User-Agent'] ?? req?.userAgent ?? '';
-  const referer = req?.headers?.['referer'] ?? req?.headers?.['referrer'] ?? req?.headers?.['Referer'] ?? '';
+  const traceId = extracted.fromTraceParent
+    ? extracted.traceId
+    : (getHeaderValue(req?.headers, 'x-trace-id') || req?.traceId || extracted.traceId);
+  const userAgent = getHeaderValue(req?.headers, 'user-agent') || req?.userAgent || '';
+  const referer = getHeaderValue(req?.headers, 'referer') || getHeaderValue(req?.headers, 'referrer') || '';
   const ev = l.startEvent({
     event: 'http.request',
     kind: 'http',
@@ -577,11 +578,12 @@ export function fromRequest(req: any, logger?: Logger): Event {
     route: route,
     level: 'info',
     requestId: requestId || undefined,
-    traceId: traceId || undefined,
-    spanId: spanId || undefined,
-    parentId: parentId || undefined,
+    traceId,
+    spanId: extracted.spanId,
+    parentId: extracted.parentId || undefined,
     traceFlags: extracted.traceFlags || undefined,
-    tracestate: extracted.tracestate || undefined,
+    traceState: extracted.traceState || undefined,
+    tracestate: extracted.traceState || undefined,
     traceVersion: extracted.traceVersion || undefined,
   });
   if (requestId) ev.enrich(StringAttr('request.id', requestId));

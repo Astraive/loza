@@ -4,6 +4,7 @@ import time
 from typing import Callable, Iterable
 
 from ... import Attr, Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.http_context import extract_wsgi_headers
 from ...core.logger import reset_current_event, set_current_event
 
 
@@ -16,6 +17,7 @@ class Middleware:
         self.config = config
 
     def wrap_scope(self, environ: dict) -> EventContext:
+        trace_ctx = extract_wsgi_headers(environ)
         return StartHTTPEvent(
             None,
             Params(
@@ -25,6 +27,12 @@ class Middleware:
                 path=environ.get("PATH_INFO", ""),
                 route=environ.get("PATH_INFO", ""),
                 service=self.service,
+                request_id=trace_ctx["request_id"],
+                trace_id=trace_ctx["trace_id"],
+                span_id=trace_ctx["span_id"],
+                parent_id=trace_ctx["parent_id"],
+                tracestate=trace_ctx["tracestate"],
+                trace_flags=trace_ctx["trace_flags"],
             ),
         )
 

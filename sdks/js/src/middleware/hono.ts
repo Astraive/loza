@@ -1,17 +1,24 @@
+import type { Logger } from '../core/logger.ts';
 import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
 import { runWithEvent } from '../core/context.ts';
+import { extractTraceContext } from '../core/trace-context.ts';
 
 export interface HonoMiddlewareOptions {
   service?: string;
+  logger?: Logger;
 }
 
 export function lozaHonoMiddleware(opts: HonoMiddlewareOptions = {}) {
-  const loza = defaultLogger();
+  const loza = opts.logger ?? defaultLogger();
 
   return async (c: any, next: any) => {
     const startedAt = Date.now();
     const route = c.req.routePath || c.req.path || '';
+    const headerSource = typeof c.req.header === 'function'
+      ? (name: string) => c.req.header(name)
+      : c.req.raw?.headers;
+    const traceCtx = extractTraceContext(headerSource);
 
     const ev = loza.startHTTPEvent({
       event: `${c.req.method} ${route}`,
@@ -20,6 +27,12 @@ export function lozaHonoMiddleware(opts: HonoMiddlewareOptions = {}) {
       path: c.req.path,
       route,
       service: opts.service,
+      requestId: traceCtx.requestId || undefined,
+      traceId: traceCtx.traceId,
+      spanId: traceCtx.spanId,
+      parentId: traceCtx.parentId || undefined,
+      traceFlags: traceCtx.traceFlags,
+      traceState: traceCtx.traceState || undefined,
     });
 
     // Use the framework-resolved remote address (socket peer / trusted proxy)

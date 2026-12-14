@@ -1,17 +1,21 @@
+import type { Logger } from '../core/logger.ts';
 import { defaultLogger } from '../loza.ts';
 import { String as AttrString, Int as AttrInt } from '../core/event.ts';
 import { runWithEvent } from '../core/context.ts';
+import { extractTraceContext } from '../core/trace-context.ts';
 
 export interface KoaMiddlewareOptions {
   service?: string;
+  logger?: Logger;
 }
 
 export function lozaKoaMiddleware(opts: KoaMiddlewareOptions = {}) {
-  const loza = defaultLogger();
+  const loza = opts.logger ?? defaultLogger();
 
   return async (ctx: any, next: any) => {
     const startedAt = Date.now();
     const route = ctx.route?.path || ctx.path || '';
+    const traceCtx = extractTraceContext(ctx.headers);
 
     const ev = loza.startHTTPEvent({
       event: `${ctx.method} ${route}`,
@@ -20,6 +24,12 @@ export function lozaKoaMiddleware(opts: KoaMiddlewareOptions = {}) {
       path: ctx.path,
       route,
       service: opts.service,
+      requestId: traceCtx.requestId || undefined,
+      traceId: traceCtx.traceId,
+      spanId: traceCtx.spanId,
+      parentId: traceCtx.parentId || undefined,
+      traceFlags: traceCtx.traceFlags,
+      traceState: traceCtx.traceState || undefined,
     });
 
     loza.enrich(ev,

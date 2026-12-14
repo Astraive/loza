@@ -4,6 +4,7 @@ import time
 from typing import Callable
 
 from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ...core.http_context import extract_asgi_headers
 from ...core.logger import reset_current_event, set_current_event
 
 
@@ -17,6 +18,7 @@ class Middleware:
 
     def wrap_scope(self, scope: dict) -> EventContext:
         route = self.route_resolver(scope) if self.route_resolver else scope.get("path", "")
+        trace_ctx = extract_asgi_headers(scope)
         return StartHTTPEvent(
             None,
             Params(
@@ -26,6 +28,12 @@ class Middleware:
                 path=scope.get("path", ""),
                 route=route,
                 service=self.service,
+                request_id=trace_ctx["request_id"],
+                trace_id=trace_ctx["trace_id"],
+                span_id=trace_ctx["span_id"],
+                parent_id=trace_ctx["parent_id"],
+                tracestate=trace_ctx["tracestate"],
+                trace_flags=trace_ctx["trace_flags"],
             ),
         )
 

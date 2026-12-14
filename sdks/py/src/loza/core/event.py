@@ -268,8 +268,12 @@ class EventContext:
             payload["tenant"] = dict(self.tenant)
         if self.resource:
             payload["resource"] = dict(self.resource)
-        if self.attrs:
-            payload["attrs"] = dict(self.attrs)
+        attrs_payload = dict(self.attrs)
+        parent_id = self.params.parent_id or self.parent_id
+        if parent_id and "parent_id" not in attrs_payload:
+            attrs_payload["parent_id"] = parent_id
+        if attrs_payload:
+            payload["attrs"] = attrs_payload
         if self.error:
             payload["error"] = normalize_error_dict(self.error)
         if self.pii:
