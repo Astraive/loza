@@ -160,9 +160,9 @@ def test_ingest_does_not_forward_credentials_on_cross_origin_redirect(sender: st
     endpoint = f"http://127.0.0.1:{collector.server_address[1]}/ingest"
     try:
         if sender == "sink":
-            HTTPBatchSink(
-                endpoint, api_key="super-secret", retries=0, enable_compression=False, batch_size=1
-            ).write(_EVENT)
+            HTTPBatchSink(endpoint, api_key="super-secret", retries=0, enable_compression=False, batch_size=1).write(
+                _EVENT
+            )
         else:
             CollectorClient(endpoint, api_key="super-secret", retries=0).send_batch([_EVENT])
     except RuntimeError:

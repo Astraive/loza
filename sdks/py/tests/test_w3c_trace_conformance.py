@@ -215,7 +215,7 @@ def test_w3c_sampled_bit_decisions_vectors() -> None:
         else:
             assert raw == "", case["name"]
             assert len(sink.events) == 0, case["name"]
-            assert "sampled" in stats.drops, case["name"]
+            assert "sampled_out" in stats.drops, case["name"]
 
         assert ctx.trace_flags == case["expected_trace_flags"], case["name"]
         outbound: dict[str, str] = {}

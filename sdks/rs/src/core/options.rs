@@ -16,6 +16,10 @@ pub fn with_sink(sink: SinkConfig) -> ConfigOption {
     Box::new(move |cfg| cfg.with_sink(sink))
 }
 
+pub fn with_fallback_sink(sink: SinkConfig) -> ConfigOption {
+    Box::new(move |cfg| cfg.with_fallback_sink(sink))
+}
+
 pub fn with_version(version: impl Into<String>) -> ConfigOption {
     let version = version.into();
     Box::new(move |cfg| cfg.with_version(version))

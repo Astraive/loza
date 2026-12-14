@@ -155,7 +155,7 @@ describe('W3C Trace Context Conformance (JS)', () => {
       } else {
         expect(raw).toBeNull();
         expect(sink.getLength()).toBe(0);
-        expect(drops).toContain('sampled');
+        expect(drops).toContain('sampled_out');
       }
 
       expect(ev.traceFlags).toBe(c.expected_trace_flags);
