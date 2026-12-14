@@ -36,6 +36,7 @@ type wal struct {
 	activeSeq  uint64
 	activeFile *os.File
 	activeSize int64
+	closed     bool
 
 	// segments lists all existing segment sequence numbers in ascending order.
 	segments []uint64
@@ -44,6 +45,40 @@ type wal struct {
 	eventSegment map[string]uint64
 	// segmentLive counts live (unacknowledged) events per segment.
 	segmentLive map[uint64]int
+
+	// Unexported test hooks; default to standard os.File / os operations when nil.
+	syncFileFn     func(*os.File) error
+	truncateFileFn func(*os.File, int64) error
+	openSegmentFn  func(string, int, os.FileMode) (*os.File, error)
+	syncDirFn      func(string) error
+}
+
+func (w *wal) syncFile(f *os.File) error {
+	if w.syncFileFn != nil {
+		return w.syncFileFn(f)
+	}
+	return f.Sync()
+}
+
+func (w *wal) truncateFile(f *os.File, size int64) error {
+	if w.truncateFileFn != nil {
+		return w.truncateFileFn(f, size)
+	}
+	return f.Truncate(size)
+}
+
+func (w *wal) openSegment(name string, flag int, perm os.FileMode) (*os.File, error) {
+	if w.openSegmentFn != nil {
+		return w.openSegmentFn(name, flag, perm)
+	}
+	return os.OpenFile(name, flag, perm)
+}
+
+func (w *wal) syncWALDir(dir string) error {
+	if w.syncDirFn != nil {
+		return w.syncDirFn(dir)
+	}
+	return syncDir(dir)
 }
 
 func openWAL(dir string) (*wal, []Event, error) {
@@ -97,6 +132,7 @@ func openWAL(dir string) (*wal, []Event, error) {
 	if err := w.compactLocked(); err != nil {
 		_ = w.activeFile.Close()
 		w.activeFile = nil
+		w.closed = true
 		return nil, nil, err
 	}
 
@@ -274,8 +310,11 @@ func (w *wal) AppendEnqueueBatch(events []Event) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.activeFile == nil {
+	if w.closed {
 		return errors.New("wal is closed")
+	}
+	if w.activeFile == nil {
+		return errors.New("wal active segment unavailable")
 	}
 	if err := w.maybeRotateLocked(int64(len(buf))); err != nil {
 		return err
@@ -306,8 +345,11 @@ func (w *wal) AppendComplete(eventIDs []string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.activeFile == nil {
+	if w.closed {
 		return errors.New("wal is closed")
+	}
+	if w.activeFile == nil {
+		return errors.New("wal active segment unavailable")
 	}
 	if err := w.maybeRotateLocked(int64(len(buf))); err != nil {
 		return err
@@ -326,18 +368,29 @@ func (w *wal) AppendComplete(eventIDs []string) error {
 	return w.compactLocked()
 }
 
+func (w *wal) rollbackUncommittedLocked(startPos int64, written int, cause error) error {
+	truncErr := w.truncateFile(w.activeFile, startPos)
+	if truncErr != nil {
+		if st, statErr := w.activeFile.Stat(); statErr == nil {
+			w.activeSize = st.Size()
+		} else {
+			w.activeSize = startPos + int64(written)
+		}
+	}
+	return errors.Join(cause, truncErr)
+}
+
 func (w *wal) writeAndSyncLocked(buf []byte) error {
 	startPos := w.activeSize
 	n, err := w.activeFile.Write(buf)
 	if err != nil || n != len(buf) {
-		truncErr := w.activeFile.Truncate(startPos)
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		return errors.Join(err, truncErr)
+		return w.rollbackUncommittedLocked(startPos, n, err)
 	}
-	if err := w.activeFile.Sync(); err != nil {
-		return err
+	if err := w.syncFile(w.activeFile); err != nil {
+		return w.rollbackUncommittedLocked(startPos, n, err)
 	}
 	w.activeSize = startPos + int64(n)
 	return nil
@@ -347,24 +400,26 @@ func (w *wal) maybeRotateLocked(incomingBytes int64) error {
 	if w.maxSegmentBytes <= 0 || w.activeSize == 0 || w.activeSize+incomingBytes <= w.maxSegmentBytes {
 		return nil
 	}
-	if err := w.activeFile.Sync(); err != nil {
+	if err := w.syncFile(w.activeFile); err != nil {
 		return err
 	}
-	if err := w.activeFile.Close(); err != nil {
-		w.activeFile = nil
+	oldFile := w.activeFile
+	if err := w.openNewSegmentLocked(w.activeSeq + 1); err != nil {
 		return err
 	}
-	w.activeFile = nil
-	return w.openNewSegmentLocked(w.activeSeq + 1)
+	if err := oldFile.Close(); err != nil {
+		return fmt.Errorf("close rotated wal segment: %w", err)
+	}
+	return nil
 }
 
 func (w *wal) openNewSegmentLocked(seq uint64) error {
 	path := w.segmentPath(seq)
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := w.openSegment(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return fmt.Errorf("create wal segment %s: %w", path, err)
 	}
-	if err := syncDir(w.dir); err != nil {
+	if err := w.syncWALDir(w.dir); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("sync wal dir: %w", err)
 	}
@@ -394,7 +449,7 @@ func (w *wal) compactLocked() error {
 		removed = true
 	}
 	if removed {
-		if err := syncDir(w.dir); err != nil {
+		if err := w.syncWALDir(w.dir); err != nil {
 			return fmt.Errorf("sync wal dir after compaction: %w", err)
 		}
 	}
@@ -420,11 +475,15 @@ func (w *wal) compactLocked() error {
 func (w *wal) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return nil
+	}
+	w.closed = true
 	if w.activeFile == nil {
 		return nil
 	}
 	compactErr := w.compactLocked()
-	syncErr := w.activeFile.Sync()
+	syncErr := w.syncFile(w.activeFile)
 	closeErr := w.activeFile.Close()
 	w.activeFile = nil
 	return errors.Join(compactErr, syncErr, closeErr)

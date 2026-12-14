@@ -832,8 +832,8 @@ func TestQueueCloseReportsDeferredRetry(t *testing.T) {
 	if got := q.State().InFlight; got != 1 {
 		t.Fatalf("InFlight = %d, want 1", got)
 	}
-	if sink.closeCalls != 0 {
-		t.Fatalf("sink.Close called %d times, want 0", sink.closeCalls)
+	if sink.closeCalls != 1 {
+		t.Fatalf("sink.Close called %d times, want 1", sink.closeCalls)
 	}
 }
 
@@ -858,8 +858,8 @@ func TestQueueCloseReportsFinalFlushRetry(t *testing.T) {
 	if got := q.State().InFlight; got != 1 {
 		t.Fatalf("InFlight = %d, want 1", got)
 	}
-	if sink.closeCalls != 0 {
-		t.Fatalf("sink.Close called %d times, want 0", sink.closeCalls)
+	if sink.closeCalls != 1 {
+		t.Fatalf("sink.Close called %d times, want 1", sink.closeCalls)
 	}
 }
 
@@ -1610,4 +1610,429 @@ func TestDiskSinkRecoversFromRotationRenameAndReopenErrors(t *testing.T) {
 			t.Fatalf("active payload = %q, want gen-2", string(evt.Payload))
 		}
 	})
+}
+
+func TestWALSyncErrorTruncatesUncommittedBytes(t *testing.T) {
+	dir := t.TempDir()
+	w, replayed, err := openWAL(dir)
+	if err != nil {
+		t.Fatalf("openWAL: %v", err)
+	}
+	if len(replayed) != 0 {
+		t.Fatalf("expected 0 initial replayed events, got %d", len(replayed))
+	}
+
+	if err := w.AppendEnqueue(Event{ID: "evt-1", Payload: []byte("committed")}); err != nil {
+		t.Fatalf("append evt-1: %v", err)
+	}
+	segPath := w.segmentPath(w.activeSeq)
+	startPos := w.activeSize
+
+	syncErr := errors.New("disk sync failed")
+	w.syncFileFn = func(*os.File) error { return syncErr }
+	if err := w.AppendEnqueue(Event{ID: "evt-uncommitted", Payload: []byte("phantom")}); !errors.Is(err, syncErr) {
+		t.Fatalf("append with sync error = %v, want %v", err, syncErr)
+	}
+
+	st, err := os.Stat(segPath)
+	if err != nil {
+		t.Fatalf("stat segment: %v", err)
+	}
+	if st.Size() != startPos {
+		t.Fatalf("segment size on disk = %d, want %d after sync rollback", st.Size(), startPos)
+	}
+	if w.activeSize != startPos {
+		t.Fatalf("activeSize = %d, want %d after sync rollback", w.activeSize, startPos)
+	}
+
+	// Clear sync error and append another committed record.
+	w.syncFileFn = nil
+	if err := w.AppendEnqueue(Event{ID: "evt-2", Payload: []byte("after-recovery")}); err != nil {
+		t.Fatalf("append evt-2: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close wal: %v", err)
+	}
+
+	w2, replayed2, err := openWAL(dir)
+	if err != nil {
+		t.Fatalf("reopen wal: %v", err)
+	}
+	defer func() { _ = w2.Close() }()
+
+	if len(replayed2) != 2 {
+		t.Fatalf("replayed %d events, want 2: %+v", len(replayed2), replayed2)
+	}
+	if replayed2[0].ID != "evt-1" || replayed2[1].ID != "evt-2" {
+		t.Fatalf("replayed IDs = [%s, %s], want [evt-1, evt-2]", replayed2[0].ID, replayed2[1].ID)
+	}
+}
+
+func TestWALSyncAndTruncateErrorUpdatesActiveSizeFromStat(t *testing.T) {
+	dir := t.TempDir()
+	w, _, err := openWAL(dir)
+	if err != nil {
+		t.Fatalf("openWAL: %v", err)
+	}
+	defer func() { _ = w.Close() }()
+
+	if err := w.AppendEnqueue(Event{ID: "evt-1", Payload: []byte("committed")}); err != nil {
+		t.Fatalf("append evt-1: %v", err)
+	}
+	segPath := w.segmentPath(w.activeSeq)
+	startPos := w.activeSize
+
+	syncErr := errors.New("sync failed")
+	truncErr := errors.New("truncate failed")
+	w.syncFileFn = func(*os.File) error { return syncErr }
+	w.truncateFileFn = func(*os.File, int64) error { return truncErr }
+
+	err = w.AppendEnqueue(Event{ID: "evt-2", Payload: []byte("untruncated")})
+	if !errors.Is(err, syncErr) || !errors.Is(err, truncErr) {
+		t.Fatalf("expected joined sync+truncate error, got %v", err)
+	}
+
+	st, statErr := os.Stat(segPath)
+	if statErr != nil {
+		t.Fatalf("stat segment: %v", statErr)
+	}
+	if st.Size() <= startPos {
+		t.Fatalf("expected disk size > %d when truncate failed, got %d", startPos, st.Size())
+	}
+	if w.activeSize != st.Size() {
+		t.Fatalf("activeSize = %d, want disk size %d so activeSize never trails disk", w.activeSize, st.Size())
+	}
+	w.syncFileFn = nil
+	w.truncateFileFn = nil
+}
+
+func TestWALRotationErrorPreservesActiveSegment(t *testing.T) {
+	cases := []struct {
+		name      string
+		injectErr func(w *wal, err error)
+		clearErr  func(w *wal)
+	}{
+		{
+			name: "OpenSegmentError",
+			injectErr: func(w *wal, err error) {
+				w.openSegmentFn = func(string, int, os.FileMode) (*os.File, error) { return nil, err }
+			},
+			clearErr: func(w *wal) { w.openSegmentFn = nil },
+		},
+		{
+			name: "SyncDirError",
+			injectErr: func(w *wal, err error) {
+				w.syncDirFn = func(string) error { return err }
+			},
+			clearErr: func(w *wal) { w.syncDirFn = nil },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			w, _, err := openWAL(dir)
+			if err != nil {
+				t.Fatalf("openWAL: %v", err)
+			}
+			w.maxSegmentBytes = 64
+
+			if err := w.AppendEnqueue(Event{ID: "evt-1", Payload: []byte(strings.Repeat("a", 48))}); err != nil {
+				t.Fatalf("append evt-1: %v", err)
+			}
+			origSeq := w.activeSeq
+
+			injected := errors.New("transient rotation error")
+			tc.injectErr(w, injected)
+
+			// This append triggers rotation because activeSize + incoming > maxSegmentBytes.
+			if err := w.AppendEnqueue(Event{ID: "evt-2", Payload: []byte(strings.Repeat("b", 48))}); !errors.Is(err, injected) {
+				t.Fatalf("append during rotation failure = %v, want %v", err, injected)
+			}
+			if w.activeFile == nil {
+				t.Fatal("activeFile became nil after rotation failure")
+			}
+			if w.closed {
+				t.Fatal("wal marked closed after rotation failure")
+			}
+			if w.activeSeq != origSeq {
+				t.Fatalf("activeSeq = %d, want %d after rotation failure", w.activeSeq, origSeq)
+			}
+
+			// Clear error and verify subsequent append rotates and succeeds.
+			tc.clearErr(w)
+			if err := w.AppendEnqueue(Event{ID: "evt-2", Payload: []byte(strings.Repeat("b", 48))}); err != nil {
+				t.Fatalf("append after clearing rotation error: %v", err)
+			}
+			if w.activeSeq != origSeq+1 {
+				t.Fatalf("activeSeq = %d, want %d after successful rotation", w.activeSeq, origSeq+1)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("close wal: %v", err)
+			}
+			// Explicit closed state rejects further writes and makes Close idempotent.
+			if err := w.AppendEnqueue(Event{ID: "evt-3", Payload: []byte("c")}); err == nil || !strings.Contains(err.Error(), "wal is closed") {
+				t.Fatalf("append after Close = %v, want wal is closed", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("second Close = %v, want nil", err)
+			}
+
+			w2, replayed, err := openWAL(dir)
+			if err != nil {
+				t.Fatalf("reopen wal: %v", err)
+			}
+			defer func() { _ = w2.Close() }()
+			if len(replayed) != 2 || replayed[0].ID != "evt-1" || replayed[1].ID != "evt-2" {
+				t.Fatalf("replayed = %+v, want [evt-1, evt-2]", replayed)
+			}
+		})
+	}
+}
+
+func TestFlushLoopWaitsUntilRetryDeadlineWithoutSpinning(t *testing.T) {
+	sink := &countingSink{fail: true}
+	q, err := NewQueue(QueueConfig{
+		Directory:           t.TempDir(),
+		Sink:                sink,
+		BatchSize:           1,
+		BatchTimeout:        5 * time.Millisecond,
+		FlushInterval:       time.Hour,
+		RetryEnabled:        true,
+		RetryMaxAttempts:    3,
+		RetryInitialBackoff: 150 * time.Millisecond,
+		RetryMaxBackoff:     300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	defer func() { _ = q.Close() }()
+
+	if err := q.Enqueue(context.Background(), Event{ID: "evt-spin", Payload: []byte("payload")}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	waitForSinkCalls(t, sink, 2, 3*time.Second)
+
+	wakeups := q.flushTimerWakeups.Load()
+	if wakeups > 2 {
+		t.Fatalf("flushLoop timer fired %d times during single retry backoff (BatchTimeout=5ms, Backoff=150ms); expected <= 2", wakeups)
+	}
+}
+
+func TestFlushLoopReadyEventFlushesWhileDeferredEventWaits(t *testing.T) {
+	q, sink := newTestQueue(t, QueueConfig{
+		BatchSize:           100,
+		BatchTimeout:        30 * time.Millisecond,
+		FlushInterval:       time.Hour,
+		RetryEnabled:        true,
+		RetryMaxAttempts:    3,
+		RetryInitialBackoff: time.Hour,
+		RetryMaxBackoff:     time.Hour,
+	})
+
+	sink.setFail(true)
+	if err := q.Enqueue(context.Background(), Event{ID: "deferred", Payload: []byte("first")}); err != nil {
+		t.Fatalf("enqueue deferred: %v", err)
+	}
+	awaitBatch(t, sink)
+
+	// Clear sink failure and enqueue a fresh ready event; it must flush after
+	// BatchTimeout even though the deferred event has a 1-hour retry deadline.
+	sink.setFail(false)
+	if err := q.Enqueue(context.Background(), Event{ID: "ready", Payload: []byte("second")}); err != nil {
+		t.Fatalf("enqueue ready: %v", err)
+	}
+	batch := awaitBatch(t, sink)
+	if len(batch) != 1 || string(batch[0]) != "second" {
+		t.Fatalf("got batch %q, want [second]", batch)
+	}
+}
+
+type blockingCloseTrackingSink struct {
+	started    chan struct{}
+	release    chan struct{}
+	mu         sync.Mutex
+	closeCalls int
+	closeErr   error
+}
+
+func (s *blockingCloseTrackingSink) WriteEvent(ctx context.Context, data []byte, key []byte) error {
+	return s.WriteBatch(ctx, [][]byte{data})
+}
+
+func (s *blockingCloseTrackingSink) WriteBatch(ctx context.Context, events [][]byte) error {
+	select {
+	case <-s.started:
+	default:
+		close(s.started)
+	}
+	<-s.release
+	return nil
+}
+
+func (s *blockingCloseTrackingSink) Flush(context.Context) error { return nil }
+
+func (s *blockingCloseTrackingSink) Close(context.Context) error {
+	s.mu.Lock()
+	s.closeCalls++
+	err := s.closeErr
+	s.mu.Unlock()
+	return err
+}
+
+func TestQueueCloseRejectsConcurrentEnqueuesImmediately(t *testing.T) {
+	sink := &blockingCloseTrackingSink{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	q, err := NewQueue(QueueConfig{
+		Directory:     t.TempDir(),
+		Sink:          sink,
+		BatchSize:     1,
+		BatchTimeout:  time.Hour,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+
+	if err := q.Enqueue(context.Background(), Event{ID: "in-flight", Payload: []byte("first")}); err != nil {
+		t.Fatalf("enqueue first: %v", err)
+	}
+	// Wait until flushLoop is actively blocked inside Sink.WriteBatch.
+	<-sink.started
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- q.Close()
+	}()
+
+	// Wait until Close has set q.closed = true while flushLoop is still blocked.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := q.Enqueue(context.Background(), Event{ID: "late-single", Payload: []byte("late")})
+		if errors.Is(err, ErrQueueClosed) {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(sink.release)
+			t.Fatalf("Enqueue did not return ErrQueueClosed while Close was waiting on flushLoop; last err=%v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	errs := q.EnqueueBatch(context.Background(), []Event{{ID: "late-batch", Payload: []byte("late")}})
+	if len(errs) != 1 || !errors.Is(errs[0], ErrQueueClosed) {
+		close(sink.release)
+		t.Fatalf("EnqueueBatch while closing = %v, want [ErrQueueClosed]", errs)
+	}
+
+	// Unblock flushLoop and confirm Close completes cleanly and closes the sink.
+	close(sink.release)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close() error = %v, want nil", err)
+	}
+	sink.mu.Lock()
+	calls := sink.closeCalls
+	sink.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("sink.Close called %d times, want 1", calls)
+	}
+}
+
+type failingWriteAndCloseSink struct {
+	writeErr   error
+	closeErr   error
+	closeCalls int
+}
+
+func (*failingWriteAndCloseSink) WriteEvent(context.Context, []byte, []byte) error { return nil }
+func (s *failingWriteAndCloseSink) WriteBatch(context.Context, [][]byte) error     { return s.writeErr }
+func (*failingWriteAndCloseSink) Flush(context.Context) error                      { return nil }
+func (s *failingWriteAndCloseSink) Close(context.Context) error {
+	s.closeCalls++
+	return s.closeErr
+}
+
+func TestQueueCloseJoinsDrainFlushAndSinkErrors(t *testing.T) {
+	writeErr := errors.New("write failed")
+	closeErr := errors.New("sink close failed")
+	sink := &failingWriteAndCloseSink{writeErr: writeErr, closeErr: closeErr}
+
+	q, err := NewQueue(QueueConfig{
+		Directory:           t.TempDir(),
+		Sink:                sink,
+		BatchSize:           100,
+		BatchTimeout:        time.Hour,
+		FlushInterval:       time.Hour,
+		RetryEnabled:        true,
+		RetryMaxAttempts:    3,
+		RetryInitialBackoff: time.Hour,
+		RetryMaxBackoff:     time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new queue: %v", err)
+	}
+	if err := q.Enqueue(context.Background(), Event{ID: "evt-1", Payload: []byte("payload")}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	err = q.Close()
+	if err == nil {
+		t.Fatal("expected joined close error, got nil")
+	}
+	if !strings.Contains(err.Error(), "incomplete queue close: 1 pending events (7 bytes)") {
+		t.Fatalf("Close() error = %v, want incomplete-drain message", err)
+	}
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("Close() error = %v, want to preserve writeErr", err)
+	}
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("Close() error = %v, want to preserve sink closeErr", err)
+	}
+	if sink.closeCalls != 1 {
+		t.Fatalf("sink.Close called %d times, want 1", sink.closeCalls)
+	}
+}
+
+func TestDiskSinkRejectsWriteAndFlushAfterClose(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.ndjson")
+	sink, err := NewDiskSink(DiskSinkConfig{Path: path})
+	if err != nil {
+		t.Fatalf("new disk sink: %v", err)
+	}
+
+	ctx := context.Background()
+	if err := sink.WriteEvent(ctx, []byte("before-close"), nil); err != nil {
+		t.Fatalf("write before close: %v", err)
+	}
+	if err := sink.Flush(ctx); err != nil {
+		t.Fatalf("flush before close: %v", err)
+	}
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// Closing a second time must remain idempotent.
+	if err := sink.Close(ctx); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+
+	// Remove the file so we can also assert post-close calls do not recreate it.
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("remove closed sink file: %v", err)
+	}
+
+	if err := sink.WriteBatch(ctx, [][]byte{[]byte("after-close")}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("WriteBatch after Close = %v, want os.ErrClosed", err)
+	}
+	if err := sink.WriteEvent(ctx, []byte("after-close"), nil); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("WriteEvent after Close = %v, want os.ErrClosed", err)
+	}
+	if err := sink.Flush(ctx); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Flush after Close = %v, want os.ErrClosed", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected post-close calls not to recreate %s, stat err=%v", path, err)
+	}
 }
