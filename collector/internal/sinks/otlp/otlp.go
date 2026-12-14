@@ -75,105 +75,88 @@ type resolvedRetryConfig struct {
 type sink struct {
 	provider *log.LoggerProvider
 	logger   otellog.Logger
-	tracker  *deliveryErrorTracker
+	timeout  time.Duration
 	closed   atomic.Bool
 }
 
-// deliveryErrorTracker latches the most recent failure observed while
-// processing or exporting a log record. The OpenTelemetry Logs SDK reports
-// processor errors only through its global error handler and Logger.Emit has
-// no error return, so the sink needs this side channel to report a failed
-// delivery through WriteEvent instead of unconditionally returning nil.
-type deliveryErrorTracker struct {
-	mu  sync.Mutex
-	err error
+type emitResultKey struct{}
+
+type emitResult struct {
+	exported bool
+	err      error
 }
 
-func newDeliveryErrorTracker() *deliveryErrorTracker { return &deliveryErrorTracker{} }
-
-func (t *deliveryErrorTracker) record(err error) {
-	if t == nil || err == nil {
-		return
-	}
-	t.mu.Lock()
-	t.err = err
-	t.mu.Unlock()
+// syncProcessor synchronously exports each emitted record to the configured
+// OTLP exporter without background buffering and delivers the exact per-call
+// export outcome back to WriteEvent through the caller context.
+type syncProcessor struct {
+	mu       sync.Mutex
+	exporter log.Exporter
 }
 
-func (t *deliveryErrorTracker) clear() {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	t.err = nil
-	t.mu.Unlock()
+var _ log.Processor = (*syncProcessor)(nil)
+
+func (*syncProcessor) Enabled(context.Context, log.EnabledParameters) bool {
+	return true
 }
 
-func (t *deliveryErrorTracker) load() error {
-	if t == nil {
+func (p *syncProcessor) OnEmit(ctx context.Context, r *log.Record) error {
+	res, _ := ctx.Value(emitResultKey{}).(*emitResult)
+	if p.exporter == nil {
+		if res != nil {
+			res.exported = true
+		}
 		return nil
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.err
-}
 
-// trackingExporter records export failures so WriteEvent can surface them.
-// A successful export clears the latched error.
-type trackingExporter struct {
-	log.Exporter
-	tracker *deliveryErrorTracker
-}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-func (e *trackingExporter) Export(ctx context.Context, records []log.Record) error {
-	err := e.Exporter.Export(ctx, records)
-	if err == nil {
-		e.tracker.clear()
-	} else {
-		e.tracker.record(fmt.Errorf("otlp: export failed: %w", err))
+	if err := ctx.Err(); err != nil {
+		wrapped := fmt.Errorf("otlp: %w", err)
+		if res != nil {
+			res.exported = true
+			res.err = wrapped
+			return nil
+		}
+		return wrapped
 	}
-	return err
-}
 
-// errorCapturingProcessor forwards errors returned by the wrapped processor
-// to the delivery tracker. The SDK hands OnEmit errors to otel.Handle, which
-// a Sink caller cannot observe, so capture them before they are discarded.
-type errorCapturingProcessor struct {
-	log.Processor
-	tracker *deliveryErrorTracker
-}
-
-func (p *errorCapturingProcessor) OnEmit(ctx context.Context, record *log.Record) error {
-	err := p.Processor.OnEmit(ctx, record)
+	var records [1]log.Record
+	records[0] = *r
+	err := p.exporter.Export(ctx, records[:])
 	if err != nil {
-		p.tracker.record(fmt.Errorf("otlp: emit failed: %w", err))
+		err = fmt.Errorf("otlp: export failed: %w", err)
+	}
+	if res != nil {
+		res.exported = true
+		res.err = err
+		return nil
 	}
 	return err
 }
 
-func (p *errorCapturingProcessor) ForceFlush(ctx context.Context) error {
-	err := p.Processor.ForceFlush(ctx)
-	if err != nil {
-		p.tracker.record(fmt.Errorf("otlp: flush failed: %w", err))
+func (p *syncProcessor) ForceFlush(ctx context.Context) error {
+	if p.exporter == nil {
+		return nil
 	}
-	return err
+	return p.exporter.ForceFlush(ctx)
 }
 
-func (p *errorCapturingProcessor) Shutdown(ctx context.Context) error {
-	err := p.Processor.Shutdown(ctx)
-	if err != nil {
-		p.tracker.record(fmt.Errorf("otlp: shutdown failed: %w", err))
+func (p *syncProcessor) Shutdown(ctx context.Context) error {
+	if p.exporter == nil {
+		return nil
 	}
-	return err
+	return p.exporter.Shutdown(ctx)
 }
 
 const (
 	defaultProtocol             = "grpc"
 	defaultLogger               = "loza-collector"
 	defaultTimeout              = 10 * time.Second
-	defaultRetryInitialInterval = 5 * time.Second
-	defaultRetryMaxInterval     = 30 * time.Second
-	defaultRetryMaxElapsedTime  = time.Minute
+	defaultRetryInitialInterval = 500 * time.Millisecond
+	defaultRetryMaxInterval     = 2 * time.Second
+	defaultRetryMaxElapsedTime  = defaultTimeout
 )
 
 // newExporterFn and newResourceFn point at the real constructors. They are
@@ -208,20 +191,15 @@ func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
 		return nil, fmt.Errorf("otlp: create resource: %w", err)
 	}
 
-	tracker := newDeliveryErrorTracker()
-	exporter = &trackingExporter{Exporter: exporter, tracker: tracker}
 	provider := log.NewLoggerProvider(
-		log.WithProcessor(&errorCapturingProcessor{
-			Processor: log.NewBatchProcessor(exporter),
-			tracker:   tracker,
-		}),
+		log.WithProcessor(&syncProcessor{exporter: exporter}),
 		log.WithResource(res),
 	)
 
 	return &sink{
 		provider: provider,
 		logger:   provider.Logger(resolved.Logger),
-		tracker:  tracker,
+		timeout:  resolved.Timeout,
 	}, nil
 }
 
@@ -243,14 +221,11 @@ func newResource(ctx context.Context, resolved resolvedConfig) (*resource.Resour
 
 func (s *sink) Name() string { return "otlp" }
 
-// WriteEvent delivers an encoded event to the OTLP collector.
+// WriteEvent synchronously exports an encoded event to the OTLP collector.
 //
-// Delivery through the OpenTelemetry Logs SDK is best-effort: records are
-// batched and exported asynchronously, so a nil error confirms only that the
-// record passed local validation and that no delivery failure has been
-// observed. Local validation failures, canceled contexts, writes after Close,
-// and failures recorded by the exporter or processor are returned to callers.
-// A latched export failure is cleared by the next successful export.
+// It returns nil only after the OTLP exporter confirms delivery of that event.
+// Export latency is bounded by both the caller context and Config.Timeout, and
+// failed writes are never buffered for background retries.
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, ev *collectorevent.Event) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -282,8 +257,21 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, ev *collectoreven
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("otlp: %w", err)
 	}
-	s.logger.Emit(ctx, record)
-	return s.tracker.load()
+
+	exportCtx := ctx
+	if s.timeout > 0 {
+		var cancel context.CancelFunc
+		exportCtx, cancel = context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+	}
+
+	res := &emitResult{}
+	exportCtx = context.WithValue(exportCtx, emitResultKey{}, res)
+	s.logger.Emit(exportCtx, record)
+	if !res.exported {
+		return errors.New("otlp: sink is closed")
+	}
+	return res.err
 }
 
 func (s *sink) Flush(ctx context.Context) error {
@@ -379,7 +367,9 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 }
 
 func resolveRetryConfig(cfg RetryConfig) (resolvedRetryConfig, error) {
-	enabled := true
+	// Exporter retries are disabled by default because WriteEvent exports
+	// synchronously under the collector's retry/fallback/DLQ loop.
+	enabled := false
 	if cfg.Enabled != nil {
 		enabled = *cfg.Enabled
 	}
