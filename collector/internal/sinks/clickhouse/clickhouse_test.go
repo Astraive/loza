@@ -9,6 +9,7 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/sinks/internal/atrest"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
 )
 
@@ -160,12 +161,16 @@ func TestWriteBatchRawOnlyMode(t *testing.T) {
 
 func TestWriteBatchRawOnlyModeEncrypted(t *testing.T) {
 	conn := &fakeClickHouseConn{}
+	encCipher, err := atrest.NewCipher("test-storage-encryption-key")
+	if err != nil {
+		t.Fatalf("atrest.NewCipher: %v", err)
+	}
 	s := &sink{
 		conn:       conn,
 		table:      "`loza_events`",
 		rawColumn:  "`raw_payload`",
 		encryptRaw: true,
-		encryptKey: "test-storage-encryption-key",
+		cipher:     encCipher,
 	}
 
 	events := [][]byte{[]byte(`{"event_id":"evt-enc"}`)}

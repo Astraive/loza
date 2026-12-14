@@ -46,7 +46,7 @@ type sink struct {
 	schemaQuery string
 	storeRaw    bool
 	encryptRaw  bool
-	encryptKey  string
+	cipher      *atrest.Cipher
 }
 
 var _ collectorevent.BatchSink = (*sink)(nil)
@@ -55,8 +55,16 @@ var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // New creates a Postgres sink.
 func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
-	if cfg.EncryptRaw && strings.TrimSpace(cfg.EncryptKey) == "" {
-		return nil, fmt.Errorf("postgres: encrypt_key must not be empty when encrypt_raw is enabled")
+	var encCipher *atrest.Cipher
+	if cfg.EncryptRaw {
+		if strings.TrimSpace(cfg.EncryptKey) == "" {
+			return nil, fmt.Errorf("postgres: encrypt_key must not be empty when encrypt_raw is enabled")
+		}
+		var err error
+		encCipher, err = atrest.NewCipher(cfg.EncryptKey)
+		if err != nil {
+			return nil, fmt.Errorf("postgres: initialize encryption cipher: %w", err)
+		}
 	}
 	if cfg.DSN == "" {
 		return nil, fmt.Errorf("postgres: DSN is required")
@@ -134,7 +142,7 @@ func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
 		schemaQuery: schemaQuery,
 		storeRaw:    storeRaw,
 		encryptRaw:  cfg.EncryptRaw,
-		encryptKey:  cfg.EncryptKey,
+		cipher:      encCipher,
 	}, nil
 }
 
@@ -144,7 +152,7 @@ func (s *sink) prepareInsert(encoded []byte) (string, []any, error) {
 	if len(s.columns) == 0 {
 		value := string(encoded)
 		if s.encryptRaw {
-			enc, err := atrest.EncryptString(encoded, s.encryptKey)
+			enc, err := s.cipher.EncryptString(encoded)
 			if err != nil {
 				return "", nil, err
 			}
@@ -167,7 +175,7 @@ func (s *sink) prepareInsert(encoded []byte) (string, []any, error) {
 	}
 	if s.storeRaw {
 		if s.encryptRaw {
-			enc, err := atrest.EncryptString(encoded, s.encryptKey)
+			enc, err := s.cipher.EncryptString(encoded)
 			if err != nil {
 				return "", nil, err
 			}

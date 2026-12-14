@@ -19,11 +19,58 @@ func (s *collectorState) config() collectorConfig {
 	return s.cfg
 }
 
-// setConfig atomically publishes a new runtime configuration snapshot.
+// setConfig atomically publishes a new runtime configuration snapshot and
+// refreshes the cached spool encryption cipher if storageEncryptionKey changed.
 func (s *collectorState) setConfig(cfg collectorConfig) {
+	var nextCipher *blobCipher
+	if encryptionEnabled(cfg.storageEncryptionKey) {
+		if c, err := newBlobCipher(cfg.storageEncryptionKey); err == nil {
+			nextCipher = c
+		}
+	}
 	s.cfgMu.Lock()
 	s.cfg = cfg
+	if !encryptionEnabled(cfg.storageEncryptionKey) {
+		s.spoolCipher = nil
+	} else if s.spoolCipher == nil || s.spoolCipher.key != cfg.storageEncryptionKey {
+		s.spoolCipher = nextCipher
+	}
 	s.cfgMu.Unlock()
+}
+
+// spoolBlobCipher returns the cached blobCipher for the active
+// storageEncryptionKey, or nil when spool encryption is disabled. If the key
+// changed or the state was initialized without setConfig, it derives and caches
+// a new handle on demand.
+func (s *collectorState) spoolBlobCipher() (*blobCipher, error) {
+	s.cfgMu.RLock()
+	key := s.cfg.storageEncryptionKey
+	cached := s.spoolCipher
+	s.cfgMu.RUnlock()
+
+	if !encryptionEnabled(key) {
+		return nil, nil
+	}
+	if cached != nil && cached.key == key {
+		return cached, nil
+	}
+
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	key = s.cfg.storageEncryptionKey
+	if !encryptionEnabled(key) {
+		s.spoolCipher = nil
+		return nil, nil
+	}
+	if s.spoolCipher != nil && s.spoolCipher.key == key {
+		return s.spoolCipher, nil
+	}
+	c, err := newBlobCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	s.spoolCipher = c
+	return c, nil
 }
 
 func (s *collectorState) isReady() bool {

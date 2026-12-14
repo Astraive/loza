@@ -42,6 +42,7 @@ type sink struct {
 	cfg       Config
 	columns   []string
 	projector *projection.Projector
+	cipher    *atrest.Cipher
 	coord     *bufferedsink.Coordinator[[]byte]
 	// putObjectFn is the upload primitive. It is a field so tests can inject
 	// failures; production sinks always use (*sink).putObject.
@@ -71,8 +72,17 @@ func New(cfg Config) (collectorevent.Sink, error) {
 	if cfg.FlushTimeout <= 0 {
 		cfg.FlushTimeout = 30 * time.Second
 	}
+	var encCipher *atrest.Cipher
+	if strings.TrimSpace(cfg.EncryptKey) != "" {
+		var err error
+		encCipher, err = atrest.NewCipher(cfg.EncryptKey)
+		if err != nil {
+			return nil, fmt.Errorf("gcs: initialize encryption cipher: %w", err)
+		}
+	}
 	s := &sink{
-		cfg: cfg,
+		cfg:    cfg,
+		cipher: encCipher,
 	}
 	s.putObjectFn = s.putObject
 	if len(cfg.Schema) > 0 {
@@ -192,9 +202,9 @@ func joinRecords(batch [][]byte) []byte {
 
 func (s *sink) putObject(ctx context.Context, payload []byte) error {
 	key := s.cfg.ObjectKeyFn()
-	if strings.TrimSpace(s.cfg.EncryptKey) != "" {
+	if s.cipher != nil {
 		var err error
-		payload, err = atrest.EncryptBytes(payload, s.cfg.EncryptKey)
+		payload, err = s.cipher.EncryptBytes(payload)
 		if err != nil {
 			return err
 		}
