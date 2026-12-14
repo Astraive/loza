@@ -930,9 +930,6 @@ func (s *collectorState) addTailSubscriber(ch chan []byte) {
 func (s *collectorState) removeTailSubscriber(ch chan []byte) {
 	s.tailMu.Lock()
 	defer s.tailMu.Unlock()
-	if s.tailSubscribers == nil {
-		return
-	}
 	if _, ok := s.tailSubscribers[ch]; !ok {
 		return
 	}
