@@ -5,10 +5,10 @@ on:
     branches: [main]
     paths:
       - "**/*.md"
+      - "docs/**"
+      - "skills/**"
       - "cli/internal/**"
       - "cli/docs/**"
-      - "docs/**"
-      - "examples/collector-docker/README.md"
       - "collector/docs/**"
       - "collector/internal/config/schema.go"
       - "collector/internal/config/collector_docs_validation_test.go"
@@ -16,39 +16,32 @@ on:
       - "collector/cmd/loza-collector/config.go"
       - "collector/internal/metrics/names.go"
       - "collector/deploy/docker/docker-entrypoint.sh"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "cortex/README.md"
       - "cortex/docs/**"
-      - "cortex/loza-cortex.yaml"
       - "cortex/internal/models/**"
       - "cortex/internal/api/websocket.go"
       - "spec/transport/contracts/**"
-      - "examples/README.md"
-      - "sdks/py/README.md"
       - "sdks/py/pyproject.toml"
-      - "sdks/py/examples/README.md"
-      - "sdks/go/README.md"
-      - "skills/**"
-      - "spec/docs/SDK_COMPLETION_MATRIX.md"
-      - "scripts/check_docs_versions.py"
-      - "scripts/tests/test_check_docs_versions.py"
-      - "scripts/check_cli_docs.py"
-      - "scripts/tests/test_check_cli_docs.py"
-      - "scripts/lint-docs.sh"
-      - "tools/check-doc-links.sh"
-      - "tools/check-kebab-case.sh"
-      - "tools/kebab-case-legacy-allowlist.txt"
-      - "tools/test_check_doc_links.py"
+      - "release.yaml"
+      - "loza.yaml"
+      - "spec/loza-spec.yaml"
+      - "collector/loza.yaml"
+      - "cortex/loza-cortex.yaml"
+      - "cli/loza-cli.yaml"
+      - "sdks/go/loza-go.yaml"
+      - "sdks/js/loza-js.yaml"
+      - "sdks/py/loza-py.yaml"
+      - "sdks/rs/loza-rs.yaml"
+      - "tools/**"
+      - "scripts/**"
       - ".github/workflows/docs-ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "**/*.md"
+      - "docs/**"
+      - "skills/**"
       - "cli/internal/**"
       - "cli/docs/**"
-      - "docs/**"
-      - "examples/collector-docker/README.md"
       - "collector/docs/**"
       - "collector/internal/config/schema.go"
       - "collector/internal/config/collector_docs_validation_test.go"
@@ -56,30 +49,23 @@ on:
       - "collector/cmd/loza-collector/config.go"
       - "collector/internal/metrics/names.go"
       - "collector/deploy/docker/docker-entrypoint.sh"
-      - "README.md"
-      - "CHANGELOG.md"
-      - "cortex/README.md"
       - "cortex/docs/**"
-      - "cortex/loza-cortex.yaml"
       - "cortex/internal/models/**"
       - "cortex/internal/api/websocket.go"
       - "spec/transport/contracts/**"
-      - "examples/README.md"
-      - "sdks/py/README.md"
       - "sdks/py/pyproject.toml"
-      - "sdks/py/examples/README.md"
-      - "sdks/go/README.md"
-      - "skills/**"
-      - "spec/docs/SDK_COMPLETION_MATRIX.md"
-      - "scripts/check_docs_versions.py"
-      - "scripts/tests/test_check_docs_versions.py"
-      - "scripts/check_cli_docs.py"
-      - "scripts/tests/test_check_cli_docs.py"
-      - "scripts/lint-docs.sh"
-      - "tools/check-doc-links.sh"
-      - "tools/check-kebab-case.sh"
-      - "tools/kebab-case-legacy-allowlist.txt"
-      - "tools/test_check_doc_links.py"
+      - "release.yaml"
+      - "loza.yaml"
+      - "spec/loza-spec.yaml"
+      - "collector/loza.yaml"
+      - "cortex/loza-cortex.yaml"
+      - "cli/loza-cli.yaml"
+      - "sdks/go/loza-go.yaml"
+      - "sdks/js/loza-js.yaml"
+      - "sdks/py/loza-py.yaml"
+      - "sdks/rs/loza-rs.yaml"
+      - "tools/**"
+      - "scripts/**"
       - ".github/workflows/docs-ci.yml"
 
 permissions:
@@ -90,8 +76,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  version-drift:
-    name: Check doc version drift and historical banners
+  docs-gates:
+    name: Check doc links, naming, and version drift
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,11 +91,15 @@ jobs:
           key: ${{ runner.os }}-pip-docs-ci-${{ hashFiles('.github/workflows/docs-ci.yml') }}
           restore-keys: |
             ${{ runner.os }}-pip-docs-ci-
-      - name: Check version claims and historical banners
+      - name: Run documentation lint (links and kebab-case)
+        run: ./scripts/lint-docs.sh
+      - name: Test documentation link and naming checks
+        run: python -m unittest -v tools/test_check_doc_links.py
+      - name: Check version claims, component changelogs, SDK READMEs, and links
         run: python scripts/check_docs_versions.py
       - name: Install test dependencies
         run: python -m pip install --quiet pytest
-      - name: Test the docs check
+      - name: Test the docs version check
         run: python -m pytest -q scripts/tests/test_check_docs_versions.py
 
   docs-lint:

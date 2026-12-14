@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Schema-service Docker image sets `SCHEMA_SERVICE_PORT=8080` for both the server and
   health probe, preserving the standalone health-check default.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the LOZA Spec release version with the v0.4.1 umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed

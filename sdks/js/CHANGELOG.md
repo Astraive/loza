@@ -21,6 +21,12 @@ All notable changes to this project are documented in this file.
 - `reset()` is asynchronous and drains/closes the previous sink before resolving.
 - Koa and Hono middleware emit through the configured global logger.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the JavaScript SDK release version with the v0.4.1 umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed
