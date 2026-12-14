@@ -21,6 +21,11 @@ import (
 
 var identPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+// maxBatchInsertParams bounds the number of bind parameters in a single
+// multi-row INSERT statement so batches stay safely below both SQLite's
+// conservative 999-parameter limit and DuckDB's parameter limits.
+const maxBatchInsertParams = 900
+
 // DecryptRaw decodes a raw event written with Config.EncryptRaw.
 func DecryptRaw(data []byte, key string) ([]byte, error) {
 	return atrest.DecryptBytes(data, key)
@@ -83,20 +88,26 @@ type Config struct {
 }
 
 type sink struct {
-	db           *sql.DB
-	ownsDB       bool
-	table        string
-	rawColumn    string
-	schema       map[string]string
-	columns      []string
-	projector    *projection.Projector
-	rawQuery     string
-	schemaQuery  string
-	insertQuery  string
-	storeRaw     bool
-	batchSize    int
-	flushEvery   time.Duration
-	batchEnabled bool
+	db             *sql.DB
+	ownsDB         bool
+	table          string
+	rawColumn      string
+	rawColumnName  string
+	schema         map[string]string
+	columns        []string
+	projector      *projection.Projector
+	rawQuery       string
+	schemaQuery    string
+	insertQuery    string
+	insertPrefix   string
+	rowPlaceholder string
+	colsPerRow     int
+	fullChunkRows  int
+	fullChunkQuery string
+	storeRaw       bool
+	batchSize      int
+	flushEvery     time.Duration
+	batchEnabled   bool
 
 	writerLoop    bool
 	useAppender   bool
@@ -215,6 +226,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		ownsDB:          owns,
 		table:           quotedTable,
 		rawColumn:       quotedRaw,
+		rawColumnName:   rawColumnName,
 		schema:          schema,
 		columns:         columns,
 		projector:       projector,
@@ -249,8 +261,20 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		s.batchSize = 1
 	}
 	s.insertQuery = s.rawQuery
+	s.insertPrefix = fmt.Sprintf("INSERT INTO %s (%s) VALUES ", quotedTable, quotedRaw)
+	s.rowPlaceholder = "(?)"
+	s.colsPerRow = 1
 	if len(s.columns) > 0 {
 		s.insertQuery = s.schemaQuery
+		s.insertPrefix, s.rowPlaceholder, s.colsPerRow = buildSchemaInsertParts(quotedTable, s.columns, s.storeRaw, quotedRaw)
+	}
+	if s.batchSize > 1 {
+		fullRows := s.batchSize
+		if maxRows := s.maxRowsPerInsert(); fullRows > maxRows {
+			fullRows = maxRows
+		}
+		s.fullChunkRows = fullRows
+		s.fullChunkQuery = s.buildMultiRowInsertQuery(fullRows)
 	}
 	s.batchEnabled = s.batchSize > 1 || s.flushEvery > 0 || s.writerLoop
 	maxRetained := s.batchSize * 8
@@ -445,7 +469,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			return s.getWorkerErr()
 		case <-s.stopCh:
 			return s.getWorkerErr()
-		case s.writerCh <- cloneArgs(args):
+		case s.writerCh <- args:
 			return nil
 		}
 	}
@@ -468,7 +492,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		return errors.New("duckdb sink closed")
 	}
 	pendingErr = s.stickyErrLocked()
-	s.buffer = append(s.buffer, cloneArgs(args))
+	s.buffer = append(s.buffer, args)
 	if len(s.buffer) >= s.batchSize {
 		batch = s.buffer
 		s.buffer = nil
@@ -826,25 +850,40 @@ func (s *sink) writerWorkerAppender() {
 	}
 	defer conn.Close()
 
+	// NewAppenderFromConn expects unquoted schema and table names. Its C
+	// API only understands schema.table, so catalog-qualified names are
+	// rejected rather than silently appending to the wrong table.
+	schema, table, err := appenderTableRef(s.table)
+	if err != nil {
+		s.setWorkerErr(err)
+		return
+	}
+
+	var (
+		slotToOrdinal []int
+		rowBuf        []driver.Value
+	)
+
 	openAppender := func() (*duckdb.Appender, error) {
+		numTableCols, mapping, layoutErr := s.resolveAppenderLayout(conn, schema, table)
+		if layoutErr != nil {
+			return nil, layoutErr
+		}
 		var app *duckdb.Appender
 		err := conn.Raw(func(driverConn any) error {
 			dxc, ok := driverConn.(driver.Conn)
 			if !ok {
 				return fmt.Errorf("duckdb: not a driver.Conn")
 			}
-			// NewAppenderFromConn expects unquoted schema and table names. Its C
-			// API only understands schema.table, so catalog-qualified names are
-			// rejected rather than silently appending to the wrong table.
-			schema, table, err := appenderTableRef(s.table)
-			if err != nil {
-				return err
-			}
 			app, err = duckdb.NewAppenderFromConn(dxc, schema, table)
 			return err
 		})
 		if err != nil {
 			return nil, err
+		}
+		slotToOrdinal = mapping
+		if len(rowBuf) != numTableCols {
+			rowBuf = make([]driver.Value, numTableCols)
 		}
 		return app, nil
 	}
@@ -868,12 +907,12 @@ func (s *sink) writerWorkerAppender() {
 		defer ticker.Stop()
 	}
 
-	toDriverValues := func(args []any) []driver.Value {
-		dargs := make([]driver.Value, len(args))
+	appendRow := func(args []any) error {
+		clear(rowBuf)
 		for i, v := range args {
-			dargs[i] = v
+			rowBuf[slotToOrdinal[i]] = v
 		}
-		return dargs
+		return appender.AppendRow(rowBuf...)
 	}
 
 	pending := make([][]any, 0, s.batchSize)
@@ -914,7 +953,7 @@ func (s *sink) writerWorkerAppender() {
 			}
 			return nil
 		}
-		if err := appender.AppendRow(toDriverValues(args)...); err != nil {
+		if err := appendRow(args); err != nil {
 			var dropped int
 			pending, dropped = capRetained(pending, s.maxRetained)
 			count = len(pending)
@@ -953,7 +992,7 @@ func (s *sink) writerWorkerAppender() {
 		if appender != nil {
 			var replayErr error
 			for _, row := range pending {
-				if err := appender.AppendRow(toDriverValues(row)...); err != nil {
+				if err := appendRow(row); err != nil {
 					replayErr = err
 					break
 				}
@@ -1060,6 +1099,92 @@ func (s *sink) writerWorkerAppender() {
 	}
 }
 
+func (s *sink) logicalColumns() []string {
+	if len(s.columns) == 0 {
+		return []string{s.rawColumnName}
+	}
+	cols := make([]string, 0, len(s.columns)+1)
+	cols = append(cols, s.columns...)
+	if s.storeRaw {
+		cols = append(cols, s.rawColumnName)
+	}
+	return cols
+}
+
+func (s *sink) resolveAppenderLayout(conn *sql.Conn, schema, table string) (int, []int, error) {
+	ctx, cancel := context.WithTimeout(s.lifecycleCtx, s.writeTimeout)
+	defer cancel()
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if schema == "" {
+		rows, err = conn.QueryContext(ctx,
+			`SELECT column_name
+			 FROM information_schema.columns
+			 WHERE table_catalog = current_catalog()
+			   AND table_schema = current_schema()
+			   AND table_name = ?
+			 ORDER BY ordinal_position`,
+			table,
+		)
+	} else {
+		rows, err = conn.QueryContext(ctx,
+			`SELECT column_name
+			 FROM information_schema.columns
+			 WHERE table_catalog = current_catalog()
+			   AND table_schema = ?
+			   AND table_name = ?
+			 ORDER BY ordinal_position`,
+			schema, table,
+		)
+	}
+	if err != nil {
+		return 0, nil, fmt.Errorf("duckdb: appender inspect columns for %s: %w", s.table, err)
+	}
+	defer rows.Close()
+
+	exactIdx := make(map[string]int)
+	lowerIdx := make(map[string]int)
+	numCols := 0
+	for rows.Next() {
+		var colName string
+		if err := rows.Scan(&colName); err != nil {
+			return 0, nil, fmt.Errorf("duckdb: appender scan column for %s: %w", s.table, err)
+		}
+		if _, exists := exactIdx[colName]; !exists {
+			exactIdx[colName] = numCols
+		}
+		lower := strings.ToLower(colName)
+		if _, exists := lowerIdx[lower]; !exists {
+			lowerIdx[lower] = numCols
+		}
+		numCols++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, nil, fmt.Errorf("duckdb: appender iterate columns for %s: %w", s.table, err)
+	}
+	if numCols == 0 {
+		return 0, nil, fmt.Errorf("duckdb: appender found no columns for table %s", s.table)
+	}
+
+	logicalCols := s.logicalColumns()
+	slotToOrdinal := make([]int, len(logicalCols))
+	for i, col := range logicalCols {
+		if ord, ok := exactIdx[col]; ok {
+			slotToOrdinal[i] = ord
+			continue
+		}
+		if ord, ok := lowerIdx[strings.ToLower(col)]; ok {
+			slotToOrdinal[i] = ord
+			continue
+		}
+		return 0, nil, fmt.Errorf("duckdb: appender table %s is missing column %q", s.table, col)
+	}
+	return numCols, slotToOrdinal, nil
+}
+
 func (s *sink) buildArgs(encoded []byte) ([]any, error) {
 	if len(s.columns) == 0 {
 		if s.encryptRaw {
@@ -1159,30 +1284,38 @@ func (s *sink) execBatchWithBegin(ctx context.Context, batch [][]any, beginTx fu
 }
 
 func (s *sink) execBatchOnceWithBegin(ctx context.Context, batch [][]any, beginTx func(context.Context, *sql.TxOptions) (*sql.Tx, error)) error {
+	if len(batch) == 0 {
+		return nil
+	}
 	tx, err := beginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 
-	stmt, err := tx.PrepareContext(ctx, s.insertQuery)
-	if err != nil {
-		_ = tx.Rollback()
-		return err
+	maxRows := s.maxRowsPerInsert()
+	chunkCap := maxRows
+	if len(batch) < chunkCap {
+		chunkCap = len(batch)
 	}
+	flatArgs := make([]any, 0, chunkCap*s.colsPerRow)
 
-	for _, args := range batch {
-		if _, err := stmt.ExecContext(ctx, args...); err != nil {
-			_ = stmt.Close()
+	for start := 0; start < len(batch); start += maxRows {
+		end := start + maxRows
+		if end > len(batch) {
+			end = len(batch)
+		}
+		chunk := batch[start:end]
+		flatArgs = flatArgs[:0]
+		for _, row := range chunk {
+			flatArgs = append(flatArgs, row...)
+		}
+		query := s.multiRowInsertQuery(len(chunk))
+		if _, err := tx.ExecContext(ctx, query, flatArgs...); err != nil {
 			_ = tx.Rollback()
-			tx = nil
 			return err
 		}
 	}
 
-	if err := stmt.Close(); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
 	return tx.Commit()
 }
 
@@ -1211,24 +1344,46 @@ func (s *sink) execBatchPrepared(ctx context.Context, stmt *sql.Stmt, batch [][]
 	return last
 }
 
-func (s *sink) execBatchPreparedOnce(ctx context.Context, stmt *sql.Stmt, batch [][]any) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+func (s *sink) execBatchPreparedOnce(ctx context.Context, _ *sql.Stmt, batch [][]any) error {
+	return s.execBatchOnceWithBegin(ctx, batch, s.db.BeginTx)
+}
+
+func (s *sink) maxRowsPerInsert() int {
+	cols := s.colsPerRow
+	if cols <= 0 {
+		cols = 1
 	}
-	txStmt := tx.StmtContext(ctx, stmt)
-	for _, args := range batch {
-		if _, err := txStmt.ExecContext(ctx, args...); err != nil {
-			_ = txStmt.Close()
-			_ = tx.Rollback()
-			return err
+	rows := maxBatchInsertParams / cols
+	if rows < 1 {
+		return 1
+	}
+	return rows
+}
+
+func (s *sink) multiRowInsertQuery(rowCount int) string {
+	if rowCount <= 1 {
+		return s.insertQuery
+	}
+	if rowCount == s.fullChunkRows && s.fullChunkQuery != "" {
+		return s.fullChunkQuery
+	}
+	return s.buildMultiRowInsertQuery(rowCount)
+}
+
+func (s *sink) buildMultiRowInsertQuery(rowCount int) string {
+	if rowCount <= 1 {
+		return s.insertQuery
+	}
+	var b strings.Builder
+	b.Grow(len(s.insertPrefix) + rowCount*(len(s.rowPlaceholder)+2))
+	b.WriteString(s.insertPrefix)
+	for i := 0; i < rowCount; i++ {
+		if i > 0 {
+			b.WriteString(", ")
 		}
+		b.WriteString(s.rowPlaceholder)
 	}
-	if err := txStmt.Close(); err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	return tx.Commit()
+	return b.String()
 }
 
 func (s *sink) contextWithWriteTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -1239,12 +1394,6 @@ func (s *sink) contextWithWriteTimeout(ctx context.Context) (context.Context, co
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, s.writeTimeout)
-}
-
-func cloneArgs(args []any) []any {
-	out := make([]any, len(args))
-	copy(out, args)
-	return out
 }
 
 func isRetryableError(err error) bool {
@@ -1299,7 +1448,7 @@ func quoteIdentifier(ident string) (string, error) {
 	return `"` + ident + `"`, nil
 }
 
-func buildSchemaInsertQuery(table string, columns []string, storeRaw bool, rawColumn string) string {
+func buildSchemaInsertParts(table string, columns []string, storeRaw bool, rawColumn string) (prefix, rowPlaceholder string, colCount int) {
 	quotedCols := make([]string, 0, len(columns)+1)
 	for _, c := range columns {
 		quotedCols = append(quotedCols, `"`+c+`"`)
@@ -1311,10 +1460,12 @@ func buildSchemaInsertQuery(table string, columns []string, storeRaw bool, rawCo
 	for i := range placeholders {
 		placeholders[i] = "?"
 	}
-	return fmt.Sprintf(
-		"INSERT INTO %s (%s) VALUES (%s)",
-		table,
-		strings.Join(quotedCols, ", "),
-		strings.Join(placeholders, ", "),
-	)
+	prefix = fmt.Sprintf("INSERT INTO %s (%s) VALUES ", table, strings.Join(quotedCols, ", "))
+	rowPlaceholder = "(" + strings.Join(placeholders, ", ") + ")"
+	return prefix, rowPlaceholder, len(quotedCols)
+}
+
+func buildSchemaInsertQuery(table string, columns []string, storeRaw bool, rawColumn string) string {
+	prefix, rowPlaceholder, _ := buildSchemaInsertParts(table, columns, storeRaw, rawColumn)
+	return prefix + rowPlaceholder
 }

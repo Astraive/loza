@@ -841,15 +841,18 @@ func (s *fakeDriverStmt) Exec(args []driver.Value) (driver.Result, error) {
 	if failNum > 0 && n == failNum {
 		return nil, failErr
 	}
-	val := fmt.Sprint(args[0])
+	vals := make([]string, 0, len(args))
+	for _, arg := range args {
+		vals = append(vals, fmt.Sprint(arg))
+	}
 	if s.conn.inTx {
-		s.conn.txRows = append(s.conn.txRows, val)
+		s.conn.txRows = append(s.conn.txRows, vals...)
 	} else {
 		s.conn.state.mu.Lock()
-		s.conn.state.committedRows = append(s.conn.state.committedRows, val)
+		s.conn.state.committedRows = append(s.conn.state.committedRows, vals...)
 		s.conn.state.mu.Unlock()
 	}
-	return driver.RowsAffected(1), nil
+	return driver.RowsAffected(len(vals)), nil
 }
 
 func (s *fakeDriverStmt) Query(_ []driver.Value) (driver.Rows, error) {
@@ -982,7 +985,7 @@ func TestWriterLoopAppenderStartupErrorNoDeadlockAndStickyFatalErr(t *testing.T)
 
 func TestWriterLoopTransactionalBatchRetryNoDuplicates(t *testing.T) {
 	state := &fakeSQLState{
-		failOnExecNum: 2,
+		failOnExecNum: 1,
 		failErr:       errors.New("database is busy"),
 	}
 	db := sql.OpenDB(&fakeConnector{state: state})
@@ -1234,18 +1237,18 @@ func (s *faultStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (
 	if s.conn.drv.failExecAt > 0 && call == s.conn.drv.failExecAt {
 		return nil, s.conn.drv.failExecErr
 	}
-	val := ""
-	if len(args) > 0 {
-		val = fmt.Sprint(args[0].Value)
+	vals := make([]string, 0, len(args))
+	for _, arg := range args {
+		vals = append(vals, fmt.Sprint(arg.Value))
 	}
 	if s.conn.inTx {
-		s.conn.txBuf = append(s.conn.txBuf, val)
+		s.conn.txBuf = append(s.conn.txBuf, vals...)
 	} else {
 		s.conn.drv.mu.Lock()
-		s.conn.drv.rows = append(s.conn.drv.rows, val)
+		s.conn.drv.rows = append(s.conn.drv.rows, vals...)
 		s.conn.drv.mu.Unlock()
 	}
-	return driver.RowsAffected(1), nil
+	return driver.RowsAffected(len(vals)), nil
 }
 
 func (s *faultStmt) Query(_ []driver.Value) (driver.Rows, error) {
@@ -1484,7 +1487,7 @@ func TestSyncBatchRetentionIsBoundedOnPermanentErrors(t *testing.T) {
 
 func TestExecBatchPreparedRetriesAtomicallyWithoutDuplicates(t *testing.T) {
 	drv := &faultDriver{
-		failExecAt:  2, // fail on 2nd row of the 3-row batch during 1st attempt
+		failExecAt:  1, // fail on the 1st multi-row batch attempt, then succeed on retry
 		failExecErr: errors.New("database is locked"),
 	}
 	db := openFaultDB(t, drv)
