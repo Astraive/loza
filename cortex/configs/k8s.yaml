@@ -14,9 +14,19 @@ spec:
       labels:
         app: cortex
     spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
       containers:
       - name: cortex
         image: ghcr.io/astraive/loza-cortex:0.4.1
+        securityContext:
+          capabilities:
+            drop:
+            - ALL
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
         ports:
         - containerPort: 9312
           name: http
@@ -37,6 +47,23 @@ spec:
               key: postgres_port
         - name: CORTEX_LOG_LEVEL
           value: "info"
+        - name: CORTEX_AUTH_ENABLED
+          value: "true"
+        - name: CORTEX_POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: cortex-secrets
+              key: postgres-password
+        - name: CORTEX_API_KEYS
+          valueFrom:
+            secretKeyRef:
+              name: cortex-secrets
+              key: api-keys
+        - name: CORTEX_HMAC_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: cortex-secrets
+              key: hmac-secret
         resources:
           requests:
             memory: "256Mi"

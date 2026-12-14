@@ -20,8 +20,8 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-        fsGroup: 1000
+        runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: collector
           image: ghcr.io/astraive/loza:0.4.1
@@ -32,6 +32,7 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
           args:
+            - loza-collector
             - run
             - -c
             - /etc/loza/config.yaml
@@ -90,4 +91,5 @@ spec:
           configMap:
             name: loza-collector-config
         - name: data
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: loza-collector-data
