@@ -147,20 +147,31 @@ The primary sink is the first configured sink. Secondary sinks receive events af
 
 ### DuckDB Schema
 
-The DuckDB sink stores events in a columnar table. The schema is derived from the event's attribute types:
+The DuckDB sink stores events in a columnar table (`events` by default) with the raw JSON column (`raw`) plus the default projected columns from `collector/loza-collector.defaults.yaml`:
 
-| Column | Type | Description |
-|---|---|---|
-| id | VARCHAR | Event ID |
-| event_type | VARCHAR | Event type |
-| service | VARCHAR | Source service |
-| timestamp | TIMESTAMP | Event timestamp |
-| trace_id | VARCHAR | Distributed trace ID |
-| tenant_id | VARCHAR | Tenant identifier |
-| attributes | JSON | Full attribute payload |
-| ingested_at | TIMESTAMP | Collector ingestion time |
+| Column | Source Path | Type | Description |
+|---|---|---|---|
+| `raw` | *(full event JSON)* | `VARCHAR` | Raw event JSON (`duckdb.raw_column` when `store_raw: true`) |
+| `event_id` | `event_id` | `VARCHAR` | Event ID |
+| `timestamp` | `timestamp` | `TIMESTAMP` | Event timestamp |
+| `event_name` | `event` | `VARCHAR` | Event name |
+| `level` | `level` | `VARCHAR` | Severity level |
+| `status_code` | `status_code` | `INTEGER` | Numeric status code |
+| `outcome` | `outcome` | `VARCHAR` | Event outcome |
+| `service` | `service` | `VARCHAR` | Source service |
+| `user_id` | `user_id` | `VARCHAR` | User identifier |
+| `trace_id` | `trace_id` | `VARCHAR` | Distributed trace ID |
+| `span_id` | `span_id` | `VARCHAR` | Distributed span ID |
+| `request_id` | `request_id` | `VARCHAR` | Request identifier |
+| `duration_ms` | `duration_ms` | `DOUBLE` | Operation duration in milliseconds |
+| `http_method` | `method` | `VARCHAR` | HTTP request method |
+| `http_path` | `path` | `VARCHAR` | HTTP request path |
+| `http_status` | `http.status_code` | `INTEGER` | HTTP status code |
+| `incident_id` | `incident_id` | `VARCHAR` | Incident identifier |
+| `region` | `deployment.region` | `VARCHAR` | Deployment region |
+| `host` | `http.host` | `VARCHAR` | HTTP host |
 
-Column types are configurable via `duckdb.column_types` for custom schemas.
+Column mappings and types are configurable via `duckdb.schema` and `duckdb.column_types`.
 
 ### Retention
 

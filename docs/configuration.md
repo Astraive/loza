@@ -125,6 +125,8 @@ Opaque Bearer tokens use the same RBAC and scope model:
 
 ```yaml
 auth:
+  collectors:
+    - slug: checkout
   tokens:
     - name: browser-log-writer
       token_env: BROWSER_LOG_TOKEN
@@ -174,7 +176,7 @@ rate_limit:
 
 ### `storage`
 
-DuckDB is the supported primary storage backend. Raw event persistence is encrypted by Collector construction, so this environment reference must resolve to a non-empty key before startup.
+Supported primary storage backends are `duckdb` (default), `postgres`, and `clickhouse`. Raw event persistence is encrypted by Collector construction, so this environment reference must resolve to a non-empty key before startup.
 
 ```yaml
 storage:
@@ -208,7 +210,7 @@ duckdb:
   
   export:
     enabled: false
-    format: parquet                    # parquet | csv | json
+    format: parquet                    # parquet
     interval: 1h                       # Export interval
     path: exports                      # Export directory
   
@@ -243,7 +245,7 @@ Policies run daily. Both can be configured:
 
 ### `kafka`
 
-Kafka configuration (when `storage.primary: kafka`).
+Kafka configuration (used with `eventbus.type: kafka` and `reliability.mode: queue` or `hybrid`).
 
 ```yaml
 kafka:
@@ -292,7 +294,7 @@ Delivery reliability modes.
 
 ```yaml
 reliability:
-  mode: direct                         # direct | queue | spool
+  mode: direct                         # direct | spool | queue | hybrid
   
   # Spool mode settings
   spool_dir: loza-spool
@@ -351,7 +353,7 @@ Privacy and redaction settings.
 
 ```yaml
 privacy:
-  mode: warn                           # enforce | warn | allow
+  mode: warn                           # off | warn | enforce
   collector_redaction: true            # Apply redaction on ingest
   emergency_redaction: false           # Redact entire event on error
   
@@ -435,7 +437,7 @@ fanout:
     - name: loki-output
       enabled: true
       type: loki
-      role: secondary                  # primary | secondary | fallback
+      role: secondary                  # secondary | fallback
       
       loki:
         url: http://loki:3100
@@ -505,7 +507,7 @@ Schema validation and enforcement.
 
 ```yaml
 schema_governance:
-  mode: warn                           # strict | warn | allow
+  mode: warn                           # off | warn | enforce | reject | quarantine
   schema_version: v1
   event_version: v1
   registry_file: schema-registry.yaml
@@ -571,7 +573,7 @@ Common collector settings can be overridden via environment variables (see `coll
 ```bash
 # Collector
 export COLLECTOR_ADDR=":9309"
-export COLLECTOR_API_KEY="secret123"
+export COLLECTOR_API_KEY="lz_sec_live_k2M9aQp_7QmVxN8pT4zRbK1sYw"
 export DUCKDB_PATH="/data/loza.db"
 
 # Reliability
@@ -631,6 +633,12 @@ collector:
 
 auth:
   enabled: false
+  server_secret: ""
+  keys: []
+
+storage:
+  primary: duckdb
+  allow_ephemeral_key: true
 
 duckdb:
   path: ./loza.db
@@ -652,7 +660,7 @@ collector:
 
 auth:
   enabled: true
-  server_secret: "${COLLECTOR_SERVER_SECRET}"
+  server_secret: "${COLLECTOR_AUTH_SERVER_SECRET}"
   keys:
     - name: "prod"
       key_id: "k2M9aQp"
@@ -687,7 +695,19 @@ metrics:
 
 ```yaml
 storage:
-  primary: kafka
+  primary: duckdb                      # duckdb | postgres | clickhouse
+
+eventbus:
+  type: kafka
+  kafka:
+    brokers:
+      - kafka-1:9092
+      - kafka-2:9092
+      - kafka-3:9092
+    topic: loza-events
+    consumer_group: loza-worker
+    acks: all
+    enable_idempotence: true
 
 kafka:
   brokers:
@@ -699,7 +719,7 @@ kafka:
   enable_idempotence: true
 
 reliability:
-  mode: queue
+  mode: queue                          # queue | hybrid
   queue_batch_size: 100
   queue_batch_timeout: 5s
 ```

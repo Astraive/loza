@@ -137,10 +137,15 @@ Each collector endpoint requires a specific permission:
 | Route | Method | Permission | Description |
 |-------|--------|------------|-------------|
 | `/events` | `POST` | `events:write` | Ingest events |
+| `/validate` | `POST` | `schema:read` (`events:read` scoped) | Validate event payloads against schema |
 | `/query` | `POST` | `events:read` | Query events |
+| `/database/connections` | `GET` | `events:read` | List configured database connections |
+| `/database/connections/{name}/test` | `POST` | `events:read` | Test a configured database connection |
+| `/database/query` | `POST` | `events:read` | Query a configured database connection |
 | `/events` | `DELETE` | `events:delete` | Delete events |
 | `/otlp/logs` | `POST` | `logs:write` | Ingest logs |
 | `/tail` | `GET` | `events:read` | Tail live events |
+| `/schema/fields` | `GET` | `schema:read` (`events:read` scoped) | List indexed schema fields |
 | `/schema/publish` | `POST` | `schema:write` | Publish schemas |
 | `/audit/pii` | `POST` | `pii_audit:read` | Audit PII fields |
 | `/dlq` | `GET` | `events:read` | List dead-letter queue |

@@ -4,13 +4,13 @@ The collector's fanout stage supports seven storage and export outputs. Each out
 
 ## Configuration
 
-Configure outputs under `fanout.outputs`. Each entry has common `name`, `role`, `type`, and `enabled` fields. Type-specific settings belong under a nested block named for the output type.
+Configure outputs under `fanout.outputs`. Each entry has common `name`, `role` (`secondary` or `fallback`), `type`, and `enabled` fields. Type-specific settings belong under a nested block named for the output type.
 
 ```yaml
 fanout:
   outputs:
-    - name: primary-db
-      role: primary
+    - name: secondary-db
+      role: secondary
       type: duckdb
       enabled: true
       duckdb:
@@ -53,7 +53,7 @@ Embedded columnar database. The default sink for local development and single-no
 fanout:
   outputs:
     - name: local-db
-      role: primary
+      role: secondary
       type: duckdb
       enabled: true
       duckdb:
