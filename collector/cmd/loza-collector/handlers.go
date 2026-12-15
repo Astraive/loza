@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -89,28 +90,6 @@ func stampAuthorizedOwnership(payload map[string]any, scope publichttp.Authorize
 		modified = true
 	}
 	return modified, nil
-}
-
-func stampAuthorizedOwnershipRaw(raw []byte, scope publichttp.AuthorizedCollector) ([]byte, *governanceError) {
-	var payload map[string]any
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		return raw, &governanceError{Code: "invalid_json", Message: err.Error()}
-	}
-	if payload == nil {
-		payload = map[string]any{}
-	}
-	modified, gerr := stampAuthorizedOwnership(payload, scope)
-	if gerr != nil {
-		return raw, gerr
-	}
-	if !modified {
-		return raw, nil
-	}
-	stamped, err := json.Marshal(payload)
-	if err != nil {
-		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
-	}
-	return stamped, nil
 }
 
 // ingestErrorStatus maps an error from ingest.ParseEvents to an HTTP status and
@@ -275,7 +254,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
-		spooled := make([]preparedIngestEvent, 0, len(prepared))
+		pendingSpool := make([]preparedIngestEvent, 0, len(prepared))
 		for _, ev := range prepared {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
 			if s.dedupeEnabled() {
@@ -306,22 +285,34 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			if err := s.appendAndEnqueueSpool(r.Context(), ev.raw); err != nil {
-				s.metrics.eventsRejected.Add(1)
-				outcomes[ev.index] = ingestEventOutcome{
-					kind:      outcomeRejected,
-					eventID:   ev.eventID,
-					code:      "spool_write_failed",
-					message:   err.Error(),
-					retryable: true,
-				}
-				if isDiskFullErr(err) {
-					s.diskHealthy.Store(false)
-				}
-				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
-				continue
+			pendingSpool = append(pendingSpool, ev)
+		}
+
+		spooled := make([]preparedIngestEvent, 0, len(pendingSpool))
+		if len(pendingSpool) > 0 {
+			batchPayloads := make([][]byte, len(pendingSpool))
+			for k, ev := range pendingSpool {
+				batchPayloads[k] = ev.raw
 			}
-			spooled = append(spooled, ev)
+			spoolErrs := s.appendAndEnqueueSpoolBatch(r.Context(), batchPayloads)
+			for k, ev := range pendingSpool {
+				if spoolErrs != nil && spoolErrs[k] != nil {
+					s.metrics.eventsRejected.Add(1)
+					outcomes[ev.index] = ingestEventOutcome{
+						kind:      outcomeRejected,
+						eventID:   ev.eventID,
+						code:      "spool_write_failed",
+						message:   spoolErrs[k].Error(),
+						retryable: true,
+					}
+					if isDiskFullErr(spoolErrs[k]) {
+						s.diskHealthy.Store(false)
+					}
+					logJSON("error", "collector_spool_write_failed", map[string]any{"error": spoolErrs[k].Error()})
+					continue
+				}
+				spooled = append(spooled, ev)
+			}
 		}
 
 		if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil && len(spooled) > 0 {
@@ -494,6 +485,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), out.raw...))
 		}
 	}
+
 	s.forwardAcceptedToCortex(r.Context(), acceptedForCortex)
 
 	resp.Finalize()
@@ -734,6 +726,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			scoped = true
 		}
 	}
+	if scoped {
+		ctx = publichttp.WithAuthorizedCollector(ctx, scope.Name, scope.Environment)
+	}
 
 	// Per-key event rate limiting (when auth context is available)
 	if s.keyRateLimiter != nil {
@@ -775,8 +770,16 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		return resp, nil
 	}
 
-	isSpoolOrHybrid := s.config().reliabilityMode == "spool" || s.config().reliabilityMode == "hybrid"
-	if isSpoolOrHybrid {
+	reliabilityMode := s.config().reliabilityMode
+	spoolMode := reliabilityMode == "spool" || reliabilityMode == "hybrid"
+	if spoolMode {
+		type pendingSpoolBatchEvent struct {
+			index   int
+			eventID string
+			raw     []byte
+		}
+		pendingSpool := make([]pendingSpoolBatchEvent, 0, len(rawEvents))
+
 		for i, raw := range rawEvents {
 			if len(raw) == 0 {
 				s.metrics.eventsInvalid.Add(1)
@@ -798,23 +801,13 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			if prepared, gerr := s.prepareEvent(ctx, raw); gerr != nil {
 				s.metrics.eventsInvalid.Add(1)
 				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-				if gerr.Code == "ownership_conflict" {
+				if gerr.Code == "ownership_conflict" && httpScoped {
 					resp.Finalize()
 					return resp, gerr
 				}
 				continue
 			} else {
 				raw = prepared
-			}
-
-			if scoped && !httpScoped {
-				stamped, gerr := stampAuthorizedOwnershipRaw(raw, scope)
-				if gerr != nil {
-					s.metrics.eventsInvalid.Add(1)
-					resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-					continue
-				}
-				raw = stamped
 			}
 
 			if s.dedupeEnabled() {
@@ -836,27 +829,48 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				}
 			}
 
-			if err := s.appendAndEnqueueSpool(ctx, raw); err != nil {
-				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
-				if isDiskFullErr(err) {
-					s.diskHealthy.Store(false)
-				}
-				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
-				continue
+			pendingSpool = append(pendingSpool, pendingSpoolBatchEvent{
+				index:   i,
+				eventID: eventID,
+				raw:     raw,
+			})
+		}
+
+		if len(pendingSpool) > 0 {
+			batchPayloads := make([][]byte, len(pendingSpool))
+			for k, p := range pendingSpool {
+				batchPayloads[k] = p.raw
 			}
-			if s.config().reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
-				if err := s.hybridQueueSink.WriteEvent(ctx, raw, nil); err != nil {
+			spoolErrs := s.appendAndEnqueueSpoolBatch(ctx, batchPayloads)
+			for k, p := range pendingSpool {
+				if spoolErrs != nil && spoolErrs[k] != nil {
 					s.metrics.eventsRejected.Add(1)
-					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
-					logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
+					resp.AddRejected(p.index, p.eventID, "spool_write_failed", spoolErrs[k].Error(), true)
+					if isDiskFullErr(spoolErrs[k]) {
+						s.diskHealthy.Store(false)
+					}
+					logJSON("error", "collector_spool_write_failed", map[string]any{"error": spoolErrs[k].Error()})
 					continue
 				}
+				if reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
+					if err := s.hybridQueueSink.WriteEvent(ctx, p.raw, nil); err != nil {
+						s.metrics.eventsRejected.Add(1)
+						resp.AddRejected(p.index, p.eventID, "hybrid_queue_failed", err.Error(), true)
+						logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
+						continue
+					}
+				}
+				resp.AddAccepted(p.index, p.eventID)
+				s.metrics.eventsAccepted.Add(1)
+				s.broadcastTail(p.raw)
+				acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.raw...))
 			}
-			resp.AddAccepted(i, eventID)
-			s.metrics.eventsAccepted.Add(1)
-			s.broadcastTail(raw)
-			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
+			if len(resp.Acks) > 1 {
+				sort.Slice(resp.Acks, func(i, j int) bool { return resp.Acks[i].Index < resp.Acks[j].Index })
+			}
+			if len(resp.Errors) > 1 {
+				sort.Slice(resp.Errors, func(i, j int) bool { return resp.Errors[i].Index < resp.Errors[j].Index })
+			}
 		}
 	} else {
 		type preparedEntry struct {
@@ -899,7 +913,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				entries[i].invalid = true
 				entries[i].errCode = gerr.Code
 				entries[i].errMessage = gerr.Message
-				if gerr.Code == "ownership_conflict" {
+				if gerr.Code == "ownership_conflict" && httpScoped {
 					s.metrics.eventsInvalid.Add(1)
 					resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
 					resp.Finalize()
@@ -908,17 +922,6 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				continue
 			} else {
 				raw = prepared
-			}
-
-			if scoped && !httpScoped {
-				stamped, gerr := stampAuthorizedOwnershipRaw(raw, scope)
-				if gerr != nil {
-					entries[i].invalid = true
-					entries[i].errCode = gerr.Code
-					entries[i].errMessage = gerr.Message
-					continue
-				}
-				raw = stamped
 			}
 
 			if s.dedupeEnabled() {

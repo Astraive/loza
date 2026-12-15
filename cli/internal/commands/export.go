@@ -68,7 +68,7 @@ func formatRowsAsNDJSON(data []byte) ([]byte, error) {
 	}
 	var buf bytes.Buffer
 	for _, rawRow := range payload.Rows {
-		var record any = rawRow
+		record := rawRow
 		if values, ok := rawRow.([]any); ok && len(payload.Columns) > 0 {
 			mapped := make(map[string]any, len(payload.Columns))
 			for i, col := range payload.Columns {
