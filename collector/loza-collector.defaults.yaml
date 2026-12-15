@@ -88,11 +88,11 @@ duckdb:
   store_raw: true
   checkpoint_on_shutdown: true
   checkpoint_interval: 0s
-  max_open_conns: 1
-  max_idle_conns: 1
-  batch_size: 0
-  flush_interval: 0s
-  writer_loop: false
+  max_open_conns: 4
+  max_idle_conns: 4
+  batch_size: 128
+  flush_interval: 100ms
+  writer_loop: true
   writer_queue_size: 0
   use_appender: false
   write_timeout: 10s
