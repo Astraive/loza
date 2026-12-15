@@ -414,9 +414,10 @@ func (n *Notifier) sendSlack(ctx context.Context, ch *models.NotificationChannel
 	}
 
 	color := "#45dfa4"
-	if event.EventType == "firing" {
+	switch event.EventType {
+	case "firing":
 		color = "#ef4444"
-	} else if event.EventType == "test" {
+	case "test":
 		color = "#a78bfa"
 	}
 
