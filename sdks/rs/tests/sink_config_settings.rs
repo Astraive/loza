@@ -19,6 +19,7 @@ fn http_sink(
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers: std::collections::BTreeMap::new(),
         insecure: false,
         timeout_ms: 2_000,
         max_batch_bytes,
@@ -254,6 +255,7 @@ fn direct_sink_writes_and_health_enforce_credential_tls_policy() {
             max_retries: 1,
             enable_compression: false,
             ndjson,
+            headers: std::collections::BTreeMap::new(),
         };
         assert!(
             !loza::health(&sink),
@@ -351,6 +353,7 @@ fn direct_sink_writes_allow_credentialed_loopback_http_without_insecure() {
         max_retries: 1,
         enable_compression: false,
         ndjson: false,
+        headers: std::collections::BTreeMap::new(),
     };
     let logger = New(Config::test("checkout").with_sink(sink));
     let mut ctx = logger.start_event(Params::new("checkout.paid").with_kind("cli"));

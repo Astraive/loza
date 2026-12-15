@@ -50,6 +50,7 @@ MANIFEST_FIXTURE_CATEGORIES: tuple[str, ...] = (
     "emitted_shape",
     "collector_ack_behavior",
     "ingest_envelopes",
+    "config_precedence",
     "sdk_equivalence",
     "behavioral_batching",
     "behavioral_retries",
@@ -190,6 +191,7 @@ def _assert_fixture_coverage(spec_root: Path, referenced: set[str]) -> None:
         spec_root / "fixtures" / "ingest",
         spec_root / "fixtures" / "collector-responses",
         spec_root / "fixtures" / "emitted-shape",
+        spec_root / "fixtures" / "config",
         spec_root / "fixtures" / "sdk-equivalence",
         spec_root / "fixtures" / "behavioral",
     )
@@ -230,6 +232,20 @@ def _validate_emitted_shape(paths: list[Path]) -> None:
         if not isinstance(equals, dict) or not equals:
             raise AssertionError(f"emitted_shape: expected.equals must be non-empty object: {path}")
         print(f"✓ emitted_shape pass {path}")
+
+
+def _validate_config_precedence(paths: list[Path]) -> None:
+    for path in paths:
+        payload = _load_json(path)
+        if not isinstance(payload, dict):
+            raise AssertionError(f"config_precedence: fixture must be an object: {path}")
+        name = payload.get("name")
+        description = payload.get("description")
+        if not isinstance(name, str) or not name.strip():
+            raise AssertionError(f"config_precedence: missing non-empty name: {path}")
+        if not isinstance(description, str) or not description.strip():
+            raise AssertionError(f"config_precedence: missing non-empty description: {path}")
+        print(f"✓ config_precedence pass {path}")
 
 
 def _validate_collector_behavior(paths: list[Path], validator: Draft202012Validator) -> None:
@@ -443,6 +459,9 @@ def main() -> int:
     ingest_envelopes = _must_exist(
         manifest_dir, list(manifest.get("ingest_envelopes", [])), seen, "ingest_envelopes"
     )
+    config_precedence = _must_exist(
+        manifest_dir, list(manifest.get("config_precedence", [])), seen, "config_precedence"
+    )
     sdk_equivalence = _must_exist(
         manifest_dir, list(manifest.get("sdk_equivalence", [])), seen, "sdk_equivalence"
     )
@@ -467,6 +486,7 @@ def main() -> int:
     _validate_fail(invalid_collector_response, collector_validator, "collector_response_invalid")
     _validate_ingest_fixtures(ingest_envelopes, ingest_validator, loose_validator)
     _validate_ingest_invalid(invalid_ingest, ingest_validator)
+    _validate_config_precedence(config_precedence)
     _validate_sdk_equivalence(sdk_equivalence)
     for category, paths in behavioral_by_category.items():
         _validate_behavioral_fixtures(paths, category)
@@ -491,6 +511,7 @@ def main() -> int:
         + len(emitted_shape)
         + len(collector_ack_behavior)
         + len(ingest_envelopes)
+        + len(config_precedence)
         + len(sdk_equivalence)
         + sum(len(paths) for paths in behavioral_by_category.values())
     )

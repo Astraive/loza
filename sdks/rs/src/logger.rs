@@ -1225,10 +1225,13 @@ fn install_default_collector_sink(config: &mut Config) {
         crate::config::collector_events_endpoint(endpoint, &config.collector_name)
     } else {
         let base = endpoint.trim_end_matches('/');
-        if url::Url::parse(base)
-            .map(|parsed| parsed.path().is_empty() || parsed.path() == "/")
-            .unwrap_or(false)
-        {
+        let is_bare_base_url = base
+            .split_once("://")
+            .map(|(scheme, rest)| {
+                !scheme.is_empty() && !rest.is_empty() && !rest.contains(['/', '?', '#'])
+            })
+            .unwrap_or(false);
+        if is_bare_base_url {
             format!("{base}/events")
         } else {
             base.to_string()
@@ -1240,10 +1243,11 @@ fn install_default_collector_sink(config: &mut Config) {
         api_key: resolved_api_key,
         basic_username: config.basic_username.clone(),
         basic_password: config.basic_password.clone(),
+        headers: std::collections::BTreeMap::new(),
         insecure: config.insecure,
-        timeout_ms: 2_000,
+        timeout_ms: config.timeout_ms,
         max_batch_bytes: 256 * 1024,
-        max_retries: 3,
+        max_retries: config.async_config.max_retries,
         enable_compression: true,
         ndjson: false,
     };

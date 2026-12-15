@@ -8,7 +8,7 @@ use base64::Engine as _;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 pub type CollectorAckHandler = Box<dyn Fn(&Value) + Send + Sync>;
 
 /// Delivery settings sourced from `SinkConfig::HttpBatch`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HttpSinkOptions {
     timeout_ms: u64,
     max_retries: u32,
@@ -30,6 +30,7 @@ struct HttpSinkOptions {
     max_delay_ms: u64,
     enable_compression: bool,
     max_batch_bytes: usize,
+    headers: BTreeMap<String, String>,
 }
 
 impl Default for HttpSinkOptions {
@@ -41,6 +42,7 @@ impl Default for HttpSinkOptions {
             max_delay_ms: spec_contract::DEFAULT_MAX_DELAY_MS,
             enable_compression: spec_contract::DEFAULT_COMPRESSION,
             max_batch_bytes: 256 * 1024,
+            headers: BTreeMap::new(),
         }
     }
 }
@@ -163,6 +165,7 @@ pub fn write_sink_with_ack(
             api_key,
             basic_username,
             basic_password,
+            headers,
             insecure,
             timeout_ms,
             max_retries,
@@ -186,6 +189,7 @@ pub fn write_sink_with_ack(
                 max_delay_ms: spec_contract::DEFAULT_MAX_DELAY_MS,
                 enable_compression: *enable_compression,
                 max_batch_bytes: *max_batch_bytes,
+                headers: headers.clone(),
             };
             if *ndjson {
                 post_http_ndjson_with_ack(endpoint, &[encoded.to_string()], ack, auth, &options)
@@ -231,6 +235,7 @@ pub(crate) fn write_batch_sink_with_delays(
             api_key,
             basic_username,
             basic_password,
+            headers,
             insecure,
             timeout_ms,
             max_retries,
@@ -254,6 +259,7 @@ pub(crate) fn write_batch_sink_with_delays(
                 max_delay_ms,
                 enable_compression: *enable_compression,
                 max_batch_bytes: *max_batch_bytes,
+                headers: headers.clone(),
             };
             for chunk in batch_chunks(encoded_events, options.max_batch_bytes) {
                 if *ndjson {
@@ -318,6 +324,9 @@ fn post_http_batch_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
+    for (name, value) in &options.headers {
+        request = request.set(name, value);
+    }
     for (name, value) in auth_headers {
         request = request.set(&name, &value);
     }
@@ -472,6 +481,9 @@ fn post_http_ndjson_with_ack(
     }
     request = request.timeout(std::time::Duration::from_millis(client.timeout_ms));
 
+    for (name, value) in &options.headers {
+        request = request.set(name, value);
+    }
     for (name, value) in auth_headers {
         request = request.set(&name, &value);
     }
@@ -829,6 +841,7 @@ mod tests {
                 max_retries: 1,
                 enable_compression: false,
                 ndjson,
+                headers: std::collections::BTreeMap::new(),
             };
             let err = write_sink(&sink, encoded)
                 .expect_err("write_sink must reject remote plaintext credentials");
@@ -858,6 +871,7 @@ mod tests {
             max_retries: 1,
             enable_compression: false,
             ndjson: false,
+            headers: std::collections::BTreeMap::new(),
         };
         let err = write_sink(&embedded, encoded)
             .expect_err("write_sink must reject embedded URL userinfo");
