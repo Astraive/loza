@@ -114,7 +114,7 @@ def MarkSensitive(attr: Attr) -> Attr:
 
 
 # --- Generic typed attr constructors ---
-def list_(key: str, *values: Any) -> Attr:
+def list_(key: str, *values: _TypingAny) -> Attr:
     return Any(key, list(values))
 
 

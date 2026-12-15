@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -256,7 +257,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
-		spooled := make([]preparedIngestEvent, 0, len(prepared))
+		pendingSpool := make([]preparedIngestEvent, 0, len(prepared))
 		for _, item := range prepared {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
 			if dedupeEnabled {
@@ -311,22 +312,34 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			if err := s.appendAndEnqueueSpool(r.Context(), marshaled); err != nil {
-				s.metrics.eventsRejected.Add(1)
-				outcomes[item.index] = ingestEventOutcome{
-					kind:      outcomeRejected,
-					eventID:   item.eventID,
-					code:      "spool_write_failed",
-					message:   err.Error(),
-					retryable: true,
-				}
-				if isDiskFullErr(err) {
-					s.diskHealthy.Store(false)
-				}
-				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
-				continue
+			pendingSpool = append(pendingSpool, item)
+		}
+
+		spooled := make([]preparedIngestEvent, 0, len(pendingSpool))
+		if len(pendingSpool) > 0 {
+			batchPayloads := make([][]byte, len(pendingSpool))
+			for k, item := range pendingSpool {
+				batchPayloads[k] = item.ev.Raw
 			}
-			spooled = append(spooled, item)
+			spoolErrs := s.appendAndEnqueueSpoolBatch(r.Context(), batchPayloads)
+			for k, item := range pendingSpool {
+				if spoolErrs != nil && spoolErrs[k] != nil {
+					s.metrics.eventsRejected.Add(1)
+					outcomes[item.index] = ingestEventOutcome{
+						kind:      outcomeRejected,
+						eventID:   item.eventID,
+						code:      "spool_write_failed",
+						message:   spoolErrs[k].Error(),
+						retryable: true,
+					}
+					if isDiskFullErr(spoolErrs[k]) {
+						s.diskHealthy.Store(false)
+					}
+					logJSON("error", "collector_spool_write_failed", map[string]any{"error": spoolErrs[k].Error()})
+					continue
+				}
+				spooled = append(spooled, item)
+			}
 		}
 
 		if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil && len(spooled) > 0 {
@@ -506,6 +519,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), out.raw...))
 		}
 	}
+
 	s.forwardAcceptedToCortex(r.Context(), acceptedForCortex)
 
 	resp.Finalize()
@@ -747,6 +761,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			scoped = true
 		}
 	}
+	if scoped {
+		ctx = publichttp.WithAuthorizedCollector(ctx, scope.Name, scope.Environment)
+	}
 
 	// Per-key event rate limiting (when auth context is available)
 	if s.keyRateLimiter != nil {
@@ -791,6 +808,17 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	limitsEnabled := s.limitsEnabled()
 	schemaEnabled := s.schemaValidationEnabled()
 	dedupeEnabled := s.dedupeEnabled()
+	reliabilityMode := cfg.reliabilityMode
+	spoolMode := reliabilityMode == "spool" || reliabilityMode == "hybrid"
+	type pendingSpoolBatchEvent struct {
+		index   int
+		eventID string
+		raw     []byte
+	}
+	var pendingSpool []pendingSpoolBatchEvent
+	if spoolMode {
+		pendingSpool = make([]pendingSpoolBatchEvent, 0, len(rawEvents))
+	}
 
 	for i, raw := range rawEvents {
 		if len(raw) == 0 {
@@ -823,18 +851,6 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			continue
 		}
 
-		if scoped {
-			stamped, gerr := stampAuthorizedOwnership(ev.Data, scope)
-			if gerr != nil {
-				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-				continue
-			}
-			if stamped {
-				ev.Dirty = true
-			}
-		}
-
 		if dedupeEnabled {
 			dedupeValue, ok := validation.ExtractStringPathFromMap(ev.Data, cfg.dedupeKey)
 			if ok {
@@ -854,7 +870,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			}
 		}
 
-		if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
+		if spoolMode {
 			wasDirty := ev.Dirty
 			marshaled, err := ev.MarshalBytes()
 			if err != nil {
@@ -868,25 +884,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 					fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(marshaled), cfg.maxEventBytes))
 				continue
 			}
-			raw = marshaled
-
-			if err := s.appendAndEnqueueSpool(ctx, raw); err != nil {
-				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(i, eventID, "spool_write_failed", err.Error(), true)
-				if isDiskFullErr(err) {
-					s.diskHealthy.Store(false)
-				}
-				logJSON("error", "collector_spool_write_failed", map[string]any{"error": err.Error()})
-				continue
-			}
-			if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
-				if err := s.hybridQueueSink.WriteEvent(ctx, raw, nil); err != nil {
-					s.metrics.eventsRejected.Add(1)
-					resp.AddRejected(i, eventID, "hybrid_queue_failed", err.Error(), true)
-					logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
-					continue
-				}
-			}
+			pendingSpool = append(pendingSpool, pendingSpoolBatchEvent{
+				index:   i,
+				eventID: eventID,
+				raw:     marshaled,
+			})
+			continue
 		} else {
 			if limitsEnabled && cfg.maxEventBytes > 0 {
 				ev.MaxEventBytes = cfg.maxEventBytes
@@ -955,6 +958,43 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		s.metrics.eventsAccepted.Add(1)
 		s.broadcastTail(raw)
 		acceptedForCortex = append(acceptedForCortex, append([]byte(nil), raw...))
+	}
+
+	if len(pendingSpool) > 0 {
+		batchPayloads := make([][]byte, len(pendingSpool))
+		for k, p := range pendingSpool {
+			batchPayloads[k] = p.raw
+		}
+		spoolErrs := s.appendAndEnqueueSpoolBatch(ctx, batchPayloads)
+		for k, p := range pendingSpool {
+			if spoolErrs != nil && spoolErrs[k] != nil {
+				s.metrics.eventsRejected.Add(1)
+				resp.AddRejected(p.index, p.eventID, "spool_write_failed", spoolErrs[k].Error(), true)
+				if isDiskFullErr(spoolErrs[k]) {
+					s.diskHealthy.Store(false)
+				}
+				logJSON("error", "collector_spool_write_failed", map[string]any{"error": spoolErrs[k].Error()})
+				continue
+			}
+			if reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
+				if err := s.hybridQueueSink.WriteEvent(ctx, p.raw, nil); err != nil {
+					s.metrics.eventsRejected.Add(1)
+					resp.AddRejected(p.index, p.eventID, "hybrid_queue_failed", err.Error(), true)
+					logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
+					continue
+				}
+			}
+			resp.AddAccepted(p.index, p.eventID)
+			s.metrics.eventsAccepted.Add(1)
+			s.broadcastTail(p.raw)
+			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.raw...))
+		}
+		if len(resp.Acks) > 1 {
+			sort.Slice(resp.Acks, func(i, j int) bool { return resp.Acks[i].Index < resp.Acks[j].Index })
+		}
+		if len(resp.Errors) > 1 {
+			sort.Slice(resp.Errors, func(i, j int) bool { return resp.Errors[i].Index < resp.Errors[j].Index })
+		}
 	}
 	s.forwardAcceptedToCortex(ctx, acceptedForCortex)
 
