@@ -1,6 +1,9 @@
 package core
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 // Level represents the severity level of a log event.
 type Level uint8
@@ -58,4 +61,23 @@ func ParseLevel(s string) Level {
 // Parse parses a string into a Level. Defaults to LevelInfo on unknown input.
 func Parse(s string) Level {
 	return ParseLevel(s)
+}
+
+func parseLevelStrict(s string) (Level, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "debug":
+		return LevelDebug, nil
+	case "info":
+		return LevelInfo, nil
+	case "notice":
+		return LevelNotice, nil
+	case "warn", "warning":
+		return LevelWarn, nil
+	case "error":
+		return LevelError, nil
+	case "fatal":
+		return LevelFatal, nil
+	default:
+		return LevelInfo, fmt.Errorf("unknown level %q", s)
+	}
 }

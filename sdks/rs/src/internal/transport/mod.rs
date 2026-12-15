@@ -55,7 +55,7 @@ impl Transport {
     pub fn new() -> Self {
         Self {
             agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_millis(2_000))
+                .timeout(Duration::from_millis(5_000))
                 .build(),
         }
     }

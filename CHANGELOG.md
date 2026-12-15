@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 ## [Unreleased]
 
+### Breaking Changes
+- All SDKs (Go, Python, Rust, JavaScript): aligned configuration precedence to `SDK_CONFORMANCE_CONTRACT.md` so `LOZA_*` environment variables now override SDK code-level configuration (`LOZA_*` env vars > SDK code config > user config file > built-in defaults). Previously, code-level config could override environment variables.
+- JavaScript SDK: removed unprefixed environment variable fallbacks (`SERVICE`, `API_KEY`, `LOG_LEVEL`, `VERSION`, `ENVIRONMENT`, `RELEASE`, `NAMESPACE`, `COLLECTOR_URL`). Use canonical `LOZA_*` variables (`LOZA_SERVICE_NAME`, `LOZA_API_KEY`, `LOZA_LOG_LEVEL`, `LOZA_SERVICE_VERSION`, `LOZA_ENVIRONMENT`, `LOZA_RELEASE`, `LOZA_NAMESPACE`, `LOZA_COLLECTOR_URL`, `LOZA_DSN`) instead.
+- All SDKs (Go, Python, Rust fallible loaders, JavaScript): malformed `LOZA_DSN` values now surface a configuration error instead of silently falling back to defaults.
+
+### Changed
+- All SDKs (Go, Python, Rust, JavaScript): standardized home config discovery to `~/.loza/config.yaml` (preserving explicit per-SDK overrides `LOZA_PY_CONFIG`, `LOZA_RS_CONFIG`, `LOZA_JS_CONFIG`, defaults overrides `LOZA_*_DEFAULTS`, and working-directory `loza.yaml`), aligned default HTTP timeout to `5000ms`, and added Rust `FileConfig` support for all keys in `sdks/rs/loza-rs.defaults.yaml` (`collector_url`, `batch_size`, `flush_interval`, `max_buffer_size`, `max_retries`, `timeout`).
+- Spec conformance: added cross-SDK configuration conformance fixtures under `spec/fixtures/config/` and wired `config_precedence` checks into `spec/conformance/manifest.json` and `spec/conformance/runner.py`.
+
 ### Fixed
 - Go SDK: GoldenTest rejects snapshots or golden files containing trailing junk or a second JSON value.
 - Kafka adapter: honor Kafka's retriable flag for delivery callbacks, with a
