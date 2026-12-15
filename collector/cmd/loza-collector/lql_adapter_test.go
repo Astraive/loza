@@ -1205,20 +1205,87 @@ func TestLQLStdioCompilerCancelThenTwoRequests(t *testing.T) {
 	}
 }
 
-func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompiler {
+func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlStdioCompiler, *bytes.Buffer) {
 	t.Helper()
-	worker, _ := newFramedTestWorker(t, []string{reply}, 0)
+	worker, written := newFramedTestWorker(t, replies, nextID)
 	worker.cmd = &exec.Cmd{}
 	worker.timeout = time.Second
 	worker.protocol = 1
 	worker.language = "0.1"
 	pool := make(chan *lqlStdioWorker, 1)
 	pool <- worker
-	return &lqlStdioCompiler{
+	compiler := &lqlStdioCompiler{
 		workers: []*lqlStdioWorker{worker},
 		pool:    pool,
 		closeCh: make(chan struct{}),
 	}
+	return compiler, written
+}
+
+func TestLQLStdioCompilerForwardsMaxComplexityPolicy(t *testing.T) {
+	compiler, written := newFramedTestCompiler(t, []string{
+		`{"id":1,"result":{"plan":{"sql":"SELECT 1","parameters":[],"output_schema":[]}}}`,
+	}, 0)
+
+	_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | limit 5",
+		Target: "duckdb",
+		Limit:  5,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	var sent struct {
+		Method string `json:"method"`
+		Params struct {
+			Policy struct {
+				AllowedSources []string `json:"allowed_sources"`
+				MaxResultRows  int      `json:"max_result_rows"`
+				MaxComplexity  int      `json:"max_complexity"`
+			} `json:"policy"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(written.Bytes(), &sent); err != nil {
+		t.Fatalf("unmarshal compile request: %v", err)
+	}
+	if sent.Method != "compile" {
+		t.Fatalf("method = %q, want %q", sent.Method, "compile")
+	}
+	if sent.Params.Policy.MaxComplexity != lqlDefaultMaxComplexity {
+		t.Fatalf("policy.max_complexity = %d, want %d", sent.Params.Policy.MaxComplexity, lqlDefaultMaxComplexity)
+	}
+	if sent.Params.Policy.MaxResultRows != 5 {
+		t.Fatalf("policy.max_result_rows = %d, want 5", sent.Params.Policy.MaxResultRows)
+	}
+}
+
+func TestLQLStdioCompilerSurfacesPolicyDiagnosticAsCompileError(t *testing.T) {
+	compiler, _ := newFramedTestCompiler(t, []string{
+		`{"id":1,"error":{"code":"compile_failed","message":"LQL compilation failed","diagnostics":[{"code":"LQL103","severity":"error","message":"query complexity exceeds policy limit"}]}}`,
+	}, 0)
+
+	_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | limit 5",
+		Target: "duckdb",
+		Limit:  5,
+	})
+	var compileErr *LQLCompileError
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+	}
+	if compileErr.Unavailable {
+		t.Fatalf("expected non-unavailable compile error so HTTP handler returns 400, got %#v", compileErr)
+	}
+	if len(compileErr.Diagnostics) != 1 || compileErr.Diagnostics[0].Code != "LQL103" {
+		t.Fatalf("unexpected diagnostics: %#v", compileErr.Diagnostics)
+	}
+}
+
+func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompiler {
+	t.Helper()
+	compiler, _ := newFramedTestCompiler(t, []string{reply}, 0)
+	return compiler
 }
 
 func TestLQLStdioCompilerCompileDiagnosticRPCError(t *testing.T) {
