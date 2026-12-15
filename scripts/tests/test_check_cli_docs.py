@@ -36,7 +36,7 @@ def test_extract_cli_spec_reads_real_go_source():
 
     assert len(spec.maturity) == 26
     assert set(spec.maturity) <= set(spec.commands)
-    assert spec.global_flags == {"--verbose", "--output"}
+    assert spec.global_flags == {"--verbose", "--output", "--dsn", "--collector", "--env"}
     assert spec.output_formats == {"csv", "json", "table", "text", "yaml"}
     assert {"keys", "dlq", "cortex", "schema"} <= set(spec.commands)
     assert "quarantine" not in spec.commands
@@ -45,10 +45,12 @@ def test_extract_cli_spec_reads_real_go_source():
     assert set(spec.commands["dlq"].subcommands) == {"list", "show", "delete", "replay", "replay-all"}
     assert set(spec.commands["keys"].subcommands) == {"create", "revoke", "rotate"}
     assert "-q" in spec.commands["query"].flags
-    assert "--raw-sql" in spec.commands["query"].flags
+    assert "--raw-sql" not in spec.commands["query"].flags
+    assert "--dsn" in spec.commands["query"].flags
     assert {"--metrics", "--cortex", "--probe-ingest"} <= spec.commands["doctor"].flags
     assert "collector_url" in spec.config_top_keys
-    assert "collector" not in spec.config_top_keys
+    assert "collector" in spec.config_top_keys
+    assert "collector_endpoint" not in spec.config_top_keys
     assert "LOZA_CLI_CONFIG" in spec.env_vars
     assert "LOZA_COLLECTOR_URL" not in spec.env_vars
     assert spec.commands["collector"].subcommands["run"].passthrough is True
@@ -114,7 +116,7 @@ def test_rejects_fabricated_config_key_and_env_var(tmp_path: Path):
     cli_gs = repo / "cli" / "docs" / "getting-started.md"
     cli_gs.write_text(
         cli_gs.read_text(encoding="utf-8")
-        + "\n```yaml\ncollector:\n  url: https://collector.loza.dev\n```\n"
+        + "\n```yaml\ncollector_endpoint:\n  url: https://collector.loza.dev\n```\n"
         + "\n```bash\nexport LOZA_COLLECTOR_URL=https://collector.loza.dev\n```\n",
         encoding="utf-8",
     )
@@ -122,7 +124,7 @@ def test_rejects_fabricated_config_key_and_env_var(tmp_path: Path):
     assert check_cli_docs.main(["--root", str(repo)]) == 1
     errors = check_cli_docs.check_docs(repo)
     assert any("LOZA_COLLECTOR_URL" in err for err in errors)
-    assert any("unknown CLI config YAML key 'collector'" in err for err in errors)
+    assert any("unknown CLI config YAML key 'collector_endpoint'" in err for err in errors)
 
 
 def test_rejects_fabricated_global_flag(tmp_path: Path):
@@ -143,7 +145,7 @@ def test_rejects_invalid_unpiped_lql_query(tmp_path: Path):
     repo = _clone_fixture_repo(tmp_path)
     skill = repo / "skills" / "loza-cli.md"
     text = skill.read_text(encoding="utf-8").replace(
-        'FROM events | WHERE service = $service AND level = "error" | LIMIT 100',
+        'from events | where service = $service and level = "error" | limit 100',
         'from events where service = $service and level = "error" limit 100',
     )
     skill.write_text(text, encoding="utf-8")
