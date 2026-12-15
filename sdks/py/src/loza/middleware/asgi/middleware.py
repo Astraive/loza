@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any, Awaitable, Callable
 
-from ... import Bool, Emit, Enrich, Finish, FinishError, Int, Params, StartHTTPEvent, String
+from ... import Bool, Emit, Enrich, EventContext, Finish, FinishError, Int, Params, StartHTTPEvent, String
 from ...core.http_context import extract_headers
 from ...core.logger import reset_current_event, set_current_event
 from ...core.w3c_trace import generate_span_id
@@ -20,7 +20,7 @@ class Middleware:
         self.service = service
         self.route_resolver = route_resolver
 
-    def _event_context(self, scope: dict[str, Any], route: str) -> object:
+    def _event_context(self, scope: dict[str, Any], route: str) -> EventContext:
         extracted = extract_headers(_headers_dict(scope))
         trace_id = extracted.get("trace_id", "")
         parent_span_id = extracted.get("span_id", "")
@@ -31,7 +31,6 @@ class Middleware:
 
         span_id = generate_span_id() if trace_flags or trace_id else ""
         parent_id = parent_span_id if trace_flags else ""
-
         return StartHTTPEvent(
             None,
             Params(
@@ -51,7 +50,7 @@ class Middleware:
             ),
         )
 
-    def wrap_scope(self, scope: dict[str, Any]) -> object:
+    def wrap_scope(self, scope: dict[str, Any]) -> EventContext:
         route = self.route_resolver(scope) if self.route_resolver else scope.get("path", "")
         return self._event_context(scope, route)
 
@@ -69,7 +68,7 @@ class Middleware:
 
         capture = ResponseCapture()
         started = time.perf_counter()
-        ctx: object | None = None
+        ctx: EventContext | None = None
         token = None
 
         async def capture_send(message: dict[str, Any]) -> None:
