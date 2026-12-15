@@ -158,20 +158,7 @@ func runCollector(cfg collectorConfig) error {
 			}
 		}
 
-		sink, err = duckdb.New(duckdb.Config{
-			DB:              db,
-			Driver:          cfg.duckDBDriver,
-			Table:           cfg.duckDBTable,
-			StoreRaw:        cfg.duckDBStoreRaw,
-			RawColumn:       cfg.duckDBRawColumn,
-			Schema:          cfg.duckDBSchema,
-			BatchSize:       cfg.duckDBBatchSize,
-			FlushInterval:   cfg.duckDBFlushInterval,
-			WriterLoop:      cfg.duckDBWriterLoop,
-			WriterQueueSize: cfg.duckDBWriterQueueSize,
-			EncryptRaw:      encryptionEnabled(cfg.storageEncryptionKey),
-			EncryptKey:      cfg.storageEncryptionKey,
-		})
+		sink, err = duckdb.New(buildDuckDBSinkConfig(db, cfg, cfg.duckDBTable, cfg.duckDBRawColumn, cfg.duckDBStoreRaw))
 		if err != nil {
 			return fmt.Errorf("failed to create duckdb sink: %w", err)
 		}
@@ -856,17 +843,42 @@ func withOwnershipProjections(cfg collectorConfig) collectorConfig {
 	return cfg
 }
 
+func buildDuckDBSinkConfig(db *sql.DB, cfg collectorConfig, table, rawColumn string, storeRaw bool) duckdb.Config {
+	return duckdb.Config{
+		DB:              db,
+		Driver:          cfg.duckDBDriver,
+		Table:           table,
+		StoreRaw:        storeRaw,
+		RawColumn:       rawColumn,
+		Schema:          cfg.duckDBSchema,
+		BatchSize:       cfg.duckDBBatchSize,
+		FlushInterval:   cfg.duckDBFlushInterval,
+		WriterLoop:      cfg.duckDBWriterLoop,
+		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
+		WriteTimeout:    cfg.duckDBWriteTimeout,
+		RetryAttempts:   cfg.duckDBRetryAttempts,
+		RetryBackoff:    cfg.duckDBRetryBackoff,
+		EncryptRaw:      encryptionEnabled(cfg.storageEncryptionKey),
+		EncryptKey:      cfg.storageEncryptionKey,
+	}
+}
+
 func ensureSchema(db *sql.DB, cfg collectorConfig) error {
 	return ensureSchemaContext(context.Background(), db, cfg)
 }
+
+var baselineEventIndexColumns = []string{"timestamp", "service", "event_id", "user_id"}
 
 // ensureSchemaContext initializes the DuckDB schema while honoring ctx. All
 // database calls use the context-aware database/sql methods so a slow or
 // locked database cannot block startup beyond the caller's deadline.
 func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {
 	cfg = withOwnershipProjections(cfg)
-	columns := make([]string, 0, len(cfg.duckDBSchema)+1)
-	for col, path := range cfg.duckDBSchema {
+	sortedCols := duckdb.SortedSchemaColumns(cfg.duckDBSchema)
+	columns := make([]string, 0, len(sortedCols)+1)
+	for _, col := range sortedCols {
+		path := cfg.duckDBSchema[col]
 		colIdent, err := quoteSQLIdent(col)
 		if err != nil {
 			return err
@@ -904,16 +916,21 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 		return err
 	}
 
-	if _, hasUserID := cfg.duckDBSchema["user_id"]; hasUserID {
-		idxIdent, err := quoteSQLIdent("idx_" + cfg.duckDBTable + "_user_id")
+	tablePrefix := strings.ReplaceAll(strings.TrimSpace(cfg.duckDBTable), ".", "_")
+	for _, col := range baselineEventIndexColumns {
+		if _, ok := cfg.duckDBSchema[col]; !ok {
+			continue
+		}
+		idxIdent, err := quoteSQLIdent("idx_" + tablePrefix + "_" + col)
 		if err != nil {
 			return err
 		}
-		userIDIdent, err := quoteSQLIdent("user_id")
+		colIdent, err := quoteSQLIdent(col)
 		if err != nil {
 			return err
 		}
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s(%s)", idxIdent, tableIdent, userIDIdent)); err != nil {
+		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, colIdent)
+		if _, err := db.ExecContext(ctx, idxQuery); err != nil {
 			return err
 		}
 	}
@@ -968,7 +985,8 @@ func autoMigrateBlueprintColumnsContext(ctx context.Context, db *sql.DB, cfg col
 	if err != nil {
 		return err
 	}
-	for col, path := range cfg.duckDBSchema {
+	for _, col := range duckdb.SortedSchemaColumns(cfg.duckDBSchema) {
+		path := cfg.duckDBSchema[col]
 		if existing[col] {
 			continue
 		}
