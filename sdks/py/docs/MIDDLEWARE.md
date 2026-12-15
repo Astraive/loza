@@ -16,6 +16,7 @@ Python web framework middleware for automatic HTTP event creation. Each middlewa
 
 The generic ASGI middleware wraps any ASGI application:
 
+<!-- loza-doc: skip reason="uses illustrative ASGI application placeholder" -->
 ```python
 from loza.middleware.asgi import Middleware
 
@@ -31,6 +32,7 @@ What it captures:
 
 ## FastAPI
 
+<!-- loza-doc: skip reason="requires optional web framework: fastapi" -->
 ```python
 from fastapi import FastAPI
 from loza.middleware.fastapi import Middleware
@@ -56,6 +58,7 @@ MIDDLEWARE = [
 
 ## Flask
 
+<!-- loza-doc: skip reason="requires optional web framework: flask" -->
 ```python
 from flask import Flask
 from loza.middleware.flask import Middleware
@@ -66,6 +69,7 @@ app.wsgi_app = Middleware(app.wsgi_app, service="my-service")
 
 ## Starlette
 
+<!-- loza-doc: skip reason="requires optional web framework: starlette" -->
 ```python
 from starlette.applications import Starlette
 from loza.middleware.starlette import Middleware
