@@ -181,7 +181,7 @@ type lqlStdioWorker struct {
 	language           string
 	timeout            time.Duration
 	startupTimeout     time.Duration
-	schema             map[string]any
+	schema             *LQLSchemaDocument
 	nextID             int64
 	restartFailures    uint
 	restartNotBefore   time.Time
@@ -535,7 +535,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if req.Schema != nil {
 		schema = req.Schema
-	} else if target == "" || target == "duckdb" {
+	} else if (target == "" || target == "duckdb") && w.schema != nil {
 		schema = w.schema
 	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{

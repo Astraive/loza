@@ -413,9 +413,19 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer compiler.Close(context.Background())
+	schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"level": "level"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
 		Source: "from events | where level = \"error\"", Target: "duckdb", Limit: 10,
-		Scope: LQLScope{Collector: "acme", Environment: "prod"},
+		Schema: schemaDoc,
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1820,7 +1830,16 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 		closeCh: make(chan struct{}),
 	}
 
-	schemaDoc := buildLQLSchemaDocument("clickhouse", "custom_events", "raw", map[string]string{"svc": "service"}, nil)
+	schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "custom_events",
+		RawColumn: "raw",
+		StoreRaw:  true,
+		Schema:    map[string]string{"svc": "service"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
 	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
 		Source: `from events | where service = "api" | take 5`,
 		Target: "clickhouse",
@@ -1869,51 +1888,64 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 
 func TestBuildLQLSchemaDocumentDefaultsAndOverrides(t *testing.T) {
 	for _, backend := range []string{"clickhouse", "postgres"} {
-		doc := buildLQLSchemaDocument(backend, "", "", nil, nil)
-		events := doc["sources"].(map[string]any)["events"].(map[string]any)
-		if events["physical"] != "loza_events" {
-			t.Fatalf("%s default physical table = %v, want loza_events", backend, events["physical"])
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:  backend,
+			StoreRaw: true,
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
 		}
-		fields := events["fields"].([]map[string]any)
-		for _, field := range fields {
-			phys := field["physical"].(map[string]any)
-			if field["name"] == "timestamp" {
-				if phys["column"] != "ts" || phys["storage"] != "projection" {
-					t.Fatalf("%s timestamp mapping = %#v, want ts/projection", backend, phys)
+		events := doc.Sources["events"]
+		if events.Physical != "loza_events" {
+			t.Fatalf("%s default physical table = %v, want loza_events", backend, events.Physical)
+		}
+		for _, field := range events.Fields {
+			if field.Name == "timestamp" {
+				if field.Physical.Column != "ts" || field.Physical.Storage != "projection" {
+					t.Fatalf("%s timestamp mapping = %#v, want ts/projection", backend, field.Physical)
 				}
 			} else {
-				if phys["column"] != "raw" || phys["storage"] != "raw" {
-					t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field["name"], phys)
+				if field.Physical.Column != "raw" || field.Physical.Storage != "raw" {
+					t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field.Name, field.Physical)
 				}
 			}
 		}
 	}
 
-	custom := buildLQLSchemaDocument("clickhouse", "audit_events", "payload", map[string]string{
-		"svc_col":     "service",
-		"custom_attr": "custom.attr",
-	}, map[string]string{"custom.attr": "INT64"})
-	events := custom["sources"].(map[string]any)["events"].(map[string]any)
-	if events["physical"] != "audit_events" {
-		t.Fatalf("custom physical table = %v, want audit_events", events["physical"])
+	custom, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "audit_events",
+		RawColumn: "payload",
+		StoreRaw:  true,
+		Schema: map[string]string{
+			"svc_col":     "service",
+			"custom_attr": "custom.attr",
+		},
+		ColumnTypes: map[string]string{"custom.attr": "INT64"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument(custom): %v", err)
+	}
+	events := custom.Sources["events"]
+	if events.Physical != "audit_events" {
+		t.Fatalf("custom physical table = %v, want audit_events", events.Physical)
 	}
 	foundSvc, foundCustom := false, false
-	for _, field := range events["fields"].([]map[string]any) {
-		phys := field["physical"].(map[string]any)
-		switch field["name"] {
+	for _, field := range events.Fields {
+		switch field.Name {
 		case "service":
 			foundSvc = true
-			if phys["column"] != "svc_col" || phys["storage"] != "projection" {
-				t.Fatalf("custom service mapping = %#v, want svc_col/projection", phys)
+			if field.Physical.Column != "svc_col" || field.Physical.Storage != "projection" {
+				t.Fatalf("custom service mapping = %#v, want svc_col/projection", field.Physical)
 			}
 		case "custom.attr":
 			foundCustom = true
-			if phys["column"] != "custom_attr" || phys["storage"] != "projection" || field["field_type"] != "int" {
+			if field.Physical.Column != "custom_attr" || field.Physical.Storage != "projection" || field.FieldType != "int" {
 				t.Fatalf("custom.attr field = %#v", field)
 			}
 		case "error.code":
-			if phys["column"] != "payload" || phys["storage"] != "raw" {
-				t.Fatalf("unprojected field mapping = %#v, want payload/raw", phys)
+			if field.Physical.Column != "payload" || field.Physical.Storage != "raw" {
+				t.Fatalf("unprojected field mapping = %#v, want payload/raw", field.Physical)
 			}
 		}
 	}
