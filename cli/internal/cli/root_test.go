@@ -494,8 +494,11 @@ func TestQuarantineCommandRemoved(t *testing.T) {
 func TestWatchAliasDeprecatesAndMatchesTail(t *testing.T) {
 	const line = `{"level":"info","timestamp":"2026-01-02T03:04:05Z","service":"api","event":"http.request"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tail" {
+		if r.URL.Path != "/collectors/default/tail" {
 			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Loza-Env") != "default" {
+			t.Errorf("X-Loza-Env = %q, want default", r.Header.Get("X-Loza-Env"))
 		}
 		if got := r.URL.Query().Get("service"); got != "api" {
 			t.Errorf("service filter = %q, want %q", got, "api")
@@ -566,8 +569,116 @@ func TestPrintHelpDocumentsLQLQueryDefault(t *testing.T) {
 		t.Fatalf("read output capture: %v", err)
 	}
 	helpText := string(raw)
-	const want = "query        Query events via LQL (or --raw-sql for SQL)"
+	const want = "query        Query events via LQL"
 	if !strings.Contains(helpText, want) {
 		t.Fatalf("printHelp() output does not contain %q:\n%s", want, helpText)
+	}
+	if strings.Contains(helpText, "--raw-sql") {
+		t.Fatalf("printHelp() output must not advertise removed --raw-sql flag:\n%s", helpText)
+	}
+}
+
+func TestRunGlobalDSNAndScopePrecedence(t *testing.T) {
+	var gotPath, gotEnv, gotService, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotEnv = r.Header.Get("X-Loza-Env")
+		gotService = r.Header.Get("X-Loza-Service")
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	// Intentionally point config collector_url to an unrelated port so the DSN
+	// endpoint must be selected and registered with client.SetAllowedOrigins.
+	defaultsPath := writeTestDefaults(t, dir, "")
+	t.Setenv("LOZA_CLI_DEFAULTS", defaultsPath)
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(dir, "no-user-config.yaml"))
+	t.Setenv("LOZA_API_KEY", "test-secret-key")
+
+	hostPort := strings.TrimPrefix(srv.URL, "http://")
+	envDSN := "loza://" + hostPort + "/from-env?env=staging&service=billing"
+	t.Setenv("LOZA_DSN", envDSN)
+
+	// 1. LOZA_DSN supplies endpoint, collector, env, service, and registers origin for auth.
+	_, _, err := captureCLIOutput(t, func() error {
+		return Run([]string{"status"})
+	})
+	if err != nil {
+		t.Fatalf("Run(status with LOZA_DSN): %v", err)
+	}
+	if gotPath != "/collectors/from-env/status" {
+		t.Fatalf("path = %q, want /collectors/from-env/status", gotPath)
+	}
+	if gotEnv != "staging" {
+		t.Fatalf("X-Loza-Env = %q, want staging", gotEnv)
+	}
+	if gotService != "billing" {
+		t.Fatalf("X-Loza-Service = %q, want billing", gotService)
+	}
+	if gotAuth != "Bearer test-secret-key" {
+		t.Fatalf("Authorization = %q, want Bearer test-secret-key", gotAuth)
+	}
+
+	// 2. Explicit --dsn, --collector, and --env override LOZA_DSN.
+	flagDSN := "loza://" + hostPort + "/from-flag?env=qa&service=checkout"
+	_, _, err = captureCLIOutput(t, func() error {
+		return Run([]string{"--dsn", flagDSN, "--collector", "override-slug", "--env", "prod", "status"})
+	})
+	if err != nil {
+		t.Fatalf("Run(status with explicit flags): %v", err)
+	}
+	if gotPath != "/collectors/override-slug/status" {
+		t.Fatalf("path = %q, want /collectors/override-slug/status", gotPath)
+	}
+	if gotEnv != "prod" {
+		t.Fatalf("X-Loza-Env = %q, want prod", gotEnv)
+	}
+	if gotService != "checkout" {
+		t.Fatalf("X-Loza-Service = %q, want checkout", gotService)
+	}
+}
+
+func TestRunRejectsPlainSecretFlags(t *testing.T) {
+	called := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	defaultsPath := filepath.Join(dir, "loza-cli.defaults.yaml")
+	if err := os.WriteFile(defaultsPath, []byte(""+
+		"collector_repo_path: ./collector\n"+
+		"spec_repo_path: ./spec\n"+
+		"collector_url: "+srv.URL+"\n"+
+		"duckdb_path: loza.db\n"+
+		"spool_dir: loza-spool\n"+
+		"spool_file: spool.ndjson\n"+
+		"dlq_path: loza-dlq.ndjson\n"), 0o600); err != nil {
+		t.Fatalf("write defaults: %v", err)
+	}
+	t.Setenv("LOZA_CLI_DEFAULTS", defaultsPath)
+	t.Setenv("LOZA_CLI_CONFIG", filepath.Join(dir, "no-user-config.yaml"))
+
+	for _, args := range [][]string{
+		{"--api-key", "secret", "status"},
+		{"--api-key=secret", "status"},
+		{"--password", "secret", "status"},
+		{"--password=secret", "status"},
+	} {
+		err := Run(args)
+		if err == nil {
+			t.Fatalf("Run(%v) returned nil, want error", args)
+		}
+		if !strings.Contains(err.Error(), "not supported") {
+			t.Fatalf("Run(%v) error = %q, want 'not supported'", args, err)
+		}
+	}
+	if called {
+		t.Fatal("rejected secret flags must not send HTTP requests")
 	}
 }

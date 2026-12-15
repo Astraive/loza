@@ -34,7 +34,7 @@ func TestProcessParsedSkipsMarshalForUnmodifiedEvent(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	res := p.ProcessParsed(context.Background(), raw, payload, false)
+	res := p.ProcessParsed(context.Background(), &ParsedEvent{Raw: raw, Data: payload})
 	if !res.Accepted || res.Err != nil {
 		t.Fatalf("expected accepted result, got %+v", res)
 	}
@@ -47,13 +47,13 @@ func TestProcessParsedSkipsMarshalForUnmodifiedEvent(t *testing.T) {
 	}
 }
 
-func TestProcessParsedSchemaOffModeDefaultsAndRegistryWarnings(t *testing.T) {
+func TestProcessParsedSchemaWarnModeDefaultsAndRegistryWarnings(t *testing.T) {
 	sink := &capturingSink{}
 	var warnings []string
 	p, err := New(Config{
 		ValidateJSONObjects: true,
 		Schema: SchemaConfig{
-			Mode:          "off",
+			Mode:          "warn",
 			SchemaVersion: "v1",
 			EventVersion:  "v1",
 			Registry: []SchemaRegistryEntry{
@@ -79,7 +79,7 @@ func TestProcessParsedSchemaOffModeDefaultsAndRegistryWarnings(t *testing.T) {
 		t.Fatalf("expected accepted result, got %+v", res)
 	}
 	if len(warnings) != 1 || !strings.Contains(warnings[0], `missing required field "service"`) {
-		t.Fatalf("expected registry warning in off mode, got %v", warnings)
+		t.Fatalf("expected registry warning in warn mode, got %v", warnings)
 	}
 	delivered := sink.Delivered()
 	if len(delivered) != 1 {

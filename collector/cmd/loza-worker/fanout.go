@@ -7,6 +7,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/fanout"
 	processing "github.com/astraive/loza/collector/internal/processing"
+	"github.com/astraive/loza/collector/internal/sinks/duckdb"
 )
 
 func workerFanoutRuntimeConfig(cfg workerConfig) fanout.RuntimeConfig {
@@ -23,6 +24,10 @@ func workerFanoutRuntimeConfig(cfg workerConfig) fanout.RuntimeConfig {
 		DuckDBFlushInterval:   cfg.duckDBFlushInterval,
 		DuckDBWriterLoop:      cfg.duckDBWriterLoop,
 		DuckDBWriterQueueSize: cfg.duckDBWriterQueueSize,
+		DuckDBUseAppender:     cfg.duckDBUseAppender,
+		DuckDBWriteTimeout:    cfg.duckDBWriteTimeout,
+		DuckDBRetryAttempts:   cfg.duckDBRetryAttempts,
+		DuckDBRetryBackoff:    cfg.duckDBRetryBackoff,
 		Outputs:               cfg.fanoutOutputs,
 		EnsureSchema: func(db *sql.DB, table, rawColumn string, storeRaw bool) error {
 			schemaCfg := cfg
@@ -42,9 +47,34 @@ func createFanoutSinksWithFactories(cfg workerConfig, factories fanout.Factories
 	return fanout.CreateSinks(workerFanoutRuntimeConfig(cfg), factories)
 }
 
+var workerBaselineEventIndexColumns = []string{"timestamp", "service", "event_id"}
+
+func buildWorkerDuckDBSinkConfig(db *sql.DB, cfg workerConfig, table, rawColumn string, storeRaw bool) duckdb.Config {
+	return duckdb.Config{
+		DB:              db,
+		Driver:          cfg.duckDBDriver,
+		Table:           table,
+		StoreRaw:        storeRaw,
+		RawColumn:       rawColumn,
+		Schema:          cfg.duckDBSchema,
+		BatchSize:       cfg.duckDBBatchSize,
+		FlushInterval:   cfg.duckDBFlushInterval,
+		WriterLoop:      cfg.duckDBWriterLoop,
+		WriterQueueSize: cfg.duckDBWriterQueueSize,
+		UseAppender:     cfg.duckDBUseAppender,
+		WriteTimeout:    cfg.duckDBWriteTimeout,
+		RetryAttempts:   cfg.duckDBRetryAttempts,
+		RetryBackoff:    cfg.duckDBRetryBackoff,
+		EncryptRaw:      true,
+		EncryptKey:      cfg.storageEncryptionKey,
+	}
+}
+
 func ensureSchema(db *sql.DB, cfg workerConfig) error {
-	columns := make([]string, 0, len(cfg.duckDBSchema)+1)
-	for col, path := range cfg.duckDBSchema {
+	sortedCols := duckdb.SortedSchemaColumns(cfg.duckDBSchema)
+	columns := make([]string, 0, len(sortedCols)+1)
+	for _, col := range sortedCols {
+		path := cfg.duckDBSchema[col]
 		colIdent, err := quoteWorkerSQLIdent(col)
 		if err != nil {
 			return err
@@ -71,8 +101,29 @@ func ensureSchema(db *sql.DB, cfg workerConfig) error {
 		return err
 	}
 	query := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (%s)", tableIdent, strings.Join(columns, ", "))
-	_, err = db.Exec(query)
-	return err
+	if _, err := db.Exec(query); err != nil {
+		return err
+	}
+
+	tablePrefix := strings.ReplaceAll(strings.TrimSpace(cfg.duckDBTable), ".", "_")
+	for _, col := range workerBaselineEventIndexColumns {
+		if _, ok := cfg.duckDBSchema[col]; !ok {
+			continue
+		}
+		idxIdent, err := quoteWorkerSQLIdent("idx_" + tablePrefix + "_" + col)
+		if err != nil {
+			return err
+		}
+		colIdent, err := quoteWorkerSQLIdent(col)
+		if err != nil {
+			return err
+		}
+		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, colIdent)
+		if _, err := db.Exec(idxQuery); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func quoteWorkerSQLIdent(ident string) (string, error) {

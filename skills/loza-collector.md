@@ -152,7 +152,7 @@ The current HTTP mux registers the following surfaces. Canonical forms are `/col
 | `GET /schema`, `POST /schema/check`, `/schema/diff` | `schema:read` | Inspect/check schema |
 | `POST /schema/publish`, `POST /schema/blueprint` | `schema:write` / `project:admin` | Publish schema/blueprint |
 | `GET /schema/blueprint` | `schema:read` | List blueprints |
-| `POST /query`, `POST /lql/query` | `events:read` | SQL/LQL query |
+| `POST /query`, `POST /lql/query` | `events:read` | Scoped event listing (`/query`) and LQL `0.5.1` query (`/lql/query`) |
 | `GET /tail`, `GET /ws/tail` | `events:read` | HTTP/WebSocket live tail |
 | `POST /replay` | `events:write` | Replay event payloads |
 | `DELETE /events`, `/events/{event_id}`, `/events/by-user/{user_id}`, `/events/by-tenant/{tenant_id}` | `events:delete` | Destructive deletion |
@@ -169,15 +169,15 @@ If the installed release advertises extra gRPC/GraphQL endpoints, enable and sec
 
 - Ingest accepts canonical event envelopes; content type and envelope shape are release-validated.
 - `Content-Encoding: gzip` is supported in the checked-in path. Do not assume zstd or compressed responses.
-- `loza query -q '...'` uses LQL by default; `--raw-sql` sends explicit SQL only where the selected engine supports it. Use `--param key=value` for typed values, not string concatenation.
-- Bound queries by time, service, event kind, and `limit`; query results are scoped by the authorized collector.
+- `loza query -q '...'` targets `POST /collectors/{collector}/lql/query` with `X-Loza-Env` (and optional `X-Loza-Service` / `--database-connection`). Raw SQL is rejected on `POST /collectors/{collector}/query` with HTTP 400 `scoped_raw_sql_unsupported`. Use `--param key=value` or `--param-string key=value` for parameters, not string concatenation.
+- Bound queries by time, service, event kind, and `limit`; query results are scoped by the authorized collector and `X-Loza-Env`.
 - `tail` accepts filters such as `since`, `after_event_id`, `service`, `kind`, `level`, `trace_id`, `incident_id`, and `limit` where supported. WebSocket clients must authenticate during the upgrade using the release-documented mechanism.
 
 Example:
 
 ```bash
-loza query -q 'from events | where service = "checkout" and level = "error" | limit 100' --format table
-loza tail --service checkout --level error
+loza query --collector default --env production -q 'from events | where service = "checkout" and level = "error" | limit 100' --format table
+loza tail --collector default --env production --service checkout --level error
 ```
 
 ## Durability and delivery
@@ -215,7 +215,6 @@ loza query ...
 loza tail ...
 loza watch ...
 loza dlq list|show ID|replay ID|replay-all|delete ID
-loza quarantine list|replay ID|delete ID
 loza replay [--source FILE]
 loza delete tenant|user|event ID [--reason TEXT]
 loza audit pii [--limit N]

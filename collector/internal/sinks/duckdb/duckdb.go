@@ -26,6 +26,11 @@ func DecryptRaw(data []byte, key string) ([]byte, error) {
 	return atrest.DecryptBytes(data, key)
 }
 
+// SortedSchemaColumns returns deterministic sorted schema column names.
+func SortedSchemaColumns(schema map[string]string) []string {
+	return projection.SortedColumns(schema)
+}
+
 func retrySleep(base time.Duration) time.Duration {
 	if base <= 0 {
 		return 0
@@ -83,30 +88,33 @@ type Config struct {
 }
 
 type sink struct {
-	db           *sql.DB
-	ownsDB       bool
-	table        string
-	rawColumn    string
-	schema       map[string]string
-	columns      []string
-	projector    *projection.Projector
-	rawQuery     string
-	schemaQuery  string
-	insertQuery  string
-	storeRaw     bool
-	batchSize    int
-	flushEvery   time.Duration
-	batchEnabled bool
+	db            *sql.DB
+	ownsDB        bool
+	table         string
+	rawColumn     string
+	rawColumnName string
+	schema        map[string]string
+	columns       []string
+	projector     *projection.Projector
+	rawQuery      string
+	schemaQuery   string
+	insertQuery   string
+	storeRaw      bool
+	batchSize     int
+	flushEvery    time.Duration
+	batchEnabled  bool
 
-	writerLoop    bool
-	useAppender   bool
-	onDrop        func(dropped int, err error)
-	encryptRaw    bool
-	encryptKey    string
-	writeTimeout  time.Duration
-	retryAttempts int
-	retryBackoff  time.Duration
-	writerStmt    *sql.Stmt
+	writerLoop      bool
+	useAppender     bool
+	onDrop          func(dropped int, err error)
+	encryptRaw      bool
+	encryptKey      string
+	writeTimeout    time.Duration
+	retryAttempts   int
+	retryBackoff    time.Duration
+	writerStmt      *sql.Stmt
+	appenderNumCols int
+	appenderColMap  []int
 
 	mu              sync.Mutex
 	writeMu         sync.RWMutex
@@ -114,8 +122,10 @@ type sink struct {
 	buffer          [][]any
 	maxRetained     int
 	closed          bool
+	closedFlag      atomic.Bool
 	lastErr         error
 	lastDropErr     error
+	hasErr          atomic.Bool
 	workerErr       error
 	droppedEvents   atomic.Int64
 	stopCh          chan struct{}
@@ -215,6 +225,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		ownsDB:          owns,
 		table:           quotedTable,
 		rawColumn:       quotedRaw,
+		rawColumnName:   rawColumnName,
 		schema:          schema,
 		columns:         columns,
 		projector:       projector,
@@ -261,6 +272,18 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		maxRetained = 1024
 	}
 	s.maxRetained = maxRetained
+	if s.writerLoop && s.useAppender {
+		ctx, cancel := context.WithTimeout(context.Background(), s.writeTimeout)
+		err := s.resolveAppenderMapping(ctx)
+		cancel()
+		if err != nil {
+			lifecycleCancel()
+			if s.ownsDB && s.db != nil {
+				_ = s.db.Close()
+			}
+			return nil, err
+		}
+	}
 	if s.writerLoop {
 		queueSize := cfg.WriterQueueSize
 		if queueSize <= 0 {
@@ -309,6 +332,7 @@ func (s *sink) setWorkerErr(err error) {
 	s.mu.Lock()
 	s.workerErr = err
 	s.lastErr = err
+	s.hasErr.Store(true)
 	s.mu.Unlock()
 }
 
@@ -323,6 +347,7 @@ func (s *sink) setFlushErr(flushErr, dropErr error) {
 	if dropErr != nil {
 		s.lastDropErr = dropErr
 	}
+	s.hasErr.Store(true)
 	s.mu.Unlock()
 }
 
@@ -330,6 +355,7 @@ func (s *sink) clearFlushErr() {
 	s.mu.Lock()
 	s.lastErr = nil
 	s.lastDropErr = nil
+	s.hasErr.Store(s.workerErr != nil)
 	s.mu.Unlock()
 }
 
@@ -412,8 +438,8 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	defer s.writeMu.RUnlock()
 
 	if s.writerLoop {
-		s.mu.Lock()
-		if s.closed {
+		if s.closedFlag.Load() {
+			s.mu.Lock()
 			err := s.workerErr
 			s.mu.Unlock()
 			if err != nil {
@@ -421,16 +447,19 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			}
 			return errors.New("duckdb sink closed")
 		}
-		if s.workerErr != nil {
-			err := s.workerErr
+		if s.hasErr.Load() {
+			s.mu.Lock()
+			if s.workerErr != nil {
+				err := s.workerErr
+				s.mu.Unlock()
+				return err
+			}
+			pendingErr := s.stickyErrLocked()
 			s.mu.Unlock()
-			return err
+			if pendingErr != nil {
+				return pendingErr
+			}
 		}
-		if pendingErr := s.stickyErrLocked(); pendingErr != nil {
-			s.mu.Unlock()
-			return pendingErr
-		}
-		s.mu.Unlock()
 
 		select {
 		case <-s.workerDone:
@@ -445,7 +474,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			return s.getWorkerErr()
 		case <-s.stopCh:
 			return s.getWorkerErr()
-		case s.writerCh <- cloneArgs(args):
+		case s.writerCh <- args:
 			return nil
 		}
 	}
@@ -468,7 +497,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		return errors.New("duckdb sink closed")
 	}
 	pendingErr = s.stickyErrLocked()
-	s.buffer = append(s.buffer, cloneArgs(args))
+	s.buffer = append(s.buffer, args)
 	if len(s.buffer) >= s.batchSize {
 		batch = s.buffer
 		s.buffer = nil
@@ -620,6 +649,7 @@ func (s *sink) Close(ctx context.Context) error {
 		return workerErr
 	}
 	s.closed = true
+	s.closedFlag.Store(true)
 	s.mu.Unlock()
 
 	close(s.stopCh)
@@ -656,6 +686,7 @@ func (s *sink) Close(ctx context.Context) error {
 		pendingErr := s.stickyErrLocked()
 		s.lastErr = nil
 		s.lastDropErr = nil
+		s.hasErr.Store(workerErr != nil)
 		s.mu.Unlock()
 		if workerErr != nil && pendingErr == workerErr {
 			last = workerErr
@@ -668,6 +699,7 @@ func (s *sink) Close(ctx context.Context) error {
 		pendingErr := s.stickyErrLocked()
 		s.lastErr = nil
 		s.lastDropErr = nil
+		s.hasErr.Store(false)
 		s.mu.Unlock()
 		last = errors.Join(closeCtxErr, pendingErr)
 	} else {
@@ -817,6 +849,102 @@ func (s *sink) writerWorker() {
 	}
 }
 
+func (s *sink) expectedColumns() []string {
+	if len(s.columns) == 0 {
+		return []string{s.rawColumnName}
+	}
+	cols := make([]string, 0, len(s.columns)+1)
+	cols = append(cols, s.columns...)
+	if s.storeRaw {
+		cols = append(cols, s.rawColumnName)
+	}
+	return cols
+}
+
+type physicalColumn struct {
+	name       string
+	isNullable bool
+}
+
+func (s *sink) resolveAppenderMapping(ctx context.Context) error {
+	schemaName, tableName, err := appenderTableRef(s.table)
+	if err != nil {
+		return err
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT column_name, is_nullable
+		 FROM information_schema.columns
+		 WHERE table_catalog = current_database()
+		   AND table_schema = COALESCE(NULLIF(?, ''), current_schema())
+		   AND table_name = ?
+		 ORDER BY ordinal_position ASC`,
+		schemaName,
+		tableName,
+	)
+	if err != nil {
+		return fmt.Errorf("duckdb: appender schema introspection failed for table %s: %w", s.table, err)
+	}
+	defer rows.Close()
+
+	var physCols []physicalColumn
+	for rows.Next() {
+		var name, isNullable string
+		if err := rows.Scan(&name, &isNullable); err != nil {
+			return fmt.Errorf("duckdb: appender schema introspection scan failed for table %s: %w", s.table, err)
+		}
+		physCols = append(physCols, physicalColumn{
+			name:       name,
+			isNullable: strings.EqualFold(strings.TrimSpace(isNullable), "YES"),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("duckdb: appender schema introspection rows failed for table %s: %w", s.table, err)
+	}
+	if len(physCols) == 0 {
+		return fmt.Errorf("duckdb: appender could not find table %s in information_schema.columns", s.table)
+	}
+
+	exactIdx := make(map[string]int, len(physCols))
+	lowerIdx := make(map[string]int, len(physCols))
+	for i, col := range physCols {
+		exactIdx[col.name] = i
+		lowerIdx[strings.ToLower(col.name)] = i
+	}
+
+	expected := s.expectedColumns()
+	colMap := make([]int, len(expected))
+	mapped := make([]bool, len(physCols))
+	for i, col := range expected {
+		physIdx, ok := exactIdx[col]
+		if !ok {
+			physIdx, ok = lowerIdx[strings.ToLower(col)]
+		}
+		if !ok {
+			return fmt.Errorf("duckdb: appender expected column %q not found in table %s", col, s.table)
+		}
+		colMap[i] = physIdx
+		mapped[physIdx] = true
+	}
+
+	for i, col := range physCols {
+		if !mapped[i] && !col.isNullable {
+			return fmt.Errorf("duckdb: appender table %s has unmapped non-nullable column %q", s.table, col.name)
+		}
+	}
+
+	s.appenderNumCols = len(physCols)
+	s.appenderColMap = colMap
+	return nil
+}
+
+func mapAppenderArgs(dst []driver.Value, src []any, colMap []int) {
+	for i, v := range src {
+		dst[colMap[i]] = v
+	}
+}
+
 func (s *sink) writerWorkerAppender() {
 	// We need a dedicated connection for the Appender.
 	conn, err := s.db.Conn(s.lifecycleCtx)
@@ -868,14 +996,7 @@ func (s *sink) writerWorkerAppender() {
 		defer ticker.Stop()
 	}
 
-	toDriverValues := func(args []any) []driver.Value {
-		dargs := make([]driver.Value, len(args))
-		for i, v := range args {
-			dargs[i] = v
-		}
-		return dargs
-	}
-
+	dargs := make([]driver.Value, s.appenderNumCols)
 	pending := make([][]any, 0, s.batchSize)
 	count := 0
 	needsReplay := false
@@ -914,7 +1035,8 @@ func (s *sink) writerWorkerAppender() {
 			}
 			return nil
 		}
-		if err := appender.AppendRow(toDriverValues(args)...); err != nil {
+		mapAppenderArgs(dargs, args, s.appenderColMap)
+		if err := appender.AppendRow(dargs...); err != nil {
 			var dropped int
 			pending, dropped = capRetained(pending, s.maxRetained)
 			count = len(pending)
@@ -953,7 +1075,8 @@ func (s *sink) writerWorkerAppender() {
 		if appender != nil {
 			var replayErr error
 			for _, row := range pending {
-				if err := appender.AppendRow(toDriverValues(row)...); err != nil {
+				mapAppenderArgs(dargs, row, s.appenderColMap)
+				if err := appender.AppendRow(dargs...); err != nil {
 					replayErr = err
 					break
 				}
@@ -1216,6 +1339,7 @@ func (s *sink) execBatchPreparedOnce(ctx context.Context, stmt *sql.Stmt, batch 
 	if err != nil {
 		return err
 	}
+
 	txStmt := tx.StmtContext(ctx, stmt)
 	for _, args := range batch {
 		if _, err := txStmt.ExecContext(ctx, args...); err != nil {
@@ -1224,6 +1348,7 @@ func (s *sink) execBatchPreparedOnce(ctx context.Context, stmt *sql.Stmt, batch 
 			return err
 		}
 	}
+
 	if err := txStmt.Close(); err != nil {
 		_ = tx.Rollback()
 		return err
@@ -1239,12 +1364,6 @@ func (s *sink) contextWithWriteTimeout(ctx context.Context) (context.Context, co
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, s.writeTimeout)
-}
-
-func cloneArgs(args []any) []any {
-	out := make([]any, len(args))
-	copy(out, args)
-	return out
 }
 
 func isRetryableError(err error) bool {

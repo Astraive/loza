@@ -13,10 +13,10 @@ func ExtractStringPath(raw []byte, path string) (string, bool) {
 	return ExtractStringPathFromMap(data, path)
 }
 
-// ExtractStringPathFromMap reads a dot-delimited string field directly from a
-// decoded JSON object map without re-parsing raw bytes.
+// ExtractStringPathFromMap resolves a dot-delimited string field from an
+// already-decoded JSON object without re-parsing raw bytes.
 func ExtractStringPathFromMap(payload map[string]any, path string) (string, bool) {
-	if payload == nil {
+	if payload == nil || path == "" {
 		return "", false
 	}
 	if !strings.ContainsRune(path, '.') {
