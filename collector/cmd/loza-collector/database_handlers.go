@@ -200,7 +200,7 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	defer cancel()
 	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
-		Source: query, Parameters: req.Parameters, Limit: pageLimit, Offset: offset,
+		Source: query, Parameters: req.Parameters, Limit: pageLimit + 1, Offset: offset,
 		Target: connection.Backend(), Schema: s.lqlSchemaForConnection(connection),
 		Scope: lqlScope,
 	})

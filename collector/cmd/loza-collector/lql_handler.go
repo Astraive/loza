@@ -2,18 +2,37 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/astraive/loza/collector/internal/database"
 	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
+)
+
+const (
+	defaultLQLPageSize     = 1000
+	maxLQLPageSize         = 1000
+	maxLQLCursorOffset     = 100000
+	maxLQLPaginationWindow = maxLQLCursorOffset + maxLQLPageSize + 1
+	lqlCursorVersion       = 1
+)
+
+var (
+	ephemeralCursorKeyOnce sync.Once
+	ephemeralCursorKey     []byte
 )
 
 // QueryValue is a typed value supplied to an LQL compiler. The compiler owns
@@ -30,7 +49,129 @@ type LQLRequest struct {
 	Connection string                `json:"connection,omitempty"`
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit,omitempty"`
+	PageSize   int                   `json:"page_size,omitempty"`
 	Cursor     string                `json:"cursor,omitempty"`
+}
+
+type lqlCursorPayload struct {
+	Version     int    `json:"v"`
+	Offset      int    `json:"o"`
+	Limit       int    `json:"l,omitempty"`
+	Fingerprint string `json:"f"`
+	Collector   string `json:"c"`
+	Environment string `json:"e"`
+	Connection  string `json:"conn,omitempty"`
+}
+
+func (s *collectorState) cursorSigningKey() []byte {
+	if s != nil && len(s.serverSecret) > 0 {
+		return s.serverSecret
+	}
+	ephemeralCursorKeyOnce.Do(func() {
+		buf := make([]byte, 32)
+		if _, err := rand.Read(buf); err != nil {
+			sum := sha256.Sum256([]byte("loza-lql-cursor-fallback"))
+			ephemeralCursorKey = sum[:]
+			return
+		}
+		ephemeralCursorKey = buf
+	})
+	return ephemeralCursorKey
+}
+
+func resolveLQLPageSize(req LQLRequest) int {
+	size := req.PageSize
+	if size <= 0 {
+		size = req.Limit
+	}
+	if size <= 0 || size > maxLQLPageSize {
+		return defaultLQLPageSize
+	}
+	return size
+}
+
+func lqlQueryFingerprint(query, connection string, parameters map[string]QueryValue) string {
+	if len(parameters) == 0 {
+		parameters = nil
+	}
+	canonical := struct {
+		Query      string                `json:"query"`
+		Connection string                `json:"connection"`
+		Parameters map[string]QueryValue `json:"parameters,omitempty"`
+	}{
+		Query:      query,
+		Connection: connection,
+		Parameters: parameters,
+	}
+	raw, err := json.Marshal(canonical)
+	if err != nil {
+		raw = []byte(query + "\x00" + connection)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func signLQLCursor(secret, payload []byte) []byte {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("loza-lql-cursor-v1:"))
+	mac.Write(payload)
+	return mac.Sum(nil)
+}
+
+func encodeLQLCursor(secret []byte, offset, limit int, fingerprint string, scope LQLScope, connection string) (string, error) {
+	payload, err := json.Marshal(lqlCursorPayload{
+		Version:     lqlCursorVersion,
+		Offset:      offset,
+		Limit:       limit,
+		Fingerprint: fingerprint,
+		Collector:   scope.Collector,
+		Environment: scope.Environment,
+		Connection:  connection,
+	})
+	if err != nil {
+		return "", err
+	}
+	sig := signLQLCursor(secret, payload)
+	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func decodeLQLCursor(secret []byte, rawCursor string, expectedFingerprint string, scope LQLScope, connection string) (int, int, error) {
+	parts := strings.Split(rawCursor, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, 0, errors.New("malformed cursor")
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return 0, 0, errors.New("invalid cursor encoding")
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return 0, 0, errors.New("invalid cursor signature encoding")
+	}
+	expectedSig := signLQLCursor(secret, payloadBytes)
+	if !hmac.Equal(sigBytes, expectedSig) {
+		return 0, 0, errors.New("invalid cursor signature")
+	}
+	var payload lqlCursorPayload
+	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
+		return 0, 0, errors.New("invalid cursor payload")
+	}
+	if payload.Version != lqlCursorVersion {
+		return 0, 0, errors.New("unsupported cursor version")
+	}
+	if payload.Offset <= 0 || payload.Offset > maxLQLCursorOffset {
+		return 0, 0, errors.New("cursor offset out of bounds")
+	}
+	if payload.Fingerprint != expectedFingerprint {
+		return 0, 0, errors.New("cursor does not match query")
+	}
+	if payload.Collector != scope.Collector || payload.Environment != scope.Environment {
+		return 0, 0, errors.New("cursor does not match collector scope")
+	}
+	if payload.Connection != connection {
+		return 0, 0, errors.New("cursor does not match connection")
+	}
+	return payload.Offset, payload.Limit, nil
 }
 
 // LQLScope is server-owned authorization context. It is never read from the
@@ -166,6 +307,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query_required"})
 		return
 	}
+	pageSize := resolveLQLPageSize(req)
 	connection, queryTimeout, err := s.databaseConnection(req.Connection)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
@@ -175,30 +317,19 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		Collector:   scope.Name,
 		Environment: scope.Environment,
 	}
-	effectiveConnection := connection.Metadata().Name
-	if effectiveConnection == "" {
-		effectiveConnection = strings.TrimSpace(req.Connection)
-	}
-	fingerprint, err := queryCursorFingerprint(query, req.Parameters, lqlScope, effectiveConnection)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request", "message": "failed to fingerprint query parameters"})
-		return
-	}
+	connectionName := connection.Metadata().Name
+	fingerprint := lqlQueryFingerprint(query, connectionName, req.Parameters)
 	offset := 0
-	pageLimit := req.Limit
-	if strings.TrimSpace(req.Cursor) != "" {
-		cursor, err := decodeQueryCursor(req.Cursor, fingerprint)
+	if rawCursor := strings.TrimSpace(req.Cursor); rawCursor != "" {
+		decodedOffset, decodedLimit, err := decodeLQLCursor(s.cursorSigningKey(), rawCursor, fingerprint, lqlScope, connectionName)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_cursor", "message": err.Error()})
 			return
 		}
-		offset = cursor.Offset
-		if pageLimit <= 0 {
-			pageLimit = cursor.Limit
+		offset = decodedOffset
+		if req.PageSize <= 0 && req.Limit <= 0 && decodedLimit > 0 && decodedLimit <= maxLQLPageSize {
+			pageSize = decodedLimit
 		}
-	}
-	if pageLimit <= 0 || pageLimit > maxQueryPageLimit {
-		pageLimit = maxQueryPageLimit
 	}
 	ctx, cancel := database.BoundedContext(r.Context(), queryTimeout)
 	defer cancel()
@@ -206,16 +337,19 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
+	probeLimit := offset + pageSize + 1
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source:     query,
 		Parameters: req.Parameters,
-		Limit:      pageLimit,
-		Offset:     offset,
+		Limit:      probeLimit,
 		Target:     connection.Backend(),
 		Schema:     s.lqlSchemaForConnection(connection),
 		Scope:      lqlScope,
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+			return
+		}
 		writeLQLCompileError(w, requestID, err)
 		return
 	}
@@ -241,24 +375,44 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	effectiveLimit := planRowLimit(plan, pageLimit)
-	if effectiveLimit > pageLimit {
-		effectiveLimit = pageLimit
-	}
 	start := time.Now()
-	queryResult, err := s.executeLQLPlan(ctx, connection, scope, plan, effectiveLimit+1)
+	queryResult, err := s.executeLQLPlan(ctx, connection, scope, plan, probeLimit)
 	if err != nil {
+		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+			return
+		}
 		log.Error().Err(err).Str("request_id", requestID).Msg("lql query failed")
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed", "request_id": requestID})
 		return
 	}
-	truncated := len(queryResult.Rows) > effectiveLimit
-	hasMore := truncated
-	if truncated {
-		queryResult.Rows = queryResult.Rows[:effectiveLimit]
+	var pageRows [][]any
+	hasMore := false
+	if offset < len(queryResult.Rows) {
+		remaining := queryResult.Rows[offset:]
+		if len(remaining) > pageSize {
+			hasMore = true
+			pageRows = remaining[:pageSize]
+		} else {
+			pageRows = remaining
+		}
 	}
-	result := make([]map[string]any, 0, len(queryResult.Rows))
-	for _, values := range queryResult.Rows {
+	truncated := hasMore
+	nextCursor := ""
+	if hasMore {
+		nextOffset := offset + len(pageRows)
+		if nextOffset <= maxLQLCursorOffset {
+			encoded, err := encodeLQLCursor(s.cursorSigningKey(), nextOffset, pageSize, fingerprint, lqlScope, connectionName)
+			if err != nil {
+				log.Error().Err(err).Str("request_id", requestID).Msg("failed to encode lql cursor")
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "cursor_encode_failed", "request_id": requestID})
+				return
+			}
+			nextCursor = encoded
+		}
+	}
+
+	result := make([]map[string]any, 0, len(pageRows))
+	for _, values := range pageRows {
 		row := make(map[string]any, len(queryResult.Columns))
 		for i, column := range queryResult.Columns {
 			if i < len(values) {
@@ -267,22 +421,18 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		}
 		result = append(result, row)
 	}
-	response := map[string]any{
-		"connection":  connection.Metadata().Name,
-		"backend":     connection.Backend(),
-		"columns":     queryResult.Columns,
-		"rows":        result,
-		"duration_ms": time.Since(start).Milliseconds(),
-		"row_count":   len(result),
-		"truncated":   truncated,
-		"has_more":    hasMore,
-	}
-	if hasMore {
-		if nextCursor, err := encodeQueryCursor(offset+len(result), effectiveLimit, fingerprint); err == nil {
-			response["next_cursor"] = nextCursor
-		}
-	}
-	writeJSON(w, http.StatusOK, response)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"connection":    connectionName,
+		"backend":       connection.Backend(),
+		"columns":       queryResult.Columns,
+		"rows":          result,
+		"duration_ms":   time.Since(start).Milliseconds(),
+		"row_count":     len(result),
+		"has_more":      hasMore,
+		"truncated":     truncated,
+		"limit_applied": pageSize,
+		"next_cursor":   nextCursor,
+	})
 }
 
 func (s *collectorState) executeLQLPlan(
@@ -290,7 +440,7 @@ func (s *collectorState) executeLQLPlan(
 	connection database.Connection,
 	scope publichttp.AuthorizedCollector,
 	plan ParameterizedPlan,
-	rowLimit int,
+	requestLimit int,
 ) (database.Result, error) {
 	cfg := s.config()
 	if connection.Backend() == "duckdb" &&
@@ -298,9 +448,9 @@ func (s *collectorState) executeLQLPlan(
 		cfg.duckDBStoreRaw &&
 		strings.TrimSpace(cfg.storageEncryptionKey) != "" &&
 		s.queryDB != nil {
-		return s.queryEncryptedPrimaryDuckDB(ctx, connection.Metadata(), scope, plan, rowLimit)
+		return s.queryEncryptedPrimaryDuckDB(ctx, connection.Metadata(), scope, plan, requestLimit)
 	}
-	return connection.QueryWithLimit(ctx, rowLimit, plan.SQL, plan.Args...)
+	return connection.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, plan.Args...)
 }
 
 func (s *collectorState) queryEncryptedPrimaryDuckDB(
@@ -308,7 +458,7 @@ func (s *collectorState) queryEncryptedPrimaryDuckDB(
 	meta database.Metadata,
 	scope publichttp.AuthorizedCollector,
 	plan ParameterizedPlan,
-	rowLimit int,
+	requestLimit int,
 ) (database.Result, error) {
 	cfg := s.config()
 	tableIdent, err := quoteSQLIdent(cfg.duckDBTable)
@@ -404,5 +554,5 @@ func (s *collectorState) queryEncryptedPrimaryDuckDB(
 	}
 
 	memConn := &database.SQL{DB: memDB, Info: meta}
-	return memConn.QueryWithLimit(ctx, rowLimit, plan.SQL, plan.Args...)
+	return memConn.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, plan.Args...)
 }

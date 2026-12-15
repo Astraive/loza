@@ -60,7 +60,7 @@ impl Default for HTTPClient {
 
 impl HTTPClient {
     pub fn new() -> Self {
-        Self::with_timeout_ms(2_000)
+        Self::with_timeout_ms(5_000)
     }
 
     pub fn with_timeout_ms(timeout_ms: u64) -> Self {

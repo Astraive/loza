@@ -276,10 +276,10 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
 	}
 	if req.Limit <= 0 {
-		req.Limit = 1000
+		req.Limit = defaultLQLPageSize
 	}
-	if req.Limit > 1000 {
-		req.Limit = 1000
+	if req.Limit > maxLQLPaginationWindow {
+		req.Limit = maxLQLPaginationWindow
 	}
 	source := strings.TrimSpace(req.Source)
 	if source == "" {
@@ -383,7 +383,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, req LQLCompileRequest, sou
 		"schema":     schema,
 		"policy": map[string]any{
 			"allowed_sources": []string{"events"},
-			"max_result_rows": req.Limit + 1,
+			"max_result_rows": req.Limit,
 			"max_complexity":  lqlDefaultMaxComplexity,
 			"max_parameters":  lqlDefaultMaxParameters,
 		},
