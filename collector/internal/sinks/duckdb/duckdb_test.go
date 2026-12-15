@@ -903,7 +903,7 @@ func TestWriterLoopStartupPrepareErrorNoDeadlockAndStickyFatalErr(t *testing.T) 
 
 func TestWriterLoopAppenderStartupErrorNoDeadlockAndStickyFatalErr(t *testing.T) {
 	t.Run("conn error", func(t *testing.T) {
-		db := openSQLiteDB(t)
+		db := openDuckDB(t)
 		_ = db.Close()
 
 		rawSink, err := New(Config{
@@ -914,36 +914,16 @@ func TestWriterLoopAppenderStartupErrorNoDeadlockAndStickyFatalErr(t *testing.T)
 			UseAppender:     true,
 			WriterQueueSize: 1,
 		})
-		if err != nil {
-			t.Fatalf("new sink failed: %v", err)
-		}
-		s := rawSink.(*sink)
-
-		select {
-		case <-s.workerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("expected workerDone to close after appender conn error")
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		defer cancel()
-
-		for i := 0; i < 3; i++ {
-			if err := s.WriteEvent(ctx, []byte(`{"a":1}`), nil); err == nil {
-				t.Fatalf("WriteEvent #%d: expected startup error", i)
-			}
-		}
-		if err := s.Flush(ctx); err == nil {
-			t.Fatal("Flush: expected startup error")
-		}
-		if err := s.Close(ctx); err == nil {
-			t.Fatal("Close: expected startup error")
+		if err == nil {
+			_ = rawSink.Close(context.Background())
+			t.Fatal("expected New to fail fast on closed DB with UseAppender")
 		}
 	})
 
 	t.Run("NewAppenderFromConn error", func(t *testing.T) {
-		db := openSQLiteDB(t)
-		mustExec(t, db, `CREATE TABLE events (raw TEXT)`)
+		db := openDuckDB(t)
+		mustExec(t, db, `CREATE TABLE base_events (raw VARCHAR)`)
+		mustExec(t, db, `CREATE VIEW events AS SELECT raw FROM base_events`)
 
 		rawSink, err := New(Config{
 			DB:              db,
@@ -1084,12 +1064,15 @@ func TestWriterLoopAppenderDrainReportsAppendRowError(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Table expects 2 columns while raw-only sink appends 1 column, causing AppendRow to fail.
-	mustExec(t, db, `CREATE TABLE events (a VARCHAR, b VARCHAR)`)
+	// Table expects an INTEGER column while events supply a non-integer string,
+	// causing AppendRow to fail during drain.
+	mustExec(t, db, `CREATE TABLE events (count INTEGER)`)
 
 	s, err := New(Config{
 		DB:              db,
 		Table:           "events",
+		Schema:          map[string]string{"count": "count"},
+		StoreRaw:        false,
 		BatchSize:       100,
 		WriterLoop:      true,
 		UseAppender:     true,
@@ -1102,7 +1085,7 @@ func TestWriterLoopAppenderDrainReportsAppendRowError(t *testing.T) {
 	ctx := context.Background()
 	var writeErr error
 	for i := 0; i < 3; i++ {
-		if err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"seq":%d}`, i)), nil); err != nil {
+		if err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"count":"not-an-int-%d"}`, i)), nil); err != nil {
 			writeErr = err
 			break
 		}
@@ -1632,8 +1615,9 @@ func TestWriterLoopFlushIsOrderedDrainBarrierAppender(t *testing.T) {
 
 func TestWriterLoopInitFailureFailsFastWithoutDeadlock(t *testing.T) {
 	cases := []struct {
-		name  string
-		setup func(t *testing.T) Config
+		name         string
+		expectNewErr bool
+		setup        func(t *testing.T) Config
 	}{
 		{
 			name: "db.Prepare fails on missing table",
@@ -1649,7 +1633,8 @@ func TestWriterLoopInitFailureFailsFastWithoutDeadlock(t *testing.T) {
 			},
 		},
 		{
-			name: "db.Conn fails on closed DB with UseAppender",
+			name:         "db.Conn fails on closed DB with UseAppender",
+			expectNewErr: true,
 			setup: func(t *testing.T) Config {
 				db := openDuckDB(t)
 				_ = db.Close()
@@ -1664,7 +1649,8 @@ func TestWriterLoopInitFailureFailsFastWithoutDeadlock(t *testing.T) {
 			},
 		},
 		{
-			name: "NewAppenderFromConn fails on missing table",
+			name:         "NewAppenderFromConn fails on missing table",
+			expectNewErr: true,
 			setup: func(t *testing.T) Config {
 				db := openDuckDB(t)
 				return Config{
@@ -1677,11 +1663,34 @@ func TestWriterLoopInitFailureFailsFastWithoutDeadlock(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "NewAppenderFromConn fails on view",
+			setup: func(t *testing.T) Config {
+				db := openDuckDB(t)
+				mustExec(t, db, `CREATE TABLE base_events (raw TEXT)`)
+				mustExec(t, db, `CREATE VIEW events_view AS SELECT raw FROM base_events`)
+				return Config{
+					DB:              db,
+					Table:           "events_view",
+					BatchSize:       2,
+					WriterLoop:      true,
+					UseAppender:     true,
+					WriterQueueSize: 4,
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rawSink, err := New(tc.setup(t))
+			if tc.expectNewErr {
+				if err == nil {
+					_ = rawSink.Close(context.Background())
+					t.Fatalf("expected New to fail fast")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("new sink: %v", err)
 			}
@@ -2132,26 +2141,43 @@ func TestCloseHonorsContextDeadlineAcrossModes(t *testing.T) {
 		db.SetMaxOpenConns(1)
 		mustExec(t, db, `CREATE TABLE events (raw VARCHAR)`)
 
+		lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
+		s := &sink{
+			db:              db,
+			table:           `"events"`,
+			rawColumn:       `"raw"`,
+			rawColumnName:   "raw",
+			rawQuery:        `INSERT INTO "events" ("raw") VALUES (?)`,
+			insertQuery:     `INSERT INTO "events" ("raw") VALUES (?)`,
+			batchSize:       10,
+			batchEnabled:    true,
+			writerLoop:      true,
+			useAppender:     true,
+			writeTimeout:    5 * time.Second,
+			maxRetained:     1024,
+			flushMu:         make(chan struct{}, 1),
+			stopCh:          make(chan struct{}),
+			workerDone:      make(chan struct{}),
+			writerCh:        make(chan []any, 8),
+			flushCh:         make(chan chan error),
+			lifecycleCtx:    lifecycleCtx,
+			lifecycleCancel: lifecycleCancel,
+		}
+		if err := s.resolveAppenderMapping(context.Background()); err != nil {
+			lifecycleCancel()
+			t.Fatalf("resolve appender mapping: %v", err)
+		}
+
 		// Hold the single connection so writerWorkerAppender blocks in s.db.Conn(s.lifecycleCtx).
 		holdConn, err := db.Conn(context.Background())
 		if err != nil {
+			lifecycleCancel()
 			t.Fatalf("acquire hold conn: %v", err)
 		}
 		defer holdConn.Close()
 
-		rawSink, err := New(Config{
-			DB:              db,
-			Table:           "events",
-			BatchSize:       10,
-			WriterLoop:      true,
-			UseAppender:     true,
-			WriterQueueSize: 8,
-			WriteTimeout:    5 * time.Second,
-		})
-		if err != nil {
-			t.Fatalf("new sink: %v", err)
-		}
-		s := rawSink.(*sink)
+		s.stopWG.Add(1)
+		go s.writerWorker()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 		defer cancel()

@@ -1,0 +1,5 @@
+{
+  "name": "default_timeout",
+  "description": "Verifies all four SDKs default to a 5000ms HTTP timeout when no file, code, or environment override is set, matching SDK_CONFORMANCE_CONTRACT.md section 7.2.",
+  "expected_timeout_ms": 5000
+}
