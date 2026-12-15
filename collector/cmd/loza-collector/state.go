@@ -21,6 +21,9 @@ func (s *collectorState) config() collectorConfig {
 
 // setConfig atomically publishes a new runtime configuration snapshot.
 func (s *collectorState) setConfig(cfg collectorConfig) {
+	if cfg.privacyBlocklistSet == nil && len(cfg.privacyBlocklist) > 0 {
+		cfg.privacyBlocklistSet = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
+	}
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfgMu.Unlock()
@@ -180,6 +183,36 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 	return s.processor.Process(ctx, raw), true, nil
 }
 
+// processParsedWithProcessor processes a pre-decoded event under a shared
+// processorMu read lock on the steady-state path, retrying initialization if
+// the processor was cleared by a concurrent reload or schema publish.
+func (s *collectorState) processParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, error) {
+	for {
+		result, ok, err := s.tryProcessParsedWithProcessor(ctx, ev)
+		if err != nil {
+			return processing.Result{}, err
+		}
+		if ok {
+			return result, nil
+		}
+		if err := s.ensureProcessor(); err != nil {
+			return processing.Result{}, err
+		}
+	}
+}
+
+func (s *collectorState) tryProcessParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, bool, error) {
+	s.processorMu.RLock()
+	defer s.processorMu.RUnlock()
+	if s.processorClosed {
+		return processing.Result{}, false, errProcessorClosed
+	}
+	if s.processor == nil {
+		return processing.Result{}, false, nil
+	}
+	return s.processor.ProcessParsed(ctx, ev), true, nil
+}
+
 // processBatchWithProcessor processes a batch of events under a shared
 // processorMu read lock on the steady-state path, initializing the processor if
 // needed and stopping cleanly if teardown has closed it.
@@ -211,6 +244,39 @@ func (s *collectorState) tryProcessBatchWithProcessor(ctx context.Context, raws 
 		return nil, false, nil
 	}
 	return s.processor.ProcessBatch(ctx, raws), true, nil
+}
+
+// processParsedBatchWithProcessor processes a batch of pre-decoded events under
+// a shared processorMu read lock on the steady-state path, initializing the
+// processor if needed and stopping cleanly if teardown has closed it.
+func (s *collectorState) processParsedBatchWithProcessor(ctx context.Context, events []*processing.ParsedEvent) ([]processing.Result, error) {
+	if len(events) == 0 {
+		return nil, nil
+	}
+	for {
+		results, ok, err := s.tryProcessParsedBatchWithProcessor(ctx, events)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return results, nil
+		}
+		if err := s.ensureProcessor(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (s *collectorState) tryProcessParsedBatchWithProcessor(ctx context.Context, events []*processing.ParsedEvent) ([]processing.Result, bool, error) {
+	s.processorMu.RLock()
+	defer s.processorMu.RUnlock()
+	if s.processorClosed {
+		return nil, false, errProcessorClosed
+	}
+	if s.processor == nil {
+		return nil, false, nil
+	}
+	return s.processor.ProcessParsedBatch(ctx, events), true, nil
 }
 
 func schemaModeForProcessor(s *collectorState) string {

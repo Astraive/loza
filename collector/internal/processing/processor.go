@@ -1,6 +1,7 @@
 package processing
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,7 +22,56 @@ import (
 
 var ErrInvalidEvent = errors.New("invalid event payload: expected JSON object")
 var ErrDedupeUnavailable = errors.New("dedupe backend unavailable")
+var ErrEventTooLargeAfterGovernance = errors.New("event exceeds max_event_bytes after collector governance")
 var compiledPatternCache sync.Map
+
+// ParsedEvent carries an event's original raw JSON bytes alongside its decoded
+// JSON object representation so ingest, governance, and processing stages share
+// a single json.Unmarshal and re-marshal at most once when mutated.
+type ParsedEvent struct {
+	Raw           []byte
+	Data          map[string]any
+	Dirty         bool
+	MaxEventBytes int64
+}
+
+// ParseEventObject decodes raw JSON bytes into a ParsedEvent if and only if raw
+// is a valid JSON object. Non-object payloads (arrays, primitives, null, empty,
+// or malformed JSON) return an error without a second parse pass.
+func ParseEventObject(raw []byte) (*ParsedEvent, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return nil, ErrInvalidEvent
+	}
+	var data map[string]any
+	if err := json.Unmarshal(trimmed, &data); err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, ErrInvalidEvent
+	}
+	return &ParsedEvent{
+		Raw:  raw,
+		Data: data,
+	}, nil
+}
+
+// MarshalBytes returns the current serialized JSON bytes of the event. If the
+// decoded map has not been modified (Dirty == false) and Raw is non-empty, it
+// returns Raw directly without calling json.Marshal. When Dirty is true, it
+// marshals Data once, caches the result in Raw, and clears Dirty.
+func (e *ParsedEvent) MarshalBytes() ([]byte, error) {
+	if !e.Dirty && len(e.Raw) > 0 {
+		return e.Raw, nil
+	}
+	encoded, err := json.Marshal(e.Data)
+	if err != nil {
+		return nil, err
+	}
+	e.Raw = encoded
+	e.Dirty = false
+	return encoded, nil
+}
 
 type Config struct {
 	DeliveryPolicy string
@@ -351,8 +401,70 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 		return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 	}
 
-	validated, err := p.validateSchema(raw)
-	if err != nil {
+	schemaMode := strings.ToLower(p.cfg.Schema.Mode)
+	schemaActive := schemaMode != "" && schemaMode != "off"
+	privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
+	privacyActive := privacyMode != "" && privacyMode != "off"
+
+	if !schemaActive && !privacyActive && !p.cfg.DedupeEnabled {
+		return raw, Result{}, true
+	}
+
+	ev, parseErr := ParseEventObject(raw)
+	if parseErr != nil {
+		if schemaActive {
+			schemaErr := fmt.Errorf("schema validation: invalid JSON: %w", parseErr)
+			switch schemaMode {
+			case "warn":
+				if p.cfg.OnSchemaWarn != nil {
+					p.cfg.OnSchemaWarn(schemaErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", schemaErr)
+				}
+			case "reject", "enforce":
+				return nil, Result{Invalid: true, Err: schemaErr}, false
+			case "quarantine":
+				p.writeQuarantine(raw, schemaErr)
+				return nil, Result{Accepted: true, Quarantined: true, Err: schemaErr}, false
+			}
+		}
+		// Fail closed in every active privacy mode if JSON cannot be decoded.
+		if privacyActive {
+			if p.cfg.LogFunc != nil {
+				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": parseErr.Error()})
+			}
+			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", parseErr)}, false
+		}
+		return raw, Result{}, true
+	}
+
+	return p.prepareParsedForDelivery(ctx, ev)
+}
+
+// prepareParsedForDelivery runs schema validation, fail-closed privacy
+// redaction, post-governance size enforcement, and deduplication on an
+// already-decoded ParsedEvent, re-marshaling at most once when modified.
+func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEvent) ([]byte, Result, bool) {
+	if ev == nil || ev.Data == nil {
+		var raw []byte
+		if ev != nil {
+			raw = ev.Raw
+		}
+		if p.cfg.ValidateJSONObjects {
+			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+			return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+		}
+		privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
+		if privacyMode != "" && privacyMode != "off" {
+			if p.cfg.LogFunc != nil {
+				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": ErrInvalidEvent.Error()})
+			}
+			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", ErrInvalidEvent)}, false
+		}
+		return nil, Result{Invalid: true, Err: ErrInvalidEvent}, false
+	}
+
+	if err := p.validateSchemaParsed(ev); err != nil {
 		mode := strings.ToLower(p.cfg.Schema.Mode)
 		switch mode {
 		case "warn":
@@ -364,31 +476,42 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 		case "reject", "enforce":
 			return nil, Result{Invalid: true, Err: err}, false
 		case "quarantine":
-			p.writeQuarantine(raw, err)
+			qRaw := ev.Raw
+			if ev.Dirty {
+				if marshaled, mErr := ev.MarshalBytes(); mErr == nil {
+					qRaw = marshaled
+				}
+			}
+			p.writeQuarantine(qRaw, err)
 			return nil, Result{Accepted: true, Quarantined: true, Err: err}, false
 		}
 	}
-	if validated != nil {
-		raw = validated
-	}
 
 	// Apply privacy redaction. A redaction failure must fail closed in every
-	// active mode: redactPII returns the original (unredacted) payload on error,
-	// so continuing would ship sensitive fields to sinks. "warn" controls how
-	// loudly we report the failure, never whether unredacted data is delivered.
+	// active mode so sensitive fields are never delivered unredacted.
 	if p.cfg.Privacy.Mode != "" && strings.ToLower(p.cfg.Privacy.Mode) != "off" {
-		redacted, redactErr := p.redactPII(raw)
-		if redactErr != nil {
-			if p.cfg.LogFunc != nil {
-				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": redactErr.Error()})
-			}
-			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", redactErr)}, false
+		if p.redactMapInPlace(ev.Data, "") {
+			ev.Dirty = true
 		}
-		raw = redacted
+	}
+
+	// If the event was modified and has a post-governance size limit, marshal
+	// once and enforce the limit before deduplication or sink delivery.
+	if ev.Dirty && ev.MaxEventBytes > 0 {
+		raw, err := ev.MarshalBytes()
+		if err != nil {
+			return nil, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
+		}
+		if int64(len(raw)) > ev.MaxEventBytes {
+			return nil, Result{
+				Invalid: true,
+				Err:     fmt.Errorf("%w (%d > %d)", ErrEventTooLargeAfterGovernance, len(raw), ev.MaxEventBytes),
+			}, false
+		}
 	}
 
 	if p.cfg.DedupeEnabled {
-		eventID, ok := validation.ExtractStringPath(raw, p.cfg.DedupeKey)
+		eventID, ok := validation.ExtractStringPathFromMap(ev.Data, p.cfg.DedupeKey)
 		if ok {
 			duplicate, dedupeErr := p.isDuplicate(ctx, eventID)
 			if dedupeErr != nil {
@@ -400,6 +523,10 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 		}
 	}
 
+	raw, err := ev.MarshalBytes()
+	if err != nil {
+		return nil, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
+	}
 	return raw, Result{}, true
 }
 
@@ -432,6 +559,34 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 		if !ok {
 			return early
 		}
+	}
+
+	var (
+		outcome DeliveryOutcome
+		err     error
+	)
+	if p.cfg.ConcurrentFanout && len(p.secondarySinks) > 0 {
+		outcome, err = p.deliverWithRetry(ctx, [][]byte{prepared})
+	} else {
+		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
+	}
+	dlqWritten := false
+	if p.shouldWriteDLQ(outcome) {
+		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
+	}
+	if err != nil {
+		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+	}
+	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+}
+
+// ProcessParsed processes an already-decoded ParsedEvent through schema
+// validation, privacy redaction, deduplication, and sink delivery, re-marshaling
+// at most once when the event map was modified.
+func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
+	prepared, res, ready := p.prepareParsedForDelivery(ctx, ev)
+	if !ready {
+		return res
 	}
 
 	var (
@@ -497,38 +652,101 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	return results
 }
 
+// ProcessParsedBatch validates, redacts, and deduplicates each pre-decoded
+// event in events, then delivers all remaining valid events in parallel using
+// BatchSink.WriteBatch when supported (falling back to per-event WriteEvent
+// otherwise). Returned results match events by index.
+func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEvent) []Result {
+	if len(events) == 0 {
+		return nil
+	}
+
+	results := make([]Result, len(events))
+	deliverIndices := make([]int, 0, len(events))
+	deliverPayloads := make([][]byte, 0, len(events))
+
+	for i, ev := range events {
+		prepared, res, ready := p.prepareParsedForDelivery(ctx, ev)
+		if !ready {
+			results[i] = res
+			continue
+		}
+		deliverIndices = append(deliverIndices, i)
+		deliverPayloads = append(deliverPayloads, prepared)
+	}
+
+	if len(deliverPayloads) == 0 {
+		return results
+	}
+
+	outcomes, errs := p.deliverBatchWithRetry(ctx, deliverPayloads)
+	for di, origIdx := range deliverIndices {
+		outcome := outcomes[di]
+		err := errs[di]
+		dlqWritten := false
+		if p.shouldWriteDLQ(outcome) {
+			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
+		}
+		if err != nil {
+			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+			continue
+		}
+		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	}
+
+	return results
+}
+
 func (p *Processor) validateSchema(raw []byte) ([]byte, error) {
 	mode := strings.ToLower(p.cfg.Schema.Mode)
-	if mode == "" {
+	if mode == "" || mode == "off" {
 		return raw, nil
 	}
 
-	var data map[string]any
-	if err := json.Unmarshal(raw, &data); err != nil {
+	ev, err := ParseEventObject(raw)
+	if err != nil {
 		return raw, fmt.Errorf("schema validation: invalid JSON: %w", err)
 	}
-
-	modified := false
-	sv, _ := data["schema_version"].(string)
-	ev, _ := data["event_version"].(string)
-
-	// Normalize: fill in missing version fields from config
-	if sv == "" && p.cfg.Schema.SchemaVersion != "" {
-		sv = p.cfg.Schema.SchemaVersion
-		data["schema_version"] = sv
-		modified = true
+	if err := p.validateSchemaParsed(ev); err != nil {
+		return raw, err
 	}
-	if ev == "" && p.cfg.Schema.EventVersion != "" {
-		ev = p.cfg.Schema.EventVersion
-		data["event_version"] = ev
-		modified = true
+	if ev.Dirty {
+		newRaw, err := ev.MarshalBytes()
+		if err != nil {
+			return raw, err
+		}
+		return newRaw, nil
+	}
+	return raw, nil
+}
+
+func (p *Processor) validateSchemaParsed(ev *ParsedEvent) error {
+	mode := strings.ToLower(p.cfg.Schema.Mode)
+	if mode == "" || mode == "off" {
+		return nil
+	}
+	if ev == nil || ev.Data == nil {
+		return fmt.Errorf("schema validation: invalid JSON: %w", ErrInvalidEvent)
+	}
+
+	data := ev.Data
+	sv, _ := data["schema_version"].(string)
+	evVer, _ := data["event_version"].(string)
+
+	fillSV := sv == "" && p.cfg.Schema.SchemaVersion != ""
+	if fillSV {
+		sv = p.cfg.Schema.SchemaVersion
+	}
+	fillEV := evVer == "" && p.cfg.Schema.EventVersion != ""
+	if fillEV {
+		evVer = p.cfg.Schema.EventVersion
 	}
 
 	if len(p.cfg.Schema.Registry) > 0 {
 		found := false
 		var entry SchemaRegistryEntry
 		for _, e := range p.cfg.Schema.Registry {
-			if e.SchemaVersion == sv && e.EventVersion == ev {
+			if e.SchemaVersion == sv && e.EventVersion == evVer {
 				found = true
 				entry = e
 				break
@@ -539,25 +757,22 @@ func (p *Processor) validateSchema(raw []byte) ([]byte, error) {
 			for _, field := range entry.RequiredFields {
 				if _, ok := data[field]; !ok {
 					err := fmt.Errorf("schema validation: missing required field %q", field)
-					if mode == "off" || mode == "warn" {
+					if mode == "warn" {
 						if p.cfg.OnSchemaWarn != nil {
 							p.cfg.OnSchemaWarn(err)
 						} else {
 							fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", err)
 						}
 					}
-					if mode == "reject" || mode == "enforce" {
-						return raw, err
-					}
-					if mode == "quarantine" {
-						return raw, err
+					if mode == "reject" || mode == "enforce" || mode == "quarantine" {
+						return err
 					}
 				}
 			}
 		} else {
-			err := fmt.Errorf("schema validation: unknown schema/event version combination (%s/%s)", sv, ev)
+			err := fmt.Errorf("schema validation: unknown schema/event version combination (%s/%s)", sv, evVer)
 			if mode == "reject" || mode == "enforce" || mode == "quarantine" {
-				return raw, err
+				return err
 			}
 			if mode == "warn" {
 				if p.cfg.OnSchemaWarn != nil {
@@ -569,14 +784,15 @@ func (p *Processor) validateSchema(raw []byte) ([]byte, error) {
 		}
 	}
 
-	if modified {
-		newRaw, err := json.Marshal(data)
-		if err != nil {
-			return raw, err
-		}
-		return newRaw, nil
+	if fillSV {
+		data["schema_version"] = sv
+		ev.Dirty = true
 	}
-	return raw, nil
+	if fillEV {
+		data["event_version"] = evVer
+		ev.Dirty = true
+	}
+	return nil
 }
 
 func (p *Processor) writeQuarantine(raw []byte, err error) {
@@ -1429,7 +1645,8 @@ func isDiskFullErr(err error) bool {
 // IsDiskFullErr is the exported version for use outside this package.
 func IsDiskFullErr(err error) bool { return isDiskFullErr(err) }
 
-// redactPII applies privacy redaction to a JSON event
+// redactPII applies privacy redaction to a JSON event. Unchanged events skip
+// deep-copying and json.Marshal and return raw directly.
 func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 	if p.cfg.Privacy.Mode == "" || strings.ToLower(p.cfg.Privacy.Mode) == "off" {
 		return raw, nil
@@ -1440,8 +1657,10 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 		return raw, err
 	}
 
-	redacted := p.redactMap(data, "")
-	result, err := json.Marshal(redacted)
+	if !p.redactMapInPlace(data, "") {
+		return raw, nil
+	}
+	result, err := json.Marshal(data)
 	if err != nil {
 		return raw, err
 	}
@@ -1449,18 +1668,22 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 	return result, nil
 }
 
-// redactMap recursively redacts sensitive fields in a map
-func (p *Processor) redactMap(data map[string]interface{}, prefix string) map[string]interface{} {
-	result := make(map[string]interface{})
+// redactMapInPlace recursively redacts sensitive fields in data without
+// allocating copies of untouched maps or slices, returning true if any field
+// was modified.
+func (p *Processor) redactMapInPlace(data map[string]interface{}, prefix string) bool {
+	allowlistMode := len(p.cfg.Privacy.Allowlist) > 0
+	if !allowlistMode && len(p.cfg.Privacy.Blocklist) == 0 {
+		return false
+	}
 
+	modified := false
 	// In allowlist mode a container's own key cannot decide whether it is
 	// sensitive: its sensitivity is determined by its descendants. Redacting a
 	// map/array wholesale on the strength of its own key would silently destroy
 	// allowlisted nested paths (e.g. allowlist ["user.email"] with a "user"
 	// object). Recurse into containers instead and evaluate only leaf fields
 	// against the allowlist.
-	allowlistMode := len(p.cfg.Privacy.Allowlist) > 0
-
 	for key, value := range data {
 		fieldPath := key
 		if prefix != "" {
@@ -1474,37 +1697,40 @@ func (p *Processor) redactMap(data map[string]interface{}, prefix string) map[st
 		// Containers are never redacted based on their own key in allowlist
 		// mode; they are traversed so allowlisted descendants survive.
 		if p.shouldRedactField(fieldPath, key) && (!allowlistMode || !isContainer) {
-			result[key] = "[REDACTED]"
+			data[key] = "[REDACTED]"
+			modified = true
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("info", "pii_redacted", map[string]any{"field": fieldPath})
 			}
 		} else if isMap {
-			result[key] = p.redactMap(nested, fieldPath)
+			if p.redactMapInPlace(nested, fieldPath) {
+				modified = true
+			}
 		} else if isArray {
-			result[key] = p.redactArray(arr, fieldPath)
-		} else {
-			result[key] = value
+			if p.redactArrayInPlace(arr, fieldPath) {
+				modified = true
+			}
 		}
 	}
 
-	return result
+	return modified
 }
 
-// redactArray recursively redacts sensitive fields in an array
-func (p *Processor) redactArray(arr []interface{}, prefix string) []interface{} {
-	result := make([]interface{}, len(arr))
-
-	for i, item := range arr {
+// redactArrayInPlace recursively redacts sensitive fields in an array in place.
+func (p *Processor) redactArrayInPlace(arr []interface{}, prefix string) bool {
+	modified := false
+	for _, item := range arr {
 		if nested, ok := item.(map[string]interface{}); ok {
-			result[i] = p.redactMap(nested, prefix)
+			if p.redactMapInPlace(nested, prefix) {
+				modified = true
+			}
 		} else if nestedArr, ok := item.([]interface{}); ok {
-			result[i] = p.redactArray(nestedArr, prefix)
-		} else {
-			result[i] = item
+			if p.redactArrayInPlace(nestedArr, prefix) {
+				modified = true
+			}
 		}
 	}
-
-	return result
+	return modified
 }
 
 // shouldRedactField determines if a field should be redacted
@@ -1543,13 +1769,12 @@ func (p *Processor) matchesPattern(fieldPath, keyLower, pattern string) bool {
 	}
 
 	// Match on full path
-	if fieldPath == pattern || strings.ToLower(fieldPath) == patternLower {
+	if fieldPath == pattern || strings.EqualFold(fieldPath, pattern) {
 		return true
 	}
 
 	// Match last segment of path (e.g., "email" matches "user.email")
-	parts := strings.Split(fieldPath, ".")
-	if len(parts) > 0 && strings.ToLower(parts[len(parts)-1]) == patternLower {
+	if idx := strings.LastIndexByte(fieldPath, '.'); idx >= 0 && strings.EqualFold(fieldPath[idx+1:], pattern) {
 		return true
 	}
 

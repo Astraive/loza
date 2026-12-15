@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Logger } from '../src/core/logger.ts';
+import { EventClosedError } from '../src/core/errors.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
 
 /**
@@ -36,9 +37,9 @@ describe('emit failure state', () => {
     assert.equal(ctx.getEventState(), 'failed_validation');
     assert.equal(sink.getLength(), 0);
 
-    // A later emit is a no-op (idempotency guard) and must not resurrect the
-    // event from an intermediate `emitting` state.
-    assert.equal(await logger.emit(ctx), null);
+    // A later emit must throw EventClosedError and must not resurrect the
+    // event from its terminal `failed_validation` state.
+    await assert.rejects(() => logger.emit(ctx), EventClosedError);
     assert.equal(ctx.getEventState(), 'failed_validation');
   });
 

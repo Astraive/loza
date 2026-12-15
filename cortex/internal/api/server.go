@@ -109,7 +109,7 @@ func NewServer(cfg *config.Config, stor storage.Storage, graphStore ...storage.G
 
 	eventProc := processor.NewConfiguredEventProcessor(stor.Events(), stor.Topology(), sharedGraphStore, cfg.PIIRedaction)
 	authMiddleware := middleware.NewAuthMiddleware(cfg.Authentication)
-	graphqlServer := newGraphQLServer(cfg, stor, sharedGraphStore)
+	graphqlServer := newGraphQLServer(cfg, stor, sharedGraphStore, graphBuilder)
 
 	corrCfg := correlation.FromConfig(
 		cfg.Correlation.Enabled,
