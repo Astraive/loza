@@ -125,7 +125,12 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "javascript",
             "config_precedence",
-            ("bun", "test", "tests/facade.test.ts"),
+            (
+                "bun",
+                "test",
+                "tests/facade.test.ts",
+                "tests/config-conformance-fixtures.test.ts",
+            ),
             WORKSPACE_ROOT / "sdks" / "js",
             "config and facade behavior",
         ),
@@ -456,7 +461,14 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "python",
             "config_precedence",
-            (sys.executable, "-m", "pytest", "-q", "tests/test_config_loader.py"),
+            (
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "tests/test_config_loader.py",
+                "tests/test_config_conformance_fixtures.py",
+            ),
             WORKSPACE_ROOT / "sdks" / "py",
             "config and env precedence",
         ),
@@ -631,7 +643,15 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "rust",
             "config_precedence",
-            ("cargo", "test", "-q", "--test", "config_defaults"),
+            (
+                "cargo",
+                "test",
+                "-q",
+                "--test",
+                "config_defaults",
+                "--test",
+                "config_conformance_fixtures",
+            ),
             WORKSPACE_ROOT / "sdks" / "rs",
             "config defaults and precedence",
         ),

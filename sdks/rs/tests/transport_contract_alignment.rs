@@ -169,6 +169,7 @@ fn async_logger_drop_oldest_evicts_oldest_queued_event() {
         max_retries: 0,
         enable_compression: false,
         ndjson: false,
+        headers: Default::default(),
     };
 
     let mut cfg = Config::test("checkout");

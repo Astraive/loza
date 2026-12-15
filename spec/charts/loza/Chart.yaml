@@ -2,5 +2,5 @@ apiVersion: v2
 name: loza
 description: Deploys loza schema-service and stager components
 type: application
-version: 0.2.6
-appVersion: "0.2.6"
+version: 0.4.1
+appVersion: "0.4.1"

@@ -4,10 +4,9 @@ import {
   Float64, Int64,
   String as StringAttr,
 } from './event.ts';
-import { DeliveryError } from './errors.ts';
+import { DeliveryError, EventClosedError, LozaError } from './errors.ts';
 import type { Attr, Params } from './event.ts';
-import { EventClosedError, LozaError } from './errors.ts';
-import { collectorRouteURL, defaultConfig, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
+import { collectorRouteURL, defaultConfig, fromEnv, withOptions, dev, production, test, validateConfig } from '../config/config.ts';
 import type { Config, ConfigOptions } from '../config/config.ts';
 import type { Sink } from '../sinks/sink.ts';
 import { HTTPBatchSink } from '../sinks/standard-sinks.ts';
@@ -581,6 +580,14 @@ export class Logger {
 
 export function New(cfg?: Partial<Config>): Logger {
   return new Logger(cfg);
+}
+
+/**
+ * Create a Logger client using the 4-layer config precedence:
+ * LOZA_* env vars > codeConfig > user config file > built-in defaults.
+ */
+export function newClient(codeConfig?: Partial<Config>): Logger {
+  return new Logger(fromEnv(codeConfig));
 }
 
 export function bindEvent(params: Params, fn: (ctx: Event) => void | Promise<void>, finishAttrs: Attr[] = []): Promise<string | null> {

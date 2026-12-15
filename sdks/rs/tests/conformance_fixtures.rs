@@ -22,6 +22,7 @@ const ALL_MANIFEST_CATEGORIES: &[&str] = &[
     "emitted_shape",
     "collector_ack_behavior",
     "ingest_envelopes",
+    "config_precedence",
     "sdk_equivalence",
     "behavioral_batching",
     "behavioral_retries",
