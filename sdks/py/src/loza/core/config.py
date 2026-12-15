@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, cast, runtime_checkable
 from urllib.parse import quote
 
 from ..sinks.stdout import StdoutSink
@@ -177,7 +177,7 @@ class Config:
     namespace: str = ""
     otel_bridge: bool = False
     retry: bool = False
-    timeout: float = 0.0
+    timeout: float = 5.0
     logger: Any = None
 
     @classmethod
@@ -326,7 +326,7 @@ def _resolve_unset(cfg: Config) -> Config:
 
 
 def _build_validated_config(code_config: Config) -> Config:
-    """Run the full 4-layer precedence pipeline and return a validated Config."""
+    """Run the full 4-layer precedence pipeline (env > code > file > defaults) and return a validated Config."""
     # Step 1: Start with hardcoded defaults
     base = Config()
 
@@ -343,11 +343,11 @@ def _build_validated_config(code_config: Config) -> Config:
     file_cfg = _config_from_mapping(defaults_raw)
     merged = _merge_file_config(base, file_cfg)
 
-    # Step 4: Apply env vars (override file config)
-    merged = _apply_env_vars(merged)
-
-    # Step 5: Apply code config (highest precedence)
+    # Step 4: Apply code config (overrides defaults and file config)
     merged = _merge_code_config(merged, code_config)
+
+    # Step 5: Apply env vars (highest precedence per contract)
+    merged = _apply_env_vars(merged)
 
     # Step 6: Collapse unset sentinels to concrete defaults, then validate
     merged = _resolve_unset(merged)
@@ -365,7 +365,7 @@ def load_layered_config() -> Config:
 
 
 def new_client(code_config: Config):  # -> Logger
-    """Create a Logger with 4-layer config precedence: defaults -> file -> env -> code."""
+    """Create a Logger with 4-layer config precedence: env > code > file > defaults."""
     merged = _build_validated_config(code_config)
 
     # Install the configured pseudonymization secret, when provided.
@@ -413,10 +413,10 @@ def _resolve_endpoint_source(cfg: Config, raw: str, *, include_credentials: bool
 
 
 def _apply_env_vars(cfg: Config) -> Config:
-    """Apply environment variables to config, overriding file values."""
+    """Apply environment variables to config (highest precedence)."""
     dsn_raw = os.getenv("LOZA_DSN", "").strip()
     if dsn_raw:
-        _resolve_endpoint_source(cfg, dsn_raw, include_credentials=True)
+        _apply_dsn(cfg, dsn_raw, include_credentials=True)
 
     collector_url = os.getenv("LOZA_COLLECTOR_URL", "").strip()
     collector_endpoint = os.getenv("LOZA_COLLECTOR_ENDPOINT", "").strip()
@@ -611,7 +611,7 @@ def _merge_code_config(base: Config, code: Config) -> Config:
         base.otel_bridge = code.otel_bridge
     if code.retry:
         base.retry = code.retry
-    if code.timeout != 0.0:
+    if code.timeout != 5.0:
         base.timeout = code.timeout
     if code.logger is not None:
         base.logger = code.logger
@@ -675,31 +675,47 @@ def _find_user_config_path() -> Path | None:
     override = os.getenv("LOZA_PY_CONFIG", "").strip()
     if override:
         return Path(override)
-    for candidate in (Path.cwd() / ".loza-py.yaml", Path.cwd() / "loza.yaml"):
+    candidates: list[Path] = [Path.cwd() / ".loza-py.yaml", Path.cwd() / "loza.yaml"]
+    try:
+        candidates.append(Path.home() / ".loza" / "config.yaml")
+    except RuntimeError:
+        pass
+    for candidate in candidates:
         if candidate.exists():
             return candidate
     return None
 
 
 def _config_from_mapping(data: dict[str, Any]) -> Config:
-    async_map = data.get("async_config") if isinstance(data.get("async_config"), dict) else {}
-    security_map = data.get("security") if isinstance(data.get("security"), dict) else {}
-    field_map = data.get("field_naming") if isinstance(data.get("field_naming"), dict) else {}
+    raw_async = data.get("async_config")
+    async_map: dict[str, Any] = raw_async if isinstance(raw_async, dict) else {}
+    raw_security = data.get("security")
+    security_map: dict[str, Any] = raw_security if isinstance(raw_security, dict) else {}
+    raw_field = data.get("field_naming")
+    field_map: dict[str, Any] = raw_field if isinstance(raw_field, dict) else {}
+    service_val = data.get("service") or data.get("service_name") or ""
+    version_val = data.get("version") or data.get("service_version") or ""
+    level_val = data.get("level") or data.get("log_level") or "info"
+    endpoint_val = data.get("collector_endpoint") or data.get("collector_url") or ""
     return Config(
-        service=str(data.get("service", "")),
-        version=str(data.get("version", "")),
+        service=str(service_val),
+        version=str(version_val),
         environment=str(data.get("environment", "development")),
         region=str(data.get("region", "")),
-        level=str(data.get("level", "info")),
-        strict=_UNSET_FALSE if "strict" not in data else bool(data["strict"]),
-        collector_endpoint=str(data.get("collector_endpoint", "")),
+        level=str(level_val),
+        strict=cast(bool, _UNSET_FALSE) if "strict" not in data else bool(data["strict"]),
+        collector_endpoint=str(endpoint_val),
         collector_name=str(data.get("collector_name", "")),
         api_key=str(data.get("api_key", "")),
         username=str(data.get("username", "")),
         password=str(data.get("password", "")),
-        duplicate_policy=_UNSET_CANONICAL if "duplicate_policy" not in data else str(data["duplicate_policy"]),
+        duplicate_policy=cast(str, _UNSET_CANONICAL)
+        if "duplicate_policy" not in data
+        else str(data["duplicate_policy"]),
         checkpoint_emit_immediately=(
-            _UNSET_FALSE if "checkpoint_emit_immediately" not in data else bool(data["checkpoint_emit_immediately"])
+            cast(bool, _UNSET_FALSE)
+            if "checkpoint_emit_immediately" not in data
+            else bool(data["checkpoint_emit_immediately"])
         ),
         deployment_id=str(data.get("deployment_id", "")),
         include_host=bool(data.get("include_host", False)),
@@ -711,9 +727,9 @@ def _config_from_mapping(data: dict[str, Any]) -> Config:
         namespace=str(data.get("namespace", "")),
         otel_bridge=bool(data.get("otel_bridge", False)),
         retry=bool(data.get("retry", False)),
-        timeout=float(data.get("timeout", 0.0)),
+        timeout=float(data.get("timeout", 5.0)),
         async_config=AsyncConfig(
-            enabled=_UNSET_FALSE if "enabled" not in async_map else bool(async_map["enabled"]),
+            enabled=cast(bool, _UNSET_FALSE) if "enabled" not in async_map else bool(async_map["enabled"]),
             queue_size=int(async_map.get("queue_size", 8192)),
             workers=int(async_map.get("workers", 1)),
             max_batch_bytes=int(async_map.get("max_batch_bytes", 256 * 1024)),

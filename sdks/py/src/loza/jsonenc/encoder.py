@@ -29,11 +29,15 @@ def _compare_keys(left: Any, right: Any) -> int:
         return (left_text > right_text) - (left_text < right_text)
 
 
+def _compare_items(left: tuple[Any, Any], right: tuple[Any, Any]) -> int:
+    return _compare_keys(left[0], right[0])
+
+
 def _sorted_keys(value: Any) -> Any:
     """Recursively order mapping keys so mixed key types cannot abort encoding."""
     if isinstance(value, dict):
         items = [(key, _sorted_keys(item)) for key, item in value.items()]
-        items.sort(key=cmp_to_key(lambda left, right: _compare_keys(left[0], right[0])))
+        items.sort(key=cmp_to_key(_compare_items))
         return dict(items)
     if isinstance(value, list):
         return [_sorted_keys(item) for item in value]

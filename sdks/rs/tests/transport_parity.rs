@@ -224,6 +224,7 @@ fn async_runtime_enforces_batch_size_flush_interval_and_drop_newest_without_bloc
         max_retries: 1,
         enable_compression: true,
         ndjson: false,
+        headers: std::collections::BTreeMap::new(),
     });
     cfg.async_config = AsyncConfig {
         enabled: true,
@@ -283,6 +284,7 @@ fn async_runtime_enforces_batch_size_flush_interval_and_drop_newest_without_bloc
         max_retries: 0,
         enable_compression: false,
         ndjson: false,
+        headers: std::collections::BTreeMap::new(),
     });
     drop_cfg.async_config = AsyncConfig {
         enabled: true,
