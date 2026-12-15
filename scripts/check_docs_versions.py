@@ -1,31 +1,39 @@
 #!/usr/bin/env python3
 """Check documentation for version drift, historical banners, links, and Cortex API contracts.
 
-The check has eight parts:
+The check verifies eleven invariants:
 
-1. Every report listed in ``HISTORICAL_DOCS`` must carry a
-   ``Status: HISTORICAL`` banner so readers cannot mistake stale CRITICAL/BLOCK
-   findings for current risk.
+1. Every report or legacy release doc listed in ``HISTORICAL_DOCS`` must carry a
+   ``Status: HISTORICAL`` banner so readers cannot mistake stale findings or
+   release snapshots for current state.
 2. Docs that make a claim about the current release (``CURRENT_FACING_DOCS``)
    must not advertise a version older than the top entry in ``CHANGELOG.md``.
-3. ``skills/loza-lql.md`` (``LQL_SKILL_DOC``) must not use deprecated
+3. Every component manifest listed in ``release.yaml`` must match the top
+   release version in root ``CHANGELOG.md``, and every component's
+   ``CHANGELOG.md`` must include a release heading matching its manifest
+   version.
+4. Helm charts in ``HELM_CHARTS`` must declare ``version`` and ``appVersion``
+   matching the current release version.
+5. Compatibility docs in ``COMPATIBILITY_DOCS`` must not contain corrupted
+   ``v0.0.1``/``v0.0.2`` or unshipped ``1.0.x`` version claims.
+6. ``skills/loza-lql.md`` (``LQL_SKILL_DOC``) must not use deprecated
    ``--engine`` flags, must document ``--database-connection``, must reference
    an LQL crate version >= ``MIN_LQL_CRATE_VERSION``, and must list all
    supported targets.
-4. ``cortex/README.md`` must match the version declared in
+7. ``cortex/README.md`` must match the version declared in
    ``cortex/loza-cortex.yaml``.
-5. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
+8. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
    removed/deprecated contract tokens (``"type": "subscribe"``,
    ``suggested_remediations``, ``CORTEX_WS_PORT``, ``CORTEX_GRPC_PORT``, or
    port ``9314``).
-6. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
+9. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
    JSON keys defined on the corresponding Go contract structs, and every
    WebSocket action dispatched in ``cortex/internal/api/websocket.go`` must be
    documented in ``### GET /ws``.
-7. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
-   declared package version (for example ``sdks/py/pyproject.toml``).
-8. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
-   files or directories with exact case sensitivity.
+10. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
+    declared package version (for example ``sdks/py/pyproject.toml``).
+11. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
+    files or directories with exact case sensitivity.
 
 Historical reports, migration guides and release notes intentionally mention
 old versions, so they are deliberately excluded from the claim scan.
@@ -58,11 +66,26 @@ HISTORICAL_DOCS = (
     "docs/regression-report.md",
     "docs/benchmark-report.md",
     "docs/audit-v0.2.4-variable-manager-report.md",
+    "docs/specification-and-release-index.md",
+    "docs/release-notes.md",
 )
 
 CURRENT_FACING_DOCS = (
     "README.md",
     "docs/security.md",
+)
+
+HELM_CHARTS = (
+    "spec/charts/loza/Chart.yaml",
+    "collector/deploy/helm/loza/Chart.yaml",
+    "cortex/deploy/helm/cortex/Chart.yaml",
+)
+
+COMPATIBILITY_DOCS = (
+    "spec/compatibility.md",
+    "spec/v1/compatibility.md",
+    "spec/docs/RELEASE_COMPATIBILITY.md",
+    "spec/docs/compatibility.md",
 )
 
 LQL_SKILL_DOC = "skills/loza-lql.md"
@@ -108,6 +131,11 @@ VERSION_CLAIM_PATTERNS = (
     ),
 )
 
+FORBIDDEN_COMPATIBILITY_PATTERNS = (
+    re.compile(r"\bv0\.0\.[12]\b"),
+    re.compile(r"\b1\.0\.x\b"),
+)
+
 CORTEX_VERSION_CLAIM_PATTERNS = VERSION_CLAIM_PATTERNS + (
     re.compile(r"Status:\s*v(?P<version>\d+\.\d+\.\d+)", re.IGNORECASE),
 )
@@ -124,7 +152,6 @@ GO_STRUCT_START_RE = re.compile(r"^type\s+(?P<name>\w+)\s+struct\s*\{", re.MULTI
 GO_JSON_TAG_RE = re.compile(r'json:"(?P<tag>[^"]+)"')
 WS_ACTION_CASE_RE = re.compile(r'case\s+"(?P<action>[a-z0-9_]+)"\s*:')
 JSON_FENCE_RE = re.compile(r"```json\s*\n(.*?)\n```", re.DOTALL)
-
 SDK_STATUS_VERSION_RE = re.compile(
     r"\*\*Status\*\*:[^\n]*\(v(?P<version>\d+\.\d+\.\d+)\)"
 )
@@ -144,6 +171,39 @@ def current_version(changelog_text: str) -> str:
     if match is None:
         raise ValueError("could not find a '## [X.Y.Z]' release heading in CHANGELOG.md")
     return match.group("version")
+
+
+def parse_release_manifests(release_yaml_text: str) -> dict[str, str]:
+    """Parse component -> manifest path entries under ``components:`` in release.yaml."""
+    manifests: dict[str, str] = {}
+    in_components = False
+    for raw_line in release_yaml_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not raw_line[0].isspace():
+            in_components = stripped == "components:"
+            continue
+        if not in_components:
+            continue
+        if ":" not in stripped:
+            continue
+        name, rel_path = stripped.split(":", 1)
+        name = name.strip()
+        rel_path = rel_path.split("#", 1)[0].strip().strip("\"'")
+        if name and rel_path:
+            manifests[name] = rel_path
+    return manifests
+
+
+def parse_yaml_version_field(text: str, field: str) -> str | None:
+    """Extract a top-level semver value for ``field`` from simple YAML text."""
+    pattern = re.compile(
+        rf"^{re.escape(field)}:\s*[\"']?(?P<version>\d+\.\d+\.\d+)[\"']?\s*(?:#.*)?$",
+        re.MULTILINE,
+    )
+    match = pattern.search(text)
+    return match.group("version") if match else None
 
 
 def cortex_manifest_version(manifest_text: str) -> str:
@@ -205,6 +265,112 @@ def check_version_claims(
                             f"{rel}:{lineno}: version claim v{found} is older than "
                             f"current release v{version}"
                         )
+    return errors
+
+
+def check_release_manifests_and_changelogs(
+    root: Path,
+    expected_version: str,
+    release_file: str = "release.yaml",
+) -> list[str]:
+    """Verify all manifests in ``release.yaml`` and their component changelogs match."""
+    errors: list[str] = []
+    release_path = root / release_file
+    if not release_path.is_file():
+        return [f"{release_file}: release manifest registry is missing"]
+
+    manifests = parse_release_manifests(release_path.read_text(encoding="utf-8"))
+    if not manifests:
+        return [f"{release_file}: no component manifests found under 'components:'"]
+
+    for component, manifest_rel in manifests.items():
+        manifest_path = root / manifest_rel
+        if not manifest_path.is_file():
+            errors.append(f"{manifest_rel}: manifest for '{component}' is missing")
+            continue
+
+        manifest_ver = parse_yaml_version_field(
+            manifest_path.read_text(encoding="utf-8"), "version"
+        )
+        if manifest_ver is None:
+            errors.append(f"{manifest_rel}: missing semver 'version' field")
+            continue
+
+        if manifest_ver != expected_version:
+            errors.append(
+                f"{manifest_rel}: manifest version {manifest_ver} does not match "
+                f"current release {expected_version}"
+            )
+
+        manifest_parent = Path(manifest_rel).parent
+        changelog_rel = (
+            "CHANGELOG.md"
+            if manifest_parent == Path(".")
+            else (manifest_parent / "CHANGELOG.md").as_posix()
+        )
+        changelog_path = root / changelog_rel
+        if not changelog_path.is_file():
+            errors.append(f"{changelog_rel}: changelog for '{component}' is missing")
+            continue
+
+        try:
+            changelog_ver = current_version(changelog_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            errors.append(f"{changelog_rel}: {exc}")
+            continue
+
+        if changelog_ver != manifest_ver:
+            errors.append(
+                f"{changelog_rel}: latest release {changelog_ver} does not match "
+                f"manifest {manifest_rel} version {manifest_ver}"
+            )
+
+    return errors
+
+
+def check_helm_charts(
+    root: Path,
+    expected_version: str,
+    charts: tuple[str, ...] = HELM_CHARTS,
+) -> list[str]:
+    """Verify Helm chart ``version`` and ``appVersion`` match ``expected_version``."""
+    errors: list[str] = []
+    for rel in charts:
+        path = root / rel
+        if not path.is_file():
+            errors.append(f"{rel}: Helm chart is missing")
+            continue
+        text = path.read_text(encoding="utf-8")
+        for field in ("version", "appVersion"):
+            found = parse_yaml_version_field(text, field)
+            if found is None:
+                errors.append(f"{rel}: missing semver '{field}' field")
+            elif found != expected_version:
+                errors.append(
+                    f"{rel}: chart {field} {found} does not match "
+                    f"current release {expected_version}"
+                )
+    return errors
+
+
+def check_compatibility_docs(
+    root: Path,
+    docs: tuple[str, ...] = COMPATIBILITY_DOCS,
+) -> list[str]:
+    """Reject corrupted ``v0.0.1``/``v0.0.2`` or unshipped ``1.0.x`` claims."""
+    errors: list[str] = []
+    for rel in docs:
+        path = root / rel
+        if not path.is_file():
+            errors.append(f"{rel}: compatibility doc is missing")
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for pattern in FORBIDDEN_COMPATIBILITY_PATTERNS:
+                for match in pattern.finditer(line):
+                    errors.append(
+                        f"{rel}:{lineno}: forbidden compatibility version claim "
+                        f"'{match.group(0)}'"
+                    )
     return errors
 
 
@@ -653,6 +819,9 @@ def main(argv: list[str] | None = None) -> int:
 
     errors = check_historical_banners(args.root)
     errors += check_version_claims(args.root, version)
+    errors += check_release_manifests_and_changelogs(args.root, version)
+    errors += check_helm_charts(args.root, version)
+    errors += check_compatibility_docs(args.root)
     errors += check_lql_skill_doc(args.root)
     errors += check_cortex_version(args.root)
     errors += check_forbidden_tokens(args.root)
@@ -666,7 +835,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(
-        f"OK: historical banners, version claims (v{version}), LQL skill doc, "
+        f"OK: historical banners, release manifests, changelogs, Helm charts, "
+        f"compatibility docs, version claims (v{version}), LQL skill doc, "
         "SDK README versions, relative links, and Cortex API contracts verified"
     )
     return 0
