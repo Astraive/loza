@@ -538,10 +538,6 @@ func ingestStatus(resp ingest.Response) int {
 	return ingest.HTTPStatus(resp, http.StatusAccepted)
 }
 
-func (s *collectorState) validateEventContract(ev *processing.ParsedEvent, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
-	return validateEventContractWithConfig(ev, s.config(), expectedSchemaVersion, expectedEventVersion)
-}
-
 func validateEventContractWithConfig(ev *processing.ParsedEvent, cfg *collectorConfig, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
 	if !cfg.schemaValidationEnabled() {
 		return "", false

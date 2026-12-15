@@ -37,28 +37,12 @@ func (c *collectorConfig) limitsEnabled() bool {
 	return c.processorEnabled("size_limit") || c.processorEnabled("cardinality_limit")
 }
 
-func (s *collectorState) processorEnabled(name string) bool {
-	return s.config().processorEnabled(name)
-}
-
 func (s *collectorState) schemaValidationEnabled() bool {
 	return s.config().schemaValidationEnabled()
 }
 
-func (s *collectorState) redactionEnabled() bool {
-	return s.config().redactionEnabled()
-}
-
-func (s *collectorState) identityEnabled() bool {
-	return s.config().identityEnabled()
-}
-
 func (s *collectorState) dedupeEnabled() bool {
 	return s.config().isDedupeEnabled()
-}
-
-func (s *collectorState) limitsEnabled() bool {
-	return s.config().limitsEnabled()
 }
 
 func (s *collectorState) acquireIngestCapacity(eventCount int, totalBytes int64) (*governanceError, func()) {

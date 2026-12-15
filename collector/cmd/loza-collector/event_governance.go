@@ -83,15 +83,10 @@ func (s *collectorState) prepareEventWithConfig(ctx context.Context, raw []byte,
 	return next, nil
 }
 
-// prepareParsedEvent runs collector-side payload limit checks, canonical alias
-// normalization, identity binding, collector redaction, and authorized
-// ownership stamping directly on a shared ParsedEvent without re-unmarshaling
-// or re-marshaling.
-func (s *collectorState) prepareParsedEvent(ctx context.Context, ev *processing.ParsedEvent, aliasesNormalized bool) *governanceError {
-	cfg := s.config()
-	return s.prepareParsedEventWithConfig(ctx, ev, cfg, cfg.limitsEnabled(), aliasesNormalized)
-}
-
+// prepareParsedEventWithConfig runs collector-side payload limit checks,
+// canonical alias normalization, identity binding, collector redaction, and
+// authorized ownership stamping directly on a shared ParsedEvent without
+// re-unmarshaling or re-marshaling.
 func (s *collectorState) prepareParsedEventWithConfig(ctx context.Context, ev *processing.ParsedEvent, cfg *collectorConfig, limitsOn bool, aliasesNormalized bool) *governanceError {
 	if limitsOn && cfg.maxEventBytes > 0 && int64(len(ev.Raw)) > cfg.maxEventBytes {
 		return &governanceError{
@@ -172,10 +167,6 @@ func enforcePayloadLimitsWithConfig(payload map[string]any, cfg *collectorConfig
 	return nil
 }
 
-func (s *collectorState) applyIdentity(payload map[string]any) bool {
-	return applyIdentityWithConfig(payload, s.config())
-}
-
 func applyIdentityWithConfig(payload map[string]any, cfg *collectorConfig) bool {
 	if !cfg.identityEnabled() {
 		return false
@@ -228,10 +219,6 @@ func buildPrivacyBlocklistSet(blocklist []string) map[string]struct{} {
 		blocked[normalizeSensitiveKey(key)] = struct{}{}
 	}
 	return blocked
-}
-
-func (s *collectorState) applyCollectorRedaction(payload map[string]any) bool {
-	return applyCollectorRedactionWithConfig(payload, s.config())
 }
 
 func applyCollectorRedactionWithConfig(payload map[string]any, cfg *collectorConfig) bool {
