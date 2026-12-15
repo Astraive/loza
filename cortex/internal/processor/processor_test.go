@@ -1308,7 +1308,7 @@ func (s *transientFailGraphStore) SaveBatch(ctx context.Context, nodes []*models
 		return batchStore.SaveBatch(ctx, nodes, edges)
 	}
 	for _, n := range nodes {
-		if err := s.GraphStore.SaveNode(ctx, n); err != nil {
+		if err := s.SaveNode(ctx, n); err != nil {
 			return err
 		}
 	}

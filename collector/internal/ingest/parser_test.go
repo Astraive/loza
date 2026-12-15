@@ -124,3 +124,49 @@ func TestParseNDJSONReaderPropagatesScanError(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 	assert.Empty(t, events, "partial results must not be returned on a scan error")
 }
+
+func TestParseEventsNDJSONContentTypeFastPath(t *testing.T) {
+	for _, ct := range []string{"application/x-ndjson", "application/ndjson", "application/x-ndjson; charset=utf-8"} {
+		t.Run(ct, func(t *testing.T) {
+			body := "{\"event\":\"a\"}\n{\"event\":\"b\"}\n"
+			req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+			req.Header.Set("Content-Type", ct)
+			events, err := ParseEvents(req, 1024)
+			require.NoError(t, err)
+			require.Len(t, events, 2)
+			assert.Equal(t, `{"event":"a"}`, string(events[0]))
+			assert.Equal(t, `{"event":"b"}`, string(events[1]))
+		})
+	}
+}
+
+func TestParseEventsNDJSONWithoutContentTypeHeader(t *testing.T) {
+	body := "{\"event\":\"a\"}\n{\"event\":\"b\"}\n{\"event\":\"c\"}"
+	req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	events, err := ParseEvents(req, 1024)
+	require.NoError(t, err)
+	require.Len(t, events, 3)
+	assert.Equal(t, `{"event":"a"}`, string(events[0]))
+	assert.Equal(t, `{"event":"b"}`, string(events[1]))
+	assert.Equal(t, `{"event":"c"}`, string(events[2]))
+}
+
+func TestParseEventsPrettyPrintedSingleObjectNotMisclassifiedAsNDJSON(t *testing.T) {
+	body := "{\n  \"event\": \"a\",\n  \"nested\": {\n    \"ok\": true\n  }\n}"
+	req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	events, err := ParseEvents(req, 1024)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.Equal(t, body, string(events[0]))
+}
+
+func TestParseEventsNonArrayEventsFieldFallsBackToSingleEvent(t *testing.T) {
+	body := `{"events":"not-an-array","event":"a"}`
+	req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+	events, err := ParseEvents(req, 1024)
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.Equal(t, body, string(events[0]))
+}

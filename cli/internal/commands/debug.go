@@ -38,10 +38,13 @@ func debugEvent(ctx context.Context, cfg config.Config, args []string) error {
 	if !isValidEventID(eventID) {
 		return fmt.Errorf("invalid event_id: must match [a-zA-Z0-9_:-]+")
 	}
-	body, err := client.QueryScoped(cfg.CollectorURL, client.ScopedQueryRequest{
-		EventID: eventID,
-		Limit:   1,
-	})
+	body, err := client.QueryLQLContext(
+		collectorScopeContext(ctx, cfg),
+		cfg.CollectorURL,
+		"from events | where event_id = $event_id | limit 1",
+		map[string]any{"event_id": eventID},
+		1,
+	)
 	if err != nil {
 		return fmt.Errorf("query event: %w", err)
 	}

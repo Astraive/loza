@@ -25,7 +25,7 @@ type HTTPTransport struct {
 	client     *http.Client
 	maxRetries int
 	maxBackoff time.Duration
-	metrics    *MetricsCollector
+	metrics    MetricsRecorder
 }
 
 // HTTPTransportConfig configures the HTTP transport.
@@ -35,7 +35,7 @@ type HTTPTransportConfig struct {
 	Timeout           time.Duration
 	ConnectionTimeout time.Duration
 	Client            *http.Client
-	Metrics           *MetricsCollector
+	Metrics           MetricsRecorder
 }
 
 // NewHTTPTransport creates a new HTTP transport with retry logic.
@@ -48,7 +48,7 @@ func NewHTTPTransport(cfg HTTPTransportConfig) *HTTPTransport {
 		cfg.MaxBackoff = 30 * time.Second
 	}
 	if cfg.Timeout == 0 {
-		cfg.Timeout = 10 * time.Second
+		cfg.Timeout = 5 * time.Second
 	}
 	if cfg.ConnectionTimeout == 0 {
 		cfg.ConnectionTimeout = 5 * time.Second

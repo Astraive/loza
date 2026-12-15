@@ -142,7 +142,7 @@ func TestWatchAndTailCommandsUseSharedFormatter(t *testing.T) {
 
 	const docsStreamLine = `{"level":"error","timestamp":"2026-01-02T03:04:05Z","service":"payment-service","event":"payment.failed","release":"v1.2.3","trace_flags":"01","errors":[{"code":"E1"}]}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tail" {
+		if r.URL.Path != "/collectors/default/tail" {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
 		filters := r.URL.Query()

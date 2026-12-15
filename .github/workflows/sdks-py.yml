@@ -8,6 +8,7 @@ on:
       - "clients/python/**"
       - "examples/quickstart/py/**"
       - "scripts/smoke_test_py_examples.py"
+      - "scripts/validate_py_doc_snippets.py"
       - "spec/**"
       - ".github/workflows/sdks-py.yml"
   pull_request:
@@ -16,6 +17,7 @@ on:
       - "sdks/py/**"
       - "examples/quickstart/py/**"
       - "scripts/smoke_test_py_examples.py"
+      - "scripts/validate_py_doc_snippets.py"
       - "spec/**"
       - ".github/workflows/sdks-py.yml"
   workflow_dispatch:
@@ -77,6 +79,9 @@ jobs:
 
       - name: Smoke test Python examples
         run: python ../../scripts/smoke_test_py_examples.py
+
+      - name: Validate Python doc snippets
+        run: python ../../scripts/validate_py_doc_snippets.py
 
 
       # --- Conformance runner ---

@@ -48,7 +48,10 @@ fn test_event_integrity_through_pipeline() {
     assert_eq!(event["level"], "info");
     assert_eq!(event["service"], "test_service");
     assert_eq!(event["outcome"], "success");
-    assert!(event["event_id"].as_str().unwrap().contains("evt_"));
+    let event_id = event["event_id"].as_str().unwrap();
+    assert_eq!(event_id.len(), 36);
+    assert_eq!(event_id.as_bytes()[14], b'7');
+    assert!(matches!(event_id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
 }
 
 #[test]

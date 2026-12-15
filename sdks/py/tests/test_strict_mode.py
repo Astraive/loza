@@ -177,8 +177,10 @@ def test_env_loza_strict_mode_overrides_defaults(monkeypatch: pytest.MonkeyPatch
     assert len(sink.events) == 0
 
 
-def test_explicit_strict_mode_beats_env_and_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LOZA_STRICT_MODE", "enforce")
+def test_explicit_strict_mode_beats_legacy_and_env_beats_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOZA_STRICT_MODE", raising=False)
     sink = MemorySink()
     cfg = WithStrictMode(StrictModeOff)(
         Config.test("orders-api").with_duplicate_policy(ErrorOnDuplicate).with_sink(sink)
@@ -193,6 +195,19 @@ def test_explicit_strict_mode_beats_env_and_legacy(monkeypatch: pytest.MonkeyPat
     assert payload["service"] == "orders-api"
     assert "service" not in payload.get("attrs", {})
     assert len(sink.events) == 1
+
+    # Per 4-layer precedence (env > code > file > defaults), LOZA_STRICT_MODE overrides code config.
+    monkeypatch.setenv("LOZA_STRICT_MODE", "enforce")
+    env_sink = MemorySink()
+    env_cfg = WithStrictMode(StrictModeOff)(Config.test("orders-api").with_sink(env_sink))
+    env_logger = loza.new(env_cfg)
+
+    ctx2 = env_logger.start_event(Params(event="http.request", kind="http"))
+    env_logger.enrich(ctx2, loza.String("service", "spoofed"))
+    env_logger.finish(ctx2, "success")
+    with pytest.raises(EventValidationError, match="duplicate field"):
+        env_logger.emit(ctx2)
+    assert len(env_sink.events) == 0
 
 
 def test_unknown_strict_mode_and_duplicate_policy_rejected_without_panic() -> None:
