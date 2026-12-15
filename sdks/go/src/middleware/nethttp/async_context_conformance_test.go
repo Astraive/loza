@@ -19,10 +19,13 @@ func enrichFromContextHelper(ctx context.Context, userID string, orderID string)
 	if !ok || ev == nil {
 		return fmt.Errorf("expected active event in request context")
 	}
-	return loza.Enrich(ctx,
+	if err := loza.Enrich(ctx,
 		loza.String("user.id", userID),
 		loza.String("order.id", orderID),
-	)
+	); err != nil {
+		return err
+	}
+	return nil
 }
 
 func stringAttr(ev *loza.Event, key string) string {
