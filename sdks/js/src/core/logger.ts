@@ -4,6 +4,7 @@ import type { Attr, Params } from './event.ts';
 import {
   collectorRouteURL,
   defaultConfig,
+  fromEnv,
   withOptions,
   dev,
   production,
@@ -573,6 +574,14 @@ export class Logger {
 
 export function New(cfg?: Partial<Config>): Logger {
   return new Logger(cfg);
+}
+
+/**
+ * Create a Logger client using the 4-layer config precedence:
+ * LOZA_* env vars > codeConfig > user config file > built-in defaults.
+ */
+export function newClient(codeConfig?: Partial<Config>): Logger {
+  return new Logger(fromEnv(codeConfig));
 }
 
 export function bindEvent(

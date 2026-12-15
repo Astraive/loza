@@ -27,6 +27,7 @@ ALL_MANIFEST_CATEGORIES: tuple[str, ...] = (
     "emitted_shape",
     "collector_ack_behavior",
     "ingest_envelopes",
+    "config_precedence",
     "sdk_equivalence",
     "behavioral_batching",
     "behavioral_retries",
@@ -519,7 +520,7 @@ def test_behavioral_config_precedence_fixtures(monkeypatch: pytest.MonkeyPatch) 
             .with_sink(sink)
             .with_async(False)
         )
-        logger = loza.NewClient(cfg)
+        logger = loza.Logger(cfg)
         ctx = logger.start_event(
             loza.Params(
                 event=fixture["params"]["event"],

@@ -421,6 +421,7 @@ export {
   otlpSink,
   httpSink,
   kafkaSink,
+  KAFKA_TOPIC_HEADER,
   drain as sinkDrain,
   pause as sinkPause,
   resume as sinkResume,
@@ -724,4 +725,4 @@ export {
 
 // Factory functions — these don't expose the Logger type name directly.
 export { reset } from './loza.ts';
-export { New, TryNew, Default } from './core/logger.ts';
+export { New, TryNew, Default, newClient, newClient as NewClient } from './core/logger.ts';

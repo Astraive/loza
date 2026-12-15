@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,15 +95,19 @@ impl std::fmt::Debug for Config {
             .finish()
     }
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct FileConfig {
+    #[serde(alias = "service_name")]
     pub(crate) service: Option<String>,
+    #[serde(alias = "service_version")]
     pub(crate) version: Option<String>,
     pub(crate) environment: Option<String>,
     pub(crate) region: Option<String>,
+    #[serde(alias = "log_level")]
     pub(crate) level: Option<String>,
     pub(crate) strict: Option<bool>,
     pub(crate) async_enabled: Option<bool>,
+    pub(crate) collector_url: Option<String>,
     pub(crate) collector_endpoint: Option<String>,
     pub(crate) collector_name: Option<String>,
     pub(crate) api_key: Option<String>,
@@ -112,6 +116,11 @@ pub(crate) struct FileConfig {
     pub(crate) insecure: Option<bool>,
     pub(crate) duplicate_policy: Option<String>,
     pub(crate) max_event_bytes: Option<usize>,
+    pub(crate) batch_size: Option<usize>,
+    pub(crate) flush_interval: Option<u64>,
+    pub(crate) max_buffer_size: Option<usize>,
+    pub(crate) max_retries: Option<u32>,
+    pub(crate) timeout: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -149,6 +158,7 @@ pub enum SinkConfig {
         api_key: Option<String>,
         basic_username: Option<String>,
         basic_password: Option<String>,
+        headers: BTreeMap<String, String>,
         insecure: bool,
         timeout_ms: u64,
         max_batch_bytes: usize,
@@ -171,6 +181,7 @@ impl std::fmt::Debug for SinkConfig {
                 api_key,
                 basic_username,
                 basic_password: _basic_password,
+                headers,
                 insecure,
                 timeout_ms,
                 max_batch_bytes,
@@ -185,6 +196,7 @@ impl std::fmt::Debug for SinkConfig {
                     "basic_credentials",
                     &basic_username.as_ref().map(|_| "<redacted>"),
                 )
+                .field("headers", headers)
                 .field("insecure", insecure)
                 .field("timeout_ms", timeout_ms)
                 .field("max_batch_bytes", max_batch_bytes)
@@ -254,8 +266,10 @@ pub enum RedactorConfig {
     MaskKeys(Vec<String>),
     AllowKeys(Vec<String>),
     /// Precompiled case-insensitive regex patterns matched against field keys.
+    #[cfg(feature = "regex")]
     KeyPatterns(Vec<regex::Regex>),
     /// Precompiled case-sensitive regex patterns matched against string values.
+    #[cfg(feature = "regex")]
     ValuePatterns(Vec<regex::Regex>),
     /// Legacy raw pattern strings (deprecated; compiled into ValuePatterns at logger init).
     Patterns(Vec<String>),
@@ -276,18 +290,35 @@ impl RedactorConfig {
                 ),
             )),
             Self::Patterns(patterns) => {
-                for pattern in patterns {
-                    if let Err(err) = regex::Regex::new(pattern) {
+                #[cfg(feature = "regex")]
+                {
+                    for pattern in patterns {
+                        if let Err(err) = regex::Regex::new(pattern) {
+                            return Err(crate::errors::LozaError::Validation(
+                                crate::errors::ValidationError::new(
+                                    Some("redactor"),
+                                    "invalid_redaction_pattern",
+                                    format!("invalid redaction pattern {pattern:?}: {err}"),
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "regex"))]
+                {
+                    if !patterns.is_empty() {
                         return Err(crate::errors::LozaError::Validation(
                             crate::errors::ValidationError::new(
                                 Some("redactor"),
-                                "invalid_redaction_pattern",
-                                format!("invalid redaction pattern {pattern:?}: {err}"),
+                                "regex_feature_disabled",
+                                "regex pattern redaction requires the `regex` Cargo feature"
+                                    .to_string(),
                             ),
                         ));
                     }
+                    Ok(())
                 }
-                Ok(())
             }
             Self::Compose(redactors) => {
                 for r in redactors {
@@ -311,18 +342,37 @@ impl RedactorConfig {
                 ),
             )),
             Self::Patterns(patterns) => {
-                let mut compiled = Vec::with_capacity(patterns.len());
-                for pattern in patterns {
-                    let re = regex::Regex::new(&pattern).map_err(|err| {
-                        crate::errors::LozaError::Validation(crate::errors::ValidationError::new(
-                            Some("redactor"),
-                            "invalid_redaction_pattern",
-                            format!("invalid redaction pattern {pattern:?}: {err}"),
-                        ))
-                    })?;
-                    compiled.push(re);
+                #[cfg(feature = "regex")]
+                {
+                    let mut compiled = Vec::with_capacity(patterns.len());
+                    for pattern in patterns {
+                        let re = regex::Regex::new(&pattern).map_err(|err| {
+                            crate::errors::LozaError::Validation(
+                                crate::errors::ValidationError::new(
+                                    Some("redactor"),
+                                    "invalid_redaction_pattern",
+                                    format!("invalid redaction pattern {pattern:?}: {err}"),
+                                ),
+                            )
+                        })?;
+                        compiled.push(re);
+                    }
+                    Ok(Self::ValuePatterns(compiled))
                 }
-                Ok(Self::ValuePatterns(compiled))
+                #[cfg(not(feature = "regex"))]
+                {
+                    if !patterns.is_empty() {
+                        return Err(crate::errors::LozaError::Validation(
+                            crate::errors::ValidationError::new(
+                                Some("redactor"),
+                                "regex_feature_disabled",
+                                "regex pattern redaction requires the `regex` Cargo feature"
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Ok(Self::Patterns(patterns))
+                }
             }
             Self::Compose(redactors) => {
                 let mut compiled = Vec::with_capacity(redactors.len());
@@ -560,11 +610,13 @@ impl Config {
     ///
     /// # Errors
     /// Returns `LozaError::Validation` when a configuration file exists but
-    /// cannot be read or parsed.
+    /// cannot be read or parsed, or when `LOZA_DSN` is malformed.
     pub fn try_from_env() -> Result<Self, crate::errors::LozaError> {
         let file_cfg =
-            super::config::load_layered_file_config().map_err(super::config::config_load_error)?;
-        Ok(file_cfg.apply(Self::base()))
+            super::config::load_file_layers().map_err(super::config::config_load_error)?;
+        let env_cfg = super::env::try_load_env_config()?;
+        let combined = super::config::overlay_file_config(file_cfg, env_cfg);
+        Ok(combined.apply(Self::base()))
     }
 
     /// Build a config from the layered file configuration and environment.
@@ -690,6 +742,20 @@ impl Config {
 
 impl FileConfig {
     pub(crate) fn apply(self, mut cfg: Config) -> Config {
+        // Apply collector_url / collector_endpoint first so explicit fields below
+        // override any DSN-derived values.
+        let endpoint = self.collector_endpoint.or(self.collector_url);
+        if let Some(value) = endpoint {
+            if value.starts_with("loza://") {
+                let prev_env = cfg.environment.clone();
+                cfg = cfg.with_dsn(value);
+                if cfg.environment == "default" {
+                    cfg.environment = prev_env;
+                }
+            } else {
+                cfg.collector_endpoint = value;
+            }
+        }
         if let Some(value) = self.service {
             cfg.service = value;
         }
@@ -710,13 +776,6 @@ impl FileConfig {
         }
         if let Some(value) = self.async_enabled {
             cfg.async_enabled = value;
-        }
-        if let Some(value) = self.collector_endpoint {
-            if value.starts_with("loza://") {
-                cfg = cfg.with_dsn(value);
-            } else {
-                cfg.collector_endpoint = value;
-            }
         }
         if let Some(value) = self.collector_name {
             cfg.collector_name = value;
@@ -739,15 +798,35 @@ impl FileConfig {
         if let Some(value) = self.max_event_bytes {
             cfg.max_event_bytes = value;
         }
+        if let Some(value) = self.batch_size {
+            cfg.async_config.batch_size = value;
+        }
+        if let Some(value) = self.flush_interval {
+            cfg.async_config.flush_interval_ms = value;
+        }
+        if let Some(value) = self.max_buffer_size {
+            cfg.async_config.queue_size = value;
+        }
+        if let Some(value) = self.max_retries {
+            cfg.async_config.max_retries = value;
+        }
+        if let Some(value) = self.timeout {
+            cfg.timeout_ms = value;
+        }
         cfg
     }
 }
 
-pub(crate) fn load_layered_file_config() -> Result<FileConfig, std::io::Error> {
+pub(crate) fn load_file_layers() -> Result<FileConfig, std::io::Error> {
     let mut cfg = load_file_config(find_defaults_config_file()?)?;
     if let Some(path) = find_user_config_file() {
         cfg = overlay_file_config(cfg, load_file_config(path)?);
     }
+    Ok(cfg)
+}
+
+pub(crate) fn load_layered_file_config() -> Result<FileConfig, std::io::Error> {
+    let mut cfg = load_file_layers()?;
     cfg = overlay_file_config(cfg, super::env::load_env_config());
     Ok(cfg)
 }
@@ -777,6 +856,142 @@ pub(crate) fn load_layered_file_config_or_default() -> FileConfig {
     }
 }
 
+/// Create a Logger with 4-layer config precedence: env > code > file > defaults.
+pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::LozaError> {
+    // Step 1: Start with hardcoded defaults
+    let base = Config::base();
+
+    // Step 2: Load file config (defaults YAML + user YAML)
+    let file_cfg = load_file_layers().map_err(config_load_error)?;
+    let mut merged = file_cfg.apply(base);
+
+    // Step 3: Apply code config (overrides defaults and file config) - only non-default values
+    merged = merge_code_config(merged, code_config);
+
+    // Step 4: Apply environment variables (highest precedence per contract)
+    let env_cfg = super::env::try_load_env_config()?;
+    merged = env_cfg.apply(merged);
+
+    // Step 5: Install default collector sink if endpoint is set
+    if !merged.collector_endpoint.is_empty()
+        && !merged
+            .sinks
+            .iter()
+            .any(|s| matches!(s, SinkConfig::HttpBatch { .. }))
+    {
+        merged.sinks = vec![SinkConfig::HttpBatch {
+            endpoint: collector_events_endpoint(&merged.collector_endpoint, &merged.collector_name),
+            api_key: if !merged.api_key.is_empty() {
+                Some(merged.api_key.clone())
+            } else {
+                std::env::var("LOZA_API_KEY")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        std::env::var("LOZA_COLLECTOR_API_KEY")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                    })
+            },
+            insecure: merged.insecure,
+            basic_username: merged.basic_username.clone(),
+            basic_password: merged.basic_password.clone(),
+            timeout_ms: merged.timeout_ms,
+            max_batch_bytes: 256 * 1024,
+            max_retries: merged.async_config.max_retries,
+            enable_compression: true,
+            ndjson: false,
+        }];
+    }
+
+    // Step 6: Validate and create logger
+    merged.validate_result()?;
+    crate::Logger::try_new(merged)
+}
+
+fn merge_code_config(mut base: Config, code: Config) -> Config {
+    let defaults = Config::base();
+    if code.service != defaults.service {
+        base.service = code.service;
+    }
+    if code.alias != defaults.alias {
+        base.alias = code.alias;
+    }
+    if code.version != defaults.version {
+        base.version = code.version;
+    }
+    if code.environment != defaults.environment {
+        base.environment = code.environment;
+    }
+    if code.region != defaults.region {
+        base.region = code.region;
+    }
+    if code.level != defaults.level {
+        base.level = code.level;
+    }
+    if code.strict != defaults.strict {
+        base.strict = code.strict;
+    }
+    if code.async_enabled != defaults.async_enabled {
+        base.async_enabled = code.async_enabled;
+    }
+    if code.collector_endpoint != defaults.collector_endpoint {
+        base.collector_endpoint = code.collector_endpoint;
+    }
+    if code.collector_name != defaults.collector_name {
+        base.collector_name = code.collector_name;
+    }
+    if code.api_key != defaults.api_key {
+        base.api_key = code.api_key;
+    }
+    if code.basic_username.is_some() {
+        base.basic_username = code.basic_username;
+        base.basic_password = code.basic_password;
+    }
+    if code.insecure != defaults.insecure {
+        base.insecure = code.insecure;
+    }
+    if code.duplicate_policy != defaults.duplicate_policy {
+        base.duplicate_policy = code.duplicate_policy;
+    }
+    if code.max_event_bytes != defaults.max_event_bytes {
+        base.max_event_bytes = code.max_event_bytes;
+    }
+    if !(code.sinks.is_empty()
+        || code.sinks.len() == 1 && matches!(&code.sinks[0], SinkConfig::Stdout))
+    {
+        base.sinks = code.sinks;
+    }
+    if code.stats_handler.is_some() {
+        base.stats_handler = code.stats_handler;
+    }
+    if !code.deployment_id.is_empty() {
+        base.deployment_id = code.deployment_id;
+    }
+    if code.include_host {
+        base.include_host = code.include_host;
+    }
+    if code.panic_recovery != defaults.panic_recovery {
+        base.panic_recovery = code.panic_recovery;
+    }
+    if code.timeout_ms != defaults.timeout_ms {
+        base.timeout_ms = code.timeout_ms;
+    }
+    if code.async_config.batch_size != defaults.async_config.batch_size {
+        base.async_config.batch_size = code.async_config.batch_size;
+    }
+    if code.async_config.flush_interval_ms != defaults.async_config.flush_interval_ms {
+        base.async_config.flush_interval_ms = code.async_config.flush_interval_ms;
+    }
+    if code.async_config.queue_size != defaults.async_config.queue_size {
+        base.async_config.queue_size = code.async_config.queue_size;
+    }
+    if code.async_config.max_retries != defaults.async_config.max_retries {
+        base.async_config.max_retries = code.async_config.max_retries;
+    }
+    base
+}
+
 fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileConfig {
     if override_cfg.service.is_some() {
         base.service = override_cfg.service;
@@ -799,8 +1014,13 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
     if override_cfg.async_enabled.is_some() {
         base.async_enabled = override_cfg.async_enabled;
     }
+    if override_cfg.collector_url.is_some() {
+        base.collector_url = override_cfg.collector_url;
+        base.collector_endpoint = None;
+    }
     if override_cfg.collector_endpoint.is_some() {
         base.collector_endpoint = override_cfg.collector_endpoint;
+        base.collector_url = None;
     }
     if override_cfg.collector_name.is_some() {
         base.collector_name = override_cfg.collector_name;
@@ -822,6 +1042,21 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
     }
     if override_cfg.max_event_bytes.is_some() {
         base.max_event_bytes = override_cfg.max_event_bytes;
+    }
+    if override_cfg.batch_size.is_some() {
+        base.batch_size = override_cfg.batch_size;
+    }
+    if override_cfg.flush_interval.is_some() {
+        base.flush_interval = override_cfg.flush_interval;
+    }
+    if override_cfg.max_buffer_size.is_some() {
+        base.max_buffer_size = override_cfg.max_buffer_size;
+    }
+    if override_cfg.max_retries.is_some() {
+        base.max_retries = override_cfg.max_retries;
+    }
+    if override_cfg.timeout.is_some() {
+        base.timeout = override_cfg.timeout;
     }
     base
 }
@@ -898,7 +1133,7 @@ fn is_local_endpoint(endpoint: &str) -> bool {
 /// (including `/`, `?`, `#`, `%` and whitespace) is escaped. This prevents a
 /// caller-supplied collector name from breaking out of its path segment and
 /// injecting a query, fragment or extra path components.
-fn percent_encode_path_segment(value: &str) -> String {
+pub(crate) fn percent_encode_path_segment(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(value.len());
     for &byte in value.as_bytes() {
@@ -926,6 +1161,38 @@ pub(crate) fn collector_events_endpoint(endpoint: &str, collector_name: &str) ->
         percent_encode_path_segment(collector_name)
     )
 }
+fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
+    let mapping = crate::internal::yaml::parse_top_level_mapping(raw)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let mut cfg = FileConfig::default();
+    for (key, value) in &mapping {
+        let parsed_err = |err: String| std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+        match key.as_str() {
+            "service" => cfg.service = value.as_string(key).map_err(parsed_err)?,
+            "version" => cfg.version = value.as_string(key).map_err(parsed_err)?,
+            "environment" => cfg.environment = value.as_string(key).map_err(parsed_err)?,
+            "region" => cfg.region = value.as_string(key).map_err(parsed_err)?,
+            "level" => cfg.level = value.as_string(key).map_err(parsed_err)?,
+            "strict" => cfg.strict = value.as_bool(key).map_err(parsed_err)?,
+            "async_enabled" => cfg.async_enabled = value.as_bool(key).map_err(parsed_err)?,
+            "collector_endpoint" => {
+                cfg.collector_endpoint = value.as_string(key).map_err(parsed_err)?;
+            }
+            "collector_name" => cfg.collector_name = value.as_string(key).map_err(parsed_err)?,
+            "api_key" => cfg.api_key = value.as_string(key).map_err(parsed_err)?,
+            "basic_username" => cfg.basic_username = value.as_string(key).map_err(parsed_err)?,
+            "basic_password" => cfg.basic_password = value.as_string(key).map_err(parsed_err)?,
+            "insecure" => cfg.insecure = value.as_bool(key).map_err(parsed_err)?,
+            "duplicate_policy" => {
+                cfg.duplicate_policy = value.as_string(key).map_err(parsed_err)?
+            }
+            "max_event_bytes" => cfg.max_event_bytes = value.as_usize(key).map_err(parsed_err)?,
+            _ => {}
+        }
+    }
+    Ok(cfg)
+}
+
 fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error> {
     let raw = match fs::read_to_string(path.as_ref()) {
         Ok(raw) => raw,
@@ -937,8 +1204,7 @@ fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error
         }
         Err(err) => return Err(err),
     };
-    serde_yaml_ng::from_str::<FileConfig>(&raw)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    parse_file_config(&raw)
 }
 
 fn find_defaults_config_file() -> Result<PathBuf, std::io::Error> {
@@ -966,10 +1232,21 @@ fn find_user_config_file() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed));
         }
     }
-    let cwd = std::env::current_dir().ok()?;
-    [cwd.join(".loza-rs.yaml"), cwd.join("loza.yaml")]
-        .into_iter()
-        .find(|candidate| candidate.exists())
+    if let Ok(cwd) = std::env::current_dir() {
+        for candidate in [cwd.join(".loza-rs.yaml"), cwd.join("loza.yaml")] {
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))?;
+    let home_candidate = PathBuf::from(home).join(".loza").join("config.yaml");
+    if home_candidate.exists() {
+        return Some(home_candidate);
+    }
+    None
 }
 
 #[cfg(test)]
