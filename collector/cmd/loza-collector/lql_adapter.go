@@ -277,10 +277,10 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
 	}
 	if req.Limit <= 0 {
-		req.Limit = 1000
+		req.Limit = defaultLQLPageSize
 	}
-	if req.Limit > 1000 {
-		req.Limit = 1000
+	if req.Limit > maxLQLPaginationWindow {
+		req.Limit = maxLQLPaginationWindow
 	}
 	source := strings.TrimSpace(req.Source)
 	if source == "" {
