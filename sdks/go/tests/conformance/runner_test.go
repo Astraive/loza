@@ -1168,7 +1168,7 @@ func TestConformanceFixtures(t *testing.T) {
 				Kind:    fx.Params.Kind,
 			})
 			_ = logger.Enrich(ctx, makeAttrs(fx.Attrs)...)
-			var finishErr error = errors.New(fx.Finish.ErrorMessage)
+			finishErr := errors.New(fx.Finish.ErrorMessage)
 			if fx.Finish.ErrorCode != "" || fx.Finish.ErrorRetriable || fx.Finish.ErrorCause != "" || fx.Finish.ErrorStackRepeat > 0 {
 				var cause error
 				if fx.Finish.ErrorCause != "" {
