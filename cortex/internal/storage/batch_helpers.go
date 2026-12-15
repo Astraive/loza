@@ -5,8 +5,24 @@ import "github.com/astraive/loza/cortex/internal/models"
 const (
 	graphBatchChunkSize       = 1000
 	duckDBGraphBatchChunkSize = 250
+	graphReadBatchChunkSize   = 500
 	anchorLookupChunkSize     = 1000
 )
+
+// appendBatchEdge groups edge under FromNodeID and ToNodeID whenever each
+// endpoint belongs to chunkSet. Because chunkSet comes from a disjoint chunk
+// of deduplicated node IDs, cross-chunk edges are never duplicated and
+// self-loops are recorded once, matching per-node GetEdges semantics.
+func appendBatchEdge(result map[string][]*models.Edge, chunkSet map[string]struct{}, edge *models.Edge) {
+	if _, ok := chunkSet[edge.FromNodeID]; ok {
+		result[edge.FromNodeID] = append(result[edge.FromNodeID], edge)
+	}
+	if edge.ToNodeID != edge.FromNodeID {
+		if _, ok := chunkSet[edge.ToNodeID]; ok {
+			result[edge.ToNodeID] = append(result[edge.ToNodeID], edge)
+		}
+	}
+}
 
 // deduplicateNonEmptyStrings returns unique non-empty strings preserving order.
 func deduplicateNonEmptyStrings(values []string) []string {

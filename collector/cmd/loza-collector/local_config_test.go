@@ -197,3 +197,36 @@ func TestProductionDefaultsRequireExplicitEncryptionKey(t *testing.T) {
 		t.Fatalf("expected error to explicitly name LOZA_STORAGE_ENCRYPTION_KEY, got: %v", err)
 	}
 }
+
+func TestDevModeDiscoversLQLBinaryFromPath(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+
+	binDir := t.TempDir()
+	fakeLQL := filepath.Join(binDir, "lql")
+	if err := os.WriteFile(fakeLQL, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake lql: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cfg, err := loadCollectorConfigFromArgs([]string{"--dev"})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs(--dev): %v", err)
+	}
+	if !cfg.lqlEnabled {
+		t.Fatal("expected dev mode to enable LQL when lql binary is on PATH")
+	}
+	if !cfg.lqlOptional {
+		t.Fatal("expected dev mode to keep LQL optional")
+	}
+	if _, statErr := os.Stat("/usr/local/bin/lql"); statErr != nil && cfg.lqlBinary != fakeLQL {
+		t.Fatalf("lqlBinary = %q, want %q", cfg.lqlBinary, fakeLQL)
+	}
+}

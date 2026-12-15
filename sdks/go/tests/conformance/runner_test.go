@@ -31,6 +31,7 @@ var allManifestCategories = []string{
 	"emitted_shape",
 	"collector_ack_behavior",
 	"ingest_envelopes",
+	"config_precedence",
 	"sdk_equivalence",
 	"behavioral_batching",
 	"behavioral_retries",
@@ -63,6 +64,7 @@ type conformanceManifest struct {
 	EmittedShape               []string `json:"emitted_shape"`
 	CollectorAckBehavior       []string `json:"collector_ack_behavior"`
 	IngestEnvelopes            []string `json:"ingest_envelopes"`
+	ConfigPrecedence           []string `json:"config_precedence"`
 	SDKEquivalence             []string `json:"sdk_equivalence"`
 	BehavioralBatching         []string `json:"behavioral_batching"`
 	BehavioralRetries          []string `json:"behavioral_retries"`
