@@ -324,69 +324,90 @@ type collectorMetrics struct {
 type collectorState struct {
 	// cfgMu guards cfg. Hot reload swaps the whole config while request
 	// handlers read individual fields, so readers must go through config().
-	cfgMu               sync.RWMutex
-	cfg                 collectorConfig
-	startedAt           time.Time
-	ingestSink          collectorevent.Sink
-	hybridQueueSink     collectorevent.Sink
-	secondarySinks      []namedSink
-	fallbackSink        *namedSink
-	ready               atomic.Bool
-	sinkHealthy         atomic.Bool
-	spoolHealthy        atomic.Bool
-	diskHealthy         atomic.Bool
-	rateLimiter         *rate.Limiter
-	metrics             collectorMetrics
-	inflightMu          sync.Mutex
-	rng                 *rand.Rand
-	spoolFile           *os.File
-	spoolPosFile        string
-	spoolBadFile        string
-	spoolProcessedPos   int64
-	spoolReplaying      bool
-	enqueueMu           sync.Mutex
-	spoolMu             sync.Mutex
-	deliveryQueue       chan spoolDelivery
-	deliverySlots       chan struct{}
-	deliverySpace       chan struct{}
-	ingestClosed        bool
-	deliveryWG          sync.WaitGroup
-	metricsInit         sync.Once
-	metricsHTTP         http.Handler
-	dedupeCacheOnce     sync.Once
-	dedupeCache         *processing.MemoryDedupeCache
-	dedupeStore         dedupeStore
-	dlqMu               sync.Mutex
-	tailMu              sync.RWMutex
-	tailSubscribers     map[chan []byte]struct{}
-	processorMu         sync.RWMutex
-	processor           *processing.Processor
-	processorClosed     bool
-	schemaRegistryMu    sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
-	schemaFieldsCacheMu sync.Mutex
-	schemaFieldsCache   map[schemaFieldsCacheKey]schemaFieldsCacheEntry
-	errorTriageMu       sync.RWMutex
-	errorTriageLoaded   bool
-	errorTriage         map[string]map[string]ErrorGroupTriageRecord
-	cortexBridge        *cortexBridgeClient
-	queryDB             *sql.DB
-	queryConnection     database.Connection
-	databaseConnections map[string]database.Connection
-	databaseMetadata    map[string]database.Metadata
-	lqlCompiler         LQLCompiler
-	ingestCtx           context.Context
-	ingestCancel        context.CancelFunc
-	deliveryCtx         context.Context
-	deliveryCancel      context.CancelFunc
-	retentionStop       chan struct{}
-	closeOnce           sync.Once
-	eventBus            eventbus.Bus
-	keyStore            adminKeyStore
-	keyCache            *auth.MemoryKeyCache
-	keyRateLimiter      *auth.KeyRateLimiter
-	wsTickets           *auth.WebSocketTicketStore
-	serverSecret        []byte
-	trustedCIDRs        []*net.IPNet
+	cfgMu                    sync.RWMutex
+	cfg                      collectorConfig
+	startedAt                time.Time
+	ingestSink               collectorevent.Sink
+	hybridQueueSink          collectorevent.Sink
+	secondarySinks           []namedSink
+	fallbackSink             *namedSink
+	ready                    atomic.Bool
+	sinkHealthy              atomic.Bool
+	spoolHealthy             atomic.Bool
+	diskHealthy              atomic.Bool
+	rateLimiter              *rate.Limiter
+	metrics                  collectorMetrics
+	inflightMu               sync.Mutex
+	rng                      *rand.Rand
+	spoolFile                *os.File
+	spoolPosFile             string
+	spoolBadFile             string
+	spoolProcessedPos        int64
+	spoolReplaying           bool
+	spoolWriteOffset         int64
+	spoolWriteOffsetInit     bool
+	spoolWriteBuf            []byte
+	spoolPosDirty            bool
+	spoolPosPendingCount     int
+	spoolPosLastSaved        time.Time
+	spoolCheckpointBatchSize int
+	spoolCheckpointInterval  time.Duration
+	spoolNextCommitSeq       uint64
+	enqueueMu                sync.Mutex
+	spoolMu                  sync.Mutex
+	spoolCommitMu            sync.Mutex
+	spoolCommitCond          *sync.Cond
+	spoolPending             []*spoolCommitRequest
+	spoolCommitActive        bool
+	spoolClosing             bool
+	deliveryOrderMu          sync.Mutex
+	deliveryOrderCond        *sync.Cond
+	deliveryNextSeq          uint64
+	deliveryQueue            chan spoolDelivery
+	deliverySlots            chan struct{}
+	deliverySpace            chan struct{}
+	ingestClosed             bool
+	deliveryWG               sync.WaitGroup
+	spoolFileSyncs           atomic.Int64
+	spoolPosSyncs            atomic.Int64
+	spoolPosSaves            atomic.Int64
+	spoolSyncHook            func(*os.File) error
+	metricsInit              sync.Once
+	metricsHTTP              http.Handler
+	dedupeCacheOnce          sync.Once
+	dedupeCache              *processing.MemoryDedupeCache
+	dedupeStore              dedupeStore
+	dlqMu                    sync.Mutex
+	tailMu                   sync.RWMutex
+	tailSubscribers          map[chan []byte]struct{}
+	processorMu              sync.RWMutex
+	processor                *processing.Processor
+	processorClosed          bool
+	schemaRegistryMu         sync.RWMutex // guards cfg.schemaRegistry against concurrent publish/list/diff/processor reads
+	schemaFieldsCacheMu      sync.Mutex
+	schemaFieldsCache        map[schemaFieldsCacheKey]schemaFieldsCacheEntry
+	errorTriageMu            sync.RWMutex
+	errorTriageLoaded        bool
+	errorTriage              map[string]map[string]ErrorGroupTriageRecord
+	cortexBridge             *cortexBridgeClient
+	queryDB                  *sql.DB
+	queryConnection          database.Connection
+	databaseConnections      map[string]database.Connection
+	databaseMetadata         map[string]database.Metadata
+	lqlCompiler              LQLCompiler
+	ingestCtx                context.Context
+	ingestCancel             context.CancelFunc
+	deliveryCtx              context.Context
+	deliveryCancel           context.CancelFunc
+	retentionStop            chan struct{}
+	closeOnce                sync.Once
+	eventBus                 eventbus.Bus
+	keyStore                 adminKeyStore
+	keyCache                 *auth.MemoryKeyCache
+	keyRateLimiter           *auth.KeyRateLimiter
+	wsTickets                *auth.WebSocketTicketStore
+	serverSecret             []byte
+	trustedCIDRs             []*net.IPNet
 }
 
 func (c *collectorConfig) buildEventBusConfig() eventbus.Config {

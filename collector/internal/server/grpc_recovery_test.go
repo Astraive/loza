@@ -160,7 +160,7 @@ func TestGRPCServerPanicRecoveryUnaryAndStream(t *testing.T) {
 			require.NoError(t, srv.Stop(context.Background()))
 			select {
 			case err := <-startErr:
-				_ = err
+				require.NoError(t, err)
 			case <-time.After(2 * time.Second):
 				t.Fatal("gRPC server did not stop cleanly")
 			}
