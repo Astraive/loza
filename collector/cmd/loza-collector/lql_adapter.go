@@ -11,19 +11,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 const (
-	lqlMaxStderrBytes       = 8 * 1024
-	lqlMaxStdoutLineBytes   = 8 * 1024 * 1024
-	lqlDefaultMaxComplexity = 64
-	lqlDefaultMaxParameters = 64
+	maxLQLConcurrentRequests = 64
+	defaultLQLPlanCacheSize  = 1024
+	maxLQLUndrainedResponses = 32
+	lqlMaxStderrBytes        = 8 * 1024
+	lqlMaxStdoutLineBytes    = 8 * 1024 * 1024
+	lqlDefaultMaxComplexity  = 64
+	lqlDefaultMaxParameters  = 64
 )
 
 var errLQLLineTooLong = errors.New("lql stdout line exceeds maximum size")
@@ -133,12 +138,35 @@ func readLineBounded(reader *bufio.Reader, maxBytes int) ([]byte, error) {
 	}
 }
 
-type lqlStdioCompiler struct {
+type lqlStdioPool struct {
 	workers   []*lqlStdioWorker
-	pool      chan *lqlStdioWorker
+	idle      chan *lqlStdioWorker
+	cache     *lru.Cache[string, ParameterizedPlan]
+	protocol  int
+	compiler  string
+	language  string
 	closeOnce sync.Once
 	closeCh   chan struct{}
 	closed    atomic.Bool
+}
+
+type lqlPlanCacheKey struct {
+	ProtocolVersion int                 `json:"pv"`
+	CompilerVersion string              `json:"c"`
+	LanguageVersion string              `json:"l"`
+	Target          string              `json:"t"`
+	Limit           int                 `json:"n"`
+	Collector       string              `json:"co"`
+	Environment     string              `json:"e"`
+	Source          string              `json:"s"`
+	Schema          json.RawMessage     `json:"sc,omitempty"`
+	Parameters      []lqlCanonicalParam `json:"p,omitempty"`
+}
+
+type lqlCanonicalParam struct {
+	Name  string          `json:"n"`
+	Type  string          `json:"t"`
+	Value json.RawMessage `json:"v"`
 }
 
 type lqlStdioWorker struct {
@@ -201,9 +229,19 @@ func resolveLQLBinary(binary string) (string, error) {
 	return "", fmt.Errorf("lql compiler binary %q not found (and %q not found in PATH); install the lql binary, set lql.binary to its path, or set lql.enabled: false for local development", trimmed, filepath.Base(trimmed))
 }
 
-func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCompiler, error) {
+func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPool, error) {
 	if strings.TrimSpace(cfg.lqlBinary) == "" {
 		return nil, errors.New("lql compiler binary is empty; set lql.binary or set lql.enabled: false for local development")
+	}
+	maxConcurrent := cfg.lqlMaxConcurrent
+	if maxConcurrent < 0 {
+		return nil, errors.New("lql.max_concurrent_requests must be >= 1")
+	}
+	if maxConcurrent == 0 {
+		maxConcurrent = 1
+	}
+	if maxConcurrent > maxLQLConcurrentRequests {
+		return nil, fmt.Errorf("lql.max_concurrent_requests must be <= %d", maxLQLConcurrentRequests)
 	}
 	resolvedBinary, err := resolveLQLBinary(cfg.lqlBinary)
 	if err != nil {
@@ -217,10 +255,6 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 	if compileTimeout <= 0 {
 		compileTimeout = 5 * time.Second
 	}
-	maxConcurrent := cfg.lqlMaxConcurrent
-	if maxConcurrent <= 0 {
-		maxConcurrent = 1
-	}
 	protocol := cfg.lqlExpectedProtocol
 	if protocol == 0 {
 		protocol = 1
@@ -230,13 +264,17 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 		language = "0.1"
 	}
 	schema := buildCollectorLQLSchema(cfg, true)
-	compiler := &lqlStdioCompiler{
-		workers: make([]*lqlStdioWorker, 0, maxConcurrent),
-		pool:    make(chan *lqlStdioWorker, maxConcurrent),
-		closeCh: make(chan struct{}),
+	planCache, err := lru.New[string, ParameterizedPlan](defaultLQLPlanCacheSize)
+	if err != nil {
+		return nil, fmt.Errorf("initialize lql plan cache: %w", err)
 	}
+
+	workers := make([]*lqlStdioWorker, maxConcurrent)
+	startErrs := make([]error, maxConcurrent)
 	startCtx, cancel := context.WithTimeout(ctx, startup)
 	defer cancel()
+
+	var wg sync.WaitGroup
 	for i := 0; i < maxConcurrent; i++ {
 		worker := &lqlStdioWorker{
 			binary:         resolvedBinary,
@@ -247,32 +285,47 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioCom
 			startupTimeout: startup,
 			schema:         schema,
 		}
-		if err := worker.start(startCtx); err != nil {
-			_ = compiler.Close(context.Background())
-			return nil, err
-		}
-		compiler.workers = append(compiler.workers, worker)
-		compiler.pool <- worker
+		workers[i] = worker
+		wg.Add(1)
+		go func(idx int, w *lqlStdioWorker) {
+			defer wg.Done()
+			startErrs[idx] = w.start(startCtx)
+		}(i, worker)
 	}
-	return compiler, nil
+	wg.Wait()
+
+	var firstErr error
+	for _, err := range startErrs {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		for _, w := range workers {
+			if w != nil {
+				_ = w.close()
+			}
+		}
+		return nil, firstErr
+	}
+
+	idle := make(chan *lqlStdioWorker, maxConcurrent)
+	for _, w := range workers {
+		idle <- w
+	}
+	return &lqlStdioPool{
+		workers:  workers,
+		idle:     idle,
+		cache:    planCache,
+		protocol: protocol,
+		compiler: cfg.lqlExpectedCompiler,
+		language: language,
+		closeCh:  make(chan struct{}),
+	}, nil
 }
 
-func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
-	if c.closed.Load() {
-		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
-	}
-	var worker *lqlStdioWorker
-	select {
-	case <-c.closeCh:
-		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
-	case <-ctx.Done():
-		return ParameterizedPlan{}, ctx.Err()
-	case worker = <-c.pool:
-	}
-	defer func() {
-		c.pool <- worker
-	}()
-	if c.closed.Load() {
+func (p *lqlStdioPool) Compile(ctx context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+	if p.closed.Load() {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
 	}
 	if req.Limit <= 0 {
@@ -285,18 +338,47 @@ func (c *lqlStdioCompiler) Compile(ctx context.Context, req LQLCompileRequest) (
 	if source == "" {
 		return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{Code: "LQL000", Severity: "error", Message: "query is empty"})
 	}
-	return worker.compile(ctx, req, source)
+	cacheKey, cacheable := p.planCacheKey(source, req)
+	if cacheable && p.cache != nil {
+		if cached, ok := p.cache.Get(cacheKey); ok {
+			return cloneParameterizedPlan(cached), nil
+		}
+	}
+
+	var worker *lqlStdioWorker
+	select {
+	case <-p.closeCh:
+		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
+	case <-ctx.Done():
+		return ParameterizedPlan{}, ctx.Err()
+	case worker = <-p.idle:
+	}
+	defer func() {
+		p.idle <- worker
+	}()
+	if p.closed.Load() {
+		return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
+	}
+
+	plan, err := worker.compile(ctx, source, req)
+	if err != nil {
+		return ParameterizedPlan{}, err
+	}
+	if cacheable && p.cache != nil {
+		p.cache.Add(cacheKey, cloneParameterizedPlan(plan))
+	}
+	return plan, nil
 }
 
-func (c *lqlStdioCompiler) Close(context.Context) error {
-	c.closed.Store(true)
-	c.closeOnce.Do(func() {
-		if c.closeCh != nil {
-			close(c.closeCh)
+func (p *lqlStdioPool) Close(context.Context) error {
+	p.closed.Store(true)
+	p.closeOnce.Do(func() {
+		if p.closeCh != nil {
+			close(p.closeCh)
 		}
 	})
 	var errs []error
-	for _, worker := range c.workers {
+	for _, worker := range p.workers {
 		if worker == nil {
 			continue
 		}
@@ -305,6 +387,86 @@ func (c *lqlStdioCompiler) Close(context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (p *lqlStdioPool) planCacheKey(source string, req LQLCompileRequest) (string, bool) {
+	key := lqlPlanCacheKey{
+		ProtocolVersion: p.protocol,
+		CompilerVersion: p.compiler,
+		LanguageVersion: p.language,
+		Target:          req.Target,
+		Limit:           req.Limit,
+		Collector:       req.Scope.Collector,
+		Environment:     req.Scope.Environment,
+		Source:          source,
+	}
+	if req.Schema != nil {
+		encodedSchema, err := json.Marshal(req.Schema)
+		if err != nil {
+			return "", false
+		}
+		key.Schema = json.RawMessage(encodedSchema)
+	}
+	if len(req.Parameters) > 0 {
+		names := make([]string, 0, len(req.Parameters))
+		for name := range req.Parameters {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		params := make([]lqlCanonicalParam, 0, len(names))
+		for _, name := range names {
+			param := req.Parameters[name]
+			encodedValue, err := json.Marshal(param.Value)
+			if err != nil {
+				return "", false
+			}
+			params = append(params, lqlCanonicalParam{
+				Name:  name,
+				Type:  param.Type,
+				Value: json.RawMessage(encodedValue),
+			})
+		}
+		key.Parameters = params
+	}
+	encoded, err := json.Marshal(key)
+	if err != nil {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+func cloneParameterizedPlan(plan ParameterizedPlan) ParameterizedPlan {
+	cloned := plan
+	if plan.Args != nil {
+		cloned.Args = make([]any, len(plan.Args))
+		for i, arg := range plan.Args {
+			cloned.Args[i] = clonePlanValue(arg)
+		}
+	}
+	if plan.OutputSchema != nil {
+		cloned.OutputSchema = make([]LQLColumn, len(plan.OutputSchema))
+		copy(cloned.OutputSchema, plan.OutputSchema)
+	}
+	return cloned
+}
+
+func clonePlanValue(v any) any {
+	switch typed := v.(type) {
+	case []any:
+		cp := make([]any, len(typed))
+		for i, elem := range typed {
+			cp[i] = clonePlanValue(elem)
+		}
+		return cp
+	case map[string]any:
+		cp := make(map[string]any, len(typed))
+		for k, elem := range typed {
+			cp[k] = clonePlanValue(elem)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 func (w *lqlStdioWorker) start(ctx context.Context) error {
@@ -357,7 +519,7 @@ func (w *lqlStdioWorker) startLocked(ctx context.Context) error {
 	return nil
 }
 
-func (w *lqlStdioWorker) compile(ctx context.Context, req LQLCompileRequest, source string) (ParameterizedPlan, error) {
+func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLCompileRequest) (ParameterizedPlan, error) {
 	deadline := w.timeout
 	if deadline <= 0 {
 		deadline = 5 * time.Second
@@ -390,6 +552,11 @@ func (w *lqlStdioWorker) compile(ctx context.Context, req LQLCompileRequest, sou
 		"scope": req.Scope,
 	})
 	if err != nil {
+		if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
+			!w.isReaderDoneLocked() &&
+			w.undrainedCount() <= maxLQLUndrainedResponses {
+			return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
+		}
 		stderr := w.stderr
 		_ = w.killLocked()
 		err = wrapLQLStderr(err, stderr)
@@ -704,7 +871,10 @@ func (w *lqlStdioWorker) ensureStartedLocked(ctx context.Context) error {
 		return errors.New("lql compiler closed")
 	}
 	if w.cmd != nil && w.stdin != nil && w.stdout != nil {
-		return nil
+		if !w.isReaderDoneLocked() {
+			return nil
+		}
+		_ = w.killLocked()
 	}
 	if wait := time.Until(w.restartNotBefore); wait > 0 {
 		return fmt.Errorf("lql compiler restart backoff active: %w", w.lastRestartError)
@@ -720,6 +890,32 @@ func (w *lqlStdioWorker) ensureStartedLocked(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func (c *lqlStdioWorker) isReaderDoneLocked() bool {
+	if c.readerDone == nil {
+		return false
+	}
+	select {
+	case <-c.readerDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *lqlStdioWorker) undrainedCount() int {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	return len(c.outstanding)
+}
+
+func (c *lqlStdioWorker) setReaderErr(err error) {
+	c.pendingMu.Lock()
+	if c.readerErr == nil {
+		c.readerErr = err
+	}
+	c.pendingMu.Unlock()
 }
 
 func lqlRestartBackoff(failures uint) time.Duration {
@@ -768,6 +964,8 @@ func (w *lqlStdioWorker) startReaderLocked() {
 // readLoop continuously drains stdout and routes each response to the request
 // waiting for it. It never stops on cancellation: a response for a request
 // that has already returned simply has no pending channel and is discarded.
+// Pipe EOF or malformed JSON stops the reader so the worker is killed and
+// restarted cleanly.
 func (w *lqlStdioWorker) readLoop(reader *bufio.Reader, done chan struct{}, maxLineBytes int) {
 	w.activeReaders.Add(1)
 	defer w.activeReaders.Add(-1)
@@ -775,16 +973,14 @@ func (w *lqlStdioWorker) readLoop(reader *bufio.Reader, done chan struct{}, maxL
 	for {
 		line, err := readLineBounded(reader, maxLineBytes)
 		if err != nil {
-			w.pendingMu.Lock()
-			w.readerErr = err
-			w.pendingMu.Unlock()
+			w.setReaderErr(err)
 			// readerDone unblocks every waiter for this subprocess generation.
 			return
 		}
 		var response lqlRPCResponse
 		if err := json.Unmarshal(line, &response); err != nil {
-			// Keep draining: a malformed line must not strand the stream.
-			continue
+			w.setReaderErr(fmt.Errorf("malformed lql response: %w", err))
+			return
 		}
 		w.deliver(response)
 	}
@@ -828,6 +1024,9 @@ func (w *lqlStdioWorker) removeOutstanding(id int64) {
 }
 
 func (w *lqlStdioWorker) requestLocked(ctx context.Context, method string, params any) (lqlRPCResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return lqlRPCResponse{}, err
+	}
 	w.nextID++
 	id := w.nextID
 	request := map[string]any{"id": id, "method": method, "protocol_version": w.protocol, "language_version": w.language, "params": params}

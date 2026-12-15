@@ -137,7 +137,7 @@ lql:
   expected_language_version: 0.1
   startup_timeout: 5s
   compile_timeout: 5s
-  # Size of the bounded LQL stdio worker pool (1-64); each worker runs an isolated sequential stdio subprocess.
+  # Size of the bounded LQL stdio worker pool (1-64); each worker runs an isolated warm stdio subprocess.
   max_concurrent_requests: 4
 
 retention:
