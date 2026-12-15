@@ -575,9 +575,9 @@ func TestHandlersPassConnectionAwareSchemaToLQLCompiler(t *testing.T) {
 		if compiler.lastReq.Schema == nil {
 			t.Fatal("HandleDatabaseQuery passed nil Schema")
 		}
-		events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
-		if events["physical"] != "custom_loza_events" {
-			t.Fatalf("physical table = %v, want custom_loza_events", events["physical"])
+		events := compiler.lastReq.Schema.Sources["events"]
+		if events.Physical != "custom_loza_events" {
+			t.Fatalf("physical table = %v, want custom_loza_events", events.Physical)
 		}
 	})
 
@@ -593,9 +593,9 @@ func TestHandlersPassConnectionAwareSchemaToLQLCompiler(t *testing.T) {
 		if compiler.lastReq.Schema == nil {
 			t.Fatal("HandleLQLQuery passed nil Schema")
 		}
-		events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
-		if events["physical"] != "custom_loza_events" {
-			t.Fatalf("physical table = %v, want custom_loza_events", events["physical"])
+		events := compiler.lastReq.Schema.Sources["events"]
+		if events.Physical != "custom_loza_events" {
+			t.Fatalf("physical table = %v, want custom_loza_events", events.Physical)
 		}
 	})
 }

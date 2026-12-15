@@ -173,7 +173,7 @@ func decodeLQLCursor(secret []byte, rawCursor string, expectedFingerprint string
 // request body and is passed to the compiler for mandatory ownership filters.
 type LQLScope struct {
 	Collector   string `json:"collector"`
-	Environment string `json:"environment"`
+	Environment string `json:"environment,omitempty"`
 }
 
 // LQLCompileRequest is the only input accepted by the Collector compiler
@@ -183,7 +183,7 @@ type LQLCompileRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
-	Schema     map[string]any        `json:"schema,omitempty"`
+	Schema     *LQLSchemaDocument    `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -193,7 +193,7 @@ type LQLCheckRequest struct {
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
-	Schema     map[string]any        `json:"schema,omitempty"`
+	Schema     *LQLSchemaDocument    `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -329,8 +329,8 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	lqlScope := LQLScope{
-		Collector:   scope.Name,
-		Environment: scope.Environment,
+		Collector:   strings.TrimSpace(scope.Name),
+		Environment: strings.TrimSpace(scope.Environment),
 	}
 	connectionName := connection.Metadata().Name
 	fingerprint := lqlQueryFingerprint(query, connectionName, req.Parameters)
@@ -349,13 +349,19 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
+	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	if err != nil {
+		log.Error().Err(err).Str("request_id", requestID).Msg("failed to synthesize lql schema")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
+		return
+	}
 	probeLimit := offset + pageSize + 1
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source:     query,
 		Parameters: req.Parameters,
 		Limit:      probeLimit,
 		Target:     connection.Backend(),
-		Schema:     s.lqlSchemaForConnection(connection),
+		Schema:     schemaDoc,
 		Scope:      lqlScope,
 	})
 	if err != nil {
@@ -486,6 +492,12 @@ func (s *collectorState) HandleLQLCheck(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
+	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	if err != nil {
+		log.Error().Err(err).Msg("failed to synthesize lql schema")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
+		return
+	}
 	checkTimeout := 2 * time.Second
 	if queryTimeout > 0 && queryTimeout < checkTimeout {
 		checkTimeout = queryTimeout
@@ -498,10 +510,10 @@ func (s *collectorState) HandleLQLCheck(w http.ResponseWriter, r *http.Request) 
 		Parameters: req.Parameters,
 		Limit:      req.Limit,
 		Target:     connection.Backend(),
-		Schema:     s.lqlSchemaForConnection(connection),
+		Schema:     schemaDoc,
 		Scope: LQLScope{
-			Collector:   scope.Name,
-			Environment: scope.Environment,
+			Collector:   strings.TrimSpace(scope.Name),
+			Environment: strings.TrimSpace(scope.Environment),
 		},
 	})
 	if err != nil {
@@ -577,13 +589,27 @@ func (s *collectorState) queryEncryptedPrimaryDuckDB(
 		return database.Result{}, err
 	}
 
-	readSQL := fmt.Sprintf(
-		"SELECT * FROM %s WHERE %s = ? AND %s = ?",
-		tableIdent,
-		collectorOwnershipColumn,
-		environmentOwnershipColumn,
+	var (
+		readSQL  string
+		readArgs []any
 	)
-	rows, err := s.queryDB.QueryContext(ctx, readSQL, scope.Name, scope.Environment)
+	if env := strings.TrimSpace(scope.Environment); env != "" {
+		readSQL = fmt.Sprintf(
+			"SELECT * FROM %s WHERE %s = ? AND %s = ?",
+			tableIdent,
+			collectorOwnershipColumn,
+			environmentOwnershipColumn,
+		)
+		readArgs = []any{strings.TrimSpace(scope.Name), env}
+	} else {
+		readSQL = fmt.Sprintf(
+			"SELECT * FROM %s WHERE %s = ?",
+			tableIdent,
+			collectorOwnershipColumn,
+		)
+		readArgs = []any{strings.TrimSpace(scope.Name)}
+	}
+	rows, err := s.queryDB.QueryContext(ctx, readSQL, readArgs...)
 	if err != nil {
 		return database.Result{}, err
 	}

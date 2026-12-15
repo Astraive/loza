@@ -27,13 +27,13 @@ func TestSchemaMutationDispatch(t *testing.T) {
 		{
 			name:        "diff",
 			args:        []string{"diff", "--schema-version", "v1.2.3"},
-			wantPath:    "/schema/diff",
+			wantPath:    "/collectors/default/schema/diff",
 			wantVersion: "v1.2.3",
 		},
 		{
 			name:        "publish",
 			args:        []string{"publish", "--schema-version", "v2.0.0"},
-			wantPath:    "/schema/publish",
+			wantPath:    "/collectors/default/schema/publish",
 			wantVersion: "v2.0.0",
 		},
 	}

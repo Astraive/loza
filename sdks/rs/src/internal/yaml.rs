@@ -64,6 +64,46 @@ impl YamlValue {
             Self::Block => Err(format!("invalid type for `{field}`: expected integer")),
         }
     }
+
+    pub(crate) fn as_u64(&self, field: &str) -> Result<Option<u64>, String> {
+        match self {
+            Self::Null => Ok(None),
+            Self::Scalar {
+                value,
+                quoted: false,
+            } => value
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| format!("invalid integer value `{value}` for `{field}`")),
+            Self::Scalar {
+                value,
+                quoted: true,
+            } => Err(format!(
+                "invalid type for `{field}`: expected integer, got string `{value}`"
+            )),
+            Self::Block => Err(format!("invalid type for `{field}`: expected integer")),
+        }
+    }
+
+    pub(crate) fn as_u32(&self, field: &str) -> Result<Option<u32>, String> {
+        match self {
+            Self::Null => Ok(None),
+            Self::Scalar {
+                value,
+                quoted: false,
+            } => value
+                .parse::<u32>()
+                .map(Some)
+                .map_err(|_| format!("invalid integer value `{value}` for `{field}`")),
+            Self::Scalar {
+                value,
+                quoted: true,
+            } => Err(format!(
+                "invalid type for `{field}`: expected integer, got string `{value}`"
+            )),
+            Self::Block => Err(format!("invalid type for `{field}`: expected integer")),
+        }
+    }
 }
 
 /// Parse top-level `key: value` entries from a YAML mapping document.

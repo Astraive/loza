@@ -388,6 +388,110 @@ func TestDuckDBAnchorIDLookupsAndBatchAliasesAndGraphSaveBatch(t *testing.T) {
 	}
 }
 
+func TestDuckDBGraphStoreBatchReadParityAndChunking(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "batch-read.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	batchGraph, ok := stor.Graph().(BatchGraphStore)
+	if !ok {
+		t.Fatal("DuckDBGraphStore must implement BatchGraphStore")
+	}
+
+	// Empty inputs return empty non-nil maps without error.
+	emptyNodes, err := batchGraph.GetNodes(ctx, nil)
+	if err != nil || len(emptyNodes) != 0 {
+		t.Fatalf("GetNodes(nil) = %v, %v; want empty map, nil", emptyNodes, err)
+	}
+	emptyEdges, err := batchGraph.GetEdgesBatch(ctx, []string{"", ""}, "")
+	if err != nil || len(emptyEdges) != 0 {
+		t.Fatalf("GetEdgesBatch(empty) = %v, %v; want empty map, nil", emptyEdges, err)
+	}
+
+	// Build 620 nodes (> 500 chunk size) with self-loop, intra-chunk edges, and cross-chunk edges.
+	const totalNodes = 620
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	nodes := make([]*models.Node, 0, totalNodes)
+	ids := make([]string, 0, totalNodes+2)
+	for i := range totalNodes {
+		id := fmt.Sprintf("n-%04d", i)
+		nodes = append(nodes, &models.Node{
+			ID:         id,
+			Type:       models.NodeTypeService,
+			Label:      "label-" + id,
+			Attributes: map[string]any{"idx": float64(i)},
+			CreatedAt:  t0.Add(time.Duration(i) * time.Second),
+		})
+		ids = append(ids, id)
+	}
+	// Include a missing ID and a duplicate ID to verify deduplication and missing-node handling.
+	ids = append(ids, "n-0000", "does-not-exist")
+
+	edges := []*models.Edge{
+		// Self-loop on n-0000
+		{ID: "self-0", FromNodeID: "n-0000", ToNodeID: "n-0000", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0},
+		// Intra-chunk edge in chunk 1
+		{ID: "intra-1", FromNodeID: "n-0001", ToNodeID: "n-0002", Type: models.EdgeTypeDependsOn, Weight: 2, CreatedAt: t0},
+		// Cross-chunk edge from chunk 1 (n-0010) to chunk 2 (n-0550)
+		{ID: "cross-1", FromNodeID: "n-0010", ToNodeID: "n-0550", Type: models.EdgeTypeSameIncident, Weight: 3, CreatedAt: t0},
+		// Edge with only one endpoint in chunk 2
+		{ID: "chunk2-1", FromNodeID: "n-0550", ToNodeID: "n-0600", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0},
+	}
+	if err := batchGraph.SaveBatch(ctx, nodes, edges); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+
+	gotNodes, err := batchGraph.GetNodes(ctx, ids)
+	if err != nil {
+		t.Fatalf("GetNodes: %v", err)
+	}
+	if len(gotNodes) != totalNodes {
+		t.Fatalf("GetNodes returned %d nodes, want %d", len(gotNodes), totalNodes)
+	}
+	for _, checkID := range []string{"n-0000", "n-0010", "n-0550", "n-0619"} {
+		want, err := stor.Graph().GetNode(ctx, checkID)
+		if err != nil {
+			t.Fatalf("GetNode(%s): %v", checkID, err)
+		}
+		got := gotNodes[checkID]
+		if got == nil || got.Label != want.Label || got.Type != want.Type {
+			t.Fatalf("GetNodes[%s] = %+v, want %+v", checkID, got, want)
+		}
+	}
+
+	// Verify GetEdgesBatch matches GetEdges for all edge types and filtered edge types.
+	gotEdgesAll, err := batchGraph.GetEdgesBatch(ctx, ids, "")
+	if err != nil {
+		t.Fatalf("GetEdgesBatch all: %v", err)
+	}
+	for _, checkID := range []string{"n-0000", "n-0001", "n-0002", "n-0010", "n-0550", "n-0600", "n-0619"} {
+		wantEdges, err := stor.Graph().GetEdges(ctx, checkID, "")
+		if err != nil {
+			t.Fatalf("GetEdges(%s): %v", checkID, err)
+		}
+		if len(gotEdgesAll[checkID]) != len(wantEdges) {
+			t.Fatalf("GetEdgesBatch[%s] len=%d, want %d (no duplicates across chunks or self-loops)", checkID, len(gotEdgesAll[checkID]), len(wantEdges))
+		}
+	}
+
+	gotEdgesSameIncident, err := batchGraph.GetEdgesBatch(ctx, ids, string(models.EdgeTypeSameIncident))
+	if err != nil {
+		t.Fatalf("GetEdgesBatch same_incident: %v", err)
+	}
+	if len(gotEdgesSameIncident["n-0010"]) != 1 || len(gotEdgesSameIncident["n-0550"]) != 1 {
+		t.Fatalf("expected cross-chunk same_incident edge on both endpoints, got n-0010=%d n-0550=%d", len(gotEdgesSameIncident["n-0010"]), len(gotEdgesSameIncident["n-0550"]))
+	}
+	if len(gotEdgesSameIncident["n-0000"]) != 0 {
+		t.Fatalf("expected 0 same_incident edges for n-0000, got %d", len(gotEdgesSameIncident["n-0000"]))
+	}
+}
+
 func TestDuckDBSingleRowLookupsMapErrNoRowsToErrNotFound(t *testing.T) {
 	ctx := context.Background()
 	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "notfound.duckdb"))

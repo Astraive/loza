@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	chdriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/astraive/loza/collector/internal/database"
 	_ "github.com/marcboeker/go-duckdb"
 )
@@ -108,6 +109,11 @@ func testLQLConfig(tb testing.TB, binary string) collectorConfig {
 		lqlStartupTimeout:   defaults.LQL.StartupTimeout,
 		lqlCompileTimeout:   defaults.LQL.CompileTimeout,
 		lqlMaxConcurrent:    defaults.LQL.MaxConcurrentRequests,
+		duckDBTable:         defaults.DuckDB.Table,
+		duckDBStoreRaw:      defaults.DuckDB.StoreRaw,
+		duckDBRawColumn:     defaults.DuckDB.RawColumn,
+		duckDBSchema:        defaults.DuckDB.Schema,
+		duckDBColumnTypes:   defaults.DuckDB.ColumnTypes,
 	}
 }
 
@@ -161,6 +167,23 @@ func TestLQLStdioCompilerRejectsMismatchedExpectedCompiler(t *testing.T) {
 	_, err = newLQLStdioCompiler(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "version mismatch") {
 		t.Fatalf("expected mismatched compiler version to be rejected, got %v", err)
+	}
+}
+
+func TestLQLStdioCompilerValidatesMaxConcurrentRequests(t *testing.T) {
+	_, err := newLQLStdioCompiler(context.Background(), collectorConfig{
+		lqlBinary:        "lql",
+		lqlMaxConcurrent: -1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "must be >= 1") {
+		t.Fatalf("expected negative max_concurrent_requests error, got %v", err)
+	}
+	_, err = newLQLStdioCompiler(context.Background(), collectorConfig{
+		lqlBinary:        "lql",
+		lqlMaxConcurrent: maxLQLConcurrentRequests + 1,
+	})
+	if err == nil || !strings.Contains(err.Error(), "must be <=") {
+		t.Fatalf("expected excessive max_concurrent_requests error, got %v", err)
 	}
 }
 
@@ -390,9 +413,19 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer compiler.Close(context.Background())
+	schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"level": "level"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
 		Source: "from events | where level = \"error\"", Target: "duckdb", Limit: 10,
-		Scope: LQLScope{Collector: "acme", Environment: "prod"},
+		Schema: schemaDoc,
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -743,16 +776,25 @@ func init() {
 func runLQLMockStdioServer() {
 	scanner := bufio.NewScanner(os.Stdin)
 	writer := bufio.NewWriter(os.Stdout)
+	var compileCount int
 	for scanner.Scan() {
 		var req struct {
 			ID     int64  `json:"id"`
 			Method string `json:"method"`
 			Params struct {
-				Query  string         `json:"query"`
-				Policy map[string]any `json:"policy"`
+				Query      string                `json:"query"`
+				Target     string                `json:"target"`
+				Parameters map[string]QueryValue `json:"parameters"`
+				Policy     map[string]any        `json:"policy"`
+				Scope      LQLScope              `json:"scope"`
 			} `json:"params"`
 		}
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			continue
+		}
+		if req.Method == "compile" && strings.HasPrefix(req.Params.Query, "corrupt:") {
+			_, _ = writer.WriteString("{not valid json\n")
+			_ = writer.Flush()
 			continue
 		}
 		switch req.Method {
@@ -865,7 +907,41 @@ func runLQLMockStdioServer() {
 				_ = writer.WriteByte('\n')
 				_ = writer.Flush()
 			default:
-				line, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"plan": lqlMockPlan(req.Params.Query)}})
+				compileCount++
+				if strings.HasPrefix(req.Params.Query, "slow:") {
+					time.Sleep(200 * time.Millisecond)
+				}
+				if strings.HasPrefix(req.Params.Query, "error:") {
+					line, _ := json.Marshal(map[string]any{
+						"id": req.ID,
+						"error": map[string]any{
+							"code":    "compile_failed",
+							"message": "LQL compilation failed",
+							"diagnostics": []map[string]any{{
+								"code":     "LQL999",
+								"severity": "error",
+								"message":  "mock compile error",
+							}},
+						},
+					})
+					_, _ = writer.Write(line)
+					_ = writer.WriteByte('\n')
+					_ = writer.Flush()
+					continue
+				}
+				maxResultRows, _ := req.Params.Policy["max_result_rows"].(float64)
+				plan := lqlMockPlan(req.Params.Query)
+				plan["parameters"] = []map[string]any{
+					{"logical_type": "string", "value": req.Params.Scope.Collector},
+					{"logical_type": "string", "value": req.Params.Scope.Environment},
+					{"logical_type": "string", "value": req.Params.Target},
+					{"logical_type": "int", "value": maxResultRows},
+					{"logical_type": "int", "value": float64(compileCount)},
+				}
+				plan["output_schema"] = []map[string]any{
+					{"name": "message", "field_type": "string", "nullable": false},
+				}
+				line, _ := json.Marshal(map[string]any{"id": req.ID, "result": map[string]any{"plan": plan}})
 				_, _ = writer.Write(line)
 				_ = writer.WriteByte('\n')
 				_ = writer.Flush()
@@ -882,12 +958,12 @@ func lqlMockPlan(query string) map[string]any {
 	}
 }
 
-func newMockLQLStdioCompiler(t *testing.T) *lqlStdioCompiler {
+func newMockLQLStdioCompiler(t *testing.T) *lqlStdioPool {
 	t.Helper()
 	return newMockLQLStdioCompilerWithConcurrency(t, 1)
 }
 
-func newMockLQLStdioCompilerWithConcurrency(tb testing.TB, maxConcurrent int) *lqlStdioCompiler {
+func newMockLQLStdioCompilerWithConcurrency(tb testing.TB, maxConcurrent int) *lqlStdioPool {
 	tb.Helper()
 	tb.Setenv(lqlMockServerEnv, "1")
 	binary, err := filepath.Abs(os.Args[0])
@@ -1262,8 +1338,8 @@ func TestLQLStdioCompilerCheckValidInvalidAndBusy(t *testing.T) {
 	}
 
 	// While all stdio worker slots are busy, Check fails fast with ErrLQLCompilerBusy.
-	worker := <-compiler.pool
-	defer func() { compiler.pool <- worker }()
+	worker := <-compiler.idle
+	defer func() { compiler.idle <- worker }()
 	start := time.Now()
 	_, err = compiler.Check(context.Background(), LQLCheckRequest{
 		Source: "from events | limit 10",
@@ -1278,19 +1354,359 @@ func TestLQLStdioCompilerCheckValidInvalidAndBusy(t *testing.T) {
 	}
 }
 
-func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlStdioCompiler, *bytes.Buffer) {
+func TestLQLStdioPoolExecutesConcurrentCompilationsInParallel(t *testing.T) {
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlMaxConcurrent = 4
+	pool, err := newLQLStdioCompiler(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler(maxConcurrent=4): %v", err)
+	}
+	defer pool.Close(context.Background())
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	plans := make([]ParameterizedPlan, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			query := "slow:query-" + string(rune('a'+idx))
+			plans[idx], errs[idx] = pool.Compile(context.Background(), LQLCompileRequest{
+				Source: query,
+				Target: "duckdb",
+				Limit:  10,
+				Scope:  LQLScope{Collector: "tenant", Environment: "prod"},
+			})
+		}(i)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent compile %d failed: %v", i, err)
+		}
+		wantSQL := "SELECT 'slow:query-" + string(rune('a'+i)) + "'"
+		if plans[i].SQL != wantSQL {
+			t.Fatalf("concurrent compile %d SQL = %q, want %q", i, plans[i].SQL, wantSQL)
+		}
+	}
+	// 4 sequential 200ms compilations would take >= 800ms; parallel execution
+	// across 4 workers completes in ~200ms.
+	if elapsed >= 600*time.Millisecond {
+		t.Fatalf("expected 4 concurrent compilations to run in parallel, took %v", elapsed)
+	}
+}
+
+func TestLQLStdioPoolPlanCacheHitAndDefensiveCopy(t *testing.T) {
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlMaxConcurrent = 1
+	pool, err := newLQLStdioCompiler(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+
+	req := LQLCompileRequest{
+		Source:     "from events | take 5",
+		Target:     "duckdb",
+		Limit:      5,
+		Parameters: map[string]QueryValue{"level": {Type: "string", Value: "error"}},
+		Scope:      LQLScope{Collector: "acme", Environment: "prod"},
+	}
+	first, err := pool.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first compile: %v", err)
+	}
+
+	// Mutate caller's returned slices to verify defensive copying protects cache.
+	first.Args[0] = "mutated"
+	first.OutputSchema[0].Name = "mutated"
+
+	// Kill the underlying worker so any stdio IPC would fail or restart; a cache
+	// hit must succeed without touching the subprocess.
+	worker := pool.workers[0]
+	worker.mu.Lock()
+	_ = worker.killLocked()
+	worker.binary = filepath.Join(t.TempDir(), "missing-lql")
+	worker.mu.Unlock()
+
+	second, err := pool.Compile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("expected cached compile without stdio IPC, got %v", err)
+	}
+	if second.Args[0] != "acme" {
+		t.Fatalf("cached Args was mutated by caller: got %v, want %q", second.Args[0], "acme")
+	}
+	if second.OutputSchema[0].Name != "message" {
+		t.Fatalf("cached OutputSchema was mutated by caller: got %q, want %q", second.OutputSchema[0].Name, "message")
+	}
+
+	// Restore worker binary and verify errors are never cached.
+	worker.mu.Lock()
+	worker.binary = binary
+	worker.restartNotBefore = time.Time{}
+	worker.mu.Unlock()
+
+	errReq := LQLCompileRequest{
+		Source: "error:bad",
+		Target: "duckdb",
+		Limit:  5,
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+	}
+	if _, err := pool.Compile(context.Background(), errReq); err == nil {
+		t.Fatal("expected compile error")
+	}
+	if pool.cache.Len() != 1 {
+		t.Fatalf("expected compile error not to be cached, cache len = %d", pool.cache.Len())
+	}
+}
+
+func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing.T) {
+	pool := newMockLQLStdioCompiler(t)
+
+	customSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "custom_events",
+		RawColumn: "raw",
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+
+	variants := []LQLCompileRequest{
+		{
+			Source:     "from events | where id = $v",
+			Target:     "duckdb",
+			Limit:      10,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
+		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "duckdb",
+			Limit:      10,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Scope:      LQLScope{Collector: "tenant-b", Environment: "prod"},
+		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "duckdb",
+			Limit:      10,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "staging"},
+		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "clickhouse",
+			Limit:      10,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
+		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "duckdb",
+			Limit:      25,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
+		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "duckdb",
+			Limit:      10,
+			Parameters: map[string]QueryValue{"v": {Type: "int", Value: 1}},
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
+		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "clickhouse",
+			Limit:      10,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Schema:     customSchema,
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
+		},
+	}
+
+	seenCounts := make(map[int64]bool)
+	for i, req := range variants {
+		plan, err := pool.Compile(context.Background(), req)
+		if err != nil {
+			t.Fatalf("variant %d failed: %v", i, err)
+		}
+		// Mock server places its monotonic compileCount in Args[4] (wrapped as
+		// chdriver.NamedValue for ClickHouse targets).
+		rawCount := plan.Args[4]
+		if named, ok := rawCount.(chdriver.NamedValue); ok {
+			rawCount = named.Value
+		}
+		count, ok := rawCount.(int64)
+		if !ok {
+			t.Fatalf("variant %d unexpected compileCount arg: %#v", i, plan.Args)
+		}
+		if seenCounts[count] {
+			t.Fatalf("variant %d unexpectedly shared a cache entry (compileCount=%v)", i, count)
+		}
+		seenCounts[count] = true
+	}
+	if pool.cache.Len() != len(variants) {
+		t.Fatalf("expected %d distinct cache entries, got %d", len(variants), pool.cache.Len())
+	}
+}
+
+func TestLQLStdioPoolPreservesWarmWorkerOnCancelAndTimeout(t *testing.T) {
+	pool := newMockLQLStdioCompiler(t)
+
+	worker := pool.workers[0]
+	worker.mu.Lock()
+	initialPID := worker.cmd.Process.Pid
+	worker.mu.Unlock()
+
+	// Timeout a slow compilation via context deadline.
+	timeoutCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	_, err := pool.Compile(timeoutCtx, LQLCompileRequest{
+		Source: "slow:timed-out",
+		Target: "duckdb",
+		Limit:  10,
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+	})
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+
+	worker.mu.Lock()
+	pidAfterTimeout := worker.cmd.Process.Pid
+	worker.mu.Unlock()
+	if pidAfterTimeout != initialPID {
+		t.Fatalf("worker PID changed after timeout: got %d, want %d", pidAfterTimeout, initialPID)
+	}
+
+	// Subsequent requests on the same warm worker must receive their own responses.
+	for _, query := range []string{"after-timeout-1", "after-timeout-2"} {
+		plan, err := pool.Compile(context.Background(), LQLCompileRequest{
+			Source: query,
+			Target: "duckdb",
+			Limit:  10,
+			Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+		})
+		if err != nil {
+			t.Fatalf("compile %q after timeout: %v", query, err)
+		}
+		if want := "SELECT '" + query + "'"; plan.SQL != want {
+			t.Fatalf("compile %q got SQL %q, want %q", query, plan.SQL, want)
+		}
+	}
+
+	worker.mu.Lock()
+	finalPID := worker.cmd.Process.Pid
+	worker.mu.Unlock()
+	if finalPID != initialPID {
+		t.Fatalf("worker PID changed across follow-up requests: got %d, want %d", finalPID, initialPID)
+	}
+}
+
+func TestLQLStdioPoolRecoversCorruptedWorkerWithoutBlockingHealthyWorkers(t *testing.T) {
+	t.Setenv(lqlMockServerEnv, "1")
+	binary, err := filepath.Abs(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlMaxConcurrent = 2
+	pool, err := newLQLStdioCompiler(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close(context.Background())
+
+	initialPIDs := make([]int, len(pool.workers))
+	for i, w := range pool.workers {
+		w.mu.Lock()
+		initialPIDs[i] = w.cmd.Process.Pid
+		w.mu.Unlock()
+	}
+
+	// Send corrupted output request to one worker.
+	_, err = pool.Compile(context.Background(), LQLCompileRequest{
+		Source: "corrupt:payload",
+		Target: "duckdb",
+		Limit:  10,
+	})
+	if err == nil {
+		t.Fatal("expected error from corrupted worker output")
+	}
+
+	// Immediately after corruption, the healthy worker serves without waiting
+	// for the corrupted worker's restart backoff.
+	plan, err := pool.Compile(context.Background(), LQLCompileRequest{
+		Source: "healthy-1",
+		Target: "duckdb",
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("compile %q on healthy worker: %v", "healthy-1", err)
+	}
+	if want := "SELECT 'healthy-1'"; plan.SQL != want {
+		t.Fatalf("compile %q got SQL %q, want %q", "healthy-1", plan.SQL, want)
+	}
+
+	// Wait past the corrupted worker's initial 100ms restart backoff, then
+	// verify subsequent requests succeed as the corrupted worker restarts.
+	time.Sleep(130 * time.Millisecond)
+	for _, query := range []string{"healthy-2", "healthy-3"} {
+		plan, err := pool.Compile(context.Background(), LQLCompileRequest{
+			Source: query,
+			Target: "duckdb",
+			Limit:  10,
+		})
+		if err != nil {
+			t.Fatalf("compile %q after worker corruption: %v", query, err)
+		}
+		if want := "SELECT '" + query + "'"; plan.SQL != want {
+			t.Fatalf("compile %q got SQL %q, want %q", query, plan.SQL, want)
+		}
+	}
+
+	// Exactly one worker should still have its original PID (never restarted).
+	preserved := 0
+	for i, w := range pool.workers {
+		w.mu.Lock()
+		if w.cmd != nil && w.cmd.Process != nil && w.cmd.Process.Pid == initialPIDs[i] {
+			preserved++
+		}
+		w.mu.Unlock()
+	}
+	if preserved != 1 {
+		t.Fatalf("expected 1 healthy worker to keep its original PID while 1 restarted, got %d preserved", preserved)
+	}
+}
+
+func newFramedTestCompiler(t *testing.T, replies []string, nextID int64) (*lqlStdioPool, *bytes.Buffer) {
 	t.Helper()
 	worker, written := newFramedTestWorker(t, replies, nextID)
 	worker.cmd = &exec.Cmd{}
 	worker.timeout = time.Second
 	worker.protocol = 1
 	worker.language = "0.1"
-	pool := make(chan *lqlStdioWorker, 1)
-	pool <- worker
-	compiler := &lqlStdioCompiler{
-		workers: []*lqlStdioWorker{worker},
-		pool:    pool,
-		closeCh: make(chan struct{}),
+	idle := make(chan *lqlStdioWorker, 1)
+	idle <- worker
+	compiler := &lqlStdioPool{
+		workers:  []*lqlStdioWorker{worker},
+		idle:     idle,
+		protocol: 1,
+		language: "0.1",
+		closeCh:  make(chan struct{}),
 	}
 	return compiler, written
 }
@@ -1355,7 +1771,7 @@ func TestLQLStdioCompilerSurfacesPolicyDiagnosticAsCompileError(t *testing.T) {
 	}
 }
 
-func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioCompiler {
+func newCompileRPCErrorTestCompiler(t *testing.T, reply string) *lqlStdioPool {
 	t.Helper()
 	compiler, _ := newFramedTestCompiler(t, []string{reply}, 0)
 	return compiler
@@ -1488,15 +1904,24 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 	worker, written := newFramedTestWorker(t, []string{reply}, 0)
 	worker.cmd = &exec.Cmd{}
 	worker.timeout = time.Second
-	pool := make(chan *lqlStdioWorker, 1)
-	pool <- worker
-	compiler := &lqlStdioCompiler{
+	idle := make(chan *lqlStdioWorker, 1)
+	idle <- worker
+	compiler := &lqlStdioPool{
 		workers: []*lqlStdioWorker{worker},
-		pool:    pool,
+		idle:    idle,
 		closeCh: make(chan struct{}),
 	}
 
-	schemaDoc := buildLQLSchemaDocument("clickhouse", "custom_events", "raw", map[string]string{"svc": "service"}, nil)
+	schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "custom_events",
+		RawColumn: "raw",
+		StoreRaw:  true,
+		Schema:    map[string]string{"svc": "service"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
 	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
 		Source: `from events | where service = "api" | take 5`,
 		Target: "clickhouse",
@@ -1545,51 +1970,64 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 
 func TestBuildLQLSchemaDocumentDefaultsAndOverrides(t *testing.T) {
 	for _, backend := range []string{"clickhouse", "postgres"} {
-		doc := buildLQLSchemaDocument(backend, "", "", nil, nil)
-		events := doc["sources"].(map[string]any)["events"].(map[string]any)
-		if events["physical"] != "loza_events" {
-			t.Fatalf("%s default physical table = %v, want loza_events", backend, events["physical"])
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:  backend,
+			StoreRaw: true,
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
 		}
-		fields := events["fields"].([]map[string]any)
-		for _, field := range fields {
-			phys := field["physical"].(map[string]any)
-			if field["name"] == "timestamp" {
-				if phys["column"] != "ts" || phys["storage"] != "projection" {
-					t.Fatalf("%s timestamp mapping = %#v, want ts/projection", backend, phys)
+		events := doc.Sources["events"]
+		if events.Physical != "loza_events" {
+			t.Fatalf("%s default physical table = %v, want loza_events", backend, events.Physical)
+		}
+		for _, field := range events.Fields {
+			if field.Name == "timestamp" {
+				if field.Physical.Column != "ts" || field.Physical.Storage != "projection" {
+					t.Fatalf("%s timestamp mapping = %#v, want ts/projection", backend, field.Physical)
 				}
 			} else {
-				if phys["column"] != "raw" || phys["storage"] != "raw" {
-					t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field["name"], phys)
+				if field.Physical.Column != "raw" || field.Physical.Storage != "raw" {
+					t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field.Name, field.Physical)
 				}
 			}
 		}
 	}
 
-	custom := buildLQLSchemaDocument("clickhouse", "audit_events", "payload", map[string]string{
-		"svc_col":     "service",
-		"custom_attr": "custom.attr",
-	}, map[string]string{"custom.attr": "INT64"})
-	events := custom["sources"].(map[string]any)["events"].(map[string]any)
-	if events["physical"] != "audit_events" {
-		t.Fatalf("custom physical table = %v, want audit_events", events["physical"])
+	custom, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "audit_events",
+		RawColumn: "payload",
+		StoreRaw:  true,
+		Schema: map[string]string{
+			"svc_col":     "service",
+			"custom_attr": "custom.attr",
+		},
+		ColumnTypes: map[string]string{"custom.attr": "INT64"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument(custom): %v", err)
+	}
+	events := custom.Sources["events"]
+	if events.Physical != "audit_events" {
+		t.Fatalf("custom physical table = %v, want audit_events", events.Physical)
 	}
 	foundSvc, foundCustom := false, false
-	for _, field := range events["fields"].([]map[string]any) {
-		phys := field["physical"].(map[string]any)
-		switch field["name"] {
+	for _, field := range events.Fields {
+		switch field.Name {
 		case "service":
 			foundSvc = true
-			if phys["column"] != "svc_col" || phys["storage"] != "projection" {
-				t.Fatalf("custom service mapping = %#v, want svc_col/projection", phys)
+			if field.Physical.Column != "svc_col" || field.Physical.Storage != "projection" {
+				t.Fatalf("custom service mapping = %#v, want svc_col/projection", field.Physical)
 			}
 		case "custom.attr":
 			foundCustom = true
-			if phys["column"] != "custom_attr" || phys["storage"] != "projection" || field["field_type"] != "int" {
+			if field.Physical.Column != "custom_attr" || field.Physical.Storage != "projection" || field.FieldType != "int" {
 				t.Fatalf("custom.attr field = %#v", field)
 			}
 		case "error.code":
-			if phys["column"] != "payload" || phys["storage"] != "raw" {
-				t.Fatalf("unprojected field mapping = %#v, want payload/raw", phys)
+			if field.Physical.Column != "payload" || field.Physical.Storage != "raw" {
+				t.Fatalf("unprojected field mapping = %#v, want payload/raw", field.Physical)
 			}
 		}
 	}

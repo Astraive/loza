@@ -362,13 +362,21 @@ def extract_cli_spec(root: Path) -> CLISpec:
             if "return true" in case_body:
                 output_path_commands.update(case_names)
 
-    # 3. global flags from parseFlags
-    global_flags = _extract_flags_from_body(root_funcs.get("parseFlags", ""))
-    # Also include --output if referenced via HasPrefix(args[i], "--output=")
-    for match in re.finditer(r'HasPrefix\(args\[i\],\s*"(--[a-zA-Z0-9_-]+)="@?\)?', root_funcs.get("parseFlags", "")):
-        global_flags.add(match.group(1))
-    if "--output" not in global_flags and '"--output="' in root_funcs.get("parseFlags", ""):
+    # 3. global flags from parseFlagsWithConnection (falling back to parseFlags)
+    parse_flags_body = root_funcs.get("parseFlagsWithConnection") or root_funcs.get("parseFlags", "")
+    global_flags = _extract_flags_from_body(parse_flags_body)
+    # Match manual arg checks like `arg == "--dsn"` or `HasPrefix(arg, "--dsn=")`
+    # while skipping rejected flags whose case body returns "is not supported".
+    for line in parse_flags_body.splitlines():
+        if "--api-key" in line or "--password" in line:
+            continue
+        for match in re.finditer(r'(?:args\[\w+\]|arg)\s*==\s*"(--?[a-zA-Z0-9][a-zA-Z0-9_-]*)"', line):
+            global_flags.add(match.group(1))
+        for match in re.finditer(r'HasPrefix\((?:args\[\w+\]|arg),\s*"(--[a-zA-Z0-9_-]+)="@?\)?', line):
+            global_flags.add(match.group(1))
+    if "--output" not in global_flags and '"--output="' in parse_flags_body:
         global_flags.add("--output")
+    global_flags.difference_update({"--api-key", "--password"})
 
     # 4 & 5. CommandMaturity and dispatched commands from commandRegistry (or legacy switch)
     builtin_commands: set[str] = {"help", "version", "maturity"}
