@@ -217,11 +217,18 @@ func TestLegacyIngestStampsAuthorizedOwnershipAndRejectsForgery(t *testing.T) {
 	withEnv.Header.Set("Content-Type", "application/json")
 	withEnvRec := httptest.NewRecorder()
 	state.handleIngest(withEnvRec, withEnv)
-	if withEnvRec.Code != http.StatusBadRequest {
-		t.Fatalf("expected legacy event with conflicting environment to be rejected, got %d: %s", withEnvRec.Code, withEnvRec.Body.String())
+	if withEnvRec.Code != http.StatusAccepted {
+		t.Fatalf("expected legacy event with environment to be accepted, got %d: %s", withEnvRec.Code, withEnvRec.Body.String())
 	}
-	if len(sink.events) != 1 {
-		t.Fatalf("conflicting legacy event was stored; got %d stored events", len(sink.events))
+	if len(sink.events) != 2 {
+		t.Fatalf("expected 2 stored events, got %d", len(sink.events))
+	}
+	var storedWithEnv map[string]any
+	if err := json.Unmarshal(sink.events[1], &storedWithEnv); err != nil {
+		t.Fatalf("decode stored event with env: %v", err)
+	}
+	if storedWithEnv[collectorOwnershipColumn] != "default" || storedWithEnv[environmentOwnershipColumn] != "production" {
+		t.Fatalf("legacy event with env ownership = %#v, want default/production", storedWithEnv)
 	}
 
 	forgedEnv := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"forged_env","environment":"staging"}`))
@@ -241,7 +248,7 @@ func TestLegacyIngestStampsAuthorizedOwnershipAndRejectsForgery(t *testing.T) {
 	if forgedRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected forged legacy event to be rejected, got %d: %s", forgedRec.Code, forgedRec.Body.String())
 	}
-	if len(sink.events) != 1 {
+	if len(sink.events) != 2 {
 		t.Fatalf("forged legacy event was stored; got %d stored events", len(sink.events))
 	}
 }

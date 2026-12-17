@@ -380,10 +380,11 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			} else if len(logicalToPhysical) == 0 && field.duckDBColumn != "" {
 				physCol = field.duckDBColumn
 				storage = "projection"
-				if field.name == "collector" {
+				switch field.name {
+				case "collector":
 					fieldType = "string"
 					structured = false
-				} else if field.name == "timestamp" {
+				case "timestamp":
 					fieldType = "timestamp"
 				}
 			}
