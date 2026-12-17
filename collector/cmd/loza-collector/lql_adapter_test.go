@@ -1475,8 +1475,7 @@ func TestLQLStdioPoolPlanCacheHitAndDefensiveCopy(t *testing.T) {
 
 func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing.T) {
 	pool := newMockLQLStdioCompiler(t)
-
-	customSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+	customSchemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
 		Backend:   "clickhouse",
 		Table:     "custom_events",
 		RawColumn: "raw",
@@ -1533,7 +1532,7 @@ func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing
 			Target:     "clickhouse",
 			Limit:      10,
 			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
-			Schema:     customSchema,
+			Schema:     customSchemaDoc,
 			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
 		},
 	}
