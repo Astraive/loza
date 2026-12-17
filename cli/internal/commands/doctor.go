@@ -113,7 +113,7 @@ func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error 
 		{
 			name: "collector query",
 			fn: func() error {
-				_, err := client.QueryContext(ctx, cfg.CollectorURL, "duckdb", "SELECT 1")
+				_, err := client.QueryScopedContext(collectorScopeContext(ctx, cfg), cfg.CollectorURL, client.ScopedQueryRequest{Limit: 1})
 				return err
 			},
 		},

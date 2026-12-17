@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,16 +75,18 @@ func PostIngestContext(ctx context.Context, baseURL, contentType string, payload
 	if err := validateIngestPayload(contentType, payload); err != nil {
 		return err
 	}
+	scope := scopeFromContext(ctx)
+	targetURL := buildScopedURL(baseURL, scope.Collector, []string{"events"}, nil)
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/events", bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 		if err != nil {
 			return err
 		}
 		req.Header.Set("Content-Type", contentType)
-		if err := applyAPIKeyAuth(req); err != nil {
+		if err := applyCollectorHeaders(req, scope, ""); err != nil {
 			return err
 		}
 
@@ -142,13 +145,14 @@ func FetchStatus(baseURL string) ([]byte, error) {
 
 // FetchStatusContext fetches the collector status endpoint, honoring ctx.
 func FetchStatusContext(ctx context.Context, baseURL string) ([]byte, error) {
+	scope := scopeFromContext(ctx)
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/status", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildScopedURL(baseURL, scope.Collector, []string{"status"}, nil), nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(req)
@@ -198,8 +202,14 @@ type ScopedQueryRequest struct {
 }
 
 // QueryScoped runs a structured, ownership-scoped query against the collector's
-// /query endpoint without sending raw SQL.
+// canonical /collectors/{collector}/query endpoint without sending raw SQL.
 func QueryScoped(baseURL string, req ScopedQueryRequest) ([]byte, error) {
+	return QueryScopedContext(context.Background(), baseURL, req)
+}
+
+// QueryScopedContext runs a structured, ownership-scoped query against the
+// collector's canonical /collectors/{collector}/query endpoint, honoring ctx.
+func QueryScopedContext(ctx context.Context, baseURL string, req ScopedQueryRequest) ([]byte, error) {
 	if req.Limit < 0 {
 		req.Limit = 0
 	} else if req.Limit > 1000 {
@@ -210,14 +220,15 @@ func QueryScoped(baseURL string, req ScopedQueryRequest) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshal scoped query: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	scope := scopeFromContext(ctx)
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/query", bytes.NewReader(raw))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, buildScopedURL(baseURL, scope.Collector, []string{"query"}, nil), bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("scoped query request failed: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	if err := applyAPIKeyAuth(httpReq); err != nil {
+	if err := applyCollectorHeaders(httpReq, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(httpReq)
@@ -228,40 +239,6 @@ func QueryScoped(baseURL string, req ScopedQueryRequest) ([]byte, error) {
 	if resp.StatusCode >= 300 {
 		body, _ := readResponseBody(resp.Body)
 		return nil, fmt.Errorf("scoped query returned %d: %s", resp.StatusCode, string(body))
-	}
-	return readResponseBody(resp.Body)
-}
-
-// Query runs a query against the collector's query endpoint.
-func Query(baseURL, engine, sqlQuery string) ([]byte, error) {
-	return QueryContext(context.Background(), baseURL, engine, sqlQuery)
-}
-
-// QueryContext runs a query against the collector's query endpoint, honoring ctx.
-func QueryContext(ctx context.Context, baseURL, engine, sqlQuery string) ([]byte, error) {
-	payload := map[string]string{"engine": engine, "query": sqlQuery}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshal query: %w", err)
-	}
-	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/query", bytes.NewReader(raw))
-	if err != nil {
-		return nil, fmt.Errorf("query request failed: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if err := applyAPIKeyAuth(req); err != nil {
-		return nil, err
-	}
-	resp, err := clientWithTimeout(defaultTimeout).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("query request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		body, _ := readResponseBody(resp.Body)
-		return nil, fmt.Errorf("query returned %d: %s", resp.StatusCode, string(body))
 	}
 	return readResponseBody(resp.Body)
 }
@@ -293,8 +270,32 @@ func encodeLQLParameters(parameters map[string]any) map[string]any {
 	return encoded
 }
 
-// QueryLQL sends LQL source to the server-owned LQL query endpoint.
+// QueryLQL sends LQL source to the server-owned canonical LQL query endpoint.
 func QueryLQL(baseURL, source string, parameters map[string]any, limit int) ([]byte, error) {
+	return QueryLQLContext(context.Background(), baseURL, source, parameters, limit)
+}
+
+// QueryLQLContext sends LQL source to the server-owned canonical LQL query
+// endpoint, honoring ctx and its collector scope.
+func QueryLQLContext(ctx context.Context, baseURL, source string, parameters map[string]any, limit int) ([]byte, error) {
+	scope := scopeFromContext(ctx)
+	return QueryLQLWithConnection(ctx, ResolvedConnection{
+		Endpoint:  strings.TrimRight(baseURL, "/"),
+		Collector: scope.Collector,
+		Username:  scope.Username,
+		Password:  scope.Password,
+		Env:       scope.Env,
+		Service:   scope.Service,
+	}, source, parameters, limit)
+}
+
+// QueryLQLWithConnection sends LQL source to POST /collectors/{collector}/lql/query
+// matching the LQL 0.5.1 client contract, including optional connection and
+// X-Loza-Env / X-Loza-Service headers.
+func QueryLQLWithConnection(ctx context.Context, conn ResolvedConnection, source string, parameters map[string]any, limit int) ([]byte, error) {
+	if strings.TrimSpace(source) == "" {
+		return nil, fmt.Errorf("LQL query source is required")
+	}
 	if limit <= 0 {
 		limit = 1000
 	} else if limit > 1000 {
@@ -305,18 +306,22 @@ func QueryLQL(baseURL, source string, parameters map[string]any, limit int) ([]b
 		"parameters": encodeLQLParameters(parameters),
 		"limit":      limit,
 	}
+	if databaseConn := strings.TrimSpace(conn.DatabaseConnection); databaseConn != "" {
+		payload["connection"] = databaseConn
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal lql query: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/lql/query", bytes.NewReader(raw))
+	targetURL := buildScopedURL(conn.Endpoint, conn.Collector, []string{"lql", "query"}, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(raw))
 	if err != nil {
 		return nil, fmt.Errorf("lql query request failed: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, conn.Scope(), conn.APIKey); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(req)
@@ -333,11 +338,12 @@ func QueryLQL(baseURL, source string, parameters map[string]any, limit int) ([]b
 
 // TailStream opens an HTTP stream to the collector for tailing events.
 func TailStream(ctx context.Context, baseURL string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/tail", nil)
+	scope := scopeFromContext(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildScopedURL(baseURL, scope.Collector, []string{"tail"}, nil), nil)
 	if err != nil {
 		return nil, fmt.Errorf("tail request failed: %w", err)
 	}
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(req)
@@ -412,11 +418,11 @@ func FetchDLQWithOptions(baseURL string, opts DLQListOptions) ([]byte, error) {
 	if strings.TrimSpace(opts.Until) != "" {
 		params["until"] = strings.TrimSpace(opts.Until)
 	}
-	return getJSON(buildURL(baseURL, []string{"dlq"}, valuesFromStringMap(params)))
+	return getScopedJSONWithQuery(context.Background(), baseURL, []string{"dlq"}, valuesFromStringMap(params))
 }
 
 func FetchDLQItem(baseURL, id string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"dlq", id}, nil))
+	return getScopedJSON(context.Background(), baseURL, []string{"dlq", id})
 }
 
 func ReplayDLQ(ctx context.Context, baseURL string) ([]byte, error) {
@@ -428,7 +434,7 @@ func ReplayDLQWithOptions(ctx context.Context, baseURL string, opts DLQReplayOpt
 	if err != nil {
 		return nil, err
 	}
-	return postJSON(ctx, buildURL(baseURL, []string{"dlq", "replay"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"dlq", "replay"}, payload)
 }
 
 func ReplayDLQItem(ctx context.Context, baseURL, id string) ([]byte, error) {
@@ -440,7 +446,7 @@ func ReplayDLQItemWithOptions(ctx context.Context, baseURL, id string, opts DLQR
 	if err != nil {
 		return nil, err
 	}
-	return postJSON(ctx, buildURL(baseURL, []string{"dlq", id, "replay"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"dlq", id, "replay"}, payload)
 }
 
 func marshalDLQReplayOptions(opts DLQReplayOptions) ([]byte, error) {
@@ -482,92 +488,93 @@ func marshalDLQReplayOptions(opts DLQReplayOptions) ([]byte, error) {
 }
 
 func FetchSchema(baseURL string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"schema"}, nil))
+	return getScopedJSON(context.Background(), baseURL, []string{"schema"})
 }
 
 func DiffSchema(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"schema", "diff"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"schema", "diff"}, payload)
 }
 
 func PublishSchema(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"schema", "publish"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"schema", "publish"}, payload)
 }
 
 func ValidateCollectorPayload(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"validate"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"validate"}, payload)
 }
 
 func CheckSchema(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"schema", "check"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"schema", "check"}, payload)
 }
 
 func ValidatePolicy(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"policy", "validate"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"policy", "validate"}, payload)
 }
 
 func ApplyRetention(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"retention", "apply"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"retention", "apply"}, payload)
 }
 
 func AuditPII(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"audit", "pii"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"audit", "pii"}, payload)
 }
 
 func DeleteEventsByTenant(ctx context.Context, baseURL, tenantID, reason string) ([]byte, error) {
-	return deleteJSON(ctx, buildURL(baseURL, []string{"events", "by-tenant", tenantID}, nil), reason)
+	return deleteScopedJSON(ctx, baseURL, []string{"events", "by-tenant", tenantID}, reason)
 }
 
 func DeleteEventsByUser(ctx context.Context, baseURL, userID, reason string) ([]byte, error) {
-	return deleteJSON(ctx, buildURL(baseURL, []string{"events", "by-user", userID}, nil), reason)
+	return deleteScopedJSON(ctx, baseURL, []string{"events", "by-user", userID}, reason)
 }
 
 func DeleteEventByID(ctx context.Context, baseURL, eventID, reason string) ([]byte, error) {
-	return deleteJSON(ctx, buildURL(baseURL, []string{"events", eventID}, nil), reason)
+	return deleteScopedJSON(ctx, baseURL, []string{"events", eventID}, reason)
 }
 
 func FetchSinks(baseURL string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"sinks"}, nil))
+	return getScopedJSON(context.Background(), baseURL, []string{"sinks"})
 }
 
 func FetchSinkHealth(baseURL, name string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"sinks", name}, nil))
+	return getScopedJSON(context.Background(), baseURL, []string{"sinks", name})
 }
 
 func TestSink(ctx context.Context, baseURL, name string) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"sinks", name, "test"}, nil), nil)
+	return postScopedJSON(ctx, baseURL, []string{"sinks", name, "test"}, nil)
 }
 
 func DeleteDLQItem(ctx context.Context, baseURL, id string) ([]byte, error) {
-	return deleteJSON(ctx, buildURL(baseURL, []string{"dlq", id}, nil), "")
+	return deleteScopedJSON(ctx, baseURL, []string{"dlq", id}, "")
 }
 
 func PublishBlueprint(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"schema", "blueprint"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"schema", "blueprint"}, payload)
 }
 
 func ListBlueprints(ctx context.Context, baseURL string) ([]byte, error) {
-	return getJSON(buildURL(baseURL, []string{"schema", "blueprint"}, nil))
+	return getScopedJSON(ctx, baseURL, []string{"schema", "blueprint"})
 }
 
 func CreateAPIKey(ctx context.Context, baseURL string, payload []byte) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"keys"}, nil), payload)
+	return postScopedJSON(ctx, baseURL, []string{"keys"}, payload)
 }
 
 func RevokeAPIKey(ctx context.Context, baseURL, id string) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"keys", id, "revoke"}, nil), nil)
+	return postScopedJSON(ctx, baseURL, []string{"keys", id, "revoke"}, nil)
 }
 
 func RotateAPIKey(ctx context.Context, baseURL, id string) ([]byte, error) {
-	return postJSON(ctx, buildURL(baseURL, []string{"keys", id, "rotate"}, nil), nil)
+	return postScopedJSON(ctx, baseURL, []string{"keys", id, "rotate"}, nil)
 }
 
 func WatchStream(ctx context.Context, baseURL string, filters map[string]string) (io.ReadCloser, error) {
-	target := buildURL(baseURL, []string{"tail"}, valuesFromStringMap(filters))
+	scope := scopeFromContext(ctx)
+	target := buildScopedURL(baseURL, scope.Collector, []string{"tail"}, valuesFromStringMap(filters))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(0).Do(req)
@@ -622,14 +629,20 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func getJSON(rawURL string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
+func getScopedJSON(ctx context.Context, baseURL string, segments []string) ([]byte, error) {
+	return getScopedJSONWithQuery(ctx, baseURL, segments, nil)
+}
+
+func getScopedJSONWithQuery(ctx context.Context, baseURL string, segments []string, query url.Values) ([]byte, error) {
+	scope := scopeFromContext(ctx)
+	rawURL := buildScopedURL(baseURL, scope.Collector, segments, query)
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(req)
@@ -647,16 +660,20 @@ func getJSON(rawURL string) ([]byte, error) {
 	return body, nil
 }
 
-func postJSON(ctx context.Context, rawURL string, payload []byte) ([]byte, error) {
+func postScopedJSON(ctx context.Context, baseURL string, segments []string, payload []byte) ([]byte, error) {
 	if payload == nil {
 		payload = []byte("{}")
 	}
+	scope := scopeFromContext(ctx)
+	rawURL := buildScopedURL(baseURL, scope.Collector, segments, nil)
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(req)
@@ -674,7 +691,7 @@ func postJSON(ctx context.Context, rawURL string, payload []byte) ([]byte, error
 	return body, nil
 }
 
-func deleteJSON(ctx context.Context, rawURL, reason string) ([]byte, error) {
+func deleteScopedJSON(ctx context.Context, baseURL string, segments []string, reason string) ([]byte, error) {
 	payload := []byte("{}")
 	if strings.TrimSpace(reason) != "" {
 		raw, err := json.Marshal(map[string]string{"reason": reason})
@@ -683,12 +700,16 @@ func deleteJSON(ctx context.Context, rawURL, reason string) ([]byte, error) {
 		}
 		payload = raw
 	}
+	scope := scopeFromContext(ctx)
+	rawURL := buildScopedURL(baseURL, scope.Collector, segments, nil)
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, rawURL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if err := applyAPIKeyAuth(req); err != nil {
+	if err := applyCollectorHeaders(req, scope, ""); err != nil {
 		return nil, err
 	}
 	resp, err := clientWithTimeout(defaultTimeout).Do(req)
@@ -860,7 +881,7 @@ func applyAPIKeyAuth(req *http.Request) error {
 
 func isLoopbackCLIHost(host string) bool {
 	switch strings.ToLower(strings.TrimSpace(host)) {
-	case "localhost", "127.0.0.1", "::1":
+	case "localhost", "127.0.0.1", "::1", "[::1]":
 		return true
 	default:
 		return false

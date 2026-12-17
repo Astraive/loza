@@ -98,8 +98,11 @@ func TestEmitSampleWritesOutputFile(t *testing.T) {
 
 func TestDLQListHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/dlq" {
+		if r.URL.Path != "/collectors/default/dlq" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Loza-Env") != "default" {
+			t.Fatalf("X-Loza-Env = %q, want default", r.Header.Get("X-Loza-Env"))
 		}
 		_, _ = w.Write([]byte(`{"events":[],"count":0}`))
 	}))
@@ -142,7 +145,7 @@ func TestDLQCommandsEscapeIDInRequestPath(t *testing.T) {
 				t.Fatalf("dlq %s: %v", tc.subcommand, err)
 			}
 
-			want := "/dlq/" + url.PathEscape(id) + tc.suffix
+			want := "/collectors/default/dlq/" + url.PathEscape(id) + tc.suffix
 			if gotPath != want {
 				t.Fatalf("path = %q, want %q", gotPath, want)
 			}
@@ -172,8 +175,8 @@ func TestReplayCommandUsesCollectorDLQAPIWithoutLocalDLQFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replay command failed when local DLQPath missing: %v", err)
 	}
-	if gotMethod != http.MethodPost || gotPath != "/dlq/replay" {
-		t.Fatalf("request = %s %s, want POST /dlq/replay", gotMethod, gotPath)
+	if gotMethod != http.MethodPost || gotPath != "/collectors/default/dlq/replay" {
+		t.Fatalf("request = %s %s, want POST /collectors/default/dlq/replay", gotMethod, gotPath)
 	}
 	if gotBody["service"] != "checkout" || gotBody["limit"] != float64(50) || gotBody["dry_run"] != true || gotBody["keep"] != true {
 		t.Fatalf("unexpected replay request body: %#v", gotBody)
@@ -203,8 +206,8 @@ func TestReplayCommandSourceFlagReadsLocalNDJSON(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("replay --source: %v", err)
 	}
-	if gotPath != "/events" {
-		t.Fatalf("expected --source replay to hit /events, got %s", gotPath)
+	if gotPath != "/collectors/default/events" {
+		t.Fatalf("expected --source replay to hit /collectors/default/events, got %s", gotPath)
 	}
 }
 
@@ -212,7 +215,7 @@ func TestDLQCommandFlagsForListReplayAndReplayAll(t *testing.T) {
 	t.Run("list sends filter and pagination query params", func(t *testing.T) {
 		var gotQuery url.Values
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/dlq" {
+			if r.URL.Path != "/collectors/default/dlq" {
 				t.Fatalf("unexpected path %s", r.URL.Path)
 			}
 			gotQuery = r.URL.Query()
@@ -253,8 +256,8 @@ func TestDLQCommandFlagsForListReplayAndReplayAll(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("dlq replay: %v", err)
 		}
-		if gotPath != "/dlq/dlq_9/replay" {
-			t.Fatalf("path = %s, want /dlq/dlq_9/replay", gotPath)
+		if gotPath != "/collectors/default/dlq/dlq_9/replay" {
+			t.Fatalf("path = %s, want /collectors/default/dlq/dlq_9/replay", gotPath)
 		}
 		if gotBody["dry_run"] != true || gotBody["keep"] != true {
 			t.Fatalf("unexpected replay item body: %#v", gotBody)
@@ -264,7 +267,7 @@ func TestDLQCommandFlagsForListReplayAndReplayAll(t *testing.T) {
 	t.Run("replay-all sends filters dry-run and keep", func(t *testing.T) {
 		var gotBody map[string]any
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/dlq/replay" {
+			if r.URL.Path != "/collectors/default/dlq/replay" {
 				t.Fatalf("unexpected path %s", r.URL.Path)
 			}
 			_ = json.NewDecoder(r.Body).Decode(&gotBody)
@@ -291,8 +294,11 @@ func TestEmitSampleSendsAPIKeyFromEnv(t *testing.T) {
 
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/events" {
+		if r.URL.Path != "/collectors/default/events" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Loza-Env") != "default" {
+			t.Fatalf("X-Loza-Env = %q, want default", r.Header.Get("X-Loza-Env"))
 		}
 		gotAuth = r.Header.Get("Authorization")
 		w.WriteHeader(http.StatusAccepted)
@@ -313,7 +319,7 @@ func TestEmitSampleSendsAPIKeyFromEnv(t *testing.T) {
 
 func TestSchemaListHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/schema" {
+		if r.URL.Path != "/collectors/default/schema" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		_, _ = w.Write([]byte(`{"registry":[]}`))
@@ -341,7 +347,7 @@ func TestSchemaFetchValidatesLocalSpecRepo(t *testing.T) {
 
 func TestAuditPIIHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/audit/pii" {
+		if r.URL.Path != "/collectors/default/audit/pii" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		if r.Method != http.MethodPost {
@@ -417,14 +423,14 @@ func TestDoctorChecksCortexWhenConfigured(t *testing.T) {
 		switch r.URL.Path {
 		case "/health", "/ready":
 			w.WriteHeader(http.StatusOK)
-		case "/status":
+		case "/collectors/default/status":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/validate":
+		case "/collectors/default/validate":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"valid":true}`))
-		case "/query":
+		case "/collectors/default/query":
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"columns":["1"],"rows":[[1]]}`))
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
 		case "/metrics":
 			_, _ = w.Write([]byte("loza_collector_events_accepted_total 1\n"))
 		default:
@@ -680,8 +686,11 @@ func TestRunCortexGraphMalformedResponseReturnsError(t *testing.T) {
 
 func TestStatusHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/status" {
+		if r.URL.Path != "/collectors/default/status" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Loza-Env") != "default" {
+			t.Fatalf("X-Loza-Env = %q, want default", r.Header.Get("X-Loza-Env"))
 		}
 		_, _ = w.Write([]byte(`{"status":"ok","uptime":"5m","events_accepted":100}`))
 	}))
@@ -695,7 +704,7 @@ func TestStatusHitsCollectorAPI(t *testing.T) {
 
 func TestSinksListHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sinks" {
+		if r.URL.Path != "/collectors/default/sinks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		_, _ = w.Write([]byte(`{"sinks":[{"name":"duckdb","type":"primary","health":"ok"}]}`))
@@ -710,7 +719,7 @@ func TestSinksListHitsCollectorAPI(t *testing.T) {
 
 func TestSinksEmptyFirstArgumentDoesNotPanic(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sinks" {
+		if r.URL.Path != "/collectors/default/sinks" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		_, _ = w.Write([]byte(`{"sinks":[]}`))
@@ -727,7 +736,7 @@ func TestSinksEmptyFirstArgumentDoesNotPanic(t *testing.T) {
 
 func TestSinksTestHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sinks/duckdb/test" {
+		if r.URL.Path != "/collectors/default/sinks/duckdb/test" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		if r.Method != http.MethodPost {
@@ -909,7 +918,7 @@ func TestIncidentCommandParsesFlagsAroundID(t *testing.T) {
 
 func TestSinksShowHitsCollectorAPI(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/sinks/duckdb" {
+		if r.URL.Path != "/collectors/default/sinks/duckdb" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		if r.Method != http.MethodGet {
@@ -986,10 +995,12 @@ func TestGraphServiceHitsCortexAPI(t *testing.T) {
 
 func TestDebugEventQueriesCollector(t *testing.T) {
 	var gotBody map[string]any
+	var gotEnv string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/query" {
+		if r.URL.Path != "/collectors/default/lql/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
+		gotEnv = r.Header.Get("X-Loza-Env")
 		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
 			t.Fatalf("decode request body: %v", err)
 		}
@@ -1001,23 +1012,28 @@ func TestDebugEventQueriesCollector(t *testing.T) {
 	if err := DebugCommand(context.Background(), cfg, []string{"event", "evt_1"}); err != nil {
 		t.Fatalf("debug event: %v", err)
 	}
-	if _, hasQuery := gotBody["query"]; hasQuery {
-		t.Fatalf("debug event must not send raw query field: %#v", gotBody)
+	if gotEnv != "default" {
+		t.Fatalf("X-Loza-Env = %q, want default", gotEnv)
 	}
-	if _, hasSQL := gotBody["sql"]; hasSQL {
-		t.Fatalf("debug event must not send raw sql field: %#v", gotBody)
+	if gotBody["query"] != "from events | where event_id = $event_id | limit 1" {
+		t.Fatalf("unexpected debug event LQL query: %#v", gotBody["query"])
 	}
-	if gotBody["event_id"] != "evt_1" || gotBody["limit"] != float64(1) {
-		t.Fatalf("unexpected debug event request body: %#v", gotBody)
+	if gotBody["limit"] != float64(1) {
+		t.Fatalf("unexpected debug event limit: %#v", gotBody["limit"])
+	}
+	params, _ := gotBody["parameters"].(map[string]any)
+	evtParam, _ := params["event_id"].(map[string]any)
+	if evtParam["type"] != "string" || evtParam["value"] != "evt_1" {
+		t.Fatalf("unexpected debug event parameters: %#v", params)
 	}
 }
 
 func TestDebugPipelineShowsStatus(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/status":
+		case "/collectors/default/status":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/sinks":
+		case "/collectors/default/sinks":
 			_, _ = w.Write([]byte(`{"sinks":[]}`))
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
@@ -1033,10 +1049,12 @@ func TestDebugPipelineShowsStatus(t *testing.T) {
 
 func TestExportAcceptsOutputFlag(t *testing.T) {
 	var gotBody map[string]any
+	var gotEnv string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/query" {
+		if r.URL.Path != "/collectors/default/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
+		gotEnv = r.Header.Get("X-Loza-Env")
 		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
 			t.Fatalf("decode request body: %v", err)
 		}
@@ -1048,6 +1066,9 @@ func TestExportAcceptsOutputFlag(t *testing.T) {
 	cfg := config.Config{CollectorURL: srv.URL}
 	if err := ExportCommand(cfg, []string{"--output", path, "--limit", "50"}); err != nil {
 		t.Fatalf("export: %v", err)
+	}
+	if gotEnv != "default" {
+		t.Fatalf("X-Loza-Env = %q, want default", gotEnv)
 	}
 	if _, hasQuery := gotBody["query"]; hasQuery {
 		t.Fatalf("export must not send raw query field: %#v", gotBody)
@@ -1186,9 +1207,9 @@ func TestCommandsRejectPathInjectionIDs(t *testing.T) {
 func TestDebugPipelineReportsFetchSinksError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/status":
+		case "/collectors/default/status":
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/sinks":
+		case "/collectors/default/sinks":
 			http.Error(w, "sinks unavailable", http.StatusInternalServerError)
 		default:
 			t.Fatalf("unexpected path %s", r.URL.Path)
@@ -1409,7 +1430,7 @@ func TestStreamLinesCleanEOFReturnsNil(t *testing.T) {
 
 func TestTailCommandPropagatesStreamError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tail" {
+		if r.URL.Path != "/collectors/default/tail" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		// Declaring more bytes than we write makes the connection close
@@ -1511,7 +1532,7 @@ func TestStreamLinesMissingFieldsDoNotRenderNil(t *testing.T) {
 
 func TestWatchCommandMissingFieldsDoNotRenderNil(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tail" {
+		if r.URL.Path != "/collectors/default/tail" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		_, _ = w.Write([]byte(`{"event":"watch.event"}` + "\n"))
@@ -1588,7 +1609,7 @@ func TestParseBlueprintColumnsRejectsInvalidColumns(t *testing.T) {
 func TestBlueprintAddSendsTrimmedColumns(t *testing.T) {
 	var gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/schema/blueprint" {
+		if r.URL.Path != "/collectors/default/schema/blueprint" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		body, err := io.ReadAll(r.Body)

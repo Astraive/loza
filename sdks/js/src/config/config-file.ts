@@ -1,17 +1,18 @@
 /**
  * YAML-based config file loading for the JS/TS SDK.
  *
- * Implements the 4-layer config precedence:
+ * Implements the 4-layer config precedence (lowest to highest):
  *   1. loza-js.defaults.yaml  (committed SDK defaults)
- *   2. .loza-js.yaml / loza.yaml  (user overrides)
- *   3. Environment variables (including LOZA_DSN)
- *   4. Code-level config (builder)
+ *   2. .loza-js.yaml / loza.yaml / ~/.loza/config.yaml  (user overrides)
+ *   3. Code-level config (passed to fromEnv/newClient)
+ *   4. Environment variables (LOZA_*, including LOZA_DSN)
  *
  * Uses a simple built-in YAML parser (flat key: value + one level of nesting)
  * to avoid external dependencies.
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from './config.ts';
@@ -158,7 +159,7 @@ function findDefaultsPath(): string | null {
 
 /**
  * Find the path to user config file.
- * Search order: LOZA_JS_CONFIG env, .loza-js.yaml in cwd, loza.yaml in cwd.
+ * Search order: LOZA_JS_CONFIG env, .loza-js.yaml in cwd, loza.yaml in cwd, ~/.loza/config.yaml.
  */
 function findUserConfigPath(): string | null {
   const envOverride = process.env.LOZA_JS_CONFIG?.trim();
@@ -169,6 +170,16 @@ function findUserConfigPath(): string | null {
 
   const lozaCandidate = join(process.cwd(), 'loza.yaml');
   if (existsSync(lozaCandidate)) return lozaCandidate;
+
+  try {
+    const home = process.env.HOME?.trim() || homedir();
+    if (home) {
+      const homeCandidate = join(home, '.loza', 'config.yaml');
+      if (existsSync(homeCandidate)) return homeCandidate;
+    }
+  } catch {
+    // Home directory unavailable
+  }
 
   return null;
 }
@@ -244,10 +255,10 @@ export function loadFileConfig(): YamlRecord {
 export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
   const cfg = { ...base };
 
-  // Resolve a loza:// collector_url through the shared DSN applicator first.
+  // Resolve a loza:// collector_url / collector_endpoint through the shared DSN applicator first.
   // Explicit YAML fields applied below then override DSN-derived values, just
   // as explicit env vars and code options are applied after a DSN elsewhere.
-  const collectorRaw = raw.collector_url;
+  const collectorRaw = raw.collector_url ?? raw.collector_endpoint;
   let dsnApplied = false;
   if (typeof collectorRaw === 'string' && collectorRaw.startsWith('loza://')) {
     try {
@@ -260,7 +271,10 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
 
   // ── Top-level scalar fields ────────────────────────────────────────────────
 
-  if (!dsnApplied) applyString(raw, cfg, 'collector_url', 'collectorUrl');
+  if (!dsnApplied) {
+    applyString(raw, cfg, 'collector_endpoint', 'collectorUrl');
+    applyString(raw, cfg, 'collector_url', 'collectorUrl');
+  }
   applyString(raw, cfg, 'service_name', 'service');
   applyString(raw, cfg, 'service', 'service');
   applyString(raw, cfg, 'service_version', 'version');
@@ -269,6 +283,7 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
   applyString(raw, cfg, 'release', 'release');
   applyString(raw, cfg, 'namespace', 'namespace');
   applyString(raw, cfg, 'api_key', 'apiKey');
+  applyString(raw, cfg, 'log_level', 'level');
   applyString(raw, cfg, 'level', 'level');
   applyString(raw, cfg, 'duplicate_policy', 'duplicatePolicy');
 
