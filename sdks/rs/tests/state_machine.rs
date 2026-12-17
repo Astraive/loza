@@ -101,7 +101,7 @@ fn handles_and_links_cannot_mutate_an_emitted_event() {
 }
 
 #[test]
-fn handles_can_complete_a_finished_event_before_emit() {
+fn handles_cannot_mutate_a_finished_event_before_emit() {
     let logger = New(Config::test("checkout").with_sink(SinkConfig::Noop));
     let mut ctx = logger.start_event(Params::new("finished.handles"));
     let process = ctx.start_process("process");
@@ -113,9 +113,9 @@ fn handles_can_complete_a_finished_event_before_emit() {
     timer.stop(&mut ctx, &[]);
     group.finish(&mut ctx, &[]);
 
-    assert_eq!(ctx.processes.len(), 1);
-    assert_eq!(ctx.timers.len(), 1);
-    assert_eq!(ctx.groups.len(), 1);
+    assert_eq!(ctx.processes.len(), 0);
+    assert_eq!(ctx.timers.len(), 0);
+    assert_eq!(ctx.groups.len(), 0);
     assert_eq!(ctx.lifecycle_state(), "finished");
 }
 #[test]

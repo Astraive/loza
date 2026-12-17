@@ -73,12 +73,15 @@ func publicGraphQLResolverError(err error) (error, bool) {
 }
 
 func NewGraphQLServer(cfg *config.Config, stor storage.Storage) *GraphQLServer {
-	return newGraphQLServer(cfg, stor, graph.NewVersionedGraphStore(stor.Graph()))
+	return newGraphQLServer(cfg, stor, graph.NewVersionedGraphStore(stor.Graph()), nil)
 }
 
-func newGraphQLServer(cfg *config.Config, stor storage.Storage, graphStore *graph.VersionedGraphStore) *GraphQLServer {
+func newGraphQLServer(cfg *config.Config, stor storage.Storage, graphStore *graph.VersionedGraphStore, sharedBuilder *graph.Builder) *GraphQLServer {
 	topology := topology.NewResolver(stor.Topology())
-	graphBuilder := graph.NewBuilder(graphStore)
+	graphBuilder := sharedBuilder
+	if graphBuilder == nil {
+		graphBuilder = graph.NewBuilder(graphStore)
+	}
 	matching, err := matcher.NewConfiguredSignatureMatcher(stor.Signatures(), cfg.Matcher)
 	if err != nil {
 		matching = matcher.NewSignatureMatcher(stor.Signatures())

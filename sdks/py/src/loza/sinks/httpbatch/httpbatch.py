@@ -69,6 +69,7 @@ class HTTPBatchSink:
     max_delay: float = DEFAULT_MAX_DELAY_MS / 1000.0
     enable_compression: bool = DEFAULT_COMPRESSION
     ndjson: bool = DEFAULT_NDJSON
+    headers: dict[str, str] = field(default_factory=dict)
     batch_size: int = DEFAULT_BATCH_SIZE
     flush_interval_ms: int = DEFAULT_FLUSH_INTERVAL_MS
     max_queue_size: int = DEFAULT_MAX_QUEUE_SIZE
@@ -229,7 +230,7 @@ class HTTPBatchSink:
 
     def write_batch(self, encoded_events: Iterable[str]) -> None:
         events_list = list(encoded_events)
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(self.headers)
 
         if self.ndjson:
             if not events_list:

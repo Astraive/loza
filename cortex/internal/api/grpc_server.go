@@ -53,6 +53,9 @@ func NewGRPCServer(cfg *config.Config, stor storage.Storage, graphStore ...stora
 		sharedGraphStore = graph.NewVersionedGraphStore(stor.Graph())
 	}
 	graphBuilder := graph.NewBuilder(sharedGraphStore)
+	if cfg != nil {
+		graphBuilder.WithDefaultMaxDepth(cfg.Reconstructor.Graph.DefaultMaxDepth)
+	}
 	matching, err := matcher.NewConfiguredSignatureMatcher(stor.Signatures(), cfg.Matcher)
 	if err != nil {
 		log.Warn().Err(err).Str("mode", cfg.Matcher.Mode).Msg("Matcher mode unavailable, falling back to Go matcher")

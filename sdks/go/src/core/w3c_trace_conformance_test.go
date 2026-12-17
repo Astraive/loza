@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"go.opentelemetry.io/otel/trace"
 )
 
 type w3cConformanceFixture struct {
@@ -198,25 +196,16 @@ func TestW3CTraceContextOTelInteropAndStandaloneFallback(t *testing.T) {
 		t.Fatalf("expected valid standalone traceparent even before Emit(), got %q", tp)
 	}
 
-	// 2. OTel interop mode: active valid OTel span takes precedence for traceparent.
-	otelTraceID, err := trace.TraceIDFromHex("4bf92f3577b34da6a3ce929d0e0e4736")
-	if err != nil {
-		t.Fatal(err)
-	}
-	otelSpanID, err := trace.SpanIDFromHex("00f067aa0ba902b7")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    otelTraceID,
-		SpanID:     otelSpanID,
-		TraceFlags: trace.FlagsSampled,
-	})
-	otelCtx := trace.ContextWithSpanContext(ctx, sc)
-	otelHeaders := InjectHTTPHeaderCarrier(otelCtx, http.Header{})
+	// 2. Pluggable trace injector hook (e.g. OTel bridge) takes precedence for traceparent.
+	t.Cleanup(func() { RegisterTraceInjector(nil) })
 	want := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-	if got := otelHeaders.Get("traceparent"); got != want {
-		t.Errorf("OTel interop traceparent = %q, want %q", got, want)
+	RegisterTraceInjector(func(_ context.Context, h http.Header) bool {
+		h.Set("traceparent", want)
+		return true
+	})
+	hookHeaders := InjectHTTPHeaderCarrier(ctx, http.Header{})
+	if got := hookHeaders.Get("traceparent"); got != want {
+		t.Errorf("hook interop traceparent = %q, want %q", got, want)
 	}
 }
 

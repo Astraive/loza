@@ -55,7 +55,7 @@ linters:
       - path: (^|/)collector/(cmd/loza-collector/(event_governance|processor_concurrency_test|schema_audit_handlers|stress_test)|cmd/loza-worker/fanout|internal/auth/(keys|ratelimit_test)|internal/database/database_test|internal/processing/processor|internal/sinks/internal/projection/scanner)\.go$
         linters:
           - staticcheck
-      - path: (^|/)collector/(cmd/loza-collector/(config|server|spool)|internal/queue/queue|internal/sinks/internal/projection/scanner)\.go$
+      - path: (^|/)collector/(cmd/loza-collector/(config|server|spool|state)|internal/queue/queue|internal/sinks/internal/projection/scanner)\.go$
         linters:
           - unused
       - path: (^|/)cortex/internal/(config/config_test|memory/evolver_test)\.go$
