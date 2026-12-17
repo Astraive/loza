@@ -67,6 +67,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e',
       batchSize: 1,        // flush immediately
       flushIntervalMs: 100,
       retries: 2,
@@ -116,6 +117,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e-gzip',
       enableCompression: true,
       batchSize: 1,
       flushIntervalMs: 100,
@@ -160,6 +162,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const acks: any[] = [];
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
+      service: 'loza-js-e2e-batch',
       batchSize: 10,       // batch up to 10
       apiKey: COLLECTOR_API_KEY,
       flushIntervalMs: 500,

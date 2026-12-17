@@ -76,17 +76,21 @@ func stampAuthorizedOwnership(payload map[string]any, scope publichttp.Authorize
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
 		return false, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
-	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	if scope.Environment != "" {
+		if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
+			return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+		}
 	}
 	modified := false
 	if existing, exists := payload[collectorOwnershipColumn]; !exists || existing != scope.Name {
 		payload[collectorOwnershipColumn] = scope.Name
 		modified = true
 	}
-	if existing, exists := payload[environmentOwnershipColumn]; !exists || existing != scope.Environment {
-		payload[environmentOwnershipColumn] = scope.Environment
-		modified = true
+	if scope.Environment != "" {
+		if existing, exists := payload[environmentOwnershipColumn]; !exists || existing != scope.Environment {
+			payload[environmentOwnershipColumn] = scope.Environment
+			modified = true
+		}
 	}
 	return modified, nil
 }

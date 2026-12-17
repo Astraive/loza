@@ -755,6 +755,21 @@ func TestPrepareEventOwnershipStampingAndUnscopedSafety(t *testing.T) {
 			}
 		})
 	}
+
+	// Scoped context with empty environment (e.g. legacy /events without X-Loza-Env)
+	// stamps collector while preserving the event's own environment.
+	noEnvCtx := publichttp.WithAuthorizedCollector(context.Background(), "collector-a", "")
+	preserved, gerr := state.prepareEvent(noEnvCtx, []byte(`{"event":"checkout.created","service":"checkout","environment":"production"}`))
+	if gerr != nil {
+		t.Fatalf("empty-env scope prepareEvent error: %v", gerr)
+	}
+	var preservedPayload map[string]any
+	if err := json.Unmarshal(preserved, &preservedPayload); err != nil {
+		t.Fatalf("decode preserved event: %v", err)
+	}
+	if preservedPayload[collectorOwnershipColumn] != "collector-a" || preservedPayload[environmentOwnershipColumn] != "production" {
+		t.Fatalf("preserved ownership = %#v, want collector-a/production", preservedPayload)
+	}
 }
 
 func TestCanonicalIngestStillRejectsMissingScope(t *testing.T) {
