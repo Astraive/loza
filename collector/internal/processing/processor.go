@@ -1720,7 +1720,7 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 // redactMapInPlace recursively redacts sensitive fields in data without
 // allocating copies of untouched maps or slices, returning true if any field
 // was modified.
-func (p *Processor) redactMapInPlace(data map[string]interface{}, prefix string) bool {
+func (p *Processor) redactMapInPlace(data map[string]any, prefix string) bool {
 	allowlistMode := len(p.cfg.Privacy.Allowlist) > 0
 	if !allowlistMode && len(p.cfg.Privacy.Blocklist) == 0 {
 		return false
@@ -1766,14 +1766,14 @@ func (p *Processor) redactMapInPlace(data map[string]interface{}, prefix string)
 }
 
 // redactArrayInPlace recursively redacts sensitive fields in an array in place.
-func (p *Processor) redactArrayInPlace(arr []interface{}, prefix string) bool {
+func (p *Processor) redactArrayInPlace(arr []any, prefix string) bool {
 	modified := false
 	for _, item := range arr {
-		if nested, ok := item.(map[string]interface{}); ok {
+		if nested, ok := item.(map[string]any); ok {
 			if p.redactMapInPlace(nested, prefix) {
 				modified = true
 			}
-		} else if nestedArr, ok := item.([]interface{}); ok {
+		} else if nestedArr, ok := item.([]any); ok {
 			if p.redactArrayInPlace(nestedArr, prefix) {
 				modified = true
 			}

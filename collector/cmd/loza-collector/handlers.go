@@ -238,7 +238,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		if gerr := s.prepareParsedEvent(r.Context(), ev, schemaEnabled); gerr != nil {
+		if gerr := s.prepareParsedEvent(r.Context(), ev, false); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			outcomes[i] = ingestEventOutcome{
 				kind:    outcomeInvalid,
@@ -540,9 +540,6 @@ func (s *collectorState) validateEventContract(ev *processing.ParsedEvent, expec
 		return "invalid_json", true
 	}
 	payload := ev.Data
-	if normalizeCanonicalAliases(payload) {
-		ev.Dirty = true
-	}
 	if schemaVersion, _ := payload["schema_version"].(string); schemaVersion != "" && schemaVersion != expectedSchemaVersion {
 		return "unsupported_schema_version", true
 	}
@@ -901,7 +898,7 @@ func (s *collectorState) handleIngestBatchDetailed(ctx context.Context, rawEvent
 				continue
 			}
 		}
-		if gerr := s.prepareParsedEvent(ctx, ev, schemaEnabled); gerr != nil {
+		if gerr := s.prepareParsedEvent(ctx, ev, false); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			report.Invalid++
 			report.Response.AddInvalid(i, eventID, gerr.Code, gerr.Message)

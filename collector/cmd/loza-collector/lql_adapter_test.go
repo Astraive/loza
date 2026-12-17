@@ -1402,6 +1402,14 @@ func TestLQLStdioPoolPlanCacheHitAndDefensiveCopy(t *testing.T) {
 
 func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing.T) {
 	pool := newMockLQLStdioCompiler(t)
+	customSchemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:   "clickhouse",
+		Table:     "custom_events",
+		RawColumn: "raw",
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
 
 	customSchemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
 		Backend:   "clickhouse",
