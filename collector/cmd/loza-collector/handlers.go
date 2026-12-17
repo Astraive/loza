@@ -91,6 +91,9 @@ func stampAuthorizedOwnership(payload map[string]any, scope publichttp.Authorize
 			payload[environmentOwnershipColumn] = scope.Environment
 			modified = true
 		}
+	} else if _, exists := payload[environmentOwnershipColumn]; !exists {
+		payload[environmentOwnershipColumn] = ""
+		modified = true
 	}
 	return modified, nil
 }
