@@ -3,334 +3,210 @@ package main
 import (
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/astraive/loza/collector/internal/database"
 )
 
 const (
+	lqlSchemaVersionV1  = "v1"
 	lqlMaxSchemaFields  = 512
 	lqlMaxSchemaNameLen = 128
 )
 
-type lqlSchemaFieldSpec struct {
-	name       string
-	fieldType  string
-	structured bool
+// LQLSchemaDocument matches the LQL protocol v1 schema document contract
+// parsed by Schema::from_document in lql/src/schema.rs.
+type LQLSchemaDocument struct {
+	SchemaVersion string                     `json:"schema_version"`
+	Sources       map[string]LQLSchemaSource `json:"sources"`
 }
 
-var defaultIdentityLQLFields = []lqlSchemaFieldSpec{
-	{name: "collector", fieldType: "string"},
-	{name: "duration_ms", fieldType: "float"},
-	{name: "environment", fieldType: "string"},
-	{name: "event", fieldType: "string"},
-	{name: "event_id", fieldType: "string"},
-	{name: "host", fieldType: "string"},
-	{name: "incident_id", fieldType: "string"},
-	{name: "level", fieldType: "string"},
-	{name: "method", fieldType: "string"},
-	{name: "outcome", fieldType: "string"},
-	{name: "path", fieldType: "string"},
-	{name: "region", fieldType: "string"},
-	{name: "request_id", fieldType: "string"},
-	{name: "service", fieldType: "string"},
-	{name: "span_id", fieldType: "string"},
-	{name: "status_code", fieldType: "int"},
-	{name: "timestamp", fieldType: "timestamp"},
-	{name: "trace_id", fieldType: "string"},
+// LQLSchemaSource declares one logical source (such as "events") and its
+// physical table and projected fields.
+type LQLSchemaSource struct {
+	Physical    string           `json:"physical"`
+	RowIdentity string           `json:"row_identity,omitempty"`
+	Fields      []LQLSchemaField `json:"fields"`
 }
 
-var plaintextRawLQLFields = []lqlSchemaFieldSpec{
-	{name: "attrs", fieldType: "object", structured: true},
-	{name: "deployment_id", fieldType: "string"},
-	{name: "error.code", fieldType: "string"},
-	{name: "error.message", fieldType: "string"},
-	{name: "error.type", fieldType: "string"},
-	{name: "event_state", fieldType: "string"},
-	{name: "event_version", fieldType: "string"},
-	{name: "finished_at", fieldType: "timestamp"},
-	{name: "kind", fieldType: "string"},
-	{name: "message", fieldType: "string"},
-	{name: "release", fieldType: "string"},
-	{name: "schema_version", fieldType: "string"},
-	{name: "sdk_name", fieldType: "string"},
-	{name: "sdk_version", fieldType: "string"},
-	{name: "started_at", fieldType: "timestamp"},
-	{name: "user.email", fieldType: "string"},
-	{name: "user.id", fieldType: "string"},
-	{name: "user_agent", fieldType: "string"},
-	{name: "version", fieldType: "string"},
+// LQLSchemaField declares one logical LQL field and its physical mapping.
+type LQLSchemaField struct {
+	Name        string            `json:"name"`
+	FieldType   string            `json:"field_type"`
+	Nullable    bool              `json:"nullable"`
+	Physical    LQLSchemaPhysical `json:"physical"`
+	Sensitivity string            `json:"sensitivity,omitempty"`
+	Structured  bool              `json:"structured,omitempty"`
+}
+
+// LQLSchemaPhysical maps a logical field to a physical table column and storage mode.
+type LQLSchemaPhysical struct {
+	Source  string `json:"source,omitempty"`
+	Column  string `json:"column"`
+	Storage string `json:"storage"`
+}
+
+type lqlSchemaInput struct {
+	Backend     string
+	Table       string
+	RawColumn   string
+	StoreRaw    bool
+	EncryptRaw  bool
+	Schema      map[string]string
+	ColumnTypes map[string]string
+}
+
+var defaultIdentityDuckDBSchema = map[string]string{
+	"collector":   "collector",
+	"duration_ms": "duration_ms",
+	"environment": "environment",
+	"event":       "event",
+	"event_id":    "event_id",
+	"host":        "host",
+	"incident_id": "incident_id",
+	"level":       "level",
+	"method":      "method",
+	"outcome":     "outcome",
+	"path":        "path",
+	"region":      "region",
+	"request_id":  "request_id",
+	"service":     "service",
+	"span_id":     "span_id",
+	"status_code": "status_code",
+	"timestamp":   "timestamp",
+	"trace_id":    "trace_id",
+}
+
+var defaultIdentityDuckDBColumnTypes = map[string]string{
+	"duration_ms": "DOUBLE",
+	"status_code": "INTEGER",
+	"timestamp":   "TIMESTAMP",
 }
 
 // buildCollectorLQLSchema constructs a versioned v1 LQL schema document
 // matching the collector's active DuckDB table layout (withOwnershipProjections
 // and ensureSchemaContext). Raw-backed fields are excluded whenever encryptRaw
 // is true or store_raw is disabled.
-func buildCollectorLQLSchema(cfg collectorConfig, encryptRaw bool) map[string]any {
-	table := strings.TrimSpace(cfg.duckDBTable)
-	if table == "" {
-		table = "events"
-	}
-
-	seen := make(map[string]struct{})
-	fields := make([]map[string]any, 0, len(cfg.duckDBSchema)+len(defaultIdentityLQLFields))
-
-	if len(cfg.duckDBSchema) == 0 {
-		for _, spec := range defaultIdentityLQLFields {
-			seen[spec.name] = struct{}{}
-			fields = append(fields, map[string]any{
-				"name":        spec.name,
-				"field_type":  spec.fieldType,
-				"nullable":    true,
-				"sensitivity": "public",
-				"structured":  spec.structured,
-				"physical": map[string]any{
-					"column":  spec.name,
-					"source":  "events",
-					"storage": "projection",
-				},
-			})
-		}
-	} else {
+func buildCollectorLQLSchema(cfg collectorConfig, encryptRaw bool) *LQLSchemaDocument {
+	schemaMap := defaultIdentityDuckDBSchema
+	columnTypes := defaultIdentityDuckDBColumnTypes
+	if len(cfg.duckDBSchema) > 0 {
 		projectedCfg := withOwnershipProjections(cfg)
-		columns := make([]string, 0, len(projectedCfg.duckDBSchema))
-		for col := range projectedCfg.duckDBSchema {
-			columns = append(columns, col)
-		}
-		sort.Strings(columns)
-
-		for _, col := range columns {
-			path := strings.TrimSpace(projectedCfg.duckDBSchema[col])
-			if path == "" {
-				path = col
-			}
-			if _, exists := seen[path]; exists {
-				continue
-			}
-			seen[path] = struct{}{}
-
-			sqlType := projectedCfg.duckDBColumnTypes[path]
-			if sqlType == "" {
-				sqlType = projectedCfg.duckDBColumnTypes[col]
-			}
-			fields = append(fields, map[string]any{
-				"name":        path,
-				"field_type":  duckDBSQLTypeToLQLFieldType(sqlType),
-				"nullable":    true,
-				"sensitivity": "public",
-				"structured":  false,
-				"physical": map[string]any{
-					"column":  col,
-					"source":  "events",
-					"storage": "projection",
-				},
-			})
-		}
+		schemaMap = projectedCfg.duckDBSchema
+		columnTypes = projectedCfg.duckDBColumnTypes
 	}
-
-	if !encryptRaw && cfg.duckDBStoreRaw {
-		rawCol := strings.TrimSpace(cfg.duckDBRawColumn)
-		if rawCol == "" {
-			rawCol = "raw"
-		}
-		for _, spec := range plaintextRawLQLFields {
-			if _, exists := seen[spec.name]; exists {
-				continue
-			}
-			seen[spec.name] = struct{}{}
-			fields = append(fields, map[string]any{
-				"name":        spec.name,
-				"field_type":  spec.fieldType,
-				"nullable":    true,
-				"sensitivity": "public",
-				"structured":  spec.structured,
-				"physical": map[string]any{
-					"column":  rawCol,
-					"source":  "events",
-					"storage": "raw",
-				},
-			})
-		}
-	}
-
-	sort.Slice(fields, func(i, j int) bool {
-		return fields[i]["name"].(string) < fields[j]["name"].(string)
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     "duckdb",
+		Table:       cfg.duckDBTable,
+		RawColumn:   cfg.duckDBRawColumn,
+		StoreRaw:    cfg.duckDBStoreRaw,
+		EncryptRaw:  encryptRaw,
+		Schema:      schemaMap,
+		ColumnTypes: columnTypes,
 	})
-
-	return map[string]any{
-		"schema_version": "v1",
-		"sources": map[string]any{
-			"events": map[string]any{
-				"physical":     table,
-				"row_identity": "event_id",
-				"fields":       fields,
-			},
-		},
+	if err != nil {
+		return nil
 	}
-}
-
-func duckDBSQLTypeToLQLFieldType(sqlType string) string {
-	normalized := strings.ToUpper(strings.TrimSpace(sqlType))
-	if idx := strings.IndexByte(normalized, '('); idx >= 0 {
-		normalized = strings.TrimSpace(normalized[:idx])
-	}
-	switch {
-	case normalized == "INT" || normalized == "INTEGER" || normalized == "BIGINT" ||
-		normalized == "SMALLINT" || normalized == "TINYINT" || normalized == "HUGEINT" ||
-		normalized == "UINTEGER" || normalized == "UBIGINT" || normalized == "USMALLINT" || normalized == "UTINYINT":
-		return "int"
-	case normalized == "DOUBLE" || normalized == "FLOAT" || normalized == "REAL":
-		return "float"
-	case normalized == "DECIMAL" || normalized == "NUMERIC":
-		return "decimal"
-	case normalized == "BOOL" || normalized == "BOOLEAN":
-		return "bool"
-	case strings.HasPrefix(normalized, "TIMESTAMP") || normalized == "DATETIME":
-		return "timestamp"
-	case normalized == "INTERVAL":
-		return "duration"
-	case normalized == "JSON":
-		return "object"
-	default:
-		return "string"
-	}
+	return doc
 }
 
 type lqlCanonicalField struct {
-	Name        string
-	FieldType   string
-	Nullable    bool
-	Sensitivity string
-	Structured  bool
+	name         string
+	fieldType    string
+	nullable     bool
+	structured   bool
+	duckDBColumn string
 }
 
-// canonicalLQLV1Fields mirrors lql/schemas/loza-v1.json so Collector can
-// synthesize a connection-specific v1 schema document without requiring an LQL
-// protocol change or database table migrations.
-var canonicalLQLV1Fields = []lqlCanonicalField{
-	{Name: "attrs", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "checkpoints", FieldType: "array<dynamic>", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "collector", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "delivery_attempts", FieldType: "int", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "deployment", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "deployment.environment", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "deployment.region", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "duration_ms", FieldType: "int", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "environment", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "error", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "error.cause", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "error.code", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "error.message", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "error.retriable", FieldType: "bool", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "error.stack", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "error.type", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "errors", FieldType: "array<dynamic>", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "event", FieldType: "string", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "event_id", FieldType: "string", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "event_state", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "event_version", FieldType: "string", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "finished_at", FieldType: "timestamp", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "groups", FieldType: "array<dynamic>", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "http.client_ip", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.host", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.method", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.path", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.route", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.status_code", FieldType: "int", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.url", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "http.user_agent", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "incident_id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "kind", FieldType: "string", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "level", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "links", FieldType: "array<dynamic>", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "message", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "method", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "organization", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "organization.id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "outcome", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "parent_span_id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "partial", FieldType: "bool", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "partial_reason", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "path", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "pii", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "pii.classification", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "pii.redacted", FieldType: "bool", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "pii.redaction_policy", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "processes", FieldType: "array<dynamic>", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "redaction", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "release", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "request_id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "resource", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "route", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "sampling", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "schema_version", FieldType: "string", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "sdk", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "sdk.language", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "sdk.name", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "sdk.version", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "service", FieldType: "dynamic", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "service.name", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "service.version", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "source", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "source.instance_id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "source.sdk", FieldType: "dynamic", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "source.sdk.name", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "source.sdk.version", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "span_id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "started_at", FieldType: "timestamp", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "status_code", FieldType: "int", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "tenant", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "tenant.id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "timers", FieldType: "array<dynamic>", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "timestamp", FieldType: "timestamp", Nullable: false, Sensitivity: "public", Structured: false},
-	{Name: "trace_flags", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "trace_id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "user", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "user.email", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "user.id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "user.plan", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "version", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
-	{Name: "workspace", FieldType: "object", Nullable: true, Sensitivity: "public", Structured: true},
-	{Name: "workspace.id", FieldType: "string", Nullable: true, Sensitivity: "public", Structured: false},
+// lqlCanonicalLozaV1Fields mirrors lql/schemas/loza-v1.json so unencrypted
+// raw-JSON connections preserve the full canonical LOZA v1 field catalog while
+// overriding physical table and column mappings for the active connection.
+var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
+	{name: "attrs", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "collector", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "delivery_attempts", fieldType: "int", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "deployment", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "deployment.environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "deployment.region", fieldType: "string", nullable: true, structured: false, duckDBColumn: "region"},
+	{name: "duration_ms", fieldType: "int", nullable: true, structured: false, duckDBColumn: "duration_ms"},
+	{name: "environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "error", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "error.cause", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "error.code", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "error.message", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "error.retriable", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "error.stack", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "error.type", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "errors", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "event", fieldType: "string", nullable: false, structured: false, duckDBColumn: "event_name"},
+	{name: "event_id", fieldType: "string", nullable: false, structured: false, duckDBColumn: "event_id"},
+	{name: "event_state", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "event_version", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
+	{name: "finished_at", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "groups", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "http", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "http.client_ip", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "http.host", fieldType: "string", nullable: true, structured: false, duckDBColumn: "host"},
+	{name: "http.method", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "http.path", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "http.route", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "http.status_code", fieldType: "int", nullable: true, structured: false, duckDBColumn: "http_status"},
+	{name: "http.url", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "http.user_agent", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "incident_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "incident_id"},
+	{name: "kind", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
+	{name: "level", fieldType: "string", nullable: true, structured: false, duckDBColumn: "level"},
+	{name: "links", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "message", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "method", fieldType: "string", nullable: true, structured: false, duckDBColumn: "http_method"},
+	{name: "organization", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "organization.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "outcome", fieldType: "string", nullable: true, structured: false, duckDBColumn: "outcome"},
+	{name: "partial", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "partial_reason", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "path", fieldType: "string", nullable: true, structured: false, duckDBColumn: "http_path"},
+	{name: "pii", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "pii.classification", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "pii.redacted", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "pii.redaction_policy", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "processes", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "redaction", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "release", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "request_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "request_id"},
+	{name: "resource", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "route", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "sampling", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "schema_version", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
+	{name: "sdk", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "sdk.language", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "sdk.name", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "sdk.version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "service", fieldType: "dynamic", nullable: false, structured: false, duckDBColumn: "service"},
+	{name: "source", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "source.instance_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "source.sdk", fieldType: "dynamic", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "span_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "span_id"},
+	{name: "started_at", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "status_code", fieldType: "int", nullable: true, structured: false, duckDBColumn: "status_code"},
+	{name: "tenant", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "tenant.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "timers", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "timestamp", fieldType: "string", nullable: false, structured: false, duckDBColumn: "timestamp"},
+	{name: "trace_flags", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "trace_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "trace_id"},
+	{name: "user", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "user.email", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "user.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "user.plan", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "workspace", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "workspace.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 }
 
-// buildLQLSchemaForConnection builds a validated v1 LQL schema document for the
-// active connection. For DuckDB connections, it delegates to
-// buildCollectorLQLSchema with encrypted-raw exclusion so queries never extract
-// plaintext JSON from encrypted raw payloads.
-func (s *collectorState) buildLQLSchemaForConnection(connection database.Connection, connCfg databaseConnectionConfig) (map[string]any, error) {
-	if connection == nil {
-		return nil, nil
-	}
-	backend := strings.ToLower(strings.TrimSpace(connection.Backend()))
-	if backend == "duckdb" {
-		table, rawColumn, _, err := validateConnectionLQLIdentifiers(backend, connCfg)
-		if err != nil {
-			return nil, err
-		}
-		duckCfg := s.config()
-		if table != "" {
-			duckCfg.duckDBTable = table
-		}
-		if rawColumn != "" {
-			duckCfg.duckDBRawColumn = rawColumn
-		}
-		if len(connCfg.schema) > 0 {
-			duckCfg.duckDBSchema = connCfg.schema
-		}
-		if len(connCfg.columnTypes) > 0 {
-			duckCfg.duckDBColumnTypes = connCfg.columnTypes
-		}
-		return buildCollectorLQLSchema(duckCfg, true), nil
-	}
-	return buildConnectionLQLSchema(backend, connCfg)
-}
-
-// defaultTableForBackend returns the default physical table name for a
-// Collector storage backend. PostgreSQL and ClickHouse sink DDLs create
-// loza_events, while DuckDB defaults to events.
+// defaultTableForBackend returns the physical table name used when a connection
+// omits an explicit table override. PostgreSQL and ClickHouse sinks default to
+// "loza_events"; DuckDB defaults to "events".
 func defaultTableForBackend(backend string) string {
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "postgres", "postgresql", "clickhouse":
@@ -340,9 +216,9 @@ func defaultTableForBackend(backend string) string {
 	}
 }
 
-// isSafeLQLSchemaName matches lql/src/escape.rs:is_safe_schema_name.
+// isSafeLQLSchemaName mirrors lql/src/escape.rs:is_safe_schema_name.
 func isSafeLQLSchemaName(name string) bool {
-	if len(name) == 0 || len(name) > lqlMaxSchemaNameLen {
+	if name == "" || len(name) > lqlMaxSchemaNameLen {
 		return false
 	}
 	for i := 0; i < len(name); i++ {
@@ -355,206 +231,333 @@ func isSafeLQLSchemaName(name string) bool {
 	return true
 }
 
-// isValidLQLIdent matches lql/src/schema.rs:is_valid_ident.
+// isValidLQLIdent mirrors lql/src/schema.rs:is_valid_ident.
 func isValidLQLIdent(value string) bool {
-	if len(value) == 0 || len(value) > lqlMaxSchemaNameLen {
+	if value == "" || len(value) > lqlMaxSchemaNameLen {
 		return false
 	}
-	first := value[0]
-	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
-		return false
-	}
-	for i := 1; i < len(value); i++ {
+	for i := 0; i < len(value); i++ {
 		b := value[i]
-		if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		isDigit := b >= '0' && b <= '9'
+		if i == 0 {
+			if !isAlpha && b != '_' {
+				return false
+			}
+			continue
+		}
+		if !isAlpha && !isDigit && b != '_' {
 			return false
 		}
 	}
 	return true
 }
 
-// isValidLQLFieldName matches lql/src/schema.rs:is_valid_field_name.
+// isValidLQLFieldName mirrors lql/src/schema.rs:is_valid_field_name.
 func isValidLQLFieldName(value string) bool {
-	if !isSafeLQLSchemaName(value) {
+	if value == "" || len(value) > lqlMaxSchemaNameLen {
 		return false
 	}
-	for _, part := range strings.Split(value, ".") {
-		if !isValidLQLIdent(part) {
+	for _, segment := range strings.Split(value, ".") {
+		if !isValidLQLIdent(segment) {
 			return false
 		}
 	}
 	return true
 }
 
-// buildLQLSchemaDocument builds a v1 LQL schema document from explicit backend,
-// table, rawColumn, projections, and columnTypes values.
-func buildLQLSchemaDocument(backend, table, rawColumn string, projections map[string]string, columnTypes map[string]string) map[string]any {
-	doc, err := buildConnectionLQLSchema(backend, databaseConnectionConfig{
-		backend:     backend,
-		table:       table,
-		rawColumn:   rawColumn,
-		schema:      projections,
-		columnTypes: columnTypes,
-	})
-	if err != nil {
-		return nil
+// sqlTypeToLQLFieldType maps a SQL column type declaration (from column_types)
+// to one of the field_type names accepted by lql/src/schema.rs:parse_field_type.
+func sqlTypeToLQLFieldType(sqlType string) string {
+	upper := strings.ToUpper(strings.TrimSpace(sqlType))
+	if upper == "" {
+		return "string"
 	}
-	return doc
+	for strings.HasPrefix(upper, "NULLABLE(") && strings.HasSuffix(upper, ")") {
+		upper = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(upper, "NULLABLE("), ")"))
+	}
+	if strings.HasSuffix(upper, "[]") || strings.HasPrefix(upper, "ARRAY") || strings.HasPrefix(upper, "LIST") {
+		return "array"
+	}
+	if idx := strings.IndexByte(upper, '('); idx > 0 {
+		upper = strings.TrimSpace(upper[:idx])
+	}
+	switch {
+	case strings.Contains(upper, "TIMESTAMP") || upper == "DATE" || strings.HasPrefix(upper, "DATETIME"):
+		return "timestamp"
+	case strings.Contains(upper, "BOOL"):
+		return "bool"
+	case strings.Contains(upper, "DECIMAL") || strings.Contains(upper, "NUMERIC"):
+		return "decimal"
+	case upper == "DOUBLE" || upper == "DOUBLE PRECISION" || upper == "REAL" || strings.HasPrefix(upper, "FLOAT"):
+		return "float"
+	case strings.Contains(upper, "INT") || strings.Contains(upper, "SERIAL"):
+		return "int"
+	case upper == "INTERVAL" || upper == "DURATION":
+		return "duration"
+	case upper == "JSON" || upper == "JSONB" || strings.HasPrefix(upper, "MAP") || strings.HasPrefix(upper, "STRUCT") || upper == "OBJECT":
+		return "object"
+	default:
+		return "string"
+	}
 }
 
-func validateConnectionLQLIdentifiers(backend string, connCfg databaseConnectionConfig) (string, string, map[string]string, error) {
-	normalizedBackend := strings.ToLower(strings.TrimSpace(backend))
-	table := strings.TrimSpace(connCfg.table)
+// buildConnectionLQLSchema synthesizes an unencrypted raw-JSON v1 LQL schema
+// document for the given connection configuration, mapping configured columns
+// as projections and falling back to rawColumn for remaining canonical fields.
+func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) (*LQLSchemaDocument, error) {
+	return buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     backend,
+		Table:       connCfg.table,
+		RawColumn:   connCfg.rawColumn,
+		StoreRaw:    true,
+		EncryptRaw:  false,
+		Schema:      connCfg.schema,
+		ColumnTypes: connCfg.columnTypes,
+	})
+}
+
+func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
+	backend := strings.ToLower(strings.TrimSpace(input.Backend))
+	table := strings.TrimSpace(input.Table)
 	if table == "" {
-		table = defaultTableForBackend(normalizedBackend)
+		table = defaultTableForBackend(backend)
 	}
-	if !isValidLQLFieldName(table) {
-		return "", "", nil, fmt.Errorf("unsafe physical table name %q", table)
-	}
-	rawColumn := strings.TrimSpace(connCfg.rawColumn)
-	if rawColumn == "" {
-		rawColumn = "raw"
-	}
-	if !isValidLQLIdent(rawColumn) || !isSafeLQLSchemaName(rawColumn) {
-		return "", "", nil, fmt.Errorf("unsafe raw column name %q", rawColumn)
+	if !isSafeLQLSchemaName(table) || !isValidLQLFieldName(table) {
+		return nil, fmt.Errorf("lql schema: unsafe physical table name %q", table)
 	}
 
-	// Build logicalField -> physicalColumn projection map deterministically.
-	physicalCols := make([]string, 0, len(connCfg.schema))
-	for col := range connCfg.schema {
+	// Iterate physical columns in sorted order so duplicate logical paths (if any)
+	// resolve deterministically, and validate every configured mapping.
+	physicalCols := make([]string, 0, len(input.Schema))
+	for col := range input.Schema {
 		physicalCols = append(physicalCols, col)
 	}
 	slices.Sort(physicalCols)
 
-	projections := make(map[string]string, len(connCfg.schema))
-	for _, rawPhysCol := range physicalCols {
-		physCol := strings.TrimSpace(rawPhysCol)
-		if !isValidLQLIdent(physCol) || !isSafeLQLSchemaName(physCol) {
-			return "", "", nil, fmt.Errorf("unsafe projected column name %q", rawPhysCol)
+	logicalToPhysical := make(map[string]string, len(input.Schema))
+	for _, rawCol := range physicalCols {
+		col := strings.TrimSpace(rawCol)
+		path := strings.TrimSpace(input.Schema[rawCol])
+		if !isValidLQLIdent(col) || !isSafeLQLSchemaName(col) {
+			return nil, fmt.Errorf("lql schema: invalid physical column name %q", col)
 		}
-		logicalField := strings.TrimSpace(connCfg.schema[rawPhysCol])
-		if !isValidLQLFieldName(logicalField) {
-			return "", "", nil, fmt.Errorf("unsafe schema field name %q", connCfg.schema[rawPhysCol])
+		if !isValidLQLFieldName(path) || !isSafeLQLSchemaName(path) {
+			return nil, fmt.Errorf("lql schema: invalid logical field name %q", path)
 		}
-		if _, exists := projections[logicalField]; !exists {
-			projections[logicalField] = physCol
+		if _, exists := logicalToPhysical[path]; !exists {
+			logicalToPhysical[path] = col
 		}
 	}
-	return table, rawColumn, projections, nil
-}
 
-// buildConnectionLQLSchema synthesizes a v1 LQL schema document for the given
-// connection configuration. Configured schema columns are mapped with
-// storage="projection"; all remaining canonical fields fall back to
-// storage="raw" on rawColumn. For default PostgreSQL and ClickHouse sink tables
-// (loza_events), timestamp maps to the projected ts column created by the sink DDL.
-func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) (map[string]any, error) {
-	normalizedBackend := strings.ToLower(strings.TrimSpace(backend))
-	table, rawColumn, projections, err := validateConnectionLQLIdentifiers(normalizedBackend, connCfg)
-	if err != nil {
-		return nil, err
-	}
-
-	isDefaultRawSinkTable := (normalizedBackend == "postgres" || normalizedBackend == "postgresql" || normalizedBackend == "clickhouse") &&
-		table == defaultTableForBackend(normalizedBackend) && len(projections) == 0
-
-	fields := make([]map[string]any, 0, len(canonicalLQLV1Fields)+len(projections))
-	seen := make(map[string]struct{}, len(canonicalLQLV1Fields)+len(projections))
-	for _, canonical := range canonicalLQLV1Fields {
-		seen[canonical.Name] = struct{}{}
-		column := rawColumn
-		storage := "raw"
-		if projectedCol, ok := projections[canonical.Name]; ok {
-			column = projectedCol
-			storage = "projection"
-		} else if isDefaultRawSinkTable && canonical.Name == "timestamp" {
-			column = "ts"
-			storage = "projection"
+	// Unencrypted raw-JSON mode (e.g. raw PostgreSQL/ClickHouse tables storing
+	// plaintext JSON in the raw column): expose the canonical LOZA v1 catalog
+	// with explicit sink projections overriding storage to "projection".
+	if input.StoreRaw && !input.EncryptRaw {
+		rawColumn := strings.TrimSpace(input.RawColumn)
+		if rawColumn == "" {
+			rawColumn = "raw"
 		}
-		fields = append(fields, map[string]any{
-			"name":        canonical.Name,
-			"field_type":  canonical.FieldType,
-			"nullable":    canonical.Nullable,
-			"sensitivity": canonical.Sensitivity,
-			"structured":  canonical.Structured,
-			"description": "",
-			"physical": map[string]any{
-				"source":  "events",
-				"column":  column,
-				"storage": storage,
+		if !isValidLQLIdent(rawColumn) || !isSafeLQLSchemaName(rawColumn) {
+			return nil, fmt.Errorf("lql schema: invalid raw column name %q", rawColumn)
+		}
+
+		isRawBackend := backend == "clickhouse" || backend == "postgres" || backend == "postgresql"
+		seen := make(map[string]bool, len(lqlCanonicalLozaV1Fields)+len(logicalToPhysical))
+		fields := make([]LQLSchemaField, 0, len(lqlCanonicalLozaV1Fields)+len(logicalToPhysical))
+
+		for _, field := range lqlCanonicalLozaV1Fields {
+			seen[field.name] = true
+			physCol := rawColumn
+			storage := "raw"
+
+			if explicitCol, ok := logicalToPhysical[field.name]; ok {
+				physCol = explicitCol
+				storage = "projection"
+			} else if isRawBackend {
+				if field.name == "timestamp" {
+					physCol = "ts"
+					storage = "projection"
+				}
+			} else if len(logicalToPhysical) == 0 && field.duckDBColumn != "" {
+				physCol = field.duckDBColumn
+				storage = "projection"
+			}
+
+			fields = append(fields, LQLSchemaField{
+				Name:        field.name,
+				FieldType:   field.fieldType,
+				Nullable:    field.nullable,
+				Sensitivity: "public",
+				Structured:  field.structured,
+				Physical: LQLSchemaPhysical{
+					Source:  table,
+					Column:  physCol,
+					Storage: storage,
+				},
+			})
+		}
+
+		extraPaths := make([]string, 0)
+		for logical := range logicalToPhysical {
+			if !seen[logical] {
+				extraPaths = append(extraPaths, logical)
+			}
+		}
+		slices.Sort(extraPaths)
+		for _, logical := range extraPaths {
+			physCol := logicalToPhysical[logical]
+			sqlType := input.ColumnTypes[logical]
+			if sqlType == "" {
+				sqlType = input.ColumnTypes[physCol]
+			}
+			fieldType := sqlTypeToLQLFieldType(sqlType)
+			fields = append(fields, LQLSchemaField{
+				Name:        logical,
+				FieldType:   fieldType,
+				Nullable:    true,
+				Sensitivity: "public",
+				Structured:  fieldType == "object",
+				Physical: LQLSchemaPhysical{
+					Source:  table,
+					Column:  physCol,
+					Storage: "projection",
+				},
+			})
+		}
+
+		if len(fields) > lqlMaxSchemaFields {
+			return nil, fmt.Errorf("lql schema: field count %d exceeds limit %d", len(fields), lqlMaxSchemaFields)
+		}
+
+		return &LQLSchemaDocument{
+			SchemaVersion: lqlSchemaVersionV1,
+			Sources: map[string]LQLSchemaSource{
+				"events": {
+					Physical:    table,
+					RowIdentity: "event_id",
+					Fields:      fields,
+				},
 			},
-		})
+		}, nil
 	}
 
-	// Include any custom projected fields not in the canonical Loza v1 list.
-	customFields := make([]string, 0)
-	for logicalField := range projections {
-		if _, ok := seen[logicalField]; !ok {
-			customFields = append(customFields, logicalField)
-		}
-	}
-	slices.Sort(customFields)
-	for _, logicalField := range customFields {
-		physCol := projections[logicalField]
-		sqlType := connCfg.columnTypes[logicalField]
+	// Whenever raw encryption is enabled or raw storage is disabled, never emit
+	// storage: "raw" field mappings. Queries referencing unprojected fields will
+	// then fail cleanly at LQL compile time with diagnostics.
+	fieldsByName := make(map[string]LQLSchemaField, len(logicalToPhysical)+2)
+	for path, col := range logicalToPhysical {
+		sqlType := input.ColumnTypes[path]
 		if sqlType == "" {
-			sqlType = connCfg.columnTypes[physCol]
+			sqlType = input.ColumnTypes[col]
 		}
-		fieldType := inferLQLFieldType(sqlType)
-		fields = append(fields, map[string]any{
-			"name":        logicalField,
-			"field_type":  fieldType,
-			"nullable":    true,
-			"sensitivity": "public",
-			"structured":  false,
-			"description": "",
-			"physical": map[string]any{
-				"source":  "events",
-				"column":  physCol,
-				"storage": "projection",
+		fieldType := sqlTypeToLQLFieldType(sqlType)
+		fieldsByName[path] = LQLSchemaField{
+			Name:      path,
+			FieldType: fieldType,
+			Nullable:  true,
+			Physical: LQLSchemaPhysical{
+				Source:  table,
+				Column:  col,
+				Storage: "projection",
 			},
-		})
+			Sensitivity: "public",
+			Structured:  fieldType == "object",
+		}
 	}
 
-	if len(fields) > lqlMaxSchemaFields {
-		return nil, fmt.Errorf("schema has %d fields (limit %d)", len(fields), lqlMaxSchemaFields)
+	// Ownership columns are always projected physical columns so scope predicates
+	// never fall back to reading the raw column.
+	for _, ownershipCol := range []string{collectorOwnershipColumn, environmentOwnershipColumn} {
+		fieldsByName[ownershipCol] = LQLSchemaField{
+			Name:      ownershipCol,
+			FieldType: "string",
+			Nullable:  true,
+			Physical: LQLSchemaPhysical{
+				Source:  table,
+				Column:  ownershipCol,
+				Storage: "projection",
+			},
+			Sensitivity: "public",
+		}
 	}
 
-	return map[string]any{
-		"schema_version": "v1",
-		"sources": map[string]any{
-			"events": map[string]any{
-				"physical":     table,
-				"row_identity": "event_id",
-				"fields":       fields,
+	if len(fieldsByName) > lqlMaxSchemaFields {
+		return nil, fmt.Errorf("lql schema: field count %d exceeds limit %d", len(fieldsByName), lqlMaxSchemaFields)
+	}
+
+	fields := make([]LQLSchemaField, 0, len(fieldsByName))
+	for _, field := range fieldsByName {
+		fields = append(fields, field)
+	}
+	slices.SortFunc(fields, func(a, b LQLSchemaField) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	return &LQLSchemaDocument{
+		SchemaVersion: lqlSchemaVersionV1,
+		Sources: map[string]LQLSchemaSource{
+			"events": {
+				Physical: table,
+				Fields:   fields,
 			},
 		},
 	}, nil
 }
 
-func inferLQLFieldType(sqlType string) string {
-	upper := strings.ToUpper(strings.TrimSpace(sqlType))
-	if upper == "" {
-		return "dynamic"
+// lqlSchemaForConnection synthesizes the LQL v1 schema document for the
+// resolved database connection so both POST /lql/query and POST /database/query
+// compile against the connection's real physical table and projected columns.
+func (s *collectorState) lqlSchemaForConnection(requestedName string, connection database.Connection) (*LQLSchemaDocument, error) {
+	cfg := s.config()
+	name := strings.TrimSpace(requestedName)
+	if name == "" && cfg.storageConnection != "" {
+		name = cfg.storageConnection
 	}
-	switch {
-	case strings.Contains(upper, "BOOL"):
-		return "bool"
-	case strings.Contains(upper, "INT"):
-		return "int"
-	case strings.Contains(upper, "DECIMAL") || strings.Contains(upper, "NUMERIC"):
-		return "decimal"
-	case strings.Contains(upper, "FLOAT") || strings.Contains(upper, "DOUBLE") || strings.Contains(upper, "REAL"):
-		return "float"
-	case strings.Contains(upper, "TIMESTAMP") || strings.Contains(upper, "DATETIME"):
-		return "timestamp"
-	case strings.Contains(upper, "JSON") || strings.Contains(upper, "MAP") || strings.Contains(upper, "STRUCT"):
-		return "object"
-	case strings.Contains(upper, "ARRAY"):
-		return "array<dynamic>"
-	case strings.Contains(upper, "CHAR") || strings.Contains(upper, "TEXT") || strings.Contains(upper, "STRING") || strings.Contains(upper, "UUID"):
-		return "string"
-	default:
-		return "dynamic"
+	if name == "" && connection != nil {
+		name = strings.TrimSpace(connection.Metadata().Name)
 	}
+
+	for _, configured := range cfg.databaseConnections {
+		if configured.name != name {
+			continue
+		}
+		backend := strings.TrimSpace(configured.backend)
+		if backend == "" && connection != nil {
+			backend = connection.Backend()
+		}
+		table := strings.TrimSpace(configured.table)
+		if table == "" && connection != nil {
+			table = strings.TrimSpace(connection.Metadata().Table)
+		}
+		return buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:     backend,
+			Table:       table,
+			RawColumn:   configured.rawColumn,
+			StoreRaw:    configured.storeRaw,
+			EncryptRaw:  true,
+			Schema:      configured.schema,
+			ColumnTypes: configured.columnTypes,
+		})
+	}
+
+	backend := "duckdb"
+	table := strings.TrimSpace(cfg.duckDBTable)
+	if connection != nil {
+		if b := strings.TrimSpace(connection.Backend()); b != "" {
+			backend = b
+		}
+		if table == "" {
+			table = strings.TrimSpace(connection.Metadata().Table)
+		}
+	}
+	return buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     backend,
+		Table:       table,
+		RawColumn:   cfg.duckDBRawColumn,
+		StoreRaw:    cfg.duckDBStoreRaw,
+		EncryptRaw:  true,
+		Schema:      cfg.duckDBSchema,
+		ColumnTypes: cfg.duckDBColumnTypes,
+	})
 }

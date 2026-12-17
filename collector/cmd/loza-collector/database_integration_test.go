@@ -210,7 +210,15 @@ func TestLQLClickHouseAndPostgresIntegration(t *testing.T) {
 			}
 		}
 
-		schemaDoc := buildLQLSchemaDocument("postgres", "loza_events", "raw", nil, nil)
+		schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:   "postgres",
+			Table:     "loza_events",
+			RawColumn: "raw",
+			StoreRaw:  true,
+		})
+		if err != nil {
+			t.Fatalf("build postgres LQL schema: %v", err)
+		}
 		for _, q := range queries {
 			t.Run(q.name, func(t *testing.T) {
 				plan, err := compiler.Compile(ctx, LQLCompileRequest{
@@ -271,7 +279,15 @@ func TestLQLClickHouseAndPostgresIntegration(t *testing.T) {
 			}
 		}
 
-		schemaDoc := buildLQLSchemaDocument("clickhouse", "loza_events", "raw", nil, nil)
+		schemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:   "clickhouse",
+			Table:     "loza_events",
+			RawColumn: "raw",
+			StoreRaw:  true,
+		})
+		if err != nil {
+			t.Fatalf("build clickhouse LQL schema: %v", err)
+		}
 		for _, q := range queries {
 			t.Run(q.name, func(t *testing.T) {
 				plan, err := compiler.Compile(ctx, LQLCompileRequest{

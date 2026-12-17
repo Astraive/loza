@@ -1060,9 +1060,12 @@ func TestHandleLQLQuerySynthesizesSchemaAndPreservesInt64AndNamedParams(t *testi
 	if compiler.lastReq.Schema == nil {
 		t.Fatal("expected non-null synthesized v1 schema in Compile request")
 	}
-	events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
-	if events["physical"] != "loza_events" {
-		t.Fatalf("schema physical table = %v, want loza_events", events["physical"])
+	events, ok := compiler.lastReq.Schema.Sources["events"]
+	if !ok {
+		t.Fatalf("schema missing events source: %#v", compiler.lastReq.Schema.Sources)
+	}
+	if events.Physical != "loza_events" {
+		t.Fatalf("schema physical table = %q, want loza_events", events.Physical)
 	}
 	wantArgs := []any{database.NamedParameter{Name: "p0", Value: int64(9007199254740993)}}
 	if !reflect.DeepEqual(connection.lastArgs, wantArgs) {

@@ -3,7 +3,7 @@
   "mode": "single_event",
   "content_type": "application/json",
   "body": {
-    "event_id": "evt_single_001",
+    "event_id": "018f7f3a-bb00-7b00-8000-000000000015",
     "timestamp": "2026-05-12T00:00:00Z",
     "service": "checkout",
     "event": "checkout.request",

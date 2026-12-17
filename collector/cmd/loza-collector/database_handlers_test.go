@@ -542,9 +542,12 @@ func TestHandleDatabaseQuerySynthesizesSchemaAndPreservesInt64Parameters(t *test
 	if compiler.lastReq.Schema == nil {
 		t.Fatal("expected non-null synthesized v1 schema in Compile request")
 	}
-	events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
-	if events["physical"] != "loza_events" {
-		t.Fatalf("schema physical table = %v, want loza_events", events["physical"])
+	events, ok := compiler.lastReq.Schema.Sources["events"]
+	if !ok {
+		t.Fatalf("schema missing events source: %#v", compiler.lastReq.Schema.Sources)
+	}
+	if events.Physical != "loza_events" {
+		t.Fatalf("schema physical table = %q, want loza_events", events.Physical)
 	}
 	wantArgs := []any{int64(9007199254740993)}
 	if !reflect.DeepEqual(connection.lastArgs, wantArgs) {
@@ -597,9 +600,9 @@ func TestHandlersPassConnectionAwareSchemaToLQLCompiler(t *testing.T) {
 		if compiler.lastReq.Schema == nil {
 			t.Fatal("HandleDatabaseQuery passed nil Schema")
 		}
-		events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
-		if events["physical"] != "custom_loza_events" {
-			t.Fatalf("physical table = %v, want custom_loza_events", events["physical"])
+		events := compiler.lastReq.Schema.Sources["events"]
+		if events.Physical != "custom_loza_events" {
+			t.Fatalf("physical table = %v, want custom_loza_events", events.Physical)
 		}
 	})
 
@@ -615,9 +618,9 @@ func TestHandlersPassConnectionAwareSchemaToLQLCompiler(t *testing.T) {
 		if compiler.lastReq.Schema == nil {
 			t.Fatal("HandleLQLQuery passed nil Schema")
 		}
-		events := compiler.lastReq.Schema["sources"].(map[string]any)["events"].(map[string]any)
-		if events["physical"] != "custom_loza_events" {
-			t.Fatalf("physical table = %v, want custom_loza_events", events["physical"])
+		events := compiler.lastReq.Schema.Sources["events"]
+		if events.Physical != "custom_loza_events" {
+			t.Fatalf("physical table = %v, want custom_loza_events", events.Physical)
 		}
 	})
 }

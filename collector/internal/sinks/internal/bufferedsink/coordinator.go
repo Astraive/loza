@@ -47,6 +47,11 @@ type Config[T any] struct {
 	FlushTimeout time.Duration
 	// CloseMode selects the Close retry/caching/drop contract.
 	CloseMode CloseMode
+	// ConcurrentUploads, when true, allows Add, AddBatch, and Flush calls to
+	// append/drain under mu and execute Upload concurrently without serializing
+	// behind uploadMu. When false (default), uploads are serialized under
+	// uploadMu so concurrent writes and flushes cannot reorder records.
+	ConcurrentUploads bool
 	// Upload delivers a drained batch. Required.
 	Upload func(context.Context, []T) error
 	// OnFlushError, when set, receives errors from background periodic flushes.
@@ -59,14 +64,15 @@ type Config[T any] struct {
 // in-flight tracking, cancellable periodic flushing, and graceful shutdown
 // for buffered collector sinks.
 type Coordinator[T any] struct {
-	name          string
-	batchSize     int
-	flushInterval time.Duration
-	flushTimeout  time.Duration
-	closeMode     CloseMode
-	upload        func(context.Context, []T) error
-	onFlushError  func(error)
-	closedErr     error
+	name              string
+	batchSize         int
+	flushInterval     time.Duration
+	flushTimeout      time.Duration
+	closeMode         CloseMode
+	concurrentUploads bool
+	upload            func(context.Context, []T) error
+	onFlushError      func(error)
+	closedErr         error
 
 	// Lock ordering: closeMu -> uploadMu -> mu.
 	closeMu  sync.Mutex
@@ -110,18 +116,19 @@ func New[T any](cfg Config[T]) (*Coordinator[T], error) {
 
 	flushCtx, cancelFlush := context.WithCancel(context.Background())
 	c := &Coordinator[T]{
-		name:          name,
-		batchSize:     batchSize,
-		flushInterval: flushInterval,
-		flushTimeout:  flushTimeout,
-		closeMode:     cfg.CloseMode,
-		upload:        cfg.Upload,
-		onFlushError:  cfg.OnFlushError,
-		closedErr:     fmt.Errorf("%s: sink closed", name),
-		batch:         make([]T, 0, batchSize),
-		stop:          make(chan struct{}),
-		flushCtx:      flushCtx,
-		cancelFlush:   cancelFlush,
+		name:              name,
+		batchSize:         batchSize,
+		flushInterval:     flushInterval,
+		flushTimeout:      flushTimeout,
+		closeMode:         cfg.CloseMode,
+		concurrentUploads: cfg.ConcurrentUploads,
+		upload:            cfg.Upload,
+		onFlushError:      cfg.OnFlushError,
+		closedErr:         fmt.Errorf("%s: sink closed", name),
+		batch:             make([]T, 0, batchSize),
+		stop:              make(chan struct{}),
+		flushCtx:          flushCtx,
+		cancelFlush:       cancelFlush,
 	}
 	c.wg.Add(1)
 	go c.flushLoop()
@@ -129,15 +136,19 @@ func New[T any](cfg Config[T]) (*Coordinator[T], error) {
 }
 
 // Add appends item to the buffer and uploads the batch if BatchSize is reached.
-// The entire append/drain/upload/restore cycle is serialized under uploadMu so
-// concurrent writes and flushes cannot interleave or reorder records.
+// When ConcurrentUploads is false, the append/drain/upload/restore cycle is
+// serialized under uploadMu so concurrent writes and flushes cannot interleave
+// or reorder records. When ConcurrentUploads is true, only buffer mutation and
+// in-flight registration hold mu while Upload runs concurrently outside locks.
 func (c *Coordinator[T]) Add(ctx context.Context, item T) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	c.uploadMu.Lock()
-	defer c.uploadMu.Unlock()
+	if !c.concurrentUploads {
+		c.uploadMu.Lock()
+		defer c.uploadMu.Unlock()
+	}
 
 	c.mu.Lock()
 	if c.closed {
@@ -161,6 +172,53 @@ func (c *Coordinator[T]) Add(ctx context.Context, item T) error {
 	return nil
 }
 
+// AddBatch appends items to the buffer and uploads any full batches produced.
+// On upload failure, the failed batch and any remaining unsent drained batches
+// are restored to the buffer.
+func (c *Coordinator[T]) AddBatch(ctx context.Context, items []T) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if !c.concurrentUploads {
+		c.uploadMu.Lock()
+		defer c.uploadMu.Unlock()
+	}
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return c.closedErr
+	}
+	var batches [][]T
+	for _, item := range items {
+		c.batch = append(c.batch, item)
+		if len(c.batch) >= c.batchSize {
+			batches = append(batches, c.takeBatchLocked())
+		}
+	}
+	if len(batches) == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	c.inflight.Add(1)
+	c.mu.Unlock()
+
+	defer c.inflight.Done()
+	for i, batch := range batches {
+		if err := c.upload(ctx, batch); err != nil {
+			for j := len(batches) - 1; j >= i; j-- {
+				c.restore(batches[j])
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 // Flush drains any buffered items and uploads them synchronously.
 // Checking closed, draining the batch, and registering it as in flight happen
 // atomically under mu.
@@ -169,8 +227,10 @@ func (c *Coordinator[T]) Flush(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	c.uploadMu.Lock()
-	defer c.uploadMu.Unlock()
+	if !c.concurrentUploads {
+		c.uploadMu.Lock()
+		defer c.uploadMu.Unlock()
+	}
 
 	c.mu.Lock()
 	if c.closed {

@@ -119,6 +119,7 @@ fn redaction_conformance_key_matching() {
     }
 }
 
+#[cfg(feature = "regex")]
 #[test]
 fn redaction_conformance_key_patterns_and_validation() {
     let fixture = load_fixture();
@@ -157,6 +158,7 @@ fn redaction_conformance_key_patterns_and_validation() {
     }
 }
 
+#[cfg(feature = "regex")]
 #[test]
 fn redaction_conformance_value_patterns_and_validation() {
     let fixture = load_fixture();
