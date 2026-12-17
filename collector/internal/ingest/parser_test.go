@@ -293,6 +293,38 @@ func BenchmarkParseEventsCompressed(b *testing.B) {
 	}
 }
 
+func TestParseEventsEnvelopeEdgeCases(t *testing.T) {
+	t.Run("null events list yields zero events", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"api_version":"v1","events":null}`))
+		events, err := ParseEvents(req, 1024)
+		require.NoError(t, err)
+		assert.Empty(t, events)
+	})
+
+	t.Run("non-array events field falls back to single event object", func(t *testing.T) {
+		body := `{"events":"not-an-array","event":"custom"}`
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+		events, err := ParseEvents(req, 1024)
+		require.NoError(t, err)
+		require.Len(t, events, 1)
+		assert.Equal(t, body, string(events[0]))
+	})
+
+	t.Run("ndjson objects fall back cleanly", func(t *testing.T) {
+		body := "{\"event\":\"a\"}\n{\"event\":\"b\"}\n"
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
+		events, err := ParseEvents(req, 1024)
+		require.NoError(t, err)
+		assert.Equal(t, [][]byte{[]byte(`{"event":"a"}`), []byte(`{"event":"b"}`)}, events)
+	})
+
+	t.Run("invalid json object returns error", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event":`))
+		_, err := ParseEvents(req, 1024)
+		require.Error(t, err)
+	})
+}
+
 func TestParseEventsNDJSONContentTypeFastPath(t *testing.T) {
 	for _, ct := range []string{"application/x-ndjson", "application/ndjson", "application/x-ndjson; charset=utf-8"} {
 		t.Run(ct, func(t *testing.T) {

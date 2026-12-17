@@ -221,6 +221,10 @@ func buildPrivacyBlocklistSet(blocklist []string) map[string]struct{} {
 	return blocked
 }
 
+func (s *collectorState) applyCollectorRedaction(payload map[string]any) bool {
+	return applyCollectorRedactionWithConfig(payload, s.config())
+}
+
 func applyCollectorRedactionWithConfig(payload map[string]any, cfg *collectorConfig) bool {
 	if !cfg.redactionEnabled() {
 		return false

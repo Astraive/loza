@@ -74,7 +74,10 @@ func (e *ParsedEvent) MarshalBytes() ([]byte, error) {
 }
 
 type Config struct {
-	DeliveryPolicy          string
+	DeliveryPolicy string
+	// ConcurrentFanout runs primary and secondary sinks concurrently on
+	// single-event Process calls. ProcessBatch always fans out concurrently.
+	ConcurrentFanout        bool
 	RetryEnabled            bool
 	RetryMaxAttempts        int
 	RetryInitialBackoff     time.Duration
@@ -527,13 +530,46 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 	return raw, Result{}, true
 }
 
+// SupportsBatch reports whether any configured sink implements BatchSink.
+func (p *Processor) SupportsBatch() bool {
+	if _, ok := p.primarySink.(collectorevent.BatchSink); ok {
+		return true
+	}
+	for _, sec := range p.secondarySinks {
+		if _, ok := sec.Sink.(collectorevent.BatchSink); ok {
+			return true
+		}
+	}
+	if p.fallbackSink != nil {
+		if _, ok := p.fallbackSink.Sink.(collectorevent.BatchSink); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
-	prepared, res, ready := p.prepareForDelivery(ctx, raw)
-	if !ready {
-		return res
+	prepared := raw
+	if p.cfg.ValidateJSONObjects || p.cfg.Schema.Mode != "" || p.cfg.Privacy.Mode != "" || p.cfg.DedupeEnabled {
+		var (
+			early Result
+			ok    bool
+		)
+		prepared, early, ok = p.prepareForDelivery(ctx, raw)
+		if !ok {
+			return early
+		}
 	}
 
-	outcome, err := p.deliverWithRetry(ctx, prepared)
+	var (
+		outcome DeliveryOutcome
+		err     error
+	)
+	if p.cfg.ConcurrentFanout && len(p.secondarySinks) > 0 {
+		outcome, err = p.deliverWithRetry(ctx, [][]byte{prepared})
+	} else {
+		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
+	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
@@ -553,7 +589,15 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 		return res
 	}
 
-	outcome, err := p.deliverWithRetry(ctx, prepared)
+	var (
+		outcome DeliveryOutcome
+		err     error
+	)
+	if p.cfg.ConcurrentFanout && len(p.secondarySinks) > 0 {
+		outcome, err = p.deliverWithRetry(ctx, [][]byte{prepared})
+	} else {
+		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
+	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
@@ -605,7 +649,6 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 	}
-
 	return results
 }
 
@@ -853,7 +896,104 @@ func (p *Processor) shouldWriteDLQ(outcome DeliveryOutcome) bool {
 	return false
 }
 
-func (p *Processor) runDeliveryAttempt(ctx context.Context, raw []byte) DeliveryOutcome {
+type deliveryState struct {
+	primaryDone   bool
+	secondaryDone []bool
+}
+
+func writeToSink(ctx context.Context, s collectorevent.Sink, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	if bs, ok := s.(collectorevent.BatchSink); ok {
+		return bs.WriteBatch(ctx, events)
+	}
+	for _, raw := range events {
+		if err := s.WriteEvent(ctx, raw, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Processor) runDeliveryAttempt(ctx context.Context, events [][]byte, state *deliveryState) DeliveryOutcome {
+	outcome := DeliveryOutcome{}
+
+	var primaryErr error
+	pendingSecondaries := 0
+	for i := range p.secondarySinks {
+		if !state.secondaryDone[i] {
+			pendingSecondaries++
+		}
+	}
+
+	var secErrs []error
+	if pendingSecondaries == 0 {
+		if !state.primaryDone {
+			primaryErr = writeToSink(ctx, p.primarySink, events)
+		}
+	} else {
+		secErrs = make([]error, len(p.secondarySinks))
+		var wg sync.WaitGroup
+		for i, secondary := range p.secondarySinks {
+			if state.secondaryDone[i] {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int, s collectorevent.Sink) {
+				defer wg.Done()
+				secErrs[idx] = writeToSink(ctx, s, events)
+			}(i, secondary.Sink)
+		}
+		if !state.primaryDone {
+			primaryErr = writeToSink(ctx, p.primarySink, events)
+		}
+		wg.Wait()
+	}
+
+	if !state.primaryDone {
+		if primaryErr != nil {
+			outcome.PrimaryErr = primaryErr
+			if isDiskFullErr(primaryErr) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		} else {
+			state.primaryDone = true
+		}
+	}
+
+	for i, secondary := range p.secondarySinks {
+		if state.secondaryDone[i] {
+			outcome.SecondarySuccess++
+			continue
+		}
+		if err := secErrs[i]; err != nil {
+			outcome.SecondaryFailures = append(outcome.SecondaryFailures, SinkDeliveryFailure{Name: secondary.Name, Err: err})
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+			continue
+		}
+		state.secondaryDone[i] = true
+		outcome.SecondarySuccess++
+	}
+
+	p.evaluatePolicy(&outcome)
+
+	if p.shouldAttemptFallback(outcome) {
+		outcome.FallbackAttempted = true
+		if err := writeToSink(ctx, p.fallbackSink.Sink, events); err != nil {
+			outcome.FallbackErr = err
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		}
+	}
+
+	return outcome
+}
+
+func (p *Processor) runSingleDeliveryOnce(ctx context.Context, raw []byte) DeliveryOutcome {
 	outcome := DeliveryOutcome{}
 	if err := p.primarySink.WriteEvent(ctx, raw, nil); err != nil {
 		outcome.PrimaryErr = err
@@ -888,7 +1028,121 @@ func (p *Processor) runDeliveryAttempt(ctx context.Context, raw []byte) Delivery
 	return outcome
 }
 
-func (p *Processor) deliverWithRetry(ctx context.Context, raw []byte) (DeliveryOutcome, error) {
+func (p *Processor) runSingleDeliveryAttempt(ctx context.Context, raw []byte, primaryDone *bool, secondaryDone []bool) DeliveryOutcome {
+	outcome := DeliveryOutcome{}
+
+	if !*primaryDone {
+		if err := p.primarySink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.PrimaryErr = err
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		} else {
+			*primaryDone = true
+		}
+	}
+
+	for i, secondary := range p.secondarySinks {
+		if len(secondaryDone) > i && secondaryDone[i] {
+			outcome.SecondarySuccess++
+			continue
+		}
+		if err := secondary.Sink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.SecondaryFailures = append(outcome.SecondaryFailures, SinkDeliveryFailure{Name: secondary.Name, Err: err})
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+			continue
+		}
+		if len(secondaryDone) > i {
+			secondaryDone[i] = true
+		}
+		outcome.SecondarySuccess++
+	}
+
+	p.evaluatePolicy(&outcome)
+
+	if p.shouldAttemptFallback(outcome) {
+		outcome.FallbackAttempted = true
+		if err := p.fallbackSink.Sink.WriteEvent(ctx, raw, nil); err != nil {
+			outcome.FallbackErr = err
+			if isDiskFullErr(err) && p.cfg.OnDiskFull != nil {
+				p.cfg.OnDiskFull()
+			}
+		}
+	}
+
+	return outcome
+}
+
+func (p *Processor) sleepRetryBackoff(ctx context.Context, backoff time.Duration) error {
+	sleep := backoff
+	if sleep > 0 && p.cfg.RetryJitter {
+		// math/rand.Rand is not safe for concurrent use. Process() may be
+		// called by multiple request handlers under a shared read lock, so
+		// guard the RNG access with a mutex.
+		p.rngMu.Lock()
+		jitter := p.rng.Float64()
+		p.rngMu.Unlock()
+		sleep = time.Duration(float64(sleep) * (0.8 + 0.4*jitter))
+	}
+	if sleep > 0 {
+		return sleepContext(ctx, sleep)
+	}
+	return nil
+}
+
+func (p *Processor) deliverSingleWithRetry(ctx context.Context, raw []byte) (DeliveryOutcome, error) {
+	attempts := 1
+	if p.cfg.RetryEnabled {
+		attempts = p.cfg.RetryMaxAttempts
+		if attempts <= 0 {
+			attempts = 1
+		}
+	}
+	if attempts == 1 {
+		last := p.runSingleDeliveryOnce(ctx, raw)
+		if last.PolicyErr == nil {
+			return last, nil
+		}
+		return last, last.PolicyErr
+	}
+
+	backoff := p.cfg.RetryInitialBackoff
+	maxBackoff := p.cfg.RetryMaxBackoff
+
+	primaryDone := false
+	var secondaryDone []bool
+	if len(p.secondarySinks) > 0 {
+		secondaryDone = make([]bool, len(p.secondarySinks))
+	}
+
+	var last DeliveryOutcome
+	for i := 0; i < attempts; i++ {
+		last = p.runSingleDeliveryAttempt(ctx, raw, &primaryDone, secondaryDone)
+		if last.PolicyErr == nil {
+			return last, nil
+		}
+		if i == attempts-1 {
+			break
+		}
+		if err := p.sleepRetryBackoff(ctx, backoff); err != nil {
+			return last, err
+		}
+		if backoff > 0 {
+			backoff *= 2
+		}
+		if maxBackoff > 0 && backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+	if last.PolicyErr == nil {
+		last.PolicyErr = errors.New("delivery failed")
+	}
+	return last, last.PolicyErr
+}
+
+func (p *Processor) deliverWithRetry(ctx context.Context, events [][]byte) (DeliveryOutcome, error) {
 	attempts := 1
 	if p.cfg.RetryEnabled {
 		attempts = p.cfg.RetryMaxAttempts
@@ -899,29 +1153,21 @@ func (p *Processor) deliverWithRetry(ctx context.Context, raw []byte) (DeliveryO
 	backoff := p.cfg.RetryInitialBackoff
 	maxBackoff := p.cfg.RetryMaxBackoff
 
+	state := deliveryState{
+		secondaryDone: make([]bool, len(p.secondarySinks)),
+	}
+
 	var last DeliveryOutcome
 	for i := 0; i < attempts; i++ {
-		last = p.runDeliveryAttempt(ctx, raw)
+		last = p.runDeliveryAttempt(ctx, events, &state)
 		if last.PolicyErr == nil {
 			return last, nil
 		}
 		if i == attempts-1 {
 			break
 		}
-		sleep := backoff
-		if sleep > 0 && p.cfg.RetryJitter {
-			// math/rand.Rand is not safe for concurrent use. Process() may be
-			// called by multiple request handlers under a shared read lock, so
-			// guard the RNG access with a mutex.
-			p.rngMu.Lock()
-			jitter := p.rng.Float64()
-			p.rngMu.Unlock()
-			sleep = time.Duration(float64(sleep) * (0.8 + 0.4*jitter))
-		}
-		if sleep > 0 {
-			if err := sleepContext(ctx, sleep); err != nil {
-				return last, err
-			}
+		if err := p.sleepRetryBackoff(ctx, backoff); err != nil {
+			return last, err
 		}
 		if backoff > 0 {
 			backoff *= 2
@@ -969,55 +1215,189 @@ func (p *Processor) writeSinkBatch(ctx context.Context, s collectorevent.Sink, p
 	return errs
 }
 
-func (p *Processor) runBatchDeliveryAttempt(ctx context.Context, payloads [][]byte) []DeliveryOutcome {
-	n := len(payloads)
+func (p *Processor) runBatchDeliveryAttempt(
+	ctx context.Context,
+	allPayloads [][]byte,
+	active []int,
+	firstAttempt bool,
+	primaryDone []bool,
+	secondaryDone [][]bool,
+) []DeliveryOutcome {
+	n := len(active)
 	totalSinks := 1 + len(p.secondarySinks)
+
 	sinkErrs := make([][]error, totalSinks)
-
-	if totalSinks == 1 {
-		sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, payloads)
-	} else {
-		limit := totalSinks
-		if limit > maxParallelSinkFanout {
-			limit = maxParallelSinkFanout
-		}
-		sem := make(chan struct{}, limit)
-		var wg sync.WaitGroup
-		wg.Add(totalSinks)
-
-		// Primary sink at slot 0.
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, payloads)
-		}()
-
-		// Secondary sinks at slots 1..len(secondarySinks).
-		for idx, secondary := range p.secondarySinks {
-			slot := idx + 1
-			secSink := secondary.Sink
+	if firstAttempt {
+		if totalSinks == 1 {
+			sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, allPayloads)
+		} else if totalSinks <= maxParallelSinkFanout {
+			var wg sync.WaitGroup
+			wg.Add(len(p.secondarySinks))
+			for idx, secondary := range p.secondarySinks {
+				slot := idx + 1
+				secSink := secondary.Sink
+				go func() {
+					defer wg.Done()
+					sinkErrs[slot] = p.writeSinkBatch(ctx, secSink, allPayloads)
+				}()
+			}
+			sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, allPayloads)
+			wg.Wait()
+		} else {
+			sem := make(chan struct{}, maxParallelSinkFanout)
+			var wg sync.WaitGroup
+			wg.Add(totalSinks)
 			sem <- struct{}{}
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				sinkErrs[slot] = p.writeSinkBatch(ctx, secSink, payloads)
+				sinkErrs[0] = p.writeSinkBatch(ctx, p.primarySink, allPayloads)
 			}()
+			for idx, secondary := range p.secondarySinks {
+				slot := idx + 1
+				secSink := secondary.Sink
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					sinkErrs[slot] = p.writeSinkBatch(ctx, secSink, allPayloads)
+				}()
+			}
+			wg.Wait()
 		}
 
-		wg.Wait()
-	}
-
-	// Trigger OnDiskFull synchronously after fanout completes to avoid
-	// concurrent callback races.
-	if p.cfg.OnDiskFull != nil {
-		for _, errs := range sinkErrs {
-			for _, err := range errs {
-				if isDiskFullErr(err) {
-					p.cfg.OnDiskFull()
-					break
+		// Trigger OnDiskFull synchronously after fanout completes to avoid
+		// concurrent callback races.
+		if p.cfg.OnDiskFull != nil {
+			for _, errs := range sinkErrs {
+				for _, err := range errs {
+					if isDiskFullErr(err) {
+						p.cfg.OnDiskFull()
+						break
+					}
 				}
 			}
+		}
+
+		if primaryDone != nil {
+			errs := sinkErrs[0]
+			for ai, origIdx := range active {
+				if errs == nil || errs[ai] == nil {
+					primaryDone[origIdx] = true
+				}
+			}
+		}
+		if secondaryDone != nil {
+			for idx := range p.secondarySinks {
+				errs := sinkErrs[idx+1]
+				for ai, origIdx := range active {
+					if errs == nil || errs[ai] == nil {
+						secondaryDone[idx][origIdx] = true
+					}
+				}
+			}
+		}
+	} else {
+		type sinkJob struct {
+			slot      int
+			sink      collectorevent.Sink
+			payloads  [][]byte
+			activePos []int
+		}
+
+		jobs := make([]sinkJob, 0, totalSinks)
+		var pPayloads [][]byte
+		var pPos []int
+		for ai, origIdx := range active {
+			if primaryDone == nil || !primaryDone[origIdx] {
+				pPayloads = append(pPayloads, allPayloads[origIdx])
+				pPos = append(pPos, ai)
+			}
+		}
+		if len(pPayloads) > 0 {
+			jobs = append(jobs, sinkJob{
+				slot:      0,
+				sink:      p.primarySink,
+				payloads:  pPayloads,
+				activePos: pPos,
+			})
+		}
+		for idx, secondary := range p.secondarySinks {
+			var sPayloads [][]byte
+			var sPos []int
+			for ai, origIdx := range active {
+				if secondaryDone == nil || !secondaryDone[idx][origIdx] {
+					sPayloads = append(sPayloads, allPayloads[origIdx])
+					sPos = append(sPos, ai)
+				}
+			}
+			if len(sPayloads) > 0 {
+				jobs = append(jobs, sinkJob{
+					slot:      idx + 1,
+					sink:      secondary.Sink,
+					payloads:  sPayloads,
+					activePos: sPos,
+				})
+			}
+		}
+
+		jobErrs := make([][]error, len(jobs))
+		if len(jobs) == 1 {
+			jobErrs[0] = p.writeSinkBatch(ctx, jobs[0].sink, jobs[0].payloads)
+		} else if len(jobs) > 1 {
+			limit := len(jobs)
+			if limit > maxParallelSinkFanout {
+				limit = maxParallelSinkFanout
+			}
+			sem := make(chan struct{}, limit)
+			var wg sync.WaitGroup
+			wg.Add(len(jobs))
+			for ji := range jobs {
+				j := ji
+				sem <- struct{}{}
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					jobErrs[j] = p.writeSinkBatch(ctx, jobs[j].sink, jobs[j].payloads)
+				}()
+			}
+			wg.Wait()
+		}
+
+		// Trigger OnDiskFull synchronously after fanout completes to avoid
+		// concurrent callback races.
+		if p.cfg.OnDiskFull != nil {
+			for _, errs := range jobErrs {
+				for _, err := range errs {
+					if isDiskFullErr(err) {
+						p.cfg.OnDiskFull()
+						break
+					}
+				}
+			}
+		}
+
+		// Map per-job errors back to [slot][activeIndex] and mark succeeded sinks done.
+		for ji, job := range jobs {
+			errs := jobErrs[ji]
+			var mapped []error
+			for subIdx, ai := range job.activePos {
+				var err error
+				if errs != nil {
+					err = errs[subIdx]
+				}
+				if err != nil {
+					if mapped == nil {
+						mapped = make([]error, n)
+					}
+					mapped[ai] = err
+				} else if job.slot == 0 && primaryDone != nil {
+					primaryDone[active[ai]] = true
+				} else if job.slot > 0 && secondaryDone != nil {
+					secondaryDone[job.slot-1][active[ai]] = true
+				}
+			}
+			sinkErrs[job.slot] = mapped
 		}
 	}
 
@@ -1045,7 +1425,7 @@ func (p *Processor) runBatchDeliveryAttempt(ctx context.Context, payloads [][]by
 		outcomes[i] = outcome
 		if p.shouldAttemptFallback(outcome) {
 			fbIndices = append(fbIndices, i)
-			fbPayloads = append(fbPayloads, payloads[i])
+			fbPayloads = append(fbPayloads, allPayloads[active[i]])
 		}
 	}
 
@@ -1078,25 +1458,28 @@ func (p *Processor) deliverBatchWithRetry(ctx context.Context, payloads [][]byte
 	backoff := p.cfg.RetryInitialBackoff
 	maxBackoff := p.cfg.RetryMaxBackoff
 
-	outcomes := make([]DeliveryOutcome, len(payloads))
-	errs := make([]error, len(payloads))
-	active := make([]int, len(payloads))
+	n := len(payloads)
+	outcomes := make([]DeliveryOutcome, n)
+	errs := make([]error, n)
+	active := make([]int, n)
 	for i := range active {
 		active[i] = i
 	}
 
-	for attempt := 0; attempt < attempts; attempt++ {
-		var subPayloads [][]byte
-		if attempt == 0 {
-			subPayloads = payloads
-		} else {
-			subPayloads = make([][]byte, len(active))
-			for i, origIdx := range active {
-				subPayloads[i] = payloads[origIdx]
+	var primaryDone []bool
+	var secondaryDone [][]bool
+	if attempts > 1 {
+		primaryDone = make([]bool, n)
+		if len(p.secondarySinks) > 0 {
+			secondaryDone = make([][]bool, len(p.secondarySinks))
+			for idx := range p.secondarySinks {
+				secondaryDone[idx] = make([]bool, n)
 			}
 		}
+	}
 
-		attemptOutcomes := p.runBatchDeliveryAttempt(ctx, subPayloads)
+	for attempt := 0; attempt < attempts; attempt++ {
+		attemptOutcomes := p.runBatchDeliveryAttempt(ctx, payloads, active, attempt == 0, primaryDone, secondaryDone)
 		nextActive := active[:0]
 		for ai, origIdx := range active {
 			o := attemptOutcomes[ai]
@@ -1116,20 +1499,11 @@ func (p *Processor) deliverBatchWithRetry(ctx context.Context, payloads [][]byte
 			break
 		}
 
-		sleep := backoff
-		if sleep > 0 && p.cfg.RetryJitter {
-			p.rngMu.Lock()
-			jitter := p.rng.Float64()
-			p.rngMu.Unlock()
-			sleep = time.Duration(float64(sleep) * (0.8 + 0.4*jitter))
-		}
-		if sleep > 0 {
-			if sleepErr := sleepContext(ctx, sleep); sleepErr != nil {
-				for _, origIdx := range active {
-					errs[origIdx] = sleepErr
-				}
-				return outcomes, errs
+		if sleepErr := p.sleepRetryBackoff(ctx, backoff); sleepErr != nil {
+			for _, origIdx := range active {
+				errs[origIdx] = sleepErr
 			}
+			return outcomes, errs
 		}
 		if backoff > 0 {
 			backoff *= 2
@@ -1297,7 +1671,7 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 // redactMapInPlace recursively redacts sensitive fields in data without
 // allocating copies of untouched maps or slices, returning true if any field
 // was modified.
-func (p *Processor) redactMapInPlace(data map[string]interface{}, prefix string) bool {
+func (p *Processor) redactMapInPlace(data map[string]any, prefix string) bool {
 	allowlistMode := len(p.cfg.Privacy.Allowlist) > 0
 	if !allowlistMode && len(p.cfg.Privacy.Blocklist) == 0 {
 		return false
@@ -1343,14 +1717,14 @@ func (p *Processor) redactMapInPlace(data map[string]interface{}, prefix string)
 }
 
 // redactArrayInPlace recursively redacts sensitive fields in an array in place.
-func (p *Processor) redactArrayInPlace(arr []interface{}, prefix string) bool {
+func (p *Processor) redactArrayInPlace(arr []any, prefix string) bool {
 	modified := false
 	for _, item := range arr {
-		if nested, ok := item.(map[string]interface{}); ok {
+		if nested, ok := item.(map[string]any); ok {
 			if p.redactMapInPlace(nested, prefix) {
 				modified = true
 			}
-		} else if nestedArr, ok := item.([]interface{}); ok {
+		} else if nestedArr, ok := item.([]any); ok {
 			if p.redactArrayInPlace(nestedArr, prefix) {
 				modified = true
 			}
