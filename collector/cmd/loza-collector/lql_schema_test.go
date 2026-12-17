@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -316,9 +317,20 @@ func TestLQLStdioCompilerSendsSchemaInRPCRequest(t *testing.T) {
 		t.Fatalf("buildLQLSchemaDocument: %v", err)
 	}
 
-	framed, buf := newFramedTestCompiler(t, []string{
+	worker, buf := newFramedTestWorker(t, []string{
 		`{"id":1,"result":{"plan":{"sql":"SELECT \"level\" FROM \"loza_events\"","parameters":[],"output_schema":[]}}}`,
 	}, 0)
+	worker.protocol = 1
+	worker.language = "0.1"
+	worker.timeout = time.Second
+	worker.cmd = &exec.Cmd{}
+	pool := make(chan *lqlStdioWorker, 1)
+	pool <- worker
+	framed := &lqlStdioPool{
+		workers: []*lqlStdioWorker{worker},
+		idle:    pool,
+		closeCh: make(chan struct{}),
+	}
 
 	plan, err := framed.Compile(context.Background(), LQLCompileRequest{
 		Source: "from events | where level = \"error\"",
