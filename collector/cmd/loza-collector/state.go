@@ -64,6 +64,7 @@ func (s *collectorState) buildProcessorConfig() processing.Config {
 	cfg := s.config()
 	return processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
+		ConcurrentFanout:        true,
 		RetryEnabled:            cfg.retryEnabled,
 		RetryMaxAttempts:        cfg.retryMaxAttempts,
 		RetryInitialBackoff:     cfg.retryInitialBackoff,
