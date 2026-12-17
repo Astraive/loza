@@ -5,10 +5,31 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/astraive/loza/cli/internal/client"
 	"github.com/astraive/loza/cli/internal/config"
 )
+
+// collectorScopeContext attaches the collector, environment, and service from
+// cfg to ctx when any of them are explicitly populated on cfg, preserving any
+// DSN credentials already present on the default scope.
+func collectorScopeContext(ctx context.Context, cfg config.Config) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base := client.GetCollectorScope()
+	if c := strings.TrimSpace(cfg.Collector); c != "" {
+		base.Collector = c
+	}
+	if e := strings.TrimSpace(cfg.Env); e != "" {
+		base.Env = e
+	}
+	if s := strings.TrimSpace(cfg.Service); s != "" {
+		base.Service = s
+	}
+	return client.WithCollectorScope(ctx, base)
+}
 
 var validIdentifier = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 var validEventID = regexp.MustCompile(`^[a-zA-Z0-9_:-]+$`)

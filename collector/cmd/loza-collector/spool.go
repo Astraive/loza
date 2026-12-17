@@ -145,17 +145,6 @@ func (s *collectorState) loadSpoolPosition() error {
 	return nil
 }
 
-func (s *collectorState) saveSpoolPosition() error {
-	s.spoolMu.Lock()
-	pos := s.spoolProcessedPos
-	s.spoolMu.Unlock()
-	if err := s.saveSpoolPositionValue(pos); err != nil {
-		return err
-	}
-	s.spoolPosPersisted.Store(pos)
-	return nil
-}
-
 func (s *collectorState) saveSpoolPositionValue(processedPos int64) error {
 	if s.spoolPosFile == "" {
 		return nil

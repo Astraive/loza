@@ -124,6 +124,7 @@ checkpoint(ctx, "payment_started")
 
 ### Finishing and Emitting
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import finish, finish_error, emit, flush, shutdown
 
@@ -160,6 +161,7 @@ shutdown()
 
 ### Process
 
+<!-- loza-doc: skip reason="uses illustrative application helper authorize_payment()" -->
 ```python
 from loza import process
 
@@ -190,6 +192,7 @@ except Exception as e:
 
 ### Timer
 
+<!-- loza-doc: skip reason="uses illustrative database helper db.carts" -->
 ```python
 from loza import start_timer
 
@@ -201,6 +204,7 @@ t.stop(**{"db.rows": 1})
 
 ### Stopwatch
 
+<!-- loza-doc: skip reason="uses illustrative async helper await do_something()" syntax="async-fragment" -->
 ```python
 from loza import stopwatch
 
@@ -214,6 +218,7 @@ elapsed = sw.elapsed()
 
 ## Attribute Constructors
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import (
     String, Int, Int64, Uint64, Float64, Bool,
@@ -242,6 +247,7 @@ enrich(ctx,
 
 **Dot keys** expand into nested JSON:
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 String("user.id", "u_123")  # → {"user": {"id": "u_123"}}
 ```
@@ -250,6 +256,7 @@ String("user.id", "u_123")  # → {"user": {"id": "u_123"}}
 
 ## Canonical Helpers
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import (
     UserID, TenantID, WorkspaceID, OrganizationID, SessionID,
@@ -276,6 +283,7 @@ enrich(ctx,
 
 ## Business Helpers
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import (
     OrderID, CartID, ProductID, CustomerID,
@@ -301,6 +309,7 @@ enrich(ctx,
 
 ## Error Handling
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import (
     finish_error, ErrorType, ErrorCode, ErrorMessage, ErrorStack, Retryable,
@@ -339,6 +348,7 @@ finally:
 
 ### Flask
 
+<!-- loza-doc: skip reason="requires optional web framework: flask" -->
 ```python
 from loza.middleware.flask import Middleware
 
@@ -348,6 +358,7 @@ app.wsgi_app = Middleware(app.wsgi_app, service="checkout")
 
 ### FastAPI / Starlette
 
+<!-- loza-doc: skip reason="requires optional ASGI application instance" -->
 ```python
 from loza.middleware.asgi.middleware import Middleware as LozaMiddleware
 
@@ -366,6 +377,7 @@ MIDDLEWARE = [
 
 ### Enriching Inside Handlers
 
+<!-- loza-doc: skip reason="requires optional web framework: fastapi" -->
 ```python
 @app.post("/checkout")
 async def checkout(request: Request):
@@ -430,6 +442,7 @@ HTTPBatchSink("http://collector:9308/events")  # HTTP batch
 
 ### Sampling
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import (
     SampleAll, SampleNone, SampleRandom, SampleErrors,
@@ -453,6 +466,7 @@ cfg = production("checkout").with_sampler(
 
 ### Redaction
 
+<!-- loza-doc: harness="loza-exports" -->
 ```python
 from loza import (
     DefaultRedactor, RedactKeys, HashKeys, MaskKeys, DropKeys,
@@ -490,7 +504,7 @@ logger, sink = TestLogger("test")
 events = Capture(lambda logger: some_function(logger))
 
 # Assert
-AssertEvent(events[0], **{"attrs.user.id": "u_123"})
+AssertEvent(events[0], **{"user.id": "u_123"})
 AssertRedacted(events[0], "attrs.password")
 AssertHasCheckpoint(events[0], "payment_started")
 ```
@@ -502,7 +516,26 @@ AssertHasCheckpoint(events[0], "payment_started")
 ### Checkout Flow
 
 ```python
-from loza import *
+from loza import (
+    Amount,
+    CartID,
+    Currency,
+    FeatureFlag,
+    HTTPBatchSink,
+    Int,
+    OrderID,
+    Params,
+    String,
+    UserID,
+    checkpoint,
+    configure,
+    emit,
+    enrich,
+    finish,
+    process,
+    production,
+    start_http_event,
+)
 
 configure(production("checkout").with_sink(
     HTTPBatchSink("http://127.0.0.1:9308/events")

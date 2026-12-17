@@ -1,6 +1,6 @@
 //go:build prometheus_interop
 
-package core
+package prometheus
 
 import (
 	"bytes"
@@ -19,7 +19,7 @@ func TestPythonPrometheusTextRoundTrip(t *testing.T) {
 	if !ok {
 		t.Fatal("could not locate interoperability test source")
 	}
-	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(testFile), "..", "..", "..", ".."))
+	repoRoot := filepath.Clean(filepath.Join(filepath.Dir(testFile), "..", "..", "..", "..", ".."))
 	pythonSource := filepath.Join(repoRoot, "sdks", "py", "src")
 	pythonScript := `import importlib, sys
 sys.path.insert(0, sys.argv[1])

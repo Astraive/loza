@@ -73,12 +73,14 @@ assert events[0]["event"] == "test.event"
 ### Test Config Preset
 
 The `loza.test()` preset configures:
-- Service name from argument
-- MemorySink
-- SampleAll (no sampling drops)
-- NoopRedactor (no redaction unless explicitly set)
+- Service name from argument (`environment="test"`, `level="debug"`, `strict=True`)
+- `sinks=[]` (no sinks attached by default; attach `MemorySink()` via `.with_sink(sink)` or use `TestLogger`)
+- `sampler=None` (no sampling drops unless a sampler is configured)
+- `redactor=None` (no custom redactor configured)
 
 ```python
+import loza
+
 cfg = loza.test("my-test")
 ```
 

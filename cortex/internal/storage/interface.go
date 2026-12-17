@@ -134,11 +134,25 @@ type GraphStore interface {
 	Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error)
 }
 
-// BatchGraphStore is an optional GraphStore extension that persists a batch of
-// nodes and edges atomically in a single transaction, upserting all nodes
-// before inserting any edges to preserve foreign-key integrity.
-type BatchGraphStore interface {
+// BatchGraphWriteStore is an optional GraphStore extension that persists a
+// batch of nodes and edges atomically in a single transaction, upserting all
+// nodes before inserting any edges to preserve foreign-key integrity.
+type BatchGraphWriteStore interface {
 	SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error
+}
+
+// BatchGraphReadStore is an optional GraphStore extension that loads batches of
+// nodes and edges in bulk to avoid per-node SQL round-trips during traversal.
+type BatchGraphReadStore interface {
+	GetNodes(ctx context.Context, ids []string) (map[string]*models.Node, error)
+	GetEdgesBatch(ctx context.Context, nodeIDs []string, edgeType string) (map[string][]*models.Edge, error)
+}
+
+// BatchGraphStore is an optional GraphStore extension combining batched writes
+// and batched reads.
+type BatchGraphStore interface {
+	BatchGraphWriteStore
+	BatchGraphReadStore
 }
 
 type IncidentStore interface {
