@@ -1,0 +1,26 @@
+{
+  "name": "canonical_env_vars",
+  "description": "Verifies canonical LOZA_* environment variable names across all SDKs and ensures unprefixed variables are ignored.",
+  "canonical_env": {
+    "LOZA_SERVICE_NAME": "canonical-svc",
+    "LOZA_LOG_LEVEL": "warn",
+    "LOZA_API_KEY": "lz_live_canonical_key",
+    "LOZA_COLLECTOR_URL": "https://collector.example.com"
+  },
+  "expected_canonical": {
+    "service": "canonical-svc",
+    "level": "warn",
+    "api_key": "lz_live_canonical_key",
+    "collector_url": "https://collector.example.com"
+  },
+  "unprefixed_env": {
+    "SERVICE": "unprefixed-svc",
+    "LOG_LEVEL": "fatal",
+    "API_KEY": "unprefixed-key",
+    "COLLECTOR_URL": "https://unprefixed.example.com",
+    "VERSION": "9.9.9",
+    "ENVIRONMENT": "unprefixed-env",
+    "RELEASE": "unprefixed-rel",
+    "NAMESPACE": "unprefixed-ns"
+  }
+}

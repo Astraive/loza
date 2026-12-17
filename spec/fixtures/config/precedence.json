@@ -1,0 +1,66 @@
+{
+  "name": "config_precedence_four_layers",
+  "description": "Verifies four-layer configuration precedence from highest to lowest: LOZA_* env vars > SDK code config > user config file (~/.loza/config.yaml or loza.yaml) > built-in defaults.",
+  "cases": [
+    {
+      "id": "env_overrides_code_and_file",
+      "file_config": {
+        "service_name": "file-service",
+        "collector_url": "http://127.0.0.1:9310",
+        "environment": "staging",
+        "log_level": "warn"
+      },
+      "code_config": {
+        "service": "code-service",
+        "collector_url": "http://127.0.0.1:9311",
+        "environment": "qa",
+        "level": "debug"
+      },
+      "env": {
+        "LOZA_SERVICE_NAME": "env-service",
+        "LOZA_COLLECTOR_URL": "http://127.0.0.1:9312",
+        "LOZA_ENVIRONMENT": "production",
+        "LOZA_LOG_LEVEL": "error"
+      },
+      "expected": {
+        "service": "env-service",
+        "collector_url": "http://127.0.0.1:9312",
+        "environment": "production",
+        "level": "error"
+      }
+    },
+    {
+      "id": "code_overrides_file_when_env_unset",
+      "file_config": {
+        "service_name": "file-service",
+        "collector_url": "http://127.0.0.1:9310",
+        "environment": "staging"
+      },
+      "code_config": {
+        "service": "code-service",
+        "collector_url": "http://127.0.0.1:9311"
+      },
+      "env": {},
+      "expected": {
+        "service": "code-service",
+        "collector_url": "http://127.0.0.1:9311",
+        "environment": "staging"
+      }
+    },
+    {
+      "id": "file_overrides_defaults_when_code_and_env_unset",
+      "file_config": {
+        "service_name": "file-service",
+        "collector_url": "http://127.0.0.1:9310",
+        "environment": "staging"
+      },
+      "code_config": {},
+      "env": {},
+      "expected": {
+        "service": "file-service",
+        "collector_url": "http://127.0.0.1:9310",
+        "environment": "staging"
+      }
+    }
+  ]
+}

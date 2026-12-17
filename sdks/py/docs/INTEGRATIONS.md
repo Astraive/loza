@@ -9,7 +9,7 @@ Python logging framework integrations for the LOZA SDK. Each integration bridges
 | `loza.integrations.logging` | stdlib `logging` | Bridges Python standard library logging to LOZA events. |
 | `loza.integrations.loguru` | Loguru | Bridges Loguru log records to LOZA events. |
 | `loza.integrations.structlog` | structlog | Bridges structlog processors to LOZA events. |
-| `loza.integrations.otel` | OpenTelemetry | Bridges OpenTelemetry spans/logs to LOZA events. |
+| `loza.integrations.otel` | OpenTelemetry | Enriches LOZA events with OpenTelemetry trace context and baggage attributes. |
 
 ## stdlib logging
 
@@ -31,6 +31,7 @@ The handler converts each log record into a LOZA event with the appropriate leve
 
 ## Loguru
 
+<!-- loza-doc: skip reason="requires optional third-party library: loguru" -->
 ```python
 from loguru import logger
 import loza
@@ -44,6 +45,7 @@ logger.info("Order placed", order_id="ord-456")
 
 ## structlog
 
+<!-- loza-doc: skip reason="requires optional third-party library: structlog" -->
 ```python
 import structlog
 import loza
@@ -64,10 +66,17 @@ log.info("payment_processed", amount=99.99, currency="USD")
 ## OpenTelemetry
 
 ```python
-from loza.integrations.otel import LozaSpanExporter
+import loza
+from loza.integrations.otel import EnrichTrace, Baggage
 
-exporter = LozaSpanExporter(service="myapp")
-# Use with OpenTelemetry SDK tracer provider
+ctx = loza.start_event(loza.Params(event="checkout.request"))
+loza.enrich(
+    ctx,
+    *EnrichTrace(trace_id="4bf92f3577b34da6a3ce929d0e0e4736", span_id="00f067aa0ba902b7"),
+    *Baggage(tenant="acme", region="us-east-1"),
+)
+loza.finish(ctx, "success")
+loza.emit(ctx)
 ```
 
 ## Design Notes

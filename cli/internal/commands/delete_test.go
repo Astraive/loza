@@ -27,9 +27,9 @@ func TestDeleteCommandValidIdentifiersHitExpectedPath(t *testing.T) {
 		id     string
 		want   string
 	}{
-		{"tenant", "acme-corp", "/events/by-tenant/acme-corp"},
-		{"user", "user-12345", "/events/by-user/user-12345"},
-		{"event", "evt:abc-123", "/events/evt:abc-123"},
+		{"tenant", "acme-corp", "/collectors/default/events/by-tenant/acme-corp"},
+		{"user", "user-12345", "/collectors/default/events/by-user/user-12345"},
+		{"event", "evt:abc-123", "/collectors/default/events/evt:abc-123"},
 	}
 	for _, tc := range cases {
 		mu.Lock()

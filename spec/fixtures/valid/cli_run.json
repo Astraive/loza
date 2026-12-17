@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "event_version": "v1",
   "timestamp": "2026-05-12T00:03:00Z",
-  "event_id": "evt_cli_run_001",
+  "event_id": "018f7f3a-bb00-7b00-8000-000000000002",
   "service": "ops-cli",
   "event": "config.validate",
   "kind": "cli",

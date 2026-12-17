@@ -156,6 +156,7 @@ fn config_allows_credentialed_loopback_http_sink_without_insecure() {
             max_retries: 3,
             enable_compression: true,
             ndjson: false,
+            headers: std::collections::BTreeMap::new(),
         });
         assert!(
             cfg.validate().is_ok(),
@@ -174,6 +175,7 @@ fn config_allows_credentialed_loopback_http_sink_without_insecure() {
         max_retries: 3,
         enable_compression: true,
         ndjson: false,
+        headers: std::collections::BTreeMap::new(),
     });
     assert!(
         embedded_userinfo.validate().is_err(),

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -118,6 +119,14 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 		fc.Auth.Tokens = nil
 		fc.Storage.AllowUnencrypted = true
 		fc.LQL.Optional = true
+		if lqlPath, lookErr := exec.LookPath("lql"); lookErr == nil && strings.TrimSpace(lqlPath) != "" {
+			if strings.TrimSpace(fc.LQL.Binary) == "" {
+				fc.LQL.Binary = lqlPath
+			} else if _, statErr := os.Stat(fc.LQL.Binary); statErr != nil {
+				fc.LQL.Binary = lqlPath
+			}
+			fc.LQL.Enabled = true
+		}
 	}
 
 	if set["addr"] && *addr != "" {
@@ -1456,8 +1465,8 @@ func validateFileConfig(fc fileConfig) error {
 		if fc.LQL.StartupTimeout <= 0 || fc.LQL.CompileTimeout <= 0 {
 			return errors.New("lql startup_timeout and compile_timeout must be > 0")
 		}
-		if fc.LQL.MaxConcurrentRequests < 1 || fc.LQL.MaxConcurrentRequests > 64 {
-			return errors.New("lql.max_concurrent_requests must be between 1 and 64")
+		if fc.LQL.MaxConcurrentRequests < 1 || fc.LQL.MaxConcurrentRequests > maxLQLConcurrentRequests {
+			return fmt.Errorf("lql.max_concurrent_requests must be between 1 and %d", maxLQLConcurrentRequests)
 		}
 	}
 	if strings.TrimSpace(fc.DuckDB.Driver) == "" {
@@ -1916,6 +1925,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 		emergencyRedaction:      fc.Privacy.EmergencyRedaction,
 		privacyAllowlist:        append([]string(nil), fc.Privacy.Allowlist...),
 		privacyBlocklist:        append([]string(nil), fc.Privacy.Blocklist...),
+		privacyBlocklistSet:     buildPrivacyBlocklistSet(fc.Privacy.Blocklist),
 		secretScan:              fc.Privacy.SecretScan,
 		rightToDeleteEnabled:    fc.Privacy.RightToDeleteEnabled,
 		receiverRegistry:        append([]string(nil), fc.Components.Receivers...),
