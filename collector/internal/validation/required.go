@@ -15,16 +15,24 @@ func ExtractStringPath(raw []byte, path string) (string, bool) {
 
 // ExtractStringPathFromMap resolves a dot-delimited string field from an
 // already-decoded JSON object without re-parsing raw bytes.
-func ExtractStringPathFromMap(data map[string]any, path string) (string, bool) {
-	if data == nil || path == "" {
+func ExtractStringPathFromMap(payload map[string]any, path string) (string, bool) {
+	if payload == nil || path == "" {
 		return "", false
 	}
-	if !strings.Contains(path, ".") {
-		value, ok := data[path].(string)
+	if !strings.ContainsRune(path, '.') {
+		value, ok := payload[path].(string)
 		return value, ok
 	}
-	var current any = data
-	for _, part := range strings.Split(path, ".") {
+	var current any = payload
+	for {
+		idx := strings.IndexByte(path, '.')
+		var part string
+		if idx >= 0 {
+			part = path[:idx]
+			path = path[idx+1:]
+		} else {
+			part = path
+		}
 		obj, ok := current.(map[string]any)
 		if !ok {
 			return "", false
@@ -34,6 +42,9 @@ func ExtractStringPathFromMap(data map[string]any, path string) (string, bool) {
 			return "", false
 		}
 		current = next
+		if idx < 0 {
+			break
+		}
 	}
 	value, ok := current.(string)
 	return value, ok
