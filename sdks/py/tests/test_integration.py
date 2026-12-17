@@ -36,7 +36,12 @@ def test_event_integrity_through_pipeline() -> None:
     assert event["level"] == "info"
     assert event["service"] == "test_service"
     assert event["outcome"] == "success"
-    assert "evt_" in event["event_id"]
+    import re
+
+    assert re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        event["event_id"],
+    )
 
 
 def test_multiple_events_ordering() -> None:

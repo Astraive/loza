@@ -6,6 +6,6 @@ flush_interval: 5s
 max_buffer_size: 10000
 max_retries: 3
 max_backoff: 30s
-timeout: 10s
+timeout: 5s
 connection_timeout: 5s
 enable_compression: true
