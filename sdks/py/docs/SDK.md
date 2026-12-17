@@ -73,8 +73,11 @@ loza.emit(ctx)
 All functions are available in both lowercase (Pythonic) and Uppercase (Go-style alias) forms:
 
 ```python
-loza.start_event(params)  # Pythonic
-loza.StartEvent(params)   # Go-style alias
+import loza
+
+params = loza.Params(event="my.event")
+ctx = loza.start_event(params)        # Pythonic
+child = loza.StartEvent(None, params) # Go-style alias (accepts parent EventContext or None)
 ```
 
 ## Dependencies

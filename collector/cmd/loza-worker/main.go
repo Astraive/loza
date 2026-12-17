@@ -228,20 +228,7 @@ func runWorker(cfg workerConfig) error {
 		return fmt.Errorf("failed to initialize schema: %w", err)
 	}
 
-	primarySink, err := duckdb.New(duckdb.Config{
-		DB:              db,
-		Driver:          cfg.duckDBDriver,
-		Table:           cfg.duckDBTable,
-		StoreRaw:        cfg.duckDBStoreRaw,
-		RawColumn:       cfg.duckDBRawColumn,
-		Schema:          cfg.duckDBSchema,
-		BatchSize:       cfg.duckDBBatchSize,
-		FlushInterval:   cfg.duckDBFlushInterval,
-		WriterLoop:      cfg.duckDBWriterLoop,
-		WriterQueueSize: cfg.duckDBWriterQueueSize,
-		EncryptRaw:      true,
-		EncryptKey:      cfg.storageEncryptionKey,
-	})
+	primarySink, err := duckdb.New(buildWorkerDuckDBSinkConfig(db, cfg, cfg.duckDBTable, cfg.duckDBRawColumn, cfg.duckDBStoreRaw))
 	if err != nil {
 		return fmt.Errorf("failed to create duckdb sink: %w", err)
 	}
@@ -258,6 +245,7 @@ func runWorker(cfg workerConfig) error {
 
 	processor, err := processing.New(processing.Config{
 		DeliveryPolicy:          cfg.deliveryPolicy,
+		ConcurrentFanout:        true,
 		RetryEnabled:            cfg.retryEnabled,
 		RetryMaxAttempts:        cfg.retryMaxAttempts,
 		RetryInitialBackoff:     cfg.retryInitialBackoff,
@@ -469,35 +457,12 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		raws := make([][]byte, len(records))
-		for i, record := range records {
-			raws[i] = record.value
+		committedAny, batchAborted, batchErr := s.handleRecords(ctx, records)
+		if batchErr != nil {
+			return batchErr
 		}
-		results := s.processor.ProcessBatch(ctx, raws)
-
-		batchAborted := false
-		for i, record := range records {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			outcome := s.handleRecordResult(ctx, record, results[i])
-			if outcome == recordCanceled {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				if record.abortBatchOnNack {
-					batchAborted = true
-					break
-				}
-				continue
-			}
-			if outcome == recordNacked && record.abortBatchOnNack {
-				batchAborted = true
-				break
-			}
-			if outcome == recordCommitted {
-				nackBackoff = workerPollErrorBackoff
-			}
+		if committedAny {
+			nackBackoff = workerPollErrorBackoff
 		}
 		if batchAborted {
 			if waitErr := sleepWithContext(ctx, nackBackoff); waitErr != nil {
@@ -511,6 +476,39 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 func (s *workerState) handleRecord(ctx context.Context, record queueRecord) recordOutcome {
 	result := s.processor.Process(ctx, record.value)
 	return s.handleRecordResult(ctx, record, result)
+}
+
+func (s *workerState) handleRecords(ctx context.Context, records []queueRecord) (committedAny bool, aborted bool, err error) {
+	if len(records) == 0 {
+		return false, false, nil
+	}
+	rawEvents := make([][]byte, len(records))
+	for i, record := range records {
+		rawEvents[i] = record.value
+	}
+	results := s.processor.ProcessBatch(ctx, rawEvents)
+	for i, record := range records {
+		if ctx.Err() != nil {
+			return committedAny, aborted, ctx.Err()
+		}
+		outcome := s.handleRecordResult(ctx, record, results[i])
+		if outcome == recordCanceled {
+			if ctx.Err() != nil {
+				return committedAny, aborted, ctx.Err()
+			}
+			if record.abortBatchOnNack {
+				return committedAny, true, nil
+			}
+			continue
+		}
+		if outcome == recordNacked && record.abortBatchOnNack {
+			return committedAny, true, nil
+		}
+		if outcome == recordCommitted {
+			committedAny = true
+		}
+	}
+	return committedAny, false, nil
 }
 
 func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord, result processing.Result) recordOutcome {

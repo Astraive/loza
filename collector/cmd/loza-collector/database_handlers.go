@@ -9,6 +9,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/database"
 	publichttp "github.com/astraive/loza/collector/server/http"
+	"github.com/rs/zerolog/log"
 )
 
 type databaseConnectionResponse struct {
@@ -179,10 +180,16 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
 	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
+	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	if err != nil {
+		log.Error().Err(err).Str("request_id", requestID).Str("connection", effectiveName).Msg("failed to synthesize lql schema")
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
+		return
+	}
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
-		Target: connection.Backend(), Schema: s.lqlSchemaForConnection(connection),
-		Scope: LQLScope{Collector: scope.Name, Environment: scope.Environment},
+		Target: connection.Backend(), Schema: schemaDoc,
+		Scope: LQLScope{Collector: strings.TrimSpace(scope.Name), Environment: strings.TrimSpace(scope.Environment)},
 	})
 	if err != nil {
 		writeLQLCompileError(w, requestID, err)

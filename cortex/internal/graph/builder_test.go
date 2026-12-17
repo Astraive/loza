@@ -1120,3 +1120,334 @@ func TestVersionedGraphStoreSaveBatchAllowsConcurrentReadsAndInvalidatesCache(t 
 		t.Fatalf("expected TraverseGraph to observe n1->n2 after SaveBatch invalidation, got %#v", updatedView.Edges)
 	}
 }
+
+type countingBatchGraphStore struct {
+	fakeGraphStore
+	getNodeCalls       int
+	getNodesCalls      int
+	getEdgesBatchCalls int
+	batchEdgesStarted  chan struct{}
+	releaseBatchEdges  chan struct{}
+}
+
+func (c *countingBatchGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
+	c.mu.Lock()
+	c.getNodeCalls++
+	c.mu.Unlock()
+	return c.fakeGraphStore.GetNode(ctx, id)
+}
+
+func (c *countingBatchGraphStore) GetNodes(_ context.Context, ids []string) (map[string]*models.Node, error) {
+	if c.ioDelay > 0 {
+		time.Sleep(c.ioDelay)
+	}
+	c.mu.Lock()
+	c.getNodesCalls++
+	nodeErr := c.nodeErr
+	out := make(map[string]*models.Node, len(ids))
+	if nodeErr == nil {
+		for _, id := range ids {
+			if node, ok := c.nodes[id]; ok {
+				out[id] = node
+			}
+		}
+	}
+	c.mu.Unlock()
+	if nodeErr != nil {
+		return nil, nodeErr
+	}
+	return out, nil
+}
+
+func (c *countingBatchGraphStore) GetEdgesBatch(_ context.Context, nodeIDs []string, edgeType string) (map[string][]*models.Edge, error) {
+	if c.ioDelay > 0 {
+		time.Sleep(c.ioDelay)
+	}
+	c.mu.Lock()
+	c.getEdgesBatchCalls++
+	edgeErr := c.edgeErr
+	started := c.batchEdgesStarted
+	release := c.releaseBatchEdges
+	if started != nil {
+		c.batchEdgesStarted = nil
+	}
+	out := make(map[string][]*models.Edge, len(nodeIDs))
+	if edgeErr == nil {
+		for _, id := range nodeIDs {
+			for _, edge := range c.edges[id] {
+				if edgeType == "" || string(edge.Type) == edgeType {
+					out[id] = append(out[id], edge)
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if edgeErr != nil {
+		return nil, edgeErr
+	}
+	if started != nil {
+		close(started)
+		<-release
+	}
+	return out, nil
+}
+
+// buildDepth3Graph20Nodes creates a 20-node depth-3 tree:
+// depth 0: 1 root (n0)
+// depth 1: 4 nodes (n1..n4)
+// depth 2: 15 nodes (n5..n19)
+func buildDepth3Graph20Nodes(base time.Time) (map[string]*models.Node, map[string][]*models.Edge) {
+	nodes := make(map[string]*models.Node, 20)
+	edges := make(map[string][]*models.Edge, 20)
+	for i := range 20 {
+		id := fmt.Sprintf("n%d", i)
+		nodes[id] = &models.Node{
+			ID:        id,
+			Type:      models.NodeTypeService,
+			Label:     id,
+			CreatedAt: base.Add(time.Duration(i) * time.Second),
+		}
+	}
+	addEdge := func(from, to string) {
+		e := &models.Edge{
+			ID:         from + "->" + to,
+			FromNodeID: from,
+			ToNodeID:   to,
+			Type:       models.EdgeTypeDependsOn,
+			Weight:     1,
+		}
+		edges[from] = append(edges[from], e)
+		if from != to {
+			edges[to] = append(edges[to], e)
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		addEdge("n0", fmt.Sprintf("n%d", i))
+	}
+	for i := 5; i < 20; i++ {
+		parent := fmt.Sprintf("n%d", 1+(i-5)%4)
+		addEdge(parent, fmt.Sprintf("n%d", i))
+	}
+	return nodes, edges
+}
+
+func TestTraverseGraphBatchQueryCount(t *testing.T) {
+	ctx := context.Background()
+	nodes, edges := buildDepth3Graph20Nodes(time.Now().Add(-time.Minute))
+	store := &countingBatchGraphStore{
+		fakeGraphStore: fakeGraphStore{
+			nodes:         nodes,
+			edges:         edges,
+			bidirectional: true,
+		},
+	}
+	builder := NewBuilder(store)
+
+	// Cold traversal of 20-node depth-3 graph: <= 3 GetNodes, <= 3 GetEdgesBatch, 0 per-node calls.
+	view, err := builder.TraverseGraph(ctx, "n0", models.TraversalOptions{MaxDepth: 3})
+	if err != nil {
+		t.Fatalf("cold TraverseGraph: %v", err)
+	}
+	if len(view.Nodes) != 20 {
+		t.Fatalf("expected 20 nodes, got %d", len(view.Nodes))
+	}
+	if store.getNodeCalls != 0 || store.getEdgesCalls != 0 {
+		t.Fatalf("expected 0 per-node calls, got GetNode=%d GetEdges=%d", store.getNodeCalls, store.getEdgesCalls)
+	}
+	if store.getNodesCalls > 3 {
+		t.Fatalf("expected <= 3 GetNodes calls when cold, got %d", store.getNodesCalls)
+	}
+	if store.getEdgesBatchCalls > 3 {
+		t.Fatalf("expected <= 3 GetEdgesBatch calls when cold, got %d", store.getEdgesBatchCalls)
+	}
+
+	// Warm traversal: 0 GetEdgesBatch calls, <= 3 GetNodes calls.
+	store.getNodesCalls = 0
+	store.getEdgesBatchCalls = 0
+	warmView, err := builder.TraverseGraph(ctx, "n0", models.TraversalOptions{MaxDepth: 3})
+	if err != nil {
+		t.Fatalf("warm TraverseGraph: %v", err)
+	}
+	if len(warmView.Nodes) != 20 {
+		t.Fatalf("expected 20 nodes when warm, got %d", len(warmView.Nodes))
+	}
+	if store.getEdgesBatchCalls != 0 {
+		t.Fatalf("expected 0 GetEdgesBatch calls when warm, got %d", store.getEdgesBatchCalls)
+	}
+	if store.getNodesCalls > 3 {
+		t.Fatalf("expected <= 3 GetNodes calls when warm, got %d", store.getNodesCalls)
+	}
+
+	// GetServiceGraph and GetIncidentGraph must not duplicate the root-node query.
+	store.getNodesCalls = 0
+	store.getNodeCalls = 0
+	store.getEdgesBatchCalls = 0
+	if _, err := builder.GetServiceGraph(ctx, "n0", 3); err != nil {
+		t.Fatalf("GetServiceGraph: %v", err)
+	}
+	if store.getNodeCalls != 0 || store.getNodesCalls > 3 {
+		t.Fatalf("GetServiceGraph duplicated root lookup: GetNode=%d GetNodes=%d", store.getNodeCalls, store.getNodesCalls)
+	}
+
+	store.getNodesCalls = 0
+	store.getNodeCalls = 0
+	if _, err := builder.GetIncidentGraph(ctx, "n0", 3); err != nil {
+		t.Fatalf("GetIncidentGraph: %v", err)
+	}
+	if store.getNodeCalls != 0 || store.getNodesCalls > 3 {
+		t.Fatalf("GetIncidentGraph duplicated root lookup: GetNode=%d GetNodes=%d", store.getNodeCalls, store.getNodesCalls)
+	}
+
+	// Missing root still returns wrapped storage.ErrNotFound.
+	if _, err := builder.GetServiceGraph(ctx, "missing", 3); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing service root, got %v", err)
+	}
+	if _, err := builder.GetIncidentGraph(ctx, "missing", 3); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing incident root, got %v", err)
+	}
+}
+
+func TestTraverseGraphBatchParity(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+
+	makeStore := func() *countingBatchGraphStore {
+		e12 := &models.Edge{ID: "e12", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1}
+		e21 := &models.Edge{ID: "e21", FromNodeID: "n2", ToNodeID: "n1", Type: models.EdgeTypeDependsOn, Weight: 1}
+		e23 := &models.Edge{ID: "e23", FromNodeID: "n2", ToNodeID: "n3", Type: models.EdgeTypeSameIncident, Weight: 1}
+		e2Miss := &models.Edge{ID: "e2m", FromNodeID: "n2", ToNodeID: "missing", Type: models.EdgeTypeDependsOn, Weight: 1}
+		e1Old := &models.Edge{ID: "e1old", FromNodeID: "n1", ToNodeID: "old", Type: models.EdgeTypeDependsOn, Weight: 1}
+		eOldLeaf := &models.Edge{ID: "eoldleaf", FromNodeID: "old", ToNodeID: "leaf", Type: models.EdgeTypeDependsOn, Weight: 1}
+		return &countingBatchGraphStore{
+			fakeGraphStore: fakeGraphStore{
+				nodes: map[string]*models.Node{
+					"n1":   {ID: "n1", Type: models.NodeTypeService, Label: "n1", CreatedAt: t0},
+					"n2":   {ID: "n2", Type: models.NodeTypeService, Label: "n2", CreatedAt: t0.Add(time.Minute)},
+					"n3":   {ID: "n3", Type: models.NodeTypeService, Label: "n3", CreatedAt: t0.Add(2 * time.Minute)},
+					"old":  {ID: "old", Type: models.NodeTypeService, Label: "old", CreatedAt: t0.Add(-10 * time.Minute)},
+					"leaf": {ID: "leaf", Type: models.NodeTypeService, Label: "leaf", CreatedAt: t0.Add(time.Minute)},
+				},
+				edges: map[string][]*models.Edge{
+					"n1":   {e12, e21, e1Old},
+					"n2":   {e12, e21, e23, e2Miss},
+					"n3":   {e23},
+					"old":  {e1Old, eOldLeaf},
+					"leaf": {eOldLeaf},
+				},
+				bidirectional: true,
+			},
+		}
+	}
+
+	// MaxDepth = 1 visits only root node.
+	view1, err := NewBuilder(makeStore()).TraverseGraph(ctx, "n1", models.TraversalOptions{MaxDepth: 1})
+	if err != nil {
+		t.Fatalf("MaxDepth=1: %v", err)
+	}
+	if len(view1.Nodes) != 1 || view1.Nodes[0].ID != "n1" || len(view1.Edges) != 0 {
+		t.Fatalf("MaxDepth=1 unexpected result: nodes=%d edges=%d", len(view1.Nodes), len(view1.Edges))
+	}
+
+	// TimeWindow + EdgeTypes + cycles + missing node + dangling edges.
+	minT := t0.Add(-time.Minute)
+	maxT := t0.Add(90 * time.Second)
+	view, err := NewBuilder(makeStore()).TraverseGraph(ctx, "n1", models.TraversalOptions{
+		MaxDepth:      4,
+		EdgeTypes:     []models.EdgeType{models.EdgeTypeDependsOn},
+		TimeWindowMin: &minT,
+		TimeWindowMax: &maxT,
+	})
+	if err != nil {
+		t.Fatalf("filtered traverse: %v", err)
+	}
+	if len(view.Nodes) != 2 {
+		t.Fatalf("expected 2 nodes (n1, n2; old and leaf excluded by time window, n3 excluded by EdgeTypes/MaxTime), got %d", len(view.Nodes))
+	}
+	assertEdgesResolveToNodes(t, view)
+	for _, e := range view.Edges {
+		if e.Type != models.EdgeTypeDependsOn {
+			t.Fatalf("unexpected edge type %q", e.Type)
+		}
+	}
+}
+
+func TestBatchOptimisticRevisionCheckDoesNotCacheStaleEdges(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	store := &countingBatchGraphStore{
+		fakeGraphStore: fakeGraphStore{
+			nodes: map[string]*models.Node{
+				"n1": {ID: "n1", Type: models.NodeTypeService, Label: "n1"},
+				"n2": {ID: "n2", Type: models.NodeTypeService, Label: "n2"},
+			},
+			edges:         map[string][]*models.Edge{},
+			bidirectional: true,
+		},
+		batchEdgesStarted: started,
+		releaseBatchEdges: release,
+	}
+	builder := NewBuilder(store)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := builder.TraverseGraph(ctx, "n1", models.TraversalOptions{MaxDepth: 2})
+		done <- err
+	}()
+
+	<-started
+	if err := builder.versionedStore.SaveEdge(ctx, &models.Edge{
+		ID: "e1", FromNodeID: "n1", ToNodeID: "n2", Type: models.EdgeTypeDependsOn, Weight: 1,
+	}); err != nil {
+		close(release)
+		t.Fatalf("concurrent SaveEdge: %v", err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("in-flight traversal failed: %v", err)
+	}
+
+	if _, ok := builder.AdjacencyCache().GetEdges("n1"); ok {
+		t.Fatal("stale batch-loaded empty edges must not be cached after concurrent write")
+	}
+
+	fresh, err := builder.TraverseGraph(ctx, "n1", models.TraversalOptions{MaxDepth: 2})
+	if err != nil {
+		t.Fatalf("fresh traversal: %v", err)
+	}
+	if !hasEdgeID(fresh.Edges, "e1") {
+		t.Fatalf("expected fresh traversal to observe e1, got %#v", fresh.Edges)
+	}
+}
+
+func TestBuildersShareAdjacencyCacheViaVersionedGraphStore(t *testing.T) {
+	ctx := context.Background()
+	nodes, edges := buildDepth3Graph20Nodes(time.Now())
+	store := &countingBatchGraphStore{
+		fakeGraphStore: fakeGraphStore{
+			nodes:         nodes,
+			edges:         edges,
+			bidirectional: true,
+		},
+	}
+	vs := NewVersionedGraphStore(store)
+	b1 := NewBuilder(vs)
+	b2 := NewBuilder(vs)
+
+	if b1.AdjacencyCache() != b2.AdjacencyCache() {
+		t.Fatal("expected builders sharing a VersionedGraphStore to share the same AdjacencyCache instance")
+	}
+
+	if _, err := b1.TraverseGraph(ctx, "n0", models.TraversalOptions{MaxDepth: 3}); err != nil {
+		t.Fatalf("b1 traverse: %v", err)
+	}
+	store.getEdgesBatchCalls = 0
+
+	if _, err := b2.TraverseGraph(ctx, "n0", models.TraversalOptions{MaxDepth: 3}); err != nil {
+		t.Fatalf("b2 traverse: %v", err)
+	}
+	if store.getEdgesBatchCalls != 0 {
+		t.Fatalf("expected b2 to hit shared AdjacencyCache with 0 GetEdgesBatch calls, got %d", store.getEdgesBatchCalls)
+	}
+}

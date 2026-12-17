@@ -14,6 +14,10 @@ type Config struct {
 	CortexRepoPath    string        `yaml:"cortex_repo_path"`
 	SpecRepoPath      string        `yaml:"spec_repo_path"`
 	CollectorURL      string        `yaml:"collector_url"`
+	DSN               string        `yaml:"dsn,omitempty"`
+	Collector         string        `yaml:"collector"`
+	Env               string        `yaml:"env"`
+	Service           string        `yaml:"service,omitempty"`
 	DuckDBPath        string        `yaml:"duckdb_path"`
 	SpoolDir          string        `yaml:"spool_dir"`
 	SpoolFile         string        `yaml:"spool_file"`

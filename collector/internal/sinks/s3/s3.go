@@ -46,6 +46,8 @@ type sink struct {
 	coord     *bufferedsink.Coordinator[[]byte]
 }
 
+var _ collectorevent.BatchSink = (*sink)(nil)
+
 // New creates an S3 sink.
 func New(cfg Config) (collectorevent.Sink, error) {
 	if cfg.Client == nil {
@@ -97,11 +99,12 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		s.columns = proj.Columns()
 	}
 	coord, err := bufferedsink.New(bufferedsink.Config[[]byte]{
-		Name:          "s3",
-		BatchSize:     cfg.BatchSize,
-		FlushInterval: cfg.FlushInterval,
-		FlushTimeout:  cfg.FlushTimeout,
-		CloseMode:     bufferedsink.CloseModeOnceRestore,
+		Name:              "s3",
+		BatchSize:         cfg.BatchSize,
+		FlushInterval:     cfg.FlushInterval,
+		FlushTimeout:      cfg.FlushTimeout,
+		CloseMode:         bufferedsink.CloseModeOnceRestore,
+		ConcurrentUploads: true,
 		Upload: func(ctx context.Context, batch [][]byte) error {
 			return s.putObject(ctx, joinRecords(batch))
 		},
@@ -131,6 +134,30 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		}
 	}
 	return s.coord.Add(ctx, formatNDJSONRecord(encoded))
+}
+
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	records := make([][]byte, len(events))
+	for i, encoded := range events {
+		if s.projector != nil {
+			var err error
+			encoded, err = s.projector.ProjectEncoded(encoded)
+			if err != nil {
+				return err
+			}
+		} else if len(s.columns) > 0 {
+			var err error
+			encoded, err = projection.ProjectEncoded(encoded, s.cfg.Schema, s.columns)
+			if err != nil {
+				return err
+			}
+		}
+		records[i] = formatNDJSONRecord(encoded)
+	}
+	return s.coord.AddBatch(ctx, records)
 }
 
 func (s *sink) Flush(ctx context.Context) error { return s.coord.Flush(ctx) }

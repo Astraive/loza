@@ -304,3 +304,89 @@ func TestPostgresBatchAndAnchorQueriesAndSQLStatementBudget(t *testing.T) {
 	}
 	t.Logf("Postgres 500-event batch (anchors + aliases + 501 nodes + 1498 edges) ran %d SQL statements", sqlCount)
 }
+
+func TestPostgresGraphStoreBatchReadsAndChunking(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	state := &recordingPGState{
+		queryResult: func(query string, _ []driver.NamedValue) ([]string, [][]driver.Value, error) {
+			switch {
+			case strings.Contains(query, "FROM graph_nodes WHERE id = ANY($1)"):
+				return []string{"id", "type", "label", "attributes", "created_at", "updated_at"}, [][]driver.Value{
+					{"n-0000", "service", "n-0000", []byte(`{}`), t0, t0},
+					{"n-0550", "service", "n-0550", []byte(`{}`), t0, t0},
+				}, nil
+			case strings.Contains(query, "FROM graph_edges WHERE (from_node_id = ANY($1) OR to_node_id = ANY($1))"):
+				return []string{"id", "from_node_id", "to_node_id", "type", "weight", "attributes", "created_at"}, [][]driver.Value{
+					{"e-self", "n-0000", "n-0000", "depends_on", 1.0, []byte(`{}`), t0},
+					{"e-cross", "n-0010", "n-0550", "depends_on", 1.0, []byte(`{}`), t0},
+				}, nil
+			default:
+				return nil, nil, fmt.Errorf("unexpected query: %s", query)
+			}
+		},
+	}
+	db := newRecordingPGDB(t, state)
+	stor := &PostgresStorage{db: db}
+	batchGraph, ok := stor.Graph().(BatchGraphStore)
+	if !ok {
+		t.Fatal("PostgresGraphStore must implement BatchGraphStore")
+	}
+
+	// Empty input issues 0 SQL queries.
+	if nodes, err := batchGraph.GetNodes(ctx, nil); err != nil || len(nodes) != 0 {
+		t.Fatalf("GetNodes(nil) = %v, %v", nodes, err)
+	}
+	if edges, err := batchGraph.GetEdgesBatch(ctx, nil, ""); err != nil || len(edges) != 0 {
+		t.Fatalf("GetEdgesBatch(nil) = %v, %v", edges, err)
+	}
+	if len(state.snapshot()) != 0 {
+		t.Fatalf("expected 0 SQL queries for empty inputs, got %d", len(state.snapshot()))
+	}
+
+	// 600 IDs (> 500 chunk size) must execute 2 chunked GetNodes queries and 2 chunked GetEdgesBatch queries.
+	ids := make([]string, 600)
+	for i := range 600 {
+		ids[i] = fmt.Sprintf("n-%04d", i)
+	}
+	nodes, err := batchGraph.GetNodes(ctx, ids)
+	if err != nil {
+		t.Fatalf("GetNodes: %v", err)
+	}
+	if nodes["n-0000"] == nil || nodes["n-0550"] == nil {
+		t.Fatalf("expected n-0000 and n-0550 in GetNodes result, got %+v", nodes)
+	}
+
+	edges, err := batchGraph.GetEdgesBatch(ctx, ids, "depends_on")
+	if err != nil {
+		t.Fatalf("GetEdgesBatch: %v", err)
+	}
+	if len(edges["n-0000"]) != 1 {
+		t.Fatalf("expected self-loop once on n-0000, got %d", len(edges["n-0000"]))
+	}
+	if len(edges["n-0010"]) != 1 || len(edges["n-0550"]) != 1 {
+		t.Fatalf("expected cross-chunk edge grouped once on both endpoints, got n-0010=%d n-0550=%d", len(edges["n-0010"]), len(edges["n-0550"]))
+	}
+
+	ops := state.snapshot()
+	nodeQueries := 0
+	edgeQueries := 0
+	for _, op := range ops {
+		if op.op != "QUERY" {
+			continue
+		}
+		if strings.Contains(op.query, "FROM graph_nodes WHERE id = ANY($1)") {
+			nodeQueries++
+		}
+		if strings.Contains(op.query, "FROM graph_edges WHERE (from_node_id = ANY($1) OR to_node_id = ANY($1)) AND type = $2") {
+			edgeQueries++
+		}
+	}
+	if nodeQueries != 2 {
+		t.Fatalf("expected 2 chunked GetNodes queries for 600 IDs, got %d", nodeQueries)
+	}
+	if edgeQueries != 2 {
+		t.Fatalf("expected 2 chunked GetEdgesBatch queries for 600 IDs, got %d", edgeQueries)
+	}
+}
