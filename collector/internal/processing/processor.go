@@ -415,12 +415,26 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 const maxParallelSinkFanout = 16
 
 type dedupeReservation struct {
-	key   string
-	token string
-	store DedupeStore
+	key      string
+	token    string
+	tokenSeq uint64
+	mem      *MemoryDedupeCache
+	store    DedupeStore
+}
+
+func (r dedupeReservation) active() bool {
+	return r.mem != nil || r.store != nil
 }
 
 func (p *Processor) finalizeDedupe(ctx context.Context, res dedupeReservation, err error) {
+	if res.mem != nil {
+		if err != nil {
+			res.mem.releaseLocal(res.key, res.tokenSeq)
+		} else {
+			res.mem.commitLocal(res.key, res.tokenSeq, p.cfg.DedupeWindow)
+		}
+		return
+	}
 	if res.store == nil {
 		return
 	}
@@ -566,21 +580,38 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 				}
 			}
 			store := p.activeDedupeStore()
-			token := NewDedupeToken()
-			status, dedupeErr := store.Reserve(ctx, eventID, token, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
-			if dedupeErr != nil {
-				return nil, dedupeReservation{}, -1, Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
-			}
-			switch status {
-			case DedupeDuplicate:
-				return nil, dedupeReservation{}, -1, Result{Accepted: true, Deduped: true}, false
-			case DedupeInFlight:
-				return nil, dedupeReservation{}, -1, Result{Err: ErrDedupeInFlight}, false
-			case DedupeReserved:
-				reservation = dedupeReservation{
-					key:   eventID,
-					token: token,
-					store: store,
+			if mem, isMem := store.(*MemoryDedupeCache); isMem {
+				seq := nextDedupeTokenSeq()
+				status := mem.reserveLocal(eventID, seq, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
+				switch status {
+				case DedupeDuplicate:
+					return nil, dedupeReservation{}, -1, Result{Accepted: true, Deduped: true}, false
+				case DedupeInFlight:
+					return nil, dedupeReservation{}, -1, Result{Err: ErrDedupeInFlight}, false
+				case DedupeReserved:
+					reservation = dedupeReservation{
+						key:      eventID,
+						tokenSeq: seq,
+						mem:      mem,
+					}
+				}
+			} else {
+				token := NewDedupeToken()
+				status, dedupeErr := store.Reserve(ctx, eventID, token, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
+				if dedupeErr != nil {
+					return nil, dedupeReservation{}, -1, Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
+				}
+				switch status {
+				case DedupeDuplicate:
+					return nil, dedupeReservation{}, -1, Result{Accepted: true, Deduped: true}, false
+				case DedupeInFlight:
+					return nil, dedupeReservation{}, -1, Result{Err: ErrDedupeInFlight}, false
+				case DedupeReserved:
+					reservation = dedupeReservation{
+						key:   eventID,
+						token: token,
+						store: store,
+					}
 				}
 			}
 		}
@@ -635,7 +666,9 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	} else {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
-	p.finalizeDedupe(ctx, reservation, err)
+	if reservation.active() {
+		p.finalizeDedupe(ctx, reservation, err)
+	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
@@ -664,7 +697,9 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 	} else {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
-	p.finalizeDedupe(ctx, reservation, err)
+	if reservation.active() {
+		p.finalizeDedupe(ctx, reservation, err)
+	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
@@ -687,11 +722,14 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	results := make([]Result, len(raws))
 	deliverIndices := make([]int, 0, len(raws))
 	deliverPayloads := make([][]byte, 0, len(raws))
-	deliverReservations := make([]dedupeReservation, 0, len(raws))
 
-	var batchSeen map[string]int
+	var (
+		batchSeen           map[string]int
+		deliverReservations []dedupeReservation
+	)
 	if p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx) {
 		batchSeen = make(map[string]int, len(raws))
+		deliverReservations = make([]dedupeReservation, 0, len(raws))
 	}
 	type intraBatchDup struct {
 		origIdx    int
@@ -710,12 +748,14 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 			continue
 		}
 		di := len(deliverPayloads)
-		if batchSeen != nil && reservation.store != nil {
+		if batchSeen != nil && reservation.active() {
 			batchSeen[reservation.key] = di
 		}
 		deliverIndices = append(deliverIndices, i)
 		deliverPayloads = append(deliverPayloads, prepared)
-		deliverReservations = append(deliverReservations, reservation)
+		if deliverReservations != nil {
+			deliverReservations = append(deliverReservations, reservation)
+		}
 	}
 
 	if len(deliverPayloads) == 0 {
@@ -726,7 +766,9 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	for di, origIdx := range deliverIndices {
 		outcome := outcomes[di]
 		err := errs[di]
-		p.finalizeDedupe(ctx, deliverReservations[di], err)
+		if deliverReservations != nil && deliverReservations[di].active() {
+			p.finalizeDedupe(ctx, deliverReservations[di], err)
+		}
 		dlqWritten := false
 		if p.shouldWriteDLQ(outcome) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
@@ -761,11 +803,14 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 	results := make([]Result, len(events))
 	deliverIndices := make([]int, 0, len(events))
 	deliverPayloads := make([][]byte, 0, len(events))
-	deliverReservations := make([]dedupeReservation, 0, len(events))
 
-	var batchSeen map[string]int
+	var (
+		batchSeen           map[string]int
+		deliverReservations []dedupeReservation
+	)
 	if p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx) {
 		batchSeen = make(map[string]int, len(events))
+		deliverReservations = make([]dedupeReservation, 0, len(events))
 	}
 	type intraBatchDup struct {
 		origIdx    int
@@ -784,12 +829,14 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 			continue
 		}
 		di := len(deliverPayloads)
-		if batchSeen != nil && reservation.store != nil {
+		if batchSeen != nil && reservation.active() {
 			batchSeen[reservation.key] = di
 		}
 		deliverIndices = append(deliverIndices, i)
 		deliverPayloads = append(deliverPayloads, prepared)
-		deliverReservations = append(deliverReservations, reservation)
+		if deliverReservations != nil {
+			deliverReservations = append(deliverReservations, reservation)
+		}
 	}
 
 	if len(deliverPayloads) == 0 {
@@ -800,7 +847,9 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 	for di, origIdx := range deliverIndices {
 		outcome := outcomes[di]
 		err := errs[di]
-		p.finalizeDedupe(ctx, deliverReservations[di], err)
+		if deliverReservations != nil && deliverReservations[di].active() {
+			p.finalizeDedupe(ctx, deliverReservations[di], err)
+		}
 		dlqWritten := false
 		if p.shouldWriteDLQ(outcome) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())

@@ -82,11 +82,24 @@ func initDedupeTokenPrefix() string {
 	return strconv.FormatInt(time.Now().UTC().UnixNano(), 16)
 }
 
+// nextDedupeTokenSeq returns a process-unique monotonically increasing non-zero
+// token sequence number without allocating.
+func nextDedupeTokenSeq() uint64 {
+	if seq := dedupeTokenSeq.Add(1); seq != 0 {
+		return seq
+	}
+	return dedupeTokenSeq.Add(1)
+}
+
 // NewDedupeToken returns a process-unique, globally unique owner token for a
 // single deduplication attempt.
 func NewDedupeToken() string {
 	seq := dedupeTokenSeq.Add(1)
-	return dedupeTokenPrefix + "-" + strconv.FormatUint(seq, 16)
+	var buf [64]byte
+	b := append(buf[:0], dedupeTokenPrefix...)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, seq, 16)
+	return string(b)
 }
 
 const (

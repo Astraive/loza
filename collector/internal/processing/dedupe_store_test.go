@@ -420,3 +420,59 @@ func TestProcessorReserveCommitReleaseAndInFlight(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryDedupeCacheLocalFastPathAndSpill(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	cache := newMemoryDedupeCache(16, 1, func() time.Time { return now })
+	window := time.Minute
+	lease := 5 * time.Second
+
+	// Single-slot reservation and wrong-token protection.
+	if st := cache.reserveLocal("k1", 101, window, lease); st != DedupeReserved {
+		t.Fatalf("reserveLocal k1: got %v, want DedupeReserved", st)
+	}
+	if st := cache.reserveLocal("k1", 102, window, lease); st != DedupeInFlight {
+		t.Fatalf("concurrent reserveLocal k1: got %v, want DedupeInFlight", st)
+	}
+	if cache.commitLocal("k1", 999, window) {
+		t.Fatal("commitLocal with wrong token must return false")
+	}
+	if cache.releaseLocal("k1", 999) {
+		t.Fatal("releaseLocal with wrong token must return false")
+	}
+
+	// Second concurrent key on the same shard spills into inFlightSeq map.
+	if st := cache.reserveLocal("k2", 201, window, lease); st != DedupeReserved {
+		t.Fatalf("reserveLocal k2: got %v, want DedupeReserved", st)
+	}
+	if cache.commitLocal("k2", 999, window) {
+		t.Fatal("commitLocal k2 with wrong token must return false")
+	}
+	if !cache.releaseLocal("k2", 201) {
+		t.Fatal("releaseLocal k2 with matching token must return true")
+	}
+	if st := cache.reserveLocal("k2", 202, window, lease); st != DedupeReserved {
+		t.Fatalf("re-reserveLocal k2 after release: got %v, want DedupeReserved", st)
+	}
+	if !cache.commitLocal("k2", 202, window) {
+		t.Fatal("commitLocal k2 with matching token must return true")
+	}
+	if st := cache.reserveLocal("k2", 203, window, lease); st != DedupeDuplicate {
+		t.Fatalf("reserveLocal k2 after commit: got %v, want DedupeDuplicate", st)
+	}
+
+	// Lease expiry on k1 allows string-token ReserveAt takeover and prevents stale local commit.
+	now = now.Add(lease + time.Second)
+	if st := cache.ReserveAt("k1", "str-tok-1", window, lease, now); st != DedupeReserved {
+		t.Fatalf("ReserveAt k1 after lease expiry: got %v, want DedupeReserved", st)
+	}
+	if cache.commitLocal("k1", 101, window) {
+		t.Fatal("stale local commitLocal after ReserveAt takeover must return false")
+	}
+	if !cache.CommitAt("k1", "str-tok-1", window, now) {
+		t.Fatal("CommitAt k1 with matching string token must return true")
+	}
+	if st := cache.reserveLocal("k1", 103, window, lease); st != DedupeDuplicate {
+		t.Fatalf("reserveLocal k1 after CommitAt: got %v, want DedupeDuplicate", st)
+	}
+}
