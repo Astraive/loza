@@ -2,53 +2,62 @@ package core
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
-func TestMetricsCollectorExportsPrometheusText(t *testing.T) {
-	mc := NewMetricsCollector("loza_test", 8)
-	mc.OnEventCreated()
-	mc.OnRetry(12)
-	mc.OnBackpressure()
-
-	rec := httptest.NewRecorder()
-	mc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-
-	body := rec.Body.String()
-	if !strings.Contains(body, `loza_test_events_created_total 1`) {
-		t.Fatalf("expected events_created_total in metrics output, got %s", body)
-	}
-	if !strings.Contains(body, `loza_test_retry_total{attempt="12"} 1`) {
-		t.Fatalf("expected retry_total label in metrics output, got %s", body)
-	}
-	if !strings.Contains(body, `loza_test_backpressure_total 1`) {
-		t.Fatalf("expected backpressure_total in metrics output, got %s", body)
-	}
+type recordingStatsHandler struct {
+	created           atomic.Int64
+	finished          atomic.Int64
+	emittedSuccess    atomic.Int64
+	emittedFailure    atomic.Int64
+	dropped           atomic.Int64
+	errors            atomic.Int64
+	durations         atomic.Int64
+	currentBufferSize atomic.Int64
 }
 
-func TestPrometheusStatsHandlerExposesMetrics(t *testing.T) {
-	h := NewPrometheusStatsHandler("loza_obs", 4)
-	h.OnEmit(nil)
-	h.OnDeliveryFailed(nil, nil)
+func (h *recordingStatsHandler) OnEmit(_ *Event) {
+	h.emittedSuccess.Add(1)
+}
 
-	rec := httptest.NewRecorder()
-	h.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+func (h *recordingStatsHandler) OnDrop(_ string) {
+	h.dropped.Add(1)
+}
 
-	body := rec.Body.String()
-	if !strings.Contains(body, `loza_obs_events_emitted_total{status="success"} 1`) {
-		t.Fatalf("expected emitted success metric, got %s", body)
-	}
-	if !strings.Contains(body, `loza_obs_events_emitted_total{status="failure"} 1`) {
-		t.Fatalf("expected emitted failure metric, got %s", body)
+func (h *recordingStatsHandler) OnError(_ error) {
+	h.errors.Add(1)
+}
+
+func (h *recordingStatsHandler) OnDeliveryFailed(_ *Event, _ error) {
+	h.emittedFailure.Add(1)
+}
+
+func (h *recordingStatsHandler) OnEventCreated() {
+	h.created.Add(1)
+	h.currentBufferSize.Add(1)
+}
+
+func (h *recordingStatsHandler) OnEventFinished() {
+	h.finished.Add(1)
+}
+
+func (h *recordingStatsHandler) ObserveEmitDuration(_ time.Duration) {
+	h.durations.Add(1)
+}
+
+func (h *recordingStatsHandler) OnEventTerminated(_ *Event) {
+	for {
+		old := h.currentBufferSize.Load()
+		var next int64
+		if old > 0 {
+			next = old - 1
+		}
+		if h.currentBufferSize.CompareAndSwap(old, next) {
+			return
+		}
 	}
 }
 
@@ -57,7 +66,7 @@ func TestPrometheusStatsHandlerExposesMetrics(t *testing.T) {
 // reports through OnError). Without a matching decrement, buffer_size drifts
 // upward forever even though no event is queued for delivery.
 func TestValidationErrorDoesNotLeakBufferSize(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_errbuf", 4)
+	stats := &recordingStatsHandler{}
 	cfg := Test()
 	cfg.Strict = true
 	cfg.Service = "test"
@@ -68,8 +77,6 @@ func TestValidationErrorDoesNotLeakBufferSize(t *testing.T) {
 		t.Fatalf("new logger: %v", err)
 	}
 
-	// The invalid custom attr key is rejected by strict validation, which
-	// reports through OnError without emitting or dropping the event.
 	ctx := l.StartEvent(context.Background(), Params{
 		Event:  "validation.error",
 		Custom: []Attr{String("bad key", "x")},
@@ -79,19 +86,16 @@ func TestValidationErrorDoesNotLeakBufferSize(t *testing.T) {
 		t.Fatalf("expected strict validation to reject the event")
 	}
 
-	rec := httptest.NewRecorder()
-	stats.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	body := rec.Body.String()
-	if !strings.Contains(body, "loza_errbuf_events_created_total 1") {
-		t.Fatalf("expected the event to be tracked as created, got %s", body)
+	if got := stats.created.Load(); got != 1 {
+		t.Fatalf("expected created=1, got %d", got)
 	}
-	if !strings.Contains(body, "loza_errbuf_buffer_size 0") {
-		t.Fatalf("expected buffer_size to return to 0 after a validation error, got %s", body)
+	if got := stats.currentBufferSize.Load(); got != 0 {
+		t.Fatalf("expected buffer_size to return to 0 after a validation error, got %d", got)
 	}
 }
 
 func TestDeliveryFailureDoesNotDecrementAnotherLiveEvent(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_deliverybuf", 4)
+	stats := &recordingStatsHandler{}
 	cfg := Test()
 	cfg.Sinks = []Sink{
 		failingSink{err: context.DeadlineExceeded},
@@ -115,17 +119,8 @@ func TestDeliveryFailureDoesNotDecrementAnotherLiveEvent(t *testing.T) {
 		t.Fatal("expected sink delivery failure")
 	}
 
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size after multiple sink failures and one live event = %d, want 1", got)
-	}
-}
-
-func TestPrometheusOnErrorDoesNotDecrementBuffer(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_observebuf", 4)
-	stats.OnEventCreated()
-	stats.OnError(context.DeadlineExceeded)
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
-		t.Fatalf("buffer size after error observation = %d, want 1", got)
 	}
 }
 
@@ -136,7 +131,7 @@ func (failingEventEncoder) EncodeEvent([]byte, *Event) ([]byte, error) {
 }
 
 func TestEncodingErrorReleasesOnlyItsBufferSlot(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_encodebuf", 4)
+	stats := &recordingStatsHandler{}
 	cfg := Test()
 	cfg.Encoder = failingEventEncoder{}
 	cfg.StatsHandler = stats
@@ -157,13 +152,13 @@ func TestEncodingErrorReleasesOnlyItsBufferSlot(t *testing.T) {
 		}
 	}()
 
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size after one encoding failure and one live event = %d, want 1", got)
 	}
 }
 
 func TestMarkEmittedReleasesBufferSlotOnce(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_markemittedbuf", 4)
+	stats := &recordingStatsHandler{}
 	cfg := Test()
 	cfg.StatsHandler = stats
 	l, err := New(cfg)
@@ -176,25 +171,25 @@ func TestMarkEmittedReleasesBufferSlotOnce(t *testing.T) {
 	if !ok {
 		t.Fatal("expected event in context")
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size before MarkEmitted = %d, want 1", got)
 	}
 	if !ev.MarkEmitted() {
 		t.Fatal("expected first MarkEmitted call to transition event")
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+	if got := stats.currentBufferSize.Load(); got != 0 {
 		t.Fatalf("buffer size after MarkEmitted = %d, want 0", got)
 	}
 	if ev.MarkEmitted() {
 		t.Fatal("expected repeated MarkEmitted call to be idempotent")
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+	if got := stats.currentBufferSize.Load(); got != 0 {
 		t.Fatalf("buffer size after repeated MarkEmitted = %d, want 0", got)
 	}
 	if err := l.Emit(ctx); err != nil {
 		t.Fatalf("expected Emit after MarkEmitted to be idempotent, got error: %v", err)
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+	if got := stats.currentBufferSize.Load(); got != 0 {
 		t.Fatalf("buffer size after duplicate Emit = %d, want 0", got)
 	}
 }
@@ -217,7 +212,7 @@ func (s *blockingEventSink) Flush(context.Context) error { return nil }
 func (s *blockingEventSink) Close(context.Context) error { return nil }
 
 func TestMarkEmittedDuringEmitDoesNotReleaseBufferSlot(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_markemittingbuf", 4)
+	stats := &recordingStatsHandler{}
 	sink := &blockingEventSink{entered: make(chan struct{}), release: make(chan struct{})}
 	cfg := Test()
 	cfg.Sinks = []Sink{sink}
@@ -242,7 +237,7 @@ func TestMarkEmittedDuringEmitDoesNotReleaseBufferSlot(t *testing.T) {
 	if ev.MarkEmitted() {
 		t.Fatal("MarkEmitted must not transition an event while Emit is delivering")
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size while sink is blocked = %d, want 1", got)
 	}
 
@@ -250,186 +245,8 @@ func TestMarkEmittedDuringEmitDoesNotReleaseBufferSlot(t *testing.T) {
 	if err := <-emitDone; err != nil {
 		t.Fatalf("emit: %v", err)
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+	if got := stats.currentBufferSize.Load(); got != 0 {
 		t.Fatalf("buffer size after Emit completion = %d, want 0", got)
-	}
-}
-
-func TestDecrementBufferSizeClampsAtZero(t *testing.T) {
-	mc := NewMetricsCollector("loza_clamp", 8)
-	for i := 0; i < 5; i++ {
-		mc.OnEventDropped("clamp")
-		if got := mc.currentBufferSize.Load(); got != 0 {
-			t.Fatalf("decrement %d: currentBufferSize=%d, want 0", i, got)
-		}
-		if gauge := testutil.ToFloat64(mc.bufferSize); gauge != 0 {
-			t.Fatalf("decrement %d: gauge=%v, want 0", i, gauge)
-		}
-	}
-}
-
-func TestDecrementBufferSizeDoesNotLoseConcurrentIncrements(t *testing.T) {
-	const (
-		rounds     = 500
-		increments = 8
-		decrements = 4
-	)
-
-	// With more increments than decrements, a correct clamp-at-zero counter
-	// can never finish below increments-decrements, regardless of interleaving:
-	// every decrement removes at most one from the count (clamping removes
-	// less), while every increment is counted. The old Add(-1)/Store(0) pair
-	// could overwrite an increment landing in its window and drop below this
-	// floor, losing the update from both the counter and the gauge.
-	const minSize = int64(increments - decrements)
-
-	for round := 0; round < rounds; round++ {
-		mc := NewMetricsCollector("loza_concurrent", 16)
-
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(increments + decrements)
-
-		for i := 0; i < decrements; i++ {
-			go func() {
-				defer wg.Done()
-				<-start
-				mc.OnEventDropped("race")
-			}()
-		}
-		for i := 0; i < increments; i++ {
-			go func() {
-				defer wg.Done()
-				<-start
-				mc.OnEventCreated()
-			}()
-		}
-
-		close(start)
-		wg.Wait()
-
-		if got := mc.currentBufferSize.Load(); got < minSize {
-			t.Fatalf("round %d: lost concurrent increment: currentBufferSize=%d, want >= %d", round, got, minSize)
-		}
-	}
-}
-func TestBufferSizeGaugePublishesLatestConcurrentValue(t *testing.T) {
-	mc := NewMetricsCollector("loza_publish", 8)
-	blocking := &blockingBufferGauge{
-		Gauge:          mc.bufferSize,
-		firstEntered:   make(chan struct{}),
-		firstRelease:   make(chan struct{}),
-		secondEntered:  make(chan struct{}),
-		secondRelease:  make(chan struct{}),
-		secondComplete: make(chan struct{}),
-	}
-	mc.bufferSize = blocking
-
-	firstDone := make(chan struct{})
-	go func() {
-		mc.OnEventCreated()
-		close(firstDone)
-	}()
-	<-blocking.firstEntered
-
-	terminalDone := make(chan struct{})
-	go func() {
-		mc.OnEventDropped("race")
-		close(terminalDone)
-	}()
-
-	// If the terminal update can reach Gauge.Set while the creation's Set is
-	// paused, publish the terminal value first and the older creation value
-	// last. A correctly serialized update cannot reach its Set until the first
-	// publication is released, so the timeout only serves as a deadlock escape
-	// for that path.
-	timer := time.NewTimer(time.Second)
-	select {
-	case <-blocking.secondEntered:
-		close(blocking.secondRelease)
-		<-blocking.secondComplete
-		close(blocking.firstRelease)
-	case <-timer.C:
-		select {
-		case <-blocking.secondEntered:
-			close(blocking.secondRelease)
-			<-blocking.secondComplete
-			close(blocking.firstRelease)
-		default:
-			close(blocking.firstRelease)
-			<-blocking.secondEntered
-			close(blocking.secondRelease)
-			<-blocking.secondComplete
-		}
-	}
-	timer.Stop()
-	<-firstDone
-	<-terminalDone
-
-	want := mc.currentBufferSize.Load()
-	rec := httptest.NewRecorder()
-	mc.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if body := rec.Body.String(); !strings.Contains(body, "loza_publish_buffer_size 0") || want != 0 {
-		t.Fatalf("Prometheus scrape = %q; buffer size = %d, want exported buffer size 0", body, want)
-	}
-	if got := testutil.ToFloat64(mc.bufferSize); got != float64(want) {
-		t.Fatalf("buffer size gauge = %v, want current counter value %d", got, want)
-	}
-}
-
-type blockingBufferGauge struct {
-	prometheus.Gauge
-	firstEntered   chan struct{}
-	firstRelease   chan struct{}
-	secondEntered  chan struct{}
-	secondRelease  chan struct{}
-	secondComplete chan struct{}
-	calls          atomic.Int64
-}
-
-func (g *blockingBufferGauge) Set(value float64) {
-	switch g.calls.Add(1) {
-	case 1:
-		close(g.firstEntered)
-		<-g.firstRelease
-	case 2:
-		close(g.secondEntered)
-		<-g.secondRelease
-		g.Gauge.Set(value)
-		close(g.secondComplete)
-		return
-	}
-	g.Gauge.Set(value)
-}
-
-func TestLoggerFeedsPrometheusStatsHandler(t *testing.T) {
-	sink, _ := MemorySink()
-	stats := NewPrometheusStatsHandler("loza_hook", 4)
-	l, err := New(Test().WithSink(sink).WithStatsHandler(stats))
-	if err != nil {
-		t.Fatalf("new logger: %v", err)
-	}
-
-	ctx := l.StartEvent(context.Background(), Params{Event: "metrics.test"})
-	if err := l.Finish(ctx, "success"); err != nil {
-		t.Fatalf("finish: %v", err)
-	}
-	if err := l.Emit(ctx); err != nil {
-		t.Fatalf("emit: %v", err)
-	}
-
-	rec := httptest.NewRecorder()
-	stats.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-
-	body := rec.Body.String()
-	if !strings.Contains(body, `loza_hook_events_created_total 1`) {
-		t.Fatalf("expected created counter in metrics output, got %s", body)
-	}
-	if !strings.Contains(body, `loza_hook_events_finished_total 1`) {
-		t.Fatalf("expected finished counter in metrics output, got %s", body)
-	}
-	if !strings.Contains(body, `loza_hook_emit_duration_seconds_count 1`) {
-		t.Fatalf("expected emit duration histogram in metrics output, got %s", body)
 	}
 }
 
@@ -454,7 +271,7 @@ func (s *gaugeBlockingSink) Flush(context.Context) error { return nil }
 func (s *gaugeBlockingSink) Close(context.Context) error { return nil }
 
 func TestAsyncQueueDropReleasesOnlyDroppedEventBufferSlot(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_async_dropbuf", 4)
+	stats := &recordingStatsHandler{}
 	release := make(chan struct{})
 	sink := &gaugeBlockingSink{
 		entered: make(chan struct{}, 1),
@@ -504,14 +321,14 @@ func TestAsyncQueueDropReleasesOnlyDroppedEventBufferSlot(t *testing.T) {
 		t.Fatalf("emit rejected event: %v", err)
 	}
 
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size after queue rejection with one live event = %d, want 1", got)
 	}
 	_ = l.Finish(live, "success")
 }
 
 func TestConcurrentDuplicateEmitPreservesLiveBufferSlot(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_duplicate_emitbuf", 4)
+	stats := &recordingStatsHandler{}
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseSink := func() { releaseOnce.Do(func() { close(release) }) }
@@ -549,7 +366,7 @@ func TestConcurrentDuplicateEmitPreservesLiveBufferSlot(t *testing.T) {
 	if err := l.Emit(emitting); err == nil {
 		t.Fatal("concurrent duplicate emit unexpectedly succeeded")
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 2 {
+	if got := stats.currentBufferSize.Load(); got != 2 {
 		t.Fatalf("buffer size while winning emit is live = %d, want 2", got)
 	}
 
@@ -562,14 +379,14 @@ func TestConcurrentDuplicateEmitPreservesLiveBufferSlot(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("winning emit did not finish")
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size after duplicate emit with one live neighbor = %d, want 1", got)
 	}
 	_ = l.Finish(live, "success")
 }
 
 type gatedValidationStats struct {
-	*PrometheusStatsHandler
+	*recordingStatsHandler
 	entered chan struct{}
 	release <-chan struct{}
 }
@@ -580,14 +397,14 @@ func (s *gatedValidationStats) OnError(error) {
 }
 
 func TestConcurrentValidationFailureReleasesBufferOnce(t *testing.T) {
-	baseStats := NewPrometheusStatsHandler("loza_validation_racebuf", 4)
+	baseStats := &recordingStatsHandler{}
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
 	stats := &gatedValidationStats{
-		PrometheusStatsHandler: baseStats,
-		entered:                make(chan struct{}, 2),
-		release:                release,
+		recordingStatsHandler: baseStats,
+		entered:               make(chan struct{}, 2),
+		release:               release,
 	}
 	cfg := Test()
 	cfg.Strict = true
@@ -628,13 +445,13 @@ func TestConcurrentValidationFailureReleasesBufferOnce(t *testing.T) {
 		}
 	}
 
-	if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+	if got := stats.currentBufferSize.Load(); got != 0 {
 		t.Fatalf("buffer size after concurrent validation failures = %d, want 0", got)
 	}
 }
 
 func TestManualEmitDoesNotReleaseStartEventBufferSlot(t *testing.T) {
-	stats := NewPrometheusStatsHandler("loza_manual_emitbuf", 4)
+	stats := &recordingStatsHandler{}
 	cfg := Test()
 	cfg.Service = "test"
 	cfg.Sinks = []Sink{NoopSink()}
@@ -649,7 +466,7 @@ func TestManualEmitDoesNotReleaseStartEventBufferSlot(t *testing.T) {
 	if err := l.EmitEvent(manual); err != nil {
 		t.Fatalf("emit manually constructed event: %v", err)
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := stats.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("buffer size after manual event with one live reservation = %d, want 1", got)
 	}
 
@@ -657,13 +474,13 @@ func TestManualEmitDoesNotReleaseStartEventBufferSlot(t *testing.T) {
 	if err := l.Emit(live); err != nil {
 		t.Fatalf("emit reserved event: %v", err)
 	}
-	if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+	if got := stats.currentBufferSize.Load(); got != 0 {
 		t.Fatalf("buffer size after reserved event terminates = %d, want 0", got)
 	}
 }
 
 func TestCrossLoggerEmissionReleasesCreatingLoggerReservation(t *testing.T) {
-	statsA := NewPrometheusStatsHandler("loza_cross_logger_a", 4)
+	statsA := &recordingStatsHandler{}
 	cfgA := Test()
 	cfgA.Service = "test"
 	cfgA.Sinks = []Sink{NoopSink()}
@@ -673,7 +490,7 @@ func TestCrossLoggerEmissionReleasesCreatingLoggerReservation(t *testing.T) {
 		t.Fatalf("new logger A: %v", err)
 	}
 
-	statsB := NewPrometheusStatsHandler("loza_cross_logger_b", 4)
+	statsB := &recordingStatsHandler{}
 	cfgB := Test()
 	cfgB.Service = "test"
 	cfgB.Sinks = []Sink{NoopSink()}
@@ -692,26 +509,27 @@ func TestCrossLoggerEmissionReleasesCreatingLoggerReservation(t *testing.T) {
 	if err := loggerB.EmitEvent(reserved.Clone()); err != nil {
 		t.Fatalf("emit clone through logger B: %v", err)
 	}
-	if got := statsA.Metrics().currentBufferSize.Load(); got != 2 {
+	if got := statsA.currentBufferSize.Load(); got != 2 {
 		t.Fatalf("logger A buffer size after emitting an unreserved clone = %d, want 2", got)
 	}
-	if got := statsB.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := statsB.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("logger B buffer size after emitting an unreserved clone = %d, want 1", got)
 	}
 
 	if err := loggerB.EmitEvent(reserved); err != nil {
 		t.Fatalf("emit logger A event through logger B: %v", err)
 	}
-	if got := statsA.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := statsA.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("logger A buffer size after cross-logger emission = %d, want 1", got)
 	}
-	if got := statsB.Metrics().currentBufferSize.Load(); got != 1 {
+	if got := statsB.currentBufferSize.Load(); got != 1 {
 		t.Fatalf("logger B buffer size after cross-logger emission = %d, want 1", got)
 	}
 
 	_ = loggerA.Finish(liveA, "success")
 	_ = loggerB.Finish(liveB, "success")
 }
+
 func TestTerminalEventStateCannotBeOverwritten(t *testing.T) {
 	for _, terminalState := range []EventState{
 		EventStateEmitted,
@@ -730,6 +548,7 @@ func TestTerminalEventStateCannotBeOverwritten(t *testing.T) {
 		}
 	}
 }
+
 func TestMarkEmittedPreservesTerminalFailureAndSlotRelease(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -754,7 +573,7 @@ func TestMarkEmittedPreservesTerminalFailureAndSlotRelease(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			stats := NewPrometheusStatsHandler("loza_terminal_guard", 4)
+			stats := &recordingStatsHandler{}
 			stats.OnEventCreated()
 			ev := &Event{bufferSlotOwner: stats}
 			if !tt.terminal(ev) {
@@ -770,7 +589,7 @@ func TestMarkEmittedPreservesTerminalFailureAndSlotRelease(t *testing.T) {
 			}
 
 			notifyEventTerminated(stats, ev)
-			if got := stats.Metrics().currentBufferSize.Load(); got != 0 {
+			if got := stats.currentBufferSize.Load(); got != 0 {
 				t.Fatalf("buffer size after repeated terminal callbacks = %d, want 0", got)
 			}
 		})

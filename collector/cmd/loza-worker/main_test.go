@@ -940,6 +940,76 @@ func TestWorkerBatchCommitsInvalidQuarantinedAndDedupedRecords(t *testing.T) {
 	}
 }
 
+type batchTestSink struct {
+	mu           sync.Mutex
+	batchCalls   int
+	batchSizes   []int
+	totalEvents  int
+	eventCalls   int
+	onWriteBatch func()
+}
+
+func (s *batchTestSink) Name() string { return "batch-test" }
+
+func (s *batchTestSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.eventCalls++
+	return nil
+}
+
+func (s *batchTestSink) WriteBatch(_ context.Context, events [][]byte) error {
+	s.mu.Lock()
+	s.batchCalls++
+	s.batchSizes = append(s.batchSizes, len(events))
+	s.totalEvents += len(events)
+	fn := s.onWriteBatch
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return nil
+}
+
+func (s *batchTestSink) Flush(context.Context) error { return nil }
+func (s *batchTestSink) Close(context.Context) error { return nil }
+
+func TestHandleRecordsUsesProcessBatchAndCommitsAll(t *testing.T) {
+	sink := &batchTestSink{}
+	processor, err := processing.New(processing.Config{
+		DeliveryPolicy:      "require_primary",
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	state := &workerState{
+		processor: processor,
+		sinks:     []processing.NamedSink{{Name: "primary", Sink: sink}},
+	}
+	committed := 0
+	records := []queueRecord{
+		{value: []byte(`{"event":"a"}`), commit: func(context.Context) error { committed++; return nil }},
+		{value: []byte(`{"event":"b"}`), commit: func(context.Context) error { committed++; return nil }},
+		{value: []byte(`{"event":"c"}`), commit: func(context.Context) error { committed++; return nil }},
+	}
+
+	committedCount, aborted, lastOutcome := state.processBatch(context.Background(), records)
+	if aborted || committedCount != 3 || lastOutcome != recordCommitted {
+		t.Fatalf("processBatch = (committed=%d, aborted=%v, outcome=%v), want (3, false, recordCommitted)", committedCount, aborted, lastOutcome)
+	}
+
+	if sink.batchCalls != 1 || len(sink.batchSizes) != 1 || sink.batchSizes[0] != 3 {
+		t.Fatalf("expected 1 WriteBatch call of 3 events, got calls=%d sizes=%v eventCalls=%d",
+			sink.batchCalls, sink.batchSizes, sink.eventCalls)
+	}
+	if committed != 3 {
+		t.Fatalf("committed = %d, want 3", committed)
+	}
+}
+
 func TestRunAbortsBatchImmediatelyOnMidBatchCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1166,35 +1236,6 @@ func TestKafkaQueueReaderAbortsBatchRewindsOffsetsAndBacksOffOnFailure(t *testin
 		}
 	}
 }
-
-type batchTestSink struct {
-	mu           sync.Mutex
-	eventCalls   int
-	batchCalls   int
-	totalEvents  int
-	onWriteBatch func()
-}
-
-func (s *batchTestSink) Name() string { return "batch-test" }
-func (s *batchTestSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
-	s.mu.Lock()
-	s.eventCalls++
-	s.mu.Unlock()
-	return nil
-}
-func (s *batchTestSink) WriteBatch(_ context.Context, events [][]byte) error {
-	s.mu.Lock()
-	s.batchCalls++
-	s.totalEvents += len(events)
-	fn := s.onWriteBatch
-	s.mu.Unlock()
-	if fn != nil {
-		fn()
-	}
-	return nil
-}
-func (s *batchTestSink) Flush(context.Context) error { return nil }
-func (s *batchTestSink) Close(context.Context) error { return nil }
 
 func TestRunDeliversPolledBatchViaWriteBatchBeforeCommit(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

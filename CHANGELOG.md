@@ -6,7 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 
 ## [Unreleased]
 
+### Breaking Changes
+- **Unified SDK Lifecycle Contract (Go, JavaScript/TypeScript, Python, Rust)**:
+  - **Monotonic RFC 9562 UUIDv7 `event_id`s**: Python and Rust SDKs now generate standard 36-character monotonic RFC 9562 UUIDv7 strings for `event_id` instead of `evt_*`-prefixed IDs, matching Go and JavaScript/TypeScript. The `event.schema.json` and `event.strict.schema.json` schemas now enforce the UUIDv7 pattern on `event_id`. Custom test ID generator hooks remain supported.
+  - **Post-`Finish` immutability**: Go, JavaScript/TypeScript, and Rust SDKs now reject mutations (attribute writes, checkpoints, timing handle starts/completions) after `Finish` with a typed closed-event error, matching Python. Double-`Finish` continues to return a typed already-finished error.
+  - **Canonical `outcome` validation**: `Finish` across all four SDKs now validates `outcome` against the 11 canonical values in `event.strict.schema.json` (`success`, `error`, `partial`, `abandoned`, `retried`, `cancelled`, `timeout`, `skipped`, `rejected`, `quarantined`, `unknown`). Internal `Drop`/`drop` helpers now record canonical outcome `abandoned` instead of `dropped`.
+  - **Terminal delivery-failure re-emit in JavaScript/TypeScript**: Failed sink delivery leaves the event in `delivery_failed`, and subsequent `emit()` calls throw `EventClosedError` instead of returning `null`.
+- All SDKs (Go, Python, Rust, JavaScript): aligned configuration precedence to `SDK_CONFORMANCE_CONTRACT.md` so `LOZA_*` environment variables now override SDK code-level configuration (`LOZA_*` env vars > SDK code config > user config file > built-in defaults). Previously, code-level config could override environment variables.
+- JavaScript SDK: removed unprefixed environment variable fallbacks (`SERVICE`, `API_KEY`, `LOG_LEVEL`, `VERSION`, `ENVIRONMENT`, `RELEASE`, `NAMESPACE`, `COLLECTOR_URL`). Use canonical `LOZA_*` variables (`LOZA_SERVICE_NAME`, `LOZA_API_KEY`, `LOZA_LOG_LEVEL`, `LOZA_SERVICE_VERSION`, `LOZA_ENVIRONMENT`, `LOZA_RELEASE`, `LOZA_NAMESPACE`, `LOZA_COLLECTOR_URL`, `LOZA_DSN`) instead.
+- All SDKs (Go, Python, Rust fallible loaders, JavaScript): malformed `LOZA_DSN` values now surface a configuration error instead of silently falling back to defaults.
+
+### Changed
+- All SDKs (Go, Python, Rust, JavaScript): standardized home config discovery to `~/.loza/config.yaml` (preserving explicit per-SDK overrides `LOZA_PY_CONFIG`, `LOZA_RS_CONFIG`, `LOZA_JS_CONFIG`, defaults overrides `LOZA_*_DEFAULTS`, and working-directory `loza.yaml`), aligned default HTTP timeout to `5000ms`, and added Rust `FileConfig` support for all keys in `sdks/rs/loza-rs.defaults.yaml` (`collector_url`, `batch_size`, `flush_interval`, `max_buffer_size`, `max_retries`, `timeout`).
+- Spec conformance: added cross-SDK configuration conformance fixtures under `spec/fixtures/config/` and wired `config_precedence` checks into `spec/conformance/manifest.json` and `spec/conformance/runner.py`.
+
 ### Fixed
+- **Unified SDK Lifecycle Contract**:
+  - Go and JavaScript/TypeScript SDKs now serialize `duration_ms` whenever an event is finished, including `duration_ms: 0` for sub-millisecond or frozen-clock events.
+  - Rust SDK no longer double-counts `events_emitted_total` on idempotent re-`emit()`.
+  - Rust and JavaScript/TypeScript SDKs now support bounded-timeout and idempotent `shutdown`, and Go, Rust, and JavaScript/TypeScript SDKs reject post-shutdown synchronous and asynchronous emissions.
+  - Added a shared `lifecycle_parity` behavioral conformance group to `spec/conformance/runner.py` covering Go, JavaScript/TypeScript, Python, and Rust.
 - Go SDK: GoldenTest rejects snapshots or golden files containing trailing junk or a second JSON value.
 - Kafka adapter: honor Kafka's retriable flag for delivery callbacks, with a
   code-based fallback; permanent and unclassified errors still fail fast.
