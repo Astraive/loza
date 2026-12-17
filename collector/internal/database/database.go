@@ -503,7 +503,7 @@ func matchClickHousePlaceholder(sql string, start int) (int, bool) {
 }
 
 func isValidClickHouseParamType(typ string) bool {
-	if len(typ) == 0 || !((typ[0] >= 'a' && typ[0] <= 'z') || (typ[0] >= 'A' && typ[0] <= 'Z')) {
+	if len(typ) == 0 || ((typ[0] < 'a' || typ[0] > 'z') && (typ[0] < 'A' || typ[0] > 'Z')) {
 		return false
 	}
 	depth := 0
