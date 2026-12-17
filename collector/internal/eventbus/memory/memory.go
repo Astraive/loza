@@ -128,9 +128,16 @@ func cloneEnvelope(env eventbus.Envelope) eventbus.Envelope {
 }
 
 func (b *Bus) getOrCreateTopic(name string) *topic {
+	b.mu.RLock()
+	t, ok := b.topics[name]
+	b.mu.RUnlock()
+	if ok {
+		return t
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	t, ok := b.topics[name]
+	t, ok = b.topics[name]
 	if !ok {
 		t = &topic{
 			name: name,
@@ -148,9 +155,11 @@ func (b *Bus) Publish(ctx context.Context, topicName string, events []eventbus.E
 		b.mu.RUnlock()
 		return eventbus.ErrBusClosed
 	}
+	t, ok := b.topics[topicName]
 	b.mu.RUnlock()
-
-	t := b.getOrCreateTopic(topicName)
+	if !ok {
+		t = b.getOrCreateTopic(topicName)
+	}
 
 	for _, env := range events {
 		// Take ownership of the data at the boundary so a caller reusing its
@@ -187,7 +196,12 @@ func (b *Bus) Subscribe(_ context.Context, topicName string, group string, handl
 			return fmt.Errorf("memory bus: group %q already subscribed to topic %q", group, topicName)
 		}
 	}
-	t.handlers = append(t.handlers, handlerEntry{group: group, handler: handler})
+	// Copy-on-write so consumeLoop can read the slice header under RLock
+	// without allocating a copy on every delivered message.
+	next := make([]handlerEntry, len(t.handlers)+1)
+	copy(next, t.handlers)
+	next[len(t.handlers)] = handlerEntry{group: group, handler: handler}
+	t.handlers = next
 
 	// Start consumer goroutine if not already started
 	if !t.started {
@@ -202,40 +216,69 @@ func (b *Bus) Subscribe(_ context.Context, topicName string, group string, handl
 func (b *Bus) consumeLoop(t *topic) {
 	for env := range t.ch {
 		t.mu.RLock()
-		handlers := make([]handlerEntry, len(t.handlers))
-		copy(handlers, t.handlers)
+		handlers := t.handlers
 		t.mu.RUnlock()
 
-		for _, h := range handlers {
-			// Each handler receives its own deep copy so mutations by one
-			// handler cannot be observed by another or by the DLQ.
+		if len(handlers) == 0 {
+			continue
+		}
+
+		// env was already deep-copied at Publish (or handleFailure). When a
+		// single handler consumes it, hand over ownership directly to avoid a
+		// redundant clone on the hot path; clone only if failure handling needs
+		// an isolated copy for retry/DLQ mutations.
+		if len(handlers) == 1 {
 			msg := &Message{
 				id:       env.ID,
 				topic:    t.name,
-				envelope: cloneEnvelope(env),
+				envelope: env,
 			}
-			// The returned error is the primary failure signal; an explicit
-			// Nack is the alternative for handlers that prefer the Message API.
-			handlerErr := h.handler(context.Background(), msg)
-			nacked, nackErr := msg.decision()
+			if failure := invokeHandler(handlers[0].handler, msg); failure != nil {
+				b.handleFailure(t, cloneEnvelope(msg.envelope), failure)
+			}
+			continue
+		}
 
-			var failure error
-			switch {
-			case handlerErr != nil:
-				failure = handlerErr
-			case nacked:
-				failure = nackErr
-				if failure == nil {
-					failure = errNack
+		// Multi-handler fanout: clone for every handler except the last so
+		// mutations by one handler cannot be observed by another or by the DLQ.
+		for i, h := range handlers {
+			handlerEnv := env
+			if i < len(handlers)-1 {
+				handlerEnv = cloneEnvelope(env)
+			}
+			msg := &Message{
+				id:       env.ID,
+				topic:    t.name,
+				envelope: handlerEnv,
+			}
+			if failure := invokeHandler(h.handler, msg); failure != nil {
+				// Clone before passing to handleFailure so retries and DLQ
+				// mutations cannot race with any reference retained by h.
+				failEnv := env
+				if i == len(handlers)-1 {
+					failEnv = msg.envelope
 				}
-			}
-
-			if failure != nil {
-				// Hand the failure path an independent copy so retries and the
-				// DLQ never mutate the shared envelope Headers/Body maps.
-				b.handleFailure(t, cloneEnvelope(env), failure)
+				b.handleFailure(t, cloneEnvelope(failEnv), failure)
 			}
 		}
+	}
+}
+
+func invokeHandler(handler eventbus.Handler, msg *Message) error {
+	// The returned error is the primary failure signal; an explicit
+	// Nack is the alternative for handlers that prefer the Message API.
+	handlerErr := handler(context.Background(), msg)
+	nacked, nackErr := msg.decision()
+	switch {
+	case handlerErr != nil:
+		return handlerErr
+	case nacked:
+		if nackErr == nil {
+			return errNack
+		}
+		return nackErr
+	default:
+		return nil
 	}
 }
 

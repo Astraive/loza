@@ -42,6 +42,20 @@ All notable changes to the LOZA Go SDK are documented in this file.
 - `Event.Delete` now removes direct dotted-key attributes and matching group
   children.
 
+## [0.4.1] - 2026-08-27
+
+### Changed
+
+- Synchronized the Go SDK release version to `0.4.1` alongside the umbrella
+  release.
+
+## [0.4.0] - 2026-08-27
+
+### Added
+
+- Add PostgreSQL LQL target and named target selection support in the Go client
+  alongside the `0.4.0` umbrella release.
+
 ## [0.3.4] - 2026-08-26
 
 ### Changed

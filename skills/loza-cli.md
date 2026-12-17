@@ -30,18 +30,32 @@ loza doctor
 
 Cortex-specific groups may include `loza cortex run|ingest|reconstruct|similar|remediation|feedback|graph`. Treat `deploy`, `dashboard`, `debug`, `bench`, and other marked experimental surfaces as release-dependent.
 
+## Canonical collector scope
+
+All Collector data commands target canonical `/collectors/{collector}/...` routes and send `X-Loza-Env` (and optional `X-Loza-Service`). Configure scope via global flags (`--dsn`, `--collector`, `--env`), the `LOZA_DSN` environment variable, or `.loza-cli.yaml` (`dsn`, `collector`, `env`, `service`). Explicit flags override `LOZA_DSN`, which overrides config defaults. Supply credentials via `LOZA_API_KEY` (never plain `--api-key` or `--password` flags).
+
 ## Safe query workflow
 
 ```bash
-loza status
-loza query \
+loza status --collector default --env production
+loza query --collector default --env production \
+  --service checkout \
+  --database-connection analytics \
   --format table \
   --limit 100 \
-  --param service=checkout \
-  -q 'FROM events | WHERE service = $service AND level = "error" | LIMIT 100'
+  --param-string service=checkout \
+  -q 'from events | where service = $service and level = "error" | limit 100'
 ```
 
-Use a time window, service/event filter, and explicit limit. Prefer typed `--param key=value` values where supported. The `--engine` flag applies only with `--raw-sql`; use `--raw-sql` only when the selected engine and installed release explicitly support it, and never concatenate untrusted user input into SQL.
+Or target a Collector with a `loza://` DSN via `--dsn` or `LOZA_DSN`:
+
+```bash
+loza query --dsn 'loza://localhost:9308/default?env=default' \
+  --limit 100 --format json \
+  -q 'from events | where level = "error" | limit 100'
+```
+
+Use a time window, service/event filter, and explicit limit. Prefer typed `--param key=value` or literal `--param-string key=value` parameters; never concatenate untrusted user input into queries. Raw SQL (`--raw-sql` / `--engine`) is unsupported on canonical Collector deployments.
 
 ## Tail and watch
 

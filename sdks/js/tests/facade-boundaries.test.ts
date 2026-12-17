@@ -90,7 +90,7 @@ describe('Loza facade boundaries', () => {
     const runContext = facade.startEvent({ event: 'run' });
     await facade.run(runContext, () => {});
     const errorContext = facade.startEvent({ event: 'run-error' });
-    await facade.run(errorContext, () => { throw new Error('run error'); });
+    await assert.rejects(() => facade.run(errorContext, () => { throw new Error('run error'); }), /run error/);
     assert.ok(facade.sanitizeEvent(source));
     assert.ok(facade.SecurityLimiter);
   });

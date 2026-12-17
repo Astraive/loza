@@ -13,7 +13,7 @@ var validValidationModes = map[string]bool{
 }
 
 func Validate(cfg Config) error {
-	if strings.TrimSpace(cfg.CollectorURL) == "" {
+	if strings.TrimSpace(cfg.CollectorURL) == "" && strings.TrimSpace(cfg.DSN) == "" {
 		return fmt.Errorf("collector_url must not be empty")
 	}
 	if cfg.Cortex != nil && strings.TrimSpace(cfg.Cortex.URL) == "" && strings.TrimSpace(cfg.CortexRepoPath) == "" {
