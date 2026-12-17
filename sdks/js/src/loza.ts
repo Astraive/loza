@@ -156,8 +156,8 @@ export { fromRequest } from './core/logger.ts';
 export async function flush(): Promise<void> {
   return loza.flush();
 }
-export async function shutdown(): Promise<void> {
-  return loza.shutdown();
+export async function shutdown(timeoutMs?: number): Promise<void> {
+  return loza.shutdown(timeoutMs);
 }
 export async function drain(): Promise<void> {
   return loza.drain();

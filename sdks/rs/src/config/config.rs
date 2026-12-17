@@ -97,13 +97,10 @@ impl std::fmt::Debug for Config {
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FileConfig {
-    #[serde(alias = "service_name")]
     pub(crate) service: Option<String>,
-    #[serde(alias = "service_version")]
     pub(crate) version: Option<String>,
     pub(crate) environment: Option<String>,
     pub(crate) region: Option<String>,
-    #[serde(alias = "log_level")]
     pub(crate) level: Option<String>,
     pub(crate) strict: Option<bool>,
     pub(crate) async_enabled: Option<bool>,
@@ -896,6 +893,7 @@ pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::L
             insecure: merged.insecure,
             basic_username: merged.basic_username.clone(),
             basic_password: merged.basic_password.clone(),
+            headers: std::collections::BTreeMap::new(),
             timeout_ms: merged.timeout_ms,
             max_batch_bytes: 256 * 1024,
             max_retries: merged.async_config.max_retries,
@@ -1168,13 +1166,16 @@ fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
     for (key, value) in &mapping {
         let parsed_err = |err: String| std::io::Error::new(std::io::ErrorKind::InvalidData, err);
         match key.as_str() {
-            "service" => cfg.service = value.as_string(key).map_err(parsed_err)?,
-            "version" => cfg.version = value.as_string(key).map_err(parsed_err)?,
+            "service" | "service_name" => cfg.service = value.as_string(key).map_err(parsed_err)?,
+            "version" | "service_version" => {
+                cfg.version = value.as_string(key).map_err(parsed_err)?
+            }
             "environment" => cfg.environment = value.as_string(key).map_err(parsed_err)?,
             "region" => cfg.region = value.as_string(key).map_err(parsed_err)?,
-            "level" => cfg.level = value.as_string(key).map_err(parsed_err)?,
+            "level" | "log_level" => cfg.level = value.as_string(key).map_err(parsed_err)?,
             "strict" => cfg.strict = value.as_bool(key).map_err(parsed_err)?,
             "async_enabled" => cfg.async_enabled = value.as_bool(key).map_err(parsed_err)?,
+            "collector_url" => cfg.collector_url = value.as_string(key).map_err(parsed_err)?,
             "collector_endpoint" => {
                 cfg.collector_endpoint = value.as_string(key).map_err(parsed_err)?;
             }
@@ -1187,6 +1188,11 @@ fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
                 cfg.duplicate_policy = value.as_string(key).map_err(parsed_err)?
             }
             "max_event_bytes" => cfg.max_event_bytes = value.as_usize(key).map_err(parsed_err)?,
+            "batch_size" => cfg.batch_size = value.as_usize(key).map_err(parsed_err)?,
+            "flush_interval" => cfg.flush_interval = value.as_u64(key).map_err(parsed_err)?,
+            "max_buffer_size" => cfg.max_buffer_size = value.as_usize(key).map_err(parsed_err)?,
+            "max_retries" => cfg.max_retries = value.as_u32(key).map_err(parsed_err)?,
+            "timeout" => cfg.timeout = value.as_u64(key).map_err(parsed_err)?,
             _ => {}
         }
     }

@@ -1,6 +1,6 @@
 [
   {
-    "event_id": "evt_batch_001",
+    "event_id": "018f7f3a-bb00-7b00-8000-000000000018",
     "timestamp": "2026-05-18T01:44:00Z",
     "service": "api-server",
     "event": "request.start",
@@ -9,7 +9,7 @@
     "provenance": "loza"
   },
   {
-    "event_id": "evt_batch_002",
+    "event_id": "018f7f3a-bb00-7b00-8000-000000000019",
     "timestamp": "2026-05-18T01:44:01Z",
     "service": "db-service",
     "event": "query.execute",
@@ -18,7 +18,7 @@
     "provenance": "loza"
   },
   {
-    "event_id": "evt_batch_003",
+    "event_id": "018f7f3a-bb00-7b00-8000-00000000001a",
     "timestamp": "2026-05-18T01:44:02Z",
     "service": "api-server",
     "event": "request.complete",
