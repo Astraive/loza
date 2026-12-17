@@ -324,11 +324,11 @@ func TestLQLStdioCompilerSendsSchemaInRPCRequest(t *testing.T) {
 	worker.language = "0.1"
 	worker.timeout = time.Second
 	worker.cmd = &exec.Cmd{}
-	pool := make(chan *lqlStdioWorker, 1)
-	pool <- worker
-	framed := &lqlStdioCompiler{
+	idle := make(chan *lqlStdioWorker, 1)
+	idle <- worker
+	framed := &lqlStdioPool{
 		workers: []*lqlStdioWorker{worker},
-		pool:    pool,
+		idle:    idle,
 		closeCh: make(chan struct{}),
 	}
 
