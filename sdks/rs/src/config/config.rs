@@ -1188,9 +1188,7 @@ fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
             "level" | "log_level" => cfg.level = value.as_string(key).map_err(parsed_err)?,
             "strict" => cfg.strict = value.as_bool(key).map_err(parsed_err)?,
             "async_enabled" => cfg.async_enabled = value.as_bool(key).map_err(parsed_err)?,
-            "collector_url" => {
-                cfg.collector_url = value.as_string(key).map_err(parsed_err)?;
-            }
+            "collector_url" => cfg.collector_url = value.as_string(key).map_err(parsed_err)?,
             "collector_endpoint" => {
                 cfg.collector_endpoint = value.as_string(key).map_err(parsed_err)?;
             }

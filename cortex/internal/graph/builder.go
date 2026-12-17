@@ -2,7 +2,6 @@ package graph
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -40,6 +39,37 @@ func (c *AdjacencyCache) SetEdges(nodeID string, edges []*models.Edge) {
 	c.edges[nodeID] = edges
 }
 
+// GetEdgesBatch retrieves cached edges for nodeIDs in a single read-lock
+// acquisition, returning the hit map and the ordered list of cache-miss IDs.
+func (c *AdjacencyCache) GetEdgesBatch(nodeIDs []string) (map[string][]*models.Edge, []string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	hits := make(map[string][]*models.Edge, len(nodeIDs))
+	var misses []string
+	for _, nodeID := range nodeIDs {
+		if edges, ok := c.edges[nodeID]; ok {
+			hits[nodeID] = edges
+		} else {
+			misses = append(misses, nodeID)
+		}
+	}
+	return hits, misses
+}
+
+// SetEdgesBatch stores adjacency entries for every nodeID in nodeIDs (including
+// empty/nil slices so the load sentinel distinguishes cached empty nodes from
+// unloaded nodes) in a single write-lock acquisition.
+func (c *AdjacencyCache) SetEdgesBatch(nodeIDs []string, fetched map[string][]*models.Edge) {
+	if len(nodeIDs) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, nodeID := range nodeIDs {
+		c.edges[nodeID] = fetched[nodeID]
+	}
+}
+
 func (c *AdjacencyCache) InvalidateNodes(nodeIDs ...string) {
 	if len(nodeIDs) == 0 {
 		return
@@ -61,8 +91,7 @@ type Builder struct {
 	graphStore      storage.GraphStore
 	versionedStore  *VersionedGraphStore
 	adjCache        *AdjacencyCache
-	cacheMu         sync.RWMutex
-	cacheRevision   uint64
+	sharedCache     *sharedAdjacencyCache
 	defaultMaxDepth int
 }
 
@@ -71,31 +100,37 @@ func NewBuilder(store storage.GraphStore) *Builder {
 	if !ok {
 		versionedStore = NewVersionedGraphStore(store)
 	}
+	shared := versionedStore.adjacencyCache()
 	return &Builder{
 		graphStore:      versionedStore,
 		versionedStore:  versionedStore,
-		adjCache:        NewAdjacencyCache(),
-		cacheRevision:   versionedStore.Version(),
+		adjCache:        shared.cache,
+		sharedCache:     shared,
 		defaultMaxDepth: 3,
 	}
 }
 
+// AdjacencyCache returns the underlying shared AdjacencyCache used by this builder.
+func (b *Builder) AdjacencyCache() *AdjacencyCache {
+	return b.adjCache
+}
+
 func (b *Builder) syncCacheLocked() uint64 {
-	currentRev, invalidatedNodes, fullReset := b.versionedStore.invalidationsSince(b.cacheRevision)
-	if currentRev != b.cacheRevision {
+	currentRev, invalidatedNodes, fullReset := b.versionedStore.invalidationsSince(b.sharedCache.revision)
+	if currentRev != b.sharedCache.revision {
 		if fullReset {
 			b.adjCache.Invalidate()
 		} else if len(invalidatedNodes) > 0 {
 			b.adjCache.InvalidateNodes(invalidatedNodes...)
 		}
-		b.cacheRevision = currentRev
+		b.sharedCache.revision = currentRev
 	}
-	return b.cacheRevision
+	return b.sharedCache.revision
 }
 
 func (b *Builder) syncCache() uint64 {
-	b.cacheMu.Lock()
-	defer b.cacheMu.Unlock()
+	b.sharedCache.mu.Lock()
+	defer b.sharedCache.mu.Unlock()
 	return b.syncCacheLocked()
 }
 
@@ -103,42 +138,63 @@ func (b *Builder) syncCache() uint64 {
 // optimistic revision check so no lock is held across storage I/O and stale
 // results fetched concurrently with a write are never stored in the cache.
 func (b *Builder) loadNodeEdges(ctx context.Context, nodeID string) ([]*models.Edge, error) {
-	storeRev := b.versionedStore.Version()
-
-	b.cacheMu.RLock()
-	if b.cacheRevision == storeRev {
-		edges, ok := b.adjCache.GetEdges(nodeID)
-		b.cacheMu.RUnlock()
-		if ok {
-			return edges, nil
-		}
-		return b.fetchAndCacheEdges(ctx, nodeID, storeRev)
+	edgesByNode, err := b.loadFrontierEdges(ctx, []string{nodeID})
+	if err != nil {
+		return nil, err
 	}
-	b.cacheMu.RUnlock()
-
-	b.cacheMu.Lock()
-	revBefore := b.syncCacheLocked()
-	edges, ok := b.adjCache.GetEdges(nodeID)
-	b.cacheMu.Unlock()
-	if ok {
-		return edges, nil
-	}
-
-	return b.fetchAndCacheEdges(ctx, nodeID, revBefore)
+	return edgesByNode[nodeID], nil
 }
 
-func (b *Builder) fetchAndCacheEdges(ctx context.Context, nodeID string, revBefore uint64) ([]*models.Edge, error) {
-	edges, err := b.versionedStore.GetEdges(ctx, nodeID, "")
-	if err != nil {
-		return nil, fmt.Errorf("load graph edges for %q: %w", nodeID, err)
+// loadFrontierEdges loads adjacency for all nodeIDs in a BFS frontier: it
+// synchronizes the shared AdjacencyCache once, fetches all cache misses in a
+// single GetEdgesBatch call without holding any lock across storage I/O, and
+// stores the fetched entries (including empty slices) only if no concurrent
+// write advanced the store revision.
+func (b *Builder) loadFrontierEdges(ctx context.Context, nodeIDs []string) (map[string][]*models.Edge, error) {
+	if len(nodeIDs) == 0 {
+		return make(map[string][]*models.Edge), nil
 	}
 
-	b.cacheMu.Lock()
-	if b.versionedStore.Version() == revBefore && b.cacheRevision == revBefore {
-		b.adjCache.SetEdges(nodeID, edges)
+	storeRev := b.versionedStore.Version()
+	var (
+		result    map[string][]*models.Edge
+		missing   []string
+		revBefore uint64
+	)
+
+	b.sharedCache.mu.RLock()
+	if b.sharedCache.revision == storeRev {
+		revBefore = storeRev
+		result, missing = b.adjCache.GetEdgesBatch(nodeIDs)
+		b.sharedCache.mu.RUnlock()
+	} else {
+		b.sharedCache.mu.RUnlock()
+
+		b.sharedCache.mu.Lock()
+		revBefore = b.syncCacheLocked()
+		result, missing = b.adjCache.GetEdgesBatch(nodeIDs)
+		b.sharedCache.mu.Unlock()
 	}
-	b.cacheMu.Unlock()
-	return edges, nil
+
+	if len(missing) == 0 {
+		return result, nil
+	}
+
+	fetched, err := b.versionedStore.GetEdgesBatch(ctx, missing, "")
+	if err != nil {
+		return nil, fmt.Errorf("load graph edges batch: %w", err)
+	}
+
+	b.sharedCache.mu.Lock()
+	if b.versionedStore.Version() == revBefore && b.sharedCache.revision == revBefore {
+		b.adjCache.SetEdgesBatch(missing, fetched)
+	}
+	b.sharedCache.mu.Unlock()
+
+	for _, nodeID := range missing {
+		result[nodeID] = fetched[nodeID]
+	}
+	return result, nil
 }
 
 // WithDefaultMaxDepth sets the default traversal depth.
@@ -200,13 +256,20 @@ func (b *Builder) TraverseGraph(ctx context.Context, startNodeID string, opts mo
 	if opts.MaxDepth == 0 {
 		opts.MaxDepth = b.defaultMaxDepth
 	}
-	return b.traverseGraph(ctx, startNodeID, opts)
+	return b.traverseGraphWithRoot(ctx, startNodeID, opts, nil)
 }
 
-func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
+func (b *Builder) traverseGraphWithRoot(ctx context.Context, startNodeID string, opts models.TraversalOptions, preloadedRoot *models.Node) (*models.GraphView, error) {
 	visited := make(map[string]bool)
-	var queue []string
-	queue = append(queue, startNodeID)
+	frontier := []string{startNodeID}
+
+	var edgeTypeFilter map[models.EdgeType]struct{}
+	if len(opts.EdgeTypes) > 0 {
+		edgeTypeFilter = make(map[models.EdgeType]struct{}, len(opts.EdgeTypes))
+		for _, t := range opts.EdgeTypes {
+			edgeTypeFilter[t] = struct{}{}
+		}
+	}
 
 	allNodes := make([]*models.Node, 0)
 	// Candidate edges are collected during traversal and filtered against the
@@ -215,21 +278,37 @@ func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts mo
 	var candidateEdges []*models.Edge
 
 	currentDepth := 0
-	for len(queue) > 0 && currentDepth < opts.MaxDepth {
-		levelSize := len(queue)
-		for i := range levelSize {
-			nodeID := queue[i]
+	for len(frontier) > 0 && currentDepth < opts.MaxDepth {
+		levelIDs := make([]string, 0, len(frontier))
+		for _, nodeID := range frontier {
 			if visited[nodeID] {
 				continue
 			}
 			visited[nodeID] = true
+			levelIDs = append(levelIDs, nodeID)
+		}
+		if len(levelIDs) == 0 {
+			break
+		}
 
-			node, err := b.versionedStore.GetNode(ctx, nodeID)
+		var (
+			nodesByID map[string]*models.Node
+			err       error
+		)
+		if currentDepth == 0 && preloadedRoot != nil && len(levelIDs) == 1 && levelIDs[0] == preloadedRoot.ID {
+			nodesByID = map[string]*models.Node{preloadedRoot.ID: preloadedRoot}
+		} else {
+			nodesByID, err = b.versionedStore.GetNodes(ctx, levelIDs)
 			if err != nil {
-				if errors.Is(err, storage.ErrNotFound) {
-					continue
-				}
-				return nil, fmt.Errorf("load graph node %q: %w", nodeID, err)
+				return nil, fmt.Errorf("load graph nodes: %w", err)
+			}
+		}
+
+		expandIDs := make([]string, 0, len(levelIDs))
+		for _, nodeID := range levelIDs {
+			node, ok := nodesByID[nodeID]
+			if !ok || node == nil {
+				continue
 			}
 
 			if opts.TimeWindowMin != nil && node.CreatedAt.Before(*opts.TimeWindowMin) {
@@ -240,25 +319,25 @@ func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts mo
 			}
 
 			allNodes = append(allNodes, node)
+			expandIDs = append(expandIDs, nodeID)
+		}
 
-			// Use adjacency cache for edges with targeted invalidation and an
-			// optimistic revision check. The boolean load sentinel tells an
-			// unloaded node apart from one cached with zero edges.
-			edges, err := b.loadNodeEdges(ctx, nodeID)
-			if err != nil {
-				return nil, err
-			}
+		if len(expandIDs) == 0 {
+			break
+		}
 
-			for _, edge := range edges {
-				if len(opts.EdgeTypes) > 0 {
-					found := false
-					for _, t := range opts.EdgeTypes {
-						if edge.Type == t {
-							found = true
-							break
-						}
-					}
-					if !found {
+		// Sync the shared adjacency cache once for the entire frontier and
+		// fetch all cache misses in a single GetEdgesBatch call.
+		edgesByNode, err := b.loadFrontierEdges(ctx, expandIDs)
+		if err != nil {
+			return nil, err
+		}
+
+		var nextFrontier []string
+		for _, nodeID := range expandIDs {
+			for _, edge := range edgesByNode[nodeID] {
+				if edgeTypeFilter != nil {
+					if _, ok := edgeTypeFilter[edge.Type]; !ok {
 						continue
 					}
 				}
@@ -266,11 +345,12 @@ func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts mo
 				candidateEdges = append(candidateEdges, edge)
 
 				if !visited[edge.ToNodeID] {
-					queue = append(queue, edge.ToNodeID)
+					nextFrontier = append(nextFrontier, edge.ToNodeID)
 				}
 			}
 		}
-		queue = queue[levelSize:]
+
+		frontier = nextFrontier
 		currentDepth++
 	}
 
@@ -295,18 +375,34 @@ func (b *Builder) traverseGraph(ctx context.Context, startNodeID string, opts mo
 	return &models.GraphView{Nodes: allNodes, Edges: allEdges}, nil
 }
 
+func (b *Builder) loadRootNode(ctx context.Context, nodeID string) (*models.Node, error) {
+	nodes, err := b.versionedStore.GetNodes(ctx, []string{nodeID})
+	if err != nil {
+		return nil, err
+	}
+	node, ok := nodes[nodeID]
+	if !ok || node == nil {
+		return nil, fmt.Errorf("%w: graph node %q", storage.ErrNotFound, nodeID)
+	}
+	return node, nil
+}
+
 func (b *Builder) GetServiceGraph(ctx context.Context, service string, depth int) (*models.GraphView, error) {
-	if _, err := b.graphStore.GetNode(ctx, service); err != nil {
+	rootNode, err := b.loadRootNode(ctx, service)
+	if err != nil {
 		return nil, fmt.Errorf("service graph root: %w", err)
 	}
 	opts := models.TraversalOptions{
 		MaxDepth: depth,
 	}
-	return b.TraverseGraph(ctx, service, opts)
+	if opts.MaxDepth == 0 {
+		opts.MaxDepth = b.defaultMaxDepth
+	}
+	return b.traverseGraphWithRoot(ctx, service, opts, rootNode)
 }
 
 func (b *Builder) GetIncidentGraph(ctx context.Context, incidentID string, depth int) (*models.GraphView, error) {
-	_, err := b.graphStore.GetNode(ctx, incidentID)
+	rootNode, err := b.loadRootNode(ctx, incidentID)
 	if err != nil {
 		return nil, fmt.Errorf("incident node not found: %w", err)
 	}
@@ -314,7 +410,10 @@ func (b *Builder) GetIncidentGraph(ctx context.Context, incidentID string, depth
 	opts := models.TraversalOptions{
 		MaxDepth: depth,
 	}
-	return b.TraverseGraph(ctx, incidentID, opts)
+	if opts.MaxDepth == 0 {
+		opts.MaxDepth = b.defaultMaxDepth
+	}
+	return b.traverseGraphWithRoot(ctx, incidentID, opts, rootNode)
 }
 
 func init() {

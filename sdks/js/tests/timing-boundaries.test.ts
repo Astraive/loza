@@ -250,7 +250,6 @@ describe("Timing boundaries", () => {
       const logger = new Logger({ service: "svc", sink });
       const event = logger.startEvent({ event: "timed" });
       const complete = completion.start(event);
-      logger.finish(event, "success");
 
       let emission: Promise<string | null> | undefined;
       const reentrantError = {

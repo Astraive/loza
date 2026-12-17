@@ -984,9 +984,10 @@ pub fn RAGRetrievalLatency(latency_ms: u64) -> Attr {
 // --- Lifecycle extras ---
 
 pub fn Drop(event: &mut EventContext, reason: impl Into<String>) {
-    event.outcome = Some("dropped".to_string());
-    event.partial = true;
-    event.partial_reason = Some(reason.into());
+    if event.finish("abandoned").is_ok() {
+        event.partial = true;
+        event.partial_reason = Some(reason.into());
+    }
 }
 
 pub fn Cancel(event: &mut EventContext) {
@@ -2242,6 +2243,10 @@ pub fn flush() {
 
 pub fn shutdown() {
     Shutdown()
+}
+
+pub fn shutdown_with_timeout(timeout: std::time::Duration) -> Result<(), LozaError> {
+    default_logger().shutdown_with_timeout(timeout)
 }
 
 // --- Convenience loggers ---

@@ -171,6 +171,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "lifecycle_parity",
+            ("bun", "test", "tests/lifecycle-parity.test.ts"),
+            WORKSPACE_ROOT / "sdks" / "js",
+            "unified SDK lifecycle contract parity",
+        ),
+        Check(
+            "javascript",
             "w3c_trace_context",
             ("bun", "test", "tests/w3c-trace-conformance.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
@@ -324,6 +331,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ),
             WORKSPACE_ROOT / "sdks" / "go",
             "stable-v1 manifest and dependency boundary",
+        ),
+        Check(
+            "go",
+            "lifecycle_parity",
+            ("go", "test", "./tests/conformance", "-run", "TestLifecycleParity"),
+            WORKSPACE_ROOT / "sdks" / "go",
+            "unified SDK lifecycle contract parity",
         ),
         Check(
             "go",
@@ -515,6 +529,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "python",
+            "lifecycle_parity",
+            (sys.executable, "-m", "pytest", "-q", "tests/test_lifecycle_parity.py"),
+            WORKSPACE_ROOT / "sdks" / "py",
+            "unified SDK lifecycle contract parity",
+        ),
+        Check(
+            "python",
             "w3c_trace_context",
             (sys.executable, "-m", "pytest", "-q", "tests/test_w3c_trace_conformance.py"),
             WORKSPACE_ROOT / "sdks" / "py",
@@ -684,6 +705,13 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ("cargo", "test", "-q", "--test", "parity"),
             WORKSPACE_ROOT / "sdks" / "rs",
             "stable-v1 API parity vs superset manifest",
+        ),
+        Check(
+            "rust",
+            "lifecycle_parity",
+            ("cargo", "test", "-q", "--test", "lifecycle_parity"),
+            WORKSPACE_ROOT / "sdks" / "rs",
+            "unified SDK lifecycle contract parity",
         ),
         Check(
             "rust",
