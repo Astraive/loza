@@ -54,58 +54,108 @@ func commandUsesOutputPath(filtered []string) bool {
 	return false
 }
 
+type globalFlagValues struct {
+	verbose   bool
+	outputFmt string
+	dsn       string
+	collector string
+	env       string
+}
+
 // parseFlags is the shared global-flag parser. Global --output values are
 // validated in both the space and equals forms wherever they occur. A
 // subcommand's own --output <path> flag is preserved once a command has been
 // seen when its value is not a recognised global format.
 //
+// Global connection flags (--dsn, --collector, --env) are accepted anywhere in
+// args, while plain --api-key and --password flags are rejected to avoid
+// leaking secrets in shell history.
+//
 // A leading --output followed by the command name is treated as an invalid
 // value rather than consuming the command and dispatching without it.
-func parseFlags(args []string) (verbose bool, outputFmt string, filtered []string, err error) {
-	outputFmt = "text"
+func parseFlagsWithConnection(args []string) (globalFlagValues, []string, error) {
+	vals := globalFlagValues{outputFmt: "text"}
+	var filtered []string
 	commandSeen := false
 	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		switch {
-		case args[i] == "--verbose":
-			verbose = true
-		case args[i] == "--output":
+		case arg == "--api-key" || strings.HasPrefix(arg, "--api-key="):
+			return globalFlagValues{}, nil, fmt.Errorf("plain --api-key is not supported; use LOZA_API_KEY instead")
+		case arg == "--password" || strings.HasPrefix(arg, "--password="):
+			return globalFlagValues{}, nil, fmt.Errorf("plain --password is not supported; use a DSN or environment variable instead")
+		case arg == "--verbose":
+			vals.verbose = true
+		case arg == "--dsn":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return globalFlagValues{}, nil, fmt.Errorf("--dsn requires a value")
+			}
+			i++
+			vals.dsn = args[i]
+		case strings.HasPrefix(arg, "--dsn="):
+			vals.dsn = strings.TrimPrefix(arg, "--dsn=")
+		case arg == "--collector":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return globalFlagValues{}, nil, fmt.Errorf("--collector requires a value")
+			}
+			i++
+			vals.collector = args[i]
+		case strings.HasPrefix(arg, "--collector="):
+			vals.collector = strings.TrimPrefix(arg, "--collector=")
+		case arg == "--env":
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+				return globalFlagValues{}, nil, fmt.Errorf("--env requires a value")
+			}
+			i++
+			vals.env = args[i]
+		case strings.HasPrefix(arg, "--env="):
+			vals.env = strings.TrimPrefix(arg, "--env=")
+		case arg == "--output":
 			if i+1 >= len(args) {
 				if commandSeen && commandUsesOutputPath(filtered) {
-					filtered = append(filtered, args[i])
+					filtered = append(filtered, arg)
 					continue
 				}
-				return false, "", nil, fmt.Errorf("--output requires a value (expected one of: csv, json, table, text, yaml)")
+				return globalFlagValues{}, nil, fmt.Errorf("--output requires a value (expected one of: csv, json, table, text, yaml)")
 			}
 			value := args[i+1]
 			if strings.HasPrefix(value, "-") {
-				return false, "", nil, fmt.Errorf("--output requires a value, got flag %q", value)
+				return globalFlagValues{}, nil, fmt.Errorf("--output requires a value, got flag %q", value)
 			}
 			switch {
 			case isGlobalOutputFormat(value):
 				i++
-				outputFmt = value
+				vals.outputFmt = value
 			case commandSeen && commandUsesOutputPath(filtered):
-				filtered = append(filtered, args[i], value)
+				filtered = append(filtered, arg, value)
 				i++
 			default:
-				return false, "", nil, validateOutputFormat(value)
+				return globalFlagValues{}, nil, validateOutputFormat(value)
 			}
-		case strings.HasPrefix(args[i], "--output="):
-			value := strings.TrimPrefix(args[i], "--output=")
+		case strings.HasPrefix(arg, "--output="):
+			value := strings.TrimPrefix(arg, "--output=")
 			switch {
 			case isGlobalOutputFormat(value):
-				outputFmt = value
+				vals.outputFmt = value
 			case commandSeen && commandUsesOutputPath(filtered):
-				filtered = append(filtered, args[i])
+				filtered = append(filtered, arg)
 			default:
-				return false, "", nil, validateOutputFormat(value)
+				return globalFlagValues{}, nil, validateOutputFormat(value)
 			}
 		default:
-			filtered = append(filtered, args[i])
+			filtered = append(filtered, arg)
 			commandSeen = true
 		}
 	}
-	return verbose, outputFmt, filtered, nil
+	return vals, filtered, nil
+}
+
+func parseFlags(args []string) (verbose bool, outputFmt string, filtered []string, err error) {
+	vals, filtered, err := parseFlagsWithConnection(args)
+	if err != nil {
+		return false, "", nil, err
+	}
+	return vals.verbose, vals.outputFmt, filtered, nil
 }
 
 // parseGlobalFlags consumes the global flags from args and returns the
@@ -171,15 +221,20 @@ var commandRegistry = []CommandSpec{
 		Name:     "query",
 		Category: categoryDataPlane,
 		Maturity: "stable",
-		Summary:  "Query events via LQL (or --raw-sql for SQL)",
+		Summary:  "Query events via LQL",
 		Usage:    "loza query -q <query> [flags]",
 		Flags: []string{
-			"-q QUERY          LQL query (or raw SQL with --raw-sql)",
-			"--raw-sql         Send -q as raw SQL to /query",
-			"--engine NAME     Query engine for --raw-sql (default: duckdb)",
-			"--format FORMAT   Output format: table, json, csv",
-			"--limit N         Limit rows (0 = collector default)",
-			"--param K=V       Typed LQL parameter (repeatable)",
+			"-q QUERY                  LQL query source",
+			"--dsn DSN                 Collector loza:// DSN (overrides LOZA_DSN and config)",
+			"--endpoint URL            Collector HTTP(S) endpoint URL",
+			"--collector SLUG          Target collector slug (default: default)",
+			"--env ENV                 Target environment for X-Loza-Env (default: default)",
+			"--service NAME            Optional service name for X-Loza-Service",
+			"--database-connection ID  Optional Collector database connection name",
+			"--format FORMAT           Output format: table, json, csv",
+			"--limit N                 Limit rows (0 = collector default)",
+			"--param K=V               Typed LQL parameter (repeatable)",
+			"--param-string K=V        String LQL parameter (repeatable)",
 		},
 		Handler: commands.QueryCommand,
 	},
@@ -516,7 +571,7 @@ var commandRegistry = []CommandSpec{
 			"--cortex         Run Cortex checks even when Cortex is not configured (default: false)",
 			"--probe-ingest   Send a synthetic event to POST /events to probe live ingest (default: false)",
 		},
-		Notes:   "Runs read-only collector checks (/health, /ready, /status, /validate, /query SELECT 1) by default. Cortex checks are skipped unless Cortex is configured or --cortex is passed.",
+		Notes:   "Runs read-only collector checks (/health, /ready, /collectors/{collector}/status, /collectors/{collector}/validate, /collectors/{collector}/query) by default. Cortex checks are skipped unless Cortex is configured or --cortex is passed.",
 		Handler: commands.DoctorCommand,
 	},
 	{
@@ -610,7 +665,7 @@ func Run(args []string) error {
 
 	// Extract global flags, preserving subcommand --output file paths while
 	// rejecting missing, malformed, or unsupported global --output values.
-	verbose, outputFmt, filtered, err := parseFlags(args)
+	gflags, filtered, err := parseFlagsWithConnection(args)
 	if err != nil {
 		return err
 	}
@@ -622,10 +677,10 @@ func Run(args []string) error {
 	}
 
 	ctx := context.Background()
-	if verbose {
+	if gflags.verbose {
 		ctx = output.WithVerbose(ctx)
 	}
-	ctx = output.WithFormat(ctx, outputFmt)
+	ctx = output.WithFormat(ctx, gflags.outputFmt)
 
 	switch args[0] {
 	case "version", "-v", "--version":
@@ -670,6 +725,37 @@ func Run(args []string) error {
 		return fmt.Errorf("load cli config: %w", err)
 	}
 
+	// Resolve canonical collector connection with precedence:
+	// explicit flags (--dsn, --collector, --env) > LOZA_DSN > config dsn > config defaults.
+	effectiveDSN := strings.TrimSpace(gflags.dsn)
+	if effectiveDSN == "" {
+		effectiveDSN = strings.TrimSpace(os.Getenv("LOZA_DSN"))
+	}
+	if effectiveDSN == "" {
+		effectiveDSN = strings.TrimSpace(cfg.DSN)
+	}
+	resolvedConn, err := client.ResolveConnection(client.ConnectionConfig{
+		DSN:              effectiveDSN,
+		Collector:        gflags.collector,
+		Env:              gflags.env,
+		DefaultEndpoint:  cfg.CollectorURL,
+		DefaultCollector: cfg.Collector,
+		DefaultEnv:       cfg.Env,
+		DefaultService:   cfg.Service,
+	})
+	if err != nil {
+		return err
+	}
+	cfg.CollectorURL = resolvedConn.Endpoint
+	cfg.Collector = resolvedConn.Collector
+	cfg.Env = resolvedConn.Env
+	cfg.Service = resolvedConn.Service
+	cfg.DSN = effectiveDSN
+
+	prevScope := client.GetCollectorScope()
+	client.SetCollectorScope(resolvedConn.Scope())
+	defer client.SetCollectorScope(prevScope)
+
 	// Seed the client package with the config-file API key so all HTTP
 	// calls can fall back to it when no env-var key is set.
 	if cfg.Cortex != nil && cfg.Cortex.APIKey != "" {
@@ -679,7 +765,7 @@ func Run(args []string) error {
 	// Bind credentials and arbitrary fetches to the hosts configured for this
 	// CLI invocation. Anything else (e.g. an attacker-controlled --url) is
 	// refused instead of receiving LOZA_API_KEY or being contacted at all.
-	origins := []string{cfg.CollectorURL}
+	origins := []string{resolvedConn.Endpoint}
 	if cfg.Cortex != nil && strings.TrimSpace(cfg.Cortex.URL) != "" {
 		origins = append(origins, cfg.Cortex.URL)
 	}
@@ -778,6 +864,9 @@ func printCommandHelp(cmd *CommandSpec, subName string) {
 		fmt.Printf("\nNotes:\n  %s\n", cmd.Notes)
 	}
 	fmt.Println("\nGlobal Flags:")
+	fmt.Println("  --dsn DSN         Collector loza:// DSN (overrides LOZA_DSN and config)")
+	fmt.Println("  --collector SLUG  Target collector slug (default: default)")
+	fmt.Println("  --env ENV         Target environment for X-Loza-Env (default: default)")
 	fmt.Println("  --verbose         Show detailed output")
 	fmt.Println("  --output FORMAT   Output format: json, table, text, yaml, csv")
 }
@@ -794,6 +883,9 @@ func printHelp() {
 		}
 	}
 	fmt.Println("\nGlobal Flags:")
+	fmt.Println("  --dsn DSN         Collector loza:// DSN (overrides LOZA_DSN and config)")
+	fmt.Println("  --collector SLUG  Target collector slug (default: default)")
+	fmt.Println("  --env ENV         Target environment for X-Loza-Env (default: default)")
 	fmt.Println("  --verbose         Show detailed output")
 	fmt.Println("  --output FORMAT   Output format: json, table, text")
 	fmt.Println("\nUse 'loza <command> --help' or 'loza help <command>' for details")

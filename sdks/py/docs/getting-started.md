@@ -155,6 +155,7 @@ logger = loza.create_loza(
 
 Use `loza.alias("name")` to create a logger that inherits the default logger's config and emits `loza.alias` metadata. Aliases share the same service, sink, and sampler as the default.
 
+<!-- loza-doc: skip reason="requires live collector endpoint" -->
 ```python
 import loza
 

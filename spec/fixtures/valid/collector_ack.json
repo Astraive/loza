@@ -9,7 +9,7 @@
   "errors": [
     {
       "index": 2,
-      "event_id": "evt_2",
+      "event_id": "018f7f3a-bb00-7b00-8000-000000000003",
       "code": "schema_invalid",
       "message": "field service.name is required",
       "retryable": false
@@ -18,7 +18,7 @@
   "acks": [
     {
       "index": 0,
-      "event_id": "evt_1",
+      "event_id": "018f7f3a-bb00-7b00-8000-000000000004",
       "status": "accepted",
       "reason": "accepted",
       "retryable": false,
@@ -27,7 +27,7 @@
     },
     {
       "index": 1,
-      "event_id": "evt_1",
+      "event_id": "018f7f3a-bb00-7b00-8000-000000000005",
       "status": "accepted",
       "reason": "duplicate_event_id",
       "retryable": false,
@@ -37,7 +37,7 @@
     },
     {
       "index": 2,
-      "event_id": "evt_2",
+      "event_id": "018f7f3a-bb00-7b00-8000-000000000006",
       "status": "invalid",
       "reason": "schema_invalid",
       "retryable": false,

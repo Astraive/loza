@@ -7,6 +7,7 @@ strict: false
 collector_endpoint: ""
 duplicate_policy: canonical_wins
 checkpoint_emit_immediately: false
+timeout: 5.0
 async_config:
   enabled: false
   queue_size: 8192

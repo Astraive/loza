@@ -42,22 +42,12 @@ func TestReadResponseBodyAllowsResponseAtLimit(t *testing.T) {
 	}
 }
 
-func TestQueryReturnsErrorOnOversizedResponse(t *testing.T) {
-	srv := readResponseBodyOversizedServer(t)
-	body, err := Query(srv.URL, "duckdb", "select 1")
-	if err == nil {
-		t.Fatalf("expected an error for an oversized response, got %d bytes", len(body))
-	}
-	if !strings.Contains(err.Error(), "response too large") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestQueryScopedSendsStructuredPayloadWithoutRawSQL(t *testing.T) {
-	var gotPath, gotMethod, gotBody string
+	var gotPath, gotMethod, gotBody, gotEnv string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotMethod = r.Method
+		gotEnv = r.Header.Get("X-Loza-Env")
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"a-1"}],"row_count":1}`))
@@ -68,8 +58,11 @@ func TestQueryScopedSendsStructuredPayloadWithoutRawSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryScoped: %v", err)
 	}
-	if gotMethod != http.MethodPost || gotPath != "/query" {
-		t.Fatalf("got %s %s, want POST /query", gotMethod, gotPath)
+	if gotMethod != http.MethodPost || gotPath != "/collectors/default/query" {
+		t.Fatalf("got %s %s, want POST /collectors/default/query", gotMethod, gotPath)
+	}
+	if gotEnv != "default" {
+		t.Fatalf("X-Loza-Env = %q, want default", gotEnv)
 	}
 	if strings.Contains(gotBody, `"query"`) || strings.Contains(gotBody, `"sql"`) {
 		t.Fatalf("QueryScoped must not send raw SQL fields: %s", gotBody)
@@ -204,7 +197,7 @@ func TestKeyAndQuarantinePathIDsAreEscaped(t *testing.T) {
 		{
 			name:     "revoke key with malicious id",
 			id:       maliciousID,
-			wantPath: "/keys/x%2F..%2F..%2Fkeys%3Fforce=true/revoke",
+			wantPath: "/collectors/default/keys/x%2F..%2F..%2Fkeys%3Fforce=true/revoke",
 			call: func(baseURL, id string) error {
 				_, err := RevokeAPIKey(context.Background(), baseURL, id)
 				return err
@@ -213,7 +206,7 @@ func TestKeyAndQuarantinePathIDsAreEscaped(t *testing.T) {
 		{
 			name:     "rotate key with malicious id",
 			id:       maliciousID,
-			wantPath: "/keys/x%2F..%2F..%2Fkeys%3Fforce=true/rotate",
+			wantPath: "/collectors/default/keys/x%2F..%2F..%2Fkeys%3Fforce=true/rotate",
 			call: func(baseURL, id string) error {
 				_, err := RotateAPIKey(context.Background(), baseURL, id)
 				return err
@@ -222,7 +215,7 @@ func TestKeyAndQuarantinePathIDsAreEscaped(t *testing.T) {
 		{
 			name:     "ordinary id is unchanged",
 			id:       "evt_1",
-			wantPath: "/keys/evt_1/revoke",
+			wantPath: "/collectors/default/keys/evt_1/revoke",
 			call: func(baseURL, id string) error {
 				_, err := RevokeAPIKey(context.Background(), baseURL, id)
 				return err
@@ -258,8 +251,11 @@ func TestTestSinkPostsToCollectorEndpoint(t *testing.T) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("unexpected method %s", r.Method)
 		}
-		if r.URL.Path != "/sinks/duckdb/test" {
+		if r.URL.Path != "/collectors/default/sinks/duckdb/test" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Loza-Env") != "default" {
+			t.Fatalf("X-Loza-Env = %q, want default", r.Header.Get("X-Loza-Env"))
 		}
 		if r.Header.Get("Content-Type") != "application/json" {
 			t.Fatalf("expected application/json content type, got %q", r.Header.Get("Content-Type"))
@@ -284,7 +280,7 @@ func TestTestSinkPostsToCollectorEndpoint(t *testing.T) {
 func TestWatchStreamEscapesFilterParameters(t *testing.T) {
 	queries := make(chan url.Values, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tail" {
+		if r.URL.Path != "/collectors/default/tail" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
 		queries <- r.URL.Query()
@@ -365,7 +361,7 @@ func TestDLQItemHelpersEscapeIDInPath(t *testing.T) {
 				}
 				srv.Close()
 
-				wantPath := "/dlq/" + url.PathEscape(id) + tc.suffix
+				wantPath := "/collectors/default/dlq/" + url.PathEscape(id) + tc.suffix
 				if gotPath != wantPath {
 					t.Errorf("id %q: escaped path = %q, want %q", id, gotPath, wantPath)
 				}
@@ -453,19 +449,19 @@ func TestClientEscapesPathSegments(t *testing.T) {
 		wantPath string
 		call     func(string) error
 	}{
-		{"FetchDLQItem", "/dlq/" + escaped, func(base string) error { _, err := FetchDLQItem(base, id); return err }},
-		{"ReplayDLQItem", "/dlq/" + escaped + "/replay", func(base string) error { _, err := ReplayDLQItem(context.Background(), base, id); return err }},
-		{"DeleteDLQItem", "/dlq/" + escaped, func(base string) error { _, err := DeleteDLQItem(context.Background(), base, id); return err }},
-		{"DeleteEventsByTenant", "/events/by-tenant/" + escaped, func(base string) error {
+		{"FetchDLQItem", "/collectors/default/dlq/" + escaped, func(base string) error { _, err := FetchDLQItem(base, id); return err }},
+		{"ReplayDLQItem", "/collectors/default/dlq/" + escaped + "/replay", func(base string) error { _, err := ReplayDLQItem(context.Background(), base, id); return err }},
+		{"DeleteDLQItem", "/collectors/default/dlq/" + escaped, func(base string) error { _, err := DeleteDLQItem(context.Background(), base, id); return err }},
+		{"DeleteEventsByTenant", "/collectors/default/events/by-tenant/" + escaped, func(base string) error {
 			_, err := DeleteEventsByTenant(context.Background(), base, id, "r")
 			return err
 		}},
-		{"DeleteEventsByUser", "/events/by-user/" + escaped, func(base string) error { _, err := DeleteEventsByUser(context.Background(), base, id, "r"); return err }},
-		{"DeleteEventByID", "/events/" + escaped, func(base string) error { _, err := DeleteEventByID(context.Background(), base, id, "r"); return err }},
-		{"FetchSinkHealth", "/sinks/" + escaped, func(base string) error { _, err := FetchSinkHealth(base, id); return err }},
-		{"TestSink", "/sinks/" + escaped + "/test", func(base string) error { _, err := TestSink(context.Background(), base, id); return err }},
-		{"RevokeAPIKey", "/keys/" + escaped + "/revoke", func(base string) error { _, err := RevokeAPIKey(context.Background(), base, id); return err }},
-		{"RotateAPIKey", "/keys/" + escaped + "/rotate", func(base string) error { _, err := RotateAPIKey(context.Background(), base, id); return err }},
+		{"DeleteEventsByUser", "/collectors/default/events/by-user/" + escaped, func(base string) error { _, err := DeleteEventsByUser(context.Background(), base, id, "r"); return err }},
+		{"DeleteEventByID", "/collectors/default/events/" + escaped, func(base string) error { _, err := DeleteEventByID(context.Background(), base, id, "r"); return err }},
+		{"FetchSinkHealth", "/collectors/default/sinks/" + escaped, func(base string) error { _, err := FetchSinkHealth(base, id); return err }},
+		{"TestSink", "/collectors/default/sinks/" + escaped + "/test", func(base string) error { _, err := TestSink(context.Background(), base, id); return err }},
+		{"RevokeAPIKey", "/collectors/default/keys/" + escaped + "/revoke", func(base string) error { _, err := RevokeAPIKey(context.Background(), base, id); return err }},
+		{"RotateAPIKey", "/collectors/default/keys/" + escaped + "/rotate", func(base string) error { _, err := RotateAPIKey(context.Background(), base, id); return err }},
 	}
 
 	for _, tc := range tests {
@@ -508,8 +504,8 @@ func TestWatchStreamEscapesFilters(t *testing.T) {
 	}
 	defer body.Close()
 
-	if captured.escapedPath != "/tail" {
-		t.Errorf("escaped path = %q, want /tail", captured.escapedPath)
+	if captured.escapedPath != "/collectors/default/tail" {
+		t.Errorf("escaped path = %q, want /collectors/default/tail", captured.escapedPath)
 	}
 	if captured.rawQuery != wantQuery {
 		t.Errorf("raw query = %q, want %q", captured.rawQuery, wantQuery)

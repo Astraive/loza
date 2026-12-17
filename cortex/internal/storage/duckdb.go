@@ -771,6 +771,46 @@ func (s *DuckDBGraphStore) NodesExist(ctx context.Context, ids []string) (map[st
 func (s *DuckDBGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
 	return s.sql().GetNode(ctx, id)
 }
+
+func (s *DuckDBGraphStore) GetNodes(ctx context.Context, ids []string) (map[string]*models.Node, error) {
+	uniqueIDs := uniqueNonEmptyIDs(ids)
+	result := make(map[string]*models.Node, len(uniqueIDs))
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	for start := 0; start < len(uniqueIDs); start += graphReadBatchChunkSize {
+		chunk := uniqueIDs[start:min(start+graphReadBatchChunkSize, len(uniqueIDs))]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+
+		query := "SELECT id, type, label, attributes, created_at, updated_at FROM graph_nodes WHERE id IN (" + strings.Join(placeholders, ", ") + ")"
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			node, err := scanNodeRow(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			result[node.ID] = node
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return result, nil
+}
+
 func (s *DuckDBGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
 	return s.sql().ListNodes(ctx, nodeType, limit)
 }
@@ -843,6 +883,56 @@ func (s *DuckDBGraphStore) upgradeChangedNodeTypes(ctx context.Context, nodes []
 }
 func (s *DuckDBGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
 	return s.sql().GetEdges(ctx, nodeID, edgeType)
+}
+
+func (s *DuckDBGraphStore) GetEdgesBatch(ctx context.Context, nodeIDs []string, edgeType string) (map[string][]*models.Edge, error) {
+	uniqueIDs := uniqueNonEmptyIDs(nodeIDs)
+	result := make(map[string][]*models.Edge, len(uniqueIDs))
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	for start := 0; start < len(uniqueIDs); start += graphReadBatchChunkSize {
+		chunk := uniqueIDs[start:min(start+graphReadBatchChunkSize, len(uniqueIDs))]
+		chunkSet := make(map[string]struct{}, len(chunk))
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)*2+1)
+		for i, id := range chunk {
+			chunkSet[id] = struct{}{}
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+
+		inList := strings.Join(placeholders, ", ")
+		query := "SELECT id, from_node_id, to_node_id, type, weight, attributes, created_at FROM graph_edges WHERE (from_node_id IN (" + inList + ") OR to_node_id IN (" + inList + "))"
+		if edgeType != "" {
+			query += " AND type = ?"
+			args = append(args, edgeType)
+		}
+
+		rows, err := s.db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			edge, err := scanEdgeRow(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			appendBatchEdge(result, chunkSet, edge)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+
+	return result, nil
 }
 
 func (s *DuckDBGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {

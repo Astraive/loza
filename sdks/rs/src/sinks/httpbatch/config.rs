@@ -72,6 +72,7 @@ impl HttpBatchSinkConfig {
             api_key: self.api_key.clone(),
             basic_username: self.basic_username.clone(),
             basic_password: self.basic_password.clone(),
+            headers: std::collections::BTreeMap::new(),
             insecure: self.insecure,
             timeout_ms: self.timeout_ms,
             max_batch_bytes: self.max_batch_bytes,
