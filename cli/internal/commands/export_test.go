@@ -17,7 +17,7 @@ func TestExportMultiPageNDJSONCSVAndJSON(t *testing.T) {
 	makeServer := func(t *testing.T) *httptest.Server {
 		t.Helper()
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/lql/query" {
+			if r.URL.Path != "/collectors/default/lql/query" {
 				t.Fatalf("unexpected path %s", r.URL.Path)
 			}
 			var req struct {

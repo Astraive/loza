@@ -356,7 +356,7 @@ await loza.shutdown();
 
 ```bash
 cd cli
-go run ./cmd/loza query -q "SELECT * FROM events LIMIT 10" --raw-sql
+go run ./cmd/loza query -q 'FROM events | LIMIT 10'
 ```
 
 ## Docker

@@ -33,7 +33,7 @@ Alias semantics are fixed in v0.0.2:
 - **StartEvent(ctx, Params)** creates a new event context
   - MUST set canonical fields: service, event, kind, level (default: info)
   - MUST initialize state machine to `created` (transitioning to `active` on enrichment/mutation)
-  - MUST generate event_id (UUIDv7 or equivalent)
+  - MUST generate `event_id` as a monotonic RFC 9562 UUIDv7 string (`xxxxxxxx-xxxx-7xxx-yxxx-xxxxxxxxxxxx`, lowercase hex, version `7`, variant `8`/`9`/`a`/`b`), while supporting test ID generator overrides
   - MUST capture timestamp at creation time (immutable)
   - MUST capture duration_start for later duration_ms calculation
 
@@ -45,18 +45,24 @@ Alias semantics are fixed in v0.0.2:
 - **Stopwatch()** records local elapsed time before optional attachment to an event.
 
 - **Finish(ctx, outcome, attrs...)** transitions event to `finished`
-  - MUST set outcome field (minimum stable outcomes: success, error, partial, abandoned, retried)
-  - MUST calculate duration_ms = now - duration_start
+  - MUST set outcome field (canonical enum from `event.strict.schema.json`: `success`, `error`, `partial`, `abandoned`, `retried`, `cancelled`, `timeout`, `skipped`, `rejected`, `quarantined`, `unknown`)
+  - MUST calculate `duration_ms = now - duration_start` and serialize `duration_ms` whenever the event is finished (including `duration_ms: 0` for sub-millisecond events)
   - MUST accept optional attrs to merge into event
-  - MUST reject a second `Finish` while `finished` with `EventAlreadyFinishedError` and reject `Finish` after `emitted` (or other closed states) with `EventClosedError`
-  - MUST validate outcome is canonical (reject unknown outcomes)
+  - MUST NOT allow state transitions or mutations after `Finish` (reject attribute writes, checkpoints, and timing handle starts with `EventClosedError`; reject a second `Finish` while `finished` with `EventAlreadyFinishedError` and reject `Finish` after `emitted` or other closed states with `EventClosedError`)
+  - MUST validate outcome is canonical (reject unknown outcomes without mutating event state)
 
 - **Emit(ctx)** transitions event through `emitting` to `emitted`, serializing and delivering the event
   - MUST serialize to JSON per event.schema.json
   - MUST validate against strict schema if strictMode enabled
   - MUST call StatsHandler hooks: OnEmit, OnDrop, OnDeliveryFailed
   - MUST return delivery status to caller
-  - MUST be idempotent after `emitted` (no-op returning success / cached payload without re-delivering), and MUST return `EventClosedError` when called in `emitting`, `failed_validation`, or `delivery_failed`
+  - MUST be idempotent after `emitted` (no-op returning success / cached payload without re-delivering or incrementing `events_emitted_total` again), and MUST return or throw `EventClosedError` when called in `emitting`, `failed_validation`, or `delivery_failed`
+  - MUST reject sync and async emissions after `Shutdown` has been called
+
+- **Shutdown(timeout)** drains, flushes, and closes sinks
+  - MUST accept a bounded timeout (or context deadline)
+  - MUST be idempotent: repeated `Shutdown` calls MUST succeed without error
+  - MUST block all subsequent sync and async emissions
 
 ### 1.2 State Machine
 ```
@@ -86,7 +92,7 @@ These MUST NOT be overridden by custom attributes:
 - schema_version (always "v1")
 - event_version (always "v1")
 - timestamp (ISO 8601, immutable at creation)
-- event_id (UUIDv7 or equivalent)
+- event_id (monotonic RFC 9562 UUIDv7)
 - service (from Config or Params)
 - event (event name, from Params)
 - kind (event, http, job, queue, cli, cron, log, checkpoint, agent, ai)

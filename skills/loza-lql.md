@@ -44,21 +44,26 @@ cargo run --bin lql -- fields --json
 cargo run --bin lql -- serve --stdio
 ```
 
-Release users should query through the installed Collector-facing CLI using `--database-connection` to select a Collector-configured DuckDB, ClickHouse, or PostgreSQL connection:
+Release users should query through the installed Collector-facing CLI against canonical `/collectors/{collector}/lql/query` routes (which attach `X-Loza-Env` and optional `X-Loza-Service`), using `--dsn` / `LOZA_DSN` or `--collector` / `--env` and optional `--database-connection` to select a Collector-configured DuckDB, ClickHouse, or PostgreSQL connection:
 
 ```bash
-loza query --database-connection analytics --format table --limit 100 \
-  -q 'from events | where service = "checkout" and level in ("warn", "error") | top 100 by timestamp'
+loza query --collector default --env production --service checkout --database-connection analytics \
+  --format table --limit 100 \
+  --param-string service=checkout \
+  -q 'from events | where service = $service and level in ("warn", "error") | top 100 by timestamp'
 ```
 
-Or with the standalone `lql` CLI against a `loza://` Collector DSN:
+Or using a `loza://` DSN (via `--dsn` or `LOZA_DSN`) with either `loza query` or the standalone `lql` CLI:
 
 ```bash
+loza query --dsn 'loza://localhost:9308/default?env=default' --database-connection analytics \
+  -q 'from events | where duration_ms between 500 and 5000 | timeseries 5m'
+
 lql query --dsn loza://localhost:9308/default --database-connection analytics \
   --query 'from events | where duration_ms between 500 and 5000 | timeseries 5m'
 ```
 
-Use `--raw-sql` only for an explicitly supported target and release. LQL compilation does not grant authorization; the Collector still enforces collector scope and permissions.
+Raw SQL is unsupported on canonical collector query routes (`POST /collectors/{collector}/query` only accepts structured scoped event listing). LQL compilation does not grant authorization; the Collector still enforces collector scope, `X-Loza-Env`, and permissions.
 
 ## Query safety
 

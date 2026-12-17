@@ -804,7 +804,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		},
 		queryDB:         db,
 		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+		lqlCompiler: &eventsRecordingLQLCompiler{
+			compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+				if eventID, ok := req.Parameters["event_id"]; ok {
+					return ParameterizedPlan{
+						SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
+						Args:  []any{req.Scope.Collector, req.Scope.Environment, eventID.Value, req.Limit},
+						Limit: req.Limit,
+					}, nil
+				}
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			},
+		},
 	}
 
 	mux := http.NewServeMux()
@@ -814,7 +829,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	}
 	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(state.HandleLQLQuery))
 	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+	mux.HandleFunc("POST /collectors/{collector}/query", withScope(state.HandleQuery))
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -882,11 +899,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
 
-		state.lqlCompiler = nil
-
 		debugOut, err := runCLI("debug", "event", "a-1")
 		if err != nil {
-			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
+			t.Fatalf("loza debug event failed: %v\n%s", err, string(debugOut))
 		}
 		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
 			t.Fatalf("unexpected debug event output: %s", string(debugOut))
@@ -1206,8 +1221,25 @@ func TestHandleLQLQueryLiveDuckDBPagination(t *testing.T) {
 	}
 	state := &collectorState{
 		cfg: collectorConfig{
-			authEnabled:         false,
-			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: 5 * time.Second}},
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "analytics",
+				backend:      "duckdb",
+				table:        "events",
+				queryTimeout: 5 * time.Second,
+				schema: map[string]string{
+					"event_id":    "event_id",
+					"event":       "event",
+					"level":       "level",
+					"service":     "service",
+					"timestamp":   "timestamp",
+					"collector":   "collector",
+					"environment": "environment",
+				},
+				columnTypes: map[string]string{
+					"timestamp": "TIMESTAMP",
+				},
+			}},
 		},
 		databaseConnections: map[string]database.Connection{"analytics": conn},
 		lqlCompiler:         compiler,

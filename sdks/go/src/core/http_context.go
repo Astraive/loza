@@ -5,12 +5,101 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-
-	"go.opentelemetry.io/otel/propagation"
-	"go.opentelemetry.io/otel/trace"
+	"sync"
 )
 
 var strictAttrKeyPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
+
+// TraceContextExtractor extracts trace and span IDs from a context (for example,
+// from an OpenTelemetry span registered by github.com/astraive/loza/sdks/go/src/integrations/otel).
+type TraceContextExtractor func(ctx context.Context) (traceID string, spanID string)
+
+// TraceHeaderInjector injects trace propagation headers (such as W3C traceparent
+// and tracestate) from ctx into header, returning true if headers were injected.
+type TraceHeaderInjector func(ctx context.Context, header http.Header) bool
+
+var (
+	traceHooksMu   sync.RWMutex
+	traceExtractor TraceContextExtractor
+	traceInjector  TraceHeaderInjector
+)
+
+// RegisterTraceExtractor registers a pluggable trace context extractor hook.
+// Passing nil clears the registered extractor.
+func RegisterTraceExtractor(fn TraceContextExtractor) {
+	traceHooksMu.Lock()
+	traceExtractor = fn
+	traceHooksMu.Unlock()
+}
+
+// RegisterTraceInjector registers a pluggable trace header injector hook.
+// Passing nil clears the registered injector.
+func RegisterTraceInjector(fn TraceHeaderInjector) {
+	traceHooksMu.Lock()
+	traceInjector = fn
+	traceHooksMu.Unlock()
+}
+
+// ExtractTraceFromContext extracts trace and span IDs from ctx using the
+// registered trace extractor hook, if any.
+func ExtractTraceFromContext(ctx context.Context) (traceID string, spanID string) {
+	if ctx == nil {
+		return "", ""
+	}
+	traceHooksMu.RLock()
+	fn := traceExtractor
+	traceHooksMu.RUnlock()
+	if fn == nil {
+		return "", ""
+	}
+	return fn(ctx)
+}
+
+func injectTraceHeaders(ctx context.Context, header http.Header) bool {
+	if ctx == nil || header == nil {
+		return false
+	}
+	traceHooksMu.RLock()
+	injector := traceInjector
+	traceHooksMu.RUnlock()
+	if injector != nil && injector(ctx, header) {
+		return true
+	}
+
+	tid := TraceIDFromContext(ctx)
+	sid := SpanIDFromContext(ctx)
+	flags := TraceFlagsFromContext(ctx)
+	var version, traceState string
+	if ev := loadEvent(ctx); ev != nil {
+		ev.MuLock()
+		if ev.TraceID == "" || ev.SpanID == "" {
+			ev.ensureTraceContext()
+		}
+		tid = ev.TraceID
+		sid = ev.SpanID
+		flags = ev.TraceFlags
+		version = ev.TraceVersion
+		traceState = ev.TraceState
+		ev.MuUnlock()
+	}
+	if tid == "" || sid == "" {
+		extTID, extSID := ExtractTraceFromContext(ctx)
+		if tid == "" {
+			tid = extTID
+		}
+		if sid == "" {
+			sid = extSID
+		}
+	}
+	if tp, ok := FormatTraceparent(tid, sid, flags, version); ok {
+		header.Set("traceparent", tp)
+		if traceState != "" {
+			header.Set("tracestate", traceState)
+		}
+		return true
+	}
+	return false
+}
 
 // RequestIDFromHTTP resolves request id from header, then active event context.
 func RequestIDFromHTTP(r *http.Request) string {
@@ -21,15 +110,6 @@ func RequestIDFromHTTP(r *http.Request) string {
 		return v
 	}
 	return RequestIDFromContext(r.Context())
-}
-
-// TraceFromOTel returns trace and span ids from the current OTel span context.
-func TraceFromOTel(ctx context.Context) (traceID string, spanID string) {
-	sc := trace.SpanContextFromContext(ctx)
-	if !sc.IsValid() {
-		return "", ""
-	}
-	return sc.TraceID().String(), sc.SpanID().String()
 }
 
 // InjectHTTPHeaders injects LOZA + trace context headers into an outbound request.
@@ -82,11 +162,14 @@ func InjectHTTPHeaderCarrier(ctx context.Context, header http.Header) http.Heade
 		header.Set("X-Request-ID", rid)
 	}
 
+	extTID, extSID := ExtractTraceFromContext(ctx)
+	hasExternalTrace := extTID != "" && extSID != ""
+
 	ev := loadEvent(ctx)
 	var tid, sid, flags, version, traceState string
 	if ev != nil {
 		ev.MuLock()
-		if !trace.SpanContextFromContext(ctx).IsValid() && (ev.TraceID == "" || ev.SpanID == "") {
+		if !hasExternalTrace && (ev.TraceID == "" || ev.SpanID == "") {
 			ev.ensureTraceContext()
 		}
 		tid = ev.TraceID
@@ -104,15 +187,22 @@ func InjectHTTPHeaderCarrier(ctx context.Context, header http.Header) http.Heade
 		header.Set("X-Span-ID", sid)
 	}
 
-	sc := trace.SpanContextFromContext(ctx)
-	if sc.IsValid() {
-		propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(header))
+	traceHooksMu.RLock()
+	injector := traceInjector
+	traceHooksMu.RUnlock()
+	if injector != nil && injector(ctx, header) {
 		if getHeaderCI(header, "tracestate") == "" && traceState != "" {
 			header.Set("tracestate", traceState)
 		}
 		return header
 	}
 
+	if tid == "" {
+		tid = extTID
+	}
+	if sid == "" {
+		sid = extSID
+	}
 	if tp, ok := FormatTraceparent(tid, sid, flags, version); ok {
 		header.Set("traceparent", tp)
 	}
@@ -146,14 +236,10 @@ func ExtractHTTPTraceContext(ctx context.Context, header http.Header) ExtractedH
 	}
 
 	if out.TraceID == "" && ctx != nil {
-		sc := trace.SpanContextFromContext(ctx)
-		if sc.IsValid() {
-			out.TraceID = sc.TraceID().String()
-			out.SpanID = sc.SpanID().String()
-			out.TraceFlags = sc.TraceFlags().String()
-			if out.TraceState == "" {
-				out.TraceState = sc.TraceState().String()
-			}
+		extTraceID, extSpanID := ExtractTraceFromContext(ctx)
+		if extTraceID != "" {
+			out.TraceID = extTraceID
+			out.SpanID = extSpanID
 		}
 	}
 	return out
@@ -196,13 +282,12 @@ func ExtractHTTPHeaderAttrsWithContext(ctx context.Context, header http.Header) 
 		}
 	}
 	if traceID == "" || spanID == "" {
-		otelCtx := propagation.TraceContext{}.Extract(ctx, propagation.HeaderCarrier(header))
-		otelTraceID, otelSpanID := TraceFromOTel(otelCtx)
+		extTraceID, extSpanID := ExtractTraceFromContext(ctx)
 		if traceID == "" {
-			traceID = otelTraceID
+			traceID = extTraceID
 		}
 		if spanID == "" {
-			spanID = otelSpanID
+			spanID = extSpanID
 		}
 	}
 	if traceID != "" {

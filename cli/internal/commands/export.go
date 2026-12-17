@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -68,6 +69,8 @@ func ExportCommand(cfg config.Config, args []string) error {
 		return err
 	}
 
+	ctx := collectorScopeContext(context.Background(), cfg)
+
 	pageSize := *limit
 	if pageSize <= 0 || pageSize > 1000 {
 		pageSize = 1000
@@ -90,7 +93,7 @@ func ExportCommand(cfg config.Config, args []string) error {
 			}
 		}
 
-		raw, err := client.QueryLQLWithCursor(cfg.CollectorURL, query, boundParams, reqLimit, cursor)
+		raw, err := client.QueryLQLWithCursorContext(ctx, cfg.CollectorURL, query, boundParams, reqLimit, cursor)
 		if err != nil {
 			return err
 		}

@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -95,15 +95,12 @@ impl std::fmt::Debug for Config {
             .finish()
     }
 }
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct FileConfig {
-    #[serde(alias = "service_name")]
     pub(crate) service: Option<String>,
-    #[serde(alias = "service_version")]
     pub(crate) version: Option<String>,
     pub(crate) environment: Option<String>,
     pub(crate) region: Option<String>,
-    #[serde(alias = "log_level")]
     pub(crate) level: Option<String>,
     pub(crate) strict: Option<bool>,
     pub(crate) async_enabled: Option<bool>,
@@ -158,6 +155,7 @@ pub enum SinkConfig {
         api_key: Option<String>,
         basic_username: Option<String>,
         basic_password: Option<String>,
+        headers: BTreeMap<String, String>,
         insecure: bool,
         timeout_ms: u64,
         max_batch_bytes: usize,
@@ -180,6 +178,7 @@ impl std::fmt::Debug for SinkConfig {
                 api_key,
                 basic_username,
                 basic_password: _basic_password,
+                headers,
                 insecure,
                 timeout_ms,
                 max_batch_bytes,
@@ -194,6 +193,7 @@ impl std::fmt::Debug for SinkConfig {
                     "basic_credentials",
                     &basic_username.as_ref().map(|_| "<redacted>"),
                 )
+                .field("headers", headers)
                 .field("insecure", insecure)
                 .field("timeout_ms", timeout_ms)
                 .field("max_batch_bytes", max_batch_bytes)
@@ -263,8 +263,10 @@ pub enum RedactorConfig {
     MaskKeys(Vec<String>),
     AllowKeys(Vec<String>),
     /// Precompiled case-insensitive regex patterns matched against field keys.
+    #[cfg(feature = "regex")]
     KeyPatterns(Vec<regex::Regex>),
     /// Precompiled case-sensitive regex patterns matched against string values.
+    #[cfg(feature = "regex")]
     ValuePatterns(Vec<regex::Regex>),
     /// Legacy raw pattern strings (deprecated; compiled into ValuePatterns at logger init).
     Patterns(Vec<String>),
@@ -285,18 +287,35 @@ impl RedactorConfig {
                 ),
             )),
             Self::Patterns(patterns) => {
-                for pattern in patterns {
-                    if let Err(err) = regex::Regex::new(pattern) {
+                #[cfg(feature = "regex")]
+                {
+                    for pattern in patterns {
+                        if let Err(err) = regex::Regex::new(pattern) {
+                            return Err(crate::errors::LozaError::Validation(
+                                crate::errors::ValidationError::new(
+                                    Some("redactor"),
+                                    "invalid_redaction_pattern",
+                                    format!("invalid redaction pattern {pattern:?}: {err}"),
+                                ),
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+                #[cfg(not(feature = "regex"))]
+                {
+                    if !patterns.is_empty() {
                         return Err(crate::errors::LozaError::Validation(
                             crate::errors::ValidationError::new(
                                 Some("redactor"),
-                                "invalid_redaction_pattern",
-                                format!("invalid redaction pattern {pattern:?}: {err}"),
+                                "regex_feature_disabled",
+                                "regex pattern redaction requires the `regex` Cargo feature"
+                                    .to_string(),
                             ),
                         ));
                     }
+                    Ok(())
                 }
-                Ok(())
             }
             Self::Compose(redactors) => {
                 for r in redactors {
@@ -320,18 +339,37 @@ impl RedactorConfig {
                 ),
             )),
             Self::Patterns(patterns) => {
-                let mut compiled = Vec::with_capacity(patterns.len());
-                for pattern in patterns {
-                    let re = regex::Regex::new(&pattern).map_err(|err| {
-                        crate::errors::LozaError::Validation(crate::errors::ValidationError::new(
-                            Some("redactor"),
-                            "invalid_redaction_pattern",
-                            format!("invalid redaction pattern {pattern:?}: {err}"),
-                        ))
-                    })?;
-                    compiled.push(re);
+                #[cfg(feature = "regex")]
+                {
+                    let mut compiled = Vec::with_capacity(patterns.len());
+                    for pattern in patterns {
+                        let re = regex::Regex::new(&pattern).map_err(|err| {
+                            crate::errors::LozaError::Validation(
+                                crate::errors::ValidationError::new(
+                                    Some("redactor"),
+                                    "invalid_redaction_pattern",
+                                    format!("invalid redaction pattern {pattern:?}: {err}"),
+                                ),
+                            )
+                        })?;
+                        compiled.push(re);
+                    }
+                    Ok(Self::ValuePatterns(compiled))
                 }
-                Ok(Self::ValuePatterns(compiled))
+                #[cfg(not(feature = "regex"))]
+                {
+                    if !patterns.is_empty() {
+                        return Err(crate::errors::LozaError::Validation(
+                            crate::errors::ValidationError::new(
+                                Some("redactor"),
+                                "regex_feature_disabled",
+                                "regex pattern redaction requires the `regex` Cargo feature"
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Ok(Self::Patterns(patterns))
+                }
             }
             Self::Compose(redactors) => {
                 let mut compiled = Vec::with_capacity(redactors.len());
@@ -855,6 +893,7 @@ pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::L
             insecure: merged.insecure,
             basic_username: merged.basic_username.clone(),
             basic_password: merged.basic_password.clone(),
+            headers: std::collections::BTreeMap::new(),
             timeout_ms: merged.timeout_ms,
             max_batch_bytes: 256 * 1024,
             max_retries: merged.async_config.max_retries,
@@ -1092,7 +1131,7 @@ fn is_local_endpoint(endpoint: &str) -> bool {
 /// (including `/`, `?`, `#`, `%` and whitespace) is escaped. This prevents a
 /// caller-supplied collector name from breaking out of its path segment and
 /// injecting a query, fragment or extra path components.
-fn percent_encode_path_segment(value: &str) -> String {
+pub(crate) fn percent_encode_path_segment(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(value.len());
     for &byte in value.as_bytes() {
@@ -1120,6 +1159,46 @@ pub(crate) fn collector_events_endpoint(endpoint: &str, collector_name: &str) ->
         percent_encode_path_segment(collector_name)
     )
 }
+fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
+    let mapping = crate::internal::yaml::parse_top_level_mapping(raw)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let mut cfg = FileConfig::default();
+    for (key, value) in &mapping {
+        let parsed_err = |err: String| std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+        match key.as_str() {
+            "service" | "service_name" => cfg.service = value.as_string(key).map_err(parsed_err)?,
+            "version" | "service_version" => {
+                cfg.version = value.as_string(key).map_err(parsed_err)?
+            }
+            "environment" => cfg.environment = value.as_string(key).map_err(parsed_err)?,
+            "region" => cfg.region = value.as_string(key).map_err(parsed_err)?,
+            "level" | "log_level" => cfg.level = value.as_string(key).map_err(parsed_err)?,
+            "strict" => cfg.strict = value.as_bool(key).map_err(parsed_err)?,
+            "async_enabled" => cfg.async_enabled = value.as_bool(key).map_err(parsed_err)?,
+            "collector_url" => cfg.collector_url = value.as_string(key).map_err(parsed_err)?,
+            "collector_endpoint" => {
+                cfg.collector_endpoint = value.as_string(key).map_err(parsed_err)?;
+            }
+            "collector_name" => cfg.collector_name = value.as_string(key).map_err(parsed_err)?,
+            "api_key" => cfg.api_key = value.as_string(key).map_err(parsed_err)?,
+            "basic_username" => cfg.basic_username = value.as_string(key).map_err(parsed_err)?,
+            "basic_password" => cfg.basic_password = value.as_string(key).map_err(parsed_err)?,
+            "insecure" => cfg.insecure = value.as_bool(key).map_err(parsed_err)?,
+            "duplicate_policy" => {
+                cfg.duplicate_policy = value.as_string(key).map_err(parsed_err)?
+            }
+            "max_event_bytes" => cfg.max_event_bytes = value.as_usize(key).map_err(parsed_err)?,
+            "batch_size" => cfg.batch_size = value.as_usize(key).map_err(parsed_err)?,
+            "flush_interval" => cfg.flush_interval = value.as_u64(key).map_err(parsed_err)?,
+            "max_buffer_size" => cfg.max_buffer_size = value.as_usize(key).map_err(parsed_err)?,
+            "max_retries" => cfg.max_retries = value.as_u32(key).map_err(parsed_err)?,
+            "timeout" => cfg.timeout = value.as_u64(key).map_err(parsed_err)?,
+            _ => {}
+        }
+    }
+    Ok(cfg)
+}
+
 fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error> {
     let raw = match fs::read_to_string(path.as_ref()) {
         Ok(raw) => raw,
@@ -1131,8 +1210,7 @@ fn load_file_config(path: impl AsRef<Path>) -> Result<FileConfig, std::io::Error
         }
         Err(err) => return Err(err),
     };
-    serde_yaml_ng::from_str::<FileConfig>(&raw)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    parse_file_config(&raw)
 }
 
 fn find_defaults_config_file() -> Result<PathBuf, std::io::Error> {

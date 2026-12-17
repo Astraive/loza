@@ -46,11 +46,38 @@ func parseQueryParameter(raw string) (string, any, error) {
 	return key, value, nil
 }
 
+func parseQueryStringParameter(raw string) (string, string, error) {
+	key, value, ok := strings.Cut(raw, "=")
+	if !ok || strings.TrimSpace(key) == "" {
+		return "", "", fmt.Errorf("query parameter must be key=value")
+	}
+	return strings.TrimSpace(key), value, nil
+}
+
 func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
+	for _, arg := range args {
+		if arg == "--api-key" || strings.HasPrefix(arg, "--api-key=") {
+			return fmt.Errorf("plain --api-key is not supported; use LOZA_API_KEY instead")
+		}
+		if arg == "--password" || strings.HasPrefix(arg, "--password=") {
+			return fmt.Errorf("plain --password is not supported; use a DSN or environment variable instead")
+		}
+		if arg == "--raw-sql" || strings.HasPrefix(arg, "--raw-sql=") {
+			return fmt.Errorf("--raw-sql is deprecated and no longer supported by scoped collectors; rewrite your query in LQL (for example: loza query -q \"FROM events | where level = 'error'\")")
+		}
+		if arg == "--engine" || strings.HasPrefix(arg, "--engine=") {
+			return fmt.Errorf("--engine is deprecated and no longer supported; use LQL queries against the collector")
+		}
+	}
+
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
-	_ = fs.String("engine", "duckdb", "deprecated: query engine (raw SQL is no longer supported)")
 	lqlQuery := fs.String("q", "", "LQL query")
-	rawSQL := fs.Bool("raw-sql", false, "deprecated: raw SQL is no longer supported; use LQL syntax")
+	dsnFlag := fs.String("dsn", "", "collector loza:// DSN")
+	endpointFlag := fs.String("endpoint", "", "collector HTTP(S) endpoint URL")
+	collectorFlag := fs.String("collector", "", "target collector slug")
+	envFlag := fs.String("env", "", "target environment for X-Loza-Env")
+	serviceFlag := fs.String("service", "", "optional service name for X-Loza-Service")
+	databaseConnFlag := fs.String("database-connection", "", "optional Collector database connection name")
 	format := fs.String("format", "", "output format: table, json, csv, ndjson")
 	rowLimit := fs.Int("limit", 0, "limit rows per page (0 = collector default)")
 	since := fs.String("since", "", "filter events with timestamp >= value (RFC3339 or duration, e.g. 30m, 1h)")
@@ -68,11 +95,16 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 		parameters[key] = value
 		return nil
 	})
+	fs.Func("param-string", "string LQL parameter (key=value; repeatable)", func(raw string) error {
+		key, value, err := parseQueryStringParameter(raw)
+		if err != nil {
+			return err
+		}
+		parameters[key] = value
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if *rawSQL {
-		return fmt.Errorf("--raw-sql is deprecated and no longer supported by scoped collectors; rewrite your query in LQL (for example: loza query -q \"FROM events | where level = 'error'\")")
 	}
 	if strings.TrimSpace(*lqlQuery) == "" {
 		return fmt.Errorf("-q flag is required")
@@ -84,6 +116,34 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 	query, boundParams, err := applyTimeWindowLQL(*lqlQuery, parameters, *since, *until, time.Now().UTC())
 	if err != nil {
 		return err
+	}
+
+	effectiveDSN := strings.TrimSpace(*dsnFlag)
+	if effectiveDSN == "" {
+		effectiveDSN = strings.TrimSpace(os.Getenv("LOZA_DSN"))
+	}
+	if effectiveDSN == "" {
+		effectiveDSN = strings.TrimSpace(cfg.DSN)
+	}
+
+	conn, err := client.ResolveConnection(client.ConnectionConfig{
+		DSN:                effectiveDSN,
+		Endpoint:           *endpointFlag,
+		Collector:          *collectorFlag,
+		Env:                *envFlag,
+		Service:            *serviceFlag,
+		DatabaseConnection: *databaseConnFlag,
+		DefaultEndpoint:    cfg.CollectorURL,
+		DefaultCollector:   cfg.Collector,
+		DefaultEnv:         cfg.Env,
+		DefaultService:     cfg.Service,
+	})
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*dsnFlag) != "" || strings.TrimSpace(*endpointFlag) != "" {
+		client.AddAllowedOrigin(conn.Endpoint)
 	}
 
 	outFmt := strings.ToLower(strings.TrimSpace(*format))
@@ -103,7 +163,7 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 		cursor := strings.TrimSpace(*cursorFlag)
 		var lastPage client.LQLQueryResponse
 		for {
-			pageRaw, err := client.QueryLQLWithCursor(cfg.CollectorURL, query, boundParams, *rowLimit, cursor)
+			pageRaw, err := client.QueryLQLWithConnectionAndCursor(ctx, conn, query, boundParams, *rowLimit, cursor)
 			if err != nil {
 				return err
 			}
@@ -138,7 +198,7 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 			return fmt.Errorf("marshal combined query response: %w", err)
 		}
 	} else {
-		rawResult, err = client.QueryLQLWithCursor(cfg.CollectorURL, query, boundParams, *rowLimit, *cursorFlag)
+		rawResult, err = client.QueryLQLWithConnectionAndCursor(ctx, conn, query, boundParams, *rowLimit, *cursorFlag)
 		if err != nil {
 			return err
 		}

@@ -109,6 +109,7 @@ fn http_batch_sink(
         api_key: api_key.map(str::to_string),
         basic_username: basic.map(|(user, _)| user.to_string()),
         basic_password: basic.map(|(_, password)| password.to_string()),
+        headers: std::collections::BTreeMap::new(),
         insecure,
         timeout_ms: 2_000,
         max_batch_bytes: 256 * 1024,

@@ -1,7 +1,7 @@
 {
   "schema_version": "v1",
   "event_version": "v1",
-  "event_id": "evt_018f7f3a-bb00-7b00-8000-000000000004",
+  "event_id": "018f7f3a-bb00-7b00-8000-00000000000f",
   "timestamp": "2026-05-22T06:10:42.120Z",
   "service": "checkout",
   "event": "checkout.notification",
@@ -13,6 +13,12 @@
     "notification.type": "low_stock_warning",
     "product.sku": "SKU-001"
   },
-  "sdk": { "name": "loza-rs", "version": "0.1.0", "language": "rust" },
-  "collector": { "received_at": "2026-05-22T06:10:42.511Z" }
+  "sdk": {
+    "name": "loza-rs",
+    "version": "0.1.0",
+    "language": "rust"
+  },
+  "collector": {
+    "received_at": "2026-05-22T06:10:42.511Z"
+  }
 }

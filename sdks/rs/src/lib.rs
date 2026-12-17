@@ -983,9 +983,10 @@ pub fn RAGRetrievalLatency(latency_ms: u64) -> Attr {
 // --- Lifecycle extras ---
 
 pub fn Drop(event: &mut EventContext, reason: impl Into<String>) {
-    event.outcome = Some("dropped".to_string());
-    event.partial = true;
-    event.partial_reason = Some(reason.into());
+    if event.finish("abandoned").is_ok() {
+        event.partial = true;
+        event.partial_reason = Some(reason.into());
+    }
 }
 
 pub fn Cancel(event: &mut EventContext) {
@@ -1425,6 +1426,7 @@ pub fn OtlpSink(endpoint: impl Into<String>) -> SinkConfig {
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers: std::collections::BTreeMap::new(),
         insecure: false,
         timeout_ms: 5_000,
         max_batch_bytes: 256 * 1024,
@@ -1782,6 +1784,7 @@ pub fn CollectorSinkWithEndpoint(endpoint: impl Into<String>) -> SinkConfig {
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers: std::collections::BTreeMap::new(),
         insecure: false,
         timeout_ms: 5_000,
         max_batch_bytes: 256 * 1024,
@@ -1799,12 +1802,20 @@ pub fn HTTPBatchSink(endpoint: impl Into<String>) -> SinkConfig {
     CollectorSinkWithEndpoint(endpoint)
 }
 
-pub fn KafkaSink(endpoint: impl Into<String>, _topic: impl Into<String>) -> SinkConfig {
+pub const KAFKA_TOPIC_HEADER: &str = "X-Loza-Kafka-Topic";
+
+pub fn KafkaSink(endpoint: impl Into<String>, topic: impl Into<String>) -> SinkConfig {
+    let topic = topic.into();
+    let mut headers = std::collections::BTreeMap::new();
+    if !topic.trim().is_empty() {
+        headers.insert(KAFKA_TOPIC_HEADER.to_string(), topic);
+    }
     SinkConfig::HttpBatch {
         endpoint: endpoint.into(),
         api_key: None,
         basic_username: None,
         basic_password: None,
+        headers,
         insecure: false,
         timeout_ms: 5_000,
         max_batch_bytes: 256 * 1024,
@@ -2017,21 +2028,35 @@ pub fn WithApiKey(api_key: impl Into<String>) -> core::options::ConfigOption {
 
 /// Compile case-insensitive regex patterns matched against field keys.
 pub fn TryRedactKeyPatterns(patterns: &[&str]) -> Result<RedactorConfig, LozaError> {
-    let mut compiled = Vec::with_capacity(patterns.len());
-    for pattern in patterns {
-        let re = regex::RegexBuilder::new(pattern)
-            .case_insensitive(true)
-            .build()
-            .map_err(|err| {
-                LozaError::Validation(errors::ValidationError::new(
-                    Some("redactor"),
-                    "invalid_redaction_pattern",
-                    format!("invalid redaction key pattern {pattern:?}: {err}"),
-                ))
-            })?;
-        compiled.push(re);
+    #[cfg(feature = "regex")]
+    {
+        let mut compiled = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let re = regex::RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .map_err(|err| {
+                    LozaError::Validation(errors::ValidationError::new(
+                        Some("redactor"),
+                        "invalid_redaction_pattern",
+                        format!("invalid redaction key pattern {pattern:?}: {err}"),
+                    ))
+                })?;
+            compiled.push(re);
+        }
+        Ok(RedactorConfig::KeyPatterns(compiled))
     }
-    Ok(RedactorConfig::KeyPatterns(compiled))
+    #[cfg(not(feature = "regex"))]
+    {
+        if patterns.is_empty() {
+            return Ok(RedactorConfig::None);
+        }
+        Err(LozaError::Validation(errors::ValidationError::new(
+            Some("redactor"),
+            "regex_feature_disabled",
+            "regex pattern redaction requires the `regex` Cargo feature".to_string(),
+        )))
+    }
 }
 
 /// Build a key-pattern redactor (case-insensitive regex on field keys).
@@ -2045,18 +2070,32 @@ pub fn RedactKeyPatterns(patterns: &[&str]) -> RedactorConfig {
 
 /// Compile case-sensitive regex patterns matched against string values.
 pub fn TryRedactValuePatterns(patterns: &[&str]) -> Result<RedactorConfig, LozaError> {
-    let mut compiled = Vec::with_capacity(patterns.len());
-    for pattern in patterns {
-        let re = regex::Regex::new(pattern).map_err(|err| {
-            LozaError::Validation(errors::ValidationError::new(
-                Some("redactor"),
-                "invalid_redaction_pattern",
-                format!("invalid redaction value pattern {pattern:?}: {err}"),
-            ))
-        })?;
-        compiled.push(re);
+    #[cfg(feature = "regex")]
+    {
+        let mut compiled = Vec::with_capacity(patterns.len());
+        for pattern in patterns {
+            let re = regex::Regex::new(pattern).map_err(|err| {
+                LozaError::Validation(errors::ValidationError::new(
+                    Some("redactor"),
+                    "invalid_redaction_pattern",
+                    format!("invalid redaction value pattern {pattern:?}: {err}"),
+                ))
+            })?;
+            compiled.push(re);
+        }
+        Ok(RedactorConfig::ValuePatterns(compiled))
     }
-    Ok(RedactorConfig::ValuePatterns(compiled))
+    #[cfg(not(feature = "regex"))]
+    {
+        if patterns.is_empty() {
+            return Ok(RedactorConfig::None);
+        }
+        Err(LozaError::Validation(errors::ValidationError::new(
+            Some("redactor"),
+            "regex_feature_disabled",
+            "regex pattern redaction requires the `regex` Cargo feature".to_string(),
+        )))
+    }
 }
 
 /// Build a value-pattern redactor (case-sensitive regex on string values).
@@ -2203,6 +2242,10 @@ pub fn flush() {
 
 pub fn shutdown() {
     Shutdown()
+}
+
+pub fn shutdown_with_timeout(timeout: std::time::Duration) -> Result<(), LozaError> {
+    default_logger().shutdown_with_timeout(timeout)
 }
 
 // --- Convenience loggers ---
