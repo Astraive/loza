@@ -1411,16 +1411,6 @@ func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing
 		t.Fatalf("buildLQLSchemaDocument: %v", err)
 	}
 
-	customSchemaDoc, err := buildLQLSchemaDocument(lqlSchemaInput{
-		Backend:   "clickhouse",
-		Table:     "custom_events",
-		RawColumn: "raw",
-		StoreRaw:  true,
-	})
-	if err != nil {
-		t.Fatalf("buildLQLSchemaDocument: %v", err)
-	}
-
 	variants := []LQLCompileRequest{
 		{
 			Source:     "from events | where id = $v",

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -823,9 +824,12 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		lqlCompiler:     compiler,
 	}
 
+	var compilerMu sync.RWMutex
 	mux := http.NewServeMux()
 	withScope := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			compilerMu.RLock()
+			defer compilerMu.RUnlock()
 			next(w, r.WithContext(publichttp.WithAuthorizedCollector(r.Context(), "collector-a", "production")))
 		}
 	}
@@ -871,7 +875,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 	})
 
 	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
+		compilerMu.Lock()
 		state.lqlCompiler = nil
+		compilerMu.Unlock()
 
 		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
 		out, err := runCLI("export", "--output", exportPath)
@@ -902,7 +908,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
 
+		compilerMu.Lock()
 		state.lqlCompiler = compiler
+		compilerMu.Unlock()
 		debugOut, err := runCLI("debug", "event", "a-1")
 		if err != nil {
 			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
