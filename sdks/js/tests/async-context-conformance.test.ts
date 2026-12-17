@@ -1,13 +1,17 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Logger } from '../src/core/logger.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import { String as AttrString, Int as AttrInt } from '../src/core/event.ts';
 import { getEvent } from '../src/core/context.ts';
+import { configure } from '../src/loza.ts';
 import { lozaFastifyPlugin } from '../src/middleware/fastify.ts';
+import { lozaHonoMiddleware } from '../src/middleware/hono.ts';
+import { lozaKoaMiddleware } from '../src/middleware/koa.ts';
 
 function simulateFastifyRequest(
   hook: ReturnType<typeof lozaFastifyPlugin>,
@@ -53,7 +57,8 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(testDir, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +142,70 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 500 responses, rejected replies, minimal requests, and omitted done', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-edge').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-edge', logger });
+
+    // 500 response -> error outcome, fallback route/ip/headers/url
+    await simulateFastifyRequest(
+      hook,
+      { method: 'GET', socket: { remoteAddress: '127.0.0.2' } },
+      async () => 503,
+    );
+
+    // Rejected reply -> finishError
+    await simulateFastifyRequest(
+      hook,
+      { method: 'POST', url: '/fail' },
+      async () => {
+        throw new Error('handler boom');
+      },
+    );
+
+    // Omitted done and default plugin options
+    const defaultHook = lozaFastifyPlugin();
+    defaultHook({ method: 'GET' }, undefined);
+
+    assert.equal(sink.getLength(), 2);
+    const first = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(first.outcome, 'error');
+    assert.equal(first.status_code ?? first.attrs?.status_code, 503);
+    assert.equal(first.http.remote_ip, '127.0.0.2');
+
+    const second = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(second.outcome, 'error');
+    assert.equal(second.http.path, '/fail');
+  });
+
+  it('Hono and Koa middlewares handle 500 responses and empty route/path fallbacks', async () => {
+    const sink = new MemorySink();
+    configure(testConfig('middleware-edge').withSink(sink));
+
+    const honoMw = lozaHonoMiddleware();
+    await honoMw(
+      {
+        req: { method: 'GET', header: () => '' },
+        res: { status: 500 },
+      },
+      async () => {},
+    );
+
+    const koaMw = lozaKoaMiddleware();
+    await koaMw(
+      {
+        method: 'GET',
+        status: 502,
+      },
+      async () => {},
+    );
+
+    assert.equal(sink.getLength(), 2);
+    const honoEv = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(honoEv.outcome, 'error');
+    const koaEv = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(koaEv.outcome, 'error');
   });
 });
