@@ -113,19 +113,19 @@ duckdb:
 	}
 }
 
-func TestValidateFileConfigRejectsConcurrentLQLStdioRequests(t *testing.T) {
-	for _, invalid := range []int{-1, 0, 65} {
+func TestValidateFileConfigLQLMaxConcurrentRequests(t *testing.T) {
+	for _, invalid := range []int{-1, 0, maxLQLConcurrentRequests + 1} {
 		cfg := validFileConfig()
 		cfg.LQL.MaxConcurrentRequests = invalid
-		if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "between 1 and 64") {
-			t.Fatalf("expected LQL concurrency validation error for %d, got %v", invalid, err)
+		if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "lql.max_concurrent_requests") || !strings.Contains(err.Error(), "between 1 and 64") {
+			t.Fatalf("expected validation error for max_concurrent_requests=%d, got %v", invalid, err)
 		}
 	}
-	for _, valid := range []int{1, 4, 64} {
+	for _, valid := range []int{1, 4, maxLQLConcurrentRequests} {
 		cfg := validFileConfig()
 		cfg.LQL.MaxConcurrentRequests = valid
 		if err := validateFileConfig(cfg); err != nil {
-			t.Fatalf("expected LQL max_concurrent_requests=%d to pass validation, got %v", valid, err)
+			t.Fatalf("expected pooled LQL max_concurrent_requests=%d to pass validation, got %v", valid, err)
 		}
 	}
 }

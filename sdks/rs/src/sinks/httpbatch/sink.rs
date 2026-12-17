@@ -97,6 +97,7 @@ impl HttpBatchSink {
             max_retries: DEFAULT_MAX_RETRIES,
             enable_compression: DEFAULT_COMPRESSION,
             ndjson: DEFAULT_NDJSON,
+            headers: std::collections::BTreeMap::new(),
         };
         Self::with_options(sink_config, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL_MS)
     }

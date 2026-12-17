@@ -46,7 +46,7 @@ export LOZA_HASH_SECRET='a-long-random-secret'
 
 When `LOZA_HASH_SECRET` is unset, a random key is generated per process. Hashes are then still non-reversible, but they are only comparable within that process — set the variable if you need stable hashes across processes or restarts. Treat it like any other credential: keep it out of source control and logs.
 
-This keyed hashing applies to `HashKeys`, `HashString`/`hash_value` and the `hash_value=True` attribute handling. The typed helpers `email_hash()` and `ip_hash()` remain unkeyed SHA-256 for compatibility with externally precomputed hashes; do not rely on those for secret material.
+This keyed hashing applies to `HashKeys`, `HashString`/`hash_value`, and the `hash_value=True` attribute handling (keyed via `LOZA_HASH_SECRET`). The typed helpers `email_hash()` and `ip_hash()` also use keyed HMAC-SHA256, configured via `LOZA_PII_HASH_SECRET` or a per-call `secret=` argument (see [PII pseudonymization helpers](#pii-pseudonymization-helpers)).
 
 ### DropKeys
 
@@ -147,9 +147,9 @@ The `DefaultRedactor` covers these 14 key patterns by default. This provides a b
 
 The SDK enforces limits to prevent oversized events:
 
-- **Max event bytes**: Configurable, default 256 KB.
-- **Max attr count**: Configurable, default 128 attributes per event.
-- **Max string value length**: Configurable, default 8 KB per string value.
+- **Max event bytes** (`max_event_bytes`): Configurable, default 64 KB (65536 bytes).
+- **Max attr count** (`max_attr_count`): Configurable, default 512 attributes per event.
+- **Max field bytes** (`max_field_bytes`): Configurable, default 4096 bytes (4 KB) per string value.
 
 These limits are enforced at emit time. Events exceeding limits are dropped and a delivery failure is reported to the stats handler.
 

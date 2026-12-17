@@ -128,8 +128,11 @@ func TestQueryCommandSendsExactLargeInteger(t *testing.T) {
 	const raw = "12345678901234567890"
 	var body string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/lql/query" {
+		if r.URL.Path != "/collectors/default/lql/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
+		}
+		if r.Header.Get("X-Loza-Env") != "default" {
+			t.Fatalf("X-Loza-Env = %q, want default", r.Header.Get("X-Loza-Env"))
 		}
 		b, _ := io.ReadAll(r.Body)
 		body = string(b)
@@ -178,7 +181,7 @@ func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 		{
 			name:  "LQL basic",
 			args:  []string{"-q", "FROM events", "--limit", "10", "--format", "json"},
-			path:  "/lql/query",
+			path:  "/collectors/default/lql/query",
 			query: "FROM events",
 		},
 		{
@@ -188,7 +191,7 @@ func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 				"FROM events | summarize count() by service | sort count desc",
 				"--limit", "10", "--format", "json",
 			},
-			path:  "/lql/query",
+			path:  "/collectors/default/lql/query",
 			query: "FROM events | summarize count() by service | sort count desc",
 		},
 	}
@@ -224,7 +227,7 @@ func TestDocumentedQueryExamplesPrintJSON(t *testing.T) {
 	}
 }
 
-func TestQueryCommandRejectsRawSQLWithActionableMessage(t *testing.T) {
+func TestQueryCommandRejectsRemovedRawSQLAndSecretFlags(t *testing.T) {
 	requested := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requested = true
@@ -232,16 +235,65 @@ func TestQueryCommandRejectsRawSQLWithActionableMessage(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	err := QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, []string{
-		"-q", "SELECT * FROM events", "--raw-sql",
-	})
-	if err == nil {
-		t.Fatal("expected --raw-sql to return an error")
+	for _, args := range [][]string{
+		{"-q", "SELECT * FROM events", "--raw-sql"},
+		{"-q", "FROM events", "--engine", "duckdb"},
+		{"-q", "FROM events", "--api-key", "secret"},
+		{"-q", "FROM events", "--password", "secret"},
+	} {
+		err := QueryCommand(context.Background(), config.Config{CollectorURL: srv.URL}, args)
+		if err == nil {
+			t.Fatalf("expected args %v to fail", args)
+		}
 	}
 	if requested {
-		t.Fatal("--raw-sql must fail locally without sending a doomed request to the collector")
+		t.Fatal("rejected flags must fail locally without sending a request to the collector")
 	}
-	if !strings.Contains(err.Error(), "LQL") || !strings.Contains(err.Error(), "FROM events") {
-		t.Fatalf("expected actionable LQL migration message, got: %v", err)
+}
+
+func TestQueryCommandSupportsLQL051FlagsAndParamString(t *testing.T) {
+	var gotPath, gotEnv, gotService string
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotEnv = r.Header.Get("X-Loza-Env")
+		gotService = r.Header.Get("X-Loza-Service")
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &gotPayload)
+		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
+	}))
+	defer srv.Close()
+
+	dsn := "loza://" + strings.TrimPrefix(srv.URL, "http://") + "/orders?env=staging&service=billing"
+	_, err := captureStdout(t, func() error {
+		return QueryCommand(context.Background(), config.Config{CollectorURL: "http://127.0.0.1:1"}, []string{
+			"--dsn", dsn,
+			"--env", "production",
+			"--database-connection", "analytics",
+			"--param-string", "code=42",
+			"-q", "from events | where code = $code | limit 5",
+			"--limit", "5",
+			"--format", "json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("QueryCommand: %v", err)
+	}
+	if gotPath != "/collectors/orders/lql/query" {
+		t.Fatalf("path = %q, want /collectors/orders/lql/query", gotPath)
+	}
+	if gotEnv != "production" {
+		t.Errorf("X-Loza-Env = %q, want production (--env overrides DSN)", gotEnv)
+	}
+	if gotService != "billing" {
+		t.Errorf("X-Loza-Service = %q, want billing (from DSN)", gotService)
+	}
+	if gotPayload["connection"] != "analytics" {
+		t.Errorf("connection = %#v, want analytics", gotPayload["connection"])
+	}
+	params, _ := gotPayload["parameters"].(map[string]any)
+	codeParam, _ := params["code"].(map[string]any)
+	if codeParam["type"] != "string" || codeParam["value"] != "42" {
+		t.Errorf("param-string code = %#v, want string \"42\"", codeParam)
 	}
 }

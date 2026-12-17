@@ -21,33 +21,28 @@ func TestBuildDuckDBLQLSchemaIncludesCanonicalAndOwnershipProjections(t *testing
 	cfg := testCollectorConfig()
 	cfg.storageEncryptionKey = "unit-test-storage-key-32-bytes!!"
 
-	doc := buildDuckDBLQLSchema(cfg)
-	if doc["schema_version"] != "v1" {
-		t.Fatalf("schema_version = %v, want v1", doc["schema_version"])
+	doc, err := buildDuckDBLQLSchema(cfg)
+	if err != nil {
+		t.Fatalf("buildDuckDBLQLSchema: %v", err)
 	}
-	sources, ok := doc["sources"].(map[string]any)
+	if doc.SchemaVersion != "v1" {
+		t.Fatalf("schema_version = %q, want v1", doc.SchemaVersion)
+	}
+	events, ok := doc.Sources["events"]
 	if !ok {
-		t.Fatalf("sources missing or wrong type: %#v", doc["sources"])
+		t.Fatalf("events source missing: %#v", doc.Sources)
 	}
-	events, ok := sources["events"].(map[string]any)
-	if !ok {
-		t.Fatalf("events source missing: %#v", sources)
-	}
-	if events["raw_decrypt_function"] != duckDBRawDecryptFunctionName {
-		t.Fatalf("raw_decrypt_function = %v, want %q", events["raw_decrypt_function"], duckDBRawDecryptFunctionName)
+	if events.RawDecryptFunction != duckDBRawDecryptFunctionName {
+		t.Fatalf("raw_decrypt_function = %q, want %q", events.RawDecryptFunction, duckDBRawDecryptFunctionName)
 	}
 
-	fields, ok := events["fields"].([]map[string]any)
-	if !ok {
-		t.Fatalf("fields wrong type: %T", events["fields"])
-	}
-	if len(fields) < 85 {
-		t.Fatalf("expected at least 85 canonical fields, got %d", len(fields))
+	if len(events.Fields) < 85 {
+		t.Fatalf("expected at least 85 canonical fields, got %d", len(events.Fields))
 	}
 
-	byName := make(map[string]map[string]any, len(fields))
-	for _, field := range fields {
-		byName[field["name"].(string)] = field
+	byName := make(map[string]LQLSchemaField, len(events.Fields))
+	for _, field := range events.Fields {
+		byName[field.Name] = field
 	}
 
 	for _, ownershipCol := range []string{"collector", "environment"} {
@@ -55,32 +50,33 @@ func TestBuildDuckDBLQLSchemaIncludesCanonicalAndOwnershipProjections(t *testing
 		if !ok {
 			t.Fatalf("missing ownership field %q", ownershipCol)
 		}
-		if field["field_type"] != "string" {
-			t.Fatalf("%s field_type = %v, want string", ownershipCol, field["field_type"])
+		if field.FieldType != "string" {
+			t.Fatalf("%s field_type = %q, want string", ownershipCol, field.FieldType)
 		}
-		phys := field["physical"].(map[string]any)
-		if phys["storage"] != "projection" || phys["column"] != ownershipCol {
-			t.Fatalf("%s physical = %#v, want projection/%s", ownershipCol, phys, ownershipCol)
+		if field.Physical.Storage != "projection" || field.Physical.Column != ownershipCol {
+			t.Fatalf("%s physical = %#v, want projection/%s", ownershipCol, field.Physical, ownershipCol)
 		}
 	}
 
 	messageField := byName["message"]
-	messagePhys := messageField["physical"].(map[string]any)
-	if messagePhys["storage"] != "raw" || messagePhys["column"] != cfg.duckDBRawColumn {
-		t.Fatalf("message physical = %#v, want raw/%s", messagePhys, cfg.duckDBRawColumn)
+	if messageField.Physical.Storage != "raw" || messageField.Physical.Column != cfg.duckDBRawColumn {
+		t.Fatalf("message physical = %#v, want raw/%s", messageField.Physical, cfg.duckDBRawColumn)
 	}
 
 	// Non-DuckDB connections receive connection-aware schemas without DuckDB raw_decrypt_function.
 	state := &collectorState{cfg: cfg}
 	for _, backend := range []string{"clickhouse", "postgres"} {
 		conn := &fakeDatabaseConnection{info: database.Metadata{Name: backend, Backend: backend}}
-		got := state.lqlSchemaForConnection(conn)
+		got, err := state.lqlSchemaForConnection(backend, conn)
+		if err != nil {
+			t.Fatalf("backend %s lqlSchemaForConnection: %v", backend, err)
+		}
 		if got == nil {
 			t.Fatalf("backend %s returned nil schema, want connection-aware schema", backend)
 		}
-		gotEvents := got["sources"].(map[string]any)["events"].(map[string]any)
-		if _, hasDecrypt := gotEvents["raw_decrypt_function"]; hasDecrypt {
-			t.Fatalf("backend %s must not set raw_decrypt_function: %#v", backend, gotEvents["raw_decrypt_function"])
+		gotEvents := got.Sources["events"]
+		if gotEvents.RawDecryptFunction != "" {
+			t.Fatalf("backend %s must not set raw_decrypt_function: %q", backend, gotEvents.RawDecryptFunction)
 		}
 	}
 }

@@ -239,7 +239,7 @@ def test_collector_ack_behavior_manifest_fixtures() -> None:
         assert list(collector_validator.iter_errors(fixture["response"])) == []
         server, url, _ = _serve_sequence([(fixture["http_status"], json.dumps(fixture["response"]).encode("utf-8"))])
         try:
-            sink = HTTPBatchSink(url, service="checkout", retries=0, base_delay=0.0)
+            sink = HTTPBatchSink(url, service="checkout", retries=0, base_delay=0.0, batch_size=1)
             if fixture["expected"]["outcome"] == "success":
                 sink.write(sample_event)
             else:
@@ -356,6 +356,7 @@ def test_behavioral_retries_fixtures() -> None:
                 retries=fixture["config"]["max_retries"],
                 base_delay=0.001,
                 max_delay=0.01,
+                batch_size=1,
             )
             logger = loza.New(loza.Test(fixture["config"]["service"]).with_sink(sink))
             ctx = logger.start_event(

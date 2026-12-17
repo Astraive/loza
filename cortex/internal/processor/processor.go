@@ -677,7 +677,7 @@ func (p *EventProcessor) saveGraphBatch(ctx context.Context, nodes []*models.Nod
 	if len(nodes) == 0 && len(edges) == 0 {
 		return nil
 	}
-	if batchGraph, ok := p.graph.(storage.BatchGraphStore); ok {
+	if batchGraph, ok := p.graph.(storage.BatchGraphWriteStore); ok {
 		return batchGraph.SaveBatch(ctx, nodes, edges)
 	}
 	for _, node := range nodes {
