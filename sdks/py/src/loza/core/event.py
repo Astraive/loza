@@ -9,12 +9,14 @@ from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from .timing import ProcessHandle, TimerHandle, GroupHandle
+from loza_contract import ALLOWED_OUTCOMES
 from .config import LOZA_EVENT_VERSION, LOZA_SPEC_VERSION
 from ..generated.spec_contract import MAX_ERROR_STACK_LENGTH
 from .uuidv7 import uuidv7_like
 from .errors import (
     EventAlreadyFinishedError,
     EventClosedError,
+    EventValidationError,
     extract_error,
     normalize_error_dict,
 )
@@ -179,6 +181,8 @@ class EventContext:
         if self.finished_at is not None and self.event_state == EVENT_FINISHED:
             raise EventAlreadyFinishedError(f"event {self.event_id} already finished")
         self._ensure_mutable()
+        if outcome not in ALLOWED_OUTCOMES:
+            raise EventValidationError(f"invalid outcome: {outcome!r}")
         self.outcome = outcome
         self.finished_at = datetime.now(timezone.utc)
         self.event_state = EVENT_FINISHED

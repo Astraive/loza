@@ -45,11 +45,32 @@ func parseQueryParameter(raw string) (string, any, error) {
 	return key, value, nil
 }
 
+func parseQueryStringParameter(raw string) (string, string, error) {
+	key, value, ok := strings.Cut(raw, "=")
+	if !ok || strings.TrimSpace(key) == "" {
+		return "", "", fmt.Errorf("query parameter must be key=value")
+	}
+	return strings.TrimSpace(key), value, nil
+}
+
 func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
+	for _, arg := range args {
+		if arg == "--api-key" || strings.HasPrefix(arg, "--api-key=") {
+			return fmt.Errorf("plain --api-key is not supported; use LOZA_API_KEY instead")
+		}
+		if arg == "--password" || strings.HasPrefix(arg, "--password=") {
+			return fmt.Errorf("plain --password is not supported; use a DSN or environment variable instead")
+		}
+	}
+
 	fs := flag.NewFlagSet("query", flag.ContinueOnError)
-	_ = fs.String("engine", "duckdb", "deprecated: raw SQL engines are unsupported; collector queries use LQL")
 	lqlQuery := fs.String("q", "", "LQL query")
-	rawSQL := fs.Bool("raw-sql", false, "deprecated: raw SQL is unsupported; use LQL with -q")
+	dsnFlag := fs.String("dsn", "", "collector loza:// DSN")
+	endpointFlag := fs.String("endpoint", "", "collector HTTP(S) endpoint URL")
+	collectorFlag := fs.String("collector", "", "target collector slug")
+	envFlag := fs.String("env", "", "target environment for X-Loza-Env")
+	serviceFlag := fs.String("service", "", "optional service name for X-Loza-Service")
+	databaseConnFlag := fs.String("database-connection", "", "optional Collector database connection name")
 	format := fs.String("format", "", "output format: table, json, csv")
 	rowLimit := fs.Int("limit", 0, "limit rows (0 = collector default)")
 	parameters := map[string]any{}
@@ -61,17 +82,50 @@ func QueryCommand(ctx context.Context, cfg config.Config, args []string) error {
 		parameters[key] = value
 		return nil
 	})
+	fs.Func("param-string", "string LQL parameter (key=value; repeatable)", func(raw string) error {
+		key, value, err := parseQueryStringParameter(raw)
+		if err != nil {
+			return err
+		}
+		parameters[key] = value
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *rawSQL {
-		return fmt.Errorf("--raw-sql is deprecated and unsupported: Collector queries use LQL to enforce collector and environment scope isolation; run an LQL query instead, e.g. `loza query -q \"FROM events\" --limit 10 --format json`")
-	}
-	if *lqlQuery == "" {
+	if strings.TrimSpace(*lqlQuery) == "" {
 		return fmt.Errorf("-q flag is required")
 	}
 
-	result, err := client.QueryLQL(cfg.CollectorURL, *lqlQuery, parameters, *rowLimit)
+	effectiveDSN := strings.TrimSpace(*dsnFlag)
+	if effectiveDSN == "" {
+		effectiveDSN = strings.TrimSpace(os.Getenv("LOZA_DSN"))
+	}
+	if effectiveDSN == "" {
+		effectiveDSN = strings.TrimSpace(cfg.DSN)
+	}
+
+	conn, err := client.ResolveConnection(client.ConnectionConfig{
+		DSN:                effectiveDSN,
+		Endpoint:           *endpointFlag,
+		Collector:          *collectorFlag,
+		Env:                *envFlag,
+		Service:            *serviceFlag,
+		DatabaseConnection: *databaseConnFlag,
+		DefaultEndpoint:    cfg.CollectorURL,
+		DefaultCollector:   cfg.Collector,
+		DefaultEnv:         cfg.Env,
+		DefaultService:     cfg.Service,
+	})
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*dsnFlag) != "" || strings.TrimSpace(*endpointFlag) != "" {
+		client.AddAllowedOrigin(conn.Endpoint)
+	}
+
+	result, err := client.QueryLQLWithConnection(ctx, conn, *lqlQuery, parameters, *rowLimit)
 	if err != nil {
 		return err
 	}

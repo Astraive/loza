@@ -22,6 +22,7 @@ rejected before any request is sent.
 
 ## Quick Start
 
+<!-- loza-doc: skip reason="requires running collector at http://127.0.0.1:9308" -->
 ```python
 import loza
 
@@ -224,6 +225,7 @@ loza.error("payment failed", provider="stripe", amount=4999)
 
 ## Logger Instances
 
+<!-- loza-doc: skip reason="requires running collector at http://127.0.0.1:9308" -->
 ```python
 import loza
 
@@ -270,7 +272,7 @@ cfg = loza.Config(
     level=loza.LevelInfo,
     sinks=[loza.StdoutSink()],
     async_config=loza.AsyncConfig(enabled=True, queue_size=8192, workers=2),
-    field_naming=loza.FieldNamingConfig(expand_dot_keys=True),
+    field_naming=loza.FieldNamingConfig(policy=loza.ExpandDotKeys),
     security=loza.SecurityConfig(max_field_bytes=4096, max_event_bytes=262144),
 )
 
@@ -400,6 +402,7 @@ cfg = loza.production("checkout").with_duplicate_policy(loza.ErrorOnDuplicate)  
 
 ## Middleware
 
+<!-- loza-doc: skip reason="requires optional web frameworks: flask, fastapi, django" -->
 ```python
 # Flask
 from loza.middleware.flask.middleware import Middleware
@@ -429,16 +432,20 @@ loza.enrich(ctx,
 ## Security
 
 ```python
+from dataclasses import replace
 import loza
 
-cfg = loza.production("checkout").with_security(loza.SecurityConfig(
-    redact_by_default=True,
-    allow_pii=False,
-    max_field_bytes=4096,
-    max_event_bytes=262144,
-    max_attr_count=512,
-    drop_oversized_events=True,
-))
+cfg = replace(
+    loza.production("checkout"),
+    security=loza.SecurityConfig(
+        redact_by_default=True,
+        allow_pii=False,
+        max_field_bytes=4096,
+        max_event_bytes=262144,
+        max_attr_count=512,
+        drop_oversized_events=True,
+    ),
+)
 
 loza.enrich(ctx,
     loza.SensitiveString("user.email", email),
@@ -468,11 +475,11 @@ from loza.testkit.helpers import TestLogger, Capture, AssertEvent, AssertRedacte
 logger, store = TestLogger("test")
 
 # Capture events
-events = Capture(lambda: some_function())
+events = Capture(lambda logger: some_function(logger))
 
 # Assert
-AssertEvent(events[0], user__id="u_123")
-AssertRedacted(events[0], "password")
+AssertEvent(events[0], **{"user.id": "u_123"})
+AssertRedacted(events[0], "attrs.password")
 AssertHasCheckpoint(events[0], "payment_started")
 
 # Context manager
