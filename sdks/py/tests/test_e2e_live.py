@@ -119,7 +119,11 @@ def test_e2e_collector_pipeline():
             data=json.dumps(
                 {"sql": f"SELECT event, service, outcome FROM events WHERE service = '{SERVICE_NAME}' LIMIT 10"}
             ).encode(),
-            headers={"Authorization": f"Bearer {ADMIN_API_KEY}", "content-type": "application/json"},
+            headers={
+                "Authorization": f"Bearer {ADMIN_API_KEY}",
+                "X-Loza-Env": "production",
+                "content-type": "application/json",
+            },
             method="POST",
         )
         with urllib.request.urlopen(query_req, timeout=5) as resp:

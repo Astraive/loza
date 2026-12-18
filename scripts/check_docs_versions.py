@@ -1,38 +1,41 @@
 #!/usr/bin/env python3
-"""Check documentation for version drift, historical banners, links, and Cortex API contracts.
+"""Check documentation for version drift, historical banners, links, CLI examples, and Cortex API contracts.
 
-The check verifies eleven invariants:
+The check verifies twelve invariants:
 
 1. Every report or legacy release doc listed in ``HISTORICAL_DOCS`` must carry a
    ``Status: HISTORICAL`` banner so readers cannot mistake stale findings or
    release snapshots for current state.
-2. Docs that make a claim about the current release (``CURRENT_FACING_DOCS``)
-   must not advertise a version older than the top entry in ``CHANGELOG.md``.
-3. Every component manifest listed in ``release.yaml`` must match the top
+2. Docs that make a claim about the current release (``CURRENT_FACING_DOCS``
+   plus ``skills/**/*.md``) must not advertise a version older than the top
+   entry in ``CHANGELOG.md``.
+3. ``loza query`` examples in current-facing docs and ``skills/**/*.md`` must
+   not use the removed ``--engine`` or ``--raw-sql`` flags.
+4. Every component manifest listed in ``release.yaml`` must match the top
    release version in root ``CHANGELOG.md``, and every component's
    ``CHANGELOG.md`` must include a release heading matching its manifest
    version.
-4. Helm charts in ``HELM_CHARTS`` must declare ``version`` and ``appVersion``
+5. Helm charts in ``HELM_CHARTS`` must declare ``version`` and ``appVersion``
    matching the current release version.
-5. Compatibility docs in ``COMPATIBILITY_DOCS`` must not contain corrupted
+6. Compatibility docs in ``COMPATIBILITY_DOCS`` must not contain corrupted
    ``v0.0.1``/``v0.0.2`` or unshipped ``1.0.x`` version claims.
-6. ``skills/loza-lql.md`` (``LQL_SKILL_DOC``) must not use deprecated
+7. ``skills/loza-lql.md`` (``LQL_SKILL_DOC``) must not use deprecated
    ``--engine`` flags, must document ``--database-connection``, must reference
    an LQL crate version >= ``MIN_LQL_CRATE_VERSION``, and must list all
    supported targets.
-7. ``cortex/README.md`` must match the version declared in
+8. ``cortex/README.md`` must match the version declared in
    ``cortex/loza-cortex.yaml``.
-8. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
+9. Monitored Cortex and port docs (``CORTEX_CONTRACT_DOCS``) must not contain
    removed/deprecated contract tokens (``"type": "subscribe"``,
    ``suggested_remediations``, ``CORTEX_WS_PORT``, ``CORTEX_GRPC_PORT``, or
    port ``9314``).
-9. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
-   JSON keys defined on the corresponding Go contract structs, and every
-   WebSocket action dispatched in ``cortex/internal/api/websocket.go`` must be
-   documented in ``### GET /ws``.
-10. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
+10. Documented JSON examples in ``cortex/docs/api-reference.md`` must only use
+    JSON keys defined on the corresponding Go contract structs, and every
+    WebSocket action dispatched in ``cortex/internal/api/websocket.go`` must be
+    documented in ``### GET /ws``.
+11. SDK README status version headers (``SDK_VERSION_SOURCES``) must match the
     declared package version (for example ``sdks/py/pyproject.toml``).
-11. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
+12. Relative markdown links in ``LINK_CHECKED_DOCS`` must resolve to existing
     files or directories with exact case sensitivity.
 
 Historical reports, migration guides and release notes intentionally mention
@@ -47,6 +50,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -74,6 +78,8 @@ CURRENT_FACING_DOCS = (
     "README.md",
     "docs/security.md",
 )
+
+SKILLS_GLOB = "skills/**/*.md"
 
 HELM_CHARTS = (
     "spec/charts/loza/Chart.yaml",
@@ -131,6 +137,15 @@ VERSION_CLAIM_PATTERNS = (
     ),
 )
 
+FENCE_OPEN_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})\s*(?P<lang>[^\s`~]*)\s*$")
+REMOVED_LOZA_QUERY_FLAGS = {"engine", "raw-sql"}
+LOZA_QUERY_VALUE_FLAGS = {
+    "q", "dsn", "endpoint", "collector", "env", "service", "database-connection",
+    "format", "limit", "param", "param-string",
+}
+SHELL_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+INLINE_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
+
 FORBIDDEN_COMPATIBILITY_PATTERNS = (
     re.compile(r"\bv0\.0\.[12]\b"),
     re.compile(r"\b1\.0\.x\b"),
@@ -158,6 +173,22 @@ SDK_STATUS_VERSION_RE = re.compile(
 PYPROJECT_VERSION_RE = re.compile(r'^version\s*=\s*"(?P<version>\d+\.\d+\.\d+)"', re.MULTILINE)
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
 MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\((?P<target>[^)]+)\)")
+
+
+def discover_skill_docs(root: Path) -> tuple[str, ...]:
+    """Return sorted repo-relative POSIX paths for all markdown files under ``skills/``."""
+    return tuple(
+        sorted(
+            path.relative_to(root).as_posix()
+            for path in root.glob(SKILLS_GLOB)
+            if path.is_file()
+        )
+    )
+
+
+def current_facing_docs(root: Path) -> tuple[str, ...]:
+    """Return all current-facing docs, including ``skills/**/*.md``."""
+    return CURRENT_FACING_DOCS + discover_skill_docs(root)
 
 
 def parse_version(version: str) -> tuple[int, int, int]:
@@ -265,6 +296,173 @@ def check_version_claims(
                             f"{rel}:{lineno}: version claim v{found} is older than "
                             f"current release v{version}"
                         )
+    return errors
+
+
+def _iter_fenced_commands(lines: list[str]) -> list[tuple[int, str]]:
+    """Extract logical shell commands (joining ``\\`` continuations) from fenced blocks."""
+    commands: list[tuple[int, str]] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    buf: list[str] = []
+    cmd_start = 0
+
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not in_fence:
+            match = FENCE_OPEN_RE.match(stripped)
+            if match is not None:
+                fence = match.group("fence")
+                in_fence = True
+                fence_char = fence[0]
+                fence_len = len(fence)
+                buf = []
+                cmd_start = 0
+            continue
+
+        if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+            if buf:
+                commands.append((cmd_start, " ".join(buf)))
+                buf = []
+            in_fence = False
+            continue
+
+        if not stripped or stripped.startswith("#"):
+            if buf:
+                commands.append((cmd_start, " ".join(buf)))
+                buf = []
+            continue
+
+        if not buf:
+            cmd_start = lineno
+
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1].rstrip())
+        else:
+            buf.append(stripped)
+            commands.append((cmd_start, " ".join(buf)))
+            buf = []
+
+    if buf:
+        commands.append((cmd_start, " ".join(buf)))
+    return commands
+
+
+def _shell_example_commands(line: str):
+    """Split simple command lists and pipelines, preserving quoted/optional text."""
+    start = 0
+    quote = ""
+    escaped = False
+    in_optional_group = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "[" and line[index + 1 :].startswith("-"):
+            in_optional_group = True
+        elif char == "]":
+            in_optional_group = False
+        elif char == "#" and (index == start or line[index - 1].isspace()):
+            yield line[start:index]
+            return
+        elif char in ";&|" and not in_optional_group:
+            if start < index:
+                yield line[start:index]
+            start = index + 1
+    yield line[start:]
+
+
+def _removed_loza_query_flags(command: str) -> set[str]:
+    """Read installed CLI options at command position, not in other commands."""
+    removed: set[str] = set()
+    for example in _shell_example_commands(command):
+        try:
+            argv = shlex.split(example)
+        except ValueError:
+            continue
+        if argv[:1] == ["$"]:
+            argv = argv[1:]
+        if argv[:1] == ["env"]:
+            argv = argv[1:]
+            if argv[:1] == ["--"]:
+                argv = argv[1:]
+        while argv and SHELL_ASSIGNMENT_RE.match(argv[0]):
+            argv = argv[1:]
+        if argv[:2] != ["loza", "query"]:
+            continue
+        next_is_value = False
+        for token in argv[2:]:
+            if next_is_value:
+                next_is_value = False
+                continue
+            arg = token.strip("[]")
+            if arg == "--":
+                break
+            if not arg.startswith("-"):
+                continue
+            name, equals, _ = arg.lstrip("-").partition("=")
+            if name in REMOVED_LOZA_QUERY_FLAGS:
+                removed.add("--" + name)
+            elif name in LOZA_QUERY_VALUE_FLAGS and not equals:
+                next_is_value = True
+    return removed
+
+
+def check_loza_query_flag_usage(
+    root: Path,
+    docs: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Flag removed options in ``loza query`` examples and synopses."""
+    target_docs = docs if docs is not None else current_facing_docs(root)
+    errors: list[str] = []
+
+    for rel in target_docs:
+        path = root / rel
+        if not path.is_file():
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+
+        for lineno, command in _iter_fenced_commands(lines):
+            removed = _removed_loza_query_flags(command)
+            if removed:
+                errors.append(
+                    f"{rel}:{lineno}: 'loza query' example uses removed "
+                    f"option(s): {', '.join(sorted(removed))}"
+                )
+
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if not in_fence:
+                match = FENCE_OPEN_RE.match(stripped)
+                if match is not None:
+                    fence = match.group("fence")
+                    in_fence = True
+                    fence_char = fence[0]
+                    fence_len = len(fence)
+                    continue
+            else:
+                if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                    in_fence = False
+                continue
+
+            for snippet in INLINE_CODE_SPAN_RE.findall(line):
+                removed = _removed_loza_query_flags(snippet)
+                if removed:
+                    errors.append(
+                        f"{rel}:{lineno}: inline 'loza query' snippet uses removed "
+                        f"option(s): {', '.join(sorted(removed))}"
+                    )
+
     return errors
 
 
@@ -817,8 +1015,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FAIL: {exc}")
         return 1
 
+    docs = current_facing_docs(args.root)
     errors = check_historical_banners(args.root)
-    errors += check_version_claims(args.root, version)
+    errors += check_version_claims(args.root, version, docs=docs)
+    errors += check_loza_query_flag_usage(args.root, docs=docs)
     errors += check_release_manifests_and_changelogs(args.root, version)
     errors += check_helm_charts(args.root, version)
     errors += check_compatibility_docs(args.root)
@@ -836,8 +1036,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: historical banners, release manifests, changelogs, Helm charts, "
-        f"compatibility docs, version claims (v{version}), LQL skill doc, "
-        "SDK README versions, relative links, and Cortex API contracts verified"
+        f"compatibility docs, version claims (v{version}), loza query options "
+        "examples, LQL skill doc, SDK README versions, relative links, and Cortex API contracts verified"
     )
     return 0
 

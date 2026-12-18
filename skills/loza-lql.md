@@ -1,6 +1,6 @@
 # LQL user reference
 
-LQL is a typed, Kusto-inspired query language for LOZA wide events. The compiler targets DuckDB, ClickHouse, and PostgreSQL. The checked-in LQL crate is version `0.5.1` (language version `0.1`, JSON-RPC protocol version `1`); use the installed release's grammar and `loza query --help` rather than assuming this version is deployed.
+LQL is a typed, Kusto-inspired query language for LOZA wide events. The Rust library and Collector-managed connections target DuckDB, ClickHouse, and PostgreSQL, while the offline `lql` CLI supports DuckDB (`compile`) and ClickHouse (`compile-ch`) only. The checked-in LQL crate is version `0.5.1` (language version `0.1`, JSON-RPC protocol version `1`); use the installed release's grammar and `loza query --help` rather than assuming this version is deployed.
 
 ## Pipeline shape
 
@@ -34,7 +34,7 @@ from events | where level = "error" | summarize count() by service | sort count 
 
 ## CLI usage
 
-Development of the LQL repository can use:
+Development of the LQL repository can use the offline CLI (`compile` for DuckDB, `compile-ch` for ClickHouse; PostgreSQL compilation is available via the Rust library and Collector-managed connections):
 
 ```bash
 cargo run --bin lql -- compile 'from events | where duration_ms > 1000 | limit 20'
@@ -76,4 +76,4 @@ Raw SQL is unsupported on canonical collector query routes (`POST /collectors/{c
 
 ## Targets and differences
 
-DuckDB, ClickHouse, and PostgreSQL differ in supported functions and numeric type behavior (for example, integer/decimal division and `avg()` return `decimal`/`int` on PostgreSQL vs. `float` on DuckDB and ClickHouse, and default tables are `events` on DuckDB/PostgreSQL vs. `loza_events` on ClickHouse). Compile/check against the target backend before shipping a query. A query accepted by the local Rust CLI is not proof that the Collector's deployed backend, schema, or release accepts it.
+DuckDB, ClickHouse, and PostgreSQL differ in supported functions and numeric type behavior (for example, integer/decimal division and `avg()` return `decimal`/`int` on PostgreSQL vs. `float` on DuckDB and ClickHouse, and default tables are `events` on DuckDB/PostgreSQL vs. `loza_events` on ClickHouse). The offline `lql` CLI checks DuckDB and ClickHouse (`compile` / `compile-ch`), while PostgreSQL is supported through the Rust library and Collector-managed connections. Compile/check against the target backend before shipping a query. A query accepted by the local Rust CLI is not proof that the Collector's deployed backend, schema, or release accepts it.
