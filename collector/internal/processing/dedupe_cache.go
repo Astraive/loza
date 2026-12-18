@@ -20,6 +20,7 @@ type dedupeEntryState uint8
 const (
 	dedupeEntryCommitted dedupeEntryState = iota
 	dedupeEntryInFlight
+	dedupeEntryRemoved
 )
 
 type dedupeEntry struct {
@@ -45,9 +46,10 @@ type dedupeShard struct {
 	maxEntries  int
 	singleSeq   uint64
 	singleKey   string
+	nextSeq     uint64
 	inFlight    map[string]string
 	inFlightSeq map[string]uint64
-	_           [48]byte // pad to 128 bytes (2 cache lines) to avoid cross-shard false sharing
+	_           [40]byte // pad to 128 bytes (2 cache lines) to avoid cross-shard false sharing
 }
 
 func (s *dedupeShard) pushBackLocked(e *dedupeEntry) {
@@ -142,6 +144,7 @@ func (s *dedupeShard) removeLocked(e *dedupeEntry) {
 		}
 		s.deleteInFlightSeqLocked(e.key)
 	}
+	e.state = dedupeEntryRemoved
 }
 
 func (s *dedupeShard) pruneExpiredHeadLocked(window time.Duration, now time.Time) {
@@ -370,6 +373,102 @@ func (c *MemoryDedupeCache) ReleaseKey(key, token string) bool {
 		return false
 	}
 	shard.removeLocked(entry)
+	return true
+}
+
+// reserveLocalEntry acquires an in-flight reservation using a shard-local
+// uint64 owner token and returns direct shard and entry handles so the
+// subsequent commitLocalEntry/releaseLocalEntry avoids re-hashing and a second
+// map lookup.
+func (c *MemoryDedupeCache) reserveLocalEntry(key string, window, leaseTTL time.Duration) (DedupeStatus, uint64, *dedupeShard, *dedupeEntry) {
+	if c == nil || strings.TrimSpace(key) == "" || window <= 0 {
+		return DedupeReserved, 0, nil, nil
+	}
+	c.ensureInit()
+
+	now := c.now()
+	effectiveLease := EffectiveDedupeLeaseTTL(window, leaseTTL)
+	shard := c.shardFor(key)
+
+	shard.mu.Lock()
+	shard.pruneExpiredHeadLocked(window, now)
+
+	if shard.entries != nil {
+		if entry, ok := shard.entries[key]; ok {
+			if entry.state == dedupeEntryCommitted {
+				if now.Sub(entry.ts) <= window {
+					shard.mu.Unlock()
+					return DedupeDuplicate, 0, nil, nil
+				}
+			} else if now.Before(entry.ts) {
+				shard.mu.Unlock()
+				return DedupeInFlight, 0, nil, nil
+			}
+			shard.nextSeq++
+			if shard.nextSeq == 0 {
+				shard.nextSeq = 1
+			}
+			tokenSeq := shard.nextSeq
+			entry.state = dedupeEntryInFlight
+			entry.ts = now.Add(effectiveLease)
+			shard.setInFlightSeqLocked(key, tokenSeq)
+			shard.moveToBackLocked(entry)
+			shard.mu.Unlock()
+			return DedupeReserved, tokenSeq, shard, entry
+		}
+	} else {
+		shard.entries = make(map[string]*dedupeEntry)
+	}
+
+	for len(shard.entries) >= shard.maxEntries && shard.head != nil {
+		shard.removeLocked(shard.head)
+	}
+
+	shard.nextSeq++
+	if shard.nextSeq == 0 {
+		shard.nextSeq = 1
+	}
+	tokenSeq := shard.nextSeq
+	entry := &dedupeEntry{
+		key:   key,
+		ts:    now.Add(effectiveLease),
+		state: dedupeEntryInFlight,
+	}
+	shard.pushBackLocked(entry)
+	shard.entries[key] = entry
+	shard.setInFlightSeqLocked(key, tokenSeq)
+	shard.mu.Unlock()
+	return DedupeReserved, tokenSeq, shard, entry
+}
+
+func (c *MemoryDedupeCache) commitLocalEntry(shard *dedupeShard, entry *dedupeEntry, key string, tokenSeq uint64) bool {
+	if c == nil || shard == nil || entry == nil {
+		return true
+	}
+	now := c.now()
+	shard.mu.Lock()
+	if entry.state != dedupeEntryInFlight || !shard.matchAndDeleteInFlightSeqLocked(key, tokenSeq) {
+		shard.mu.Unlock()
+		return false
+	}
+	entry.state = dedupeEntryCommitted
+	entry.ts = now
+	shard.moveToBackLocked(entry)
+	shard.mu.Unlock()
+	return true
+}
+
+func (c *MemoryDedupeCache) releaseLocalEntry(shard *dedupeShard, entry *dedupeEntry, key string, tokenSeq uint64) bool {
+	if c == nil || shard == nil || entry == nil {
+		return false
+	}
+	shard.mu.Lock()
+	if entry.state != dedupeEntryInFlight || !shard.matchAndDeleteInFlightSeqLocked(key, tokenSeq) {
+		shard.mu.Unlock()
+		return false
+	}
+	shard.removeLocked(entry)
+	shard.mu.Unlock()
 	return true
 }
 

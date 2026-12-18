@@ -476,3 +476,65 @@ func TestMemoryDedupeCacheLocalFastPathAndSpill(t *testing.T) {
 		t.Fatalf("reserveLocal k1 after CommitAt: got %v, want DedupeDuplicate", st)
 	}
 }
+
+func TestMemoryDedupeCacheLocalEntryHandles(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	cache := newMemoryDedupeCache(2, 1, func() time.Time { return now })
+	window := time.Minute
+	lease := 5 * time.Second
+
+	// Reserve via direct entry handle, verify duplicate/in-flight and wrong-token checks.
+	st, seq1, shard1, entry1 := cache.reserveLocalEntry("e1", window, lease)
+	if st != DedupeReserved || seq1 == 0 || shard1 == nil || entry1 == nil {
+		t.Fatalf("reserveLocalEntry e1: st=%v seq=%d shard=%v entry=%v", st, seq1, shard1, entry1)
+	}
+	if st2, _, _, _ := cache.reserveLocalEntry("e1", window, lease); st2 != DedupeInFlight {
+		t.Fatalf("concurrent reserveLocalEntry e1: got %v, want DedupeInFlight", st2)
+	}
+	if cache.commitLocalEntry(shard1, entry1, "e1", seq1+99) {
+		t.Fatal("commitLocalEntry with wrong token must return false")
+	}
+	if cache.releaseLocalEntry(shard1, entry1, "e1", seq1+99) {
+		t.Fatal("releaseLocalEntry with wrong token must return false")
+	}
+
+	// Evict e1 while still in-flight by filling capacity (maxEntries=2) with e2 and e3.
+	st, seq2, shard2, entry2 := cache.reserveLocalEntry("e2", window, lease)
+	if st != DedupeReserved {
+		t.Fatalf("reserveLocalEntry e2: got %v, want DedupeReserved", st)
+	}
+	st, seq3, shard3, entry3 := cache.reserveLocalEntry("e3", window, lease)
+	if st != DedupeReserved {
+		t.Fatalf("reserveLocalEntry e3: got %v, want DedupeReserved", st)
+	}
+	if cache.commitLocalEntry(shard1, entry1, "e1", seq1) {
+		t.Fatal("commitLocalEntry on evicted entry must return false")
+	}
+	if cache.releaseLocalEntry(shard1, entry1, "e1", seq1) {
+		t.Fatal("releaseLocalEntry on evicted entry must return false")
+	}
+
+	// Release e2 and commit e3 via direct handles.
+	if !cache.releaseLocalEntry(shard2, entry2, "e2", seq2) {
+		t.Fatal("releaseLocalEntry e2 with matching token must return true")
+	}
+	if !cache.commitLocalEntry(shard3, entry3, "e3", seq3) {
+		t.Fatal("commitLocalEntry e3 with matching token must return true")
+	}
+	if st3, _, _, _ := cache.reserveLocalEntry("e3", window, lease); st3 != DedupeDuplicate {
+		t.Fatalf("reserveLocalEntry e3 after commit: got %v, want DedupeDuplicate", st3)
+	}
+
+	// Lease expiry takeover via ReserveAt invalidates stale direct-handle commit.
+	st, seq4, shard4, entry4 := cache.reserveLocalEntry("e4", window, lease)
+	if st != DedupeReserved {
+		t.Fatalf("reserveLocalEntry e4: got %v, want DedupeReserved", st)
+	}
+	now = now.Add(lease + time.Second)
+	if st := cache.ReserveAt("e4", "str-tok-4", window, lease, now); st != DedupeReserved {
+		t.Fatalf("ReserveAt e4 after lease expiry: got %v, want DedupeReserved", st)
+	}
+	if cache.commitLocalEntry(shard4, entry4, "e4", seq4) {
+		t.Fatal("stale commitLocalEntry after ReserveAt takeover must return false")
+	}
+}
