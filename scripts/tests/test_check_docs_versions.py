@@ -84,38 +84,67 @@ def test_discover_skill_docs_includes_markdown_files(tmp_path: Path):
     assert check_docs_versions.discover_skill_docs(tmp_path) == ("skills/loza-lql.md",)
 
 
-def test_loza_query_engine_without_raw_sql_is_flagged(tmp_path: Path):
-    skill = tmp_path / "skills" / "loza-lql.md"
+def test_loza_query_removed_flags_are_rejected_even_when_combined(tmp_path: Path):
+    skill = tmp_path / "skills" / "examples.md"
     skill.parent.mkdir()
     skill.write_text(
         "# LQL\n\n"
-        "```bash\n"
-        "loza query --engine duckdb --format table \\\n"
-        "  -q 'from events | limit 10'\n"
-        "```\n\n"
-        "Or inline: `loza query --engine=clickhouse -q 'from events | limit 5'`\n",
-        encoding="utf-8",
-    )
-    errors = check_docs_versions.check_loza_query_engine_usage(tmp_path)
-    assert len(errors) == 2
-    assert all("--engine" in error and "--raw-sql" in error for error in errors)
-
-
-def test_loza_query_engine_with_raw_sql_or_without_engine_passes(tmp_path: Path):
-    skill = tmp_path / "skills" / "loza-lql.md"
-    skill.parent.mkdir()
-    skill.write_text(
-        "# LQL\n\n"
-        "```bash\n"
-        "loza query --format table --limit 100 \\\n"
-        "  -q 'from events | limit 100'\n"
-        "loza query --engine duckdb --raw-sql \\\n"
-        "  -q 'SELECT * FROM events LIMIT 10'\n"
-        "```\n\n"
+        "~~~bash\n"
+        "loza query --engine duckdb \\\n"
+        "  --raw-sql -q 'SELECT * FROM events'\n"
+        "loza query --raw-sql -q 'SELECT * FROM events'\n"
+        "~~~\n\n"
+        "Inline: `loza query -engine=clickhouse -q 'from events'`\n"
         "Synopsis: `loza query [-q LQL] [--engine duckdb|clickhouse] [--raw-sql]`\n",
         encoding="utf-8",
     )
-    assert check_docs_versions.check_loza_query_engine_usage(tmp_path) == []
+    errors = check_docs_versions.check_loza_query_flag_usage(tmp_path)
+    assert len(errors) == 4
+    assert errors[0].endswith("--engine, --raw-sql")
+    assert errors[1].endswith("--raw-sql")
+    assert errors[2].endswith("--engine")
+    assert errors[3].endswith("--engine, --raw-sql")
+
+
+def test_loza_query_checker_preserves_valid_examples_and_standalone_lql(tmp_path: Path):
+    skill = tmp_path / "skills" / "examples.md"
+    skill.parent.mkdir()
+    skill.write_text(
+        "# LQL\n\n"
+        "~~~bash\n"
+        "loza query --database-connection analytics -q 'from events | limit 10'\n"
+        "loza query -q 'from events where event == \"--engine\"'\n"
+        "lql query --engine duckdb --raw-sql -q 'SELECT * FROM events'\n"
+        "loza query -q 'from events'; lql query --engine duckdb\n"
+        "~~~\n\n"
+        "Synopsis: `loza query -q LQL [--format table|json|csv]`\n",
+        encoding="utf-8",
+    )
+    assert check_docs_versions.check_loza_query_flag_usage(tmp_path) == []
+
+
+def test_loza_query_command_position_and_quoted_shell_operators(tmp_path: Path):
+    skill = tmp_path / "skills" / "examples.md"
+    skill.parent.mkdir()
+    skill.write_text(
+        "~~~bash\n"
+        "loza query -q 'from events' |& lql query --engine duckdb\n"
+        "loza query -q 'from events' || lql query --raw-sql\n"
+        "echo loza query --engine\n"
+        "printf '%s' '|&' loza query --raw-sql\n"
+        "loza query -q '|&' --engine duckdb\n"
+        "lql query --engine duckdb && LOZA_ENV='prod|west' loza query --raw-sql\n"
+        "$ env -- LOZA_ENV=production loza query --engine duckdb\n"
+        "loza query -q 'from events' # loza query --raw-sql\n"
+        "~~~\n",
+        encoding="utf-8",
+    )
+    errors = check_docs_versions.check_loza_query_flag_usage(tmp_path)
+    assert errors == [
+        "skills/examples.md:6: 'loza query' example uses removed option(s): --engine",
+        "skills/examples.md:7: 'loza query' example uses removed option(s): --raw-sql",
+        "skills/examples.md:8: 'loza query' example uses removed option(s): --engine",
+    ]
 
 
 def test_release_manifests_and_changelogs_flag_lag_and_drift(tmp_path: Path):

@@ -10,7 +10,7 @@ The check verifies twelve invariants:
    plus ``skills/**/*.md``) must not advertise a version older than the top
    entry in ``CHANGELOG.md``.
 3. ``loza query`` examples in current-facing docs and ``skills/**/*.md`` must
-   not pass ``--engine`` without ``--raw-sql``.
+   not use the removed ``--engine`` or ``--raw-sql`` flags.
 4. Every component manifest listed in ``release.yaml`` must match the top
    release version in root ``CHANGELOG.md``, and every component's
    ``CHANGELOG.md`` must include a release heading matching its manifest
@@ -50,6 +50,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -137,9 +138,12 @@ VERSION_CLAIM_PATTERNS = (
 )
 
 FENCE_OPEN_RE = re.compile(r"^(?P<fence>`{3,}|~{3,})\s*(?P<lang>[^\s`~]*)\s*$")
-LOZA_QUERY_CMD_RE = re.compile(r"(?:^|[;&|]\s*|\s)loza\s+query(?:\s|$)")
-ENGINE_FLAG_RE = re.compile(r"(?:^|\s)--?engine(?:=|\s|$)")
-RAW_SQL_FLAG_RE = re.compile(r"(?:^|\s)--?raw-sql(?:=|\s|$)")
+REMOVED_LOZA_QUERY_FLAGS = {"engine", "raw-sql"}
+LOZA_QUERY_VALUE_FLAGS = {
+    "q", "dsn", "endpoint", "collector", "env", "service", "database-connection",
+    "format", "limit", "param", "param-string",
+}
+SHELL_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 INLINE_CODE_SPAN_RE = re.compile(r"`([^`]+)`")
 
 FORBIDDEN_COMPATIBILITY_PATTERNS = (
@@ -345,11 +349,77 @@ def _iter_fenced_commands(lines: list[str]) -> list[tuple[int, str]]:
     return commands
 
 
-def check_loza_query_engine_usage(
+def _shell_example_commands(line: str):
+    """Split simple command lists and pipelines, preserving quoted/optional text."""
+    start = 0
+    quote = ""
+    escaped = False
+    in_optional_group = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if char == quote:
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+        elif char == "[" and line[index + 1 :].startswith("-"):
+            in_optional_group = True
+        elif char == "]":
+            in_optional_group = False
+        elif char == "#" and (index == start or line[index - 1].isspace()):
+            yield line[start:index]
+            return
+        elif char in ";&|" and not in_optional_group:
+            if start < index:
+                yield line[start:index]
+            start = index + 1
+    yield line[start:]
+
+
+def _removed_loza_query_flags(command: str) -> set[str]:
+    """Read installed CLI options at command position, not in other commands."""
+    removed: set[str] = set()
+    for example in _shell_example_commands(command):
+        try:
+            argv = shlex.split(example)
+        except ValueError:
+            continue
+        if argv[:1] == ["$"]:
+            argv = argv[1:]
+        if argv[:1] == ["env"]:
+            argv = argv[1:]
+            if argv[:1] == ["--"]:
+                argv = argv[1:]
+        while argv and SHELL_ASSIGNMENT_RE.match(argv[0]):
+            argv = argv[1:]
+        if argv[:2] != ["loza", "query"]:
+            continue
+        next_is_value = False
+        for token in argv[2:]:
+            if next_is_value:
+                next_is_value = False
+                continue
+            arg = token.strip("[]")
+            if arg == "--":
+                break
+            if not arg.startswith("-"):
+                continue
+            name, equals, _ = arg.lstrip("-").partition("=")
+            if name in REMOVED_LOZA_QUERY_FLAGS:
+                removed.add("--" + name)
+            elif name in LOZA_QUERY_VALUE_FLAGS and not equals:
+                next_is_value = True
+    return removed
+
+
+def check_loza_query_flag_usage(
     root: Path,
     docs: tuple[str, ...] | None = None,
 ) -> list[str]:
-    """Flag ``loza query`` examples that pass ``--engine`` without ``--raw-sql``."""
+    """Flag removed options in ``loza query`` examples and synopses."""
     target_docs = docs if docs is not None else current_facing_docs(root)
     errors: list[str] = []
 
@@ -360,14 +430,11 @@ def check_loza_query_engine_usage(
         lines = path.read_text(encoding="utf-8").splitlines()
 
         for lineno, command in _iter_fenced_commands(lines):
-            if (
-                LOZA_QUERY_CMD_RE.search(command)
-                and ENGINE_FLAG_RE.search(command)
-                and not RAW_SQL_FLAG_RE.search(command)
-            ):
+            removed = _removed_loza_query_flags(command)
+            if removed:
                 errors.append(
-                    f"{rel}:{lineno}: 'loza query' example passes '--engine' without "
-                    "'--raw-sql' (--engine is ignored for LQL queries)"
+                    f"{rel}:{lineno}: 'loza query' example uses removed "
+                    f"option(s): {', '.join(sorted(removed))}"
                 )
 
         in_fence = False
@@ -389,16 +456,11 @@ def check_loza_query_engine_usage(
                 continue
 
             for snippet in INLINE_CODE_SPAN_RE.findall(line):
-                if "[--engine" in snippet:
-                    continue
-                if (
-                    LOZA_QUERY_CMD_RE.search(snippet)
-                    and ENGINE_FLAG_RE.search(snippet)
-                    and not RAW_SQL_FLAG_RE.search(snippet)
-                ):
+                removed = _removed_loza_query_flags(snippet)
+                if removed:
                     errors.append(
-                        f"{rel}:{lineno}: inline 'loza query' snippet passes '--engine' "
-                        "without '--raw-sql' (--engine is ignored for LQL queries)"
+                        f"{rel}:{lineno}: inline 'loza query' snippet uses removed "
+                        f"option(s): {', '.join(sorted(removed))}"
                     )
 
     return errors
@@ -956,7 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
     docs = current_facing_docs(args.root)
     errors = check_historical_banners(args.root)
     errors += check_version_claims(args.root, version, docs=docs)
-    errors += check_loza_query_engine_usage(args.root, docs=docs)
+    errors += check_loza_query_flag_usage(args.root, docs=docs)
     errors += check_release_manifests_and_changelogs(args.root, version)
     errors += check_helm_charts(args.root, version)
     errors += check_compatibility_docs(args.root)
@@ -974,7 +1036,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"OK: historical banners, release manifests, changelogs, Helm charts, "
-        f"compatibility docs, version claims (v{version}), loza query --engine "
+        f"compatibility docs, version claims (v{version}), loza query options "
         "examples, LQL skill doc, SDK README versions, relative links, and Cortex API contracts verified"
     )
     return 0
