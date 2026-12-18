@@ -233,6 +233,9 @@ jobs:
           duckdb:
             path: "$RUNNER_TEMP/loza.db"
             store_raw: true
+            batch_size: 1
+            flush_interval: 0s
+            writer_loop: false
           lql:
             enabled: true
             binary: "$LOZA_LQL_BINARY"
