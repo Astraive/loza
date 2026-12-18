@@ -804,7 +804,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		},
 		queryDB:         db,
 		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+		lqlCompiler: &eventsRecordingLQLCompiler{
+			compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+				if eventIDParam, ok := req.Parameters["event_id"]; ok {
+					return ParameterizedPlan{
+						SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
+						Args:  []any{req.Scope.Collector, req.Scope.Environment, eventIDParam.Value, req.Limit},
+						Limit: req.Limit,
+					}, nil
+				}
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			},
+		},
 	}
 
 	mux := http.NewServeMux()
@@ -815,12 +830,14 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 	}
 	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
 	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+	mux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /collectors/{collector}/query", withScope(state.HandleQuery))
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
 	cfgPath := filepath.Join(t.TempDir(), "loza-cli.yaml")
-	if err := os.WriteFile(cfgPath, []byte("collector_url: "+srv.URL+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("collector_url: "+srv.URL+"\ncollector: collector-a\nenv: production\n"), 0o600); err != nil {
 		t.Fatalf("write cli config: %v", err)
 	}
 
@@ -852,7 +869,28 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	})
 
-	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
+	t.Run("debug_event_uses_scoped_lql", func(t *testing.T) {
+		debugOut, err := runCLI("debug", "event", "a-1")
+		if err != nil {
+			t.Fatalf("loza debug event failed: %v\n%s", err, string(debugOut))
+		}
+		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
+			t.Fatalf("unexpected debug event output: %s", string(debugOut))
+		}
+		if strings.Contains(string(debugOut), "staging-checkout") || strings.Contains(string(debugOut), "collector-b") {
+			t.Fatalf("debug event leaked out-of-scope data: %s", string(debugOut))
+		}
+
+		missingOut, err := runCLI("debug", "event", "b-1")
+		if err != nil {
+			t.Fatalf("loza debug event for cross-collector ID failed: %v\n%s", err, string(missingOut))
+		}
+		if !strings.Contains(string(missingOut), "Event not found") {
+			t.Fatalf("expected Event not found for cross-collector event_id, got: %s", string(missingOut))
+		}
+	})
+
+	t.Run("export_succeeds_with_lql_disabled", func(t *testing.T) {
 		state.lqlCompiler = nil
 
 		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
@@ -883,35 +921,16 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		if exported != 2 {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
-
-		debugOut, err := runCLI("debug", "event", "a-1")
-		if err != nil {
-			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
-		}
-		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
-			t.Fatalf("unexpected debug event output: %s", string(debugOut))
-		}
-		if strings.Contains(string(debugOut), "staging-checkout") || strings.Contains(string(debugOut), "collector-b") {
-			t.Fatalf("debug event leaked out-of-scope data: %s", string(debugOut))
-		}
-
-		missingOut, err := runCLI("debug", "event", "b-1")
-		if err != nil {
-			t.Fatalf("loza debug event for cross-collector ID failed: %v\n%s", err, string(missingOut))
-		}
-		if !strings.Contains(string(missingOut), "Event not found") {
-			t.Fatalf("expected Event not found for cross-collector event_id, got: %s", string(missingOut))
-		}
 	})
 
-	t.Run("raw_sql_exits_nonzero_with_lql_guidance", func(t *testing.T) {
+	t.Run("raw_sql_flag_is_rejected", func(t *testing.T) {
 		out, err := runCLI("query", "-q", "SELECT * FROM events", "--raw-sql")
 		if err == nil {
 			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
 		}
 		msg := string(out)
-		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
-			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		if !strings.Contains(msg, "raw-sql") {
+			t.Fatalf("expected unknown --raw-sql flag error, got: %s", msg)
 		}
 	})
 }
