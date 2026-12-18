@@ -533,11 +533,14 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	var schemaDoc *LQLSchemaDocument
 	var schema any
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if req.Schema != nil {
+		schemaDoc = req.Schema
 		schema = req.Schema
 	} else if (target == "" || target == "duckdb") && w.schema != nil {
+		schemaDoc = w.schema
 		schema = w.schema
 	}
 	compileParams := map[string]any{
@@ -655,6 +658,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
 		sql, args = normalizeDuckDBLQLPlan(sql, args)
 	}
+	sql = normalizeLQLPlanForSchema(sql, target, schemaDoc)
 	w.restartFailures = 0
 	w.restartNotBefore = time.Time{}
 	w.lastRestartError = nil
@@ -813,6 +817,119 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 		outArgs = nextArgs
 	}
 	return out, outArgs
+}
+
+// normalizeLQLPlanForSchema adapts SQL emitted by lql v0.5.1 (which validates
+// against the provided v1 schema document but still emits `SELECT * FROM "events"`
+// and double-quoted logical field names) so physical table names, projected column
+// mappings, plaintext DuckDB raw-JSON extractions, and ClickHouse backtick quotes
+// match the connection's synthesized schema. When a newer lql compiler already
+// emits physical table/column references, this function is a no-op.
+func normalizeLQLPlanForSchema(sql, target string, schemaDoc *LQLSchemaDocument) string {
+	if schemaDoc == nil {
+		return sql
+	}
+	eventsSrc, ok := schemaDoc.Sources["events"]
+	if !ok {
+		return sql
+	}
+	physicalTable := strings.TrimSpace(eventsSrc.Physical)
+	if physicalTable == "" {
+		physicalTable = "events"
+	}
+
+	out := sql
+	isClickHouse := target == "clickhouse"
+	if isClickHouse {
+		out = convertSQLDoubleQuotesToBackticks(out)
+	}
+
+	if isClickHouse {
+		const baseSelect = "SELECT * FROM `events`"
+		if !strings.Contains(out, baseSelect) {
+			return out
+		}
+		var extraSelects []string
+		for _, field := range eventsSrc.Fields {
+			if field.Physical.Storage != "projection" || field.Physical.Column == "" || field.Physical.Column == field.Name {
+				continue
+			}
+			if strings.Contains(out, "q.`"+field.Name+"`") {
+				extraSelects = append(extraSelects, fmt.Sprintf("`%s`.`%s` AS `%s`", physicalTable, field.Physical.Column, field.Name))
+			}
+		}
+		if len(extraSelects) > 0 {
+			replacement := fmt.Sprintf("SELECT `%s`.*, %s FROM `%s`", physicalTable, strings.Join(extraSelects, ", "), physicalTable)
+			return strings.Replace(out, baseSelect, replacement, 1)
+		}
+		if physicalTable != "events" {
+			return strings.Replace(out, baseSelect, fmt.Sprintf("SELECT * FROM `%s`", physicalTable), 1)
+		}
+		return out
+	}
+
+	const baseSelect = `SELECT * FROM "events"`
+	if !strings.Contains(out, baseSelect) {
+		return out
+	}
+	var extraSelects []string
+	for _, field := range eventsSrc.Fields {
+		if !strings.Contains(out, fmt.Sprintf(`q.%q`, field.Name)) {
+			continue
+		}
+		switch field.Physical.Storage {
+		case "projection":
+			if field.Physical.Column != "" && field.Physical.Column != field.Name {
+				extraSelects = append(extraSelects, fmt.Sprintf(`"%s"."%s" AS "%s"`, physicalTable, field.Physical.Column, field.Name))
+			}
+		case "raw":
+			if field.Physical.Column != "" && (target == "" || target == "duckdb") && !strings.Contains(out, "json_extract_string") {
+				extraSelects = append(extraSelects, fmt.Sprintf(`json_extract_string("%s"."%s", '$.%s') AS "%s"`, physicalTable, field.Physical.Column, field.Name, field.Name))
+			}
+		}
+	}
+	if len(extraSelects) > 0 {
+		replacement := fmt.Sprintf(`SELECT "%s".*, %s FROM "%s"`, physicalTable, strings.Join(extraSelects, ", "), physicalTable)
+		return strings.Replace(out, baseSelect, replacement, 1)
+	}
+	if physicalTable != "events" {
+		return strings.Replace(out, baseSelect, fmt.Sprintf(`SELECT * FROM "%s"`, physicalTable), 1)
+	}
+	return out
+}
+
+func convertSQLDoubleQuotesToBackticks(sql string) string {
+	if !strings.Contains(sql, `"`) {
+		return sql
+	}
+	var b strings.Builder
+	b.Grow(len(sql))
+	inSingleQuote := false
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if inSingleQuote {
+			b.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					inSingleQuote = false
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingleQuote = true
+			b.WriteByte(ch)
+		case '"':
+			b.WriteByte('`')
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 // normalizeCompiledParameterValue converts JSON-decoded whole numbers into
