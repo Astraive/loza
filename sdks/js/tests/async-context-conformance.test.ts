@@ -8,6 +8,8 @@ import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import { String as AttrString, Int as AttrInt } from '../src/core/event.ts';
 import { getEvent } from '../src/core/context.ts';
 import { lozaFastifyPlugin } from '../src/middleware/fastify.ts';
+import { lozaHonoMiddleware } from '../src/middleware/hono.ts';
+import { lozaKoaMiddleware } from '../src/middleware/koa.ts';
 
 function simulateFastifyRequest(
   hook: ReturnType<typeof lozaFastifyPlugin>,
@@ -53,7 +55,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -93,6 +95,46 @@ describe('async context propagation conformance (JavaScript)', () => {
     assert.equal(payload.attrs.order.total, 250);
     assert.equal(payload.status_code ?? payload.attrs?.status_code, 201);
     assert.equal(payload.outcome, 'success');
+  });
+
+  it('Fastify hook records 500 status as error outcome and handles rejected replies', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-errors').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-errors', logger });
+
+    await simulateFastifyRequest(
+      hook,
+      { method: 'GET', url: '/boom', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
+      async () => 500,
+    );
+    assert.equal(sink.getLength(), 1);
+    const errStatus = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(errStatus.outcome, 'error');
+
+    await simulateFastifyRequest(
+      hook,
+      { method: 'GET', url: '/throw', headers: {} },
+      async () => {
+        throw new Error('boom');
+      },
+    );
+    assert.equal(sink.getLength(), 2);
+    const rejected = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(rejected.outcome, 'error');
+  });
+
+  it('Hono and Koa middleware handle 500 responses and fallback routes', async () => {
+    const honoMw = lozaHonoMiddleware({ service: 'hono-err' });
+    await honoMw(
+      { req: { method: 'GET', path: '', header: () => '' }, res: { status: 503 } },
+      async () => {},
+    );
+
+    const koaMw = lozaKoaMiddleware({ service: 'koa-err' });
+    await koaMw(
+      { method: 'GET', path: '', headers: {}, socket: { remoteAddress: '127.0.0.1' }, status: 502 },
+      async () => {},
+    );
   });
 
   it('Fastify hook maintains zero cross-request bleed across 50 concurrent requests', async () => {

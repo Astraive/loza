@@ -757,7 +757,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				scope.Name = strings.TrimSpace(cfg.authDefaultCollector)
 			}
 		}
-		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
+		if (!httpScoped && scoped) || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
 			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
 				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
 				return resp, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
