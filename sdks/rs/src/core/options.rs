@@ -58,6 +58,11 @@ pub fn with_duplicate_policy(policy: impl Into<String>) -> ConfigOption {
     Box::new(move |cfg| cfg.with_duplicate_policy(policy))
 }
 
+pub fn with_strict_mode(mode: impl Into<String>) -> ConfigOption {
+    let mode = mode.into();
+    Box::new(move |cfg| cfg.with_strict_mode(mode))
+}
+
 pub fn with_async(enabled: bool) -> ConfigOption {
     Box::new(move |cfg| cfg.with_async(enabled))
 }

@@ -16,11 +16,7 @@ from typing import Any, Callable
 from .config import (
     CanonicalWins,
     Config,
-    ErrorOnDuplicate,
-    FirstWins,
-    KeepBoth,
     LastWins,
-    UserWins,
     _collector_ingest_endpoint,
 )
 from .duplicate_policy import apply_duplicate
@@ -90,6 +86,7 @@ class Logger:
     def __init__(self, config: Config) -> None:
         config.validate()
         self._config = config
+        self._strict_mode = config.effective_strict_mode(warn=True)
         self._lifecycle_lock = RLock()
         self._lifecycle_cond = Condition(self._lifecycle_lock)
         self._shutdown_lock = Lock()
@@ -134,6 +131,11 @@ class Logger:
         if any(isinstance(sink, HTTPBatchSink) for sink in self._config.sinks):
             return
         if not self._config.sinks or all(self._is_default_terminal_sink(sink) for sink in self._config.sinks):
+            headers: dict[str, str] = {}
+            if self._config.service:
+                headers["X-Loza-Service"] = self._config.service
+            if self._config.environment:
+                headers["X-Loza-Env"] = self._config.environment
             self._config = replace(
                 self._config,
                 sinks=[
@@ -143,6 +145,7 @@ class Logger:
                         username=self._config.username,
                         password=self._config.password,
                         service=self._config.service,
+                        headers=headers,
                     )
                 ],
             )
@@ -165,6 +168,7 @@ class Logger:
             self._pipeline = None
         with self._lifecycle_cond:
             self._config = config
+            self._strict_mode = config.effective_strict_mode(warn=True)
             self._closed = False
             self._closing = False
             self._closed_sinks.clear()
@@ -463,16 +467,17 @@ class Logger:
             return encoded
         except DeliveryError:
             raise
-        except EventValidationError:
+        except EventValidationError as exc:
             ctx.event_state = EVENT_FAILED_VALIDATION
             ctx.emitted = False
-            self._notify_emit_failure(ctx)
+            self._notify_emit_failure(ctx, exc)
             raise
         except ValueError as exc:
             ctx.event_state = EVENT_FAILED_VALIDATION
             ctx.emitted = False
-            self._notify_emit_failure(ctx)
-            raise EventValidationError(str(exc)) from exc
+            err = EventValidationError(str(exc))
+            self._notify_emit_failure(ctx, err)
+            raise err from exc
         except Exception as exc:
             ctx.event_state = EVENT_DELIVERY_FAILED
             ctx.emitted = False
@@ -896,20 +901,21 @@ class Logger:
 
     def _apply_duplicate_field_policy(self, ctx: EventContext) -> None:
         from .canonical import is_canonical
+        from .duplicate_policy import StrictModeEnforce, StrictModeWarn
 
-        policy = self._config.duplicate_policy
+        mode = self._strict_mode
         keys_to_remove: list[str] = []
         for key in list(ctx.attrs.keys()):
             if not is_canonical(key):
                 continue
-            if policy in {CanonicalWins, FirstWins}:
-                keys_to_remove.append(key)
-            elif policy in {UserWins, LastWins}:
-                pass  # user attr overwrites canonical — already in attrs
-            elif policy == KeepBoth:
-                ctx.attrs[f"attrs.{key}"] = ctx.attrs.pop(key)
-            elif policy == ErrorOnDuplicate:
-                raise EventValidationError(f"duplicate canonical field: {key}")
+            if mode == StrictModeEnforce:
+                raise EventValidationError(f"duplicate field: {key}")
+            if mode == StrictModeWarn:
+                print(
+                    f"[loza] strictMode=warn: custom attribute {key!r} collides with reserved canonical field; dropping custom attribute",
+                    file=sys.stderr,
+                )
+            keys_to_remove.append(key)
         for key in keys_to_remove:
             del ctx.attrs[key]
 
@@ -922,9 +928,14 @@ class Logger:
             except Exception:
                 pass
 
-    def _notify_emit_failure(self, ctx: EventContext) -> None:
+    def _notify_emit_failure(self, ctx: EventContext, error: Exception | None = None) -> None:
         if self._metrics is not None:
             self._metrics.on_event_emitted(False)
+        if error is not None and self._stats_handler is not None:
+            try:
+                self._stats_handler.on_error(error)
+            except Exception:
+                pass
 
     def _notify_drop(self, reason: str) -> None:
         if self._metrics is not None:

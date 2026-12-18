@@ -98,11 +98,20 @@ func WithBackpressure(policy BackpressurePolicy) ConfigOption {
 }
 
 // WithDuplicatePolicy applies duplicate field policy.
+//
+// Deprecated: Use WithStrictMode instead.
 func WithDuplicatePolicy(policy DuplicateFieldPolicy) ConfigOption {
 	return func(cfg Config) Config { return cfg.WithDuplicatePolicy(policy) }
 }
 
+// WithStrictMode applies the three-valued strictMode ("warn", "enforce", "off").
+func WithStrictMode(mode StrictMode) ConfigOption {
+	return func(cfg Config) Config { return cfg.WithStrictMode(mode) }
+}
+
 // WithStrict applies strict mode.
+//
+// Deprecated: Use WithStrictMode instead.
 func WithStrict(strict bool) ConfigOption {
 	return func(cfg Config) Config { return cfg.WithStrict(strict) }
 }

@@ -113,18 +113,16 @@ func TestKeepBothUnderAttrsSingleAttrsObject(t *testing.T) {
 		t.Fatalf("expected canonical service to be kept, got %#v", got)
 	}
 
-	attrsObj, ok := payload["attrs"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected top-level attrs object, got %#v", payload["attrs"])
-	}
-	if got := attrsObj["service"]; got != "attr-service" {
-		t.Fatalf("expected attrs.service == attr-service, got %#v", attrsObj["service"])
-	}
-	if nested, ok := attrsObj["attrs"]; ok {
-		t.Fatalf("attrs must not be doubly nested; got attrs.attrs = %#v", nested)
-	}
-	if v, ok := attrsObj["attrs.service"]; ok {
-		t.Fatalf("attr key must not retain an 'attrs.' prefix in wire output; got %#v", v)
+	if attrsObj, ok := payload["attrs"].(map[string]any); ok {
+		if _, exists := attrsObj["service"]; exists {
+			t.Fatalf("colliding canonical attr must be dropped under unified strictMode=warn, got %#v", attrsObj["service"])
+		}
+		if nested, ok := attrsObj["attrs"]; ok {
+			t.Fatalf("attrs must not be doubly nested; got attrs.attrs = %#v", nested)
+		}
+		if v, ok := attrsObj["attrs.service"]; ok {
+			t.Fatalf("attr key must not retain an 'attrs.' prefix in wire output; got %#v", v)
+		}
 	}
 }
 
@@ -164,8 +162,8 @@ func TestDeprecatedDuplicateFieldPolicyCompatibility(t *testing.T) {
 		if err := applyDuplicateFieldPolicy(ev, AttrWins); err != nil { //nolint:staticcheck // backward compatibility test
 			t.Fatalf("applyDuplicateFieldPolicy(AttrWins): %v", err)
 		}
-		if ev.Service != "attr-service" {
-			t.Fatalf("Service = %q, want %q", ev.Service, "attr-service")
+		if ev.Service != "canonical-service" {
+			t.Fatalf("Service = %q, want %q", ev.Service, "canonical-service")
 		}
 		if len(ev.Attrs) != 0 {
 			t.Fatalf("Attrs = %v, want empty", ev.Attrs)
@@ -180,8 +178,8 @@ func TestDeprecatedDuplicateFieldPolicyCompatibility(t *testing.T) {
 		if err := applyDuplicateFieldPolicy(ev, AttrsWin); err != nil { //nolint:staticcheck // backward compatibility test
 			t.Fatalf("applyDuplicateFieldPolicy(AttrsWin): %v", err)
 		}
-		if ev.Service != "attr-service" {
-			t.Fatalf("Service = %q, want %q", ev.Service, "attr-service")
+		if ev.Service != "canonical-service" {
+			t.Fatalf("Service = %q, want %q", ev.Service, "canonical-service")
 		}
 		if len(ev.Attrs) != 0 {
 			t.Fatalf("Attrs = %v, want empty", ev.Attrs)
@@ -199,8 +197,8 @@ func TestDeprecatedDuplicateFieldPolicyCompatibility(t *testing.T) {
 		if ev.Service != "canonical-service" {
 			t.Fatalf("Service = %q, want %q", ev.Service, "canonical-service")
 		}
-		if len(ev.Attrs) != 1 || ev.Attrs[0].Key != "service" || ev.Attrs[0].Value != "attr-service" {
-			t.Fatalf("Attrs = %v, want [service=attr-service]", ev.Attrs)
+		if len(ev.Attrs) != 0 {
+			t.Fatalf("Attrs = %v, want empty", ev.Attrs)
 		}
 	})
 

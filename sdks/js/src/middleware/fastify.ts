@@ -64,8 +64,8 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
         const outcome = reply.statusCode >= 500 ? 'error' : 'success';
         settle(() => {
           loza.finish(ev, outcome,
-            AttrInt('status_code', reply.statusCode),
-            AttrInt('duration_ms', durationMs),
+            AttrInt('http.status_code', reply.statusCode),
+            AttrInt('http.duration_ms', durationMs),
           );
         });
       },

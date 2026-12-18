@@ -27,6 +27,7 @@ pub(crate) fn try_load_env_config() -> Result<FileConfig, crate::errors::LozaErr
         region: env_string("LOZA_REGION"),
         level: env_string("LOZA_LOG_LEVEL"),
         strict: env_bool("LOZA_STRICT"),
+        strict_mode: env_string("LOZA_STRICT_MODE"),
         async_enabled: env_bool("LOZA_ASYNC_ENABLED"),
         collector_url: None,
         collector_endpoint: env_string("LOZA_COLLECTOR_URL")

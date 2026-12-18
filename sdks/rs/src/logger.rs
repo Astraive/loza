@@ -1,7 +1,11 @@
 use crate::{
     errors::LozaError,
     generated::spec_contract,
-    internal::core::{duplicate::resolve_duplicate, duplicate_policy::DuplicatePolicy},
+    internal::core::{
+        canonical::is_canonical,
+        duplicate::resolve_duplicate,
+        duplicate_policy::{DuplicatePolicy, StrictMode},
+    },
     internal::queue::ByteBatcher,
     metrics::MetricsCollector,
     redaction, sampling, schema, sink, Attr, Config, EventContext, Params, StatsHandler,
@@ -39,6 +43,7 @@ fn with_envelope_allowlist(redactor: &crate::RedactorConfig) -> crate::RedactorC
 
 pub struct Logger {
     config: Config,
+    strict_mode: StrictMode,
     async_runtime: Option<Arc<AsyncRuntime>>,
     metrics: Arc<MetricsCollector>,
     closed: Arc<AtomicBool>,
@@ -51,6 +56,7 @@ impl Clone for Logger {
     fn clone(&self) -> Self {
         Self {
             config: self.config.clone(),
+            strict_mode: self.strict_mode,
             async_runtime: self.async_runtime.clone(),
             metrics: self.metrics.clone(),
             closed: self.closed.clone(),
@@ -92,6 +98,7 @@ impl Logger {
                 fallback_cfg.stats_handler = fallback_stats;
                 Self {
                     config: fallback_cfg,
+                    strict_mode: StrictMode::Warn,
                     async_runtime: None,
                     metrics: Arc::new(MetricsCollector::new()),
                     closed: Arc::new(AtomicBool::new(false)),
@@ -106,6 +113,7 @@ impl Logger {
     pub fn try_new(config: Config) -> Result<Self, LozaError> {
         let mut config = config;
         config.validate_result()?;
+        let strict_mode = config.effective_strict_mode(true)?;
         config.redactor = config.redactor.compile_patterns()?;
         install_default_collector_sink(&mut config);
         // The metrics handle is created before the worker so the worker can report
@@ -123,6 +131,7 @@ impl Logger {
         };
         Ok(Self {
             config,
+            strict_mode,
             async_runtime,
             metrics,
             closed: Arc::new(AtomicBool::new(false)),
@@ -234,7 +243,8 @@ impl Logger {
             target,
             &key.into(),
             value.into(),
-            DuplicatePolicy::parse(&self.config.duplicate_policy),
+            DuplicatePolicy::parse(&self.config.duplicate_policy)
+                .unwrap_or(DuplicatePolicy::CanonicalWins),
         ) {
             ctx.note_error(err);
         }
@@ -358,6 +368,7 @@ impl Logger {
             ctx.mark_validation_failed();
             self.metrics.record_event_dropped("validation");
             self.notify_drop("validation");
+            self.notify_error(&err.to_string());
             return Err(err);
         }
         let sampled = match ctx
@@ -766,6 +777,12 @@ impl Logger {
         }
     }
 
+    fn notify_error(&self, error: &str) {
+        if let Some(handler) = &self.config.stats_handler {
+            handler.on_error(error);
+        }
+    }
+
     fn notify_delivery_failed(&self, ctx: &EventContext, error: &str) {
         if let Some(handler) = &self.config.stats_handler {
             handler.on_delivery_failed(ctx, error);
@@ -794,13 +811,29 @@ impl Logger {
         } else if let Some(key) = attr.key.strip_prefix("resource.") {
             (&mut ctx.resource, key.to_string())
         } else {
+            if is_canonical(&attr.key) {
+                match self.strict_mode {
+                    StrictMode::Enforce => {
+                        ctx.note_error(format!("duplicate field: {}", attr.key));
+                    }
+                    StrictMode::Warn => {
+                        eprintln!(
+                            "[loza] strictMode=warn: custom attribute {:?} collides with reserved canonical field; dropping custom attribute",
+                            attr.key
+                        );
+                    }
+                    StrictMode::Off => {}
+                }
+                return;
+            }
             (&mut ctx.attrs, attr.key.clone())
         };
         if let Err(err) = apply_path(
             target.0,
             &target.1,
             attr.value,
-            DuplicatePolicy::parse(&self.config.duplicate_policy),
+            DuplicatePolicy::parse(&self.config.duplicate_policy)
+                .unwrap_or(DuplicatePolicy::CanonicalWins),
         ) {
             ctx.note_error(err);
         }

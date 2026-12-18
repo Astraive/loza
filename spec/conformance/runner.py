@@ -83,9 +83,9 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "javascript",
             "duplicate_policy",
-            ("bun", "test", "tests/duplicate-policy.test.ts"),
+            ("bun", "test", "tests/duplicate-policy.test.ts", "tests/strict-mode.test.ts"),
             WORKSPACE_ROOT / "sdks" / "js",
-            "duplicate policy and behavior",
+            "duplicate policy and strictMode collision behavior",
         ),
         Check(
             "javascript",
@@ -238,10 +238,10 @@ SDK_GROUPS: dict[str, list[Check]] = {
                 "test",
                 "./tests/conformance",
                 "-run",
-                "TestPublicAPISurfaceCoreFlow|TestConformanceFixtures",
+                "TestPublicAPISurfaceCoreFlow|TestConformanceFixtures|TestStrictMode",
             ),
             WORKSPACE_ROOT / "sdks" / "go",
-            "duplicate policy and public lifecycle flow",
+            "duplicate policy, strictMode, and public lifecycle flow",
         ),
         Check(
             "go",
@@ -410,9 +410,10 @@ SDK_GROUPS: dict[str, list[Check]] = {
                 "-q",
                 "tests/test_behavior.py",
                 "tests/test_canonical_fields.py",
+                "tests/test_strict_mode.py",
             ),
             WORKSPACE_ROOT / "sdks" / "py",
-            "duplicate field handling and general behavior",
+            "duplicate field handling, strictMode, and general behavior",
         ),
         Check(
             "python",
@@ -591,9 +592,9 @@ SDK_GROUPS: dict[str, list[Check]] = {
         Check(
             "rust",
             "duplicate_policy",
-            ("cargo", "test", "-q", "--test", "behavior"),
+            ("cargo", "test", "-q", "--test", "behavior", "--test", "strict_mode"),
             WORKSPACE_ROOT / "sdks" / "rs",
-            "duplicate policy and behavior",
+            "duplicate policy and strictMode behavior",
         ),
         Check(
             "rust",

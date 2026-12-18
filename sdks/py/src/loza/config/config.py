@@ -18,9 +18,18 @@ from ..core.config import (
     SecurityConfig,
     SnakeCaseKeys,
     StatsHandler,
+    StrictModeEnforce,
+    StrictModeOff,
+    StrictModeWarn,
     UserWins,
     load_layered_config,
     new_client,
+)
+from ..core.config import (
+    _PRESET_TRUE as _PRESET_TRUE,
+)
+from ..core.config import (
+    _UNSET_WARN as _UNSET_WARN,
 )
 from ..core.config import (
     _apply_env_vars as _apply_env_vars,
@@ -69,6 +78,9 @@ from ..core.config import (
 )
 
 __all__ = [
+    "StrictModeWarn",
+    "StrictModeEnforce",
+    "StrictModeOff",
     "CanonicalWins",
     "UserWins",
     "FirstWins",

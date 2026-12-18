@@ -2,6 +2,6 @@
   "event": "sampling.error",
   "outcome": "error",
   "attrs": {
-    "status_code": "500"
+    "http.status_code": "500"
   }
 }

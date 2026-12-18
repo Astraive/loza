@@ -34,6 +34,7 @@ export interface SinkMetrics {
 
 /** Stats handler for collector acknowledgements. */
 export interface StatsHandler {
+  onError?(error: unknown): void;
   onCollectorAck?(data: {
     acks: CollectorResponse['acks'];
     errors: CollectorResponse['errors'];
