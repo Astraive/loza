@@ -218,6 +218,7 @@ type Processor struct {
 	dedupeCache     *MemoryDedupeCache
 	redisClient     *redis.Client
 	dedupePrefix    string
+	dedupeTimeout   time.Duration
 	dedupeIDOnce    sync.Once
 	dedupeInstance  string
 	dedupeTokenSeq  atomic.Uint64
@@ -734,20 +735,13 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
 		}
 		if err != nil {
-			if p.cfg.DedupeEnabled && deliverDedupeRes[di].active() {
-				if dlqWritten {
-					p.commitDedupe(ctx, deliverDedupeRes[di])
-				} else {
-					p.releaseDedupe(ctx, deliverDedupeRes[di])
-				}
-			}
 			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 			continue
 		}
-		if p.cfg.DedupeEnabled && deliverDedupeRes[di].active() {
-			p.commitDedupe(ctx, deliverDedupeRes[di])
-		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	}
+	if p.cfg.DedupeEnabled {
+		p.finalizeBatchDedupe(ctx, deliverDedupeRes, results, deliverIndices)
 	}
 	for _, alias := range batchDupes {
 		leaderRes := results[deliverIndices[alias.deliverIndex]]
@@ -816,20 +810,13 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
 		}
 		if err != nil {
-			if p.cfg.DedupeEnabled && deliverDedupeRes[di].active() {
-				if dlqWritten {
-					p.commitDedupe(ctx, deliverDedupeRes[di])
-				} else {
-					p.releaseDedupe(ctx, deliverDedupeRes[di])
-				}
-			}
 			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 			continue
 		}
-		if p.cfg.DedupeEnabled && deliverDedupeRes[di].active() {
-			p.commitDedupe(ctx, deliverDedupeRes[di])
-		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	}
+	if p.cfg.DedupeEnabled {
+		p.finalizeBatchDedupe(ctx, deliverDedupeRes, results, deliverIndices)
 	}
 	for _, alias := range batchDupes {
 		leaderRes := results[deliverIndices[alias.deliverIndex]]
@@ -1753,22 +1740,50 @@ func (p *Processor) getDedupeCache() *MemoryDedupeCache {
 const (
 	redisDedupeCommittedValue = "committed"
 	redisDedupePendingPrefix  = "pending:"
-)
+	redisDedupePendingSuffix  = ":pending"
 
-var (
-	redisCommitDedupeScript = redis.NewScript(`
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-	return redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+	redisReserveDedupeScriptSrc = `
+local existing = redis.call("GET", KEYS[1])
+if existing then
+	if string.sub(existing, 1, 8) == "pending:" then
+		return "in_flight"
+	end
+	return "committed"
+end
+if redis.call("EXISTS", KEYS[2]) == 1 then
+	return "in_flight"
+end
+redis.call("SET", KEYS[2], ARGV[1], "PX", ARGV[2])
+return "reserved"
+`
+	redisCommitDedupeScriptSrc = `
+if redis.call("GET", KEYS[2]) == ARGV[1] then
+	redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+	redis.call("DEL", KEYS[2])
+	return 1
 end
 return 0
-`)
-	redisReleaseDedupeScript = redis.NewScript(`
+`
+	redisReleaseDedupeScriptSrc = `
 if redis.call("GET", KEYS[1]) == ARGV[1] then
 	return redis.call("DEL", KEYS[1])
 end
 return 0
-`)
+`
 )
+
+var (
+	redisReserveDedupeScript = redis.NewScript(redisReserveDedupeScriptSrc)
+	redisCommitDedupeScript  = redis.NewScript(redisCommitDedupeScriptSrc)
+	redisReleaseDedupeScript = redis.NewScript(redisReleaseDedupeScriptSrc)
+)
+
+func (p *Processor) dedupeOpTimeout() time.Duration {
+	if p.dedupeTimeout > 0 {
+		return p.dedupeTimeout
+	}
+	return redisDedupeTimeout
+}
 
 func (p *Processor) getDedupeInstanceID() string {
 	p.dedupeIDOnce.Do(func() {
@@ -1789,13 +1804,17 @@ func (p *Processor) redisDedupeKey(value string) string {
 	return value
 }
 
+func (p *Processor) redisDedupePendingKey(value string) string {
+	return p.redisDedupeKey(value) + redisDedupePendingSuffix
+}
+
 func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
 	if p.redisClient != nil {
 		key := p.redisDedupeKey(value)
-		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
+		dedupeCtx, cancel := context.WithTimeout(ctx, p.dedupeOpTimeout())
 		defer cancel()
 		ok, err := p.redisClient.SetNX(dedupeCtx, key, redisDedupeCommittedValue, p.cfg.DedupeWindow).Result()
 		if err != nil {
@@ -1811,32 +1830,33 @@ func (p *Processor) reserveDedupe(ctx context.Context, value string) (dedupeRese
 		return dedupeReservation{}, DedupeReserved, nil
 	}
 	if p.redisClient != nil {
-		key := p.redisDedupeKey(value)
+		committedKey := p.redisDedupeKey(value)
+		pendingKey := p.redisDedupePendingKey(value)
 		pendingVal := fmt.Sprintf("%s%s:%d", redisDedupePendingPrefix, p.getDedupeInstanceID(), p.dedupeTokenSeq.Add(1))
-		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
+		windowMs := p.cfg.DedupeWindow.Milliseconds()
+		if windowMs <= 0 {
+			windowMs = 1
+		}
+		dedupeCtx, cancel := context.WithTimeout(ctx, p.dedupeOpTimeout())
 		defer cancel()
-		for attempt := 0; attempt < 2; attempt++ {
-			ok, err := p.redisClient.SetNX(dedupeCtx, key, pendingVal, p.cfg.DedupeWindow).Result()
-			if err != nil {
-				return dedupeReservation{}, 0, err
-			}
-			if ok {
-				return dedupeReservation{key: value, redisToken: pendingVal}, DedupeReserved, nil
-			}
-			existing, err := p.redisClient.Get(dedupeCtx, key).Result()
-			if errors.Is(err, redis.Nil) {
-				// Key expired between SetNX and Get; retry once.
-				continue
-			}
-			if err != nil {
-				return dedupeReservation{}, 0, err
-			}
-			if existing == redisDedupeCommittedValue {
-				return dedupeReservation{}, DedupeCommitted, nil
-			}
+		outcome, err := redisReserveDedupeScript.Run(
+			dedupeCtx,
+			p.redisClient,
+			[]string{committedKey, pendingKey},
+			pendingVal,
+			windowMs,
+		).Text()
+		if err != nil {
+			return dedupeReservation{}, 0, err
+		}
+		switch outcome {
+		case "reserved":
+			return dedupeReservation{key: value, redisToken: pendingVal}, DedupeReserved, nil
+		case "committed":
+			return dedupeReservation{}, DedupeCommitted, nil
+		default:
 			return dedupeReservation{}, DedupeInFlight, nil
 		}
-		return dedupeReservation{}, DedupeInFlight, nil
 	}
 	token, status := p.getDedupeCache().Reserve(value, p.cfg.DedupeWindow)
 	if status == DedupeReserved {
@@ -1854,7 +1874,7 @@ func (p *Processor) commitDedupe(ctx context.Context, res dedupeReservation) {
 		if ctx != nil {
 			baseCtx = context.WithoutCancel(ctx)
 		}
-		dedupeCtx, cancel := context.WithTimeout(baseCtx, redisDedupeTimeout)
+		dedupeCtx, cancel := context.WithTimeout(baseCtx, p.dedupeOpTimeout())
 		defer cancel()
 		windowMs := p.cfg.DedupeWindow.Milliseconds()
 		if windowMs <= 0 {
@@ -1863,7 +1883,7 @@ func (p *Processor) commitDedupe(ctx context.Context, res dedupeReservation) {
 		_ = redisCommitDedupeScript.Run(
 			dedupeCtx,
 			p.redisClient,
-			[]string{p.redisDedupeKey(res.key)},
+			[]string{p.redisDedupeKey(res.key), p.redisDedupePendingKey(res.key)},
 			res.redisToken,
 			redisDedupeCommittedValue,
 			windowMs,
@@ -1884,18 +1904,86 @@ func (p *Processor) releaseDedupe(ctx context.Context, res dedupeReservation) {
 		if ctx != nil {
 			baseCtx = context.WithoutCancel(ctx)
 		}
-		dedupeCtx, cancel := context.WithTimeout(baseCtx, redisDedupeTimeout)
+		dedupeCtx, cancel := context.WithTimeout(baseCtx, p.dedupeOpTimeout())
 		defer cancel()
 		_ = redisReleaseDedupeScript.Run(
 			dedupeCtx,
 			p.redisClient,
-			[]string{p.redisDedupeKey(res.key)},
+			[]string{p.redisDedupePendingKey(res.key)},
 			res.redisToken,
 		).Err()
 		return
 	}
 	if res.memToken != 0 {
 		p.getDedupeCache().Release(res.key, res.memToken)
+	}
+}
+
+// finalizeBatchDedupe commits or releases all active dedupe reservations from a
+// batch delivery. For Redis-backed dedupe, all commits and releases share a
+// single bounded timeout budget and execute in one pipeline round trip so retry
+// cleanup cannot block for N * redisDedupeTimeout when Redis is slow or down.
+func (p *Processor) finalizeBatchDedupe(ctx context.Context, reservations []dedupeReservation, results []Result, deliverIndices []int) {
+	var (
+		pipe          redis.Pipeliner
+		dedupeCtx     context.Context
+		dedupeCancel  context.CancelFunc
+		windowMs      int64
+		redisCommands int
+	)
+	for di, origIdx := range deliverIndices {
+		res := reservations[di]
+		if !res.active() {
+			continue
+		}
+		itemRes := results[origIdx]
+		commit := itemRes.Err == nil || itemRes.DLQWritten
+		if p.redisClient != nil && res.redisToken != "" {
+			if pipe == nil {
+				baseCtx := context.Background()
+				if ctx != nil {
+					baseCtx = context.WithoutCancel(ctx)
+				}
+				dedupeCtx, dedupeCancel = context.WithTimeout(baseCtx, p.dedupeOpTimeout())
+				pipe = p.redisClient.Pipeline()
+				windowMs = p.cfg.DedupeWindow.Milliseconds()
+				if windowMs <= 0 {
+					windowMs = 1
+				}
+			}
+			if commit {
+				pipe.Eval(
+					dedupeCtx,
+					redisCommitDedupeScriptSrc,
+					[]string{p.redisDedupeKey(res.key), p.redisDedupePendingKey(res.key)},
+					res.redisToken,
+					redisDedupeCommittedValue,
+					windowMs,
+				)
+			} else {
+				pipe.Eval(
+					dedupeCtx,
+					redisReleaseDedupeScriptSrc,
+					[]string{p.redisDedupePendingKey(res.key)},
+					res.redisToken,
+				)
+			}
+			redisCommands++
+			continue
+		}
+		if res.memToken != 0 {
+			if commit {
+				p.getDedupeCache().Commit(res.key, res.memToken)
+			} else {
+				p.getDedupeCache().Release(res.key, res.memToken)
+			}
+		}
+	}
+	if dedupeCancel != nil {
+		defer dedupeCancel()
+	}
+	if pipe != nil && redisCommands > 0 {
+		_, _ = pipe.Exec(dedupeCtx)
 	}
 }
 

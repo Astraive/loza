@@ -2077,6 +2077,72 @@ func TestSpoolStartupReplayWithCommittedDedupeMarkerCheckpointsWithoutRedelivery
 	}
 }
 
+func TestSpoolStartupReplayWithLegacyRedisMarkerCheckpointsWithoutRedelivery(t *testing.T) {
+	mr := miniredis.RunT(t)
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.dedupeBackend = "redis"
+	cfg.dedupeRedisAddr = mr.Addr()
+	cfg.dedupeRedisPrefix = "replay:dedupe:"
+	cfg.retryEnabled = false
+
+	ev := `{"event_id":"startup-legacy-1","event":"already-delivered-by-old-worker"}`
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, []byte(ev+"\n"), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Simulate an older worker (pre-PR) that confirmed delivery by writing "1"
+	// to the canonical Redis dedupe key.
+	if err := mr.Set("replay:dedupe:startup-legacy-1", "1"); err != nil {
+		t.Fatalf("seed legacy redis marker: %v", err)
+	}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("sink deliveries = %d, want 0 (already confirmed by legacy worker)", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after checkpointing legacy-confirmed replay", got)
+	}
+}
+
 func TestSpoolDLQHandoffFailureDoesNotAdvanceCheckpointEarly(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.reliabilityMode = "spool"

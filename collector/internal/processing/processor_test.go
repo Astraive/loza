@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"net"
@@ -1206,6 +1207,328 @@ func TestWriteDLQSyncsBeforeReportingDurable(t *testing.T) {
 		retryRes := p.Process(context.Background(), raw)
 		if retryRes.Err != nil || !retryRes.Accepted || retryRes.Deduped {
 			t.Fatalf("expected retry to deliver after failed DLQ sync, got %+v", retryRes)
+		}
+	})
+}
+
+type hookSink struct {
+	onWrite func(ctx context.Context, raw []byte) error
+}
+
+func (s *hookSink) Name() string { return "hook" }
+func (s *hookSink) WriteEvent(ctx context.Context, raw []byte, _ *collectorevent.Event) error {
+	return s.onWrite(ctx, raw)
+}
+func (s *hookSink) Flush(context.Context) error { return nil }
+func (s *hookSink) Close(context.Context) error { return nil }
+
+func TestProcessBatchRedisRetryCleanupHasBoundedBatchBudget(t *testing.T) {
+	t.Run("mixed batch commits successes and releases failures in one pipeline", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		sink := &fakeSink{errs: []error{nil, errors.New("sink rejected item 2"), nil}}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "batch:",
+			ValidateJSONObjects: true,
+		}, sink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raws := [][]byte{
+			[]byte(`{"event_id":"b-1","event":"ok"}`),
+			[]byte(`{"event_id":"b-2","event":"fail"}`),
+			[]byte(`{"event_id":"b-3","event":"ok"}`),
+		}
+		results := p.ProcessBatch(context.Background(), raws)
+		if results[0].Err != nil || !results[0].Accepted {
+			t.Fatalf("expected item 0 accepted, got %+v", results[0])
+		}
+		if results[1].Err == nil || results[1].Accepted {
+			t.Fatalf("expected item 1 failed, got %+v", results[1])
+		}
+		if results[2].Err != nil || !results[2].Accepted {
+			t.Fatalf("expected item 2 accepted, got %+v", results[2])
+		}
+
+		for _, id := range []string{"b-1", "b-3"} {
+			if val, err := mr.Get("batch:" + id); err != nil || val != redisDedupeCommittedValue {
+				t.Fatalf("expected %s committed, got val=%q err=%v", id, val, err)
+			}
+			if mr.Exists("batch:" + id + redisDedupePendingSuffix) {
+				t.Fatalf("expected pending key for %s deleted after commit", id)
+			}
+		}
+		if mr.Exists("batch:b-2") || mr.Exists("batch:b-2"+redisDedupePendingSuffix) {
+			t.Fatal("expected failed item b-2 to have neither committed nor pending key")
+		}
+	})
+
+	t.Run("stalled redis during batch failure cleanup obeys single batch timeout budget", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+
+		// Blackhole TCP server: accepts connections and never responds.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen blackhole: %v", err)
+		}
+		stopBlackhole := make(chan struct{})
+		defer func() {
+			close(stopBlackhole)
+			_ = ln.Close()
+		}()
+		go func() {
+			for {
+				conn, acceptErr := ln.Accept()
+				if acceptErr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					<-stopBlackhole
+				}(conn)
+			}
+		}()
+
+		const batchSize = 20
+		const budget = 100 * time.Millisecond
+
+		blackholeClient := redis.NewClient(&redis.Options{
+			Addr:                  ln.Addr().String(),
+			MaxRetries:            0,
+			DialTimeout:           budget,
+			ReadTimeout:           budget * 10,
+			WriteTimeout:          budget * 10,
+			ContextTimeoutEnabled: true,
+		})
+		defer func() { _ = blackholeClient.Close() }()
+
+		var proc *Processor
+		var swapOnce sync.Once
+		sink := &hookSink{
+			onWrite: func(context.Context, []byte) error {
+				// After all batch items have reserved their dedupe keys in
+				// miniredis, swap the Redis client to the blackhole before
+				// delivery fails and batch retry cleanup runs.
+				swapOnce.Do(func() {
+					proc.redisClient = blackholeClient
+				})
+				return errors.New("sink outage")
+			},
+		}
+
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "budget:",
+			ValidateJSONObjects: true,
+		}, sink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		origClient := p.redisClient
+		defer func() {
+			p.redisClient = origClient
+			_ = p.Close()
+		}()
+		p.dedupeTimeout = budget
+		proc = p
+
+		raws := make([][]byte, batchSize)
+		for i := 0; i < batchSize; i++ {
+			raws[i] = []byte(fmt.Sprintf(`{"event_id":"budget-%d","event":"x"}`, i))
+		}
+
+		start := time.Now()
+		results := p.ProcessBatch(context.Background(), raws)
+		elapsed := time.Since(start)
+
+		for i, res := range results {
+			if res.Err == nil || res.Accepted {
+				t.Fatalf("results[%d] = %+v, want failure", i, res)
+			}
+		}
+		// Unbounded per-item cleanup would take >= batchSize * budget (2s).
+		// Bounded batch cleanup must complete well under 1s.
+		maxAllowed := budget * 6
+		if elapsed >= maxAllowed {
+			t.Fatalf("batch retry cleanup took %v for %d items (budget=%v, maxAllowed=%v); expected single bounded batch budget", elapsed, batchSize, budget, maxAllowed)
+		}
+	})
+}
+
+func TestRedisDedupeMixedVersionWorkersAgreeOnPendingVsConfirmed(t *testing.T) {
+	mr := miniredis.RunT(t)
+	legacyClient := redis.NewClient(&redis.Options{
+		Addr:                  mr.Addr(),
+		ContextTimeoutEnabled: true,
+	})
+	defer func() { _ = legacyClient.Close() }()
+
+	// Simulate legacy main-branch worker dedupe check: SETNX <prefix><key> "1".
+	legacyWorkerSeenBefore := func(eventID string) bool {
+		ok, err := legacyClient.SetNX(context.Background(), "mix:"+eventID, "1", time.Minute).Result()
+		if err != nil {
+			t.Fatalf("legacy SetNX(%s): %v", eventID, err)
+		}
+		return !ok
+	}
+
+	t.Run("legacy worker confirmed marker (1) is treated as confirmed by new worker", func(t *testing.T) {
+		if legacyWorkerSeenBefore("evt-legacy-confirmed") {
+			t.Fatal("expected legacy worker to acquire fresh key")
+		}
+		sink := &fakeSink{}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "mix:",
+			ValidateJSONObjects: true,
+		}, sink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event_id":"evt-legacy-confirmed","event":"a"}`))
+		if res.Err != nil || !res.Accepted || !res.Deduped {
+			t.Fatalf("expected new worker to treat legacy '1' marker as confirmed dedupe, got %+v", res)
+		}
+		if sink.writes != 0 {
+			t.Fatalf("sink writes = %d, want 0", sink.writes)
+		}
+	})
+
+	t.Run("new worker committed marker is treated as confirmed by legacy worker", func(t *testing.T) {
+		sink := &fakeSink{}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "mix:",
+			ValidateJSONObjects: true,
+		}, sink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event_id":"evt-new-confirmed","event":"a"}`))
+		if res.Err != nil || !res.Accepted || res.Deduped {
+			t.Fatalf("expected new worker delivery to succeed, got %+v", res)
+		}
+		if mr.Exists("mix:evt-new-confirmed" + redisDedupePendingSuffix) {
+			t.Fatal("expected pending key deleted after commit")
+		}
+		if !legacyWorkerSeenBefore("evt-new-confirmed") {
+			t.Fatal("expected legacy worker to recognize new worker's committed key as confirmed")
+		}
+	})
+
+	t.Run("new worker pending marker is in-flight to new workers and not mistaken as confirmed by legacy worker", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		failingBlockingSink := &hookSink{
+			onWrite: func(context.Context, []byte) error {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+				return errors.New("new worker sink failed")
+			},
+		}
+		p1, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "mix:",
+			ValidateJSONObjects: true,
+		}, failingBlockingSink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor 1: %v", err)
+		}
+		defer func() { _ = p1.Close() }()
+
+		p2Sink := &fakeSink{}
+		p2, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "mix:",
+			ValidateJSONObjects: true,
+		}, p2Sink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor 2: %v", err)
+		}
+		defer func() { _ = p2.Close() }()
+
+		raw := []byte(`{"event_id":"evt-pending-mixed","event":"a"}`)
+		p1Done := make(chan Result, 1)
+		go func() {
+			p1Done <- p1.Process(context.Background(), raw)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("p1 did not reach sink")
+		}
+
+		// While p1 is in-flight, another new worker must see ErrDedupeInFlight.
+		p2Res := p2.Process(context.Background(), raw)
+		if !errors.Is(p2Res.Err, ErrDedupeInFlight) || p2Res.Accepted || p2Res.Deduped {
+			t.Fatalf("expected p2 to see ErrDedupeInFlight while p1 is pending, got %+v", p2Res)
+		}
+		if p2Sink.writes != 0 {
+			t.Fatalf("p2 sink writes = %d, want 0", p2Sink.writes)
+		}
+
+		// Meanwhile, an older legacy worker does NOT falsely mistake p1's
+		// pending reservation for confirmed delivery; it delivers and confirms.
+		if legacyWorkerSeenBefore("evt-pending-mixed") {
+			t.Fatal("legacy worker must not mistake new worker's pending reservation for confirmed delivery")
+		}
+
+		// Now p1 fails and releases its pending reservation. That release must
+		// NOT delete the legacy worker's confirmed key.
+		close(release)
+		p1Res := <-p1Done
+		if p1Res.Err == nil || p1Res.Accepted {
+			t.Fatalf("expected p1 delivery failure, got %+v", p1Res)
+		}
+		if mr.Exists("mix:evt-pending-mixed" + redisDedupePendingSuffix) {
+			t.Fatal("expected p1 pending key to be released after failure")
+		}
+		if val, err := mr.Get("mix:evt-pending-mixed"); err != nil || val != "1" {
+			t.Fatalf("expected legacy confirmed key '1' to survive p1 release, got val=%q err=%v", val, err)
+		}
+
+		// Subsequent retry by new worker p2 sees the legacy worker's confirmed
+		// marker and dedupes cleanly without redelivering.
+		p2After := p2.Process(context.Background(), raw)
+		if p2After.Err != nil || !p2After.Accepted || !p2After.Deduped {
+			t.Fatalf("expected p2 to see confirmed dedupe after legacy worker confirmed, got %+v", p2After)
+		}
+		if p2Sink.writes != 0 {
+			t.Fatalf("p2 sink writes after legacy confirm = %d, want 0", p2Sink.writes)
 		}
 	})
 }
