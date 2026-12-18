@@ -719,6 +719,15 @@ func startStubRedisServer(t *testing.T) (string, func() [][]string) {
 					case "HELLO":
 						// Tell go-redis to fall back to RESP2 + AUTH/SELECT.
 						_, _ = io.WriteString(c, "-ERR unknown command 'HELLO'\r\n")
+					case "EVALSHA":
+						// Force go-redis to fall back to EVAL so the script and keys are recorded.
+						_, _ = io.WriteString(c, "-NOSCRIPT No matching script. Please use EVAL.\r\n")
+					case "EVAL":
+						if len(cmd) >= 2 && strings.Contains(cmd[1], `return "reserved"`) {
+							_, _ = io.WriteString(c, "$8\r\nreserved\r\n")
+						} else {
+							_, _ = io.WriteString(c, ":1\r\n")
+						}
 					default:
 						_, _ = io.WriteString(c, "+OK\r\n")
 					}
@@ -852,6 +861,18 @@ func TestEnsureProcessorPreservesRedisDedupeConfig(t *testing.T) {
 			if len(cmd) >= 2 && strings.HasPrefix(cmd[1], "loza:custom-dedupe:") {
 				sawSetWithPrefix = true
 			}
+		case "EVAL", "EVALSHA":
+			if len(cmd) >= 4 {
+				numKeys, err := strconv.Atoi(cmd[2])
+				if err == nil && numKeys > 0 && len(cmd) >= 3+numKeys {
+					for _, key := range cmd[3 : 3+numKeys] {
+						if strings.HasPrefix(key, "loza:custom-dedupe:") {
+							sawSetWithPrefix = true
+							break
+						}
+					}
+				}
+			}
 		}
 	}
 	if !sawAuth {
@@ -861,6 +882,6 @@ func TestEnsureProcessorPreservesRedisDedupeConfig(t *testing.T) {
 		t.Fatalf("expected Redis SELECT 4, commands=%v", recordedCommands())
 	}
 	if !sawSetWithPrefix {
-		t.Fatalf("expected Redis SET with prefix loza:custom-dedupe:, commands=%v", recordedCommands())
+		t.Fatalf("expected Redis dedupe command with prefix loza:custom-dedupe:, commands=%v", recordedCommands())
 	}
 }

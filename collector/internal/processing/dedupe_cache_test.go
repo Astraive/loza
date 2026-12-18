@@ -229,6 +229,80 @@ func TestMemoryDedupeCacheEdgeCases(t *testing.T) {
 			t.Fatalf("second call expected true, nil; got %v, %v", dup, err)
 		}
 	})
+
+	t.Run("reserve commit and release distinguish failed, in-flight, and committed states", func(t *testing.T) {
+		var nilCache *MemoryDedupeCache
+		if tok, status := nilCache.Reserve("evt-nil", time.Minute); tok != 0 || status != DedupeReserved {
+			t.Fatalf("nil cache Reserve = (%d, %v), want (0, DedupeReserved)", tok, status)
+		}
+		if nilCache.Commit("evt-nil", 1) {
+			t.Fatal("nil cache Commit must return false")
+		}
+		if nilCache.Release("evt-nil", 1) {
+			t.Fatal("nil cache Release must return false")
+		}
+
+		c := NewMemoryDedupeCache(100)
+		if c.Release("", 1) || c.Release("   ", 1) || c.Release("evt-missing", 1) || c.Release("evt-missing", 0) {
+			t.Fatal("Release with empty/missing key or zero token must return false")
+		}
+		if c.Commit("", 1) || c.Commit("evt-missing", 1) || c.Commit("evt-missing", 0) {
+			t.Fatal("Commit with empty/missing key or zero token must return false")
+		}
+
+		// 1. Reserve enters pending (in-flight) state.
+		tok1, status := c.Reserve("evt-state", time.Minute)
+		if status != DedupeReserved || tok1 == 0 {
+			t.Fatalf("first Reserve = (%d, %v), want (non-zero, DedupeReserved)", tok1, status)
+		}
+		if c.Len() != 1 {
+			t.Fatalf("expected len 1, got %d", c.Len())
+		}
+
+		// 2. Concurrent reserve while pending reports DedupeInFlight (not DedupeCommitted).
+		if tokDup, stDup := c.Reserve("evt-state", time.Minute); tokDup != 0 || stDup != DedupeInFlight {
+			t.Fatalf("concurrent Reserve while pending = (%d, %v), want (0, DedupeInFlight)", tokDup, stDup)
+		}
+
+		// 3. Wrong token cannot commit or release an active in-flight reservation.
+		if c.Commit("evt-state", tok1+1) {
+			t.Fatal("Commit with wrong token must return false")
+		}
+		if c.Release("evt-state", tok1+1) {
+			t.Fatal("Release with wrong token must return false")
+		}
+		if _, stStill := c.Reserve("evt-state", time.Minute); stStill != DedupeInFlight {
+			t.Fatalf("entry must remain DedupeInFlight after wrong-token Release, got %v", stStill)
+		}
+
+		// 4. Matching token releases a failed pending reservation so retry can reserve again.
+		if !c.Release("evt-state", tok1) {
+			t.Fatal("Release with matching token must return true")
+		}
+		if c.Len() != 0 {
+			t.Fatalf("expected len 0 after Release, got %d", c.Len())
+		}
+
+		// 5. Re-reserve and commit transitions to DedupeCommitted.
+		tok2, status := c.Reserve("evt-state", time.Minute)
+		if status != DedupeReserved || tok2 == 0 || tok2 == tok1 {
+			t.Fatalf("re-Reserve = (%d, %v), want (new non-zero token, DedupeReserved)", tok2, status)
+		}
+		if !c.Commit("evt-state", tok2) {
+			t.Fatal("Commit with matching token must return true")
+		}
+		if tokAfter, stAfter := c.Reserve("evt-state", time.Minute); tokAfter != 0 || stAfter != DedupeCommitted {
+			t.Fatalf("Reserve after Commit = (%d, %v), want (0, DedupeCommitted)", tokAfter, stAfter)
+		}
+
+		// 6. Release must NEVER delete a committed entry (even with the original token).
+		if c.Release("evt-state", tok1) || c.Release("evt-state", tok2) {
+			t.Fatal("Release must not remove a committed entry")
+		}
+		if _, stFinal := c.Reserve("evt-state", time.Minute); stFinal != DedupeCommitted {
+			t.Fatalf("committed entry must remain DedupeCommitted, got %v", stFinal)
+		}
+	})
 }
 
 func TestMemoryDedupeCacheConcurrentRaceSafety(t *testing.T) {

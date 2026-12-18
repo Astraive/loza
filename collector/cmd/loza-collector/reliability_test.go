@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,10 +13,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/processing"
 	"golang.org/x/time/rate"
 )
 
@@ -766,6 +770,76 @@ func TestSpoolReplayQuarantinesDecryptionFailureDistinctly(t *testing.T) {
 	}
 }
 
+type gatedCaptureSink struct {
+	mu      sync.Mutex
+	events  [][]byte
+	gate    chan struct{}
+	entered chan int
+	calls   atomic.Int64
+}
+
+func newGatedCaptureSink() *gatedCaptureSink {
+	return &gatedCaptureSink{
+		gate:    make(chan struct{}),
+		entered: make(chan int, 16),
+	}
+}
+
+func (s *gatedCaptureSink) Name() string { return "gated-capture" }
+
+func (s *gatedCaptureSink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
+	n := int(s.calls.Add(1))
+	s.entered <- n
+	select {
+	case <-s.gate:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	cp := append([]byte(nil), encoded...)
+	s.mu.Lock()
+	s.events = append(s.events, cp)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *gatedCaptureSink) Flush(_ context.Context) error { return nil }
+func (s *gatedCaptureSink) Close(_ context.Context) error { return nil }
+
+func (s *gatedCaptureSink) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.events)
+}
+
+type failFirstNSink struct {
+	failCount atomic.Int64
+	err       error
+	mu        sync.Mutex
+	events    [][]byte
+}
+
+func (s *failFirstNSink) Name() string { return "fail-first-n" }
+
+func (s *failFirstNSink) WriteEvent(_ context.Context, encoded []byte, _ *collectorevent.Event) error {
+	if s.failCount.Add(-1) >= 0 {
+		return s.err
+	}
+	cp := append([]byte(nil), encoded...)
+	s.mu.Lock()
+	s.events = append(s.events, cp)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *failFirstNSink) Flush(_ context.Context) error { return nil }
+func (s *failFirstNSink) Close(_ context.Context) error { return nil }
+
+func (s *failFirstNSink) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.events)
+}
+
 func TestSpoolLargeReplayConcurrentDeliveryInOrder(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.reliabilityMode = "spool"
@@ -1366,5 +1440,825 @@ func TestSpoolBackpressureRespectsRequestContextCancel(t *testing.T) {
 	}
 	if got := sink.deliveredCount(); got != 2 {
 		t.Fatalf("delivered = %d, want 2", got)
+	}
+}
+
+func TestSpoolBackpressureDoesNotDeadlockDeliveryOrShutdown(t *testing.T) {
+	payload := []byte(`{"event_id":"bp-evt","payload":"12345678901234567890"}`)
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 1
+	cfg.maxQueueBytes = int64(len(payload)) // exactly 1 queued payload at a time
+
+	sink := newGatedCaptureSink()
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	// 1st event enters deliveryWorker and blocks in sink.WriteEvent.
+	if err := state.appendAndEnqueueSpool(context.Background(), payload); err != nil {
+		t.Fatalf("enqueue first event: %v", err)
+	}
+	select {
+	case <-sink.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery worker did not start first event")
+	}
+
+	// 2nd event fills both deliveryQueue (size 1) and maxQueueBytes.
+	if err := state.appendAndEnqueueSpool(context.Background(), payload); err != nil {
+		t.Fatalf("enqueue second event: %v", err)
+	}
+
+	// 3rd event blocks on capacity reservation without holding spoolMu.
+	thirdErr := make(chan error, 1)
+	go func() {
+		thirdErr <- state.appendAndEnqueueSpool(context.Background(), payload)
+	}()
+
+	select {
+	case err := <-thirdErr:
+		t.Fatalf("expected 3rd appendAndEnqueueSpool to block under backpressure, got %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	// Release only the 1st event: deliveryWorker must acquire spoolMu in
+	// markSpoolDelivered without deadlocking against the blocked 3rd enqueue.
+	sink.gate <- struct{}{}
+
+	// Wait for 2nd event to enter sink (proving 1st finished markSpoolDelivered)
+	// and for 3rd event to enter the freed queue slot.
+	select {
+	case <-sink.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery worker deadlocked waiting for spoolMu after 1st delivery")
+	}
+	select {
+	case err := <-thirdErr:
+		if err != nil {
+			t.Fatalf("3rd appendAndEnqueueSpool failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("3rd appendAndEnqueueSpool did not resume after queue space freed")
+	}
+
+	// Now block a 4th event on full deliveryQueue + maxQueueBytes and invoke
+	// closeReliability concurrently to verify clean shutdown without deadlock.
+	fourthErr := make(chan error, 1)
+	go func() {
+		fourthErr <- state.appendAndEnqueueSpool(context.Background(), payload)
+	}()
+	time.Sleep(30 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		state.closeReliability()
+		close(closeDone)
+	}()
+
+	select {
+	case err := <-fourthErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected blocked enqueue to abort with context.Canceled on shutdown, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked appendAndEnqueueSpool did not exit on closeReliability")
+	}
+
+	// Allow in-flight 2nd and queued 3rd events to drain so closeReliability finishes.
+	close(sink.gate)
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeReliability did not return within timeout")
+	}
+}
+
+func TestSpoolDLQHandoffAdvancesCheckpointAndCompacts(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.retryEnabled = false
+	cfg.dlqEnabled = true
+	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
+
+	sink := &failFirstNSink{err: errors.New("sink rejected first event")}
+	sink.failCount.Store(1)
+
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	events := []string{
+		`{"event_id":"dlq-head-1","event":"fail"}`,
+		`{"event_id":"dlq-ok-2","event":"ok"}`,
+		`{"event_id":"dlq-ok-3","event":"ok"}`,
+	}
+	for _, ev := range events {
+		rec := httptest.NewRecorder()
+		state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(ev)))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("ingest %s: status=%d want 202", ev, rec.Code)
+		}
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 2 && state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 2 {
+		t.Fatalf("delivered events = %d, want 2", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after compaction", got)
+	}
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("spool file size = %d, want 0", st.Size())
+	}
+	rawDLQ, err := os.ReadFile(cfg.dlqPath)
+	if err != nil {
+		t.Fatalf("read dlq: %v", err)
+	}
+	if !strings.Contains(string(rawDLQ), "dlq-head-1") {
+		t.Fatalf("expected failed event in DLQ, got %s", string(rawDLQ))
+	}
+	state.closeReliability()
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap in logs: %s", logs.String())
+	}
+}
+
+func TestSpoolFailureWithoutDLQRetainsForReplayWithoutCheckpointGap(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.dlqEnabled = false
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 10 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	state1 := &collectorState{
+		cfg:         cfg,
+		ingestSink:  errSink{err: errors.New("sink outage")},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state1.ready.Store(true)
+	state1.sinkHealthy.Store(true)
+	state1.spoolHealthy.Store(true)
+	state1.diskHealthy.Store(true)
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	for _, ev := range []string{
+		`{"event_id":"nodlq-1","event":"a"}`,
+		`{"event_id":"nodlq-2","event":"b"}`,
+	} {
+		rec := httptest.NewRecorder()
+		state1.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(ev)))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("ingest %s: status=%d want 202", ev, rec.Code)
+		}
+	}
+
+	// Wait for at least two failed attempts on the head record to prove it retries
+	// instead of advancing to the second record and causing a checkpoint gap.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if state1.metrics.sinkWriteErrors.Load() >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if state1.metrics.sinkWriteErrors.Load() < 2 {
+		t.Fatalf("expected head-of-line retries while sink is failing, got sinkWriteErrors=%d", state1.metrics.sinkWriteErrors.Load())
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		state1.closeReliability()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closeReliability hung while retrying failed event without DLQ")
+	}
+
+	if state1.spoolProcessedPos != 0 {
+		t.Fatalf("spoolProcessedPos = %d, want 0", state1.spoolProcessedPos)
+	}
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap before restart: %s", logs.String())
+	}
+
+	// Restart with a healthy sink and verify both records replay in order and compact.
+	sink := &capturedSink{}
+	state2 := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability on restart: %v", err)
+	}
+	defer state2.closeReliability()
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 2 && state2.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 2 {
+		t.Fatalf("replayed events = %d, want 2", got)
+	}
+	state2.closeReliability()
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap after restart: %s", logs.String())
+	}
+}
+
+func TestLargeSpoolStartupReplayWithProcessorInitDeliversAllOnceAndCompacts(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 10 * 1024 * 1024
+	cfg.deliveryQueueSize = 4
+	cfg.spoolFsync = false
+
+	const recordCount = 200
+	pad := strings.Repeat("x", 512)
+	var seeded bytes.Buffer
+	for i := 0; i < recordCount; i++ {
+		fmt.Fprintf(&seeded, `{"event_id":"bulk-%03d","pad":"%s"}`+"\n", i, pad)
+	}
+	if seeded.Len() <= 64*1024 {
+		t.Fatalf("seeded spool size = %d, expected > 64KB scanner buffer", seeded.Len())
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, seeded.Bytes(), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	// Match server.go startup order: construct state.processor before initReliability.
+	proc, err := processing.New(processing.Config{
+		DeliveryPolicy: cfg.deliveryPolicy,
+		DLQEnabled:     cfg.dlqEnabled,
+		DLQPath:        cfg.dlqPath,
+	}, sink, nil, nil, state.rng)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	state.processor = proc
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == recordCount && state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != recordCount {
+		t.Fatalf("delivered events = %d, want %d", got, recordCount)
+	}
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("spool file size = %d, want 0 after compaction", st.Size())
+	}
+
+	seen := make(map[string]int, recordCount)
+	sink.mu.Lock()
+	for _, raw := range sink.events {
+		var parsed struct {
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			sink.mu.Unlock()
+			t.Fatalf("unmarshal delivered event: %v", err)
+		}
+		seen[parsed.EventID]++
+	}
+	sink.mu.Unlock()
+
+	for i := 0; i < recordCount; i++ {
+		id := fmt.Sprintf("bulk-%03d", i)
+		if seen[id] != 1 {
+			t.Fatalf("event %s delivered %d times, want 1", id, seen[id])
+		}
+	}
+	state.closeReliability()
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap during startup replay: %s", logs.String())
+	}
+}
+
+func TestSpoolRetryWithDedupeEnabledDoesNotDiscardFailedRecord(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 5 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	sink := &failFirstNSink{err: errors.New("transient sink outage")}
+	sink.failCount.Store(2)
+
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	ev := []byte(`{"event_id":"dedupe-retry-1","event":"must-not-drop"}`)
+	if err := state.appendAndEnqueueSpool(context.Background(), ev); err != nil {
+		t.Fatalf("appendAndEnqueueSpool: %v", err)
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if gotDelivered := sink.Len(); gotDelivered != 1 {
+		t.Fatalf("delivered = %d, want 1 (failed write's dedupe reservation must not discard record)", gotDelivered)
+	}
+	if sink.failCount.Load() >= 0 {
+		t.Fatalf("expected at least 2 transient failures before delivery, remaining failCount=%d", sink.failCount.Load())
+	}
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("spool file size = %d, want 0 after confirmed delivery", st.Size())
+	}
+
+	// A subsequent duplicate with the same event_id after confirmed delivery must still be deduped.
+	dupRes, err := state.processWithProcessor(context.Background(), ev)
+	if err != nil {
+		t.Fatalf("processWithProcessor duplicate: %v", err)
+	}
+	if !dupRes.Accepted || !dupRes.Deduped {
+		t.Fatalf("expected post-delivery duplicate to be deduped, got %+v", dupRes)
+	}
+}
+
+func TestSpoolStartupReplayWithUncommittedDedupeMarkerDoesNotCheckpoint(t *testing.T) {
+	mr := miniredis.RunT(t)
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = true
+	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.dedupeBackend = "redis"
+	cfg.dedupeRedisAddr = mr.Addr()
+	cfg.dedupeRedisPrefix = "replay:dedupe:"
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 10 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	ev := `{"event_id":"startup-uncommitted-1","event":"must-not-checkpoint-unconfirmed"}`
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, []byte(ev+"\n"), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Simulate a crashed process that reserved the dedupe key in Redis before
+	// sink delivery completed (uncommitted pending marker).
+	if err := mr.Set("replay:dedupe:startup-uncommitted-1", "pending:crashed-instance:1"); err != nil {
+		t.Fatalf("seed pending redis marker: %v", err)
+	}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	// Wait through several retry cycles: startup replay must NOT advance the
+	// checkpoint or dump the in-flight record to DLQ while the marker is pending.
+	time.Sleep(80 * time.Millisecond)
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("expected 0 deliveries while pending marker is active, got %d", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got == 0 {
+		t.Fatalf("startup replay must not checkpoint uncommitted record while pending marker is active")
+	}
+	if _, err := os.Stat(cfg.dlqPath); err == nil {
+		rawDLQ, _ := os.ReadFile(cfg.dlqPath)
+		if len(bytes.TrimSpace(rawDLQ)) > 0 {
+			t.Fatalf("in-flight dedupe conflict must not prematurely write to DLQ, got %s", string(rawDLQ))
+		}
+	}
+
+	// Once the stale pending marker expires/clears, startup replay must deliver
+	// the record once, commit the dedupe marker, and compact the spool.
+	mr.Del("replay:dedupe:startup-uncommitted-1")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("sink deliveries = %d, want 1 after pending marker cleared", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after confirmed delivery", got)
+	}
+	if val, err := mr.Get("replay:dedupe:startup-uncommitted-1"); err != nil || val != "committed" {
+		t.Fatalf("expected committed redis marker after delivery, got val=%q err=%v", val, err)
+	}
+}
+
+func TestSpoolStartupReplayWithCommittedDedupeMarkerCheckpointsWithoutRedelivery(t *testing.T) {
+	mr := miniredis.RunT(t)
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.dedupeBackend = "redis"
+	cfg.dedupeRedisAddr = mr.Addr()
+	cfg.dedupeRedisPrefix = "replay:dedupe:"
+	cfg.retryEnabled = false
+
+	ev := `{"event_id":"startup-committed-1","event":"already-delivered-before-crash"}`
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, []byte(ev+"\n"), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Simulate a crash after durable sink delivery committed the dedupe marker
+	// but before .pos was flushed.
+	if err := mr.Set("replay:dedupe:startup-committed-1", "committed"); err != nil {
+		t.Fatalf("seed committed redis marker: %v", err)
+	}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("sink deliveries = %d, want 0 (already committed before crash)", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after checkpointing committed replay", got)
+	}
+}
+
+func TestSpoolStartupReplayWithLegacyRedisMarkerCheckpointsWithoutRedelivery(t *testing.T) {
+	mr := miniredis.RunT(t)
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.dedupeBackend = "redis"
+	cfg.dedupeRedisAddr = mr.Addr()
+	cfg.dedupeRedisPrefix = "replay:dedupe:"
+	cfg.retryEnabled = false
+
+	ev := `{"event_id":"startup-legacy-1","event":"already-delivered-by-old-worker"}`
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, []byte(ev+"\n"), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Simulate an older worker (pre-PR) that confirmed delivery by writing "1"
+	// to the canonical Redis dedupe key.
+	if err := mr.Set("replay:dedupe:startup-legacy-1", "1"); err != nil {
+		t.Fatalf("seed legacy redis marker: %v", err)
+	}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("sink deliveries = %d, want 0 (already confirmed by legacy worker)", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after checkpointing legacy-confirmed replay", got)
+	}
+}
+
+func TestSpoolDLQHandoffFailureDoesNotAdvanceCheckpointEarly(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.dlqEnabled = true
+	dlqDir := filepath.Join(t.TempDir(), "dlq-sub")
+	cfg.dlqPath = filepath.Join(dlqDir, "dlq.ndjson")
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 10 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	state1 := &collectorState{
+		cfg:         cfg,
+		ingestSink:  errSink{err: errors.New("sink outage")},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state1.ready.Store(true)
+	state1.sinkHealthy.Store(true)
+	state1.spoolHealthy.Store(true)
+	state1.diskHealthy.Store(true)
+	if err := state1.ensureProcessor(); err != nil {
+		t.Fatalf("ensure processor: %v", err)
+	}
+	// Simulate an unpersistable DLQ by removing its directory and forcing a
+	// failed RewriteDLQ reopen so WriteDLQ returns false.
+	if err := os.RemoveAll(dlqDir); err != nil {
+		t.Fatalf("remove dlq dir: %v", err)
+	}
+	if err := state1.processor.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected RewriteDLQ reopen to fail after removing dlq dir")
+	}
+
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	for _, ev := range []string{
+		`{"event_id":"dlq-fail-1","event":"a"}`,
+		`{"event_id":"dlq-fail-2","event":"b"}`,
+	} {
+		rec := httptest.NewRecorder()
+		state1.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(ev)))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("ingest %s: status=%d want 202", ev, rec.Code)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if state1.metrics.sinkWriteErrors.Load() >= 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if state1.metrics.sinkWriteErrors.Load() < 4 {
+		t.Fatalf("expected failed sink + DLQ handoff attempts, got sinkWriteErrors=%d", state1.metrics.sinkWriteErrors.Load())
+	}
+
+	state1.closeReliability()
+
+	if state1.spoolProcessedPos != 0 {
+		t.Fatalf("spoolProcessedPos = %d, want 0 when DLQ persistence fails", state1.spoolProcessedPos)
+	}
+	if _, err := os.Stat(cfg.dlqPath); !os.IsNotExist(err) {
+		t.Fatalf("expected DLQ file to remain absent on failed handoff, stat err=%v", err)
+	}
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if st.Size() == 0 {
+		t.Fatal("spool was truncated early despite failed DLQ handoff")
+	}
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap in logs: %s", logs.String())
+	}
+
+	// Restart with a healthy sink and verify both events replay and compact.
+	sink := &capturedSink{}
+	state2 := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability on restart: %v", err)
+	}
+	defer state2.closeReliability()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 2 && state2.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sink.Len(); got != 2 {
+		t.Fatalf("replayed deliveries = %d, want 2", got)
+	}
+	if got := state2.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after replay compaction", got)
 	}
 }

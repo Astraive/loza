@@ -53,7 +53,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +137,35 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 500 error outcome, rejected reply, and fallback request metadata', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-edge').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-edge', logger });
+
+    const req500: any = {
+      method: 'GET',
+      socket: { remoteAddress: '10.0.0.9' },
+    };
+    await simulateFastifyRequest(hook, req500, async () => 503);
+
+    const reqErr: any = {
+      method: 'POST',
+      url: '/fail',
+    };
+    await simulateFastifyRequest(hook, reqErr, async () => {
+      throw new Error('handler exploded');
+    });
+
+    // Also cover invoking without a done callback.
+    hook({ method: 'HEAD', url: '/ping' }, undefined);
+
+    assert.equal(sink.getLength(), 2);
+    const p1 = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(p1.outcome, 'error');
+    const p2 = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(p2.outcome, 'error');
+    assert.equal(p2.error.message, 'handler exploded');
   });
 });

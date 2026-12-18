@@ -27,13 +27,23 @@ fn collector_health() -> bool {
 fn send_raw_envelope(envelope: &Value) -> (u16, String) {
     let client = HTTPClient::with_timeout_ms(5_000);
     let body = serde_json::to_vec(envelope).unwrap();
-    let req = HTTPRequest::new("POST", format!("{}/events", collector_url()))
+    let mut req = HTTPRequest::new("POST", format!("{}/events", collector_url()))
         .with_header(
             "Authorization",
             format!("Bearer {}", env::var("LOZA_API_KEY").unwrap_or_default()),
         )
         .with_header("Content-Type", "application/json")
         .with_body(body);
+    if let Some(env_name) = envelope
+        .get("events")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|ev| ev.get("environment"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        req = req.with_header("X-Loza-Env", env_name);
+    }
     let resp = client.send(&req).unwrap();
     (resp.status_code, resp.body)
 }
