@@ -187,15 +187,54 @@ type LQLCompileRequest struct {
 	Scope      LQLScope              `json:"scope"`
 }
 
-// ParameterizedPlan is the compiler output executed by DuckDB.
+// CompiledParameter preserves the ordered bind parameter name (p0, p1, ...),
+// LQL logical type, and typed Go value emitted by the LQL compiler.
+type CompiledParameter struct {
+	Name        string `json:"name"`
+	LogicalType string `json:"logical_type"`
+	Value       any    `json:"value"`
+}
+
+// ParameterizedPlan is the compiler output executed against a database connection.
 type ParameterizedPlan struct {
-	SQL          string      `json:"sql"`
-	Args         []any       `json:"-"`
-	OutputSchema []LQLColumn `json:"output_schema,omitempty"`
+	SQL          string              `json:"sql"`
+	Args         []any               `json:"-"`
+	Parameters   []CompiledParameter `json:"parameters,omitempty"`
+	OutputSchema []LQLColumn         `json:"output_schema,omitempty"`
 	// Limit is the compiler-enforced maximum result row count. It is threaded
 	// into the row collector so the driver stops materializing rows at the
 	// bound even when the generated SQL has no LIMIT clause.
 	Limit int `json:"limit,omitempty"`
+}
+
+// planExecutionArgs returns the ordered driver arguments for executing plan
+// against backend. For ClickHouse, named parameters are wrapped in
+// database.NamedParameter so ClickHouse binds p0..pN via clickhouse.WithParameters.
+func planExecutionArgs(plan ParameterizedPlan, backend string) []any {
+	isClickHouse := strings.EqualFold(strings.TrimSpace(backend), "clickhouse")
+	if len(plan.Parameters) > 0 {
+		out := make([]any, len(plan.Parameters))
+		for i, param := range plan.Parameters {
+			if isClickHouse {
+				out[i] = database.NamedParameter{Name: param.Name, Value: param.Value}
+			} else {
+				out[i] = param.Value
+			}
+		}
+		return out
+	}
+	if !isClickHouse || len(plan.Args) == 0 {
+		return plan.Args
+	}
+	out := make([]any, len(plan.Args))
+	for i, arg := range plan.Args {
+		if _, ok := arg.(database.NamedParameter); ok {
+			out[i] = arg
+			continue
+		}
+		out[i] = database.NamedParameter{Name: fmt.Sprintf("p%d", i), Value: arg}
+	}
+	return out
 }
 
 // planRowLimit returns the compiler's row bound, falling back to the request's
@@ -287,7 +326,9 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	}
 	requestID := fmt.Sprintf("lql_%d", time.Now().UTC().UnixNano())
 	var req LQLRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.UseNumber()
+	if err := decoder.Decode(&req); err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "payload_too_large"})
@@ -331,7 +372,14 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
 	if err != nil {
 		log.Error().Err(err).Str("request_id", requestID).Msg("failed to synthesize lql schema")
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "lql_compile_failed",
+			"diagnostics": []LQLDiagnostic{{
+				Code:     "invalid_schema",
+				Severity: "error",
+				Message:  err.Error(),
+			}},
+		})
 		return
 	}
 	probeLimit := offset + pageSize + 1
@@ -361,7 +409,8 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
-	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+	execArgs := planExecutionArgs(plan, connection.Backend())
+	if err := database.ValidateQuery(plan.SQL, execArgs...); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "lql_compile_failed",
 			"diagnostics": []LQLDiagnostic{{
@@ -447,7 +496,7 @@ func (s *collectorState) executeLQLPlan(
 		s.queryDB != nil {
 		return s.queryEncryptedPrimaryDuckDB(ctx, connection.Metadata(), scope, plan, requestLimit)
 	}
-	return connection.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, plan.Args...)
+	return connection.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, planExecutionArgs(plan, connection.Backend())...)
 }
 
 func (s *collectorState) queryEncryptedPrimaryDuckDB(
@@ -565,5 +614,5 @@ func (s *collectorState) queryEncryptedPrimaryDuckDB(
 	}
 
 	memConn := &database.SQL{DB: memDB, Info: meta}
-	return memConn.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, plan.Args...)
+	return memConn.QueryWithLimit(ctx, planRowLimit(plan, requestLimit), plan.SQL, planExecutionArgs(plan, meta.Backend)...)
 }

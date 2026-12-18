@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,6 +14,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// NamedParameter carries an explicit bind parameter name (e.g. "p0") and typed
+// Go value for drivers that bind parameters by name (such as ClickHouse).
+type NamedParameter struct {
+	Name  string
+	Value any
+}
 
 // Metadata is safe to expose through the Collector API.
 type Metadata struct {
@@ -235,30 +243,90 @@ func (c *ClickHouse) Query(ctx context.Context, query string, args ...any) (Resu
 	return c.QueryWithLimit(ctx, 0, query, args...)
 }
 func (c *ClickHouse) QueryWithLimit(ctx context.Context, limit int, query string, args ...any) (Result, error) {
-	rows, err := c.Conn.Query(ctx, query, bindClickHouseArgs(query, args)...)
+	if len(args) > 0 {
+		// Internal metadata queries (e.g. system.columns) use positional '?'
+		// placeholders; keep positional forwarding only for those queries.
+		if !containsClickHousePlaceholder(query) && strings.Contains(query, "?") {
+			rows, err := c.Conn.Query(ctx, query, args...)
+			if err != nil {
+				return Result{}, err
+			}
+			return QueryClickHouseRows(rows, limit)
+		}
+		params := make(clickhouse.Parameters, len(args))
+		for i, arg := range args {
+			name := fmt.Sprintf("p%d", i)
+			value := arg
+			switch named := arg.(type) {
+			case NamedParameter:
+				if trimmed := strings.TrimSpace(named.Name); trimmed != "" {
+					name = trimmed
+				}
+				value = named.Value
+			case driver.NamedValue:
+				if trimmed := strings.TrimSpace(named.Name); trimmed != "" {
+					name = trimmed
+				}
+				value = named.Value
+			case sql.NamedArg:
+				if trimmed := strings.TrimSpace(named.Name); trimmed != "" {
+					name = trimmed
+				}
+				value = named.Value
+			}
+			params[name] = formatClickHouseParameter(value)
+		}
+		ctx = clickhouse.Context(ctx, clickhouse.WithParameters(params))
+	}
+	rows, err := c.Conn.Query(ctx, query)
 	if err != nil {
 		return Result{}, err
 	}
 	return QueryClickHouseRows(rows, limit)
 }
 
-// bindClickHouseArgs preserves existing driver.NamedValue / sql.NamedArg
-// bindings and wraps positional values with clickhouse.Named("pN", value)
-// when the query uses ClickHouse {pN:Type} placeholders.
-func bindClickHouseArgs(query string, args []any) []any {
-	if len(args) == 0 || !containsClickHouseNamedPlaceholder(query) {
-		return args
-	}
-	bound := make([]any, len(args))
-	for i, arg := range args {
-		switch arg.(type) {
-		case driver.NamedValue, sql.NamedArg:
-			bound[i] = arg
-		default:
-			bound[i] = clickhouse.Named(fmt.Sprintf("p%d", i), arg)
+func formatClickHouseParameter(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return `\N`
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	case bool:
+		if v {
+			return "true"
 		}
+		return "false"
+	case int:
+		return strconv.FormatInt(int64(v), 10)
+	case int8:
+		return strconv.FormatInt(int64(v), 10)
+	case int16:
+		return strconv.FormatInt(int64(v), 10)
+	case int32:
+		return strconv.FormatInt(int64(v), 10)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case uint:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(v), 10)
+	case uint64:
+		return strconv.FormatUint(v, 10)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'g', -1, 32)
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64)
+	case time.Time:
+		return v.UTC().Format("2006-01-02 15:04:05.999")
+	default:
+		return fmt.Sprint(v)
 	}
-	return bound
 }
 func (c *ClickHouse) Ping(ctx context.Context) error { return c.Conn.Ping(ctx) }
 func (c *ClickHouse) Close(context.Context) error    { return c.Conn.Close() }
@@ -297,8 +365,7 @@ func ValidateQuery(query string, args ...any) error {
 		return fmt.Errorf("query must be read-only")
 	}
 	// Bound arguments must travel through placeholders, never interpolated
-	// into the statement text. Supported drivers use ?, $1, @name, :name,
-	// or ClickHouse {p0:Type}.
+	// into the statement text. Supported drivers use ?, $1, {name:Type}, @name, or :name.
 	if len(args) > 0 && !containsPlaceholder(trimmed) {
 		return fmt.Errorf("query with arguments must use placeholders")
 	}
@@ -306,22 +373,55 @@ func ValidateQuery(query string, args ...any) error {
 }
 
 // containsPlaceholder reports whether sql uses a bind placeholder understood
-// by one of the supported drivers.
+// by one of the supported drivers. Single-quoted string literals and
+// PostgreSQL ::type casts are ignored.
 func containsPlaceholder(sql string) bool {
+	inSingleQuote := false
 	for i := 0; i < len(sql); i++ {
-		switch sql[i] {
+		ch := sql[i]
+		if inSingleQuote {
+			if ch == '\\' && i+1 < len(sql) {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingleQuote = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingleQuote = true
 		case '?':
 			return true
 		case '$':
 			if i+1 < len(sql) && sql[i+1] >= '0' && sql[i+1] <= '9' {
 				return true
 			}
-		case '@', ':':
+		case '{':
+			if end, ok := matchClickHousePlaceholder(sql, i); ok {
+				return true
+			} else if end > i {
+				i = end
+			}
+		case '@':
 			if i+1 < len(sql) && isPlaceholderName(sql[i+1]) {
 				return true
 			}
-		case '{':
-			if matchClickHousePlaceholder(sql, i) {
+		case ':':
+			// Ignore PostgreSQL ::type cast operators and only accept :name
+			// when not part of a cast or identifier.
+			if (i > 0 && sql[i-1] == ':') || (i+1 < len(sql) && sql[i+1] == ':') {
+				continue
+			}
+			if i > 0 && (isPlaceholderNamePart(sql[i-1]) || sql[i-1] == '{') {
+				continue
+			}
+			if i+1 < len(sql) && isPlaceholderName(sql[i+1]) {
 				return true
 			}
 		}
@@ -329,72 +429,110 @@ func containsPlaceholder(sql string) bool {
 	return false
 }
 
-// containsClickHouseNamedPlaceholder reports whether sql contains at least one
-// ClickHouse {name:Type} named bind placeholder.
+// containsClickHouseNamedPlaceholder is an alias for containsClickHousePlaceholder.
 func containsClickHouseNamedPlaceholder(sql string) bool {
+	return containsClickHousePlaceholder(sql)
+}
+
+// containsClickHousePlaceholder reports whether sql contains at least one
+// ClickHouse {name:Type} parameter placeholder outside single-quoted literals.
+func containsClickHousePlaceholder(sql string) bool {
+	inSingleQuote := false
 	for i := 0; i < len(sql); i++ {
-		if sql[i] == '{' && matchClickHousePlaceholder(sql, i) {
-			return true
+		ch := sql[i]
+		if inSingleQuote {
+			if ch == '\\' && i+1 < len(sql) {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingleQuote = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingleQuote = true
+			continue
+		}
+		if ch == '{' {
+			if _, ok := matchClickHousePlaceholder(sql, i); ok {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// matchClickHousePlaceholder reports whether sql[start:] begins with a valid
-// ClickHouse named parameter placeholder of the form {name:Type}, such as
-// {p0:String} or {p1:DateTime64(3)}.
-func matchClickHousePlaceholder(sql string, start int) bool {
+// matchClickHousePlaceholder checks whether sql[start:] begins with a valid
+// ClickHouse parameter placeholder of the form {name:Type} (for example,
+// {p0:String} or {p1:DateTime64(3)}). When sql[start] is '{' and a closing '}'
+// is found but the placeholder is malformed, it returns (closeIdx, false) so
+// callers can skip the malformed block instead of letting ':Type' match ':name'.
+func matchClickHousePlaceholder(sql string, start int) (int, bool) {
 	if start >= len(sql) || sql[start] != '{' {
-		return false
+		return start, false
 	}
-	j := start + 1
-	if j >= len(sql) || !isPlaceholderName(sql[j]) {
-		return false
+	closeIdx := strings.IndexByte(sql[start+1:], '}')
+	if closeIdx < 0 {
+		return len(sql) - 1, false
 	}
-	j++
-	for j < len(sql) && isPlaceholderNameChar(sql[j]) {
-		j++
+	closeIdx += start + 1
+	inner := sql[start+1 : closeIdx]
+	colon := strings.IndexByte(inner, ':')
+	if colon <= 0 || colon == len(inner)-1 {
+		return closeIdx, false
 	}
-	if j >= len(sql) || sql[j] != ':' {
-		return false
+	name := inner[:colon]
+	typ := strings.TrimSpace(inner[colon+1:])
+	if !isPlaceholderName(name[0]) {
+		return closeIdx, false
 	}
-	j++
-	if j >= len(sql) || !isASCIIAlpha(sql[j]) {
+	for i := 1; i < len(name); i++ {
+		if !isPlaceholderNamePart(name[i]) {
+			return closeIdx, false
+		}
+	}
+	if !isValidClickHouseParamType(typ) {
+		return closeIdx, false
+	}
+	return closeIdx, true
+}
+
+func isValidClickHouseParamType(typ string) bool {
+	if len(typ) == 0 || ((typ[0] < 'a' || typ[0] > 'z') && (typ[0] < 'A' || typ[0] > 'Z')) {
 		return false
 	}
 	depth := 0
-	for j < len(sql) {
-		b := sql[j]
-		if b == '}' {
-			return depth == 0
-		}
-		if b == '(' {
+	for i := 0; i < len(typ); i++ {
+		b := typ[i]
+		switch {
+		case isPlaceholderNamePart(b) || b == ' ' || b == ',':
+		case b == '(':
 			depth++
-		} else if b == ')' {
-			if depth == 0 {
+		case b == ')':
+			depth--
+			if depth < 0 {
 				return false
 			}
-			depth--
-		} else if !isClickHouseTypeChar(b) {
+		default:
 			return false
 		}
-		j++
 	}
-	return false
+	return depth == 0
 }
 
 func isPlaceholderName(b byte) bool {
 	return b == '_' || isASCIIAlpha(b)
 }
 
-func isPlaceholderNameChar(b byte) bool {
-	return isPlaceholderName(b) || (b >= '0' && b <= '9')
-}
-
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-func isClickHouseTypeChar(b byte) bool {
-	return isPlaceholderNameChar(b) || b == ',' || b == ' '
+func isPlaceholderNamePart(b byte) bool {
+	return isPlaceholderName(b) || (b >= '0' && b <= '9')
 }

@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -797,6 +798,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		db:   db,
 		meta: database.Metadata{Name: "primary", Backend: "duckdb"},
 	}
+	compiler := &eventsRecordingLQLCompiler{
+		compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+			if eventID, ok := req.Parameters["event_id"]; ok {
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{req.Scope.Collector, req.Scope.Environment, eventID.Value, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			}
+			return ParameterizedPlan{
+				SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+				Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+				Limit: req.Limit,
+			}, nil
+		},
+	}
 	state := &collectorState{
 		cfg: collectorConfig{
 			authEnabled: false,
@@ -804,7 +821,7 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		},
 		queryDB:         db,
 		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+		lqlCompiler:     compiler,
 	}
 
 	mux := http.NewServeMux()
@@ -813,8 +830,8 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			next(w, r.WithContext(publichttp.WithAuthorizedCollector(r.Context(), "collector-a", "production")))
 		}
 	}
-	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
-	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+	mux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /collectors/{collector}/query", withScope(state.HandleQuery))
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -852,7 +869,28 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	})
 
-	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
+	t.Run("debug_event_uses_scoped_lql", func(t *testing.T) {
+		debugOut, err := runCLI("debug", "event", "a-1")
+		if err != nil {
+			t.Fatalf("loza debug event failed: %v\n%s", err, string(debugOut))
+		}
+		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
+			t.Fatalf("unexpected debug event output: %s", string(debugOut))
+		}
+		if strings.Contains(string(debugOut), "staging-checkout") || strings.Contains(string(debugOut), "collector-b") {
+			t.Fatalf("debug event leaked out-of-scope data: %s", string(debugOut))
+		}
+
+		missingOut, err := runCLI("debug", "event", "b-1")
+		if err != nil {
+			t.Fatalf("loza debug event for cross-collector ID failed: %v\n%s", err, string(missingOut))
+		}
+		if !strings.Contains(string(missingOut), "Event not found") {
+			t.Fatalf("expected Event not found for cross-collector event_id, got: %s", string(missingOut))
+		}
+	})
+
+	t.Run("export_succeeds_with_lql_disabled", func(t *testing.T) {
 		state.lqlCompiler = nil
 
 		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
@@ -883,35 +921,16 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		if exported != 2 {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
-
-		debugOut, err := runCLI("debug", "event", "a-1")
-		if err != nil {
-			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
-		}
-		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
-			t.Fatalf("unexpected debug event output: %s", string(debugOut))
-		}
-		if strings.Contains(string(debugOut), "staging-checkout") || strings.Contains(string(debugOut), "collector-b") {
-			t.Fatalf("debug event leaked out-of-scope data: %s", string(debugOut))
-		}
-
-		missingOut, err := runCLI("debug", "event", "b-1")
-		if err != nil {
-			t.Fatalf("loza debug event for cross-collector ID failed: %v\n%s", err, string(missingOut))
-		}
-		if !strings.Contains(string(missingOut), "Event not found") {
-			t.Fatalf("expected Event not found for cross-collector event_id, got: %s", string(missingOut))
-		}
 	})
 
-	t.Run("raw_sql_exits_nonzero_with_lql_guidance", func(t *testing.T) {
+	t.Run("raw_sql_exits_nonzero", func(t *testing.T) {
 		out, err := runCLI("query", "-q", "SELECT * FROM events", "--raw-sql")
 		if err == nil {
 			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
 		}
 		msg := string(out)
-		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
-			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		if !strings.Contains(msg, "flag provided but not defined: -raw-sql") {
+			t.Fatalf("expected removed --raw-sql flag error, got: %s", msg)
 		}
 	})
 }
@@ -998,6 +1017,110 @@ func TestHandleLQLQueryRespectsStricterPlanLimit(t *testing.T) {
 	}
 	if connection.lastLimit != 3 {
 		t.Fatalf("connection limit = %d, want plan limit 3", connection.lastLimit)
+	}
+}
+
+type capturingLQLCompiler struct {
+	lastReq LQLCompileRequest
+	plan    ParameterizedPlan
+}
+
+func (c *capturingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
+	c.lastReq = req
+	if c.plan.SQL == "" {
+		return ParameterizedPlan{SQL: "SELECT value", Args: []any{}, Limit: req.Limit}, nil
+	}
+	return c.plan, nil
+}
+func (*capturingLQLCompiler) Close(context.Context) error { return nil }
+
+func TestHandleLQLQuerySynthesizesSchemaAndPreservesInt64AndNamedParams(t *testing.T) {
+	connection := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "ch", Backend: "clickhouse"},
+	}
+	compiler := &capturingLQLCompiler{
+		plan: ParameterizedPlan{
+			SQL: "SELECT 1 FROM `loza_events` WHERE JSONExtractString(`loza_events`.`raw`, 'status_code') = {p0:Int64}",
+			Parameters: []CompiledParameter{
+				{Name: "p0", LogicalType: "int", Value: int64(9007199254740993)},
+			},
+			Args:  []any{int64(9007199254740993)},
+			Limit: 10,
+		},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "ch",
+				backend:      "clickhouse",
+				queryTimeout: time.Second,
+			}},
+		},
+		databaseConnections: map[string]database.Connection{"ch": connection},
+		lqlCompiler:         compiler,
+	}
+
+	body := `{"connection":"ch","query":"from events | where status_code == $code","parameters":{"code":{"type":"int","value":9007199254740993}},"limit":10}`
+	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(body))
+	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+	recorder := httptest.NewRecorder()
+
+	state.HandleLQLQuery(recorder, request)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body=%s", recorder.Code, recorder.Body.String())
+	}
+	num, ok := compiler.lastReq.Parameters["code"].Value.(json.Number)
+	if !ok || num.String() != "9007199254740993" {
+		t.Fatalf("decoded parameter = %T(%#v), want json.Number(9007199254740993)", compiler.lastReq.Parameters["code"].Value, compiler.lastReq.Parameters["code"].Value)
+	}
+	if compiler.lastReq.Schema == nil {
+		t.Fatal("expected non-null synthesized v1 schema in Compile request")
+	}
+	events, ok := compiler.lastReq.Schema.Sources["events"]
+	if !ok {
+		t.Fatalf("schema missing events source: %#v", compiler.lastReq.Schema.Sources)
+	}
+	if events.Physical != "loza_events" {
+		t.Fatalf("schema physical table = %q, want loza_events", events.Physical)
+	}
+	wantArgs := []any{database.NamedParameter{Name: "p0", Value: int64(9007199254740993)}}
+	if !reflect.DeepEqual(connection.lastArgs, wantArgs) {
+		t.Fatalf("connection args = %#v, want %#v", connection.lastArgs, wantArgs)
+	}
+}
+
+func TestHandleLQLQueryRejectsUnsafeSchemaIdentifiers(t *testing.T) {
+	connection := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "pg", Backend: "postgres"},
+	}
+	compiler := &capturingLQLCompiler{}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled: false,
+			databaseConnections: []databaseConnectionConfig{{
+				name:         "pg",
+				backend:      "postgres",
+				table:        "loza_events; DROP TABLE users",
+				queryTimeout: time.Second,
+			}},
+		},
+		databaseConnections: map[string]database.Connection{"pg": connection},
+		lqlCompiler:         compiler,
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(`{"connection":"pg","query":"from events"}`))
+	request = request.WithContext(publichttp.WithAuthorizedCollector(request.Context(), "acme", "prod"))
+	recorder := httptest.NewRecorder()
+
+	state.HandleLQLQuery(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400; body=%s", recorder.Code, recorder.Body.String())
+	}
+	if connection.queries != 0 {
+		t.Fatalf("unsafe schema should not reach database, got %d queries", connection.queries)
 	}
 }
 

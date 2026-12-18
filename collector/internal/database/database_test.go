@@ -439,6 +439,8 @@ func TestValidateQuery(t *testing.T) {
 		{name: "positional postgres placeholder", query: "SELECT * FROM events WHERE name = $1", args: []any{"acme"}, wantErr: false},
 		{name: "question placeholder", query: "SELECT * FROM events WHERE name = ?", args: []any{"acme"}, wantErr: false},
 		{name: "named placeholder", query: "SELECT * FROM events WHERE name = @name", args: []any{"acme"}, wantErr: false},
+		{name: "clickhouse typed placeholder", query: "SELECT * FROM loza_events WHERE JSONExtractString(`loza_events`.`raw`, 'collector') = {p0:String}", args: []any{"acme"}, wantErr: false},
+		{name: "clickhouse datetime64 placeholder", query: "SELECT * FROM loza_events WHERE ts >= {p0:DateTime64(3)} LIMIT {p1:Int64}", args: []any{"2026-01-01T00:00:00Z", int64(10)}, wantErr: false},
 		{name: "clickhouse named string placeholder", query: "SELECT * FROM loza_events WHERE JSONExtractString(`raw`, 'service') = {p0:String}", args: []any{clickhouse.Named("p0", "api")}, wantErr: false},
 		{name: "clickhouse named int placeholder", query: "SELECT * FROM loza_events LIMIT {p0:Int64}", args: []any{clickhouse.Named("p0", int64(10))}, wantErr: false},
 		{name: "clickhouse named parameterized type placeholder", query: "SELECT * FROM loza_events WHERE ts > {p0:DateTime64(3)}", args: []any{clickhouse.Named("p0", "2026-01-01T00:00:00Z")}, wantErr: false},
@@ -449,6 +451,11 @@ func TestValidateQuery(t *testing.T) {
 		{name: "update", query: "UPDATE events SET name = ?", args: []any{"x"}, wantErr: true},
 		{name: "drop", query: "DROP TABLE events", wantErr: true},
 		{name: "args without placeholder", query: "SELECT 'literal-value'", args: []any{"injected"}, wantErr: true},
+		{name: "postgres cast is not a placeholder", query: "SELECT (raw::jsonb ->> 'service') FROM loza_events", args: []any{"injected"}, wantErr: true},
+		{name: "malformed clickhouse placeholder missing name", query: "SELECT * FROM loza_events WHERE x = {:String}", args: []any{"acme"}, wantErr: true},
+		{name: "malformed clickhouse placeholder numeric name", query: "SELECT * FROM loza_events WHERE x = {123:String}", args: []any{"acme"}, wantErr: true},
+		{name: "malformed clickhouse placeholder missing type", query: "SELECT * FROM loza_events WHERE x = {p0:}", args: []any{"acme"}, wantErr: true},
+		{name: "quoted clickhouse placeholder is literal", query: "SELECT '{p0:String}' FROM loza_events", args: []any{"acme"}, wantErr: true},
 		{name: "args with empty braces", query: "SELECT '{}'", args: []any{"injected"}, wantErr: true},
 		{name: "args with json object literal", query: `SELECT '{"key": "val"}'`, args: []any{"injected"}, wantErr: true},
 	}
@@ -463,58 +470,102 @@ func TestValidateQuery(t *testing.T) {
 	}
 }
 
-type stubDriverRows struct {
-	chdriver.Rows
-	*fakeClickHouseRows
-}
-
-func (s *stubDriverRows) Columns() []string { return s.fakeClickHouseRows.Columns() }
-func (s *stubDriverRows) ColumnTypes() []chdriver.ColumnType {
-	return s.fakeClickHouseRows.ColumnTypes()
-}
-func (s *stubDriverRows) Next() bool             { return s.fakeClickHouseRows.Next() }
-func (s *stubDriverRows) Scan(dest ...any) error { return s.fakeClickHouseRows.Scan(dest...) }
-func (s *stubDriverRows) Err() error             { return s.fakeClickHouseRows.Err() }
-func (s *stubDriverRows) Close() error           { return s.fakeClickHouseRows.Close() }
-
 type recordingClickHouseConn struct {
 	chdriver.Conn
+	gotCtx   context.Context
 	gotQuery string
 	gotArgs  []any
 	rows     chdriver.Rows
 }
 
-func (c *recordingClickHouseConn) Query(_ context.Context, query string, args ...any) (chdriver.Rows, error) {
+func (c *recordingClickHouseConn) Query(ctx context.Context, query string, args ...any) (chdriver.Rows, error) {
+	c.gotCtx = ctx
 	c.gotQuery = query
 	c.gotArgs = append([]any(nil), args...)
-	return c.rows, nil
+	if c.rows != nil {
+		return c.rows, nil
+	}
+	return &recordingClickHouseRows{}, nil
 }
 
-func TestClickHouseQueryWithLimitBindsNamedParameters(t *testing.T) {
-	t.Run("preserves existing clickhouse.Named arguments", func(t *testing.T) {
-		conn := &recordingClickHouseConn{rows: &stubDriverRows{fakeClickHouseRows: clickHouseFixture(nil)}}
-		ch := &ClickHouse{Conn: conn, Info: Metadata{Backend: "clickhouse"}}
-		named := []any{clickhouse.Named("p0", "api"), clickhouse.Named("p1", int64(5))}
-		_, err := ch.QueryWithLimit(context.Background(), 5, "SELECT * FROM `loza_events` WHERE JSONExtractString(`raw`, 'service') = {p0:String} LIMIT {p1:Int64}", named...)
-		require.NoError(t, err)
-		require.Equal(t, named, conn.gotArgs)
-	})
+type recordingClickHouseRows struct {
+	chdriver.Rows
+	closed bool
+}
 
-	t.Run("wraps positional arguments for {pN:Type} placeholders", func(t *testing.T) {
-		conn := &recordingClickHouseConn{rows: &stubDriverRows{fakeClickHouseRows: clickHouseFixture(nil)}}
-		ch := &ClickHouse{Conn: conn, Info: Metadata{Backend: "clickhouse"}}
-		_, err := ch.QueryWithLimit(context.Background(), 5, "SELECT * FROM `loza_events` WHERE JSONExtractString(`raw`, 'service') = {p0:String} LIMIT {p1:Int64}", "api", int64(5))
-		require.NoError(t, err)
-		require.Equal(t, []any{clickhouse.Named("p0", "api"), clickhouse.Named("p1", int64(5))}, conn.gotArgs)
-	})
+func (r *recordingClickHouseRows) Columns() []string                  { return []string{"ok"} }
+func (r *recordingClickHouseRows) ColumnTypes() []chdriver.ColumnType { return nil }
+func (r *recordingClickHouseRows) Next() bool                         { return false }
+func (r *recordingClickHouseRows) Scan(...any) error                  { return nil }
+func (r *recordingClickHouseRows) Err() error                         { return nil }
+func (r *recordingClickHouseRows) Close() error                       { r.closed = true; return nil }
 
-	t.Run("keeps positional arguments for question-mark placeholders", func(t *testing.T) {
-		conn := &recordingClickHouseConn{rows: &stubDriverRows{fakeClickHouseRows: clickHouseFixture(nil)}}
-		ch := &ClickHouse{Conn: conn, Info: Metadata{Backend: "clickhouse"}}
-		_, err := ch.QueryWithLimit(context.Background(), 5, "SELECT * FROM `loza_events` WHERE raw = ?", "api")
-		require.NoError(t, err)
-		require.Equal(t, []any{"api"}, conn.gotArgs)
+func extractClickHouseParameters(t *testing.T, ctx context.Context) map[string]string {
+	t.Helper()
+	var captured map[string]string
+	_ = clickhouse.Context(ctx, func(o *clickhouse.QueryOptions) error {
+		field := reflect.ValueOf(o).Elem().FieldByName("parameters")
+		if !field.IsValid() || field.IsNil() {
+			return nil
+		}
+		captured = make(map[string]string, field.Len())
+		iter := field.MapRange()
+		for iter.Next() {
+			captured[iter.Key().String()] = iter.Value().String()
+		}
+		return nil
 	})
+	return captured
+}
+
+func TestClickHouseQueryWithLimitBindsNamedParametersInContext(t *testing.T) {
+	conn := &recordingClickHouseConn{}
+	ch := &ClickHouse{Conn: conn, Info: Metadata{Name: "ch", Backend: "clickhouse"}}
+
+	query := "SELECT JSONExtractString(`loza_events`.`raw`, 'event') FROM `loza_events` WHERE JSONExtractString(`loza_events`.`raw`, 'collector') = {p0:String} AND JSONExtractString(`loza_events`.`raw`, 'status_code') = {p1:Int64} AND JSONExtractString(`loza_events`.`raw`, 'partial') = {p2:Bool} LIMIT {p3:Int64}"
+	_, err := ch.QueryWithLimit(context.Background(), 10, query, "acme", int64(9007199254740993), true, int64(10))
+	require.NoError(t, err)
+	require.Empty(t, conn.gotArgs, "ClickHouse.QueryWithLimit must not forward positional args to Conn.Query")
+
+	params := extractClickHouseParameters(t, conn.gotCtx)
+	require.Equal(t, map[string]string{
+		"p0": "acme",
+		"p1": "9007199254740993",
+		"p2": "true",
+		"p3": "10",
+	}, params)
+}
+
+func TestClickHouseQueryWithLimitHonorsExplicitNamedParameters(t *testing.T) {
+	conn := &recordingClickHouseConn{}
+	ch := &ClickHouse{Conn: conn, Info: Metadata{Name: "ch", Backend: "clickhouse"}}
+
+	query := "SELECT 1 FROM `loza_events` WHERE a = {p0:String} AND b = {p1:Float64} AND c = {p2:String} AND d = {p3:Int64}"
+	_, err := ch.QueryWithLimit(context.Background(), 5, query,
+		NamedParameter{Name: "p0", Value: "prod"},
+		NamedParameter{Name: "p1", Value: float64(3.25)},
+		clickhouse.Named("p2", "api"),
+		sql.Named("p3", int64(7)),
+	)
+	require.NoError(t, err)
+	require.Empty(t, conn.gotArgs)
+	require.Equal(t, map[string]string{
+		"p0": "prod",
+		"p1": "3.25",
+		"p2": "api",
+		"p3": "7",
+	}, extractClickHouseParameters(t, conn.gotCtx))
+}
+
+func TestClickHouseQueryWithLimitPreservesPositionalQuestionPlaceholders(t *testing.T) {
+	conn := &recordingClickHouseConn{}
+	ch := &ClickHouse{Conn: conn, Info: Metadata{Name: "ch", Backend: "clickhouse"}}
+
+	query := "SELECT name, type FROM system.columns WHERE table = ? ORDER BY position"
+	_, err := ch.QueryWithLimit(context.Background(), 500, query, "loza_events")
+	require.NoError(t, err)
+	require.Equal(t, []any{"loza_events"}, conn.gotArgs)
+	require.Empty(t, extractClickHouseParameters(t, conn.gotCtx))
 }
 
 func TestContainsClickHouseNamedPlaceholder(t *testing.T) {

@@ -233,7 +233,7 @@ func isSafeLQLSchemaName(name string) bool {
 
 // isValidLQLIdent mirrors lql/src/schema.rs:is_valid_ident.
 func isValidLQLIdent(value string) bool {
-	if value == "" {
+	if value == "" || len(value) > lqlMaxSchemaNameLen {
 		return false
 	}
 	for i := 0; i < len(value); i++ {
@@ -255,7 +255,7 @@ func isValidLQLIdent(value string) bool {
 
 // isValidLQLFieldName mirrors lql/src/schema.rs:is_valid_field_name.
 func isValidLQLFieldName(value string) bool {
-	if value == "" {
+	if value == "" || len(value) > lqlMaxSchemaNameLen {
 		return false
 	}
 	for _, segment := range strings.Split(value, ".") {
@@ -302,13 +302,28 @@ func sqlTypeToLQLFieldType(sqlType string) string {
 	}
 }
 
+// buildConnectionLQLSchema synthesizes an unencrypted raw-JSON v1 LQL schema
+// document for the given connection configuration, mapping configured columns
+// as projections and falling back to rawColumn for remaining canonical fields.
+func buildConnectionLQLSchema(backend string, connCfg databaseConnectionConfig) (*LQLSchemaDocument, error) {
+	return buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     backend,
+		Table:       connCfg.table,
+		RawColumn:   connCfg.rawColumn,
+		StoreRaw:    true,
+		EncryptRaw:  false,
+		Schema:      connCfg.schema,
+		ColumnTypes: connCfg.columnTypes,
+	})
+}
+
 func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 	backend := strings.ToLower(strings.TrimSpace(input.Backend))
 	table := strings.TrimSpace(input.Table)
 	if table == "" {
 		table = defaultTableForBackend(backend)
 	}
-	if !isSafeLQLSchemaName(table) {
+	if !isSafeLQLSchemaName(table) || !isValidLQLFieldName(table) {
 		return nil, fmt.Errorf("lql schema: unsafe physical table name %q", table)
 	}
 

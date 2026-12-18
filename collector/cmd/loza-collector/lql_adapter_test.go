@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ClickHouse/clickhouse-go/v2"
 	chdriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/astraive/loza/collector/internal/database"
 	_ "github.com/marcboeker/go-duckdb"
@@ -1860,15 +1860,22 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 	if len(plan.Args) != 2 {
 		t.Fatalf("len(Args) = %d, want 2: %#v", len(plan.Args), plan.Args)
 	}
-	wantArg0 := clickhouse.Named("p0", "api")
-	wantArg1 := clickhouse.Named("p1", int64(5))
-	if plan.Args[0] != wantArg0 {
-		t.Fatalf("Args[0] = %#v, want %#v", plan.Args[0], wantArg0)
+	wantParams := []CompiledParameter{
+		{Name: "p0", LogicalType: "string", Value: "api"},
+		{Name: "p1", LogicalType: "int", Value: int64(5)},
 	}
-	if plan.Args[1] != wantArg1 {
-		t.Fatalf("Args[1] = %#v, want %#v", plan.Args[1], wantArg1)
+	if !reflect.DeepEqual(plan.Parameters, wantParams) {
+		t.Fatalf("Parameters = %#v, want %#v", plan.Parameters, wantParams)
 	}
-	if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+	execArgs := planExecutionArgs(plan, "clickhouse")
+	wantExecArgs := []any{
+		database.NamedParameter{Name: "p0", Value: "api"},
+		database.NamedParameter{Name: "p1", Value: int64(5)},
+	}
+	if !reflect.DeepEqual(execArgs, wantExecArgs) {
+		t.Fatalf("planExecutionArgs = %#v, want %#v", execArgs, wantExecArgs)
+	}
+	if err := database.ValidateQuery(plan.SQL, execArgs...); err != nil {
 		t.Fatalf("ValidateQuery rejected compiled ClickHouse plan: %v\nSQL: %s", err, plan.SQL)
 	}
 
@@ -1999,6 +2006,223 @@ func TestResolveLQLBinaryReturnsActionableErrorWhenAbsent(t *testing.T) {
 	if !strings.Contains(err.Error(), "lql.enabled: false") {
 		t.Fatalf("expected error to mention lql.enabled: false, got: %v", err)
 	}
+}
+
+func TestLQLStdioCompilerDecodesTypedParametersAndPreservesInt64Precision(t *testing.T) {
+	reply := `{"id":1,"result":{"plan":{"sql":"SELECT * FROM \"loza_events\" WHERE a = $1 AND b = $2 AND c = $3 AND d = $4 AND e = $5 AND f = $6 AND g = $7","parameters":[{"logical_type":"int","value":9007199254740993},{"logical_type":"duration","value":5000},{"logical_type":"float","value":3.5},{"logical_type":"decimal","value":12.25},{"logical_type":"bool","value":true},{"logical_type":"string","value":"acme"},{"logical_type":"timestamp","value":"2026-01-01T00:00:00Z"}],"output_schema":[]}}}`
+	worker, written := newFramedTestWorker(t, []string{reply}, 0)
+	worker.cmd = &exec.Cmd{}
+	worker.timeout = time.Second
+	idle := make(chan *lqlStdioWorker, 1)
+	idle <- worker
+	compiler := &lqlStdioPool{
+		workers: []*lqlStdioWorker{worker},
+		idle:    idle,
+		closeCh: make(chan struct{}),
+	}
+
+	schemaDoc, err := buildConnectionLQLSchema("postgres", databaseConnectionConfig{
+		backend:   "postgres",
+		table:     "custom_events",
+		rawColumn: "payload",
+		schema:    map[string]string{"lvl": "level"},
+	})
+	if err != nil {
+		t.Fatalf("buildConnectionLQLSchema: %v", err)
+	}
+
+	plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: "from events | where status_code = $code",
+		Target: "postgres",
+		Limit:  10,
+		Parameters: map[string]QueryValue{
+			"code": {Type: "int", Value: json.Number("9007199254740993")},
+		},
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+		Schema: schemaDoc,
+	})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	// Verify exact Go types and ordered parameter metadata (p0..p6).
+	wantParams := []CompiledParameter{
+		{Name: "p0", LogicalType: "int", Value: int64(9007199254740993)},
+		{Name: "p1", LogicalType: "duration", Value: int64(5000)},
+		{Name: "p2", LogicalType: "float", Value: float64(3.5)},
+		{Name: "p3", LogicalType: "decimal", Value: float64(12.25)},
+		{Name: "p4", LogicalType: "bool", Value: true},
+		{Name: "p5", LogicalType: "string", Value: "acme"},
+		{Name: "p6", LogicalType: "timestamp", Value: "2026-01-01T00:00:00Z"},
+	}
+	if !reflect.DeepEqual(plan.Parameters, wantParams) {
+		t.Fatalf("plan.Parameters = %#v, want %#v", plan.Parameters, wantParams)
+	}
+	for i, want := range wantParams {
+		if reflect.TypeOf(plan.Args[i]) != reflect.TypeOf(want.Value) || !reflect.DeepEqual(plan.Args[i], want.Value) {
+			t.Fatalf("plan.Args[%d] = %T(%#v), want %T(%#v)", i, plan.Args[i], plan.Args[i], want.Value, want.Value)
+		}
+	}
+
+	// Verify non-null v1 schema document and exact integer parameter were sent in the RPC request.
+	var rpcReq struct {
+		Params struct {
+			Parameters map[string]struct {
+				Type  string      `json:"type"`
+				Value json.Number `json:"value"`
+			} `json:"parameters"`
+			Schema map[string]any `json:"schema"`
+		} `json:"params"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(written.Bytes()))
+	dec.UseNumber()
+	if err := dec.Decode(&rpcReq); err != nil {
+		t.Fatalf("decode RPC request: %v", err)
+	}
+	if got := rpcReq.Params.Parameters["code"].Value.String(); got != "9007199254740993" {
+		t.Fatalf("RPC parameter code = %q, want 9007199254740993", got)
+	}
+	if rpcReq.Params.Schema == nil {
+		t.Fatal("RPC request sent null schema, want non-null v1 schema document")
+	}
+	if rpcReq.Params.Schema["schema_version"] != "v1" {
+		t.Fatalf("schema_version = %v, want v1", rpcReq.Params.Schema["schema_version"])
+	}
+	events := rpcReq.Params.Schema["sources"].(map[string]any)["events"].(map[string]any)
+	if events["physical"] != "custom_events" {
+		t.Fatalf("schema physical table = %v, want custom_events", events["physical"])
+	}
+}
+
+func TestLQLStdioCompilerLiveConnectionSchemasAndTypedParams(t *testing.T) {
+	binary := testLQLBinary(t)
+	cfg := testLQLConfig(t, binary)
+	// Allow testing against a locally built lql binary regardless of pinned release version.
+	cfg.lqlExpectedCompiler = ""
+	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(context.Background())
+
+	t.Run("default postgres connection compiles against loza_events raw only", func(t *testing.T) {
+		schemaDoc, err := buildConnectionLQLSchema("postgres", databaseConnectionConfig{backend: "postgres"})
+		if err != nil {
+			t.Fatalf("buildConnectionLQLSchema: %v", err)
+		}
+		plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: `from events | where level = "error" and status_code = $code | project event, level, status_code | take 10`,
+			Target: "postgres",
+			Limit:  10,
+			Parameters: map[string]QueryValue{
+				"code": {Type: "int", Value: json.Number("9007199254740993")},
+			},
+			Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+			Schema: schemaDoc,
+		})
+		if err != nil {
+			t.Fatalf("Compile postgres default: %v", err)
+		}
+		if !strings.Contains(plan.SQL, `"loza_events"`) {
+			t.Fatalf("expected SQL to reference loza_events, got: %s", plan.SQL)
+		}
+		if !strings.Contains(plan.SQL, `"raw"::jsonb`) {
+			t.Fatalf("expected SQL to extract from raw::jsonb, got: %s", plan.SQL)
+		}
+		if strings.Contains(plan.SQL, `"loza_events"."level"`) || strings.Contains(plan.SQL, `"loza_events"."status_code"`) || strings.Contains(plan.SQL, `"loza_events"."event_name"`) {
+			t.Fatalf("SQL referenced non-existent projected columns on default loza_events table: %s", plan.SQL)
+		}
+		foundBigInt := false
+		for _, p := range plan.Parameters {
+			if v, ok := p.Value.(int64); ok && v == int64(9007199254740993) {
+				foundBigInt = true
+			}
+		}
+		if !foundBigInt {
+			t.Fatalf("expected exact int64(9007199254740993) in plan.Parameters, got %#v", plan.Parameters)
+		}
+		if err := database.ValidateQuery(plan.SQL, planExecutionArgs(plan, "postgres")...); err != nil {
+			t.Fatalf("ValidateQuery(postgres): %v\nSQL: %s", err, plan.SQL)
+		}
+	})
+
+	t.Run("default clickhouse connection compiles against loza_events raw with typed placeholders", func(t *testing.T) {
+		schemaDoc, err := buildConnectionLQLSchema("clickhouse", databaseConnectionConfig{backend: "clickhouse"})
+		if err != nil {
+			t.Fatalf("buildConnectionLQLSchema: %v", err)
+		}
+		plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: `from events | where level = "error" and status_code = $code | project event, level, status_code | take 10`,
+			Target: "clickhouse",
+			Limit:  10,
+			Parameters: map[string]QueryValue{
+				"code": {Type: "int", Value: json.Number("9007199254740993")},
+			},
+			Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+			Schema: schemaDoc,
+		})
+		if err != nil {
+			t.Fatalf("Compile clickhouse default: %v", err)
+		}
+		if !strings.Contains(plan.SQL, "`loza_events`") {
+			t.Fatalf("expected SQL to reference loza_events, got: %s", plan.SQL)
+		}
+		if !strings.Contains(plan.SQL, "JSONExtractString(`loza_events`.`raw`") {
+			t.Fatalf("expected SQL to extract from raw column, got: %s", plan.SQL)
+		}
+		if strings.Contains(plan.SQL, "`loza_events`.`level`") || strings.Contains(plan.SQL, "`loza_events`.`status_code`") || strings.Contains(plan.SQL, "`loza_events`.`event_name`") {
+			t.Fatalf("SQL referenced non-existent projected columns on default loza_events table: %s", plan.SQL)
+		}
+		if !strings.Contains(plan.SQL, "{p0:String}") {
+			t.Fatalf("expected ClickHouse {p0:String} placeholder in SQL, got: %s", plan.SQL)
+		}
+		foundBigInt := false
+		for _, p := range plan.Parameters {
+			if v, ok := p.Value.(int64); ok && v == int64(9007199254740993) {
+				foundBigInt = true
+			}
+		}
+		if !foundBigInt {
+			t.Fatalf("expected exact int64(9007199254740993) in plan.Parameters, got %#v", plan.Parameters)
+		}
+		if err := database.ValidateQuery(plan.SQL, planExecutionArgs(plan, "clickhouse")...); err != nil {
+			t.Fatalf("ValidateQuery(clickhouse): %v\nSQL: %s", err, plan.SQL)
+		}
+	})
+
+	t.Run("custom table and projected columns compile cleanly", func(t *testing.T) {
+		schemaDoc, err := buildConnectionLQLSchema("clickhouse", databaseConnectionConfig{
+			backend:   "clickhouse",
+			table:     "audit_events",
+			rawColumn: "payload",
+			schema: map[string]string{
+				"lvl": "level",
+				"svc": "service",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildConnectionLQLSchema: %v", err)
+		}
+		plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: `from events | where level = "warn" | project service, message | take 5`,
+			Target: "clickhouse",
+			Limit:  5,
+			Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+			Schema: schemaDoc,
+		})
+		if err != nil {
+			t.Fatalf("Compile clickhouse custom: %v", err)
+		}
+		if !strings.Contains(plan.SQL, "`audit_events`") {
+			t.Fatalf("expected SQL to reference audit_events, got: %s", plan.SQL)
+		}
+		if !strings.Contains(plan.SQL, "`audit_events`.`lvl`") || !strings.Contains(plan.SQL, "`audit_events`.`svc`") {
+			t.Fatalf("expected SQL to use projected columns lvl and svc, got: %s", plan.SQL)
+		}
+		if !strings.Contains(plan.SQL, "JSONExtractString(`audit_events`.`payload`, 'message')") {
+			t.Fatalf("expected SQL to extract unprojected message from payload, got: %s", plan.SQL)
+		}
+	})
 }
 
 func BenchmarkLQLStdioCompilerParallel(b *testing.B) {

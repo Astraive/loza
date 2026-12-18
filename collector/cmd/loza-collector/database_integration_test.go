@@ -72,7 +72,7 @@ func TestNamedDatabaseConnectionsRoundTrip(t *testing.T) {
 		t.Fatalf("open ClickHouse named connection: %v", err)
 	}
 	t.Cleanup(func() { _ = chConn.Close(context.Background()) })
-	runDatabaseRoundTrip(t, ctx, chConn, "listener_clickhouse", "")
+	runDatabaseRoundTrip(t, ctx, chConn, "listener_clickhouse", "{p0:String}")
 }
 
 func runDatabaseRoundTrip(t *testing.T, ctx context.Context, conn database.Connection, table, placeholder string) {

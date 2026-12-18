@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,12 +13,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/ClickHouse/clickhouse-go/v2"
 	lru "github.com/hashicorp/golang-lru/v2"
 )
 
@@ -443,6 +444,13 @@ func cloneParameterizedPlan(plan ParameterizedPlan) ParameterizedPlan {
 			cloned.Args[i] = clonePlanValue(arg)
 		}
 	}
+	if plan.Parameters != nil {
+		cloned.Parameters = make([]CompiledParameter, len(plan.Parameters))
+		for i, param := range plan.Parameters {
+			param.Value = clonePlanValue(param.Value)
+			cloned.Parameters[i] = param
+		}
+	}
 	if plan.OutputSchema != nil {
 		cloned.OutputSchema = make([]LQLColumn, len(plan.OutputSchema))
 		copy(cloned.OutputSchema, plan.OutputSchema)
@@ -623,7 +631,9 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 			OutputSchema []LQLColumn `json:"output_schema"`
 		} `json:"plan"`
 	}
-	if err := json.Unmarshal(response.Result, &body); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(response.Result))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
 		stderr := w.stderr
 		_ = w.killLocked()
 		err = wrapLQLStderr(err, stderr)
@@ -636,23 +646,34 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		}
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
-	isClickHouse := strings.EqualFold(strings.TrimSpace(req.Target), "clickhouse")
+	parameters := make([]CompiledParameter, 0, len(body.Plan.Parameters))
 	for index, parameter := range body.Plan.Parameters {
-		value := normalizeCompiledParameterValue(parameter.LogicalType, parameter.Value)
-		if isClickHouse {
-			args = append(args, clickhouse.Named(fmt.Sprintf("p%d", index), value))
-		} else {
-			args = append(args, value)
+		name := fmt.Sprintf("p%d", index)
+		typedValue, err := decodeCompiledParameterValue(parameter.LogicalType, parameter.Value)
+		if err != nil {
+			return ParameterizedPlan{}, NewLQLCompilerUnavailable(fmt.Errorf("decode compiled parameter %s (%s): %w", name, parameter.LogicalType, err))
 		}
+		args = append(args, typedValue)
+		parameters = append(parameters, CompiledParameter{
+			Name:        name,
+			LogicalType: parameter.LogicalType,
+			Value:       typedValue,
+		})
 	}
 	sql := body.Plan.SQL
 	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
-		sql, args = normalizeDuckDBLQLPlan(sql, args)
+		sql, args, parameters = normalizeDuckDBLQLPlanWithParams(sql, args, parameters)
 	}
 	w.restartFailures = 0
 	w.restartNotBefore = time.Time{}
 	w.lastRestartError = nil
-	return ParameterizedPlan{SQL: sql, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+	return ParameterizedPlan{
+		SQL:          sql,
+		Args:         args,
+		Parameters:   parameters,
+		OutputSchema: body.Plan.OutputSchema,
+		Limit:        req.Limit,
+	}, nil
 }
 
 func isPostStageScopeDiagnostic(diags []LQLDiagnostic) bool {
@@ -704,8 +725,14 @@ func injectInitialStageScope(source string, params map[string]QueryValue, scope 
 //  3. DuckDB's `NOW()` returns `TIMESTAMPTZ`, which rejects `NOW() - (? * INTERVAL ...)`
 //     binder arithmetic; cast to `TIMESTAMP` so relative time windows execute cleanly.
 func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
+	outSQL, outArgs, _ := normalizeDuckDBLQLPlanWithParams(sql, args, nil)
+	return outSQL, outArgs
+}
+
+func normalizeDuckDBLQLPlanWithParams(sql string, args []any, parameters []CompiledParameter) (string, []any, []CompiledParameter) {
 	out := strings.ReplaceAll(sql, "NOW()", "CAST(NOW() AS TIMESTAMP)")
 	outArgs := args
+	outParams := parameters
 	if tbStart := strings.Index(out, "time_bucket("); tbStart >= 0 && !strings.Contains(out, `AS "bin"`) {
 		gbCheck := strings.Index(out, "GROUP BY ")
 		if gbCheck < 0 || tbStart < gbCheck {
@@ -743,6 +770,12 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 							nextArgs = append(nextArgs, outArgs[:argIndex]...)
 							nextArgs = append(nextArgs, outArgs[argIndex+placeholderCount:]...)
 							outArgs = nextArgs
+						}
+						if placeholderCount > 0 && argIndex+placeholderCount <= len(outParams) {
+							nextParams := make([]CompiledParameter, 0, len(outParams)-placeholderCount)
+							nextParams = append(nextParams, outParams[:argIndex]...)
+							nextParams = append(nextParams, outParams[argIndex+placeholderCount:]...)
+							outParams = nextParams
 						}
 					}
 				}
@@ -805,21 +838,84 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 		nextArgs = append(nextArgs, outArgs[:argIdx]...)
 		nextArgs = append(nextArgs, outArgs[argIdx+1:]...)
 		outArgs = nextArgs
-	}
-	return out, outArgs
-}
-
-// normalizeCompiledParameterValue converts JSON-decoded whole numbers into
-// int64 when the LQL compiler declares an integer or duration binding, so
-// strict typed drivers (such as ClickHouse Int64 placeholders) bind natively.
-func normalizeCompiledParameterValue(logicalType string, value any) any {
-	switch strings.ToLower(strings.TrimSpace(logicalType)) {
-	case "int", "duration":
-		if num, ok := value.(float64); ok && !math.IsNaN(num) && !math.IsInf(num, 0) && math.Trunc(num) == num {
-			return int64(num)
+		if argIdx < len(outParams) {
+			nextParams := make([]CompiledParameter, 0, len(outParams)-1)
+			nextParams = append(nextParams, outParams[:argIdx]...)
+			nextParams = append(nextParams, outParams[argIdx+1:]...)
+			outParams = nextParams
 		}
 	}
-	return value
+	return out, outArgs, outParams
+}
+
+func decodeCompiledParameterValue(logicalType string, raw any) (any, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(logicalType)) {
+	case "int", "duration":
+		switch v := raw.(type) {
+		case json.Number:
+			return v.Int64()
+		case int64:
+			return v, nil
+		case int:
+			return int64(v), nil
+		case float64:
+			if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+				return nil, fmt.Errorf("non-integer numeric value %v", v)
+			}
+			return int64(v), nil
+		case string:
+			return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		default:
+			return nil, fmt.Errorf("unsupported int value type %T", raw)
+		}
+	case "float", "decimal":
+		switch v := raw.(type) {
+		case json.Number:
+			return v.Float64()
+		case float64:
+			return v, nil
+		case int64:
+			return float64(v), nil
+		case int:
+			return float64(v), nil
+		case string:
+			return strconv.ParseFloat(strings.TrimSpace(v), 64)
+		default:
+			return nil, fmt.Errorf("unsupported float value type %T", raw)
+		}
+	case "bool":
+		switch v := raw.(type) {
+		case bool:
+			return v, nil
+		case string:
+			return strconv.ParseBool(strings.TrimSpace(v))
+		default:
+			return nil, fmt.Errorf("unsupported bool value type %T", raw)
+		}
+	case "string", "timestamp":
+		switch v := raw.(type) {
+		case string:
+			return v, nil
+		case json.Number:
+			return v.String(), nil
+		default:
+			return nil, fmt.Errorf("unsupported string value type %T", raw)
+		}
+	default:
+		if num, ok := raw.(json.Number); ok {
+			if i, err := num.Int64(); err == nil {
+				return i, nil
+			}
+			if f, err := num.Float64(); err == nil {
+				return f, nil
+			}
+			return num.String(), nil
+		}
+		return raw, nil
+	}
 }
 
 func (w *lqlStdioWorker) close() error {
