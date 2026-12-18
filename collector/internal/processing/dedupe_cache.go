@@ -40,13 +40,14 @@ func isEntryExpired(e *dedupeEntry, window time.Duration, now time.Time) bool {
 type dedupeShard struct {
 	mu          sync.Mutex
 	entries     map[string]*dedupeEntry
-	inFlight    map[string]string
-	inFlightSeq map[string]uint64
-	singleKey   string
-	singleSeq   uint64
 	head        *dedupeEntry // oldest
 	tail        *dedupeEntry // newest
 	maxEntries  int
+	singleSeq   uint64
+	singleKey   string
+	inFlight    map[string]string
+	inFlightSeq map[string]uint64
+	_           [48]byte // pad to 128 bytes (2 cache lines) to avoid cross-shard false sharing
 }
 
 func (s *dedupeShard) pushBackLocked(e *dedupeEntry) {
