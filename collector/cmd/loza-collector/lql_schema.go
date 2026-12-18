@@ -22,11 +22,12 @@ type LQLSchemaDocument struct {
 }
 
 // LQLSchemaSource declares one logical source (such as "events") and its
-// physical table and projected fields.
+// physical table, optional DuckDB raw decryption UDF, and fields.
 type LQLSchemaSource struct {
-	Physical    string           `json:"physical"`
-	RowIdentity string           `json:"row_identity,omitempty"`
-	Fields      []LQLSchemaField `json:"fields"`
+	Physical           string           `json:"physical"`
+	RowIdentity        string           `json:"row_identity,omitempty"`
+	RawDecryptFunction string           `json:"raw_decrypt_function,omitempty"`
+	Fields             []LQLSchemaField `json:"fields"`
 }
 
 // LQLSchemaField declares one logical LQL field and its physical mapping.
@@ -47,13 +48,14 @@ type LQLSchemaPhysical struct {
 }
 
 type lqlSchemaInput struct {
-	Backend     string
-	Table       string
-	RawColumn   string
-	StoreRaw    bool
-	EncryptRaw  bool
-	Schema      map[string]string
-	ColumnTypes map[string]string
+	Backend            string
+	Table              string
+	RawColumn          string
+	StoreRaw           bool
+	EncryptRaw         bool
+	RawDecryptFunction string
+	Schema             map[string]string
+	ColumnTypes        map[string]string
 }
 
 var defaultIdentityDuckDBSchema = map[string]string{
@@ -114,94 +116,122 @@ type lqlCanonicalField struct {
 	name         string
 	fieldType    string
 	nullable     bool
+	sensitivity  string
 	structured   bool
 	duckDBColumn string
 }
 
-// lqlCanonicalLozaV1Fields mirrors lql/schemas/loza-v1.json so unencrypted
-// raw-JSON connections preserve the full canonical LOZA v1 field catalog while
-// overriding physical table and column mappings for the active connection.
+// lqlCanonicalLozaV1Fields mirrors the 85 canonical event fields declared in
+// lql/schemas/loza-v1.json so connection-aware schema documents preserve the
+// full canonical LOZA v1 field catalog while overriding physical table,
+// column mappings, ownership projections, and DuckDB raw decryption UDF.
 var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
-	{name: "attrs", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "collector", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "delivery_attempts", fieldType: "int", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "deployment", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "deployment.environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "deployment.region", fieldType: "string", nullable: true, structured: false, duckDBColumn: "region"},
-	{name: "duration_ms", fieldType: "int", nullable: true, structured: false, duckDBColumn: "duration_ms"},
-	{name: "environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "error", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "error.cause", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "error.code", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "error.message", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "error.retriable", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "error.stack", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "error.type", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "errors", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "event", fieldType: "string", nullable: false, structured: false, duckDBColumn: "event_name"},
-	{name: "event_id", fieldType: "string", nullable: false, structured: false, duckDBColumn: "event_id"},
-	{name: "event_state", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "event_version", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
-	{name: "finished_at", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "groups", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "http", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "http.client_ip", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "http.host", fieldType: "string", nullable: true, structured: false, duckDBColumn: "host"},
-	{name: "http.method", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "http.path", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "http.route", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "http.status_code", fieldType: "int", nullable: true, structured: false, duckDBColumn: "http_status"},
-	{name: "http.url", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "http.user_agent", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "incident_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "incident_id"},
-	{name: "kind", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
-	{name: "level", fieldType: "string", nullable: true, structured: false, duckDBColumn: "level"},
-	{name: "links", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "message", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "method", fieldType: "string", nullable: true, structured: false, duckDBColumn: "http_method"},
-	{name: "organization", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "organization.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "outcome", fieldType: "string", nullable: true, structured: false, duckDBColumn: "outcome"},
-	{name: "partial", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "partial_reason", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "path", fieldType: "string", nullable: true, structured: false, duckDBColumn: "http_path"},
-	{name: "pii", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "pii.classification", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "pii.redacted", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "pii.redaction_policy", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "processes", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "redaction", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "release", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "request_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "request_id"},
-	{name: "resource", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "route", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "sampling", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "schema_version", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
-	{name: "sdk", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "sdk.language", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "sdk.name", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "sdk.version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "service", fieldType: "dynamic", nullable: false, structured: false, duckDBColumn: "service"},
-	{name: "source", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "source.instance_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "source.sdk", fieldType: "dynamic", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "span_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "span_id"},
-	{name: "started_at", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "status_code", fieldType: "int", nullable: true, structured: false, duckDBColumn: "status_code"},
-	{name: "tenant", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "tenant.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "timers", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "timestamp", fieldType: "string", nullable: false, structured: false, duckDBColumn: "timestamp"},
-	{name: "trace_flags", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "trace_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "trace_id"},
-	{name: "user", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "user.email", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "user.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "user.plan", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "workspace", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
-	{name: "workspace.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "attrs", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true, sensitivity: "public"},
+	{name: "collector", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "delivery_attempts", fieldType: "int", nullable: true, sensitivity: "public"},
+	{name: "deployment", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "deployment.environment", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "deployment.region", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "region"},
+	{name: "duration_ms", fieldType: "int", nullable: true, sensitivity: "public", duckDBColumn: "duration_ms"},
+	{name: "environment", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "error", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "error.cause", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "error.code", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "error.message", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "error.retriable", fieldType: "bool", nullable: true, sensitivity: "public"},
+	{name: "error.stack", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "error.type", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "errors", fieldType: "array<dynamic>", nullable: true, sensitivity: "public"},
+	{name: "event", fieldType: "string", nullable: false, sensitivity: "public", duckDBColumn: "event_name"},
+	{name: "event_id", fieldType: "string", nullable: false, sensitivity: "public", duckDBColumn: "event_id"},
+	{name: "event_state", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "event_version", fieldType: "string", nullable: false, sensitivity: "public"},
+	{name: "finished_at", fieldType: "timestamp", nullable: true, sensitivity: "public"},
+	{name: "groups", fieldType: "array<dynamic>", nullable: true, sensitivity: "public"},
+	{name: "http", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "http.client_ip", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "http.host", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "host"},
+	{name: "http.method", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "http.path", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "http.route", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "http.status_code", fieldType: "int", nullable: true, sensitivity: "public", duckDBColumn: "http_status"},
+	{name: "http.url", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "http.user_agent", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "incident_id", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "incident_id"},
+	{name: "kind", fieldType: "string", nullable: false, sensitivity: "public"},
+	{name: "level", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "level"},
+	{name: "links", fieldType: "array<dynamic>", nullable: true, sensitivity: "public"},
+	{name: "message", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "method", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "http_method"},
+	{name: "organization", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "organization.id", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "outcome", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "outcome"},
+	{name: "parent_span_id", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "partial", fieldType: "bool", nullable: true, sensitivity: "public"},
+	{name: "partial_reason", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "path", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "http_path"},
+	{name: "pii", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "pii.classification", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "pii.redacted", fieldType: "bool", nullable: true, sensitivity: "public"},
+	{name: "pii.redaction_policy", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "processes", fieldType: "array<dynamic>", nullable: true, sensitivity: "public"},
+	{name: "redaction", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "release", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "request_id", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "request_id"},
+	{name: "resource", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "route", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "sampling", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "schema_version", fieldType: "string", nullable: false, sensitivity: "public"},
+	{name: "sdk", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "sdk.language", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "sdk.name", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "sdk.version", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "service", fieldType: "dynamic", nullable: false, sensitivity: "public", duckDBColumn: "service"},
+	{name: "service.name", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "service.version", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "source", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "source.instance_id", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "source.sdk", fieldType: "dynamic", nullable: true, sensitivity: "public"},
+	{name: "source.sdk.name", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "source.sdk.version", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "span_id", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "span_id"},
+	{name: "started_at", fieldType: "timestamp", nullable: true, sensitivity: "public"},
+	{name: "status_code", fieldType: "int", nullable: true, sensitivity: "public", duckDBColumn: "status_code"},
+	{name: "tenant", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "tenant.id", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "timers", fieldType: "array<dynamic>", nullable: true, sensitivity: "public"},
+	{name: "timestamp", fieldType: "timestamp", nullable: false, sensitivity: "public", duckDBColumn: "timestamp"},
+	{name: "trace_flags", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "trace_id", fieldType: "string", nullable: true, sensitivity: "public", duckDBColumn: "trace_id"},
+	{name: "user", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "user.email", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "user.id", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "user.plan", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "version", fieldType: "string", nullable: true, sensitivity: "public"},
+	{name: "workspace", fieldType: "object", nullable: true, sensitivity: "public", structured: true},
+	{name: "workspace.id", fieldType: "string", nullable: true, sensitivity: "public"},
+}
+
+// buildDuckDBLQLSchema builds a versioned LQL v1 schema document for a DuckDB
+// connection, including ownership projections and raw_decrypt_function when
+// raw storage and encryption are active.
+func buildDuckDBLQLSchema(cfg collectorConfig) (*LQLSchemaDocument, error) {
+	effective := withOwnershipProjections(cfg)
+	rawDecryptFn := ""
+	if effective.duckDBStoreRaw && encryptionEnabled(effective.storageEncryptionKey) {
+		rawDecryptFn = duckDBRawDecryptFunctionName
+	}
+	return buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:            "duckdb",
+		Table:              effective.duckDBTable,
+		RawColumn:          effective.duckDBRawColumn,
+		StoreRaw:           effective.duckDBStoreRaw,
+		EncryptRaw:         true,
+		RawDecryptFunction: rawDecryptFn,
+		Schema:             effective.duckDBSchema,
+		ColumnTypes:        effective.duckDBColumnTypes,
+	})
 }
 
 // defaultTableForBackend returns the physical table name used when a connection
@@ -335,10 +365,15 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 		}
 	}
 
-	// Unencrypted raw-JSON mode (e.g. raw PostgreSQL/ClickHouse tables storing
-	// plaintext JSON in the raw column): expose the canonical LOZA v1 catalog
-	// with explicit sink projections overriding storage to "projection".
-	if input.StoreRaw && !input.EncryptRaw {
+	rawDecryptFn := strings.TrimSpace(input.RawDecryptFunction)
+	if rawDecryptFn != "" && (!isValidLQLIdent(rawDecryptFn) || !isSafeLQLSchemaName(rawDecryptFn)) {
+		return nil, fmt.Errorf("lql schema: invalid raw decrypt function name %q", rawDecryptFn)
+	}
+
+	// Raw-JSON mode is available when raw storage is enabled and either raw
+	// payloads are unencrypted or DuckDB has a registered raw decryption UDF.
+	canReadRaw := input.StoreRaw && (!input.EncryptRaw || (backend == "duckdb" && rawDecryptFn != ""))
+	if canReadRaw {
 		rawColumn := strings.TrimSpace(input.RawColumn)
 		if rawColumn == "" {
 			rawColumn = "raw"
@@ -355,10 +390,16 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			seen[field.name] = true
 			physCol := rawColumn
 			storage := "raw"
+			fieldType := field.fieldType
+			structured := field.structured
 
 			if explicitCol, ok := logicalToPhysical[field.name]; ok {
 				physCol = explicitCol
 				storage = "projection"
+				if field.name == collectorOwnershipColumn || field.name == environmentOwnershipColumn {
+					fieldType = "string"
+					structured = false
+				}
 			} else if isRawBackend {
 				if field.name == "timestamp" {
 					physCol = "ts"
@@ -371,10 +412,10 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 
 			fields = append(fields, LQLSchemaField{
 				Name:        field.name,
-				FieldType:   field.fieldType,
+				FieldType:   fieldType,
 				Nullable:    field.nullable,
 				Sensitivity: "public",
-				Structured:  field.structured,
+				Structured:  structured,
 				Physical: LQLSchemaPhysical{
 					Source:  table,
 					Column:  physCol,
@@ -415,14 +456,19 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			return nil, fmt.Errorf("lql schema: field count %d exceeds limit %d", len(fields), lqlMaxSchemaFields)
 		}
 
+		source := LQLSchemaSource{
+			Physical:    table,
+			RowIdentity: "event_id",
+			Fields:      fields,
+		}
+		if backend == "duckdb" && rawDecryptFn != "" {
+			source.RawDecryptFunction = rawDecryptFn
+		}
+
 		return &LQLSchemaDocument{
 			SchemaVersion: lqlSchemaVersionV1,
 			Sources: map[string]LQLSchemaSource{
-				"events": {
-					Physical:    table,
-					RowIdentity: "event_id",
-					Fields:      fields,
-				},
+				"events": source,
 			},
 		}, nil
 	}
@@ -515,6 +561,13 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 		if table == "" && connection != nil {
 			table = strings.TrimSpace(connection.Metadata().Table)
 		}
+		if strings.EqualFold(backend, "duckdb") {
+			duckCfg := databaseSchemaConfig(cfg, configured)
+			if duckCfg.duckDBTable == "" {
+				duckCfg.duckDBTable = table
+			}
+			return buildDuckDBLQLSchema(duckCfg)
+		}
 		return buildLQLSchemaDocument(lqlSchemaInput{
 			Backend:     backend,
 			Table:       table,
@@ -535,6 +588,12 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 		if table == "" {
 			table = strings.TrimSpace(connection.Metadata().Table)
 		}
+	}
+	if strings.EqualFold(backend, "duckdb") {
+		if cfg.duckDBTable == "" {
+			cfg.duckDBTable = table
+		}
+		return buildDuckDBLQLSchema(cfg)
 	}
 	return buildLQLSchemaDocument(lqlSchemaInput{
 		Backend:     backend,

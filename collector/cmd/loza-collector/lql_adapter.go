@@ -646,6 +646,9 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		}
 	}
 	sql := body.Plan.SQL
+	if schemaDoc, ok := schema.(*LQLSchemaDocument); ok && schemaDoc != nil {
+		sql = normalizeCompiledSchemaBindings(sql, req.Target, schemaDoc)
+	}
 	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
 		sql, args = normalizeDuckDBLQLPlan(sql, args)
 	}
@@ -653,6 +656,191 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	w.restartNotBefore = time.Time{}
 	w.lastRestartError = nil
 	return ParameterizedPlan{SQL: sql, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+}
+
+// normalizeCompiledSchemaBindings adapts SQL emitted by pinned lql v0.5.1, which
+// ignores source.physical, source.raw_decrypt_function, field.physical.column, and
+// field.physical.storage in Schema::from_document and emits double-quoted identifiers
+// for ClickHouse. Newer lql binaries that already emit explicit physical column
+// projections and raw_decrypt_function wrappers are left untouched.
+func normalizeCompiledSchemaBindings(sql, target string, schemaDoc *LQLSchemaDocument) string {
+	if schemaDoc == nil {
+		return sql
+	}
+	src, ok := schemaDoc.Sources["events"]
+	if !ok {
+		return sql
+	}
+	out := sql
+	trimmedTarget := strings.ToLower(strings.TrimSpace(target))
+	isClickHouse := trimmedTarget == "clickhouse"
+	isDuckDB := trimmedTarget == "" || trimmedTarget == "duckdb"
+	physTable := strings.TrimSpace(src.Physical)
+	if physTable == "" {
+		physTable = "events"
+	}
+
+	// Supported-release fallback for lql v0.5.1 on DuckDB:
+	// lql v0.5.1 emits `SELECT * FROM "events"` at the innermost scan and references
+	// logical field names as `q."<field>"` in outer stages. Expand that base scan into
+	// explicit physical column projections and (when needed) raw JSON / UDF-decrypted
+	// extractions so encrypted raw queries execute identically on v0.5.1 while projected
+	// queries never invoke loza_decrypt_raw.
+	const legacyDuckDBScan = `SELECT * FROM "events"`
+	if isDuckDB && strings.Contains(out, legacyDuckDBScan) {
+		return expandLegacyDuckDBBaseScan(out, physTable, src)
+	}
+
+	// Compatibility guard for current Astraive/lql@main (e.g. 036945b):
+	// LQL wraps DuckDB raw extractions in `CASE WHEN json_valid("table"."raw") THEN ... END`,
+	// which tests the ciphertext before raw_decrypt_function runs and always evaluates false
+	// on enc:v2: rows. Wrap the json_valid argument in raw_decrypt_function when active.
+	if isDuckDB {
+		if rawDecryptFn := strings.TrimSpace(src.RawDecryptFunction); rawDecryptFn != "" {
+			seenRawCols := make(map[string]struct{}, 1)
+			for _, field := range src.Fields {
+				if field.Physical.Storage != "raw" {
+					continue
+				}
+				rawCol := strings.TrimSpace(field.Physical.Column)
+				if rawCol == "" {
+					rawCol = "raw"
+				}
+				if _, seen := seenRawCols[rawCol]; seen {
+					continue
+				}
+				seenRawCols[rawCol] = struct{}{}
+				rawRef := fmt.Sprintf(`"%s"."%s"`, physTable, rawCol)
+				brokenGuard := fmt.Sprintf(`CASE WHEN json_valid(%s) THEN `, rawRef)
+				fixedGuard := fmt.Sprintf(`CASE WHEN json_valid(%s(%s)) THEN `, rawDecryptFn, rawRef)
+				out = strings.ReplaceAll(out, brokenGuard, fixedGuard)
+			}
+		}
+	}
+
+	if isClickHouse {
+		wantFrom := "FROM `" + physTable + "`"
+		if strings.Contains(out, `FROM "events"`) && !strings.Contains(out, wantFrom) {
+			out = strings.ReplaceAll(out, `FROM "events"`, wantFrom)
+		}
+		out = strings.ReplaceAll(out, `q."collector"`, "q.`collector`")
+		out = strings.ReplaceAll(out, `q."environment"`, "q.`environment`")
+	} else if physTable != "events" {
+		wantFrom := `FROM "` + physTable + `"`
+		if strings.Contains(out, `FROM "events"`) && !strings.Contains(out, wantFrom) {
+			out = strings.ReplaceAll(out, `FROM "events"`, wantFrom)
+		}
+	}
+
+	for _, field := range src.Fields {
+		if field.Physical.Storage != "projection" {
+			continue
+		}
+		physCol := strings.TrimSpace(field.Physical.Column)
+		if physCol == "" || physCol == field.Name {
+			continue
+		}
+		logicalIdent := `q."` + field.Name + `"`
+		physicalIdent := `q."` + physCol + `"`
+		aliasSuffix := ` AS "` + field.Name + `"`
+		if !strings.Contains(out, logicalIdent) || strings.Contains(out, physicalIdent) || strings.Contains(out, aliasSuffix) {
+			continue
+		}
+		aliased := false
+		for _, pair := range [][2]string{
+			{"SELECT " + logicalIdent + ",", "SELECT " + physicalIdent + aliasSuffix + ","},
+			{"SELECT " + logicalIdent + " FROM ", "SELECT " + physicalIdent + aliasSuffix + " FROM "},
+			{", " + logicalIdent + ",", ", " + physicalIdent + aliasSuffix + ","},
+			{", " + logicalIdent + " FROM ", ", " + physicalIdent + aliasSuffix + " FROM "},
+		} {
+			if strings.Contains(out, pair[0]) {
+				out = strings.ReplaceAll(out, pair[0], pair[1])
+				aliased = true
+			}
+		}
+		if aliased {
+			if orderIdx := strings.LastIndex(out, " ORDER BY "); orderIdx >= 0 {
+				out = strings.ReplaceAll(out[:orderIdx], logicalIdent, physicalIdent) + out[orderIdx:]
+				continue
+			}
+		}
+		out = strings.ReplaceAll(out, logicalIdent, physicalIdent)
+	}
+	return out
+}
+
+// expandLegacyDuckDBBaseScan rewrites the innermost `SELECT * FROM "events"`
+// scan emitted by lql v0.5.1 into an explicit physical projection over physTable,
+// wrapping raw-storage fields in json_extract_string (and raw_decrypt_function
+// when configured). If the query has an explicit projection/aggregation stage,
+// unreferenced raw fields are omitted so projected-only queries execute zero
+// raw decryption UDF calls.
+func expandLegacyDuckDBBaseScan(sql, physTable string, src LQLSchemaSource) string {
+	const legacyScan = `SELECT * FROM "events"`
+	needsAllFields := legacyDuckDBQueryNeedsAllFields(sql)
+	rawDecryptFn := strings.TrimSpace(src.RawDecryptFunction)
+	quotedTable := `"` + physTable + `"`
+
+	exprs := make([]string, 0, len(src.Fields))
+	var firstProjection string
+	for _, field := range src.Fields {
+		referenced := strings.Contains(sql, `q."`+field.Name+`"`)
+		switch field.Physical.Storage {
+		case "projection":
+			physCol := strings.TrimSpace(field.Physical.Column)
+			if physCol == "" {
+				physCol = field.Name
+			}
+			expr := fmt.Sprintf(`%s."%s" AS "%s"`, quotedTable, physCol, field.Name)
+			if firstProjection == "" {
+				firstProjection = expr
+			}
+			if needsAllFields || referenced {
+				exprs = append(exprs, expr)
+			}
+		case "raw":
+			if !needsAllFields && !referenced {
+				continue
+			}
+			rawCol := strings.TrimSpace(field.Physical.Column)
+			if rawCol == "" {
+				rawCol = "raw"
+			}
+			rawExpr := fmt.Sprintf(`%s."%s"`, quotedTable, rawCol)
+			if rawDecryptFn != "" {
+				rawExpr = fmt.Sprintf(`%s(%s)`, rawDecryptFn, rawExpr)
+			}
+			exprs = append(exprs, fmt.Sprintf(`json_extract_string(%s, '$.%s') AS "%s"`, rawExpr, field.Name, field.Name))
+		}
+	}
+	if len(exprs) == 0 {
+		if firstProjection != "" {
+			exprs = append(exprs, firstProjection)
+		} else {
+			return strings.Replace(sql, legacyScan, fmt.Sprintf(`SELECT * FROM %s`, quotedTable), 1)
+		}
+	}
+	replacement := fmt.Sprintf(`SELECT %s FROM %s`, strings.Join(exprs, ", "), quotedTable)
+	return strings.Replace(sql, legacyScan, replacement, 1)
+}
+
+// legacyDuckDBQueryNeedsAllFields reports whether every outer SELECT stage in
+// an lql v0.5.1 SQL plan selects all columns (`SELECT * FROM ` or `SELECT q.*`),
+// meaning the query has no explicit project/summarize/distinct stage that prunes
+// unreferenced columns.
+func legacyDuckDBQueryNeedsAllFields(sql string) bool {
+	rest := sql
+	for {
+		idx := strings.Index(rest, "SELECT ")
+		if idx < 0 {
+			return true
+		}
+		after := rest[idx+len("SELECT "):]
+		if !strings.HasPrefix(after, "* FROM ") && !strings.HasPrefix(after, "q.*") {
+			return false
+		}
+		rest = after
+	}
 }
 
 func isPostStageScopeDiagnostic(diags []LQLDiagnostic) bool {
@@ -756,10 +944,10 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 		{ident: `q."error.type"`, col: `q."error_type"`},
 		{ident: `q."error.stack"`, col: `q."error_stack"`},
 	} {
-		if !strings.Contains(out, dotted.ident) {
+		colName := strings.TrimPrefix(dotted.ident, "q.")
+		if !strings.Contains(out, dotted.ident) || strings.Contains(out, "AS "+colName) {
 			continue
 		}
-		colName := strings.TrimPrefix(dotted.ident, "q.")
 		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
 		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
 	}

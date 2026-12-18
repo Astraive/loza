@@ -463,7 +463,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 			cfg.duckDBStoreRaw = storeRaw
 			cfg.duckDBPath = ":memory:"
 
-			db, err := sql.Open("duckdb", ":memory:")
+			db, err := openDuckDBWithDecryptUDF(context.Background(), "duckdb", ":memory:", cfg.storageEncryptionKey)
 			if err != nil {
 				t.Fatalf("open duckdb: %v", err)
 			}
@@ -499,6 +499,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 					"deployment":  map[string]any{"region": "us-east-1"},
 					"collector":   "acme",
 					"environment": "prod",
+					"message":     "secret-message",
 					"error":       map[string]any{"stack": "secret-stack-trace"},
 				},
 				{
@@ -619,24 +620,41 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 				t.Fatalf("expected 2 rows across acme environments without X-Loza-Env, got %d: %#v", noEnvResp.RowCount, noEnvResp.Rows)
 			}
 
-			// 4. Query referencing an unprojected field returns LQL compile diagnostics (HTTP 400), not a DB error
+			// 4. Query referencing an unprojected field decrypts raw via loza_decrypt_raw
+			// when store_raw=true, and returns LQL compile diagnostics (HTTP 400) when store_raw=false.
 			unprojReq := httptest.NewRequest(http.MethodPost, "/lql/query",
-				strings.NewReader(`{"query":"from events | where error.stack = \"secret-stack-trace\""}`))
+				strings.NewReader(`{"query":"from events | where message = \"secret-message\" | project event_id, message"}`))
 			unprojReq = unprojReq.WithContext(publichttp.WithAuthorizedCollector(unprojReq.Context(), "acme", "prod"))
 			unprojRec := httptest.NewRecorder()
 			state.HandleLQLQuery(unprojRec, unprojReq)
-			if unprojRec.Code != http.StatusBadRequest {
-				t.Fatalf("unprojected field status = %d, want 400; body = %s", unprojRec.Code, unprojRec.Body.String())
-			}
-			var diagResp struct {
-				Error       string          `json:"error"`
-				Diagnostics []LQLDiagnostic `json:"diagnostics"`
-			}
-			if err := json.Unmarshal(unprojRec.Body.Bytes(), &diagResp); err != nil {
-				t.Fatalf("decode diagnostic response: %v", err)
-			}
-			if diagResp.Error != "lql_compile_failed" || len(diagResp.Diagnostics) == 0 {
-				t.Fatalf("expected lql_compile_failed with diagnostics, got %#v", diagResp)
+			if storeRaw {
+				if unprojRec.Code != http.StatusOK {
+					t.Fatalf("encrypted raw field status = %d, want 200; body = %s", unprojRec.Code, unprojRec.Body.String())
+				}
+				var rawResp struct {
+					RowCount int              `json:"row_count"`
+					Rows     []map[string]any `json:"rows"`
+				}
+				if err := json.Unmarshal(unprojRec.Body.Bytes(), &rawResp); err != nil {
+					t.Fatalf("decode encrypted raw response: %v", err)
+				}
+				if rawResp.RowCount != 1 || len(rawResp.Rows) != 1 || rawResp.Rows[0]["event_id"] != "evt-acme-prod" || rawResp.Rows[0]["message"] != "secret-message" {
+					t.Fatalf("unexpected encrypted raw rows: %#v", rawResp)
+				}
+			} else {
+				if unprojRec.Code != http.StatusBadRequest {
+					t.Fatalf("unprojected field status = %d, want 400; body = %s", unprojRec.Code, unprojRec.Body.String())
+				}
+				var diagResp struct {
+					Error       string          `json:"error"`
+					Diagnostics []LQLDiagnostic `json:"diagnostics"`
+				}
+				if err := json.Unmarshal(unprojRec.Body.Bytes(), &diagResp); err != nil {
+					t.Fatalf("decode diagnostic response: %v", err)
+				}
+				if diagResp.Error != "lql_compile_failed" || len(diagResp.Diagnostics) == 0 {
+					t.Fatalf("expected lql_compile_failed with diagnostics, got %#v", diagResp)
+				}
 			}
 		})
 	}
@@ -974,12 +992,13 @@ func TestLQLEnsureSchemaContextEncryptedRawScopedQuery(t *testing.T) {
 	}
 }
 
-func TestHandleLQLQueryRejectsUnprojectedFieldWithEncryptRaw(t *testing.T) {
+func TestHandleLQLQueryRejectsUnprojectedFieldWhenStoreRawDisabled(t *testing.T) {
 	ctx := context.Background()
 	cfg := testCollectorDuckDBLQLConfig(t, testLQLBinary(t))
 	cfg.authEnabled = false
+	cfg.duckDBStoreRaw = false
 
-	db, err := sql.Open("duckdb", ":memory:")
+	db, err := openDuckDBWithDecryptUDF(ctx, "duckdb", ":memory:", cfg.storageEncryptionKey)
 	if err != nil {
 		t.Fatalf("open duckdb: %v", err)
 	}

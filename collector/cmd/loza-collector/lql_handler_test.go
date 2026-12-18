@@ -797,6 +797,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		db:   db,
 		meta: database.Metadata{Name: "primary", Backend: "duckdb"},
 	}
+	compiler := &eventsRecordingLQLCompiler{
+		compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+			if param, ok := req.Parameters["event_id"]; ok {
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE event_id = ? AND collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{param.Value, req.Scope.Collector, req.Scope.Environment, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			}
+			return ParameterizedPlan{
+				SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+				Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+				Limit: req.Limit,
+			}, nil
+		},
+	}
 	state := &collectorState{
 		cfg: collectorConfig{
 			authEnabled: false,
@@ -804,9 +820,10 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		},
 		queryDB:         db,
 		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+		lqlCompiler:     compiler,
 	}
 
+	var rawSQLRequestReceived bool
 	mux := http.NewServeMux()
 	withScope := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
@@ -814,7 +831,12 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	}
 	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(func(w http.ResponseWriter, r *http.Request) {
+		rawSQLRequestReceived = true
+		state.HandleLQLQuery(w, r)
+	}))
 	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+	mux.HandleFunc("POST /collectors/{collector}/query", withScope(state.HandleQuery))
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -884,6 +906,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
 
+		// loza debug event queries the canonical LQL endpoint, so restore the compiler.
+		state.lqlCompiler = compiler
+
 		debugOut, err := runCLI("debug", "event", "a-1")
 		if err != nil {
 			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
@@ -905,13 +930,17 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 	})
 
 	t.Run("raw_sql_exits_nonzero_with_lql_guidance", func(t *testing.T) {
+		rawSQLRequestReceived = false
 		out, err := runCLI("query", "-q", "SELECT * FROM events", "--raw-sql")
 		if err == nil {
 			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
 		}
+		if rawSQLRequestReceived {
+			t.Fatalf("expected removed --raw-sql flag to fail locally without calling collector")
+		}
 		msg := string(out)
-		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
-			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		if !strings.Contains(msg, "raw-sql") || !strings.Contains(msg, "not defined") {
+			t.Fatalf("expected undefined flag error for removed --raw-sql, got: %s", msg)
 		}
 	})
 }

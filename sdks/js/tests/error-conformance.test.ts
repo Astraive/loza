@@ -9,6 +9,7 @@ import {
   Retryable,
 } from '../src/index.ts';
 import { Logger, configure, reset, run } from '../src/core/logger.ts';
+import { extractError, normalizeErrorInfo, truncateErrorStack } from '../src/core/errors.ts';
 
 describe('Error conformance', () => {
   it('finishError sets level=error, captures canonical fields with retriable, and truncates stack to 16384', async () => {
@@ -147,5 +148,40 @@ describe('Error conformance', () => {
     assert.equal(ctx.getEventState(), 'failed_validation');
     assert.equal(sink.getLength(), 0);
     assert.equal(errors.length, 1);
+  });
+
+  it('normalizes legacy retryable, empty fields, non-Error causes, and undefined stacks', () => {
+    assert.equal(truncateErrorStack(undefined), undefined);
+
+    const noCauseDelivery = new DeliveryError('plain failure');
+    assert.equal(noCauseDelivery.cause, undefined);
+
+    const normalized = normalizeErrorInfo({
+      type: 'CustomError',
+      message: 'boom',
+      code: '',
+      cause: '',
+      retryable: true,
+    } as any);
+    assert.deepEqual(normalized, {
+      type: 'CustomError',
+      message: 'boom',
+      retriable: true,
+    });
+
+    const rawErr = Object.assign(new Error('retry me'), {
+      name: '',
+      code: '',
+      retryable: true,
+      cause: 'upstream reset',
+    });
+    rawErr.stack = undefined;
+    const extracted = extractError(rawErr);
+    assert.deepEqual(extracted, {
+      type: 'Error',
+      message: 'retry me',
+      retriable: true,
+      cause: 'upstream reset',
+    });
   });
 });
