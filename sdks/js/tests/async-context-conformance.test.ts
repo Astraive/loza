@@ -53,7 +53,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +137,31 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 5xx responses, rejected replies, and missing optional request fields', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-errors').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-errors', logger });
+
+    // 500 response without routeOptions/headers/ip
+    const req500: any = { method: 'GET', socket: { remoteAddress: '127.0.0.1' } };
+    await simulateFastifyRequest(hook, req500, async () => 500);
+
+    // Rejected reply triggers finishError
+    const reqErr: any = { method: 'POST', url: '/boom' };
+    await simulateFastifyRequest(hook, reqErr, async () => {
+      throw new Error('handler exploded');
+    });
+
+    // Calling hook without done or reply does not throw
+    hook({ method: 'GET', url: '/no-done' }, undefined, undefined);
+
+    assert.equal(sink.getLength(), 2);
+    const ev500 = JSON.parse(sink.getEvents()[0]!);
+    const evErr = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(ev500.outcome, 'error');
+    assert.equal(evErr.outcome, 'error');
+    assert.equal(evErr.error.message, 'handler exploded');
   });
 });
