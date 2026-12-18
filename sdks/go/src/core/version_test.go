@@ -70,24 +70,12 @@ func TestVersionFromYAMLTopLevelOnly(t *testing.T) {
 // confirm a nested "version:" in loza-go.yaml does not override the top-level
 // value. This is the regression reported in issue #688.
 func TestLoadVersionIgnoresNestedVersion(t *testing.T) {
-	originalWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chdir(originalWD); err != nil {
-			t.Fatal(err)
-		}
-	})
-
 	dir := t.TempDir()
 	yaml := "name: loza-go\ndependencies:\n  some-dep:\n    version: 9.9.9\nversion: 0.4.1\n"
 	if err := os.WriteFile(filepath.Join(dir, "loza-go.yaml"), []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(dir)
 
 	if got := loadVersion(); got != "0.4.1" {
 		t.Errorf("loadVersion() = %q, want %q", got, "0.4.1")
@@ -97,24 +85,12 @@ func TestLoadVersionIgnoresNestedVersion(t *testing.T) {
 // TestLoadVersionFallsBackWhenOnlyNestedVersion verifies that a file with a
 // nested "version:" but no top-level one falls back to the hardcoded default.
 func TestLoadVersionFallsBackWhenOnlyNestedVersion(t *testing.T) {
-	originalWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := os.Chdir(originalWD); err != nil {
-			t.Fatal(err)
-		}
-	})
-
 	dir := t.TempDir()
 	yaml := "name: loza-go\ndependencies:\n  some-dep:\n    version: 9.9.9\n"
 	if err := os.WriteFile(filepath.Join(dir, "loza-go.yaml"), []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(dir)
 
 	if got := loadVersion(); got != fallbackVersion {
 		t.Errorf("loadVersion() = %q, want fallback %q", got, fallbackVersion)
