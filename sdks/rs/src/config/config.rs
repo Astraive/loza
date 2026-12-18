@@ -52,6 +52,7 @@ pub struct Config {
     pub schema: SchemaConfig,
     pub sinks: Vec<SinkConfig>,
     pub stats_handler: Option<Arc<dyn StatsHandler>>,
+    pub silent_errors: bool,
     pub deployment_id: String,
     pub include_host: bool,
     pub panic_recovery: bool,
@@ -113,6 +114,7 @@ pub(crate) struct FileConfig {
     pub(crate) insecure: Option<bool>,
     pub(crate) duplicate_policy: Option<String>,
     pub(crate) max_event_bytes: Option<usize>,
+    pub(crate) silent_errors: Option<bool>,
     pub(crate) batch_size: Option<usize>,
     pub(crate) flush_interval: Option<u64>,
     pub(crate) max_buffer_size: Option<usize>,
@@ -521,6 +523,11 @@ impl Config {
         self
     }
 
+    pub fn with_silent_errors(mut self, silent: bool) -> Self {
+        self.silent_errors = silent;
+        self
+    }
+
     pub fn with_deployment_id(mut self, deployment_id: impl Into<String>) -> Self {
         self.deployment_id = deployment_id.into();
         self
@@ -795,6 +802,9 @@ impl FileConfig {
         if let Some(value) = self.max_event_bytes {
             cfg.max_event_bytes = value;
         }
+        if let Some(value) = self.silent_errors {
+            cfg.silent_errors = value;
+        }
         if let Some(value) = self.batch_size {
             cfg.async_config.batch_size = value;
         }
@@ -893,7 +903,7 @@ pub fn new_client(code_config: Config) -> Result<crate::Logger, crate::errors::L
             insecure: merged.insecure,
             basic_username: merged.basic_username.clone(),
             basic_password: merged.basic_password.clone(),
-            headers: std::collections::BTreeMap::new(),
+            headers: BTreeMap::new(),
             timeout_ms: merged.timeout_ms,
             max_batch_bytes: 256 * 1024,
             max_retries: merged.async_config.max_retries,
@@ -1040,6 +1050,9 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
     }
     if override_cfg.max_event_bytes.is_some() {
         base.max_event_bytes = override_cfg.max_event_bytes;
+    }
+    if override_cfg.silent_errors.is_some() {
+        base.silent_errors = override_cfg.silent_errors;
     }
     if override_cfg.batch_size.is_some() {
         base.batch_size = override_cfg.batch_size;
@@ -1188,6 +1201,7 @@ fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
                 cfg.duplicate_policy = value.as_string(key).map_err(parsed_err)?
             }
             "max_event_bytes" => cfg.max_event_bytes = value.as_usize(key).map_err(parsed_err)?,
+            "silent_errors" => cfg.silent_errors = value.as_bool(key).map_err(parsed_err)?,
             "batch_size" => cfg.batch_size = value.as_usize(key).map_err(parsed_err)?,
             "flush_interval" => cfg.flush_interval = value.as_u64(key).map_err(parsed_err)?,
             "max_buffer_size" => cfg.max_buffer_size = value.as_usize(key).map_err(parsed_err)?,

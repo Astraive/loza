@@ -122,7 +122,10 @@ fn http_batch_sink_uses_api_key_from_environment() {
     });
 
     // Guards own restoration, so a panic in the assertions below cannot leak
-    // these process-wide variables into later tests.
+    // these process-wide variables into later tests. Clear LOZA_API_KEY so a
+    // runner-provided primary key (e.g. collector E2E) does not shadow the
+    // LOZA_COLLECTOR_API_KEY fallback exercised here.
+    let _primary_api_key = EnvRestore::remove("LOZA_API_KEY");
     let _api_key = EnvRestore::set("LOZA_COLLECTOR_API_KEY", "secret-key");
     let _api_key_header = EnvRestore::set("LOZA_COLLECTOR_API_KEY_HEADER", "X-API-Key");
 
@@ -246,6 +249,12 @@ impl EnvRestore {
     fn set(key: &'static str, value: &str) -> Self {
         let previous = std::env::var_os(key);
         std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn remove(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
         Self { key, previous }
     }
 }

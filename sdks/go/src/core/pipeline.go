@@ -50,6 +50,9 @@ type PipelineConfig struct {
 	Fallback      SinkWriter
 	OnDrop        func(reason string)
 	OnError       func(err error)
+	Environment   string
+	SilentErrors  bool
+	Diagnostics   *stderrDiagnostics
 }
 
 // Pipeline manages the async event emission queue.
@@ -75,6 +78,7 @@ type Pipeline struct {
 	pending       atomic.Int64
 	drainMu       sync.Mutex
 	drainCond     *sync.Cond
+	diagnostics   *stderrDiagnostics
 }
 
 // ErrPipelineClosed is returned when enqueueing or flushing after shutdown starts.
@@ -95,12 +99,17 @@ func NewPipeline(cfg PipelineConfig) *Pipeline {
 		cfg.MaxBatchBytes = 4 * 1024 * 1024
 	}
 
+	diag := cfg.Diagnostics
+	if diag == nil {
+		diag = newStderrDiagnostics(cfg.Environment, cfg.SilentErrors)
+	}
 	p := &Pipeline{
 		cfg:         cfg,
 		queue:       make(chan PipelineItem, cfg.QueueSize),
 		done:        make(chan struct{}),
 		enqueueIdle: make(chan struct{}),
 		flushGate:   make(chan struct{}, 1),
+		diagnostics: diag,
 	}
 	p.flushGate <- struct{}{}
 	close(p.enqueueIdle)
@@ -656,7 +665,14 @@ func (p *Pipeline) notifyDrop(reason string) {
 }
 
 func (p *Pipeline) notifyError(err error) {
-	if err != nil && p.cfg.OnError != nil {
+	if err == nil {
+		return
+	}
+	if p.cfg.OnError != nil {
 		p.cfg.OnError(err)
+		return
+	}
+	if p.diagnostics != nil {
+		p.diagnostics.Report(err)
 	}
 }

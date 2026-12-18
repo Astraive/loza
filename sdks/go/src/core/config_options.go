@@ -133,6 +133,11 @@ func WithStatsHandler(handler StatsHandler) ConfigOption {
 	return func(cfg Config) Config { return cfg.WithStatsHandler(handler) }
 }
 
+// WithSilentErrors suppresses default rate-limited stderr diagnostics for unhandled async errors.
+func WithSilentErrors(silent bool) ConfigOption {
+	return func(cfg Config) Config { return cfg.WithSilentErrors(silent) }
+}
+
 // WithDeploymentID applies a deployment identifier.
 func WithDeploymentID(deploymentID string) ConfigOption {
 	return func(cfg Config) Config { return cfg.WithDeploymentID(deploymentID) }

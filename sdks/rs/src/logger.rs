@@ -1,4 +1,5 @@
 use crate::{
+    diagnostics::StderrDiagnostics,
     errors::LozaError,
     generated::spec_contract,
     internal::core::{duplicate::resolve_duplicate, duplicate_policy::DuplicatePolicy},
@@ -111,11 +112,16 @@ impl Logger {
         // The metrics handle is created before the worker so the worker can report
         // asynchronous delivery failures through the same collector as the sync path.
         let metrics = Arc::new(MetricsCollector::new());
+        let diagnostics = Arc::new(StderrDiagnostics::new(
+            config.environment.clone(),
+            config.silent_errors,
+        ));
         let async_runtime = if config.async_enabled || config.async_config.enabled {
             Some(Arc::new(AsyncRuntime::new(
                 config.sinks.clone(),
                 metrics.clone(),
                 config.stats_handler.clone(),
+                diagnostics,
                 config.async_config.clone(),
             )?))
         } else {
@@ -1012,6 +1018,7 @@ impl AsyncRuntime {
         sinks: Vec<crate::SinkConfig>,
         metrics: Arc<MetricsCollector>,
         stats_handler: Option<Arc<dyn StatsHandler>>,
+        diagnostics: Arc<StderrDiagnostics>,
         async_config: crate::config::AsyncConfig,
     ) -> Result<Self, LozaError> {
         let queue_size = if async_config.queue_size == 0 {
@@ -1033,6 +1040,7 @@ impl AsyncRuntime {
             sinks,
             metrics,
             stats_handler,
+            diagnostics,
             max_batch_bytes,
             batch_size,
             flush_interval,
@@ -1121,6 +1129,7 @@ struct AsyncWorker {
     sinks: Vec<crate::SinkConfig>,
     metrics: Arc<MetricsCollector>,
     stats_handler: Option<Arc<dyn StatsHandler>>,
+    diagnostics: Arc<StderrDiagnostics>,
     max_batch_bytes: usize,
     batch_size: usize,
     flush_interval: Duration,
@@ -1251,6 +1260,8 @@ fn report_delivery_failure(worker: &AsyncWorker, encoded_events: &[String], erro
                 handler.on_delivery_failed(&ctx, error);
             }
         }
+    } else {
+        worker.diagnostics.report(error);
     }
 }
 
@@ -1288,9 +1299,43 @@ fn install_default_collector_sink(config: &mut Config) {
         return;
     }
 
+    let resolved_api_key = if !config.api_key.trim().is_empty() {
+        Some(config.api_key.trim().to_string())
+    } else if config.basic_username.is_none() {
+        std::env::var("LOZA_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var("LOZA_COLLECTOR_API_KEY")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+    } else {
+        None
+    };
+
+    let ingest_endpoint = if !config.collector_name.is_empty() {
+        crate::config::collector_events_endpoint(endpoint, &config.collector_name)
+    } else {
+        let base = endpoint.trim_end_matches('/');
+        let is_bare_base_url = base
+            .split_once("://")
+            .map(|(scheme, rest)| {
+                !scheme.is_empty() && !rest.is_empty() && !rest.contains(['/', '?', '#'])
+            })
+            .unwrap_or(false);
+        if is_bare_base_url {
+            format!("{base}/events")
+        } else {
+            base.to_string()
+        }
+    };
+
     let http_batch = crate::SinkConfig::HttpBatch {
-        endpoint: crate::config::collector_events_endpoint(endpoint, &config.collector_name),
-        api_key: (!config.api_key.is_empty()).then(|| config.api_key.clone()),
+        endpoint: ingest_endpoint,
+        api_key: resolved_api_key,
         basic_username: config.basic_username.clone(),
         basic_password: config.basic_password.clone(),
         headers: std::collections::BTreeMap::new(),

@@ -39,6 +39,7 @@ pub(crate) fn try_load_env_config() -> Result<FileConfig, crate::errors::LozaErr
         insecure: env_bool("LOZA_INSECURE").or(dsn_insecure),
         duplicate_policy: env_string("LOZA_DUPLICATE_POLICY"),
         max_event_bytes: env_usize("LOZA_MAX_EVENT_BYTES"),
+        silent_errors: env_bool("LOZA_SILENT_ERRORS"),
         batch_size: env_usize("LOZA_BATCH_SIZE"),
         flush_interval: env_u64("LOZA_FLUSH_INTERVAL"),
         max_buffer_size: env_usize("LOZA_MAX_BUFFER_SIZE"),

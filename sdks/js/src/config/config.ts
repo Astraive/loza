@@ -122,6 +122,7 @@ export interface Config {
   duplicatePolicy: string;
   logger: Logger | null;
   statsHandler?: unknown;
+  silentErrors?: boolean;
   deploymentId?: string;
   panicRecovery?: boolean;
 }
@@ -195,6 +196,12 @@ export function fromEnv(codeConfig?: Partial<Config>): Config {
     if (timeoutRaw && /^\d+$/.test(timeoutRaw)) {
       cfg.timeoutMs = parseInt(timeoutRaw, 10);
     }
+    const silentEnv = (process.env.LOZA_SILENT_ERRORS || '').trim().toLowerCase();
+    if (silentEnv === '1' || silentEnv === 'true' || silentEnv === 'yes' || silentEnv === 'on') {
+      cfg.silentErrors = true;
+    } else if (silentEnv === '0' || silentEnv === 'false' || silentEnv === 'no' || silentEnv === 'off') {
+      cfg.silentErrors = false;
+    }
   }
   return validateConfig(cfg);
 }
@@ -247,6 +254,7 @@ export function defaultConfig(): Config {
     duplicatePolicy: 'canonical_wins',
     logger: null,
     statsHandler: undefined,
+    silentErrors: false,
     deploymentId: '',
     panicRecovery: false,
   };
@@ -308,6 +316,7 @@ export interface ConfigOptions {
   enableCompression?: boolean;
   duplicatePolicy?: string;
   statsHandler?: unknown;
+  silentErrors?: boolean;
   deploymentId?: string;
   includeHost?: boolean;
   panicRecovery?: boolean;
@@ -347,6 +356,7 @@ export class ConfigBuilder implements Config {
   duplicatePolicy: string;
   logger: Logger | null;
   statsHandler?: unknown;
+  silentErrors?: boolean;
   deploymentId?: string;
   panicRecovery?: boolean;
 
@@ -382,6 +392,7 @@ export class ConfigBuilder implements Config {
     this.duplicatePolicy = base.duplicatePolicy;
     this.logger = base.logger;
     this.statsHandler = base.statsHandler;
+    this.silentErrors = base.silentErrors;
     this.deploymentId = base.deploymentId;
     this.panicRecovery = base.panicRecovery;
   }
@@ -412,6 +423,7 @@ export class ConfigBuilder implements Config {
   withAsync(enabled: boolean): this { this.async.enabled = enabled; return this; }
   withCollectorEndpoint(url: string): this { return this.withCollectorUrl(url); }
   withStatsHandler(statsHandler: unknown): this { this.statsHandler = statsHandler; return this; }
+  withSilentErrors(silent: boolean): this { this.silentErrors = silent; return this; }
   withDeploymentID(deploymentId: string): this { this.deploymentId = deploymentId; return this; }
   withIncludeHost(includeHost: boolean): this { this.includeHost = includeHost; return this; }
   withPanicRecovery(panicRecovery: boolean): this { this.panicRecovery = panicRecovery; return this; }
@@ -465,6 +477,7 @@ export function withOptions(base: Config, opts: ConfigOptions): Config {
   if (opts.sink !== undefined) cfg.sink = opts.sink;
   if (opts.logger !== undefined) cfg.logger = opts.logger;
   if (opts.statsHandler !== undefined) cfg.statsHandler = opts.statsHandler;
+  if (opts.silentErrors !== undefined) cfg.silentErrors = opts.silentErrors;
   if (opts.deploymentId !== undefined) cfg.deploymentId = opts.deploymentId;
   if (opts.panicRecovery !== undefined) cfg.panicRecovery = opts.panicRecovery;
   return validateConfig(cfg);
@@ -489,6 +502,7 @@ export function WithBasicAuth(username: string, password: string): ConfigOption 
   return cfg => withOptions(cfg, { username, password });
 }
 export function WithStatsHandler(statsHandler: unknown): ConfigOption { return cfg => withOptions(cfg, { statsHandler }); }
+export function WithSilentErrors(silentErrors: boolean): ConfigOption { return cfg => withOptions(cfg, { silentErrors }); }
 export function WithDeploymentID(deploymentId: string): ConfigOption { return cfg => withOptions(cfg, { deploymentId }); }
 export function WithIncludeHost(includeHost: boolean): ConfigOption { return cfg => withOptions(cfg, { includeHost }); }
 export function WithPanicRecovery(panicRecovery: boolean): ConfigOption { return cfg => withOptions(cfg, { panicRecovery }); }

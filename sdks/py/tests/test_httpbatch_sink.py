@@ -50,13 +50,17 @@ def test_httpbatch_sink_accepts_clean_batch() -> None:
         sink.write(
             '{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_1","service":"checkout","event":"payment.completed","kind":"http"}'
         )
+        sink.close()
+        assert sink.last_collector_response == {"status": "accepted", "accepted": 1}
     finally:
         server.shutdown()
         server.server_close()
 
 
 def test_httpbatch_sink_negative_retries_still_sends_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    endpoint = "https://negative-retries.example/events"
     attempts: list[object] = []
+    original_open = httpbatch_module._open_with_redirect_guard
 
     class _FakeResponse:
         status = 202
@@ -78,13 +82,14 @@ def test_httpbatch_sink_negative_retries_still_sends_batch(monkeypatch: pytest.M
         attempts.append(request)
         return _FakeResponse()
 
-    monkeypatch.setattr(
-        httpbatch_module,
-        "_open_with_redirect_guard",
-        lambda req, timeout, endpoint: fake_urlopen(req),
-    )
+    def scoped_open(request, timeout, origin):
+        if request.full_url == endpoint:
+            return fake_urlopen(request)
+        return original_open(request, timeout, origin)
 
-    sink = HTTPBatchSink("https://collector.example/events", retries=-1, enable_compression=False)
+    monkeypatch.setattr(httpbatch_module, "_open_with_redirect_guard", scoped_open)
+
+    sink = HTTPBatchSink(endpoint, retries=-1, enable_compression=False)
     sink.write_batch(
         [
             '{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_neg","service":"checkout","event":"negative.retries","kind":"http"}'

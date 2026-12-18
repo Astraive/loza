@@ -1,7 +1,8 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Logger } from '../src/core/logger.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
@@ -53,7 +54,8 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(currentDir, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -93,6 +95,31 @@ describe('async context propagation conformance (JavaScript)', () => {
     assert.equal(payload.attrs.order.total, 250);
     assert.equal(payload.status_code ?? payload.attrs?.status_code, 201);
     assert.equal(payload.outcome, 'success');
+  });
+
+  it('Fastify hook records error outcome on 500 responses and rejected replies', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-errors').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-errors', logger });
+
+    await simulateFastifyRequest(
+      hook,
+      { method: 'GET', url: '/fail', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
+      async () => 500,
+    );
+    await simulateFastifyRequest(
+      hook,
+      { method: 'GET', url: '/boom', headers: {} },
+      async () => {
+        throw new Error('route exploded');
+      },
+    );
+
+    assert.equal(sink.getLength(), 2);
+    const first = JSON.parse(sink.getEvents()[0]!);
+    const second = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(first.outcome, 'error');
+    assert.equal(second.outcome, 'error');
   });
 
   it('Fastify hook maintains zero cross-request bleed across 50 concurrent requests', async () => {
