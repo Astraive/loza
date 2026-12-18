@@ -3,6 +3,8 @@ package processing
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,12 +15,42 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/validation"
 	"github.com/redis/go-redis/v9"
 )
+
+type suppressDLQContextKey struct{}
+
+// WithSuppressDLQ returns a context that instructs Processor.Process not to
+// append failed events to the DLQ. Replay handlers use this so replaying an
+// already-dead-lettered event that fails again does not create duplicate DLQ
+// entries.
+func WithSuppressDLQ(ctx context.Context) context.Context {
+	return context.WithValue(ctx, suppressDLQContextKey{}, true)
+}
+
+func shouldSuppressDLQ(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(suppressDLQContextKey{}).(bool)
+	return v
+}
+
+var dlqIDFallbackCounter atomic.Uint64
+
+func newDLQID() string {
+	var b [12]byte
+	if _, err := cryptorand.Read(b[:]); err == nil {
+		return "dlq_" + hex.EncodeToString(b[:])
+	}
+	seq := dlqIDFallbackCounter.Add(1)
+	return fmt.Sprintf("dlq_%x_%x", time.Now().UTC().UnixNano(), seq)
+}
 
 var ErrInvalidEvent = errors.New("invalid event payload: expected JSON object")
 var ErrDedupeUnavailable = errors.New("dedupe backend unavailable")
@@ -397,7 +429,10 @@ const maxParallelSinkFanout = 16
 // returned Result is final and the event must not be delivered to sinks.
 func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte, Result, bool) {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
-		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+		dlqWritten := false
+		if !shouldSuppressDLQ(ctx) {
+			dlqWritten = p.writeDLQ(raw, ErrInvalidEvent)
+		}
 		return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 	}
 
@@ -451,7 +486,10 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 			raw = ev.Raw
 		}
 		if p.cfg.ValidateJSONObjects {
-			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
+			dlqWritten := false
+			if !shouldSuppressDLQ(ctx) {
+				dlqWritten = p.writeDLQ(raw, ErrInvalidEvent)
+			}
 			return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 		}
 		privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
@@ -571,7 +609,7 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
 	dlqWritten := false
-	if p.shouldWriteDLQ(outcome) {
+	if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
 	}
 	if err != nil {
@@ -599,7 +637,7 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
 	dlqWritten := false
-	if p.shouldWriteDLQ(outcome) {
+	if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
 	}
 	if err != nil {
@@ -640,7 +678,7 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 		outcome := outcomes[di]
 		err := errs[di]
 		dlqWritten := false
-		if p.shouldWriteDLQ(outcome) {
+		if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
 		}
 		if err != nil {
@@ -684,7 +722,7 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 		outcome := outcomes[di]
 		err := errs[di]
 		dlqWritten := false
-		if p.shouldWriteDLQ(outcome) {
+		if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
 		}
 		if err != nil {
@@ -1546,9 +1584,20 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 		errMsg = err.Error()
 	}
 	record := map[string]any{
+		"dlq_id":    newDLQID(),
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 		"error":     errMsg,
 		"raw":       string(raw),
+	}
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) == nil {
+		for _, field := range []string{"collector", "environment", "event_id", "service"} {
+			if value, ok := parsed[field].(string); ok {
+				if trimmed := strings.TrimSpace(value); trimmed != "" {
+					record[field] = trimmed
+				}
+			}
+		}
 	}
 	b, mErr := json.Marshal(record)
 	if mErr != nil {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/auth"
 	"github.com/astraive/loza/collector/internal/ingest"
+	"github.com/astraive/loza/collector/internal/processing"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
 )
@@ -319,12 +320,14 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	scope, ok := resolveDLQScope(r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
 		return
 	}
 	var req struct {
-		Events [][]byte `json:"events"`
-		Filter string   `json:"filter"`
+		Events []json.RawMessage `json:"events"`
+		Filter json.RawMessage   `json:"filter"`
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
 	if err != nil {
@@ -335,15 +338,27 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_replay_request", "message": err.Error()})
 		return
 	}
-	if req.Filter != "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_filter", "message": "filter is not supported for replay"})
+	filter, err := parseReplayFilter(req.Filter)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported_filter", "message": err.Error()})
 		return
 	}
 	if len(req.Events) == 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "empty_events", "message": "events array required"})
 		return
 	}
-	res, err := s.handleIngestBatch(r.Context(), req.Events)
+	rawEvents, err := parseReplayEvents(req.Events)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_replay_request", "message": err.Error()})
+		return
+	}
+	matched := make([][]byte, 0, len(rawEvents))
+	for _, raw := range rawEvents {
+		if filter.matchesEvent(raw) {
+			matched = append(matched, raw)
+		}
+	}
+	report, err := s.handleIngestBatchDetailed(r.Context(), matched, scope)
 	if err != nil {
 		var gerr *governanceError
 		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
@@ -357,18 +372,23 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, statusCode, map[string]any{
 			"error":    "replay_failed",
 			"message":  err.Error(),
-			"accepted": res.Accepted,
-			"rejected": res.Rejected,
-			"invalid":  res.Invalid,
-			"replayed": len(req.Events),
+			"accepted": report.Response.Accepted,
+			"rejected": report.Response.Rejected,
+			"invalid":  report.Response.Invalid,
+			"matched":  len(matched),
+			"replayed": len(matched),
 		})
 		return
 	}
-	writeJSON(w, ingestStatus(res), map[string]any{
-		"accepted": res.Accepted,
-		"rejected": res.Rejected,
-		"invalid":  res.Invalid,
-		"replayed": len(req.Events),
+	writeJSON(w, ingestStatus(report.Response), map[string]any{
+		"accepted":    report.Response.Accepted,
+		"deduped":     report.Deduped,
+		"rejected":    report.Response.Rejected,
+		"failed":      report.Failed,
+		"invalid":     report.Invalid,
+		"quarantined": report.Quarantined,
+		"matched":     len(matched),
+		"replayed":    len(matched),
 	})
 }
 
@@ -377,15 +397,36 @@ func (s *collectorState) handleDLQList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	scope, ok := resolveDLQScope(r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
 		return
 	}
-	events, err := s.readDLQRecords()
+	filter, err := parseDLQFilterFromRequest(r, false, defaultDLQListLimit, maxDLQListLimit)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_dlq_filter", "message": err.Error()})
+		return
+	}
+	records, hasMore, err := s.scanDLQRecords(scope, filter)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"events": []any{}, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events)})
+	events := make([]map[string]any, 0, len(records))
+	for _, rec := range records {
+		events = append(events, rec.Data)
+	}
+	resp := map[string]any{
+		"events":   events,
+		"count":    len(events),
+		"limit":    filter.Limit,
+		"offset":   filter.Offset,
+		"has_more": hasMore,
+	}
+	if hasMore {
+		resp["next_cursor"] = encodeDLQCursor(filter.Offset + len(events))
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *collectorState) handleDLQShow(w http.ResponseWriter, r *http.Request) {
@@ -393,22 +434,22 @@ func (s *collectorState) handleDLQShow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	scope, ok := resolveDLQScope(r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
 		return
 	}
 	id := r.PathValue("id")
-	events, err := s.readDLQRecords()
+	rec, found, err := s.findDLQRecordByID(scope, id)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	for _, event := range events {
-		if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
-			writeJSON(w, http.StatusOK, event)
-			return
-		}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "dlq_event_not_found"})
+		return
 	}
-	writeJSON(w, http.StatusNotFound, map[string]any{"error": "dlq_event_not_found"})
+	writeJSON(w, http.StatusOK, rec.Data)
 }
 
 func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request) {
@@ -416,78 +457,46 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	scope, ok := resolveDLQScope(r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
+		return
+	}
+	opts, err := parseDLQFilterFromRequest(r, true, 0, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_dlq_replay_request", "message": err.Error()})
 		return
 	}
 	id := r.PathValue("id")
-	events, err := s.readDLQRecords()
+	rec, found, err := s.findDLQRecordByID(scope, id)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 		return
 	}
-	for _, event := range events {
-		if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
-			raw, ok := event["raw_event"].(string)
-			if !ok {
-				raw, _ = event["raw"].(string)
-			}
-			res, err := s.handleIngestBatch(r.Context(), [][]byte{[]byte(raw)})
-			if err != nil {
-				var gerr *governanceError
-				if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
-					writeJSON(w, http.StatusBadRequest, map[string]any{"error": gerr.Code, "message": gerr.Message})
-					return
-				}
-				statusCode := http.StatusServiceUnavailable
-				if ingest.IsThrottledError(err) {
-					statusCode = http.StatusTooManyRequests
-				}
-				writeJSON(w, statusCode, map[string]any{
-					"error":    "replay_failed",
-					"message":  err.Error(),
-					"accepted": res.Accepted,
-					"rejected": res.Rejected,
-					"invalid":  res.Invalid,
-					"replayed": 1,
-				})
-				return
-			}
-			writeJSON(w, ingestStatus(res), map[string]any{
-				"accepted": res.Accepted,
-				"rejected": res.Rejected,
-				"invalid":  res.Invalid,
-				"replayed": 1,
-			})
-			return
-		}
+	if !found {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "dlq_event_not_found"})
+		return
 	}
-	writeJSON(w, http.StatusNotFound, map[string]any{"error": "dlq_event_not_found"})
-}
+	if opts.DryRun {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"dry_run":      true,
+			"keep":         opts.Keep,
+			"matched":      1,
+			"would_replay": 1,
+			"replayed":     0,
+			"accepted":     0,
+			"deduped":      0,
+			"failed":       0,
+			"invalid":      0,
+			"quarantined":  0,
+			"removed":      0,
+			"remaining":    1,
+		})
+		return
+	}
 
-func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Request) {
-	if !s.isAuthorized(r) {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
-		return
-	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
-	events, err := s.readDLQRecords()
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"accepted": 0, "replayed": 0, "error": err.Error()})
-		return
-	}
-	rawEvents := make([][]byte, 0, len(events))
-	for _, event := range events {
-		raw, ok := event["raw_event"].(string)
-		if !ok {
-			raw, _ = event["raw"].(string)
-		}
-		if strings.TrimSpace(raw) != "" {
-			rawEvents = append(rawEvents, []byte(raw))
-		}
-	}
-	res, err := s.handleIngestBatch(r.Context(), rawEvents)
+	replayCtx := processing.WithSuppressDLQ(r.Context())
+	report, err := s.handleIngestBatchDetailed(replayCtx, [][]byte{[]byte(rec.RawEvent)}, scope)
 	if err != nil {
 		var gerr *governanceError
 		if errors.As(err, &gerr) && gerr.Code == "ownership_conflict" {
@@ -501,19 +510,181 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, statusCode, map[string]any{
 			"error":    "replay_failed",
 			"message":  err.Error(),
-			"accepted": res.Accepted,
-			"rejected": res.Rejected,
-			"invalid":  res.Invalid,
+			"accepted": report.Response.Accepted,
+			"rejected": report.Response.Rejected,
+			"invalid":  report.Response.Invalid,
+			"replayed": 1,
+		})
+		return
+	}
+
+	removed := 0
+	if !opts.Keep && len(report.Outcomes) == 1 && (report.Outcomes[0].Status == batchEventAccepted || report.Outcomes[0].Status == batchEventDeduped) {
+		removedOnce := false
+		remCount, _, rewriteErr := s.removeDLQRecordsAtomic(scope, func(candidate parsedDLQRecord) bool {
+			if removedOnce {
+				return false
+			}
+			if rec.HasPersistedID {
+				if candidate.HasPersistedID && candidate.DLQID == rec.DLQID {
+					removedOnce = true
+					return true
+				}
+				return false
+			}
+			if !candidate.HasPersistedID && candidate.RawLine == rec.RawLine {
+				removedOnce = true
+				return true
+			}
+			return false
+		})
+		if rewriteErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "dlq_rewrite_failed", "message": rewriteErr.Error()})
+			return
+		}
+		removed = remCount
+	}
+
+	resp := map[string]any{
+		"accepted":    report.Response.Accepted,
+		"deduped":     report.Deduped,
+		"rejected":    report.Response.Rejected,
+		"failed":      report.Failed,
+		"invalid":     report.Invalid,
+		"quarantined": report.Quarantined,
+		"matched":     1,
+		"replayed":    1,
+		"removed":     removed,
+		"remaining":   1 - removed,
+	}
+	if opts.Keep {
+		resp["keep"] = true
+	}
+	writeJSON(w, ingestStatus(report.Response), resp)
+}
+
+func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Request) {
+	if !s.isAuthorized(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
+		return
+	}
+	scope, ok := resolveDLQScope(r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
+		return
+	}
+	filter, err := parseDLQFilterFromRequest(r, true, 0, 0)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_dlq_filter", "message": err.Error()})
+		return
+	}
+	records, hasMore, err := s.scanDLQRecords(scope, filter)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"accepted": 0, "replayed": 0, "error": err.Error()})
+		return
+	}
+	if filter.DryRun {
+		resp := map[string]any{
+			"dry_run":      true,
+			"keep":         filter.Keep,
+			"matched":      len(records),
+			"would_replay": len(records),
+			"replayed":     0,
+			"accepted":     0,
+			"deduped":      0,
+			"failed":       0,
+			"invalid":      0,
+			"quarantined":  0,
+			"removed":      0,
+			"remaining":    len(records),
+			"has_more":     hasMore,
+		}
+		if hasMore {
+			resp["next_cursor"] = encodeDLQCursor(filter.Offset + len(records))
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	rawEvents := make([][]byte, len(records))
+	for i, rec := range records {
+		rawEvents[i] = []byte(rec.RawEvent)
+	}
+	replayCtx := processing.WithSuppressDLQ(r.Context())
+	report, err := s.handleIngestBatchDetailed(replayCtx, rawEvents, scope)
+	if err != nil {
+		statusCode := http.StatusServiceUnavailable
+		if ingest.IsThrottledError(err) {
+			statusCode = http.StatusTooManyRequests
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"error":    "replay_failed",
+			"message":  err.Error(),
+			"accepted": report.Response.Accepted,
+			"rejected": report.Response.Rejected,
+			"invalid":  report.Response.Invalid,
 			"replayed": len(rawEvents),
 		})
 		return
 	}
-	writeJSON(w, ingestStatus(res), map[string]any{
-		"accepted": res.Accepted,
-		"rejected": res.Rejected,
-		"invalid":  res.Invalid,
-		"replayed": len(rawEvents),
-	})
+
+	removed := 0
+	if !filter.Keep && len(records) > 0 {
+		removeByID := make(map[string]bool)
+		removeLegacyLines := make(map[string]int)
+		for i, outcome := range report.Outcomes {
+			if outcome.Status != batchEventAccepted && outcome.Status != batchEventDeduped {
+				continue
+			}
+			rec := records[i]
+			if rec.HasPersistedID {
+				removeByID[rec.DLQID] = true
+			} else {
+				removeLegacyLines[rec.RawLine]++
+			}
+		}
+		if len(removeByID) > 0 || len(removeLegacyLines) > 0 {
+			remCount, _, rewriteErr := s.removeDLQRecordsAtomic(scope, func(candidate parsedDLQRecord) bool {
+				if candidate.HasPersistedID {
+					if removeByID[candidate.DLQID] {
+						delete(removeByID, candidate.DLQID)
+						return true
+					}
+					return false
+				}
+				if count := removeLegacyLines[candidate.RawLine]; count > 0 {
+					removeLegacyLines[candidate.RawLine] = count - 1
+					return true
+				}
+				return false
+			})
+			if rewriteErr != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "dlq_rewrite_failed", "message": rewriteErr.Error()})
+				return
+			}
+			removed = remCount
+		}
+	}
+
+	resp := map[string]any{
+		"accepted":    report.Response.Accepted,
+		"deduped":     report.Deduped,
+		"rejected":    report.Response.Rejected,
+		"failed":      report.Failed,
+		"invalid":     report.Invalid,
+		"quarantined": report.Quarantined,
+		"matched":     len(records),
+		"replayed":    len(records),
+		"removed":     removed,
+		"remaining":   len(records) - removed,
+		"has_more":    hasMore,
+	}
+	if filter.Keep {
+		resp["keep"] = true
+	}
+	if hasMore {
+		resp["next_cursor"] = encodeDLQCursor(filter.Offset + len(records))
+	}
+	writeJSON(w, ingestStatus(report.Response), resp)
 }
 
 func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request) {
@@ -521,46 +692,15 @@ func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	scope, ok := resolveDLQScope(r)
+	if !ok {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
 		return
 	}
 	id := r.PathValue("id")
-	// Keep processor selection and teardown stable for the entire replacement.
-	// The Processor coordinates its append descriptor with the complete
-	// administrative read-modify-write transaction.
-	s.processorMu.RLock()
-	defer s.processorMu.RUnlock()
-	s.dlqMu.Lock()
-	defer s.dlqMu.Unlock()
-
-	deleted := 0
-	var readErr error
-	rewrite := func() (bool, error) {
-		events, err := s.readDLQRecordsLocked()
-		if err != nil {
-			readErr = err
-			return false, err
-		}
-		remaining := make([]map[string]any, 0, len(events))
-		deleted = 0
-		for _, event := range events {
-			if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
-				deleted++
-				continue
-			}
-			remaining = append(remaining, event)
-		}
-		if deleted == 0 {
-			return false, nil
-		}
-		return true, s.writeDLQRecordsLocked(remaining)
-	}
-	var rewriteErr error
-	if s.processor != nil {
-		rewriteErr = s.processor.RewriteDLQ(rewrite)
-	} else {
-		_, rewriteErr = rewrite()
-	}
+	deleted, readErr, rewriteErr := s.removeDLQRecordsAtomic(scope, func(candidate parsedDLQRecord) bool {
+		return candidate.matchesID(id)
+	})
 	if readErr != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": readErr.Error()})
 		return

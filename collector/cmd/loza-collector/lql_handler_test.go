@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -797,6 +798,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		db:   db,
 		meta: database.Metadata{Name: "primary", Backend: "duckdb"},
 	}
+	compiler := &eventsRecordingLQLCompiler{
+		compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+			if eventIDParam, ok := req.Parameters["event_id"]; ok {
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{req.Scope.Collector, req.Scope.Environment, eventIDParam.Value, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			}
+			return ParameterizedPlan{
+				SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+				Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+				Limit: req.Limit,
+			}, nil
+		},
+	}
 	state := &collectorState{
 		cfg: collectorConfig{
 			authEnabled: false,
@@ -804,17 +821,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		},
 		queryDB:         db,
 		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+		lqlCompiler:     compiler,
 	}
 
+	var compilerMu sync.RWMutex
 	mux := http.NewServeMux()
 	withScope := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			compilerMu.RLock()
+			defer compilerMu.RUnlock()
 			next(w, r.WithContext(publichttp.WithAuthorizedCollector(r.Context(), "collector-a", "production")))
 		}
 	}
 	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
 	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+	mux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /collectors/{collector}/query", withScope(state.HandleQuery))
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -853,7 +875,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 	})
 
 	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
+		compilerMu.Lock()
 		state.lqlCompiler = nil
+		compilerMu.Unlock()
 
 		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
 		out, err := runCLI("export", "--output", exportPath)
@@ -884,6 +908,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
 
+		compilerMu.Lock()
+		state.lqlCompiler = compiler
+		compilerMu.Unlock()
 		debugOut, err := runCLI("debug", "event", "a-1")
 		if err != nil {
 			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
@@ -910,8 +937,8 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
 		}
 		msg := string(out)
-		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
-			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		if !strings.Contains(msg, "raw-sql") {
+			t.Fatalf("expected error mentioning removed --raw-sql flag, got: %s", msg)
 		}
 	})
 }

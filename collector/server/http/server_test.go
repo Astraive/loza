@@ -471,14 +471,8 @@ func TestBuildMuxRejectsScopedPrincipalsOnGlobalLegacyRoutes(t *testing.T) {
 		{method: http.MethodPost, path: "/sinks/stdout/test"},
 		{method: http.MethodPost, path: "/schema/publish"},
 		{method: http.MethodPost, path: "/schema/blueprint"},
-		{method: http.MethodPost, path: "/replay"},
 		{method: http.MethodPost, path: "/audit/pii"},
 		{method: http.MethodPost, path: "/retention/apply"},
-		{method: http.MethodGet, path: "/dlq"},
-		{method: http.MethodPost, path: "/dlq/replay"},
-		{method: http.MethodGet, path: "/dlq/rec-1"},
-		{method: http.MethodPost, path: "/dlq/rec-1/replay"},
-		{method: http.MethodDelete, path: "/dlq/rec-1"},
 	}
 
 	scopedAC := &auth.AuthContext{

@@ -12,28 +12,63 @@ import (
 )
 
 // TestHandleReplayRejectsUnsupportedFilter guards against the replay endpoint
-// accepting a "filter" field and silently discarding it. Since replay has no
-// filter semantics, any non-empty filter must be rejected instead of ignored.
+// accepting unknown or malformed filter fields and silently discarding them.
 func TestHandleReplayRejectsUnsupportedFilter(t *testing.T) {
 	state := newTestCollectorState()
 
-	body := []byte(`{"events":[[123]],"filter":"service=checkout"}`)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "unknown string field", body: `{"events":[{"service":"checkout"}],"filter":"unknown_field=checkout"}`},
+		{name: "malformed expression", body: `{"events":[{"service":"checkout"}],"filter":"service"}`},
+		{name: "unknown object field", body: `{"events":[{"service":"checkout"}],"filter":{"bogus":"1"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/replay", bytes.NewReader([]byte(tc.body)))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+
+			state.handleReplay(rec, req)
+
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for unsupported filter, got %d: %s", rec.Code, rec.Body.String())
+			}
+
+			var resp map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if resp["error"] != "unsupported_filter" {
+				t.Fatalf("error = %v, want %q", resp["error"], "unsupported_filter")
+			}
+		})
+	}
+}
+
+func TestHandleReplayStructuredFilter(t *testing.T) {
+	sink := &fakeSink{}
+	state := newTestCollectorState()
+	state.ingestSink = sink
+
+	body := []byte(`{"events":[{"event_id":"e1","service":"checkout","event":"order.created"},{"event_id":"e2","service":"billing","event":"invoice.paid"}],"filter":"service=checkout"}`)
 	req := httptest.NewRequest(http.MethodPost, "/replay", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 
 	state.handleReplay(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for unsupported filter, got %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
 	}
-
 	var resp map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if resp["error"] != "unsupported_filter" {
-		t.Fatalf("error = %v, want %q", resp["error"], "unsupported_filter")
+	if resp["accepted"] != float64(1) || resp["matched"] != float64(1) {
+		t.Fatalf("unexpected replay response: %#v", resp)
+	}
+	if len(sink.events) != 1 || !bytes.Contains(sink.events[0], []byte(`"e1"`)) {
+		t.Fatalf("expected only checkout event e1 to be replayed, got %d events", len(sink.events))
 	}
 }
 

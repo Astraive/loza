@@ -347,16 +347,10 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 		path   string
 		body   string
 	}{
-		{name: "dlq_list", method: http.MethodGet, path: "/dlq"},
-		{name: "dlq_show", method: http.MethodGet, path: "/dlq/dlq-b-1"},
-		{name: "dlq_replay_all", method: http.MethodPost, path: "/dlq/replay"},
-		{name: "dlq_replay_one", method: http.MethodPost, path: "/dlq/dlq-b-1/replay"},
-		{name: "dlq_delete", method: http.MethodDelete, path: "/dlq/dlq-b-1"},
 		{name: "audit_pii", method: http.MethodPost, path: "/audit/pii", body: `{"limit":10}`},
 		{name: "retention_apply", method: http.MethodPost, path: "/retention/apply"},
 		{name: "schema_publish", method: http.MethodPost, path: "/schema/publish", body: `{"schema_version":"v2","event_version":"v1","required_fields":["event_id"]}`},
 		{name: "schema_blueprint", method: http.MethodPost, path: "/schema/blueprint", body: `{"name":"a-bp","columns":{"a_col":{"json_path":"a","duckdb_type":"TEXT"}}}`},
-		{name: "replay", method: http.MethodPost, path: "/replay", body: `{"events":[]}`},
 		{name: "sink_test", method: http.MethodPost, path: "/sinks/stdout/test"},
 	}
 
@@ -384,6 +378,37 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 					t.Fatalf("%s %s leaked collector-b data: %s", tc.method, route.path, rec.Body.String())
 				}
 			})
+		}
+	}
+
+	// Collector-scoped principals on DLQ and replay routes must be strictly isolated
+	// to their authorized collector/environment and must never leak collector-b data.
+	for _, path := range []string{"/dlq", "/collectors/collector-a/dlq"} {
+		rec := doReq(http.MethodGet, path, "tok-a-all-perms", "prod", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s with collector-a principal status = %d, want 200 (body=%s)", path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "collector-b") || strings.Contains(rec.Body.String(), "secret-user") {
+			t.Fatalf("GET %s leaked collector-b data: %s", path, rec.Body.String())
+		}
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodGet, path: "/dlq/dlq-b-1"},
+		{method: http.MethodGet, path: "/collectors/collector-a/dlq/dlq-b-1"},
+		{method: http.MethodPost, path: "/dlq/dlq-b-1/replay"},
+		{method: http.MethodPost, path: "/collectors/collector-a/dlq/dlq-b-1/replay"},
+		{method: http.MethodDelete, path: "/dlq/dlq-b-1"},
+		{method: http.MethodDelete, path: "/collectors/collector-a/dlq/dlq-b-1"},
+	} {
+		rec := doReq(tc.method, tc.path, "tok-a-all-perms", "prod", "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s %s with collector-a principal status = %d, want 404 (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "collector-b") || strings.Contains(rec.Body.String(), "secret-user") {
+			t.Fatalf("%s %s leaked collector-b data: %s", tc.method, tc.path, rec.Body.String())
 		}
 	}
 

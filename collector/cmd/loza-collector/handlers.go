@@ -716,6 +716,32 @@ func (s *collectorState) handleTail(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type batchEventStatus string
+
+const (
+	batchEventAccepted    batchEventStatus = "accepted"
+	batchEventDeduped     batchEventStatus = "deduped"
+	batchEventInvalid     batchEventStatus = "invalid"
+	batchEventQuarantined batchEventStatus = "quarantined"
+	batchEventFailed      batchEventStatus = "failed"
+)
+
+type batchEventOutcome struct {
+	Index  int
+	Status batchEventStatus
+	Err    string
+}
+
+type batchIngestReport struct {
+	Response    ingest.Response
+	Accepted    int
+	Deduped     int
+	Invalid     int
+	Quarantined int
+	Failed      int
+	Outcomes    []batchEventOutcome
+}
+
 func authorizedBatchScope(ctx context.Context) (publichttp.AuthorizedCollector, bool) {
 	if scope, ok := publichttp.AuthorizedCollectorFromContext(ctx); ok && strings.TrimSpace(scope.Name) != "" {
 		return scope, true
@@ -727,14 +753,30 @@ func authorizedBatchScope(ctx context.Context) (publichttp.AuthorizedCollector, 
 }
 
 func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]byte) (ingest.Response, error) {
-	var resp ingest.Response
+	report, err := s.handleIngestBatchDetailed(ctx, rawEvents, nil)
+	return report.Response, err
+}
+
+func (s *collectorState) handleIngestBatchDetailed(ctx context.Context, rawEvents [][]byte, explicitScope *publichttp.AuthorizedCollector) (batchIngestReport, error) {
+	report := batchIngestReport{
+		Outcomes: make([]batchEventOutcome, len(rawEvents)),
+	}
 	cfg := s.config()
 	_, httpScoped := publichttp.AuthorizedCollectorFromContext(ctx)
-	scope, scoped := authorizedBatchScope(ctx)
+	var (
+		scope  publichttp.AuthorizedCollector
+		scoped bool
+	)
+	if explicitScope != nil && strings.TrimSpace(explicitScope.Name) != "" {
+		scope = *explicitScope
+		scoped = true
+	} else {
+		scope, scoped = authorizedBatchScope(ctx)
+	}
 
 	if ac := auth.GetAuthContext(ctx); ac != nil {
 		if !auth.HasIngestWritePermission(ac) {
-			return resp, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
+			return report, status.Error(codes.PermissionDenied, "insufficient permissions for ingestion")
 		}
 		explicitCollector := false
 		if !scoped {
@@ -754,7 +796,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
 			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
 				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
-				return resp, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
+				return report, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
 			}
 			scoped = true
 		}
@@ -770,12 +812,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			if !s.keyRateLimiter.AllowEvents(ac.APIKeyID, ac.MaxEventsPerMinute, len(rawEvents)) {
 				s.metrics.requestsLimited.Add(1)
 				s.metrics.eventsRejected.Add(int64(len(rawEvents)))
-				resp.Rejected = len(rawEvents)
-				resp.Error = "rate_limited"
-				resp.Reason = "rate_limited"
-				resp.RetryAfterMS = s.config().retryAfterMS()
-				resp.Finalize()
-				return resp, fmt.Errorf("%w: key event rate limit exceeded", ingest.ErrRateLimited)
+				report.Response.Rejected = len(rawEvents)
+				report.Response.Error = "rate_limited"
+				report.Response.Reason = "rate_limited"
+				report.Response.RetryAfterMS = s.config().retryAfterMS()
+				report.Response.Finalize()
+				return report, fmt.Errorf("%w: key event rate limit exceeded", ingest.ErrRateLimited)
 			}
 		}
 	}
@@ -788,19 +830,19 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	if gerr, release := s.acquireIngestCapacity(len(rawEvents), totalBytes); gerr != nil {
 		s.metrics.requestsThrottled.Add(1)
 		s.metrics.eventsRejected.Add(int64(len(rawEvents)))
-		resp.Rejected = len(rawEvents)
-		resp.Error = gerr.Code
-		resp.Reason = gerr.Code
-		resp.RetryAfterMS = s.config().retryAfterMS()
-		resp.Finalize()
-		return resp, fmt.Errorf("%w: %s", ingest.ErrCapacityExceeded, gerr.Message)
+		report.Response.Rejected = len(rawEvents)
+		report.Response.Error = gerr.Code
+		report.Response.Reason = gerr.Code
+		report.Response.RetryAfterMS = s.config().retryAfterMS()
+		report.Response.Finalize()
+		return report, fmt.Errorf("%w: %s", ingest.ErrCapacityExceeded, gerr.Message)
 	} else {
 		defer release()
 	}
 
 	if len(rawEvents) == 0 {
-		resp.Status = ingest.StatusAccepted
-		return resp, nil
+		report.Response.Status = ingest.StatusAccepted
+		return report, nil
 	}
 
 	limitsEnabled := s.limitsEnabled()
@@ -832,30 +874,38 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	for i, raw := range rawEvents {
 		if len(raw) == 0 {
 			s.metrics.eventsInvalid.Add(1)
-			resp.AddInvalid(i, "", "empty_event", "event payload is empty")
+			report.Invalid++
+			report.Response.AddInvalid(i, "", "empty_event", "event payload is empty")
+			report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventInvalid, Err: "empty_event"}
 			continue
 		}
 
 		ev, err := processing.ParseEventObject(raw)
 		if err != nil {
 			s.metrics.eventsInvalid.Add(1)
-			resp.AddInvalid(i, "", "expected_json_object", "event payload must be a JSON object")
+			report.Invalid++
+			report.Response.AddInvalid(i, "", "expected_json_object", "event payload must be a JSON object")
+			report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventInvalid, Err: "expected_json_object"}
 			continue
 		}
 		eventID, _ := validation.ExtractStringPathFromMap(ev.Data, "event_id")
 		if schemaEnabled {
 			if reason, ok := s.validateEventContract(ev, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
 				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, eventID, reason, reason)
+				report.Invalid++
+				report.Response.AddInvalid(i, eventID, reason, reason)
+				report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventInvalid, Err: reason}
 				continue
 			}
 		}
 		if gerr := s.prepareParsedEvent(ctx, ev, false); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
-			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
+			report.Invalid++
+			report.Response.AddInvalid(i, eventID, gerr.Code, gerr.Message)
+			report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventInvalid, Err: gerr.Code}
 			if gerr.Code == "ownership_conflict" && httpScoped {
-				resp.Finalize()
-				return resp, gerr
+				report.Response.Finalize()
+				return report, gerr
 			}
 			continue
 		}
@@ -866,14 +916,18 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				duplicate, err := s.isDuplicate(dedupeValue)
 				if err != nil {
 					s.metrics.eventsRejected.Add(1)
-					resp.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
+					report.Failed++
+					report.Response.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
+					report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventFailed, Err: err.Error()}
 					logJSON("error", "collector_dedupe_failed", map[string]any{"error": err.Error()})
 					continue
 				}
 				if duplicate {
+					report.Deduped++
 					s.metrics.eventsAccepted.Add(1)
 					s.metrics.eventsDeduped.Add(1)
-					resp.AddDuplicate(i, eventID)
+					report.Response.AddDuplicate(i, eventID)
+					report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventDeduped}
 					continue
 				}
 			}
@@ -884,13 +938,17 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			marshaled, err := ev.MarshalBytes()
 			if err != nil {
 				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(i, eventID, "event_rewrite_failed", err.Error(), true)
+				report.Failed++
+				report.Response.AddRejected(i, eventID, "event_rewrite_failed", err.Error(), true)
+				report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventFailed, Err: err.Error()}
 				continue
 			}
 			if wasDirty && limitsEnabled && cfg.maxEventBytes > 0 && int64(len(marshaled)) > cfg.maxEventBytes {
 				s.metrics.eventsInvalid.Add(1)
-				resp.AddInvalid(i, eventID, "event_too_large_after_governance",
+				report.Invalid++
+				report.Response.AddInvalid(i, eventID, "event_too_large_after_governance",
 					fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(marshaled), cfg.maxEventBytes))
+				report.Outcomes[i] = batchEventOutcome{Index: i, Status: batchEventInvalid, Err: "event_too_large_after_governance"}
 				continue
 			}
 			pendingSpool = append(pendingSpool, pendingSpoolBatchEvent{
@@ -920,23 +978,29 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		for k, p := range pendingSpool {
 			if spoolErrs != nil && spoolErrs[k] != nil {
 				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(p.index, p.eventID, "spool_write_failed", spoolErrs[k].Error(), true)
+				report.Failed++
+				report.Response.AddRejected(p.index, p.eventID, "spool_write_failed", spoolErrs[k].Error(), true)
 				if isDiskFullErr(spoolErrs[k]) {
 					s.diskHealthy.Store(false)
 				}
 				logJSON("error", "collector_spool_write_failed", map[string]any{"error": spoolErrs[k].Error()})
+				report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventFailed, Err: spoolErrs[k].Error()}
 				continue
 			}
 			if reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
 				if err := s.hybridQueueSink.WriteEvent(ctx, p.raw, nil); err != nil {
 					s.metrics.eventsRejected.Add(1)
-					resp.AddRejected(p.index, p.eventID, "hybrid_queue_failed", err.Error(), true)
+					report.Failed++
+					report.Response.AddRejected(p.index, p.eventID, "hybrid_queue_failed", err.Error(), true)
 					logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
+					report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventFailed, Err: err.Error()}
 					continue
 				}
 			}
-			resp.AddAccepted(p.index, p.eventID)
+			report.Accepted++
+			report.Response.AddAccepted(p.index, p.eventID)
 			s.metrics.eventsAccepted.Add(1)
+			report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventAccepted}
 			s.broadcastTail(p.raw)
 			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.raw...))
 		}
@@ -949,7 +1013,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		for k, p := range pendingDirect {
 			if initErr != nil {
 				s.metrics.eventsRejected.Add(1)
-				resp.AddRejected(p.index, p.eventID, "pipeline_not_initialized", initErr.Error(), true)
+				report.Failed++
+				report.Response.AddRejected(p.index, p.eventID, "pipeline_not_initialized", initErr.Error(), true)
+				report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventFailed, Err: initErr.Error()}
 				continue
 			}
 			result := results[k]
@@ -957,21 +1023,26 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				s.metrics.sinkWriteErrors.Add(int64(failures))
 			}
 			if result.Deduped {
+				report.Deduped++
 				s.metrics.eventsDeduped.Add(1)
 				s.metrics.eventsAccepted.Add(1)
-				resp.AddDuplicate(p.index, p.eventID)
+				report.Response.AddDuplicate(p.index, p.eventID)
+				report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventDeduped}
 				continue
 			}
 			if result.Quarantined {
+				report.Quarantined++
 				s.metrics.eventsInvalid.Add(1)
 				message := "schema validation failed"
 				if result.Err != nil {
 					message = result.Err.Error()
 				}
-				resp.AddQuarantined(p.index, p.eventID, "schema_quarantined", message)
+				report.Response.AddQuarantined(p.index, p.eventID, "schema_quarantined", message)
+				report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventQuarantined, Err: message}
 				continue
 			}
 			if result.Invalid {
+				report.Invalid++
 				s.metrics.eventsInvalid.Add(1)
 				code := "schema_invalid"
 				message := "schema validation failed"
@@ -981,16 +1052,18 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 						code = "event_too_large_after_governance"
 					}
 				}
-				resp.AddInvalid(p.index, p.eventID, code, message)
+				report.Response.AddInvalid(p.index, p.eventID, code, message)
+				report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventInvalid, Err: message}
 				continue
 			}
 			if result.Err != nil {
+				report.Failed++
 				s.metrics.eventsRejected.Add(1)
 				code := "delivery_failed"
 				if errors.Is(result.Err, processing.ErrDedupeUnavailable) {
 					code = "dedupe_unavailable"
 				}
-				resp.AddRejected(p.index, p.eventID, code, result.Err.Error(), true)
+				report.Response.AddRejected(p.index, p.eventID, code, result.Err.Error(), true)
 				s.sinkHealthy.Store(false)
 				if code == "dedupe_unavailable" {
 					logJSON("error", "collector_dedupe_failed", map[string]any{"error": result.Err.Error()})
@@ -999,26 +1072,29 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				} else {
 					logJSON("error", "collector_sink_write_failed", map[string]any{"error": result.Err.Error()})
 				}
+				report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventFailed, Err: result.Err.Error()}
 				continue
 			}
 			s.sinkHealthy.Store(true)
-			resp.AddAccepted(p.index, p.eventID)
+			report.Accepted++
+			report.Response.AddAccepted(p.index, p.eventID)
 			s.metrics.eventsAccepted.Add(1)
+			report.Outcomes[p.index] = batchEventOutcome{Index: p.index, Status: batchEventAccepted}
 			s.broadcastTail(p.ev.Raw)
 			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.ev.Raw...))
 		}
 	}
 
-	if len(resp.Acks) > 1 {
-		sort.Slice(resp.Acks, func(i, j int) bool { return resp.Acks[i].Index < resp.Acks[j].Index })
+	if len(report.Response.Acks) > 1 {
+		sort.Slice(report.Response.Acks, func(i, j int) bool { return report.Response.Acks[i].Index < report.Response.Acks[j].Index })
 	}
-	if len(resp.Errors) > 1 {
-		sort.Slice(resp.Errors, func(i, j int) bool { return resp.Errors[i].Index < resp.Errors[j].Index })
+	if len(report.Response.Errors) > 1 {
+		sort.Slice(report.Response.Errors, func(i, j int) bool { return report.Response.Errors[i].Index < report.Response.Errors[j].Index })
 	}
 	s.forwardAcceptedToCortex(ctx, acceptedForCortex)
 
-	resp.Finalize()
-	return resp, nil
+	report.Response.Finalize()
+	return report, nil
 }
 
 func (s *collectorState) addTailSubscriber(ch chan []byte) {
