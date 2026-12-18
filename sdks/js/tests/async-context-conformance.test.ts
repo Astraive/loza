@@ -53,7 +53,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
