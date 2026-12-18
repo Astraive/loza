@@ -105,12 +105,13 @@ func ingestErrorStatus(err error) (int, string) {
 func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	s.metrics.requestsTotal.Add(1)
 	requestID := newIngestRequestID()
+	cfg := s.config()
 
-	if s.config().rateLimitEnabled && !s.rateLimiter.Allow() {
+	if cfg.rateLimitEnabled && !s.rateLimiter.Allow() {
 		s.metrics.requestsLimited.Add(1)
 		s.metrics.eventsRejected.Add(1)
 		resp := ingestRejectResponse(requestID, "rate_limited", "collector rate limit exceeded", true)
-		resp.RetryAfterMS = s.config().retryAfterMS()
+		resp.RetryAfterMS = cfg.retryAfterMS()
 		writeJSON(w, http.StatusTooManyRequests, resp)
 		return
 	}
@@ -134,7 +135,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawEvents, err := ingest.ParseEvents(r, s.config().maxBodyBytes)
+	rawEvents, err := ingest.ParseEvents(r, cfg.maxBodyBytes)
 	if err != nil {
 		s.metrics.eventsRejected.Add(1)
 		status, code := ingestErrorStatus(err)
@@ -147,7 +148,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(rawEvents) > s.config().maxEventsPerRequest {
+	if len(rawEvents) > cfg.maxEventsPerRequest {
 		s.metrics.eventsRejected.Add(int64(len(rawEvents)))
 		writeJSON(w, http.StatusRequestEntityTooLarge, ingestRejectResponse(requestID, "max_events_exceeded", "max events per request exceeded", false))
 		return
@@ -161,7 +162,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				s.metrics.requestsLimited.Add(1)
 				s.metrics.eventsRejected.Add(int64(len(rawEvents)))
 				resp := ingestRejectResponse(requestID, "event_rate_limited", "event rate limit exceeded", true)
-				resp.RetryAfterMS = s.config().retryAfterMS()
+				resp.RetryAfterMS = cfg.retryAfterMS()
 				writeJSON(w, http.StatusTooManyRequests, resp)
 				return
 			}
@@ -172,12 +173,12 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	for _, raw := range rawEvents {
 		totalBytes += int64(len(raw))
 	}
-	if gerr, release := s.acquireIngestCapacity(len(rawEvents), totalBytes); gerr != nil {
+	if gerr, release := s.acquireIngestCapacityWithConfig(cfg, len(rawEvents), totalBytes); gerr != nil {
 		s.metrics.requestsThrottled.Add(1)
 		s.metrics.eventsRejected.Add(int64(len(rawEvents)))
 		resp := ingestRejectResponse(requestID, gerr.Code, gerr.Message, gerr.Retryable)
 		resp.Rejected = len(rawEvents)
-		resp.RetryAfterMS = s.config().retryAfterMS()
+		resp.RetryAfterMS = cfg.retryAfterMS()
 		writeJSON(w, http.StatusTooManyRequests, resp)
 		return
 	} else {
@@ -206,13 +207,12 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		ev      *processing.ParsedEvent
 	}
 
-	cfg := s.config()
-	limitsEnabled := s.limitsEnabled()
-	schemaEnabled := s.schemaValidationEnabled()
-	dedupeEnabled := s.dedupeEnabled()
+	limitsEnabled := cfg.limitsEnabled()
+	schemaEnabled := cfg.schemaValidationEnabled()
+	dedupeEnabled := cfg.isDedupeEnabled()
 	outcomes := make([]ingestEventOutcome, len(rawEvents))
 	prepared := make([]preparedIngestEvent, 0, len(rawEvents))
-
+	useSpool := cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid"
 	for i, raw := range rawEvents {
 		ev, err := processing.ParseEventObject(raw)
 		if err != nil {
@@ -227,7 +227,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 		eventID, _ := validation.ExtractStringPathFromMap(ev.Data, "event_id")
 		if schemaEnabled {
-			if reason, ok := s.validateEventContract(ev, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
+			if reason, ok := validateEventContractWithConfig(ev, cfg, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
 				s.metrics.eventsInvalid.Add(1)
 				outcomes[i] = ingestEventOutcome{
 					kind:    outcomeInvalid,
@@ -238,7 +238,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		if gerr := s.prepareParsedEvent(r.Context(), ev, false); gerr != nil {
+		if gerr := s.prepareParsedEventWithConfig(r.Context(), ev, cfg, limitsEnabled, false); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			outcomes[i] = ingestEventOutcome{
 				kind:    outcomeInvalid,
@@ -256,7 +256,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
+	if useSpool {
 		pendingSpool := make([]preparedIngestEvent, 0, len(prepared))
 		for _, item := range prepared {
 			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
@@ -501,7 +501,10 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := ingest.Response{RequestID: requestID}
-	acceptedForCortex := make([][]byte, 0, len(rawEvents))
+	var acceptedForCortex [][]byte
+	if s.cortexBridge != nil {
+		acceptedForCortex = make([][]byte, 0, len(rawEvents))
+	}
 	for i, out := range outcomes {
 		switch out.kind {
 		case outcomeInvalid:
@@ -516,11 +519,14 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			resp.AddAccepted(i, out.eventID)
 			s.metrics.eventsAccepted.Add(1)
 			s.broadcastTail(out.raw)
-			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), out.raw...))
+			if s.cortexBridge != nil {
+				acceptedForCortex = append(acceptedForCortex, append([]byte(nil), out.raw...))
+			}
 		}
 	}
-
-	s.forwardAcceptedToCortex(r.Context(), acceptedForCortex)
+	if len(acceptedForCortex) > 0 {
+		s.forwardAcceptedToCortex(r.Context(), acceptedForCortex)
+	}
 
 	resp.Finalize()
 	writeJSON(w, ingestStatus(resp), resp)
@@ -532,8 +538,8 @@ func ingestStatus(resp ingest.Response) int {
 	return ingest.HTTPStatus(resp, http.StatusAccepted)
 }
 
-func (s *collectorState) validateEventContract(ev *processing.ParsedEvent, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
-	if !s.schemaValidationEnabled() {
+func validateEventContractWithConfig(ev *processing.ParsedEvent, cfg *collectorConfig, expectedSchemaVersion, expectedEventVersion string) (string, bool) {
+	if !cfg.schemaValidationEnabled() {
 		return "", false
 	}
 	if ev == nil || ev.Data == nil {
@@ -546,7 +552,7 @@ func (s *collectorState) validateEventContract(ev *processing.ParsedEvent, expec
 	if eventVersion, _ := payload["event_version"].(string); eventVersion != "" && eventVersion != expectedEventVersion {
 		return "unsupported_event_version", true
 	}
-	mode := strings.ToLower(strings.TrimSpace(s.config().schemaMode))
+	mode := strings.ToLower(strings.TrimSpace(cfg.schemaMode))
 	if mode != "" && mode != "off" {
 		strict := mode == "enforce"
 		if err := speccontract.ValidateEventMap(payload, strict); err != nil {
@@ -572,7 +578,7 @@ func newIngestRequestID() string {
 	return fmt.Sprintf("ing_%d", time.Now().UTC().UnixNano())
 }
 
-func (c collectorConfig) retryAfterMS() int {
+func (c *collectorConfig) retryAfterMS() int {
 	if c.retryInitialBackoff > 0 {
 		return int(c.retryInitialBackoff / time.Millisecond)
 	}
@@ -751,7 +757,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				scope.Name = strings.TrimSpace(cfg.authDefaultCollector)
 			}
 		}
-		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
+		if (!httpScoped && scoped) || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
 			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
 				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
 				return resp, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
@@ -773,25 +779,28 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				resp.Rejected = len(rawEvents)
 				resp.Error = "rate_limited"
 				resp.Reason = "rate_limited"
-				resp.RetryAfterMS = s.config().retryAfterMS()
+				resp.RetryAfterMS = cfg.retryAfterMS()
 				resp.Finalize()
 				return resp, fmt.Errorf("%w: key event rate limit exceeded", ingest.ErrRateLimited)
 			}
 		}
 	}
 
-	acceptedForCortex := make([][]byte, 0, len(rawEvents))
+	var acceptedForCortex [][]byte
+	if s.cortexBridge != nil {
+		acceptedForCortex = make([][]byte, 0, len(rawEvents))
+	}
 	totalBytes := int64(0)
 	for _, raw := range rawEvents {
 		totalBytes += int64(len(raw))
 	}
-	if gerr, release := s.acquireIngestCapacity(len(rawEvents), totalBytes); gerr != nil {
+	if gerr, release := s.acquireIngestCapacityWithConfig(cfg, len(rawEvents), totalBytes); gerr != nil {
 		s.metrics.requestsThrottled.Add(1)
 		s.metrics.eventsRejected.Add(int64(len(rawEvents)))
 		resp.Rejected = len(rawEvents)
 		resp.Error = gerr.Code
 		resp.Reason = gerr.Code
-		resp.RetryAfterMS = s.config().retryAfterMS()
+		resp.RetryAfterMS = cfg.retryAfterMS()
 		resp.Finalize()
 		return resp, fmt.Errorf("%w: %s", ingest.ErrCapacityExceeded, gerr.Message)
 	} else {
@@ -803,12 +812,10 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		return resp, nil
 	}
 
-	limitsEnabled := s.limitsEnabled()
-	schemaEnabled := s.schemaValidationEnabled()
-	dedupeEnabled := s.dedupeEnabled()
-	reliabilityMode := cfg.reliabilityMode
-	spoolMode := reliabilityMode == "spool" || reliabilityMode == "hybrid"
-
+	limitsEnabled := cfg.limitsEnabled()
+	schemaEnabled := cfg.schemaValidationEnabled()
+	dedupeEnabled := cfg.isDedupeEnabled()
+	useSpool := cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid"
 	type pendingSpoolBatchEvent struct {
 		index   int
 		eventID string
@@ -822,13 +829,12 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	var pendingSpool []pendingSpoolBatchEvent
 	var pendingDirect []pendingDirectBatchEvent
 	var directBatch []*processing.ParsedEvent
-	if spoolMode {
+	if useSpool {
 		pendingSpool = make([]pendingSpoolBatchEvent, 0, len(rawEvents))
 	} else {
 		pendingDirect = make([]pendingDirectBatchEvent, 0, len(rawEvents))
 		directBatch = make([]*processing.ParsedEvent, 0, len(rawEvents))
 	}
-
 	for i, raw := range rawEvents {
 		if len(raw) == 0 {
 			s.metrics.eventsInvalid.Add(1)
@@ -844,13 +850,13 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		}
 		eventID, _ := validation.ExtractStringPathFromMap(ev.Data, "event_id")
 		if schemaEnabled {
-			if reason, ok := s.validateEventContract(ev, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
+			if reason, ok := validateEventContractWithConfig(ev, cfg, cfg.schemaSchemaVersion, cfg.schemaEventVersion); ok {
 				s.metrics.eventsInvalid.Add(1)
 				resp.AddInvalid(i, eventID, reason, reason)
 				continue
 			}
 		}
-		if gerr := s.prepareParsedEvent(ctx, ev, false); gerr != nil {
+		if gerr := s.prepareParsedEventWithConfig(ctx, ev, cfg, limitsEnabled, false); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
 			if gerr.Code == "ownership_conflict" && httpScoped {
@@ -879,7 +885,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			}
 		}
 
-		if spoolMode {
+		if useSpool {
 			wasDirty := ev.Dirty
 			marshaled, err := ev.MarshalBytes()
 			if err != nil {
@@ -910,7 +916,6 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			directBatch = append(directBatch, ev)
 		}
 	}
-
 	if len(pendingSpool) > 0 {
 		batchPayloads := make([][]byte, len(pendingSpool))
 		for k, p := range pendingSpool {
@@ -927,7 +932,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				logJSON("error", "collector_spool_write_failed", map[string]any{"error": spoolErrs[k].Error()})
 				continue
 			}
-			if reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
+			if cfg.reliabilityMode == "hybrid" && s.hybridQueueSink != nil {
 				if err := s.hybridQueueSink.WriteEvent(ctx, p.raw, nil); err != nil {
 					s.metrics.eventsRejected.Add(1)
 					resp.AddRejected(p.index, p.eventID, "hybrid_queue_failed", err.Error(), true)
@@ -938,7 +943,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			resp.AddAccepted(p.index, p.eventID)
 			s.metrics.eventsAccepted.Add(1)
 			s.broadcastTail(p.raw)
-			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.raw...))
+			if s.cortexBridge != nil {
+				acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.raw...))
+			}
 		}
 	} else if len(pendingDirect) > 0 {
 		results, initErr := s.processParsedBatchWithProcessor(ctx, directBatch)
@@ -1005,7 +1012,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			resp.AddAccepted(p.index, p.eventID)
 			s.metrics.eventsAccepted.Add(1)
 			s.broadcastTail(p.ev.Raw)
-			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.ev.Raw...))
+			if s.cortexBridge != nil {
+				acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.ev.Raw...))
+			}
 		}
 	}
 
@@ -1015,7 +1024,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	if len(resp.Errors) > 1 {
 		sort.Slice(resp.Errors, func(i, j int) bool { return resp.Errors[i].Index < resp.Errors[j].Index })
 	}
-	s.forwardAcceptedToCortex(ctx, acceptedForCortex)
+	if len(acceptedForCortex) > 0 {
+		s.forwardAcceptedToCortex(ctx, acceptedForCortex)
+	}
 
 	resp.Finalize()
 	return resp, nil

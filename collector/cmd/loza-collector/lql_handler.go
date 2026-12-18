@@ -475,7 +475,7 @@ func (s *collectorState) queryEncryptedPrimaryDuckDB(
 	if _, err := memDB.ExecContext(ctx, "SET enable_external_access=false"); err != nil {
 		return database.Result{}, err
 	}
-	if err := ensureSchemaContext(ctx, memDB, cfg); err != nil {
+	if err := ensureSchemaContext(ctx, memDB, *cfg); err != nil {
 		return database.Result{}, err
 	}
 

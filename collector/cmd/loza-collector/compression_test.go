@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -345,5 +346,120 @@ func TestResponseCompressionPreservesHandlerStatus(t *testing.T) {
 	}
 	if got := res.Header.Get("Content-Encoding"); got != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", got)
+	}
+}
+
+type failingWriteWriter struct{}
+
+func (failingWriteWriter) Write([]byte) (int, error) {
+	return 0, errors.New("simulated underlying write failure")
+}
+
+func TestPooledResponseCompressionConcurrentAndErrorDiscard(t *testing.T) {
+	// Exercise error discard paths directly on pooled wrappers so a failed Close
+	// never returns a broken writer to the pool.
+	gzWriter := newPooledGzipResponseWriter(failingWriteWriter{})
+	_, _ = gzWriter.Write([]byte("trigger error on close"))
+	if err := gzWriter.Close(); err == nil {
+		t.Fatal("expected gzip Close to fail on failing writer")
+	}
+	zstdWriter, err := newPooledZstdResponseWriter(failingWriteWriter{})
+	if err != nil {
+		t.Fatalf("newPooledZstdResponseWriter: %v", err)
+	}
+	_, _ = zstdWriter.Write([]byte("trigger error on close"))
+	if err := zstdWriter.Close(); err == nil {
+		t.Fatal("expected zstd Close to fail on failing writer")
+	}
+
+	// Verify concurrent pooled gzip and zstd responses remain uncorrupted.
+	handler := withResponseCompression(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "payload-"+r.URL.RawQuery)
+	}))
+
+	var wg sync.WaitGroup
+	for _, enc := range []string{"gzip", "zstd"} {
+		enc := enc
+		for g := 0; g < 4; g++ {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for i := 0; i < 25; i++ {
+					want := "payload-" + enc
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodGet, "/?"+enc, nil)
+					req.Header.Set("Accept-Encoding", enc)
+					handler.ServeHTTP(rec, req)
+
+					res := rec.Result()
+					body, err := io.ReadAll(res.Body)
+					res.Body.Close()
+					if err != nil {
+						t.Errorf("%s read body: %v", enc, err)
+						return
+					}
+					if res.StatusCode != http.StatusOK {
+						t.Errorf("%s status = %d, want 200", enc, res.StatusCode)
+						return
+					}
+					var decoded string
+					if enc == "gzip" {
+						r, err := gzip.NewReader(bytes.NewReader(body))
+						if err != nil {
+							t.Errorf("gzip reader: %v", err)
+							return
+						}
+						plain, err := io.ReadAll(r)
+						r.Close()
+						if err != nil {
+							t.Errorf("gzip decode: %v", err)
+							return
+						}
+						decoded = string(plain)
+					} else {
+						dec, err := zstd.NewReader(nil)
+						if err != nil {
+							t.Errorf("zstd reader: %v", err)
+							return
+						}
+						plain, err := dec.DecodeAll(body, nil)
+						dec.Close()
+						if err != nil {
+							t.Errorf("zstd decode: %v", err)
+							return
+						}
+						decoded = string(plain)
+					}
+					if decoded != want {
+						t.Errorf("%s decoded = %q, want %q", enc, decoded, want)
+						return
+					}
+				}
+			}(g)
+		}
+	}
+	wg.Wait()
+}
+
+func BenchmarkResponseCompressionPooled(b *testing.B) {
+	for _, enc := range []string{"gzip", "zstd"} {
+		b.Run(enc, func(b *testing.B) {
+			handler := withResponseCompression(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, `{"status":"accepted","accepted":1}`)
+			}))
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodPost, "/ingest", nil)
+					req.Header.Set("Accept-Encoding", enc)
+					handler.ServeHTTP(rec, req)
+					if rec.Code != http.StatusOK {
+						b.Fatalf("status = %d, want 200", rec.Code)
+					}
+				}
+			})
+		})
 	}
 }

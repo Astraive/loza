@@ -64,7 +64,7 @@ func TestCollectorStateIsDuplicateLiveConfigReload(t *testing.T) {
 
 	// Wait briefly, then reduce dedupeWindow via SIGHUP setConfig.
 	time.Sleep(15 * time.Millisecond)
-	updated := state.config()
+	updated := *state.config()
 	updated.dedupeWindow = 5 * time.Millisecond
 	state.setConfig(updated)
 

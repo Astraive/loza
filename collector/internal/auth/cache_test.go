@@ -186,11 +186,19 @@ func TestMemoryKeyCache_InvalidateKeepsListConsistent(t *testing.T) {
 	if got := len(cache.entries); got != 2 {
 		t.Fatalf("entries = %d, want 2", got)
 	}
-	if got := cache.lru.Len(); got != 2 {
-		t.Fatalf("lru length = %d, want 2", got)
+	if _, ok := cache.Get("k2"); !ok {
+		t.Fatal("expected k2 to remain cached")
 	}
 	if _, ok := cache.Get("k3"); !ok {
 		t.Fatal("expected k3 to remain cached")
+	}
+	// Touch k2 so k3 becomes LRU, then insert k4 and confirm k3 is evicted.
+	if _, ok := cache.Get("k2"); !ok {
+		t.Fatal("expected k2 to remain cached")
+	}
+	cache.Set("k4", &KeyRecord{KeyID: "k4"}, 0)
+	if _, ok := cache.Get("k3"); ok {
+		t.Fatal("expected least recently used entry k3 to be evicted")
 	}
 }
 
@@ -268,4 +276,75 @@ func TestMemoryKeyCache_CloseConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestMemoryKeyCache_ConcurrentGetSetEvict(t *testing.T) {
+	cache := NewMemoryKeyCacheWithMaxEntries(time.Minute, time.Minute, 32)
+	defer cache.Close()
+
+	for i := 0; i < 16; i++ {
+		id := fmt.Sprintf("hot-%d", i)
+		cache.Set(id, &KeyRecord{KeyID: id}, 0)
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent readers hitting Get under RLock.
+	for r := 0; r < 8; r++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 500; i++ {
+				id := fmt.Sprintf("hot-%d", (worker+i)%16)
+				cache.Get(id)
+			}
+		}(r)
+	}
+	// Concurrent writers inserting, overwriting, invalidating, and triggering LRU eviction.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				id := fmt.Sprintf("churn-%d-%d", worker, i)
+				cache.Set(id, &KeyRecord{KeyID: id}, 0)
+				if i%5 == 0 {
+					cache.SetNegative(fmt.Sprintf("neg-%d-%d", worker, i))
+				}
+				if i%7 == 0 {
+					cache.Invalidate(id)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	cache.mu.RLock()
+	size := len(cache.entries)
+	cache.mu.RUnlock()
+	if size > 32 {
+		t.Fatalf("entries = %d, exceeds maxEntries 32", size)
+	}
+}
+
+func BenchmarkMemoryKeyCache_GetParallel(b *testing.B) {
+	cache := NewMemoryKeyCache(time.Minute, time.Minute)
+	defer cache.Close()
+
+	for i := 0; i < 64; i++ {
+		id := fmt.Sprintf("key-%d", i)
+		cache.Set(id, &KeyRecord{KeyID: id}, 0)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			id := fmt.Sprintf("key-%d", i&63)
+			if _, ok := cache.Get(id); !ok {
+				b.Fatalf("expected hit for %s", id)
+			}
+			i++
+		}
+	})
 }

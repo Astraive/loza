@@ -9,23 +9,34 @@ import (
 	processing "github.com/astraive/loza/collector/internal/processing"
 )
 
-// config returns a consistent snapshot of the runtime configuration.
+// config returns a consistent, immutable snapshot of the runtime configuration.
 // A SIGHUP reload swaps cfg concurrently with request handling, so callers
-// must never read s.cfg directly. The returned value shares the config's
-// backing slices/maps, which are treated as immutable after publication.
-func (s *collectorState) config() collectorConfig {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.cfg
+// must never read s.cfg directly. The returned pointer and its backing
+// slices/maps are treated as immutable after publication.
+func (s *collectorState) config() *collectorConfig {
+	if cfg := s.cfgPtr.Load(); cfg != nil {
+		return cfg
+	}
+	s.cfgMu.Lock()
+	if cfg := s.cfgPtr.Load(); cfg != nil {
+		s.cfgMu.Unlock()
+		return cfg
+	}
+	copyCfg := s.cfg
+	s.cfgPtr.Store(&copyCfg)
+	s.cfgMu.Unlock()
+	return &copyCfg
 }
 
-// setConfig atomically publishes a new runtime configuration snapshot.
+// setConfig atomically publishes a new immutable runtime configuration snapshot.
 func (s *collectorState) setConfig(cfg collectorConfig) {
 	if cfg.privacyBlocklistSet == nil && len(cfg.privacyBlocklist) > 0 {
 		cfg.privacyBlocklistSet = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
 	}
+	copyCfg := cfg
 	s.cfgMu.Lock()
 	s.cfg = cfg
+	s.cfgPtr.Store(&copyCfg)
 	s.cfgMu.Unlock()
 }
 
@@ -181,36 +192,6 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 		return processing.Result{}, false, nil
 	}
 	return s.processor.Process(ctx, raw), true, nil
-}
-
-// processParsedWithProcessor processes a pre-decoded event under a shared
-// processorMu read lock on the steady-state path, retrying initialization if
-// the processor was cleared by a concurrent reload or schema publish.
-func (s *collectorState) processParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, error) {
-	for {
-		result, ok, err := s.tryProcessParsedWithProcessor(ctx, ev)
-		if err != nil {
-			return processing.Result{}, err
-		}
-		if ok {
-			return result, nil
-		}
-		if err := s.ensureProcessor(); err != nil {
-			return processing.Result{}, err
-		}
-	}
-}
-
-func (s *collectorState) tryProcessParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, bool, error) {
-	s.processorMu.RLock()
-	defer s.processorMu.RUnlock()
-	if s.processorClosed {
-		return processing.Result{}, false, errProcessorClosed
-	}
-	if s.processor == nil {
-		return processing.Result{}, false, nil
-	}
-	return s.processor.ProcessParsed(ctx, ev), true, nil
 }
 
 // processBatchWithProcessor processes a batch of events under a shared

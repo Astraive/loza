@@ -23,10 +23,15 @@ type governanceError struct {
 func (e governanceError) Error() string { return e.Message }
 
 func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, *governanceError) {
-	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(raw)) > s.config().maxEventBytes {
+	return s.prepareEventWithConfig(ctx, raw, s.config())
+}
+
+func (s *collectorState) prepareEventWithConfig(ctx context.Context, raw []byte, cfg *collectorConfig) ([]byte, *governanceError) {
+	limitsOn := cfg.limitsEnabled()
+	if limitsOn && cfg.maxEventBytes > 0 && int64(len(raw)) > cfg.maxEventBytes {
 		return raw, &governanceError{
 			Code:    "event_too_large",
-			Message: fmt.Sprintf("event exceeds max_event_bytes (%d > %d)", len(raw), s.config().maxEventBytes),
+			Message: fmt.Sprintf("event exceeds max_event_bytes (%d > %d)", len(raw), cfg.maxEventBytes),
 		}
 	}
 
@@ -40,15 +45,15 @@ func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, 
 		payload = map[string]any{}
 	}
 
-	if err := s.enforcePayloadLimits(payload); err != nil {
+	if err := enforcePayloadLimitsWithConfig(payload, cfg, limitsOn); err != nil {
 		return raw, err
 	}
 
 	modified := normalizeCanonicalAliases(payload)
-	if s.applyIdentity(payload) {
+	if applyIdentityWithConfig(payload, cfg) {
 		modified = true
 	}
-	if s.applyCollectorRedaction(payload) {
+	if applyCollectorRedactionWithConfig(payload, cfg) {
 		modified = true
 	}
 	if ctx != nil {
@@ -69,39 +74,38 @@ func (s *collectorState) prepareEvent(ctx context.Context, raw []byte) ([]byte, 
 	if err != nil {
 		return raw, &governanceError{Code: "event_rewrite_failed", Message: err.Error(), Retryable: true}
 	}
-	if s.limitsEnabled() && s.config().maxEventBytes > 0 && int64(len(next)) > s.config().maxEventBytes {
+	if limitsOn && cfg.maxEventBytes > 0 && int64(len(next)) > cfg.maxEventBytes {
 		return raw, &governanceError{
 			Code:    "event_too_large_after_governance",
-			Message: fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(next), s.config().maxEventBytes),
+			Message: fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(next), cfg.maxEventBytes),
 		}
 	}
 	return next, nil
 }
 
-// prepareParsedEvent runs collector-side payload limit checks, canonical alias
-// normalization, identity binding, collector redaction, and authorized
-// ownership stamping directly on a shared ParsedEvent without re-unmarshaling
-// or re-marshaling.
-func (s *collectorState) prepareParsedEvent(ctx context.Context, ev *processing.ParsedEvent, aliasesNormalized bool) *governanceError {
-	cfg := s.config()
-	if s.limitsEnabled() && cfg.maxEventBytes > 0 && int64(len(ev.Raw)) > cfg.maxEventBytes {
+// prepareParsedEventWithConfig runs collector-side payload limit checks,
+// canonical alias normalization, identity binding, collector redaction, and
+// authorized ownership stamping directly on a shared ParsedEvent without
+// re-unmarshaling or re-marshaling.
+func (s *collectorState) prepareParsedEventWithConfig(ctx context.Context, ev *processing.ParsedEvent, cfg *collectorConfig, limitsOn bool, aliasesNormalized bool) *governanceError {
+	if limitsOn && cfg.maxEventBytes > 0 && int64(len(ev.Raw)) > cfg.maxEventBytes {
 		return &governanceError{
 			Code:    "event_too_large",
 			Message: fmt.Sprintf("event exceeds max_event_bytes (%d > %d)", len(ev.Raw), cfg.maxEventBytes),
 		}
 	}
 
-	if err := s.enforcePayloadLimits(ev.Data); err != nil {
+	if err := enforcePayloadLimitsWithConfig(ev.Data, cfg, limitsOn); err != nil {
 		return err
 	}
 
 	if !aliasesNormalized && normalizeCanonicalAliases(ev.Data) {
 		ev.Dirty = true
 	}
-	if s.applyIdentity(ev.Data) {
+	if applyIdentityWithConfig(ev.Data, cfg) {
 		ev.Dirty = true
 	}
-	if s.applyCollectorRedaction(ev.Data) {
+	if applyCollectorRedactionWithConfig(ev.Data, cfg) {
 		ev.Dirty = true
 	}
 	if ctx != nil {
@@ -126,10 +130,14 @@ func normalizeCanonicalAliases(payload map[string]any) bool {
 }
 
 func (s *collectorState) enforcePayloadLimits(payload map[string]any) *governanceError {
-	if !s.limitsEnabled() {
+	cfg := s.config()
+	return enforcePayloadLimitsWithConfig(payload, cfg, cfg.limitsEnabled())
+}
+
+func enforcePayloadLimitsWithConfig(payload map[string]any, cfg *collectorConfig, limitsOn bool) *governanceError {
+	if !limitsOn {
 		return nil
 	}
-	cfg := s.config()
 	if cfg.maxAttrCount <= 0 && cfg.maxAttrDepth <= 0 && cfg.maxStringLength <= 0 {
 		return nil
 	}
@@ -159,44 +167,44 @@ func (s *collectorState) enforcePayloadLimits(payload map[string]any) *governanc
 	return nil
 }
 
-func (s *collectorState) applyIdentity(payload map[string]any) bool {
-	if !s.identityEnabled() {
+func applyIdentityWithConfig(payload map[string]any, cfg *collectorConfig) bool {
+	if !cfg.identityEnabled() {
 		return false
 	}
-	if !s.config().authIdentityWins || s.config().allowPayloadIdentity {
+	if !cfg.authIdentityWins || cfg.allowPayloadIdentity {
 		return false
 	}
 
 	modified := false
-	if s.config().boundServiceName != "" {
-		payload["service"] = s.config().boundServiceName
+	if cfg.boundServiceName != "" {
+		payload["service"] = cfg.boundServiceName
 		serviceObj := objectAt(payload, "service_identity")
-		serviceObj["name"] = s.config().boundServiceName
+		serviceObj["name"] = cfg.boundServiceName
 		modified = true
-		if s.config().boundServiceVersion != "" {
-			serviceObj["version"] = s.config().boundServiceVersion
+		if cfg.boundServiceVersion != "" {
+			serviceObj["version"] = cfg.boundServiceVersion
 		}
 	}
-	if s.config().boundEnvironment != "" || s.config().boundRegion != "" {
+	if cfg.boundEnvironment != "" || cfg.boundRegion != "" {
 		deployment := objectAt(payload, "deployment")
-		if s.config().boundEnvironment != "" {
-			deployment["environment"] = s.config().boundEnvironment
+		if cfg.boundEnvironment != "" {
+			deployment["environment"] = cfg.boundEnvironment
 		}
-		if s.config().boundRegion != "" {
-			deployment["region"] = s.config().boundRegion
+		if cfg.boundRegion != "" {
+			deployment["region"] = cfg.boundRegion
 		}
 		modified = true
 	}
-	if s.config().boundTenantID != "" {
-		objectAt(payload, "tenant")["id"] = s.config().boundTenantID
+	if cfg.boundTenantID != "" {
+		objectAt(payload, "tenant")["id"] = cfg.boundTenantID
 		modified = true
 	}
-	if s.config().boundWorkspaceID != "" {
-		payload["workspace"] = map[string]any{"id": s.config().boundWorkspaceID}
+	if cfg.boundWorkspaceID != "" {
+		payload["workspace"] = map[string]any{"id": cfg.boundWorkspaceID}
 		modified = true
 	}
-	if s.config().boundOrganizationID != "" {
-		payload["organization"] = map[string]any{"id": s.config().boundOrganizationID}
+	if cfg.boundOrganizationID != "" {
+		payload["organization"] = map[string]any{"id": cfg.boundOrganizationID}
 		modified = true
 	}
 	return modified
@@ -214,10 +222,13 @@ func buildPrivacyBlocklistSet(blocklist []string) map[string]struct{} {
 }
 
 func (s *collectorState) applyCollectorRedaction(payload map[string]any) bool {
-	if !s.redactionEnabled() {
+	return applyCollectorRedactionWithConfig(payload, s.config())
+}
+
+func applyCollectorRedactionWithConfig(payload map[string]any, cfg *collectorConfig) bool {
+	if !cfg.redactionEnabled() {
 		return false
 	}
-	cfg := s.config()
 	mode := strings.ToLower(strings.TrimSpace(cfg.privacyMode))
 	if mode == "off" || (!cfg.collectorRedaction && !cfg.emergencyRedaction) {
 		return false
