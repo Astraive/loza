@@ -69,13 +69,7 @@ def test_e2e_collector_pipeline():
     print("\n=== E2E Test: HTTPBatchSink -> loza-collector ===\n")
 
     # 1. Create logger with collector sink
-    sink = loza.HTTPBatchSink(
-        f"{COLLECTOR_URL}/events",
-        api_key=INGEST_API_KEY,
-        service=SERVICE_NAME,
-        headers={"X-Loza-Env": "production"},
-    )
-    config = loza.Production(SERVICE_NAME).with_sink(sink)
+    config = loza.Production(SERVICE_NAME).with_collector_endpoint(COLLECTOR_URL).with_api_key(INGEST_API_KEY)
     logger = loza.New(config)
 
     # 2. Emit 3 events
