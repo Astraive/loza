@@ -102,7 +102,7 @@ pub fn reset_id_generator() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::internal::clock::{freeze_at, unfreeze};
+    use crate::internal::clock::{freeze_at, lock_for_test, unfreeze};
     use std::collections::HashSet;
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -161,6 +161,7 @@ mod tests {
 
     #[test]
     fn default_event_ids_are_unique_and_monotonic_within_the_same_millisecond() {
+        let _clock_guard = lock_for_test();
         reset_id_generator();
         freeze_at(1_700_000_000_000);
 

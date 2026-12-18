@@ -7,9 +7,6 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    // Serializes the tests that mutate the process-wide custom id generator.
-    static ID_GEN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn internal_core_helpers_cover_parsing_and_transitions() {
         assert_eq!(core::level::Level::parse("DEBUG").as_str(), "debug");
@@ -92,7 +89,7 @@ mod tests {
                 .is_err()
         );
 
-        let _id_gen_guard = ID_GEN_TEST_LOCK.lock().unwrap();
+        let _clock_guard = clock::lock_for_test();
         clock::freeze_at(1234);
         assert_eq!(clock::unix_millis(), 1234);
         clock::unfreeze();
@@ -111,8 +108,6 @@ mod tests {
 
     #[test]
     fn reentrant_id_generator_does_not_deadlock() {
-        let _id_gen_guard = ID_GEN_TEST_LOCK.lock().unwrap();
-
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
             // The generator override is thread-local, so install it on the
@@ -210,6 +205,7 @@ mod tests {
 
         // With the clock frozen, the old `{millis}.json` naming scheme made
         // every write target the same path and overwrite the previous event.
+        let _clock_guard = clock::lock_for_test();
         clock::freeze_at(1_700_000_000_000);
         for index in 0..3 {
             disk.enqueue(&format!("event-{index}")).unwrap();

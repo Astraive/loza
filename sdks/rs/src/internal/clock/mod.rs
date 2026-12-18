@@ -40,6 +40,33 @@ pub fn unfreeze() {
 }
 
 #[cfg(test)]
+pub(crate) struct TestClockGuard {
+    previous: Option<u128>,
+    _lock: MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestClockGuard {
+    fn drop(&mut self) {
+        *lock_or_recover(FROZEN_TIME_MS.get_or_init(|| Mutex::new(None))) = self.previous;
+    }
+}
+
+// Unit tests using the process-wide override must hold this guard across all
+// clock mutations and assertions. Drop restores the clock before unlocking,
+// including on panic.
+#[cfg(test)]
+pub(crate) fn lock_for_test() -> TestClockGuard {
+    static TEST_CLOCK_LOCK: Mutex<()> = Mutex::new(());
+    let lock = lock_or_recover(&TEST_CLOCK_LOCK);
+    let previous = *lock_or_recover(FROZEN_TIME_MS.get_or_init(|| Mutex::new(None)));
+    TestClockGuard {
+        previous,
+        _lock: lock,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;

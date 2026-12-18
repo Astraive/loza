@@ -258,6 +258,7 @@ mod tests {
 
     #[test]
     fn capture_collects_events_after_flush() {
+        let _clock_guard = crate::internal::clock::lock_for_test();
         reset_for_test();
         let events = capture(|logger| {
             let mut event = logger.start_event(crate::Params::new("capture.flush.ok"));
