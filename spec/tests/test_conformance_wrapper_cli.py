@@ -31,7 +31,7 @@ class TestConformanceWrapperCLI(unittest.TestCase):
             "  printf '%s\\n' 'runner progress' >&2\n"
             "  exit 0\n"
             "fi\n"
-            'if [[ " $* " == *" verify.py --json"* ]]; then\n'
+            'if [[ " $* " == *"verify.py --json "* ]]; then\n'
             "  printf '%s\\n' '{\"summary\": {}}'\n"
             "  exit 0\n"
             "fi\n"
