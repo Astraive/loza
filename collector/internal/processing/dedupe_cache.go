@@ -38,18 +38,29 @@ func isEntryExpired(e *dedupeEntry, window time.Duration, now time.Time) bool {
 	return now.Sub(e.ts) > window
 }
 
+type dedupeShardInFlight struct {
+	singleSeq uint64
+	singleKey string
+	nextSeq   uint64
+	tokens    map[string]string
+	seqs      map[string]uint64
+}
+
 type dedupeShard struct {
-	mu          sync.Mutex
-	entries     map[string]*dedupeEntry
-	head        *dedupeEntry // oldest
-	tail        *dedupeEntry // newest
-	maxEntries  int
-	singleSeq   uint64
-	singleKey   string
-	nextSeq     uint64
-	inFlight    map[string]string
-	inFlightSeq map[string]uint64
-	_           [40]byte // pad to 128 bytes (2 cache lines) to avoid cross-shard false sharing
+	mu         sync.Mutex
+	entries    map[string]*dedupeEntry
+	head       *dedupeEntry // oldest
+	tail       *dedupeEntry // newest
+	maxEntries int
+	inFlight   *dedupeShardInFlight
+	_          [16]byte // pad to 64 bytes (1 cache line) to avoid cross-shard false sharing
+}
+
+func (s *dedupeShard) ensureInFlightLocked() *dedupeShardInFlight {
+	if s.inFlight == nil {
+		s.inFlight = &dedupeShardInFlight{}
+	}
+	return s.inFlight
 }
 
 func (s *dedupeShard) pushBackLocked(e *dedupeEntry) {
@@ -87,60 +98,69 @@ func (s *dedupeShard) moveToBackLocked(e *dedupeEntry) {
 }
 
 func (s *dedupeShard) setInFlightSeqLocked(key string, seq uint64) {
-	if s.inFlight != nil {
-		delete(s.inFlight, key)
+	inf := s.ensureInFlightLocked()
+	if inf.tokens != nil {
+		delete(inf.tokens, key)
 	}
-	if s.singleSeq == 0 || s.singleKey == key {
-		if s.inFlightSeq != nil {
-			delete(s.inFlightSeq, key)
+	if inf.singleSeq == 0 || inf.singleKey == key {
+		if inf.seqs != nil {
+			delete(inf.seqs, key)
 		}
-		s.singleKey = key
-		s.singleSeq = seq
+		inf.singleKey = key
+		inf.singleSeq = seq
 		return
 	}
-	if s.inFlightSeq == nil {
-		s.inFlightSeq = make(map[string]uint64)
+	if inf.seqs == nil {
+		inf.seqs = make(map[string]uint64)
 	}
-	s.inFlightSeq[key] = seq
+	inf.seqs[key] = seq
 }
 
 func (s *dedupeShard) deleteInFlightSeqLocked(key string) {
-	if s.singleSeq != 0 && s.singleKey == key {
-		s.singleKey = ""
-		s.singleSeq = 0
+	inf := s.inFlight
+	if inf == nil {
 		return
 	}
-	if s.inFlightSeq != nil {
-		delete(s.inFlightSeq, key)
+	if inf.singleSeq != 0 && inf.singleKey == key {
+		inf.singleKey = ""
+		inf.singleSeq = 0
+		return
+	}
+	if inf.seqs != nil {
+		delete(inf.seqs, key)
 	}
 }
 
 func (s *dedupeShard) matchAndDeleteInFlightSeqLocked(key string, seq uint64) bool {
-	if s.singleSeq != 0 && s.singleKey == key {
-		if s.singleSeq != seq {
-			return false
-		}
-		s.singleKey = ""
-		s.singleSeq = 0
-		return true
-	}
-	if s.inFlightSeq == nil {
+	inf := s.inFlight
+	if inf == nil {
 		return false
 	}
-	tok, ok := s.inFlightSeq[key]
+	if inf.singleSeq != 0 && inf.singleKey == key {
+		if inf.singleSeq != seq {
+			return false
+		}
+		inf.singleKey = ""
+		inf.singleSeq = 0
+		return true
+	}
+	if inf.seqs == nil {
+		return false
+	}
+	tok, ok := inf.seqs[key]
 	if !ok || tok != seq {
 		return false
 	}
-	delete(s.inFlightSeq, key)
+	delete(inf.seqs, key)
 	return true
 }
 
 func (s *dedupeShard) removeLocked(e *dedupeEntry) {
 	s.unlinkLocked(e)
 	delete(s.entries, e.key)
-	if e.state == dedupeEntryInFlight {
-		if s.inFlight != nil {
-			delete(s.inFlight, e.key)
+	if e.state == dedupeEntryInFlight && s.inFlight != nil {
+		if s.inFlight.tokens != nil {
+			delete(s.inFlight.tokens, e.key)
 		}
 		s.deleteInFlightSeqLocked(e.key)
 	}
@@ -225,8 +245,12 @@ func (c *MemoryDedupeCache) ensureInit() {
 }
 
 func (c *MemoryDedupeCache) shardFor(key string) *dedupeShard {
-	shardIdx := fnv1a64(key) % uint64(len(c.shards))
-	return &c.shards[shardIdx]
+	n := uint64(len(c.shards))
+	h := fnv1a64(key)
+	if n&(n-1) == 0 {
+		return &c.shards[h&(n-1)]
+	}
+	return &c.shards[h%n]
 }
 
 // Reserve implements DedupeStore.Reserve using the cache clock.
@@ -275,10 +299,11 @@ func (c *MemoryDedupeCache) ReserveAt(key, token string, window, leaseTTL time.D
 			}
 			entry.state = dedupeEntryInFlight
 			entry.ts = now.Add(effectiveLease)
-			if shard.inFlight == nil {
-				shard.inFlight = make(map[string]string)
+			inf := shard.ensureInFlightLocked()
+			if inf.tokens == nil {
+				inf.tokens = make(map[string]string)
 			}
-			shard.inFlight[key] = token
+			inf.tokens[key] = token
 			shard.deleteInFlightSeqLocked(key)
 			shard.moveToBackLocked(entry)
 			return DedupeReserved
@@ -298,10 +323,11 @@ func (c *MemoryDedupeCache) ReserveAt(key, token string, window, leaseTTL time.D
 	}
 	shard.pushBackLocked(entry)
 	shard.entries[key] = entry
-	if shard.inFlight == nil {
-		shard.inFlight = make(map[string]string)
+	inf := shard.ensureInFlightLocked()
+	if inf.tokens == nil {
+		inf.tokens = make(map[string]string)
 	}
-	shard.inFlight[key] = token
+	inf.tokens[key] = token
 	return DedupeReserved
 }
 
@@ -329,14 +355,14 @@ func (c *MemoryDedupeCache) CommitAt(key, token string, _ time.Duration, now tim
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.entries[key]
-	if !ok || entry.state != dedupeEntryInFlight || shard.inFlight == nil {
+	if !ok || entry.state != dedupeEntryInFlight || shard.inFlight == nil || shard.inFlight.tokens == nil {
 		return false
 	}
-	tok, hasTok := shard.inFlight[key]
+	tok, hasTok := shard.inFlight.tokens[key]
 	if !hasTok || tok != token {
 		return false
 	}
-	delete(shard.inFlight, key)
+	delete(shard.inFlight.tokens, key)
 	entry.state = dedupeEntryCommitted
 	entry.ts = now
 	shard.moveToBackLocked(entry)
@@ -365,10 +391,10 @@ func (c *MemoryDedupeCache) ReleaseKey(key, token string) bool {
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.entries[key]
-	if !ok || entry.state != dedupeEntryInFlight || shard.inFlight == nil {
+	if !ok || entry.state != dedupeEntryInFlight || shard.inFlight == nil || shard.inFlight.tokens == nil {
 		return false
 	}
-	tok, hasTok := shard.inFlight[key]
+	tok, hasTok := shard.inFlight.tokens[key]
 	if !hasTok || tok != token {
 		return false
 	}
@@ -404,11 +430,12 @@ func (c *MemoryDedupeCache) reserveLocalEntry(key string, window, leaseTTL time.
 				shard.mu.Unlock()
 				return DedupeInFlight, 0, nil, nil
 			}
-			shard.nextSeq++
-			if shard.nextSeq == 0 {
-				shard.nextSeq = 1
+			inf := shard.ensureInFlightLocked()
+			inf.nextSeq++
+			if inf.nextSeq == 0 {
+				inf.nextSeq = 1
 			}
-			tokenSeq := shard.nextSeq
+			tokenSeq := inf.nextSeq
 			entry.state = dedupeEntryInFlight
 			entry.ts = now.Add(effectiveLease)
 			shard.setInFlightSeqLocked(key, tokenSeq)
@@ -424,11 +451,12 @@ func (c *MemoryDedupeCache) reserveLocalEntry(key string, window, leaseTTL time.
 		shard.removeLocked(shard.head)
 	}
 
-	shard.nextSeq++
-	if shard.nextSeq == 0 {
-		shard.nextSeq = 1
+	inf := shard.ensureInFlightLocked()
+	inf.nextSeq++
+	if inf.nextSeq == 0 {
+		inf.nextSeq = 1
 	}
-	tokenSeq := shard.nextSeq
+	tokenSeq := inf.nextSeq
 	entry := &dedupeEntry{
 		key:   key,
 		ts:    now.Add(effectiveLease),
