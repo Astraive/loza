@@ -609,7 +609,7 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
 	dlqWritten := false
-	if !shouldSuppressDLQ(ctx) && p.shouldWriteDLQ(outcome) {
+	if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
 	}
 	if err != nil {
@@ -637,7 +637,7 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
 	dlqWritten := false
-	if !shouldSuppressDLQ(ctx) && p.shouldWriteDLQ(outcome) {
+	if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
 	}
 	if err != nil {
@@ -678,7 +678,7 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 		outcome := outcomes[di]
 		err := errs[di]
 		dlqWritten := false
-		if !shouldSuppressDLQ(ctx) && p.shouldWriteDLQ(outcome) {
+		if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
 		}
 		if err != nil {
@@ -722,7 +722,7 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 		outcome := outcomes[di]
 		err := errs[di]
 		dlqWritten := false
-		if !shouldSuppressDLQ(ctx) && p.shouldWriteDLQ(outcome) {
+		if p.shouldWriteDLQ(outcome) && !shouldSuppressDLQ(ctx) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
 		}
 		if err != nil {
