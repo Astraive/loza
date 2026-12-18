@@ -531,11 +531,14 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	var schemaDoc *LQLSchemaDocument
 	var schema any
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if req.Schema != nil {
+		schemaDoc = req.Schema
 		schema = req.Schema
 	} else if (target == "" || target == "duckdb") && w.schema != nil {
+		schemaDoc = w.schema
 		schema = w.schema
 	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
@@ -645,8 +648,8 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 			args = append(args, value)
 		}
 	}
-	sql := body.Plan.SQL
-	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
+	sql := applyPhysicalLQLSchemaBinding(body.Plan.SQL, target, schemaDoc)
+	if target == "" || target == "duckdb" {
 		sql, args = normalizeDuckDBLQLPlan(sql, args)
 	}
 	w.restartFailures = 0
@@ -689,6 +692,169 @@ func injectInitialStageScope(source string, params map[string]QueryValue, scope 
 		merged["__loza_scope_environment"] = QueryValue{Type: "string", Value: env}
 	}
 	return trimmed[:len("from events")] + filter + rest, merged, true
+}
+
+// applyPhysicalLQLSchemaBinding binds compiled SQL from lql v0.5.1 (which
+// always scans `SELECT * FROM "events"` using logical field names and
+// double-quoted identifiers) onto the active connection's physical table,
+// projection columns, raw JSON extraction, and dialect quoting.
+func applyPhysicalLQLSchemaBinding(sql, target string, schema *LQLSchemaDocument) string {
+	const leafScan = `SELECT * FROM "events"`
+	if schema == nil || !strings.Contains(sql, leafScan) {
+		return sql
+	}
+	eventsSrc, ok := schema.Sources["events"]
+	if !ok {
+		return sql
+	}
+	physTable := strings.TrimSpace(eventsSrc.Physical)
+	if physTable == "" {
+		physTable = "events"
+	}
+	isClickHouse := target == "clickhouse"
+	explicitSelect := hasNonStarSelect(sql)
+
+	selected := make([]LQLSchemaField, 0, len(eventsSrc.Fields))
+	for _, field := range eventsSrc.Fields {
+		if explicitSelect && !strings.Contains(sql, `q."`+field.Name+`"`) {
+			continue
+		}
+		selected = append(selected, field)
+	}
+
+	needsRewrite := isClickHouse || physTable != "events"
+	if !needsRewrite {
+		for _, field := range selected {
+			col := strings.TrimSpace(field.Physical.Column)
+			if field.Physical.Storage == "raw" || (col != "" && col != field.Name) {
+				needsRewrite = true
+				break
+			}
+		}
+	}
+	if !needsRewrite {
+		return sql
+	}
+
+	qTable := quoteLQLIdentifier(physTable, isClickHouse)
+	var leafReplacement string
+	if len(selected) == 0 {
+		leafReplacement = "SELECT * FROM " + qTable
+	} else {
+		exprs := make([]string, 0, len(selected))
+		for _, field := range selected {
+			qLogical := quoteLQLIdentifier(field.Name, isClickHouse)
+			if field.Physical.Storage == "raw" {
+				rawCol := strings.TrimSpace(field.Physical.Column)
+				if rawCol == "" {
+					rawCol = "raw"
+				}
+				qRawCol := quoteLQLIdentifier(rawCol, isClickHouse)
+				escapedName := strings.ReplaceAll(field.Name, "'", "''")
+				switch target {
+				case "clickhouse":
+					exprs = append(exprs, fmt.Sprintf("JSONExtractString(%s.%s, '%s') AS %s", qTable, qRawCol, escapedName, qLogical))
+				case "postgres", "postgresql":
+					exprs = append(exprs, fmt.Sprintf("(%s.%s::jsonb ->> '%s') AS %s", qTable, qRawCol, escapedName, qLogical))
+				default:
+					exprs = append(exprs, fmt.Sprintf("json_extract_string(%s.%s, '$.%s') AS %s", qTable, qRawCol, escapedName, qLogical))
+				}
+				continue
+			}
+			physCol := strings.TrimSpace(field.Physical.Column)
+			if physCol == "" {
+				physCol = field.Name
+			}
+			qPhysCol := quoteLQLIdentifier(physCol, isClickHouse)
+			if physCol == field.Name {
+				exprs = append(exprs, qPhysCol)
+			} else {
+				exprs = append(exprs, qPhysCol+" AS "+qLogical)
+			}
+		}
+		leafReplacement = "SELECT " + strings.Join(exprs, ", ") + " FROM " + qTable
+	}
+
+	if isClickHouse {
+		converted := convertDoubleQuotedIdentsToBackticks(sql)
+		return strings.Replace(converted, "SELECT * FROM `events`", leafReplacement, 1)
+	}
+	return strings.Replace(sql, leafScan, leafReplacement, 1)
+}
+
+func hasNonStarSelect(sql string) bool {
+	rest := sql
+	for {
+		idx := strings.Index(rest, "SELECT ")
+		if idx < 0 {
+			return false
+		}
+		after := strings.TrimLeft(rest[idx+len("SELECT "):], " \t\r\n")
+		if !strings.HasPrefix(after, "*") {
+			return true
+		}
+		rest = after
+	}
+}
+
+func quoteLQLIdentifier(name string, clickhouse bool) string {
+	if clickhouse {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// convertDoubleQuotedIdentsToBackticks rewrites SQL double-quoted identifiers to
+// backtick-quoted identifiers for ClickHouse while preserving single-quoted
+// string literals.
+func convertDoubleQuotedIdentsToBackticks(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			switch ch {
+			case '"':
+				if i+1 < len(sql) && sql[i+1] == '"' {
+					i++
+					b.WriteByte('"')
+				} else {
+					inDouble = false
+					b.WriteByte('`')
+				}
+			case '`':
+				b.WriteString("``")
+			default:
+				b.WriteByte(ch)
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+			b.WriteByte(ch)
+		case '"':
+			inDouble = true
+			b.WriteByte('`')
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 // normalizeDuckDBLQLPlan adapts known lql v0.5.1 DuckDB codegen quirks to the
@@ -760,6 +926,9 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 			continue
 		}
 		colName := strings.TrimPrefix(dotted.ident, "q.")
+		if strings.Contains(out, "AS "+colName) {
+			continue
+		}
 		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
 		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
 	}
