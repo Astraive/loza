@@ -16,7 +16,7 @@
     "lql": {
       "repository": "Astraive/lql",
       "version": "0.5.1",
-      "ref": "7a64887398a2de5acd4cb362e003dbf17546b234",
+      "ref": "main",
       "manifest": "lql.yaml",
       "protocol_version": 1,
       "language_version": "0.1",

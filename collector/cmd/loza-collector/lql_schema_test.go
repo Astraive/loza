@@ -627,7 +627,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 			unprojReq = unprojReq.WithContext(publichttp.WithAuthorizedCollector(unprojReq.Context(), "acme", "prod"))
 			unprojRec := httptest.NewRecorder()
 			state.HandleLQLQuery(unprojRec, unprojReq)
-			if storeRaw && state.compilerSupportsRawDecrypt() {
+			if storeRaw {
 				if unprojRec.Code != http.StatusOK {
 					t.Fatalf("encrypted raw field status = %d, want 200; body = %s", unprojRec.Code, unprojRec.Body.String())
 				}
@@ -1133,9 +1133,6 @@ func TestLQLCustomSchemaAndPlaintextRawExtraction(t *testing.T) {
 		t.Fatalf("compile plaintext raw query: %v", err)
 	}
 	if !strings.Contains(rawPlan.SQL, `json_extract_string("events"."raw", '$.message')`) {
-		if !compiler.SupportsRawDecryptFunction() && !strings.Contains(rawPlan.SQL, "json_extract_string") {
-			t.Skipf("pinned lql binary does not emit json_extract_string for schema raw fields: %s", rawPlan.SQL)
-		}
 		t.Fatalf("expected table-qualified raw extraction, got: %s", rawPlan.SQL)
 	}
 	rawRows, err := rawDB.QueryContext(ctx, rawPlan.SQL, rawPlan.Args...)

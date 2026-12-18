@@ -213,31 +213,13 @@ var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
 	{name: "workspace.id", fieldType: "string", nullable: true, sensitivity: "public"},
 }
 
-type lqlRawDecryptCapability interface {
-	SupportsRawDecryptFunction() bool
-}
-
-func (s *collectorState) compilerSupportsRawDecrypt() bool {
-	if s == nil || s.lqlCompiler == nil {
-		return true
-	}
-	if capChecker, ok := s.lqlCompiler.(lqlRawDecryptCapability); ok {
-		return capChecker.SupportsRawDecryptFunction()
-	}
-	return true
-}
-
 // buildDuckDBLQLSchema builds a versioned LQL v1 schema document for a DuckDB
 // connection, including ownership projections and raw_decrypt_function when
 // raw storage and encryption are active.
 func buildDuckDBLQLSchema(cfg collectorConfig) (*LQLSchemaDocument, error) {
-	return buildDuckDBLQLSchemaWithDecrypt(cfg, true)
-}
-
-func buildDuckDBLQLSchemaWithDecrypt(cfg collectorConfig, allowRawDecrypt bool) (*LQLSchemaDocument, error) {
 	effective := withOwnershipProjections(cfg)
 	rawDecryptFn := ""
-	if allowRawDecrypt && effective.duckDBStoreRaw && encryptionEnabled(effective.storageEncryptionKey) {
+	if effective.duckDBStoreRaw && encryptionEnabled(effective.storageEncryptionKey) {
 		rawDecryptFn = duckDBRawDecryptFunctionName
 	}
 	return buildLQLSchemaDocument(lqlSchemaInput{
@@ -584,7 +566,7 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 			if duckCfg.duckDBTable == "" {
 				duckCfg.duckDBTable = table
 			}
-			return buildDuckDBLQLSchemaWithDecrypt(duckCfg, s.compilerSupportsRawDecrypt())
+			return buildDuckDBLQLSchema(duckCfg)
 		}
 		return buildLQLSchemaDocument(lqlSchemaInput{
 			Backend:     backend,
@@ -611,7 +593,7 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 		if cfg.duckDBTable == "" {
 			cfg.duckDBTable = table
 		}
-		return buildDuckDBLQLSchemaWithDecrypt(cfg, s.compilerSupportsRawDecrypt())
+		return buildDuckDBLQLSchema(cfg)
 	}
 	return buildLQLSchemaDocument(lqlSchemaInput{
 		Backend:     backend,

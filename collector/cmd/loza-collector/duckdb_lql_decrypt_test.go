@@ -79,44 +79,53 @@ func TestBuildDuckDBLQLSchemaIncludesCanonicalAndOwnershipProjections(t *testing
 			t.Fatalf("backend %s must not set raw_decrypt_function: %q", backend, gotEvents.RawDecryptFunction)
 		}
 	}
-
-	// When the connected LQL compiler does not support raw_decrypt_function
-	// (e.g. pinned v0.5.1), DuckDB falls back safely to projection-only schema
-	// so encrypted raw columns are never passed to json_extract_string().
-	legacyState := &collectorState{
-		cfg:         cfg,
-		lqlCompiler: stubRawDecryptCapCompiler{supported: false},
-	}
-	primaryDuck := &fakeDatabaseConnection{info: database.Metadata{Name: "primary", Backend: "duckdb"}}
-	fallbackDoc, err := legacyState.lqlSchemaForConnection("", primaryDuck)
-	if err != nil {
-		t.Fatalf("legacy compiler lqlSchemaForConnection: %v", err)
-	}
-	fallbackEvents := fallbackDoc.Sources["events"]
-	if fallbackEvents.RawDecryptFunction != "" {
-		t.Fatalf("legacy compiler must omit raw_decrypt_function, got %q", fallbackEvents.RawDecryptFunction)
-	}
-	for _, field := range fallbackEvents.Fields {
-		if field.Physical.Storage == "raw" {
-			t.Fatalf("legacy compiler fallback must not expose raw-storage field %q", field.Name)
-		}
-	}
 }
 
-type stubRawDecryptCapCompiler struct {
-	supported bool
-}
+func TestNormalizeCompiledSchemaBindingsDuckDBCompatibility(t *testing.T) {
+	schemaDoc := &LQLSchemaDocument{
+		SchemaVersion: "v1",
+		Sources: map[string]LQLSchemaSource{
+			"events": {
+				Physical:           "custom_events",
+				RowIdentity:        "event_id",
+				RawDecryptFunction: duckDBRawDecryptFunctionName,
+				Fields: []LQLSchemaField{
+					{Name: "event_id", FieldType: "string", Physical: LQLSchemaPhysical{Source: "custom_events", Column: "event_id", Storage: "projection"}},
+					{Name: "event", FieldType: "string", Physical: LQLSchemaPhysical{Source: "custom_events", Column: "event_name", Storage: "projection"}},
+					{Name: "collector", FieldType: "string", Physical: LQLSchemaPhysical{Source: "custom_events", Column: "collector", Storage: "projection"}},
+					{Name: "message", FieldType: "string", Physical: LQLSchemaPhysical{Source: "custom_events", Column: "raw", Storage: "raw"}},
+					{Name: "route", FieldType: "string", Physical: LQLSchemaPhysical{Source: "custom_events", Column: "raw", Storage: "raw"}},
+				},
+			},
+		},
+	}
 
-func (s stubRawDecryptCapCompiler) Compile(context.Context, LQLCompileRequest) (ParameterizedPlan, error) {
-	return ParameterizedPlan{}, nil
-}
+	// 1. Legacy lql v0.5.1 projected-only query must omit unreferenced raw fields and never emit loza_decrypt_raw.
+	projectedSQL := `SELECT * FROM (SELECT q."event_id", q."event" FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ?)) AS q) AS q LIMIT ?`
+	gotProjected := normalizeCompiledSchemaBindings(projectedSQL, "duckdb", schemaDoc)
+	if strings.Contains(gotProjected, duckDBRawDecryptFunctionName) || strings.Contains(gotProjected, "json_extract_string") {
+		t.Fatalf("projected query should not invoke raw decrypt UDF: %s", gotProjected)
+	}
+	if !strings.Contains(gotProjected, `"custom_events"."event_name" AS "event"`) {
+		t.Fatalf("projected query missing physical column alias: %s", gotProjected)
+	}
 
-func (s stubRawDecryptCapCompiler) Close(context.Context) error {
-	return nil
-}
+	// 2. Legacy lql v0.5.1 wildcard explore query expands projected + decrypted raw fields.
+	wildcardSQL := `SELECT * FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ?)) AS q LIMIT ?`
+	gotWildcard := normalizeCompiledSchemaBindings(wildcardSQL, "duckdb", schemaDoc)
+	if !strings.Contains(gotWildcard, `json_extract_string(loza_decrypt_raw("custom_events"."raw"), '$.message') AS "message"`) {
+		t.Fatalf("wildcard query missing decrypted raw message extraction: %s", gotWildcard)
+	}
+	if !strings.Contains(gotWildcard, `json_extract_string(loza_decrypt_raw("custom_events"."raw"), '$.route') AS "route"`) {
+		t.Fatalf("wildcard query missing decrypted raw route extraction: %s", gotWildcard)
+	}
 
-func (s stubRawDecryptCapCompiler) SupportsRawDecryptFunction() bool {
-	return s.supported
+	// 3. Current lql@main CASE WHEN json_valid("table"."raw") guard is rewritten to validate decrypted JSON.
+	mainSQL := `SELECT * FROM (SELECT "custom_events"."event_id" AS "event_id", CASE WHEN json_valid("custom_events"."raw") THEN json_extract_string(loza_decrypt_raw("custom_events"."raw"), '$.message') END AS "message" FROM "custom_events") AS q LIMIT ?`
+	gotMain := normalizeCompiledSchemaBindings(mainSQL, "duckdb", schemaDoc)
+	if !strings.Contains(gotMain, `CASE WHEN json_valid(loza_decrypt_raw("custom_events"."raw")) THEN `) {
+		t.Fatalf("expected json_valid to wrap loza_decrypt_raw, got: %s", gotMain)
+	}
 }
 
 func TestDuckDBRawDecryptUDFSafeHandlingAndConnectionPool(t *testing.T) {
@@ -368,10 +377,6 @@ func TestEncryptedDuckDBLQLAndDatabaseQueryEndToEnd(t *testing.T) {
 			t.Fatalf("projected query invoked raw decryption UDF %d times, want 0", calls)
 		}
 	})
-
-	if !compiler.SupportsRawDecryptFunction() {
-		t.Skip("lql binary does not support raw_decrypt_function; skipping raw-field decryption E2E assertions")
-	}
 
 	// Criterion 1: Default Explore query `from events | limit 100` succeeds with decrypted canonical fields.
 	t.Run("default explore query decrypts canonical fields with unscoped environment", func(t *testing.T) {
