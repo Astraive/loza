@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -313,6 +314,10 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		if err != nil {
 			return nil, fmt.Errorf("open dlq file: %w", err)
 		}
+		if err := syncDir(filepath.Dir(cfg.DLQPath)); err != nil {
+			_ = dlq.Close()
+			return nil, fmt.Errorf("sync dlq dir: %w", err)
+		}
 		p.dlqFile = dlq
 	}
 	if cfg.Schema.Mode == "quarantine" {
@@ -381,6 +386,11 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 		if err != nil {
 			p.dlqErr = err
 			return fmt.Errorf("reopen dlq: %w", err)
+		}
+		if err := syncDir(filepath.Dir(p.cfg.DLQPath)); err != nil {
+			_ = file.Close()
+			p.dlqErr = err
+			return fmt.Errorf("sync dlq dir: %w", err)
 		}
 		replacement = file
 	}
@@ -1703,6 +1713,11 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 			return false
 		}
 		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
+		if writeErr == nil {
+			if syncer, ok := p.dlqFile.(interface{ Sync() error }); ok {
+				writeErr = syncer.Sync()
+			}
+		}
 	}
 	p.dlqMu.Unlock()
 	if writeErr != nil {
@@ -1896,6 +1911,22 @@ func (p *Processor) WriteDLQ(raw []byte, err error) bool {
 		dlqErr = fmt.Errorf("spool delivery error")
 	}
 	return p.writeDLQ(raw, dlqErr)
+}
+
+func syncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // isDiskFullErr checks whether an error indicates a full disk.

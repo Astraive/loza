@@ -1094,3 +1094,118 @@ func TestProcessSetsDLQWrittenOnSuccessAndFailure(t *testing.T) {
 		}
 	})
 }
+
+type syncTrackingAppendWriter struct {
+	mu      sync.Mutex
+	writes  int
+	syncs   int
+	data    []byte
+	syncErr error
+}
+
+func (w *syncTrackingAppendWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writes++
+	w.data = append(w.data, p...)
+	return len(p), nil
+}
+
+func (w *syncTrackingAppendWriter) Sync() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.syncs++
+	return w.syncErr
+}
+
+func (w *syncTrackingAppendWriter) Close() error { return nil }
+
+func TestWriteDLQSyncsBeforeReportingDurable(t *testing.T) {
+	t.Run("sync succeeds", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		var okCount, failCount int64
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DLQEnabled:          true,
+			DLQPath:             dlqPath,
+			DLQOnPrimaryFail:    true,
+			ValidateJSONObjects: true,
+			OnDLQWrite:          func(n int64) { okCount += n },
+			OnDLQWriteFail:      func(n int64) { failCount += n },
+		}, &alwaysFailSink{err: errors.New("primary failed")}, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		w := &syncTrackingAppendWriter{}
+		p.dlqMu.Lock()
+		_ = p.dlqFile.Close()
+		p.dlqFile = w
+		p.dlqMu.Unlock()
+
+		res := p.Process(context.Background(), []byte(`{"event":"sync-ok"}`))
+		if res.Err == nil {
+			t.Fatal("expected processing error")
+		}
+		if !res.DLQWritten {
+			t.Fatal("expected Result.DLQWritten=true after write and sync succeed")
+		}
+		if w.writes != 1 || w.syncs != 1 {
+			t.Fatalf("writes=%d syncs=%d, want 1 and 1", w.writes, w.syncs)
+		}
+		if okCount != 1 || failCount != 0 {
+			t.Fatalf("callbacks ok=%d fail=%d, want 1 and 0", okCount, failCount)
+		}
+	})
+
+	t.Run("sync fails reports not written and releases dedupe", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		var okCount, failCount int64
+		sink := &fakeSink{errs: []error{errors.New("primary failed"), nil}}
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DLQEnabled:          true,
+			DLQPath:             dlqPath,
+			DLQOnPrimaryFail:    true,
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			ValidateJSONObjects: true,
+			OnDLQWrite:          func(n int64) { okCount += n },
+			OnDLQWriteFail:      func(n int64) { failCount += n },
+		}, sink, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		w := &syncTrackingAppendWriter{syncErr: errors.New("fsync I/O error")}
+		p.dlqMu.Lock()
+		_ = p.dlqFile.Close()
+		p.dlqFile = w
+		p.dlqMu.Unlock()
+
+		raw := []byte(`{"event_id":"sync-fail-1","event":"retry-me"}`)
+		res := p.Process(context.Background(), raw)
+		if res.Err == nil {
+			t.Fatal("expected processing error")
+		}
+		if res.DLQWritten {
+			t.Fatal("expected Result.DLQWritten=false when DLQ fsync fails")
+		}
+		if w.writes != 1 || w.syncs != 1 {
+			t.Fatalf("writes=%d syncs=%d, want 1 and 1", w.writes, w.syncs)
+		}
+		if okCount != 0 || failCount != 1 {
+			t.Fatalf("callbacks ok=%d fail=%d, want 0 and 1", okCount, failCount)
+		}
+
+		// Because DLQ sync failed, dedupe must have been released so a retry
+		// delivers once the sink recovers.
+		retryRes := p.Process(context.Background(), raw)
+		if retryRes.Err != nil || !retryRes.Accepted || retryRes.Deduped {
+			t.Fatalf("expected retry to deliver after failed DLQ sync, got %+v", retryRes)
+		}
+	})
+}

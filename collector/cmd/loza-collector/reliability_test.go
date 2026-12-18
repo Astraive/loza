@@ -2076,3 +2076,123 @@ func TestSpoolStartupReplayWithCommittedDedupeMarkerCheckpointsWithoutRedelivery
 		t.Fatalf("spoolBytes = %d, want 0 after checkpointing committed replay", got)
 	}
 }
+
+func TestSpoolDLQHandoffFailureDoesNotAdvanceCheckpointEarly(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.dlqEnabled = true
+	dlqDir := filepath.Join(t.TempDir(), "dlq-sub")
+	cfg.dlqPath = filepath.Join(dlqDir, "dlq.ndjson")
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 10 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	state1 := &collectorState{
+		cfg:         cfg,
+		ingestSink:  errSink{err: errors.New("sink outage")},
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state1.ready.Store(true)
+	state1.sinkHealthy.Store(true)
+	state1.spoolHealthy.Store(true)
+	state1.diskHealthy.Store(true)
+	if err := state1.ensureProcessor(); err != nil {
+		t.Fatalf("ensure processor: %v", err)
+	}
+	// Simulate an unpersistable DLQ by removing its directory and forcing a
+	// failed RewriteDLQ reopen so WriteDLQ returns false.
+	if err := os.RemoveAll(dlqDir); err != nil {
+		t.Fatalf("remove dlq dir: %v", err)
+	}
+	if err := state1.processor.RewriteDLQ(func() (bool, error) { return true, nil }); err == nil {
+		t.Fatal("expected RewriteDLQ reopen to fail after removing dlq dir")
+	}
+
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	for _, ev := range []string{
+		`{"event_id":"dlq-fail-1","event":"a"}`,
+		`{"event_id":"dlq-fail-2","event":"b"}`,
+	} {
+		rec := httptest.NewRecorder()
+		state1.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(ev)))
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("ingest %s: status=%d want 202", ev, rec.Code)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if state1.metrics.sinkWriteErrors.Load() >= 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if state1.metrics.sinkWriteErrors.Load() < 4 {
+		t.Fatalf("expected failed sink + DLQ handoff attempts, got sinkWriteErrors=%d", state1.metrics.sinkWriteErrors.Load())
+	}
+
+	state1.closeReliability()
+
+	if state1.spoolProcessedPos != 0 {
+		t.Fatalf("spoolProcessedPos = %d, want 0 when DLQ persistence fails", state1.spoolProcessedPos)
+	}
+	if _, err := os.Stat(cfg.dlqPath); !os.IsNotExist(err) {
+		t.Fatalf("expected DLQ file to remain absent on failed handoff, stat err=%v", err)
+	}
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if st.Size() == 0 {
+		t.Fatal("spool was truncated early despite failed DLQ handoff")
+	}
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap in logs: %s", logs.String())
+	}
+
+	// Restart with a healthy sink and verify both events replay and compact.
+	sink := &capturedSink{}
+	state2 := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability on restart: %v", err)
+	}
+	defer state2.closeReliability()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 2 && state2.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sink.Len(); got != 2 {
+		t.Fatalf("replayed deliveries = %d, want 2", got)
+	}
+	if got := state2.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after replay compaction", got)
+	}
+}
