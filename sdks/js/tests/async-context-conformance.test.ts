@@ -53,7 +53,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +137,27 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 5xx responses, missing url, and default options', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-errors').withSink(sink));
+    const hook = lozaFastifyPlugin({ logger });
+
+    const req: any = {
+      method: 'GET',
+      headers: {},
+      socket: { remoteAddress: '127.0.0.1' },
+    };
+    await simulateFastifyRequest(hook, req, async () => 503);
+
+    assert.equal(sink.getLength(), 1);
+    const payload = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(payload.outcome, 'error');
+    assert.equal(payload.status_code ?? payload.attrs?.status_code, 503);
+
+    // Default options constructor works without throwing.
+    const defaultHook = lozaFastifyPlugin();
+    assert.equal(typeof defaultHook, 'function');
   });
 });
