@@ -22,6 +22,12 @@ import { lozaHonoMiddleware } from '../src/middleware/hono.ts';
 import { lozaKoaMiddleware } from '../src/middleware/koa.ts';
 import { lozaNextMiddleware } from '../src/middleware/next.ts';
 import { sanitizeEvent } from '../src/core/sanitize.ts';
+import {
+  DeliveryError,
+  extractError,
+  normalizeErrorInfo,
+  truncateErrorStack,
+} from '../src/core/errors.ts';
 import { setPath, getPath, deletePath } from '../src/core/paths.ts';
 import {
   normalizeIncidentContext,
@@ -335,5 +341,131 @@ describe('Coverage boundaries', () => {
     validateGraphView({ nodes: [], edges: [{ source: 's', target: 't' }] });
     normalizeRemediation(null);
     assert.equal(graph.nodes[0].id, 'n');
+  });
+
+  it('covers sanitizeEvent security limits (maxAttrCount, maxFieldBytes, maxAttrsDepth)', () => {
+    const emptyLimitsEvent = new Event({ event: 'empty-limits', message: 'hello' }, 'svc', 'test');
+    emptyLimitsEvent.sensitiveKeys.add('missing_sensitive');
+    emptyLimitsEvent.hashKeys.add('missing_hash');
+    emptyLimitsEvent.attrs.keep = 'ok';
+    const emptySanitized = sanitizeEvent(emptyLimitsEvent, {});
+    assert.equal(emptySanitized.attrs.keep, 'ok');
+    assert.equal(emptySanitized.message, 'hello');
+
+    // maxAttrCount truncation and under-limit path
+    const countEvent = new Event({ event: 'attr-count' }, 'svc', 'test');
+    countEvent.attrs.a = 1;
+    countEvent.attrs.b = 2;
+    countEvent.attrs.c = 3;
+    const trimmed = sanitizeEvent(countEvent, { maxAttrCount: 2 });
+    assert.equal(trimmed.attrs._truncated, true);
+    assert.equal(Object.keys(trimmed.attrs).length, 3); // 2 kept + _truncated
+    const untrimmed = sanitizeEvent(countEvent, { maxAttrCount: 5 });
+    assert.equal(untrimmed.attrs._truncated, undefined);
+
+    // maxFieldBytes (ASCII, multi-byte UTF-8 without splitting codepoints, message truncation)
+    const byteEvent = new Event({ event: 'byte-limits', message: '中中中' }, 'svc', 'test');
+    const nullProtoObj = Object.create(null);
+    nullProtoObj.txt = 'a😀b';
+    const cyclic: Record<string, unknown> = { label: 'short' };
+    cyclic.self = cyclic;
+    const dateVal = new Date('2025-01-01T00:00:00.000Z');
+    byteEvent.attrs.ascii = 'abcdef';
+    byteEvent.attrs.short = 'ok';
+    byteEvent.attrs.utf8 = '中中';
+    byteEvent.attrs.emoji = 'a😀b';
+    byteEvent.attrs.num = 42;
+    byteEvent.attrs.nil = null;
+    byteEvent.attrs.arr = ['123456', { nested: '中中' }, dateVal];
+    byteEvent.attrs.nullProto = nullProtoObj;
+    byteEvent.attrs.cyclic = cyclic;
+    byteEvent.attrs.date = dateVal;
+    const byteSanitized = sanitizeEvent(byteEvent, { maxFieldBytes: 4 });
+    assert.equal(byteSanitized.attrs.ascii, 'abcd');
+    assert.equal(byteSanitized.attrs.short, 'ok');
+    assert.equal(byteSanitized.attrs.utf8, '中');
+    assert.equal(byteSanitized.attrs.emoji, 'a');
+    assert.equal(byteSanitized.attrs.num, 42);
+    assert.equal(byteSanitized.attrs.nil, null);
+    assert.equal(byteSanitized.attrs.arr[0], '1234');
+    assert.equal(byteSanitized.attrs.arr[1].nested, '中');
+    assert.equal(byteSanitized.attrs.arr[2], dateVal);
+    assert.equal(byteSanitized.attrs.nullProto.txt, 'a');
+    assert.equal(byteSanitized.attrs.date, dateVal);
+    assert.equal(byteSanitized.message, '中');
+
+    // maxAttrsDepth without maxFieldBytes (exercises maxFieldBytes === 0 branches)
+    const depthEvent = new Event({ event: 'depth-limits' }, 'svc', 'test');
+    depthEvent.attrs['user.id'] = 'u-1'; // group-routed => keyDepth 1
+    depthEvent.attrs['a.b.c'] = 'too-deep-dotted';
+    depthEvent.attrs.shallow = { level2: { level3: 'deep' }, keep: 'text' };
+    const depthSanitized = sanitizeEvent(depthEvent, { maxAttrsDepth: 2 });
+    assert.equal(depthSanitized.attrs['user.id'], 'u-1');
+    assert.equal('a.b.c' in depthSanitized.attrs, false);
+    assert.equal(depthSanitized.attrs.shallow.keep, 'text');
+    assert.deepEqual(depthSanitized.attrs.shallow.level2, {});
+  });
+
+  it('covers error normalization, EventView cloning, and middleware 5xx fallbacks', async () => {
+    assert.equal(truncateErrorStack(undefined), undefined);
+    const deliveryErr = new DeliveryError('failed');
+    assert.equal(deliveryErr.cause, undefined);
+
+    const normalized = normalizeErrorInfo({ type: 'Err', message: 'msg', code: '', cause: '' });
+    assert.equal('code' in normalized, false);
+    assert.equal('cause' in normalized, false);
+
+    const retryableErr = Object.assign(new Error('retry me'), { retryable: true, cause: 'raw-cause' });
+    retryableErr.stack = undefined;
+    const extracted = extractError(retryableErr);
+    assert.equal(extracted.retriable, true);
+    assert.equal(extracted.cause, 'raw-cause');
+    assert.equal(extracted.stack, undefined);
+
+    const viewEvent = new Event({ event: 'view-date' }, 'svc', 'test');
+    const createdAt = new Date('2025-06-01T00:00:00.000Z');
+    viewEvent.attrs.createdAt = createdAt;
+    const view = new EventView(viewEvent);
+    assert.ok(view.attrs.createdAt instanceof Date);
+    assert.equal(view.attrs.createdAt.getTime(), createdAt.getTime());
+    assert.equal(Object.isFrozen(view.attrs.createdAt), true);
+
+    const sparseView = new EventView({
+      ...viewEvent,
+      attrs: undefined,
+      checkpoints: undefined,
+    } as unknown as Event);
+    assert.deepEqual(sparseView.attrs, {});
+    assert.deepEqual(sparseView.checkpoints, []);
+
+    // Middleware 5xx error outcomes and empty URL/route fallbacks
+    const sink = new MemorySink();
+    const logger = new Logger({ service: 'mw-test', sink });
+    const fastifyHook = lozaFastifyPlugin({ logger });
+    let resolveReply: (() => void) | undefined;
+    let rejectReply: ((err: Error) => void) | undefined;
+    const multiSettleReply = {
+      statusCode: 503,
+      then(onFulfilled: () => void, onRejected: (err: Error) => void) {
+        resolveReply = onFulfilled;
+        rejectReply = onRejected;
+      },
+    };
+    fastifyHook({ method: 'GET', headers: {} }, multiSettleReply);
+    resolveReply?.();
+    rejectReply?.(new Error('duplicate-settle'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const koa = lozaKoaMiddleware();
+    await koa({ method: 'GET', headers: {}, status: 502 }, async () => {});
+
+    const hono = lozaHonoMiddleware();
+    await hono(
+      {
+        req: { method: 'GET', header: () => '' },
+        res: { status: 500 },
+      },
+      async () => {},
+    );
   });
 });
