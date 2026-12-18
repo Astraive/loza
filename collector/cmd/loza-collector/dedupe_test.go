@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"sync"
@@ -16,27 +17,34 @@ func TestCollectorStateIsDuplicateSemanticsAndLazyInit(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.dedupeWindow = 40 * time.Millisecond
 	state := &collectorState{cfg: cfg}
+	ctx := context.Background()
 
 	// Empty and whitespace keys return (false, nil) without mutating cache.
 	for _, blank := range []string{"", " ", "\n\t"} {
-		dup, err := state.isDuplicate(blank)
+		dup, err := state.isDuplicate(ctx, blank)
 		if err != nil || dup {
 			t.Fatalf("expected (false, nil) for blank key %q, got (%v, %v)", blank, dup, err)
 		}
+		if err := state.recordDuplicate(ctx, blank); err != nil {
+			t.Fatalf("recordDuplicate(%q): %v", blank, err)
+		}
 	}
 
-	// First insert returns false.
-	dup, err := state.isDuplicate("evt-1")
+	// First check returns false and does not record until recordDuplicate is called.
+	dup, err := state.isDuplicate(ctx, "evt-1")
 	if err != nil || dup {
 		t.Fatalf("expected first evt-1 to return (false, nil), got (%v, %v)", dup, err)
 	}
 	if state.dedupeCache == nil {
 		t.Fatal("expected dedupeCache to be lazily initialized")
 	}
+	if err := state.recordDuplicate(ctx, "evt-1"); err != nil {
+		t.Fatalf("recordDuplicate(evt-1): %v", err)
+	}
 
 	// Duplicate within window returns true without sliding the window.
 	time.Sleep(20 * time.Millisecond)
-	dup, err = state.isDuplicate("evt-1")
+	dup, err = state.isDuplicate(ctx, "evt-1")
 	if err != nil || !dup {
 		t.Fatalf("expected duplicate evt-1 within window, got (%v, %v)", dup, err)
 	}
@@ -44,7 +52,7 @@ func TestCollectorStateIsDuplicateSemanticsAndLazyInit(t *testing.T) {
 	// Wait past the original 40ms window (not 40ms from the duplicate check)
 	// to verify fixed non-sliding window semantics.
 	time.Sleep(30 * time.Millisecond)
-	dup, err = state.isDuplicate("evt-1")
+	dup, err = state.isDuplicate(ctx, "evt-1")
 	if err != nil || dup {
 		t.Fatalf("expected evt-1 to expire after fixed window, got (%v, %v)", dup, err)
 	}
@@ -54,11 +62,15 @@ func TestCollectorStateIsDuplicateLiveConfigReload(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.dedupeWindow = time.Hour
 	state := &collectorState{cfg: cfg}
+	ctx := context.Background()
 
-	if dup, err := state.isDuplicate("evt-reload"); err != nil || dup {
-		t.Fatalf("expected first insert false, got (%v, %v)", dup, err)
+	if dup, err := state.isDuplicate(ctx, "evt-reload"); err != nil || dup {
+		t.Fatalf("expected first check false, got (%v, %v)", dup, err)
 	}
-	if dup, err := state.isDuplicate("evt-reload"); err != nil || !dup {
+	if err := state.recordDuplicate(ctx, "evt-reload"); err != nil {
+		t.Fatalf("recordDuplicate(evt-reload): %v", err)
+	}
+	if dup, err := state.isDuplicate(ctx, "evt-reload"); err != nil || !dup {
 		t.Fatalf("expected duplicate within 1h window, got (%v, %v)", dup, err)
 	}
 
@@ -69,7 +81,7 @@ func TestCollectorStateIsDuplicateLiveConfigReload(t *testing.T) {
 	state.setConfig(updated)
 
 	// Updated window takes effect immediately without scanning the whole cache.
-	if dup, err := state.isDuplicate("evt-reload"); err != nil || dup {
+	if dup, err := state.isDuplicate(ctx, "evt-reload"); err != nil || dup {
 		t.Fatalf("expected evt-reload to expire immediately after window shrink, got (%v, %v)", dup, err)
 	}
 }
@@ -78,17 +90,22 @@ func TestCollectorStateIsDuplicateBoundedMemoryAndFIFO(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.dedupeWindow = time.Hour
 	state := &collectorState{cfg: cfg}
+	ctx := context.Background()
 
 	// Insert 2x DefaultMaxDedupeEntries so every shard exceeds its per-shard cap
 	// and evicts its oldest entries.
 	total := processing.DefaultMaxDedupeEntries * 2
 	for i := 0; i < total; i++ {
-		dup, err := state.isDuplicate("evt-" + strconv.Itoa(i))
+		key := "evt-" + strconv.Itoa(i)
+		dup, err := state.isDuplicate(ctx, key)
 		if err != nil {
 			t.Fatalf("isDuplicate(%d): %v", i, err)
 		}
 		if dup {
 			t.Fatalf("expected unique key %d to return false", i)
+		}
+		if err := state.recordDuplicate(ctx, key); err != nil {
+			t.Fatalf("recordDuplicate(%d): %v", i, err)
 		}
 	}
 
@@ -97,13 +114,16 @@ func TestCollectorStateIsDuplicateBoundedMemoryAndFIFO(t *testing.T) {
 	}
 
 	// Newest key is still present.
-	if dup, err := state.isDuplicate("evt-" + strconv.Itoa(total-1)); err != nil || !dup {
+	if dup, err := state.isDuplicate(ctx, "evt-"+strconv.Itoa(total-1)); err != nil || !dup {
 		t.Fatalf("expected newest key evt-%d to be duplicate, got (%v, %v)", total-1, dup, err)
 	}
 
 	// Oldest evicted key (index == 0) is no longer present.
-	if dup, err := state.isDuplicate("evt-0"); err != nil || dup {
+	if dup, err := state.isDuplicate(ctx, "evt-0"); err != nil || dup {
 		t.Fatalf("expected evicted key evt-0 to return false, got (%v, %v)", dup, err)
+	}
+	if err := state.recordDuplicate(ctx, "evt-0"); err != nil {
+		t.Fatalf("recordDuplicate(evt-0): %v", err)
 	}
 	if got := state.getDedupeCache().Len(); got != processing.DefaultMaxDedupeEntries {
 		t.Fatalf("expected cache length to remain capped at %d, got %d", processing.DefaultMaxDedupeEntries, got)
@@ -116,14 +136,15 @@ func TestCollectorStateIsDuplicateConstantWorkRegardlessOfSize(t *testing.T) {
 	// s.config() copy inside a loop).
 	cfg := testCollectorConfig()
 	cfg.dedupeWindow = 24 * time.Hour
+	ctx := context.Background()
 
 	measureAllocs := func(seedCount int) float64 {
 		state := &collectorState{cfg: cfg}
 		for i := 0; i < seedCount; i++ {
-			_, _ = state.isDuplicate("seed-" + strconv.Itoa(i))
+			_ = state.recordDuplicate(ctx, "seed-"+strconv.Itoa(i))
 		}
 		return testing.AllocsPerRun(200, func() {
-			_, _ = state.isDuplicate("seed-0")
+			_, _ = state.isDuplicate(ctx, "seed-0")
 		})
 	}
 
@@ -138,6 +159,7 @@ func TestCollectorStateIsDuplicateConcurrentLazyInit(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.dedupeWindow = time.Minute
 	state := &collectorState{cfg: cfg}
+	ctx := context.Background()
 
 	const workers = 16
 	const perWorker = 500
@@ -149,8 +171,11 @@ func TestCollectorStateIsDuplicateConcurrentLazyInit(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < perWorker; i++ {
 				key := fmt.Sprintf("w%d-k%d", id, i%100)
-				if _, err := state.isDuplicate(key); err != nil {
+				if _, err := state.isDuplicate(ctx, key); err != nil {
 					t.Errorf("isDuplicate(%s): %v", key, err)
+				}
+				if err := state.recordDuplicate(ctx, key); err != nil {
+					t.Errorf("recordDuplicate(%s): %v", key, err)
 				}
 			}
 		}(w)
@@ -164,13 +189,14 @@ func TestCollectorStateIsDuplicateConcurrentLazyInit(t *testing.T) {
 
 func BenchmarkCollectorStateIsDuplicate(b *testing.B) {
 	sizes := []int{1000, 10000, 50000, 99999, 100000}
+	ctx := context.Background()
 	for _, m := range sizes {
 		b.Run(fmt.Sprintf("M=%d", m), func(b *testing.B) {
 			cfg := testCollectorConfig()
 			cfg.dedupeWindow = 24 * time.Hour
 			state := &collectorState{cfg: cfg}
 			for i := 0; i < m; i++ {
-				_, _ = state.isDuplicate("seed-" + strconv.Itoa(i))
+				_ = state.recordDuplicate(ctx, "seed-"+strconv.Itoa(i))
 			}
 
 			const probeCount = 1 << 16
@@ -181,7 +207,7 @@ func BenchmarkCollectorStateIsDuplicate(b *testing.B) {
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, _ = state.isDuplicate(probes[i&(probeCount-1)])
+				_, _ = state.isDuplicate(ctx, probes[i&(probeCount-1)])
 			}
 		})
 	}

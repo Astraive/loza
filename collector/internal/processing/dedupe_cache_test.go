@@ -224,6 +224,9 @@ func TestMemoryDedupeCacheEdgeCases(t *testing.T) {
 		if err != nil || dup {
 			t.Fatalf("first call expected false, nil; got %v, %v", dup, err)
 		}
+		if err := p.recordDuplicate(context.Background(), "evt-lit"); err != nil {
+			t.Fatalf("recordDuplicate failed: %v", err)
+		}
 		dup, err = p.isDuplicate(context.Background(), "evt-lit")
 		if err != nil || !dup {
 			t.Fatalf("second call expected true, nil; got %v, %v", dup, err)
@@ -274,6 +277,37 @@ func TestMemoryDedupeCacheConcurrentRaceSafety(t *testing.T) {
 	}
 	if got := cache.Len(); got > 4096 {
 		t.Fatalf("cache length %d exceeded capacity 4096", got)
+	}
+}
+
+func TestMemoryDedupeCacheSeenAndAddSemantics(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	cache := newMemoryDedupeCache(3, 1, clock.Now)
+	window := 10 * time.Second
+
+	// Seen must not insert missing keys.
+	if cache.Seen("evt-1", window) {
+		t.Fatal("Seen on empty cache must return false")
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("Seen must not mutate cache, got len %d", cache.Len())
+	}
+
+	// Add records the key; subsequent Seen returns true within window.
+	cache.Add("evt-1", window)
+	if !cache.Seen("evt-1", window) {
+		t.Fatal("Seen after Add must return true")
+	}
+
+	// Duplicate Add within window must not extend TTL.
+	clock.Advance(6 * time.Second)
+	cache.Add("evt-1", window)
+	clock.Advance(4*time.Second + time.Nanosecond)
+	if cache.Seen("evt-1", window) {
+		t.Fatal("duplicate Add must not extend TTL")
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("expired entry should be evicted by Seen, got len %d", cache.Len())
 	}
 }
 

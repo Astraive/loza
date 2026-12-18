@@ -12,7 +12,8 @@ import (
 )
 
 type dedupeStore interface {
-	SeenBefore(ctx context.Context, value string, window time.Duration) (bool, error)
+	IsDuplicate(ctx context.Context, value string) (bool, error)
+	Record(ctx context.Context, value string, window time.Duration) error
 	Close() error
 }
 
@@ -36,9 +37,10 @@ func newRedisDedupeStore(cfg collectorConfig) (dedupeStore, error) {
 	}
 
 	client := redis.NewClient(&redis.Options{
-		Addr:     cfg.dedupeRedisAddr,
-		Password: cfg.dedupeRedisPassword,
-		DB:       cfg.dedupeRedisDB,
+		Addr:                  cfg.dedupeRedisAddr,
+		Password:              cfg.dedupeRedisPassword,
+		DB:                    cfg.dedupeRedisDB,
+		ContextTimeoutEnabled: true,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -52,13 +54,18 @@ func newRedisDedupeStore(cfg collectorConfig) (dedupeStore, error) {
 	}, nil
 }
 
-func (s *redisDedupeStore) SeenBefore(ctx context.Context, value string, window time.Duration) (bool, error) {
+func (s *redisDedupeStore) IsDuplicate(ctx context.Context, value string) (bool, error) {
 	key := redisDedupeKey(s.prefix, value)
-	ok, err := s.client.SetNX(ctx, key, "1", window).Result()
+	exists, err := s.client.Exists(ctx, key).Result()
 	if err != nil {
 		return false, err
 	}
-	return !ok, nil
+	return exists > 0, nil
+}
+
+func (s *redisDedupeStore) Record(ctx context.Context, value string, window time.Duration) error {
+	key := redisDedupeKey(s.prefix, value)
+	return s.client.Set(ctx, key, "1", window).Err()
 }
 
 func redisDedupeKey(prefix, value string) string {

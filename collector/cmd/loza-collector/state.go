@@ -122,7 +122,6 @@ func (s *collectorState) newProcessorLocked() (*processing.Processor, error) {
 	}
 	return processing.New(s.buildProcessorConfig(), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
 }
-
 func (s *collectorState) ensureProcessor() error {
 	s.processorMu.RLock()
 	if s.processorClosed {
@@ -181,36 +180,6 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 		return processing.Result{}, false, nil
 	}
 	return s.processor.Process(ctx, raw), true, nil
-}
-
-// processParsedWithProcessor processes a pre-decoded event under a shared
-// processorMu read lock on the steady-state path, retrying initialization if
-// the processor was cleared by a concurrent reload or schema publish.
-func (s *collectorState) processParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, error) {
-	for {
-		result, ok, err := s.tryProcessParsedWithProcessor(ctx, ev)
-		if err != nil {
-			return processing.Result{}, err
-		}
-		if ok {
-			return result, nil
-		}
-		if err := s.ensureProcessor(); err != nil {
-			return processing.Result{}, err
-		}
-	}
-}
-
-func (s *collectorState) tryProcessParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, bool, error) {
-	s.processorMu.RLock()
-	defer s.processorMu.RUnlock()
-	if s.processorClosed {
-		return processing.Result{}, false, errProcessorClosed
-	}
-	if s.processor == nil {
-		return processing.Result{}, false, nil
-	}
-	return s.processor.ProcessParsed(ctx, ev), true, nil
 }
 
 // processBatchWithProcessor processes a batch of events under a shared
@@ -314,17 +283,35 @@ func (s *collectorState) getDedupeCache() *processing.MemoryDedupeCache {
 	return s.dedupeCache
 }
 
-func (s *collectorState) isDuplicate(value string) (bool, error) {
+func (s *collectorState) isDuplicate(ctx context.Context, value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
 	window := s.config().dedupeWindow
 	if s.dedupeStore != nil {
-		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, window)
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		seen, err := s.dedupeStore.IsDuplicate(ctx, value)
 		if err != nil {
 			return false, err
 		}
 		return seen, nil
 	}
-	return s.getDedupeCache().SeenBefore(value, window), nil
+	return s.getDedupeCache().Seen(value, window), nil
+}
+
+func (s *collectorState) recordDuplicate(ctx context.Context, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	window := s.config().dedupeWindow
+	if s.dedupeStore != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return s.dedupeStore.Record(ctx, value, window)
+	}
+	s.getDedupeCache().Add(value, window)
+	return nil
 }

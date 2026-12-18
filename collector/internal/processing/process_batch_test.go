@@ -393,3 +393,57 @@ func TestProcessBatchBestEffortAndNonBatchSinkFallback(t *testing.T) {
 		t.Fatalf("non-BatchSink secondary WriteEvent calls = %d, want 3", got)
 	}
 }
+
+func TestProcessBatchPostDeliveryDedupeDoesNotRecordOnFailure(t *testing.T) {
+	primary := &trackingBatchSink{
+		name: "primary",
+		errs: []error{errors.New("transient batch failure")},
+	}
+	p, err := New(Config{
+		DeliveryPolicy:      "require_primary",
+		ValidateJSONObjects: true,
+		DedupeEnabled:       true,
+		DedupeKey:           "event_id",
+		DedupeWindow:        time.Minute,
+	}, primary, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	batch := [][]byte{
+		[]byte(`{"event_id":"evt-1","tenant_id":"tenant-a","event":"checkout"}`),
+		[]byte(`{"event_id":"evt-1","tenant_id":"tenant-a","event":"checkout"}`),
+		[]byte(`{"event_id":"evt-1","tenant_id":"tenant-b","event":"checkout"}`),
+	}
+
+	// First attempt fails delivery: no event (including intra-batch duplicate) may
+	// be marked accepted/deduped or persisted in the dedupe store.
+	first := p.ProcessBatch(context.Background(), batch)
+	for i, res := range first {
+		if res.Accepted || res.Deduped || res.Err == nil {
+			t.Fatalf("first[%d] = %+v, want rejected with error", i, res)
+		}
+	}
+
+	// Retry succeeds: tenant-a evt-1 is delivered once and its intra-batch copy is
+	// deduped; tenant-b evt-1 is scoped separately and delivered as well.
+	retry := p.ProcessBatch(context.Background(), batch)
+	if !retry[0].Accepted || retry[0].Deduped || retry[0].Err != nil {
+		t.Fatalf("retry[0] = %+v, want accepted non-deduped", retry[0])
+	}
+	if !retry[1].Accepted || !retry[1].Deduped || retry[1].Err != nil {
+		t.Fatalf("retry[1] = %+v, want accepted intra-batch duplicate", retry[1])
+	}
+	if !retry[2].Accepted || retry[2].Deduped || retry[2].Err != nil {
+		t.Fatalf("retry[2] = %+v, want accepted non-deduped for tenant-b", retry[2])
+	}
+
+	// Third call must see both tenant-a and tenant-b keys recorded post-delivery.
+	third := p.ProcessBatch(context.Background(), batch)
+	for i, res := range third {
+		if !res.Accepted || !res.Deduped || res.Err != nil {
+			t.Fatalf("third[%d] = %+v, want accepted duplicate", i, res)
+		}
+	}
+}

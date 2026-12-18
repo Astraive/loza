@@ -201,9 +201,10 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 		raw       []byte
 	}
 	type preparedIngestEvent struct {
-		index   int
-		eventID string
-		ev      *processing.ParsedEvent
+		index     int
+		eventID   string
+		dedupeKey string
+		ev        *processing.ParsedEvent
 	}
 
 	cfg := s.config()
@@ -257,13 +258,34 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if cfg.reliabilityMode == "spool" || cfg.reliabilityMode == "hybrid" {
+		type intraBatchSpoolDup struct {
+			eventIndex      int
+			firstEventIndex int
+		}
 		pendingSpool := make([]preparedIngestEvent, 0, len(prepared))
+		var batchSeen map[string]int
+		var intraBatchDups []intraBatchSpoolDup
 		for _, item := range prepared {
-			// For spool mode, deduplicate at ingest time to avoid unnecessary spooling
+			// For spool/hybrid mode, check duplicates before writes and record
+			// keys only after durable spool (and hybrid queue) writes succeed.
 			if dedupeEnabled {
-				dedupeValue, ok := validation.ExtractStringPathFromMap(item.ev.Data, cfg.dedupeKey)
-				if ok {
-					duplicate, err := s.isDuplicate(dedupeValue)
+				if scopedKey, ok := processing.ExtractScopedDedupeKeyFromMap(item.ev.Data, cfg.dedupeKey); ok && scopedKey != "" {
+					if batchSeen != nil {
+						if firstEventIndex, exists := batchSeen[scopedKey]; exists {
+							s.metrics.eventsDeduped.Add(1)
+							s.metrics.eventsAccepted.Add(1)
+							outcomes[item.index] = ingestEventOutcome{
+								kind:    outcomeDuplicate,
+								eventID: item.eventID,
+							}
+							intraBatchDups = append(intraBatchDups, intraBatchSpoolDup{
+								eventIndex:      item.index,
+								firstEventIndex: firstEventIndex,
+							})
+							continue
+						}
+					}
+					duplicate, err := s.isDuplicate(r.Context(), scopedKey)
 					if err != nil {
 						s.metrics.eventsRejected.Add(1)
 						outcomes[item.index] = ingestEventOutcome{
@@ -285,6 +307,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 						}
 						continue
 					}
+					item.dedupeKey = scopedKey
 				}
 			}
 
@@ -312,6 +335,12 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
+			if item.dedupeKey != "" {
+				if batchSeen == nil {
+					batchSeen = make(map[string]int, len(prepared))
+				}
+				batchSeen[item.dedupeKey] = item.index
+			}
 			pendingSpool = append(pendingSpool, item)
 		}
 
@@ -349,6 +378,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 					batchRaws[j] = item.ev.Raw
 				}
 				if err := bs.WriteBatch(r.Context(), batchRaws); err != nil {
+					logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
 					for _, item := range spooled {
 						s.metrics.eventsRejected.Add(1)
 						outcomes[item.index] = ingestEventOutcome{
@@ -361,6 +391,11 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 					}
 				} else {
 					for _, item := range spooled {
+						if item.dedupeKey != "" {
+							if err := s.recordDuplicate(r.Context(), item.dedupeKey); err != nil {
+								logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
+							}
+						}
 						outcomes[item.index] = ingestEventOutcome{
 							kind:    outcomeAccepted,
 							eventID: item.eventID,
@@ -371,6 +406,7 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			} else {
 				for _, item := range spooled {
 					if err := s.hybridQueueSink.WriteEvent(r.Context(), item.ev.Raw, nil); err != nil {
+						logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
 						s.metrics.eventsRejected.Add(1)
 						outcomes[item.index] = ingestEventOutcome{
 							kind:      outcomeRejected,
@@ -381,6 +417,11 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 						}
 						continue
 					}
+					if item.dedupeKey != "" {
+						if err := s.recordDuplicate(r.Context(), item.dedupeKey); err != nil {
+							logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
+						}
+					}
 					outcomes[item.index] = ingestEventOutcome{
 						kind:    outcomeAccepted,
 						eventID: item.eventID,
@@ -390,10 +431,30 @@ func (s *collectorState) handleIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			for _, item := range spooled {
+				if item.dedupeKey != "" {
+					if err := s.recordDuplicate(r.Context(), item.dedupeKey); err != nil {
+						logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
+					}
+				}
 				outcomes[item.index] = ingestEventOutcome{
 					kind:    outcomeAccepted,
 					eventID: item.eventID,
 					raw:     item.ev.Raw,
+				}
+			}
+		}
+		for _, dup := range intraBatchDups {
+			firstOut := outcomes[dup.firstEventIndex]
+			if firstOut.kind == outcomeRejected {
+				s.metrics.eventsDeduped.Add(-1)
+				s.metrics.eventsAccepted.Add(-1)
+				s.metrics.eventsRejected.Add(1)
+				outcomes[dup.eventIndex] = ingestEventOutcome{
+					kind:      outcomeRejected,
+					eventID:   outcomes[dup.eventIndex].eventID,
+					code:      firstOut.code,
+					message:   firstOut.message,
+					retryable: firstOut.retryable,
 				}
 			}
 		}
@@ -809,17 +870,25 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	reliabilityMode := cfg.reliabilityMode
 	spoolMode := reliabilityMode == "spool" || reliabilityMode == "hybrid"
 
-	type pendingSpoolBatchEvent struct {
+	type pendingSpoolDup struct {
 		index   int
 		eventID string
-		raw     []byte
+	}
+	type pendingSpoolBatchEvent struct {
+		index     int
+		eventID   string
+		raw       []byte
+		dedupeKey string
+		dups      []pendingSpoolDup
 	}
 	type pendingDirectBatchEvent struct {
-		index   int
-		eventID string
-		ev      *processing.ParsedEvent
+		index     int
+		eventID   string
+		ev        *processing.ParsedEvent
+		dedupeKey string
 	}
 	var pendingSpool []pendingSpoolBatchEvent
+	var spoolBatchSeen map[string]int
 	var pendingDirect []pendingDirectBatchEvent
 	var directBatch []*processing.ParsedEvent
 	if spoolMode {
@@ -828,7 +897,6 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		pendingDirect = make([]pendingDirectBatchEvent, 0, len(rawEvents))
 		directBatch = make([]*processing.ParsedEvent, 0, len(rawEvents))
 	}
-
 	for i, raw := range rawEvents {
 		if len(raw) == 0 {
 			s.metrics.eventsInvalid.Add(1)
@@ -860,10 +928,20 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			continue
 		}
 
+		var dedupeKey string
 		if dedupeEnabled {
-			dedupeValue, ok := validation.ExtractStringPathFromMap(ev.Data, cfg.dedupeKey)
-			if ok {
-				duplicate, err := s.isDuplicate(dedupeValue)
+			if scopedKey, ok := processing.ExtractScopedDedupeKeyFromMap(ev.Data, cfg.dedupeKey); ok && scopedKey != "" {
+				if spoolMode && spoolBatchSeen != nil {
+					if pendingIdx, exists := spoolBatchSeen[scopedKey]; exists {
+						pendingSpool[pendingIdx].dups = append(pendingSpool[pendingIdx].dups, pendingSpoolDup{
+							index:   i,
+							eventID: eventID,
+						})
+						continue
+					}
+				}
+				dedupeKey = scopedKey
+				duplicate, err := s.isDuplicate(ctx, dedupeKey)
 				if err != nil {
 					s.metrics.eventsRejected.Add(1)
 					resp.AddRejected(i, eventID, "dedupe_unavailable", err.Error(), true)
@@ -893,19 +971,27 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 					fmt.Sprintf("event exceeds max_event_bytes after collector governance (%d > %d)", len(marshaled), cfg.maxEventBytes))
 				continue
 			}
+			if dedupeKey != "" {
+				if spoolBatchSeen == nil {
+					spoolBatchSeen = make(map[string]int, len(rawEvents))
+				}
+				spoolBatchSeen[dedupeKey] = len(pendingSpool)
+			}
 			pendingSpool = append(pendingSpool, pendingSpoolBatchEvent{
-				index:   i,
-				eventID: eventID,
-				raw:     marshaled,
+				index:     i,
+				eventID:   eventID,
+				raw:       marshaled,
+				dedupeKey: dedupeKey,
 			})
 		} else {
 			if limitsEnabled && cfg.maxEventBytes > 0 {
 				ev.MaxEventBytes = cfg.maxEventBytes
 			}
 			pendingDirect = append(pendingDirect, pendingDirectBatchEvent{
-				index:   i,
-				eventID: eventID,
-				ev:      ev,
+				index:     i,
+				eventID:   eventID,
+				ev:        ev,
+				dedupeKey: dedupeKey,
 			})
 			directBatch = append(directBatch, ev)
 		}
@@ -921,6 +1007,10 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			if spoolErrs != nil && spoolErrs[k] != nil {
 				s.metrics.eventsRejected.Add(1)
 				resp.AddRejected(p.index, p.eventID, "spool_write_failed", spoolErrs[k].Error(), true)
+				for _, dup := range p.dups {
+					s.metrics.eventsRejected.Add(1)
+					resp.AddRejected(dup.index, dup.eventID, "spool_write_failed", spoolErrs[k].Error(), true)
+				}
 				if isDiskFullErr(spoolErrs[k]) {
 					s.diskHealthy.Store(false)
 				}
@@ -931,14 +1021,28 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				if err := s.hybridQueueSink.WriteEvent(ctx, p.raw, nil); err != nil {
 					s.metrics.eventsRejected.Add(1)
 					resp.AddRejected(p.index, p.eventID, "hybrid_queue_failed", err.Error(), true)
+					for _, dup := range p.dups {
+						s.metrics.eventsRejected.Add(1)
+						resp.AddRejected(dup.index, dup.eventID, "hybrid_queue_failed", err.Error(), true)
+					}
 					logJSON("error", "collector_hybrid_queue_failed", map[string]any{"error": err.Error()})
 					continue
+				}
+			}
+			if p.dedupeKey != "" {
+				if err := s.recordDuplicate(ctx, p.dedupeKey); err != nil {
+					logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
 				}
 			}
 			resp.AddAccepted(p.index, p.eventID)
 			s.metrics.eventsAccepted.Add(1)
 			s.broadcastTail(p.raw)
 			acceptedForCortex = append(acceptedForCortex, append([]byte(nil), p.raw...))
+			for _, dup := range p.dups {
+				s.metrics.eventsAccepted.Add(1)
+				s.metrics.eventsDeduped.Add(1)
+				resp.AddDuplicate(dup.index, dup.eventID)
+			}
 		}
 	} else if len(pendingDirect) > 0 {
 		results, initErr := s.processParsedBatchWithProcessor(ctx, directBatch)
@@ -1002,6 +1106,11 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				continue
 			}
 			s.sinkHealthy.Store(true)
+			if p.dedupeKey != "" {
+				if err := s.recordDuplicate(ctx, p.dedupeKey); err != nil {
+					logJSON("warn", "collector_dedupe_record_failed", map[string]any{"error": err.Error()})
+				}
+			}
 			resp.AddAccepted(p.index, p.eventID)
 			s.metrics.eventsAccepted.Add(1)
 			s.broadcastTail(p.ev.Raw)

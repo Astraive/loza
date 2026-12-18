@@ -392,13 +392,25 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 // spawned during a single ProcessBatch delivery wave.
 const maxParallelSinkFanout = 16
 
+// SupportsBatchDelivery reports whether ProcessBatch will use BatchSink or
+// parallel multi-sink fanout rather than sequential single-sink WriteEvent calls.
+func (p *Processor) SupportsBatchDelivery() bool {
+	if len(p.secondarySinks) > 0 {
+		return true
+	}
+	_, ok := p.primarySink.(collectorevent.BatchSink)
+	return ok
+}
+
 // prepareForDelivery runs per-event validation, schema enforcement/quarantine,
-// fail-closed privacy redaction, and deduplication. When ready is false, the
-// returned Result is final and the event must not be delivered to sinks.
-func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte, Result, bool) {
+// fail-closed privacy redaction, and read-only deduplication lookup. When ready
+// is false, the returned Result is final and the event must not be delivered to
+// sinks. When ready is true, callers must record the returned dedupeKey (if
+// non-empty) only after delivery succeeds.
+func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte, string, Result, bool) {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
 		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-		return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+		return nil, "", Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 	}
 
 	schemaMode := strings.ToLower(p.cfg.Schema.Mode)
@@ -406,8 +418,22 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 	privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
 	privacyActive := privacyMode != "" && privacyMode != "off"
 
-	if !schemaActive && !privacyActive && !p.cfg.DedupeEnabled {
-		return raw, Result{}, true
+	if !schemaActive && !privacyActive {
+		if !p.cfg.DedupeEnabled {
+			return raw, "", Result{}, true
+		}
+		var dedupeKey string
+		if scopedKey, ok := ExtractScopedDedupeKey(raw, p.cfg.DedupeKey); ok && scopedKey != "" {
+			dedupeKey = scopedKey
+			duplicate, dedupeErr := p.isDuplicate(ctx, dedupeKey)
+			if dedupeErr != nil {
+				return nil, "", Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
+			}
+			if duplicate {
+				return nil, "", Result{Accepted: true, Deduped: true}, false
+			}
+		}
+		return raw, dedupeKey, Result{}, true
 	}
 
 	ev, parseErr := ParseEventObject(raw)
@@ -422,10 +448,10 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 					fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", schemaErr)
 				}
 			case "reject", "enforce":
-				return nil, Result{Invalid: true, Err: schemaErr}, false
+				return nil, "", Result{Invalid: true, Err: schemaErr}, false
 			case "quarantine":
 				p.writeQuarantine(raw, schemaErr)
-				return nil, Result{Accepted: true, Quarantined: true, Err: schemaErr}, false
+				return nil, "", Result{Accepted: true, Quarantined: true, Err: schemaErr}, false
 			}
 		}
 		// Fail closed in every active privacy mode if JSON cannot be decoded.
@@ -433,18 +459,18 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": parseErr.Error()})
 			}
-			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", parseErr)}, false
+			return nil, "", Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", parseErr)}, false
 		}
-		return raw, Result{}, true
+		return raw, "", Result{}, true
 	}
 
 	return p.prepareParsedForDelivery(ctx, ev)
 }
 
 // prepareParsedForDelivery runs schema validation, fail-closed privacy
-// redaction, post-governance size enforcement, and deduplication on an
-// already-decoded ParsedEvent, re-marshaling at most once when modified.
-func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEvent) ([]byte, Result, bool) {
+// redaction, post-governance size enforcement, and read-only deduplication on
+// an already-decoded ParsedEvent, re-marshaling at most once when modified.
+func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEvent) ([]byte, string, Result, bool) {
 	if ev == nil || ev.Data == nil {
 		var raw []byte
 		if ev != nil {
@@ -452,16 +478,16 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 		}
 		if p.cfg.ValidateJSONObjects {
 			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-			return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+			return nil, "", Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 		}
 		privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
 		if privacyMode != "" && privacyMode != "off" {
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": ErrInvalidEvent.Error()})
 			}
-			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", ErrInvalidEvent)}, false
+			return nil, "", Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", ErrInvalidEvent)}, false
 		}
-		return nil, Result{Invalid: true, Err: ErrInvalidEvent}, false
+		return nil, "", Result{Invalid: true, Err: ErrInvalidEvent}, false
 	}
 
 	if err := p.validateSchemaParsed(ev); err != nil {
@@ -474,7 +500,7 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 				fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", err)
 			}
 		case "reject", "enforce":
-			return nil, Result{Invalid: true, Err: err}, false
+			return nil, "", Result{Invalid: true, Err: err}, false
 		case "quarantine":
 			qRaw := ev.Raw
 			if ev.Dirty {
@@ -483,7 +509,7 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 				}
 			}
 			p.writeQuarantine(qRaw, err)
-			return nil, Result{Accepted: true, Quarantined: true, Err: err}, false
+			return nil, "", Result{Accepted: true, Quarantined: true, Err: err}, false
 		}
 	}
 
@@ -500,34 +526,35 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 	if ev.Dirty && ev.MaxEventBytes > 0 {
 		raw, err := ev.MarshalBytes()
 		if err != nil {
-			return nil, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
+			return nil, "", Result{Err: fmt.Errorf("marshal event: %w", err)}, false
 		}
 		if int64(len(raw)) > ev.MaxEventBytes {
-			return nil, Result{
+			return nil, "", Result{
 				Invalid: true,
 				Err:     fmt.Errorf("%w (%d > %d)", ErrEventTooLargeAfterGovernance, len(raw), ev.MaxEventBytes),
 			}, false
 		}
 	}
 
+	var dedupeKey string
 	if p.cfg.DedupeEnabled {
-		eventID, ok := validation.ExtractStringPathFromMap(ev.Data, p.cfg.DedupeKey)
-		if ok {
-			duplicate, dedupeErr := p.isDuplicate(ctx, eventID)
+		if scopedKey, ok := ExtractScopedDedupeKeyFromMap(ev.Data, p.cfg.DedupeKey); ok && scopedKey != "" {
+			dedupeKey = scopedKey
+			duplicate, dedupeErr := p.isDuplicate(ctx, dedupeKey)
 			if dedupeErr != nil {
-				return nil, Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
+				return nil, "", Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
 			}
 			if duplicate {
-				return nil, Result{Accepted: true, Deduped: true}, false
+				return nil, "", Result{Accepted: true, Deduped: true}, false
 			}
 		}
 	}
 
 	raw, err := ev.MarshalBytes()
 	if err != nil {
-		return nil, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
+		return nil, "", Result{Err: fmt.Errorf("marshal event: %w", err)}, false
 	}
-	return raw, Result{}, true
+	return raw, dedupeKey, Result{}, true
 }
 
 // SupportsBatch reports whether any configured sink implements BatchSink.
@@ -550,12 +577,13 @@ func (p *Processor) SupportsBatch() bool {
 
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	prepared := raw
+	var dedupeKey string
 	if p.cfg.ValidateJSONObjects || p.cfg.Schema.Mode != "" || p.cfg.Privacy.Mode != "" || p.cfg.DedupeEnabled {
 		var (
 			early Result
 			ok    bool
 		)
-		prepared, early, ok = p.prepareForDelivery(ctx, raw)
+		prepared, dedupeKey, early, ok = p.prepareForDelivery(ctx, raw)
 		if !ok {
 			return early
 		}
@@ -577,6 +605,11 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	if err != nil {
 		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 	}
+	if dedupeKey != "" {
+		if recordErr := p.recordDuplicate(ctx, dedupeKey); recordErr != nil && p.cfg.LogFunc != nil {
+			p.cfg.LogFunc("warn", "dedupe_record_failed", map[string]any{"error": recordErr.Error()})
+		}
+	}
 	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 }
 
@@ -584,7 +617,7 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 // validation, privacy redaction, deduplication, and sink delivery, re-marshaling
 // at most once when the event map was modified.
 func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
-	prepared, res, ready := p.prepareParsedForDelivery(ctx, ev)
+	prepared, dedupeKey, res, ready := p.prepareParsedForDelivery(ctx, ev)
 	if !ready {
 		return res
 	}
@@ -605,30 +638,59 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 	if err != nil {
 		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 	}
+	if dedupeKey != "" {
+		if recordErr := p.recordDuplicate(ctx, dedupeKey); recordErr != nil && p.cfg.LogFunc != nil {
+			p.cfg.LogFunc("warn", "dedupe_record_failed", map[string]any{"error": recordErr.Error()})
+		}
+	}
 	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 }
 
 // ProcessBatch validates, redacts, and deduplicates each event in raws, then
 // delivers all remaining valid events to primarySink and all secondarySinks in
 // parallel using BatchSink.WriteBatch when supported (falling back to
-// per-event WriteEvent otherwise). Returned results match raws by index.
+// per-event WriteEvent otherwise). Deduplication keys are recorded only after
+// delivery succeeds. Returned results match raws by index.
 func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	if len(raws) == 0 {
 		return nil
 	}
 
+	type intraBatchDup struct {
+		origIdx int
+		firstDI int
+	}
+
 	results := make([]Result, len(raws))
 	deliverIndices := make([]int, 0, len(raws))
 	deliverPayloads := make([][]byte, 0, len(raws))
+	var deliverDedupeKeys []string
+	var batchSeen map[string]int
+	var intraBatchDups []intraBatchDup
 
 	for i, raw := range raws {
-		prepared, res, ready := p.prepareForDelivery(ctx, raw)
+		prepared, dedupeKey, res, ready := p.prepareForDelivery(ctx, raw)
 		if !ready {
 			results[i] = res
 			continue
 		}
+		if dedupeKey != "" {
+			if batchSeen == nil {
+				batchSeen = make(map[string]int, len(raws))
+				deliverDedupeKeys = make([]string, len(deliverPayloads), len(raws))
+			}
+			if firstDI, exists := batchSeen[dedupeKey]; exists {
+				results[i] = Result{Accepted: true, Deduped: true}
+				intraBatchDups = append(intraBatchDups, intraBatchDup{origIdx: i, firstDI: firstDI})
+				continue
+			}
+			batchSeen[dedupeKey] = len(deliverPayloads)
+		}
 		deliverIndices = append(deliverIndices, i)
 		deliverPayloads = append(deliverPayloads, prepared)
+		if deliverDedupeKeys != nil {
+			deliverDedupeKeys = append(deliverDedupeKeys, dedupeKey)
+		}
 	}
 
 	if len(deliverPayloads) == 0 {
@@ -647,32 +709,68 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 			continue
 		}
+		if deliverDedupeKeys != nil && deliverDedupeKeys[di] != "" {
+			if recordErr := p.recordDuplicate(ctx, deliverDedupeKeys[di]); recordErr != nil && p.cfg.LogFunc != nil {
+				p.cfg.LogFunc("warn", "dedupe_record_failed", map[string]any{"error": recordErr.Error()})
+			}
+		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 	}
+
+	for _, dup := range intraBatchDups {
+		if errs[dup.firstDI] != nil {
+			results[dup.origIdx] = results[deliverIndices[dup.firstDI]]
+		}
+	}
+
 	return results
 }
 
 // ProcessParsedBatch validates, redacts, and deduplicates each pre-decoded
 // event in events, then delivers all remaining valid events in parallel using
 // BatchSink.WriteBatch when supported (falling back to per-event WriteEvent
-// otherwise). Returned results match events by index.
+// otherwise). Deduplication keys are recorded only after delivery succeeds.
+// Returned results match events by index.
 func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEvent) []Result {
 	if len(events) == 0 {
 		return nil
 	}
 
+	type intraBatchDup struct {
+		origIdx int
+		firstDI int
+	}
+
 	results := make([]Result, len(events))
 	deliverIndices := make([]int, 0, len(events))
 	deliverPayloads := make([][]byte, 0, len(events))
+	var deliverDedupeKeys []string
+	var batchSeen map[string]int
+	var intraBatchDups []intraBatchDup
 
 	for i, ev := range events {
-		prepared, res, ready := p.prepareParsedForDelivery(ctx, ev)
+		prepared, dedupeKey, res, ready := p.prepareParsedForDelivery(ctx, ev)
 		if !ready {
 			results[i] = res
 			continue
 		}
+		if dedupeKey != "" {
+			if batchSeen == nil {
+				batchSeen = make(map[string]int, len(events))
+				deliverDedupeKeys = make([]string, len(deliverPayloads), len(events))
+			}
+			if firstDI, exists := batchSeen[dedupeKey]; exists {
+				results[i] = Result{Accepted: true, Deduped: true}
+				intraBatchDups = append(intraBatchDups, intraBatchDup{origIdx: i, firstDI: firstDI})
+				continue
+			}
+			batchSeen[dedupeKey] = len(deliverPayloads)
+		}
 		deliverIndices = append(deliverIndices, i)
 		deliverPayloads = append(deliverPayloads, prepared)
+		if deliverDedupeKeys != nil {
+			deliverDedupeKeys = append(deliverDedupeKeys, dedupeKey)
+		}
 	}
 
 	if len(deliverPayloads) == 0 {
@@ -691,7 +789,18 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
 			continue
 		}
+		if deliverDedupeKeys != nil && deliverDedupeKeys[di] != "" {
+			if recordErr := p.recordDuplicate(ctx, deliverDedupeKeys[di]); recordErr != nil && p.cfg.LogFunc != nil {
+				p.cfg.LogFunc("warn", "dedupe_record_failed", map[string]any{"error": recordErr.Error()})
+			}
+		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	}
+
+	for _, dup := range intraBatchDups {
+		if errs[dup.firstDI] != nil {
+			results[dup.origIdx] = results[deliverIndices[dup.firstDI]]
+		}
 	}
 
 	return results
@@ -1590,6 +1699,153 @@ const maxDedupeEntries = DefaultMaxDedupeEntries
 // context so cancellation and earlier deadlines still take precedence.
 const redisDedupeTimeout = 3 * time.Second
 
+type jsonOptionalString string
+
+func (s *jsonOptionalString) UnmarshalJSON(b []byte) error {
+	if len(b) >= 2 && b[0] == '"' && b[len(b)-1] == '"' {
+		var v string
+		if err := json.Unmarshal(b, &v); err == nil {
+			*s = jsonOptionalString(v)
+		}
+	}
+	return nil
+}
+
+type jsonOptionalTenant struct {
+	ID jsonOptionalString `json:"id"`
+}
+
+func (t *jsonOptionalTenant) UnmarshalJSON(b []byte) error {
+	if len(b) >= 2 && b[0] == '{' && b[len(b)-1] == '}' {
+		type alias jsonOptionalTenant
+		var a alias
+		if err := json.Unmarshal(b, &a); err == nil {
+			*t = jsonOptionalTenant(a)
+		}
+	}
+	return nil
+}
+
+type dedupeScopeFields struct {
+	TenantID    jsonOptionalString `json:"tenant_id"`
+	Tenant      jsonOptionalTenant `json:"tenant"`
+	Collector   jsonOptionalString `json:"collector"`
+	Environment jsonOptionalString `json:"environment"`
+}
+
+type dedupeEventIDScopeFields struct {
+	EventID     jsonOptionalString `json:"event_id"`
+	TenantID    jsonOptionalString `json:"tenant_id"`
+	Tenant      jsonOptionalTenant `json:"tenant"`
+	Collector   jsonOptionalString `json:"collector"`
+	Environment jsonOptionalString `json:"environment"`
+}
+
+func formatScopedDedupeKey(tenant, collector, env, value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	tenant = strings.TrimSpace(tenant)
+	collector = strings.TrimSpace(collector)
+	env = strings.TrimSpace(env)
+	if tenant == "" && collector == "" && env == "" {
+		return value
+	}
+	return fmt.Sprintf("scope:t=%d:%s,c=%d:%s,e=%d:%s,v=%s", len(tenant), tenant, len(collector), collector, len(env), env, value)
+}
+
+func extractMapStringPath(data map[string]any, path string) (string, bool) {
+	var current any = data
+	for _, part := range strings.Split(path, ".") {
+		obj, ok := current.(map[string]any)
+		if !ok {
+			return "", false
+		}
+		next, ok := obj[part]
+		if !ok {
+			return "", false
+		}
+		current = next
+	}
+	value, ok := current.(string)
+	return value, ok
+}
+
+// ExtractScopedDedupeKey extracts the configured deduplication key and
+// ownership scope attributes (tenant_id / tenant.id, collector, environment)
+// from raw in a single JSON parse pass.
+func ExtractScopedDedupeKey(raw []byte, keyPath string) (string, bool) {
+	if keyPath == "event_id" {
+		var fields dedupeEventIDScopeFields
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return "", false
+		}
+		value := string(fields.EventID)
+		if strings.TrimSpace(value) == "" {
+			return "", false
+		}
+		tenant := string(fields.TenantID)
+		if tenant == "" {
+			tenant = string(fields.Tenant.ID)
+		}
+		return formatScopedDedupeKey(tenant, string(fields.Collector), string(fields.Environment), value), true
+	}
+
+	var data map[string]any
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return "", false
+	}
+	return ExtractScopedDedupeKeyFromMap(data, keyPath)
+}
+
+// ExtractScopedDedupeKeyFromMap extracts the configured deduplication key and
+// ownership scope attributes (tenant_id / tenant.id, collector, environment)
+// from an already-decoded event map without additional JSON parsing.
+func ExtractScopedDedupeKeyFromMap(data map[string]any, keyPath string) (string, bool) {
+	if data == nil {
+		return "", false
+	}
+	value, ok := extractMapStringPath(data, keyPath)
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", false
+	}
+	tenant, _ := data["tenant_id"].(string)
+	if tenant == "" {
+		if t, ok := data["tenant"].(map[string]any); ok {
+			tenant, _ = t["id"].(string)
+		}
+	}
+	collector, _ := data["collector"].(string)
+	env, _ := data["environment"].(string)
+	return formatScopedDedupeKey(tenant, collector, env, value), true
+}
+
+// BuildScopedDedupeKey constructs a collision-free deduplication key scoped by
+// any available ownership attributes (tenant_id, collector, and environment).
+// When none of the ownership attributes are present on the payload, it returns
+// value directly.
+func BuildScopedDedupeKey(raw []byte, value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	var fields dedupeScopeFields
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return value
+	}
+	tenant := string(fields.TenantID)
+	if tenant == "" {
+		tenant = string(fields.Tenant.ID)
+	}
+	return formatScopedDedupeKey(tenant, string(fields.Collector), string(fields.Environment), value)
+}
+
+func (p *Processor) redisDedupeKey(value string) string {
+	if strings.TrimSpace(p.dedupePrefix) != "" {
+		return p.dedupePrefix + value
+	}
+	return value
+}
+
 func (p *Processor) getDedupeCache() *MemoryDedupeCache {
 	p.dedupeCacheOnce.Do(func() {
 		if p.dedupeCache == nil {
@@ -1604,19 +1860,30 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 		return false, nil
 	}
 	if p.redisClient != nil {
-		key := value
-		if strings.TrimSpace(p.dedupePrefix) != "" {
-			key = p.dedupePrefix + value
-		}
+		key := p.redisDedupeKey(value)
 		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
 		defer cancel()
-		ok, err := p.redisClient.SetNX(dedupeCtx, key, "1", p.cfg.DedupeWindow).Result()
+		exists, err := p.redisClient.Exists(dedupeCtx, key).Result()
 		if err != nil {
 			return false, err
 		}
-		return !ok, nil
+		return exists > 0, nil
 	}
-	return p.getDedupeCache().SeenBefore(value, p.cfg.DedupeWindow), nil
+	return p.getDedupeCache().Seen(value, p.cfg.DedupeWindow), nil
+}
+
+func (p *Processor) recordDuplicate(ctx context.Context, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	if p.redisClient != nil {
+		key := p.redisDedupeKey(value)
+		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
+		defer cancel()
+		return p.redisClient.Set(dedupeCtx, key, "1", p.cfg.DedupeWindow).Err()
+	}
+	p.getDedupeCache().Add(value, p.cfg.DedupeWindow)
+	return nil
 }
 
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled.

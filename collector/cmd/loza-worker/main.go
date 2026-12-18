@@ -181,6 +181,7 @@ func firstFetchErr(errs []kgo.FetchError) error {
 type workerState struct {
 	cfg       workerConfig
 	processor *processing.Processor
+	sinks     []processing.NamedSink
 }
 
 var version = lozacollector.Version
@@ -306,7 +307,8 @@ func runWorker(cfg workerConfig) error {
 	reader = &closeOnceReader{queueReader: reader}
 	defer func() { _ = reader.Close() }()
 
-	state := &workerState{cfg: cfg, processor: processor}
+	activeSinks := fanout.SinksForShutdown(primarySink, secondarySinks, fallbackSink)
+	state := &workerState{cfg: cfg, processor: processor, sinks: activeSinks}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -451,18 +453,12 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 		}
 		// A successful poll clears the consecutive-failure streak.
 		backoff = workerPollErrorBackoff
-		if len(records) == 0 {
-			continue
+		committed, batchAborted, _ := s.processBatch(ctx, records)
+		if committed > 0 {
+			nackBackoff = workerPollErrorBackoff
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
-		}
-		committedAny, batchAborted, batchErr := s.handleRecords(ctx, records)
-		if batchErr != nil {
-			return batchErr
-		}
-		if committedAny {
-			nackBackoff = workerPollErrorBackoff
 		}
 		if batchAborted {
 			if waitErr := sleepWithContext(ctx, nackBackoff); waitErr != nil {
@@ -473,45 +469,178 @@ func (s *workerState) run(ctx context.Context, reader queueReader) error {
 	}
 }
 
-func (s *workerState) handleRecord(ctx context.Context, record queueRecord) recordOutcome {
+func (s *workerState) flushTimeout() time.Duration {
+	if s.cfg.shutdownTimeout > 0 {
+		return s.cfg.shutdownTimeout
+	}
+	return workerCommitTimeout
+}
+
+func (s *workerState) flushSinks() error {
+	if len(s.sinks) == 0 {
+		return nil
+	}
+	flushCtx, cancel := context.WithTimeout(context.Background(), s.flushTimeout())
+	defer cancel()
+	for _, sink := range s.sinks {
+		if sink.Sink == nil {
+			continue
+		}
+		if err := sink.Sink.Flush(flushCtx); err != nil {
+			logJSON("error", "worker_sink_flush_failed", map[string]any{"sink": sink.Name, "error": err.Error()})
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *workerState) commitRecord(record queueRecord) {
+	if record.commit == nil {
+		return
+	}
+	commitCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
+	defer cancel()
+	if err := record.commit(commitCtx); err != nil {
+		logJSON("error", "worker_offset_commit_failed", map[string]any{"error": err.Error()})
+	}
+}
+
+func (s *workerState) nackRecord(record queueRecord, reason error) {
+	if record.nack == nil {
+		return
+	}
+	nackCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
+	defer cancel()
+	if err := record.nack(nackCtx, reason); err != nil {
+		logJSON("error", "worker_record_nack_failed", map[string]any{"error": err.Error()})
+	}
+}
+
+func (s *workerState) nackBatchTail(records []queueRecord, reason error) bool {
+	aborted := false
+	for _, rec := range records {
+		s.nackRecord(rec, reason)
+		if rec.abortBatchOnNack {
+			aborted = true
+			break
+		}
+	}
+	return aborted
+}
+
+func (s *workerState) processBatch(ctx context.Context, records []queueRecord) (committed int, batchAborted bool, lastOutcome recordOutcome) {
+	if len(records) == 0 {
+		return 0, false, recordCommitted
+	}
+
+	pendingCommits := make([]queueRecord, 0, len(records))
+	needsFlush := false
+	var failErr error
+	failIndex := -1
+
+	if len(records) > 1 && s.processor.SupportsBatchDelivery() {
+		if ctx.Err() != nil {
+			return 0, false, recordCanceled
+		}
+		raws := make([][]byte, len(records))
+		for i, record := range records {
+			raws[i] = record.value
+		}
+		results := s.processor.ProcessBatch(ctx, raws)
+		for i, record := range records {
+			if ctx.Err() != nil {
+				lastOutcome = recordCanceled
+				break
+			}
+			outcome, delivered, err := s.handleRecordResult(ctx, record, results[i])
+			lastOutcome = outcome
+			if outcome == recordCanceled {
+				if ctx.Err() != nil {
+					break
+				}
+				if record.abortBatchOnNack {
+					batchAborted = true
+					break
+				}
+				continue
+			}
+			if outcome == recordNacked {
+				failErr = err
+				failIndex = i
+				break
+			}
+			pendingCommits = append(pendingCommits, record)
+			if delivered {
+				needsFlush = true
+			}
+		}
+	} else {
+		for i, record := range records {
+			if ctx.Err() != nil {
+				lastOutcome = recordCanceled
+				break
+			}
+			outcome, delivered, err := s.processRecord(ctx, record)
+			lastOutcome = outcome
+			if outcome == recordCanceled {
+				if ctx.Err() != nil {
+					break
+				}
+				if record.abortBatchOnNack {
+					batchAborted = true
+					break
+				}
+				continue
+			}
+			if outcome == recordNacked {
+				failErr = err
+				failIndex = i
+				break
+			}
+			pendingCommits = append(pendingCommits, record)
+			if delivered {
+				needsFlush = true
+			}
+		}
+	}
+
+	if len(pendingCommits) > 0 {
+		if needsFlush {
+			if flushErr := s.flushSinks(); flushErr != nil {
+				lastOutcome = recordNacked
+				if ctx.Err() == nil {
+					if s.nackBatchTail(records, flushErr) {
+						batchAborted = true
+					}
+				}
+				return 0, batchAborted, lastOutcome
+			}
+		}
+		for _, rec := range pendingCommits {
+			s.commitRecord(rec)
+			committed++
+		}
+	}
+
+	if failIndex >= 0 && ctx.Err() == nil {
+		reason := failErr
+		if reason == nil {
+			reason = errors.New("record processing failed")
+		}
+		if s.nackBatchTail(records[failIndex:], reason) {
+			batchAborted = true
+		}
+	}
+
+	return committed, batchAborted, lastOutcome
+}
+
+func (s *workerState) processRecord(ctx context.Context, record queueRecord) (outcome recordOutcome, delivered bool, err error) {
 	result := s.processor.Process(ctx, record.value)
 	return s.handleRecordResult(ctx, record, result)
 }
 
-func (s *workerState) handleRecords(ctx context.Context, records []queueRecord) (committedAny bool, aborted bool, err error) {
-	if len(records) == 0 {
-		return false, false, nil
-	}
-	rawEvents := make([][]byte, len(records))
-	for i, record := range records {
-		rawEvents[i] = record.value
-	}
-	results := s.processor.ProcessBatch(ctx, rawEvents)
-	for i, record := range records {
-		if ctx.Err() != nil {
-			return committedAny, aborted, ctx.Err()
-		}
-		outcome := s.handleRecordResult(ctx, record, results[i])
-		if outcome == recordCanceled {
-			if ctx.Err() != nil {
-				return committedAny, aborted, ctx.Err()
-			}
-			if record.abortBatchOnNack {
-				return committedAny, true, nil
-			}
-			continue
-		}
-		if outcome == recordNacked && record.abortBatchOnNack {
-			return committedAny, true, nil
-		}
-		if outcome == recordCommitted {
-			committedAny = true
-		}
-	}
-	return committedAny, false, nil
-}
-
-func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord, result processing.Result) recordOutcome {
+func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord, result processing.Result) (outcome recordOutcome, delivered bool, err error) {
 	if result.Invalid {
 		logJSON("warn", "worker_event_invalid", nil)
 	}
@@ -526,36 +655,31 @@ func (s *workerState) handleRecordResult(ctx context.Context, record queueRecord
 	}
 
 	if ctx.Err() != nil || errors.Is(result.Err, context.Canceled) {
-		return recordCanceled
+		cancelErr := ctx.Err()
+		if cancelErr == nil {
+			cancelErr = result.Err
+		}
+		return recordCanceled, false, cancelErr
 	}
 
 	if shouldCommitResult(result) {
-		if record.commit == nil {
-			return recordCommitted
-		}
-		commitCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
-		defer cancel()
-		if err := record.commit(commitCtx); err != nil {
-			logJSON("error", "worker_offset_commit_failed", map[string]any{"error": err.Error()})
-		}
-		return recordCommitted
+		delivered = result.Accepted && !result.Quarantined && !result.Deduped && result.Err == nil
+		return recordCommitted, delivered, nil
 	}
 
-	if record.nack != nil {
-		cause := result.Err
-		if cause == nil {
-			cause = result.Outcome.FirstError()
-		}
-		if cause == nil {
-			cause = errors.New("record processing failed")
-		}
-		nackCtx, cancel := context.WithTimeout(context.Background(), workerCommitTimeout)
-		defer cancel()
-		if err := record.nack(nackCtx, cause); err != nil {
-			logJSON("error", "worker_record_nack_failed", map[string]any{"error": err.Error()})
-		}
+	cause := result.Err
+	if cause == nil {
+		cause = result.Outcome.FirstError()
 	}
-	return recordNacked
+	if cause == nil {
+		cause = errors.New("record processing failed")
+	}
+	return recordNacked, false, cause
+}
+
+func (s *workerState) handleRecord(ctx context.Context, record queueRecord) recordOutcome {
+	_, _, outcome := s.processBatch(ctx, []queueRecord{record})
+	return outcome
 }
 
 func logJSON(level, message string, fields map[string]any) {

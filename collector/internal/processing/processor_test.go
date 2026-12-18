@@ -347,6 +347,118 @@ func TestProcessorConcurrentRetryJitter(t *testing.T) {
 	}
 }
 
+func TestProcessorDeliveryFailureDoesNotMarkDedupeKeyAndRetrySucceeds(t *testing.T) {
+	t.Run("memory backend", func(t *testing.T) {
+		primary := &fakeSink{errs: []error{errors.New("transient sink error")}}
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-retry-mem","event":"checkout"}`)
+		first := p.Process(context.Background(), raw)
+		if first.Err == nil || first.Accepted {
+			t.Fatalf("expected first attempt to fail, got %+v", first)
+		}
+
+		retry := p.Process(context.Background(), raw)
+		if retry.Err != nil || !retry.Accepted || retry.Deduped {
+			t.Fatalf("expected retry after failure to succeed without dedupe, got %+v", retry)
+		}
+
+		dup := p.Process(context.Background(), raw)
+		if dup.Err != nil || !dup.Accepted || !dup.Deduped {
+			t.Fatalf("expected third attempt after success to dedupe, got %+v", dup)
+		}
+		if got := primary.Writes(); got != 2 {
+			t.Fatalf("sink writes = %d, want 2 (1 failed + 1 succeeded)", got)
+		}
+	})
+
+	t.Run("redis backend", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		primary := &fakeSink{errs: []error{errors.New("transient sink error")}}
+		p, err := New(Config{
+			DeliveryPolicy:      "require_primary",
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "proc:dedupe:",
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-retry-redis","event":"checkout"}`)
+		first := p.Process(context.Background(), raw)
+		if first.Err == nil || first.Accepted {
+			t.Fatalf("expected first attempt to fail, got %+v", first)
+		}
+		if mr.Exists("proc:dedupe:evt-retry-redis") {
+			t.Fatal("dedupe key was written to Redis despite delivery failure")
+		}
+
+		retry := p.Process(context.Background(), raw)
+		if retry.Err != nil || !retry.Accepted || retry.Deduped {
+			t.Fatalf("expected retry after failure to succeed without dedupe, got %+v", retry)
+		}
+		if !mr.Exists("proc:dedupe:evt-retry-redis") {
+			t.Fatal("dedupe key was not written to Redis after successful delivery")
+		}
+
+		dup := p.Process(context.Background(), raw)
+		if dup.Err != nil || !dup.Accepted || !dup.Deduped {
+			t.Fatalf("expected third attempt to dedupe, got %+v", dup)
+		}
+	})
+}
+
+func TestProcessorDedupeScopesByTenantCollectorAndEnvironment(t *testing.T) {
+	primary := &fakeSink{}
+	p, err := New(Config{
+		DedupeEnabled:       true,
+		DedupeKey:           "event_id",
+		DedupeWindow:        time.Minute,
+		ValidateJSONObjects: true,
+	}, primary, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	events := [][]byte{
+		[]byte(`{"event_id":"shared-1","tenant_id":"tenant-a","collector":"orders","environment":"prod"}`),
+		[]byte(`{"event_id":"shared-1","tenant_id":"tenant-b","collector":"orders","environment":"prod"}`),
+		[]byte(`{"event_id":"shared-1","tenant_id":"tenant-a","collector":"billing","environment":"prod"}`),
+		[]byte(`{"event_id":"shared-1","tenant_id":"tenant-a","collector":"orders","environment":"staging"}`),
+	}
+	for i, raw := range events {
+		res := p.Process(context.Background(), raw)
+		if res.Err != nil || !res.Accepted || res.Deduped {
+			t.Fatalf("event %d should be accepted as unique, got %+v", i, res)
+		}
+	}
+	if got := primary.Writes(); got != len(events) {
+		t.Fatalf("writes = %d, want %d", got, len(events))
+	}
+
+	dup := p.Process(context.Background(), events[0])
+	if !dup.Accepted || !dup.Deduped {
+		t.Fatalf("expected identical scoped event to dedupe, got %+v", dup)
+	}
+}
+
 type barrierSink struct {
 	name    string
 	entered chan struct{}
@@ -830,4 +942,74 @@ func TestProcessSetsDLQWrittenOnSuccessAndFailure(t *testing.T) {
 			t.Fatal("expected Result.DLQWritten to be false when DLQ append fails")
 		}
 	})
+}
+
+func TestExtractScopedDedupeKey(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		keyPath string
+		wantKey string
+		wantOK  bool
+	}{
+		{
+			name:    "event_id without scope attributes",
+			raw:     `{"event_id":"evt-1","service":"api"}`,
+			keyPath: "event_id",
+			wantKey: "evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "event_id with tenant_id collector and environment",
+			raw:     `{"event_id":"evt-1","tenant_id":"t1","collector":"c1","environment":"prod"}`,
+			keyPath: "event_id",
+			wantKey: "scope:t=2:t1,c=2:c1,e=4:prod,v=evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "event_id with nested tenant.id",
+			raw:     `{"event_id":"evt-1","tenant":{"id":"nested-t"}}`,
+			keyPath: "event_id",
+			wantKey: "scope:t=8:nested-t,c=0:,e=0:,v=evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "event_id ignores non-string scope attributes",
+			raw:     `{"event_id":"evt-1","tenant":123,"collector":["a"],"environment":true}`,
+			keyPath: "event_id",
+			wantKey: "evt-1",
+			wantOK:  true,
+		},
+		{
+			name:    "custom nested keyPath with scope attributes",
+			raw:     `{"meta":{"id":"req-9"},"tenant":{"id":"t2"},"environment":"staging"}`,
+			keyPath: "meta.id",
+			wantKey: "scope:t=2:t2,c=0:,e=7:staging,v=req-9",
+			wantOK:  true,
+		},
+		{
+			name:    "missing key returns false",
+			raw:     `{"service":"api"}`,
+			keyPath: "event_id",
+			wantKey: "",
+			wantOK:  false,
+		},
+		{
+			name:    "invalid json returns false",
+			raw:     `{not-json`,
+			keyPath: "event_id",
+			wantKey: "",
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotKey, gotOK := ExtractScopedDedupeKey([]byte(tc.raw), tc.keyPath)
+			if gotOK != tc.wantOK || gotKey != tc.wantKey {
+				t.Fatalf("ExtractScopedDedupeKey(%s, %q) = (%q, %v), want (%q, %v)",
+					tc.raw, tc.keyPath, gotKey, gotOK, tc.wantKey, tc.wantOK)
+			}
+		})
+	}
 }

@@ -113,6 +113,90 @@ func (c *MemoryDedupeCache) ensureInit() {
 	})
 }
 
+// Seen reports whether value is currently present and unexpired within window
+// without recording value if absent.
+func (c *MemoryDedupeCache) Seen(value string, window time.Duration) bool {
+	if c == nil || strings.TrimSpace(value) == "" || window <= 0 {
+		return false
+	}
+	c.ensureInit()
+
+	shardIdx := fnv1a64(value) % uint64(len(c.shards))
+	shard := &c.shards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	now := c.now()
+
+	for steps := 0; steps < dedupeExpireScanLimit && shard.head != nil; steps++ {
+		if now.Sub(shard.head.seenAt) <= window {
+			break
+		}
+		shard.removeLocked(shard.head)
+	}
+
+	if shard.entries == nil {
+		return false
+	}
+	entry, ok := shard.entries[value]
+	if !ok {
+		return false
+	}
+	if now.Sub(entry.seenAt) <= window {
+		return true
+	}
+	shard.removeLocked(entry)
+	return false
+}
+
+// Add records value with the current timestamp if absent or expired, evicting
+// expired head entries and the oldest entry in the shard if at capacity.
+// Duplicate hits within window do not extend the entry's TTL.
+func (c *MemoryDedupeCache) Add(value string, window time.Duration) {
+	if c == nil || strings.TrimSpace(value) == "" || window <= 0 {
+		return
+	}
+	c.ensureInit()
+
+	shardIdx := fnv1a64(value) % uint64(len(c.shards))
+	shard := &c.shards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	now := c.now()
+
+	for steps := 0; steps < dedupeExpireScanLimit && shard.head != nil; steps++ {
+		if now.Sub(shard.head.seenAt) <= window {
+			break
+		}
+		shard.removeLocked(shard.head)
+	}
+
+	if shard.entries != nil {
+		if entry, ok := shard.entries[value]; ok {
+			if now.Sub(entry.seenAt) <= window {
+				return
+			}
+			shard.removeLocked(entry)
+		}
+	} else {
+		shard.entries = make(map[string]*dedupeEntry)
+	}
+
+	for len(shard.entries) >= shard.maxEntries && shard.head != nil {
+		shard.removeLocked(shard.head)
+	}
+
+	entry := &dedupeEntry{
+		key:    value,
+		seenAt: now,
+	}
+	shard.pushBackLocked(entry)
+	shard.entries[value] = entry
+}
+
 // SeenBefore returns true if value was previously recorded within window.
 // Duplicate hits do not extend the entry's TTL. If value has not been seen (or
 // its previous entry expired), SeenBefore records value with the current
