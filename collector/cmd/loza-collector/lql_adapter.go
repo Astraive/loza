@@ -800,9 +800,7 @@ func applyLQLSchemaPhysicalMapping(sql, target string, schemaDoc *LQLSchemaDocum
 
 	if len(rawProjections) > 0 {
 		baseScan := "SELECT * FROM " + quotedTable
-		if strings.Contains(out, baseScan) {
-			out = strings.Replace(out, baseScan, "SELECT *, "+strings.Join(rawProjections, ", ")+" FROM "+quotedTable, 1)
-		}
+		out = strings.Replace(out, baseScan, "SELECT *, "+strings.Join(rawProjections, ", ")+" FROM "+quotedTable, 1)
 	}
 	return out, nil
 }
@@ -878,7 +876,7 @@ func replaceQualifiedLQLIdent(sql, logicalIdent, physIdent, aliasIdent string, n
 func isBareSelectListIdent(sql string, start, end int) bool {
 	prefix := sql[:start]
 	suffix := sql[end:]
-	if !(strings.HasPrefix(suffix, ",") || strings.HasPrefix(suffix, " FROM ")) {
+	if !strings.HasPrefix(suffix, ",") && !strings.HasPrefix(suffix, " FROM ") {
 		return false
 	}
 	selectIdx := strings.LastIndex(prefix, "SELECT ")
