@@ -345,34 +345,22 @@ type collectorState struct {
 	spoolBadFile             string
 	spoolProcessedPos        int64
 	spoolReplaying           bool
-	spoolWriteOffset         int64
-	spoolWriteOffsetInit     bool
-	spoolWriteBuf            []byte
-	spoolPosDirty            bool
-	spoolPosPendingCount     int
-	spoolPosLastSaved        time.Time
-	spoolCheckpointBatchSize int
-	spoolCheckpointInterval  time.Duration
-	spoolNextCommitSeq       uint64
-	enqueueMu                sync.Mutex
 	spoolMu                  sync.Mutex
 	spoolCommitMu            sync.Mutex
-	spoolCommitCond          *sync.Cond
-	spoolPending             []*spoolCommitRequest
 	spoolCommitActive        bool
-	spoolClosing             bool
-	deliveryOrderMu          sync.Mutex
-	deliveryOrderCond        *sync.Cond
-	deliveryNextSeq          uint64
+	spoolCommitQueue         []*spoolCommitRequest
+	spoolFsyncs              atomic.Int64
+	spoolPosMu               sync.Mutex
+	spoolPosPersisted        atomic.Int64
+	spoolCheckpointBatchSize int
+	spoolCheckpointInterval  time.Duration
+	enqueueMu                sync.Mutex
+	enqueueTail              chan struct{}
 	deliveryQueue            chan spoolDelivery
 	deliverySlots            chan struct{}
 	deliverySpace            chan struct{}
 	ingestClosed             bool
 	deliveryWG               sync.WaitGroup
-	spoolFileSyncs           atomic.Int64
-	spoolPosSyncs            atomic.Int64
-	spoolPosSaves            atomic.Int64
-	spoolSyncHook            func(*os.File) error
 	metricsInit              sync.Once
 	metricsHTTP              http.Handler
 	dedupeCacheOnce          sync.Once

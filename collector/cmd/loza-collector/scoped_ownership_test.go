@@ -802,6 +802,15 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 			permissions: []auth.Permission{auth.PermEventsWrite, auth.PermEventsRead, auth.PermLogsWrite},
 			allowedEnvs: []string{"staging"},
 		},
+		{
+			name:        "legacy-writer",
+			keyID:       "klegacyw",
+			secret:      "legacywsecret",
+			kind:        auth.KeyKindSecret,
+			roles:       []auth.Role{auth.RoleIngestServer, auth.RoleProjectAdmin},
+			permissions: []auth.Permission{auth.PermEventsWrite, auth.PermEventsRead, auth.PermLogsWrite},
+			allowedEnvs: []string{"staging"},
+		},
 	}
 
 	sink := &fakeSink{}
@@ -816,14 +825,15 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 	defer srv.Close()
 
 	keyA := "lz_sec_live_kwritera_writerasecret"
+	legacyKey := "lz_sec_live_klegacyw_legacywsecret"
 
-	doReq := func(path, env, body string) (int, string) {
+	doReqWithKey := func(apiKey, path, env, body string) (int, string) {
 		t.Helper()
 		req, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatalf("new request %s: %v", path, err)
 		}
-		req.Header.Set("X-API-Key", keyA)
+		req.Header.Set("X-API-Key", apiKey)
 		req.Header.Set("X-Loza-Env", env)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
@@ -836,6 +846,10 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 			t.Fatalf("read response %s: %v", path, err)
 		}
 		return resp.StatusCode, string(raw)
+	}
+	doReq := func(path, env, body string) (int, string) {
+		t.Helper()
+		return doReqWithKey(keyA, path, env, body)
 	}
 
 	assertLastStoredOwnership := func(wantCollector, wantEnv string) {
@@ -884,9 +898,19 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 		t.Fatalf("forged legacy event was stored")
 	}
 
-	// 3. Legacy /replay stamps ownership and rejects forged collector/environment with 400 ownership_conflict.
+	// 3. Legacy /replay rejects collector-scoped principals with 400 scoped_operation_unsupported,
+	// while an unscoped legacy key stamps default collector ownership and rejects forged ownership.
 	validReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.ok","service":"svc"}`))
+	countBefore = len(sink.events)
 	status, body = doReq("/replay", "staging", `{"events":["`+validReplayB64+`"]}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"scoped_operation_unsupported"`) {
+		t.Fatalf("scoped legacy replay = (%d, %s), want 400 scoped_operation_unsupported", status, body)
+	}
+	if len(sink.events) != countBefore {
+		t.Fatalf("scoped legacy replay event was stored")
+	}
+
+	status, body = doReqWithKey(legacyKey, "/replay", "staging", `{"events":["`+validReplayB64+`"]}`)
 	if status != http.StatusAccepted {
 		t.Fatalf("legacy valid replay status = %d, want 202 (body=%s)", status, body)
 	}
@@ -894,7 +918,7 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 
 	countBefore = len(sink.events)
 	forgedReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.forged","service":"svc","collector":"collector-b","environment":"prod"}`))
-	status, body = doReq("/replay", "staging", `{"events":["`+forgedReplayB64+`"]}`)
+	status, body = doReqWithKey(legacyKey, "/replay", "staging", `{"events":["`+forgedReplayB64+`"]}`)
 	if status != http.StatusBadRequest || !strings.Contains(body, `"ownership_conflict"`) {
 		t.Fatalf("legacy forged replay = (%d, %s), want 400 ownership_conflict", status, body)
 	}

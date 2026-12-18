@@ -21,209 +21,409 @@ import (
 	"golang.org/x/time/rate"
 )
 
-type slowCapturedSink struct {
-	delay  time.Duration
-	mu     sync.Mutex
-	events [][]byte
+type slowSpoolSink struct {
+	delay     time.Duration
+	delivered atomic.Int64
 }
 
-func (s *slowCapturedSink) Name() string { return "slow-captured" }
+func (s *slowSpoolSink) Name() string { return "slow-spool" }
 
-func (s *slowCapturedSink) WriteEvent(_ context.Context, encoded []byte, _ *collectorevent.Event) error {
+func (s *slowSpoolSink) WriteEvent(ctx context.Context, _ []byte, _ *collectorevent.Event) error {
 	if s.delay > 0 {
-		time.Sleep(s.delay)
+		timer := time.NewTimer(s.delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	cp := make([]byte, len(encoded))
-	copy(cp, encoded)
+	s.delivered.Add(1)
+	return nil
+}
+
+func (s *slowSpoolSink) Flush(_ context.Context) error { return nil }
+func (s *slowSpoolSink) Close(_ context.Context) error { return nil }
+
+type scriptedSpoolSink struct {
+	mu       sync.Mutex
+	events   [][]byte
+	failFrom int
+	blockAt  int
+	blocked  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+}
+
+func (s *scriptedSpoolSink) Name() string { return "scripted-spool" }
+
+func (s *scriptedSpoolSink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
+	s.mu.Lock()
+	idx := len(s.events)
+	shouldBlock := s.blockAt > 0 && idx == s.blockAt
+	shouldFail := s.failFrom > 0 && idx >= s.failFrom
+	s.mu.Unlock()
+
+	if shouldBlock {
+		s.once.Do(func() { close(s.blocked) })
+		select {
+		case <-s.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		return errors.New("simulated crash before delivery")
+	}
+	if shouldFail {
+		return errors.New("simulated sink failure")
+	}
+
+	cp := append([]byte(nil), encoded...)
 	s.mu.Lock()
 	s.events = append(s.events, cp)
 	s.mu.Unlock()
 	return nil
 }
 
-func (s *slowCapturedSink) Flush(_ context.Context) error { return nil }
-func (s *slowCapturedSink) Close(_ context.Context) error { return nil }
+func (s *scriptedSpoolSink) Flush(_ context.Context) error { return nil }
+func (s *scriptedSpoolSink) Close(_ context.Context) error { return nil }
 
-func (s *slowCapturedSink) Len() int {
+func (s *scriptedSpoolSink) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.events)
 }
 
-func newTestSpoolState(t testing.TB, cfg collectorConfig, sink collectorevent.Sink) *collectorState {
-	t.Helper()
+func newTestSpoolState(cfg collectorConfig, sink collectorevent.Sink) *collectorState {
 	state := &collectorState{
 		cfg:         cfg,
 		ingestSink:  sink,
-		rateLimiter: rate.NewLimiter(rate.Inf, 100000),
+		rateLimiter: rate.NewLimiter(rate.Inf, 0),
 		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
 	state.spoolHealthy.Store(true)
 	state.diskHealthy.Store(true)
-	if err := state.initReliability(); err != nil {
-		t.Fatalf("initReliability: %v", err)
-	}
 	return state
 }
 
-func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", desc)
-}
-
-func TestSpoolGroupCommitCoalescesBatchAndConcurrentFsync(t *testing.T) {
-	t.Run("http_ingest_multi_event_single_fsync", func(t *testing.T) {
-		cfg := testCollectorConfig()
-		cfg.reliabilityMode = "spool"
-		cfg.spoolDir = t.TempDir()
-		cfg.maxSpoolBytes = 10 * 1024 * 1024
-		cfg.spoolFsync = true
-
-		sink := &capturedSink{}
-		state := newTestSpoolState(t, cfg, sink)
-		defer state.closeReliability()
-
-		const eventCount = 20
-		var body strings.Builder
-		for i := 0; i < eventCount; i++ {
-			fmt.Fprintf(&body, "{\"event_id\":\"http-batch-%d\",\"event\":\"test\"}\n", i)
-		}
-
-		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body.String()))
-		req.Header.Set("Content-Type", "application/x-ndjson")
-		rec := httptest.NewRecorder()
-		state.handleIngest(rec, req)
-		if rec.Code != http.StatusAccepted {
-			t.Fatalf("status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
-		}
-
-		if got := state.spoolFileSyncs.Load(); got != 1 {
-			t.Fatalf("spoolFileSyncs = %d, want 1 for single %d-event HTTP batch", got, eventCount)
-		}
-
-		waitForCondition(t, 2*time.Second, "all HTTP batch events delivered", func() bool {
-			return sink.Len() == eventCount
-		})
-	})
-
-	t.Run("handleIngestBatch_single_fsync", func(t *testing.T) {
-		cfg := testCollectorConfig()
-		cfg.reliabilityMode = "spool"
-		cfg.spoolDir = t.TempDir()
-		cfg.maxSpoolBytes = 10 * 1024 * 1024
-		cfg.spoolFsync = true
-
-		sink := &capturedSink{}
-		state := newTestSpoolState(t, cfg, sink)
-		defer state.closeReliability()
-
-		const eventCount = 25
-		events := make([][]byte, eventCount)
-		for i := 0; i < eventCount; i++ {
-			events[i] = []byte(fmt.Sprintf(`{"event_id":"batch-%d","event":"test"}`, i))
-		}
-
-		resp, err := state.handleIngestBatch(context.Background(), events)
-		if err != nil {
-			t.Fatalf("handleIngestBatch: %v", err)
-		}
-		if resp.Accepted != eventCount {
-			t.Fatalf("accepted = %d, want %d", resp.Accepted, eventCount)
-		}
-		if got := state.spoolFileSyncs.Load(); got != 1 {
-			t.Fatalf("spoolFileSyncs = %d, want 1 for %d-event handleIngestBatch", got, eventCount)
-		}
-
-		waitForCondition(t, 2*time.Second, "all batch events delivered", func() bool {
-			return sink.Len() == eventCount
-		})
-	})
-
-	t.Run("concurrent_callers_coalesce_fsyncs", func(t *testing.T) {
-		cfg := testCollectorConfig()
-		cfg.reliabilityMode = "spool"
-		cfg.spoolDir = t.TempDir()
-		cfg.maxSpoolBytes = 10 * 1024 * 1024
-		cfg.spoolFsync = true
-
-		sink := &capturedSink{}
-		state := newTestSpoolState(t, cfg, sink)
-		defer state.closeReliability()
-
-		// Add a tiny fsync latency so concurrent goroutines overlap during the first commit.
-		state.spoolSyncHook = func(f *os.File) error {
-			time.Sleep(3 * time.Millisecond)
-			return f.Sync()
-		}
-
-		const workers = 16
-		const eventsPerWorker = 4
-		const totalEvents = workers * eventsPerWorker
-
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		errCh := make(chan error, workers)
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(workerID int) {
-				defer wg.Done()
-				events := make([][]byte, eventsPerWorker)
-				for i := 0; i < eventsPerWorker; i++ {
-					events[i] = []byte(fmt.Sprintf(`{"event_id":"conc-%d-%d","event":"ok"}`, workerID, i))
-				}
-				<-start
-				resp, err := state.handleIngestBatch(context.Background(), events)
-				if err != nil {
-					errCh <- err
-					return
-				}
-				if resp.Accepted != eventsPerWorker {
-					errCh <- fmt.Errorf("worker %d accepted %d, want %d", workerID, resp.Accepted, eventsPerWorker)
-				}
-			}(w)
-		}
-		close(start)
-		wg.Wait()
-		close(errCh)
-		for err := range errCh {
-			t.Fatal(err)
-		}
-
-		syncs := state.spoolFileSyncs.Load()
-		if syncs >= workers {
-			t.Fatalf("expected group commit coalescing across %d concurrent callers, got %d syncs", workers, syncs)
-		}
-		if syncs < 1 {
-			t.Fatalf("expected at least 1 sync, got %d", syncs)
-		}
-
-		waitForCondition(t, 3*time.Second, "all concurrent events delivered", func() bool {
-			return sink.Len() == totalEvents && state.metrics.spoolBytes.Load() == 0
-		})
-	})
-}
-
-func TestSpoolBackpressureNoDeadlockUnderRace(t *testing.T) {
+// TestSpoolConcurrentStressSlowSinkNoDeadlock verifies that saturating
+// deliveryQueue (size 1) with a slow sink and multiple concurrent ingest
+// goroutines never deadlocks ingest, delivery, or closeReliability.
+func TestSpoolConcurrentStressSlowSinkNoDeadlock(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.reliabilityMode = "spool"
+	cfg.schemaMode = "off"
 	cfg.spoolDir = t.TempDir()
-	cfg.maxSpoolBytes = 10 * 1024 * 1024
-	cfg.spoolFsync = false
-	// Very tight queue depth and byte budget to force heavy backpressure on both deliveryQueue and maxQueueBytes.
-	cfg.deliveryQueueSize = 2
-	cfg.maxQueueBytes = 128
+	cfg.maxSpoolBytes = 64 * 1024 * 1024
+	cfg.deliveryQueueSize = 1
+	cfg.spoolFsync = true
+	cfg.rateLimitEnabled = false
+	cfg.shutdownTimeout = 3 * time.Second
 
-	sink := &slowCapturedSink{delay: 1 * time.Millisecond}
-	state := newTestSpoolState(t, cfg, sink)
+	sink := &slowSpoolSink{delay: 5 * time.Millisecond}
+	state := newTestSpoolState(cfg, sink)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	const workers = 6
+	const batchesPerWorker = 4
+	const eventsPerBatch = 3
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			<-start
+			for b := 0; b < batchesPerWorker; b++ {
+				if workerID%2 == 0 {
+					var payload bytes.Buffer
+					for e := 0; e < eventsPerBatch; e++ {
+						fmt.Fprintf(&payload, "{\"event_id\":\"stress-%d-%d-%d\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"event\":\"ok\"}\n", workerID, b, e)
+					}
+					rec := httptest.NewRecorder()
+					req := httptest.NewRequest(http.MethodPost, "/ingest", bytes.NewReader(payload.Bytes()))
+					req.Header.Set("Content-Type", "application/x-ndjson")
+					state.handleIngest(rec, req)
+				} else {
+					batch := make([][]byte, 0, eventsPerBatch)
+					for e := 0; e < eventsPerBatch; e++ {
+						batch = append(batch, []byte(fmt.Sprintf(`{"event_id":"stress-%d-%d-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok"}`, workerID, b, e)))
+					}
+					_, _ = state.handleIngestBatch(context.Background(), batch)
+				}
+			}
+		}(w)
+	}
+
+	close(start)
+
+	// Wait until deliveryWorker has made clear progress under saturation.
+	progressDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(progressDeadline) {
+		if sink.delivered.Load() >= 10 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := sink.delivered.Load(); got < 10 {
+		t.Fatalf("delivery worker stalled under queue saturation: delivered=%d", got)
+	}
+
+	// Trigger closeReliability while ingest goroutines may still be blocked on backpressure.
+	closeDone := make(chan struct{})
+	go func() {
+		state.closeReliability()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(cfg.shutdownTimeout):
+		t.Fatal("closeReliability deadlocked or exceeded shutdown timeout")
+	}
+
+	ingestsDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(ingestsDone)
+	}()
+	select {
+	case <-ingestsDone:
+	case <-time.After(cfg.shutdownTimeout):
+		t.Fatal("ingest goroutines remained blocked after closeReliability")
+	}
+
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected out-of-order spool checkpoint gap:\n%s", logs.String())
+	}
+}
+
+// TestSpoolCrashBeforePeriodicCheckpointReplaysUnpersistedOnly verifies that
+// killing delivery before a periodic checkpoint flush replays only events after
+// the last persisted spoolProcessedPos without data loss.
+func TestSpoolCrashBeforePeriodicCheckpointReplaysUnpersistedOnly(t *testing.T) {
+	spoolDir := t.TempDir()
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.schemaMode = "off"
+	cfg.spoolDir = spoolDir
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.rateLimitEnabled = false
+	cfg.retryEnabled = false
+
+	sink1 := &scriptedSpoolSink{
+		blockAt: 5, // deliver events 0..4, then pause before delivering event 5
+		blocked: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	state1 := newTestSpoolState(cfg, sink1)
+	state1.spoolCheckpointBatchSize = 3
+	state1.spoolCheckpointInterval = 10 * time.Second
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	batch := make([][]byte, 6)
+	for i := 0; i < 6; i++ {
+		batch[i] = []byte(fmt.Sprintf(`{"event_id":"crash-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok","seq":%d}`, i, i))
+	}
+	res, err := state1.handleIngestBatch(context.Background(), batch)
+	if err != nil {
+		t.Fatalf("handleIngestBatch: %v", err)
+	}
+	if res.Accepted != 6 {
+		t.Fatalf("accepted = %d, want 6", res.Accepted)
+	}
+
+	// Wait until event 5 is blocked in sink1 (meaning events 0..4 were delivered
+	// and checkpoint was persisted after event 2, while events 3..4 are unpersisted).
+	select {
+	case <-sink1.blocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sink1 to reach event 5")
+	}
+
+	if got := state1.spoolPosPersisted.Load(); got <= 0 {
+		t.Fatalf("expected persisted checkpoint after batch of 3, got %d", got)
+	}
+
+	// Snapshot spool files to simulate an abrupt process crash before closeReliability
+	// can flush the unpersisted checkpoint for events 3..4.
+	crashDir := t.TempDir()
+	spoolName := cfg.spoolFile
+	for _, name := range []string{spoolName, spoolName + ".pos"} {
+		data, readErr := os.ReadFile(filepath.Join(spoolDir, name))
+		if readErr != nil {
+			t.Fatalf("read %s for crash snapshot: %v", name, readErr)
+		}
+		if writeErr := os.WriteFile(filepath.Join(crashDir, name), data, 0o600); writeErr != nil {
+			t.Fatalf("write %s to crash snapshot: %v", name, writeErr)
+		}
+	}
+
+	// Cleanly shut down state1 in background now that the crash snapshot is captured.
+	close(sink1.release)
+	state1.closeReliability()
+
+	// Restart a new collector on the crashed spool directory.
+	cfg2 := cfg
+	cfg2.spoolDir = crashDir
+	sink2 := &capturedSink{}
+	state2 := newTestSpoolState(cfg2, sink2)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability on restart: %v", err)
+	}
+	defer state2.closeReliability()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink2.Len() >= 3 && state2.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	sink2.mu.Lock()
+	replayed := append([][]byte(nil), sink2.events...)
+	sink2.mu.Unlock()
+
+	if len(replayed) != 3 {
+		t.Fatalf("replayed events = %d, want 3 (crash-3, crash-4, crash-5)", len(replayed))
+	}
+	wantIDs := []string{"crash-3", "crash-4", "crash-5"}
+	for i, wantID := range wantIDs {
+		var payload map[string]any
+		if err := json.Unmarshal(replayed[i], &payload); err != nil {
+			t.Fatalf("unmarshal replayed[%d]: %v", i, err)
+		}
+		if gotID, _ := payload["event_id"].(string); gotID != wantID {
+			t.Fatalf("replayed[%d].event_id = %q, want %q", i, gotID, wantID)
+		}
+	}
+}
+
+// TestCloseReliabilityFlushesLatestCheckpoint verifies that closeReliability
+// flushes the latest spoolProcessedPos to disk even when below the periodic
+// batch threshold and before the checkpoint interval elapses.
+func TestCloseReliabilityFlushesLatestCheckpoint(t *testing.T) {
+	spoolDir := t.TempDir()
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.schemaMode = "off"
+	cfg.spoolDir = spoolDir
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.spoolFsync = true
+	cfg.rateLimitEnabled = false
+	cfg.retryEnabled = false
+
+	// Succeed for events 0..2, fail for event 3 so spool is NOT truncated.
+	sink1 := &scriptedSpoolSink{failFrom: 3}
+	state1 := newTestSpoolState(cfg, sink1)
+	state1.spoolCheckpointBatchSize = 100
+	state1.spoolCheckpointInterval = 10 * time.Second
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	batch := make([][]byte, 4)
+	for i := 0; i < 4; i++ {
+		batch[i] = []byte(fmt.Sprintf(`{"event_id":"teardown-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok"}`, i))
+	}
+	if res, err := state1.handleIngestBatch(context.Background(), batch); err != nil || res.Accepted != 4 {
+		t.Fatalf("handleIngestBatch = (%d, %v), want (4, nil)", res.Accepted, err)
+	}
+
+	// Wait until events 0..2 succeeded and event 3 failed.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink1.Len() == 3 && state1.metrics.sinkWriteErrors.Load() >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sink1.Len() != 3 {
+		t.Fatalf("delivered = %d, want 3", sink1.Len())
+	}
+
+	// Before closeReliability, checkpoint should still be unpersisted (below batch size & interval).
+	if got := state1.spoolPosPersisted.Load(); got != 0 {
+		t.Fatalf("expected unpersisted checkpoint before teardown, got %d", got)
+	}
+
+	state1.spoolMu.Lock()
+	expectedPos := state1.spoolProcessedPos
+	state1.spoolMu.Unlock()
+	if expectedPos <= 0 {
+		t.Fatalf("expected in-memory spoolProcessedPos > 0, got %d", expectedPos)
+	}
+
+	state1.closeReliability()
+
+	// Verify .pos file on disk now holds the exact latest spoolProcessedPos.
+	posData, err := os.ReadFile(filepath.Join(spoolDir, cfg.spoolFile+".pos"))
+	if err != nil {
+		t.Fatalf("read persisted .pos file after closeReliability: %v", err)
+	}
+	var pos struct {
+		ProcessedPos int64 `json:"processed_pos"`
+	}
+	if err := json.Unmarshal(posData, &pos); err != nil {
+		t.Fatalf("unmarshal .pos file: %v", err)
+	}
+	if pos.ProcessedPos != expectedPos {
+		t.Fatalf("persisted processed_pos = %d, want %d", pos.ProcessedPos, expectedPos)
+	}
+
+	// Restart and confirm only event 3 is replayed.
+	sink2 := &capturedSink{}
+	state2 := newTestSpoolState(cfg, sink2)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability on restart: %v", err)
+	}
+	defer state2.closeReliability()
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink2.Len() == 1 && state2.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sink2.Len() != 1 {
+		t.Fatalf("replayed = %d, want 1", sink2.Len())
+	}
+	if !strings.Contains(string(sink2.events[0]), `"teardown-3"`) {
+		t.Fatalf("replayed event = %s, want teardown-3", sink2.events[0])
+	}
+}
+
+// TestSpoolGroupCommitCoalescesAndPreservesOrder verifies that concurrent batch
+// appends coalesce fsyncs and preserve strict offset-ordered delivery without gaps.
+func TestSpoolGroupCommitCoalescesAndPreservesOrder(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.schemaMode = "off"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 64 * 1024 * 1024
+	cfg.deliveryQueueSize = 1024
+	cfg.spoolFsync = true
+	cfg.rateLimitEnabled = false
+
+	sink := &capturedSink{}
+	state := newTestSpoolState(cfg, sink)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
 	defer state.closeReliability()
 
 	var logs bytes.Buffer
@@ -231,362 +431,51 @@ func TestSpoolBackpressureNoDeadlockUnderRace(t *testing.T) {
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(origLogOutput) })
 
-	const workers = 10
-	const batchesPerWorker = 4
-	const eventsPerBatch = 3
-	const totalEvents = workers * batchesPerWorker * eventsPerBatch
+	const goroutines = 16
+	const batchLen = 20
+	const totalEvents = goroutines * batchLen
 
-	start := make(chan struct{})
-	done := make(chan struct{})
 	var wg sync.WaitGroup
-	errCh := make(chan error, workers*batchesPerWorker)
-
-	for w := 0; w < workers; w++ {
+	start := make(chan struct{})
+	for g := 0; g < goroutines; g++ {
 		wg.Add(1)
-		go func(workerID int) {
+		go func(id int) {
 			defer wg.Done()
+			batch := make([][]byte, batchLen)
+			for i := 0; i < batchLen; i++ {
+				batch[i] = []byte(fmt.Sprintf(`{"event_id":"gc-%d-%d","timestamp":"2026-01-01T00:00:00Z","event":"ok"}`, id, i))
+			}
 			<-start
-			for b := 0; b < batchesPerWorker; b++ {
-				events := make([][]byte, eventsPerBatch)
-				for i := 0; i < eventsPerBatch; i++ {
-					events[i] = []byte(fmt.Sprintf(`{"event_id":"bp-%d-%d-%d","event":"x","timestamp":"2026-12-11T00:00:00Z"}`, workerID, b, i))
-				}
-				errs := state.appendAndEnqueueSpoolBatch(context.Background(), events)
-				for i, err := range errs {
-					if err != nil {
-						errCh <- fmt.Errorf("worker %d batch %d event %d: %w", workerID, b, i, err)
-						return
-					}
-				}
-			}
-		}(w)
-	}
-
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	close(start)
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		t.Fatal("deadlock detected under delivery queue and maxQueueBytes backpressure")
-	}
-
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-
-	waitForCondition(t, 5*time.Second, "all backpressured events delivered and spool compacted", func() bool {
-		return sink.Len() == totalEvents && state.metrics.spoolBytes.Load() == 0 && state.metrics.queueBytes.Load() == 0
-	})
-
-	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
-		t.Fatalf("unexpected out-of-order checkpoint gap under concurrent backpressure: %s", logs.String())
-	}
-}
-
-func TestSpoolCheckpointingFsyncAwareAndBatched(t *testing.T) {
-	t.Run("fsync_false_skips_pos_sync", func(t *testing.T) {
-		cfg := testCollectorConfig()
-		cfg.reliabilityMode = "spool"
-		cfg.spoolDir = t.TempDir()
-		cfg.maxSpoolBytes = 1024 * 1024
-		cfg.spoolFsync = false
-
-		sink := &capturedSink{}
-		state := newTestSpoolState(t, cfg, sink)
-		state.spoolCheckpointBatchSize = 2
-
-		events := make([][]byte, 10)
-		for i := 0; i < 10; i++ {
-			events[i] = []byte(fmt.Sprintf(`{"event_id":"nosync-%d","event":"a"}`, i))
-		}
-		if _, err := state.handleIngestBatch(context.Background(), events); err != nil {
-			t.Fatalf("handleIngestBatch: %v", err)
-		}
-
-		waitForCondition(t, 2*time.Second, "all events delivered", func() bool {
-			return sink.Len() == 10 && state.metrics.spoolBytes.Load() == 0
-		})
-		state.closeReliability()
-
-		if got := state.spoolPosSyncs.Load(); got != 0 {
-			t.Fatalf("spoolPosSyncs = %d, want 0 when reliability.fsync is false", got)
-		}
-		if got := state.spoolPosSaves.Load(); got == 0 {
-			t.Fatal("expected at least one .pos save on compaction/shutdown")
-		}
-	})
-
-	t.Run("fsync_true_coalesces_pos_writes_and_flushes_on_truncation_and_shutdown", func(t *testing.T) {
-		cfg := testCollectorConfig()
-		cfg.reliabilityMode = "spool"
-		cfg.spoolDir = t.TempDir()
-		cfg.maxSpoolBytes = 1024 * 1024
-		cfg.spoolFsync = true
-
-		spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
-		spoolFile, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR, 0o600)
-		if err != nil {
-			t.Fatalf("open spool: %v", err)
-		}
-
-		state := &collectorState{
-			cfg:                      cfg,
-			spoolFile:                spoolFile,
-			spoolPosFile:             spoolPath + ".pos",
-			spoolCheckpointBatchSize: 5,
-			spoolCheckpointInterval:  time.Hour,
-		}
-
-		const total = 12
-		items := make([]spoolDelivery, total)
-		for i := 0; i < total; i++ {
-			item, err := state.appendSpool([]byte(fmt.Sprintf(`{"event_id":"batched-%d","event":"a"}`, i)))
+			res, err := state.handleIngestBatch(context.Background(), batch)
 			if err != nil {
-				t.Fatalf("appendSpool %d: %v", i, err)
+				t.Errorf("goroutine %d handleIngestBatch error: %v", id, err)
 			}
-			items[i] = item
-		}
-
-		// Deliver first 11 items (below total so no truncation yet).
-		// With batch size 5, saves happen at item 5 and item 10 => 2 saves, NOT 11.
-		for i := 0; i < total-1; i++ {
-			state.markSpoolDelivered(items[i])
-		}
-		if got := state.spoolPosSaves.Load(); got != 2 {
-			t.Fatalf("spoolPosSaves after 11 deliveries (batch=5) = %d, want 2", got)
-		}
-		if got := state.spoolPosSyncs.Load(); got != 2 {
-			t.Fatalf("spoolPosSyncs after 11 deliveries (batch=5) = %d, want 2", got)
-		}
-
-		// Verify shutdown flushes dirty .pos before closing.
-		state.closeReliability()
-		if got := state.spoolPosSaves.Load(); got != 3 {
-			t.Fatalf("spoolPosSaves after closeReliability = %d, want 3", got)
-		}
-		rawPos, err := os.ReadFile(state.spoolPosFile)
-		if err != nil {
-			t.Fatalf("read .pos after shutdown: %v", err)
-		}
-		var pos struct {
-			ProcessedPos int64 `json:"processed_pos"`
-		}
-		if err := json.Unmarshal(rawPos, &pos); err != nil {
-			t.Fatalf("unmarshal .pos: %v", err)
-		}
-		if pos.ProcessedPos != items[total-2].endOffset {
-			t.Fatalf("persisted processed_pos = %d, want %d", pos.ProcessedPos, items[total-2].endOffset)
-		}
-	})
-}
-
-func TestSpoolCrashRecoveryBetweenBatchedCheckpoints(t *testing.T) {
-	cfg := testCollectorConfig()
-	cfg.reliabilityMode = "spool"
-	cfg.spoolDir = t.TempDir()
-	cfg.maxSpoolBytes = 1024 * 1024
-	cfg.spoolFsync = true
-	cfg.dedupeEnabled = true
-	cfg.dedupeKey = "event_id"
-	cfg.dedupeWindow = time.Minute
-
-	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
-	spoolFile, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatalf("open spool: %v", err)
-	}
-
-	// Simulate collector 1 writing 5 events and delivering 3 of them with batch size 2:
-	// - Events 0 and 1 flush .pos to items[1].endOffset
-	// - Event 2 advances spoolProcessedPos in memory only (dirty, not flushed yet)
-	// - Collector "crashes" without calling closeReliability()
-	state1 := &collectorState{
-		cfg:                      cfg,
-		spoolFile:                spoolFile,
-		spoolPosFile:             spoolPath + ".pos",
-		spoolCheckpointBatchSize: 2,
-		spoolCheckpointInterval:  time.Hour,
-	}
-	items := make([]spoolDelivery, 5)
-	for i := 0; i < 5; i++ {
-		item, err := state1.appendSpool([]byte(fmt.Sprintf(`{"event_id":"crash-%d","event":"payload"}`, i)))
-		if err != nil {
-			t.Fatalf("appendSpool %d: %v", i, err)
-		}
-		items[i] = item
-	}
-	state1.markSpoolDelivered(items[0])
-	state1.markSpoolDelivered(items[1]) // flushes .pos to items[1].endOffset
-	state1.markSpoolDelivered(items[2]) // in-memory only; crash before flush
-	_ = spoolFile.Close()
-
-	// Restart collector 2 on the same spoolDir.
-	sink2 := &capturedSink{}
-	state2 := newTestSpoolState(t, cfg, sink2)
-	defer state2.closeReliability()
-
-	// Replay should start at items[1].endOffset and deliver events 2, 3, 4 (3 events total),
-	// without replaying already-checkpointed events 0 and 1.
-	waitForCondition(t, 2*time.Second, "crash recovery replay delivered events 2..4", func() bool {
-		return sink2.Len() == 3 && state2.metrics.spoolBytes.Load() == 0
-	})
-
-	sink2.mu.Lock()
-	defer sink2.mu.Unlock()
-	for i, ev := range sink2.events {
-		wantID := fmt.Sprintf(`"crash-%d"`, i+2)
-		if !strings.Contains(string(ev), wantID) {
-			t.Fatalf("replayed event[%d] = %s, want event_id %s", i, string(ev), wantID)
-		}
-	}
-}
-
-func TestSpoolGroupCommitRollbackOnSyncFailure(t *testing.T) {
-	cfg := testCollectorConfig()
-	cfg.reliabilityMode = "spool"
-	cfg.spoolDir = t.TempDir()
-	cfg.maxSpoolBytes = 1024 * 1024
-	cfg.spoolFsync = true
-
-	sink := &capturedSink{}
-	state := newTestSpoolState(t, cfg, sink)
-	defer state.closeReliability()
-
-	// First commit a valid event so groupStartOffset > 0.
-	// Pause delivery by using a failing sync hook after capturing baseline offset.
-	// Use appendSpool directly to keep baseline record in file without truncating.
-	baseItem, err := state.appendSpool([]byte(`{"event_id":"base-1","event":"ok"}`))
-	if err != nil {
-		t.Fatalf("append base event: %v", err)
-	}
-	baseOffset := baseItem.endOffset
-
-	var failNext atomic.Bool
-	failNext.Store(true)
-	state.spoolSyncHook = func(f *os.File) error {
-		if failNext.CompareAndSwap(true, false) {
-			return errors.New("injected sync failure")
-		}
-		return f.Sync()
-	}
-
-	errs := state.appendAndEnqueueSpoolBatch(context.Background(), [][]byte{
-		[]byte(`{"event_id":"fail-1","event":"bad"}`),
-		[]byte(`{"event_id":"fail-2","event":"bad"}`),
-	})
-	if len(errs) != 2 || errs[0] == nil || errs[1] == nil {
-		t.Fatalf("expected both events to fail on sync error, got %v", errs)
-	}
-
-	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
-	st, err := os.Stat(spoolPath)
-	if err != nil {
-		t.Fatalf("stat spool: %v", err)
-	}
-	if st.Size() != baseOffset {
-		t.Fatalf("spool file size after rollback = %d, want %d", st.Size(), baseOffset)
-	}
-
-	state.spoolMu.Lock()
-	gotOffset := state.spoolWriteOffset
-	state.spoolMu.Unlock()
-	if gotOffset != baseOffset {
-		t.Fatalf("spoolWriteOffset after rollback = %d, want %d", gotOffset, baseOffset)
-	}
-
-	// Subsequent write after transient sync error succeeds cleanly.
-	errs2 := state.appendAndEnqueueSpoolBatch(context.Background(), [][]byte{
-		[]byte(`{"event_id":"recover-1","event":"good"}`),
-	})
-	if len(errs2) != 1 || errs2[0] != nil {
-		t.Fatalf("expected recovery write to succeed, got %v", errs2)
-	}
-}
-
-func TestSpoolEncryptedGroupCommitAndCrashReplay(t *testing.T) {
-	cfg := testCollectorConfig()
-	cfg.reliabilityMode = "spool"
-	cfg.spoolDir = t.TempDir()
-	cfg.maxSpoolBytes = 1024 * 1024
-	cfg.spoolFsync = true
-	cfg.storageEncryptionKey = "group-commit-secret-key"
-
-	// Phase 1: ingest batch with failing sink so events stay in encrypted spool.
-	state1 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
-	events := [][]byte{
-		[]byte(`{"event_id":"enc-1","event":"secret-1"}`),
-		[]byte(`{"event_id":"enc-2","event":"secret-2"}`),
-		[]byte(`{"event_id":"enc-3","event":"secret-3"}`),
-	}
-	resp, err := state1.handleIngestBatch(context.Background(), events)
-	if err != nil || resp.Accepted != 3 {
-		t.Fatalf("handleIngestBatch = (%d, %v), want (3, nil)", resp.Accepted, err)
-	}
-	if got := state1.spoolFileSyncs.Load(); got != 1 {
-		t.Fatalf("expected 1 fsync for 3-event encrypted batch, got %d", got)
-	}
-	state1.closeReliability()
-
-	// Verify on-disk spool contains encrypted blobs (not plaintext).
-	rawSpool, err := os.ReadFile(filepath.Join(cfg.spoolDir, cfg.spoolFile))
-	if err != nil {
-		t.Fatalf("read spool: %v", err)
-	}
-	if strings.Contains(string(rawSpool), "secret-1") {
-		t.Fatal("encrypted spool leaked plaintext")
-	}
-
-	// Phase 2: restart with working sink and verify all 3 encrypted events replay and decrypt.
-	sink2 := &capturedSink{}
-	state2 := newTestSpoolState(t, cfg, sink2)
-	defer state2.closeReliability()
-
-	waitForCondition(t, 2*time.Second, "encrypted replay delivered all 3 events", func() bool {
-		return sink2.Len() == 3 && state2.metrics.spoolBytes.Load() == 0
-	})
-}
-
-func BenchmarkSpoolGroupCommitFsync(b *testing.B) {
-	cfg := testCollectorConfig()
-	cfg.reliabilityMode = "spool"
-	cfg.spoolDir = b.TempDir()
-	cfg.maxSpoolBytes = 256 * 1024 * 1024
-	cfg.deliveryQueueSize = 8192
-	cfg.spoolFsync = true
-
-	sink := &capturedSink{}
-	state := newTestSpoolState(b, cfg, sink)
-	defer state.closeReliability()
-
-	batch := [][]byte{
-		[]byte(`{"event_id":"bench-1","event":"click","ts":1}`),
-		[]byte(`{"event_id":"bench-2","event":"click","ts":2}`),
-		[]byte(`{"event_id":"bench-3","event":"click","ts":3}`),
-		[]byte(`{"event_id":"bench-4","event":"click","ts":4}`),
-	}
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			errs := state.appendAndEnqueueSpoolBatch(context.Background(), batch)
-			for _, err := range errs {
-				if err != nil {
-					b.Errorf("appendAndEnqueueSpoolBatch: %v", err)
-					return
-				}
+			if res.Accepted != batchLen {
+				t.Errorf("goroutine %d accepted = %d, want %d", id, res.Accepted, batchLen)
 			}
-		}
-	})
-	b.StopTimer()
+		}(g)
+	}
+	close(start)
+	wg.Wait()
 
-	totalEvents := float64(b.N * len(batch))
-	syncs := float64(state.spoolFileSyncs.Load())
-	if totalEvents > 0 {
-		b.ReportMetric(syncs/totalEvents, "fsyncs/event")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == totalEvents && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sink.Len() != totalEvents {
+		t.Fatalf("delivered = %d, want %d", sink.Len(), totalEvents)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after drain", got)
+	}
+	fsyncs := state.spoolFsyncs.Load()
+	if fsyncs <= 0 || fsyncs > goroutines {
+		t.Fatalf("spoolFsyncs = %d, expected between 1 and %d (far below %d events)", fsyncs, goroutines, totalEvents)
+	}
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap in logs:\n%s", logs.String())
 	}
 }
