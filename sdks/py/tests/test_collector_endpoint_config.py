@@ -1,5 +1,11 @@
+import contextlib
+import gzip
+import json
+from types import SimpleNamespace
+
 import pytest
 
+from loza import Params
 from loza.core.client import Logger as ClientLogger
 from loza.core.config import Config
 from loza.core.http_client import CollectorClient
@@ -14,6 +20,60 @@ def test_collector_base_url_targets_ingest_route(logger_type):
     sink = next(sink for sink in logger._config.sinks if isinstance(sink, HTTPBatchSink))
 
     assert sink.endpoint == "https://collector.example/events"
+
+
+@pytest.mark.parametrize(
+    ("environment", "wire_header"),
+    [
+        ("production", b"production"),
+        ("测试", "测试".encode("utf-8")),
+        ("café", "café".encode("utf-8")),
+        ("", None),
+        ("\r\n", None),
+        ("env\x00name", None),
+        ("env\x7fname", None),
+        ("env\tname", None),
+        (" env", None),
+        ("env\u00a0", None),
+    ],
+)
+def test_default_collector_sink_binds_configured_environment(environment, wire_header, monkeypatch):
+    config = (
+        Config.production("checkout").with_environment(environment).with_collector_endpoint("https://collector.example")
+    )
+    logger = Logger(config)
+
+    seen = []
+
+    def capture_request(request, _timeout, _endpoint):
+        value = request.get_header("X-loza-env")
+        data = gzip.decompress(request.data) if request.get_header("Content-encoding") == "gzip" else request.data
+        event = json.loads(data)["events"][0]
+        seen.append((value.encode("latin-1") if value is not None else None, event.get("environment")))
+        response = SimpleNamespace(
+            status=202,
+            getcode=lambda: 202,
+            headers={},
+            read=lambda: b'{"request_id":"fixture","status":"accepted","accepted":1,"rejected":0,"invalid":0}',
+        )
+        return contextlib.nullcontext(response)
+
+    monkeypatch.setattr("loza.sinks.httpbatch.httpbatch._open_with_redirect_guard", capture_request)
+    ctx = logger.start_event(Params(event="checkout.completed"))
+    logger.finish(ctx, "success")
+    logger.emit(ctx)
+    logger.flush()
+
+    assert seen == [(wire_header, environment or None)]
+
+
+def test_explicit_collector_sink_keeps_its_headers():
+    sink = HTTPBatchSink("https://collector.example/events", headers={"X-Loza-Env": "custom"})
+    config = Config.production("checkout").with_collector_endpoint("https://collector.example").with_sink(sink)
+    logger = Logger(config)
+
+    assert sink in logger._config.sinks
+    assert sink.headers == {"X-Loza-Env": "custom"}
 
 
 @pytest.mark.parametrize(
