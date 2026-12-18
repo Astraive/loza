@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/astraive/loza/collector/internal/processing"
 )
 
 const (
@@ -1136,7 +1138,7 @@ func (s *collectorState) processSpoolBatch(batch []spoolDelivery) bool {
 
 		s.sinkHealthy.Store(false)
 		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
-		if result.DLQWritten || s.maybeWriteDLQ(item.payload, result.Err) {
+		if !errors.Is(result.Err, processing.ErrDedupeInFlight) && (result.DLQWritten || s.maybeWriteDLQ(item.payload, result.Err)) {
 			s.markSpoolDelivered(item)
 			continue
 		}
@@ -1176,19 +1178,15 @@ func (s *collectorState) retrySpoolEvent(item spoolDelivery, backoff, maxBackoff
 			s.metrics.sinkWriteErrors.Add(int64(failures))
 		}
 
-		if result.Err == nil && !result.Deduped {
+		if result.Err == nil {
 			s.sinkHealthy.Store(true)
 			s.markSpoolDelivered(item)
 			return true
 		}
 
-		deliveryErr := result.Err
-		if deliveryErr == nil && result.Deduped {
-			deliveryErr = errors.New("spool retry blocked by dedupe reservation")
-		}
 		s.sinkHealthy.Store(false)
-		logJSON("error", "spool_delivery_failed", map[string]any{"error": deliveryErr.Error()})
-		if result.DLQWritten || s.maybeWriteDLQ(raw, deliveryErr) {
+		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
+		if !errors.Is(result.Err, processing.ErrDedupeInFlight) && (result.DLQWritten || s.maybeWriteDLQ(raw, result.Err)) {
 			s.markSpoolDelivered(item)
 			return true
 		}

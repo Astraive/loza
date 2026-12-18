@@ -235,7 +235,179 @@ func TestProcessorDedupeReleasesReservationOnFailedDeliveryWithoutDLQ(t *testing
 			t.Fatalf("expected second attempt after durable DLQ to dedupe, got %+v", second)
 		}
 	})
+
+	t.Run("Process distinguishes in-flight reservation from committed delivery", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		primary := &blockingTestSink{
+			entered: entered,
+			release: release,
+		}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-inflight-1","event":"a"}`)
+		firstDone := make(chan Result, 1)
+		go func() {
+			firstDone <- p.Process(context.Background(), raw)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first delivery did not enter sink")
+		}
+
+		// While attempt 1 is still in-flight, attempt 2 must NOT report Accepted+Deduped.
+		second := p.Process(context.Background(), raw)
+		if !errors.Is(second.Err, ErrDedupeInFlight) || second.Accepted || second.Deduped {
+			t.Fatalf("expected ErrDedupeInFlight while attempt 1 is in-flight, got %+v", second)
+		}
+
+		// Allow attempt 1 to succeed and commit.
+		close(release)
+		first := <-firstDone
+		if first.Err != nil || !first.Accepted || first.Deduped {
+			t.Fatalf("expected first attempt to succeed, got %+v", first)
+		}
+
+		// After commit, attempt 3 must be deduped as committed.
+		third := p.Process(context.Background(), raw)
+		if third.Err != nil || !third.Accepted || !third.Deduped {
+			t.Fatalf("expected post-commit duplicate to be deduped, got %+v", third)
+		}
+	})
+
+	t.Run("ProcessBatch links same-batch duplicates to leader outcome", func(t *testing.T) {
+		primary := &fakeSink{errs: []error{errors.New("transient batch failure")}}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-same-batch-1","event":"a"}`)
+		resFail := p.ProcessBatch(context.Background(), [][]byte{raw, raw})
+		if len(resFail) != 2 {
+			t.Fatalf("expected 2 results, got %d", len(resFail))
+		}
+		if resFail[0].Err == nil || resFail[0].Accepted || resFail[1].Err == nil || resFail[1].Accepted || resFail[1].Deduped {
+			t.Fatalf("expected both copies to fail when leader fails without DLQ, got %+v", resFail)
+		}
+
+		// Retry batch now succeeds: leader delivers and second copy is deduped.
+		resOK := p.ProcessBatch(context.Background(), [][]byte{raw, raw})
+		if resOK[0].Err != nil || !resOK[0].Accepted || resOK[0].Deduped {
+			t.Fatalf("expected leader to deliver on retry, got %+v", resOK[0])
+		}
+		if resOK[1].Err != nil || !resOK[1].Accepted || !resOK[1].Deduped {
+			t.Fatalf("expected second copy to dedupe after leader committed, got %+v", resOK[1])
+		}
+	})
+
+	t.Run("Redis dedupe distinguishes pending, released, and committed with token-checked CAS", func(t *testing.T) {
+		mr := miniredis.RunT(t)
+		primary := &fakeSink{errs: []error{errors.New("transient redis-backed failure")}}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DedupeBackend:       "redis",
+			DedupeRedisAddr:     mr.Addr(),
+			DedupeRedisPrefix:   "dedupe:",
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		// 1. Pre-existing pending reservation (simulating another in-flight or crashed worker)
+		// must return ErrDedupeInFlight rather than Accepted+Deduped.
+		if err := mr.Set("dedupe:evt-redis-1", "pending:other-worker:1"); err != nil {
+			t.Fatalf("seed pending redis key: %v", err)
+		}
+		raw := []byte(`{"event_id":"evt-redis-1","event":"a"}`)
+		inFlight := p.Process(context.Background(), raw)
+		if !errors.Is(inFlight.Err, ErrDedupeInFlight) || inFlight.Accepted || inFlight.Deduped {
+			t.Fatalf("expected ErrDedupeInFlight for pending redis key, got %+v", inFlight)
+		}
+
+		// 2. Stale release with wrong token must NOT delete the other worker's pending key.
+		p.releaseDedupe(context.Background(), dedupeReservation{
+			key:        "evt-redis-1",
+			redisToken: "pending:stale-worker:99",
+		})
+		if !mr.Exists("dedupe:evt-redis-1") {
+			t.Fatal("stale release must not delete another worker's pending key")
+		}
+
+		// 3. Clear the foreign pending key; attempt 1 fails -> releases its own key.
+		mr.Del("dedupe:evt-redis-1")
+		failed := p.Process(context.Background(), raw)
+		if failed.Err == nil || failed.Accepted {
+			t.Fatalf("expected first delivery failure, got %+v", failed)
+		}
+		if mr.Exists("dedupe:evt-redis-1") {
+			t.Fatal("failed delivery without DLQ must release its own pending redis key")
+		}
+
+		// 4. Retry succeeds -> commits key as "committed".
+		okRes := p.Process(context.Background(), raw)
+		if okRes.Err != nil || !okRes.Accepted || okRes.Deduped {
+			t.Fatalf("expected retry to succeed, got %+v", okRes)
+		}
+		val, err := mr.Get("dedupe:evt-redis-1")
+		if err != nil || val != redisDedupeCommittedValue {
+			t.Fatalf("expected committed marker in redis, got val=%q err=%v", val, err)
+		}
+
+		// 5. Stale release must NOT delete a committed key.
+		p.releaseDedupe(context.Background(), dedupeReservation{
+			key:        "evt-redis-1",
+			redisToken: "pending:stale-worker:100",
+		})
+		if val, err := mr.Get("dedupe:evt-redis-1"); err != nil || val != redisDedupeCommittedValue {
+			t.Fatalf("committed marker must survive stale release, got val=%q err=%v", val, err)
+		}
+
+		// 6. Subsequent duplicate hits committed marker and dedupes cleanly.
+		dup := p.Process(context.Background(), raw)
+		if dup.Err != nil || !dup.Accepted || !dup.Deduped {
+			t.Fatalf("expected post-commit duplicate to dedupe, got %+v", dup)
+		}
+	})
 }
+
+type blockingTestSink struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingTestSink) Name() string { return "blocking" }
+func (s *blockingTestSink) WriteEvent(context.Context, []byte, *collectorevent.Event) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return nil
+}
+func (s *blockingTestSink) Flush(context.Context) error { return nil }
+func (s *blockingTestSink) Close(context.Context) error { return nil }
 
 func TestProcessorBestEffortUsesSecondarySuccess(t *testing.T) {
 	primary := &fakeSink{errs: []error{errors.New("primary failed")}}

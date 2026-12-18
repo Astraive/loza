@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/processing"
 	"golang.org/x/time/rate"
@@ -1918,7 +1919,9 @@ func TestSpoolRetryWithDedupeEnabledDoesNotDiscardFailedRecord(t *testing.T) {
 	}
 }
 
-func TestSpoolRetryWithStaleDedupeReservationDoesNotAdvanceCheckpoint(t *testing.T) {
+func TestSpoolStartupReplayWithUncommittedDedupeMarkerDoesNotCheckpoint(t *testing.T) {
+	mr := miniredis.RunT(t)
+
 	cfg := testCollectorConfig()
 	cfg.reliabilityMode = "spool"
 	cfg.spoolDir = t.TempDir()
@@ -1926,13 +1929,29 @@ func TestSpoolRetryWithStaleDedupeReservationDoesNotAdvanceCheckpoint(t *testing
 	cfg.maxSpoolBytes = 1024 * 1024
 	cfg.deliveryQueueSize = 16
 	cfg.maxQueueBytes = 1024 * 1024
-	cfg.dlqEnabled = false
+	cfg.dlqEnabled = true
+	cfg.dlqPath = filepath.Join(t.TempDir(), "dlq.ndjson")
 	cfg.dedupeEnabled = true
 	cfg.dedupeKey = "event_id"
-	cfg.dedupeWindow = 60 * time.Millisecond
+	cfg.dedupeWindow = time.Minute
+	cfg.dedupeBackend = "redis"
+	cfg.dedupeRedisAddr = mr.Addr()
+	cfg.dedupeRedisPrefix = "replay:dedupe:"
 	cfg.retryEnabled = false
 	cfg.retryInitialBackoff = 10 * time.Millisecond
 	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	ev := `{"event_id":"startup-uncommitted-1","event":"must-not-checkpoint-unconfirmed"}`
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, []byte(ev+"\n"), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Simulate a crashed process that reserved the dedupe key in Redis before
+	// sink delivery completed (uncommitted pending marker).
+	if err := mr.Set("replay:dedupe:startup-uncommitted-1", "pending:crashed-instance:1"); err != nil {
+		t.Fatalf("seed pending redis marker: %v", err)
+	}
 
 	sink := &capturedSink{}
 	state := &collectorState{
@@ -1946,36 +1965,114 @@ func TestSpoolRetryWithStaleDedupeReservationDoesNotAdvanceCheckpoint(t *testing
 	state.spoolHealthy.Store(true)
 	state.diskHealthy.Store(true)
 
-	if err := state.ensureProcessor(); err != nil {
-		t.Fatalf("ensureProcessor: %v", err)
-	}
 	if err := state.initReliability(); err != nil {
-		t.Fatalf("initReliability: %v", err)
+		t.Fatalf("init reliability: %v", err)
 	}
 	defer state.closeReliability()
 
-	ev := []byte(`{"event_id":"stale-dedupe-1","event":"must-wait-for-delivery"}`)
-	// Pre-populate a dedupe entry to simulate a stale dedupe reservation that could not be cleared.
-	seedRes, err := state.processWithProcessor(context.Background(), ev)
-	if err != nil || !seedRes.Accepted {
-		t.Fatalf("seed dedupe reservation: res=%+v err=%v", seedRes, err)
+	// Wait through several retry cycles: startup replay must NOT advance the
+	// checkpoint or dump the in-flight record to DLQ while the marker is pending.
+	time.Sleep(80 * time.Millisecond)
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("expected 0 deliveries while pending marker is active, got %d", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got == 0 {
+		t.Fatalf("startup replay must not checkpoint uncommitted record while pending marker is active")
+	}
+	if _, err := os.Stat(cfg.dlqPath); err == nil {
+		rawDLQ, _ := os.ReadFile(cfg.dlqPath)
+		if len(bytes.TrimSpace(rawDLQ)) > 0 {
+			t.Fatalf("in-flight dedupe conflict must not prematurely write to DLQ, got %s", string(rawDLQ))
+		}
 	}
 
-	item, err := state.appendSpool(ev)
-	if err != nil {
-		t.Fatalf("appendSpool: %v", err)
+	// Once the stale pending marker expires/clears, startup replay must deliver
+	// the record once, commit the dedupe marker, and compact the spool.
+	mr.Del("replay:dedupe:startup-uncommitted-1")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
-	// retrySpoolEvent must not advance the checkpoint on a dedupe hit; it must
-	// wait until the reservation expires and actual delivery succeeds.
-	ok := state.retrySpoolEvent(item, cfg.retryInitialBackoff, cfg.retryMaxBackoff)
-	if !ok {
-		t.Fatalf("expected retrySpoolEvent to succeed once dedupe reservation expired")
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("sink deliveries = %d, want 1 after pending marker cleared", got)
 	}
-	if got := sink.Len(); got != 2 {
-		t.Fatalf("sink deliveries = %d, want 2 (1 seed + 1 confirmed retry delivery)", got)
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after confirmed delivery", got)
 	}
-	if state.metrics.spoolBytes.Load() != 0 {
-		t.Fatalf("spoolBytes = %d, want 0 after confirmed retry delivery", state.metrics.spoolBytes.Load())
+	if val, err := mr.Get("replay:dedupe:startup-uncommitted-1"); err != nil || val != "committed" {
+		t.Fatalf("expected committed redis marker after delivery, got val=%q err=%v", val, err)
+	}
+}
+
+func TestSpoolStartupReplayWithCommittedDedupeMarkerCheckpointsWithoutRedelivery(t *testing.T) {
+	mr := miniredis.RunT(t)
+
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.dedupeBackend = "redis"
+	cfg.dedupeRedisAddr = mr.Addr()
+	cfg.dedupeRedisPrefix = "replay:dedupe:"
+	cfg.retryEnabled = false
+
+	ev := `{"event_id":"startup-committed-1","event":"already-delivered-before-crash"}`
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	if err := os.WriteFile(spoolPath, []byte(ev+"\n"), 0o600); err != nil {
+		t.Fatalf("seed spool: %v", err)
+	}
+
+	// Simulate a crash after durable sink delivery committed the dedupe marker
+	// but before .pos was flushed.
+	if err := mr.Set("replay:dedupe:startup-committed-1", "committed"); err != nil {
+		t.Fatalf("seed committed redis marker: %v", err)
+	}
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := sink.Len(); got != 0 {
+		t.Fatalf("sink deliveries = %d, want 0 (already committed before crash)", got)
+	}
+	if got := state.metrics.spoolBytes.Load(); got != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after checkpointing committed replay", got)
 	}
 }

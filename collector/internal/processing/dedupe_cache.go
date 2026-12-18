@@ -3,6 +3,7 @@ package processing
 import (
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,9 +15,30 @@ const (
 	dedupeExpireScanLimit = 16
 )
 
+// DedupeReserveStatus describes the outcome of attempting to reserve a dedupe key.
+type DedupeReserveStatus uint8
+
+const (
+	// DedupeReserved indicates the caller acquired a new in-flight reservation.
+	DedupeReserved DedupeReserveStatus = iota
+	// DedupeCommitted indicates the key was already durably committed within the window.
+	DedupeCommitted
+	// DedupeInFlight indicates another delivery attempt holds an uncommitted reservation.
+	DedupeInFlight
+)
+
+type dedupeEntryState uint8
+
+const (
+	dedupeStatePending dedupeEntryState = iota + 1
+	dedupeStateCommitted
+)
+
 type dedupeEntry struct {
 	key    string
 	seenAt time.Time
+	state  dedupeEntryState
+	token  uint64
 	prev   *dedupeEntry
 	next   *dedupeEntry
 }
@@ -59,9 +81,10 @@ func (s *dedupeShard) removeLocked(e *dedupeEntry) {
 // MemoryDedupeCache is a thread-safe, sharded, bounded in-memory deduplication
 // cache with insertion-ordered oldest-first eviction and exact TTL checks.
 type MemoryDedupeCache struct {
-	initOnce sync.Once
-	shards   []dedupeShard
-	now      func() time.Time
+	initOnce  sync.Once
+	shards    []dedupeShard
+	now       func() time.Time
+	nextToken atomic.Uint64
 }
 
 // NewMemoryDedupeCache constructs a sharded bounded in-memory dedupe cache.
@@ -158,18 +181,75 @@ func (c *MemoryDedupeCache) SeenBefore(value string, window time.Duration) bool 
 	entry := &dedupeEntry{
 		key:    value,
 		seenAt: now,
+		state:  dedupeStateCommitted,
 	}
 	shard.pushBackLocked(entry)
 	shard.entries[value] = entry
 	return false
 }
 
-// Delete removes value from the cache if present so a failed delivery without
-// durable storage does not leave a stale dedupe reservation that suppresses
-// retries.
-func (c *MemoryDedupeCache) Delete(value string) {
-	if c == nil || strings.TrimSpace(value) == "" {
-		return
+// Reserve attempts to acquire an in-flight dedupe reservation for value within
+// window. It returns:
+//   - (token, DedupeReserved) when the caller acquired a fresh pending reservation,
+//   - (0, DedupeCommitted) when value was already durably committed within window,
+//   - (0, DedupeInFlight) when another attempt holds an uncommitted reservation.
+func (c *MemoryDedupeCache) Reserve(value string, window time.Duration) (uint64, DedupeReserveStatus) {
+	if c == nil || strings.TrimSpace(value) == "" || window <= 0 {
+		return 0, DedupeReserved
+	}
+	c.ensureInit()
+
+	shardIdx := fnv1a64(value) % uint64(len(c.shards))
+	shard := &c.shards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	now := c.now()
+
+	for steps := 0; steps < dedupeExpireScanLimit && shard.head != nil; steps++ {
+		if now.Sub(shard.head.seenAt) <= window {
+			break
+		}
+		shard.removeLocked(shard.head)
+	}
+
+	if shard.entries != nil {
+		if entry, ok := shard.entries[value]; ok {
+			if now.Sub(entry.seenAt) <= window {
+				if entry.state == dedupeStatePending {
+					return 0, DedupeInFlight
+				}
+				return 0, DedupeCommitted
+			}
+			shard.removeLocked(entry)
+		}
+	} else {
+		shard.entries = make(map[string]*dedupeEntry)
+	}
+
+	for len(shard.entries) >= shard.maxEntries && shard.head != nil {
+		shard.removeLocked(shard.head)
+	}
+
+	token := c.nextToken.Add(1)
+	entry := &dedupeEntry{
+		key:    value,
+		seenAt: now,
+		state:  dedupeStatePending,
+		token:  token,
+	}
+	shard.pushBackLocked(entry)
+	shard.entries[value] = entry
+	return token, DedupeReserved
+}
+
+// Commit marks the in-flight reservation identified by (value, token) as
+// durably committed. It returns false without modifying the cache if the entry
+// is missing or owned by a different token.
+func (c *MemoryDedupeCache) Commit(value string, token uint64) bool {
+	if c == nil || strings.TrimSpace(value) == "" || token == 0 {
+		return false
 	}
 	c.ensureInit()
 
@@ -180,11 +260,40 @@ func (c *MemoryDedupeCache) Delete(value string) {
 	defer shard.mu.Unlock()
 
 	if shard.entries == nil {
-		return
+		return false
 	}
-	if entry, ok := shard.entries[value]; ok {
-		shard.removeLocked(entry)
+	entry, ok := shard.entries[value]
+	if !ok || entry.token != token {
+		return false
 	}
+	entry.state = dedupeStateCommitted
+	return true
+}
+
+// Release removes the in-flight reservation identified by (value, token) if
+// and only if it is still pending and owned by token. Committed entries and
+// reservations owned by other callers are never removed.
+func (c *MemoryDedupeCache) Release(value string, token uint64) bool {
+	if c == nil || strings.TrimSpace(value) == "" || token == 0 {
+		return false
+	}
+	c.ensureInit()
+
+	shardIdx := fnv1a64(value) % uint64(len(c.shards))
+	shard := &c.shards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if shard.entries == nil {
+		return false
+	}
+	entry, ok := shard.entries[value]
+	if !ok || entry.token != token || entry.state != dedupeStatePending {
+		return false
+	}
+	shard.removeLocked(entry)
+	return true
 }
 
 // Len returns the total number of entries currently stored across all shards.
