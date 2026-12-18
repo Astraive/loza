@@ -22,6 +22,7 @@ import (
 
 var ErrInvalidEvent = errors.New("invalid event payload: expected JSON object")
 var ErrDedupeUnavailable = errors.New("dedupe backend unavailable")
+var ErrDLQDisabled = errors.New("dlq is disabled")
 var ErrEventTooLargeAfterGovernance = errors.New("event exceeds max_event_bytes after collector governance")
 var compiledPatternCache sync.Map
 
@@ -93,6 +94,7 @@ type Config struct {
 	DLQOnSecondaryFail      bool
 	DLQOnFallbackFail       bool
 	DLQOnPolicyFail         bool
+	DurabilitySync          bool
 	DedupeEnabled           bool
 	DedupeKey               string
 	DedupeWindow            time.Duration
@@ -180,13 +182,15 @@ func (o DeliveryOutcome) FirstError() error {
 }
 
 type Result struct {
-	Accepted    bool
-	Invalid     bool
-	Quarantined bool
-	Deduped     bool
-	DLQWritten  bool
-	Outcome     DeliveryOutcome
-	Err         error
+	Accepted      bool
+	Invalid       bool
+	Quarantined   bool
+	Deduped       bool
+	DLQWritten    bool
+	DLQErr        error
+	QuarantineErr error
+	Outcome       DeliveryOutcome
+	Err           error
 }
 
 // appendWriter is the minimal file surface used by the DLQ and quarantine
@@ -195,6 +199,17 @@ type Result struct {
 type appendWriter interface {
 	Write([]byte) (int, error)
 	Close() error
+}
+
+type appendSyncer interface {
+	Sync() error
+}
+
+func syncAppendWriter(f appendWriter) error {
+	if s, ok := f.(appendSyncer); ok {
+		return s.Sync()
+	}
+	return nil
 }
 
 type Processor struct {
@@ -215,23 +230,16 @@ type Processor struct {
 	dedupePrefix    string
 }
 
-// appendAll writes the whole buffer to an O_APPEND file, retrying failures.
+// appendAllLockedWithWait writes the whole buffer to an O_APPEND file while
+// the caller holds the mutex protecting f, retrying failures.
 //
 // Because the file is opened with O_APPEND, every successful Write appends to
 // the end of the file. If a Write reports a partial byte count n together
 // with an error, those n bytes are already persisted. Re-writing the entire
 // buffer from the start (the previous behaviour) duplicates that prefix and
 // corrupts the JSONL record. Each attempt therefore writes only the suffix
-// that has not been persisted yet. mu serializes the entire logical append,
-// including retries, and maxAttempts bounds the retries.
-func appendAll(f appendWriter, mu *sync.Mutex, data []byte) error {
-	mu.Lock()
-	defer mu.Unlock()
-	return appendAllLockedWithWait(f, data, time.Sleep)
-}
-
-// appendAllLockedWithWait retries one logical append while the caller holds the
-// mutex protecting f.
+// that has not been persisted yet. The caller's mutex serializes the entire
+// logical append, including retries, and maxAttempts bounds the retries.
 func appendAllLockedWithWait(f appendWriter, data []byte, wait func(time.Duration)) error {
 	const maxAttempts = 3
 
@@ -335,11 +343,14 @@ func (p *Processor) Close() error {
 	}
 	p.dlqErr = nil
 	p.dlqMu.Unlock()
+	p.quarantineMu.Lock()
 	if p.quarantineFile != nil {
 		if err := p.quarantineFile.Close(); err != nil {
 			errs = append(errs, err.Error())
 		}
+		p.quarantineFile = nil
 	}
+	p.quarantineMu.Unlock()
 	if p.redisClient != nil {
 		if err := p.redisClient.Close(); err != nil {
 			errs = append(errs, err.Error())
@@ -397,8 +408,13 @@ const maxParallelSinkFanout = 16
 // returned Result is final and the event must not be delivered to sinks.
 func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte, Result, bool) {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
-		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-		return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+		dlqErr := p.writeDLQ(raw, ErrInvalidEvent)
+		return nil, Result{
+			Invalid:    true,
+			Err:        ErrInvalidEvent,
+			DLQWritten: dlqErr == nil,
+			DLQErr:     dlqErr,
+		}, false
 	}
 
 	schemaMode := strings.ToLower(p.cfg.Schema.Mode)
@@ -424,8 +440,13 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 			case "reject", "enforce":
 				return nil, Result{Invalid: true, Err: schemaErr}, false
 			case "quarantine":
-				p.writeQuarantine(raw, schemaErr)
-				return nil, Result{Accepted: true, Quarantined: true, Err: schemaErr}, false
+				qErr := p.writeQuarantine(raw, schemaErr)
+				return nil, Result{
+					Accepted:      qErr == nil,
+					Quarantined:   true,
+					QuarantineErr: qErr,
+					Err:           schemaErr,
+				}, false
 			}
 		}
 		// Fail closed in every active privacy mode if JSON cannot be decoded.
@@ -451,8 +472,13 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 			raw = ev.Raw
 		}
 		if p.cfg.ValidateJSONObjects {
-			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-			return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+			dlqErr := p.writeDLQ(raw, ErrInvalidEvent)
+			return nil, Result{
+				Invalid:    true,
+				DLQWritten: dlqErr == nil,
+				DLQErr:     dlqErr,
+				Err:        ErrInvalidEvent,
+			}, false
 		}
 		privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
 		if privacyMode != "" && privacyMode != "off" {
@@ -482,8 +508,13 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 					qRaw = marshaled
 				}
 			}
-			p.writeQuarantine(qRaw, err)
-			return nil, Result{Accepted: true, Quarantined: true, Err: err}, false
+			qErr := p.writeQuarantine(qRaw, err)
+			return nil, Result{
+				Accepted:      qErr == nil,
+				Quarantined:   true,
+				QuarantineErr: qErr,
+				Err:           err,
+			}, false
 		}
 	}
 
@@ -570,14 +601,16 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 	} else {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
-	dlqWritten := false
-	if p.shouldWriteDLQ(outcome) {
-		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
+	var dlqWritten bool
+	var dlqErr error
+	if p.shouldWriteDLQ(outcome) && ctx.Err() == nil {
+		dlqErr = p.writeDLQ(prepared, outcome.FirstError())
+		dlqWritten = dlqErr == nil
 	}
 	if err != nil {
-		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+		return Result{Outcome: outcome, Err: err, DLQWritten: dlqWritten, DLQErr: dlqErr}
 	}
-	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	return Result{Accepted: true, Outcome: outcome, DLQWritten: dlqWritten, DLQErr: dlqErr}
 }
 
 // ProcessParsed processes an already-decoded ParsedEvent through schema
@@ -598,14 +631,16 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 	} else {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
 	}
-	dlqWritten := false
-	if p.shouldWriteDLQ(outcome) {
-		dlqWritten = p.writeDLQ(prepared, outcome.FirstError())
+	var dlqWritten bool
+	var dlqErr error
+	if p.shouldWriteDLQ(outcome) && ctx.Err() == nil {
+		dlqErr = p.writeDLQ(prepared, outcome.FirstError())
+		dlqWritten = dlqErr == nil
 	}
 	if err != nil {
-		return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+		return Result{Outcome: outcome, Err: err, DLQWritten: dlqWritten, DLQErr: dlqErr}
 	}
-	return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	return Result{Accepted: true, Outcome: outcome, DLQWritten: dlqWritten, DLQErr: dlqErr}
 }
 
 // ProcessBatch validates, redacts, and deduplicates each event in raws, then
@@ -639,15 +674,17 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	for di, origIdx := range deliverIndices {
 		outcome := outcomes[di]
 		err := errs[di]
-		dlqWritten := false
-		if p.shouldWriteDLQ(outcome) {
-			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
+		var dlqWritten bool
+		var dlqErr error
+		if p.shouldWriteDLQ(outcome) && ctx.Err() == nil {
+			dlqErr = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
+			dlqWritten = dlqErr == nil
 		}
 		if err != nil {
-			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, DLQErr: dlqErr, Err: err}
 			continue
 		}
-		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, DLQErr: dlqErr, Outcome: outcome}
 	}
 	return results
 }
@@ -683,15 +720,17 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 	for di, origIdx := range deliverIndices {
 		outcome := outcomes[di]
 		err := errs[di]
-		dlqWritten := false
-		if p.shouldWriteDLQ(outcome) {
-			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
+		var dlqWritten bool
+		var dlqErr error
+		if p.shouldWriteDLQ(outcome) && ctx.Err() == nil {
+			dlqErr = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
+			dlqWritten = dlqErr == nil
 		}
 		if err != nil {
-			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+			results[origIdx] = Result{Outcome: outcome, DLQWritten: dlqWritten, DLQErr: dlqErr, Err: err}
 			continue
 		}
-		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, DLQErr: dlqErr, Outcome: outcome}
 	}
 
 	return results
@@ -795,10 +834,7 @@ func (p *Processor) validateSchemaParsed(ev *ParsedEvent) error {
 	return nil
 }
 
-func (p *Processor) writeQuarantine(raw []byte, err error) {
-	if p.quarantineFile == nil {
-		return
-	}
+func (p *Processor) writeQuarantine(raw []byte, err error) error {
 	errMsg := "schema_validation_failed"
 	if err != nil {
 		errMsg = err.Error()
@@ -811,7 +847,7 @@ func (p *Processor) writeQuarantine(raw []byte, err error) {
 	b, mErr := json.Marshal(record)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] quarantine marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
-		return
+		return fmt.Errorf("marshal quarantine record: %w", mErr)
 	}
 
 	// Build the newline-terminated JSONL record that gets appended.
@@ -819,9 +855,21 @@ func (p *Processor) writeQuarantine(raw []byte, err error) {
 	copy(data, b)
 	data[len(b)] = '\n'
 
-	if err := appendAll(p.quarantineFile, &p.quarantineMu, data); err != nil {
-		fmt.Fprintf(os.Stderr, "[FATAL] quarantine write failed after 3 attempts: %v, event: %s\n", err, string(raw))
+	p.quarantineMu.Lock()
+	if p.quarantineFile == nil {
+		p.quarantineMu.Unlock()
+		return os.ErrClosed
 	}
+	writeErr := appendAllLockedWithWait(p.quarantineFile, data, time.Sleep)
+	if writeErr == nil && p.cfg.DurabilitySync {
+		writeErr = syncAppendWriter(p.quarantineFile)
+	}
+	p.quarantineMu.Unlock()
+	if writeErr != nil {
+		fmt.Fprintf(os.Stderr, "[FATAL] quarantine write failed after 3 attempts: %v, event: %s\n", writeErr, string(raw))
+		return writeErr
+	}
+	return nil
 }
 
 func (p *Processor) normalizedDeliveryPolicy() string {
@@ -1533,13 +1581,13 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (p *Processor) writeDLQ(raw []byte, err error) bool {
+func (p *Processor) writeDLQ(raw []byte, err error) error {
 	return p.writeDLQWithWait(raw, err, time.Sleep)
 }
 
-func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) bool {
+func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Duration)) error {
 	if !p.cfg.DLQEnabled {
-		return false
+		return ErrDLQDisabled
 	}
 	errMsg := "delivery_failed"
 	if err != nil {
@@ -1553,7 +1601,7 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	b, mErr := json.Marshal(record)
 	if mErr != nil {
 		fmt.Fprintf(os.Stderr, "[FATAL] DLQ marshal failed: %v, raw event lost: %s\n", mErr, string(raw))
-		return false
+		return fmt.Errorf("marshal dlq record: %w", mErr)
 	}
 	data := make([]byte, len(b)+1)
 	copy(data, b)
@@ -1564,9 +1612,12 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 	if writeErr == nil {
 		if p.dlqFile == nil {
 			p.dlqMu.Unlock()
-			return false
+			return os.ErrClosed
 		}
 		writeErr = appendAllLockedWithWait(p.dlqFile, data, wait)
+		if writeErr == nil && p.cfg.DurabilitySync {
+			writeErr = syncAppendWriter(p.dlqFile)
+		}
 	}
 	p.dlqMu.Unlock()
 	if writeErr != nil {
@@ -1574,12 +1625,12 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 		if p.cfg.OnDLQWriteFail != nil {
 			p.cfg.OnDLQWriteFail(1)
 		}
-		return false
+		return writeErr
 	}
 	if p.cfg.OnDLQWrite != nil {
 		p.cfg.OnDLQWrite(1)
 	}
-	return true
+	return nil
 }
 
 // maxDedupeEntries caps the in-memory dedupe cache to prevent unbounded growth.
@@ -1621,15 +1672,15 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 
 // WriteDLQ writes a raw event to the DLQ if DLQ is enabled.
 // This is exposed so that spool delivery can fall back to DLQ on failure.
-func (p *Processor) WriteDLQ(raw []byte, err error) {
+func (p *Processor) WriteDLQ(raw []byte, err error) error {
 	if !p.cfg.DLQEnabled {
-		return
+		return ErrDLQDisabled
 	}
 	dlqErr := err
 	if dlqErr == nil {
 		dlqErr = fmt.Errorf("spool delivery error")
 	}
-	p.writeDLQ(raw, dlqErr)
+	return p.writeDLQ(raw, dlqErr)
 }
 
 // isDiskFullErr checks whether an error indicates a full disk.

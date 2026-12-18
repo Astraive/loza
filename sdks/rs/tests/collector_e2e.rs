@@ -25,15 +25,22 @@ fn collector_health() -> bool {
 }
 
 fn send_raw_envelope(envelope: &Value) -> (u16, String) {
+    send_raw_envelope_with_env(envelope, None)
+}
+
+fn send_raw_envelope_with_env(envelope: &Value, env_header: Option<&str>) -> (u16, String) {
     let client = HTTPClient::with_timeout_ms(5_000);
     let body = serde_json::to_vec(envelope).unwrap();
-    let req = HTTPRequest::new("POST", format!("{}/events", collector_url()))
+    let mut req = HTTPRequest::new("POST", format!("{}/events", collector_url()))
         .with_header(
             "Authorization",
             format!("Bearer {}", env::var("LOZA_API_KEY").unwrap_or_default()),
         )
         .with_header("Content-Type", "application/json")
         .with_body(body);
+    if let Some(env_val) = env_header {
+        req = req.with_header("X-Loza-Env", env_val);
+    }
     let resp = client.send(&req).unwrap();
     (resp.status_code, resp.body)
 }
@@ -359,7 +366,9 @@ fn full_sdk_flow_emit_to_collector() {
     assert!(collector_health());
 
     // 1. Init logger with collector endpoint (auto-wires HttpBatchSink)
-    let logger = New(Config::production("e2e_full_flow").with_collector_endpoint(COLLECTOR_URL));
+    let logger = New(Config::production("e2e_full_flow")
+        .with_environment("live")
+        .with_collector_endpoint(COLLECTOR_URL));
 
     // 2. Start an event
     let mut ctx = logger.start_event(
@@ -387,7 +396,7 @@ fn full_sdk_flow_emit_to_collector() {
     let envelope = client.envelope(&[payload]);
     client.validate_envelope(&envelope).expect("envelope valid");
 
-    let (status, body) = send_raw_envelope(&envelope);
+    let (status, body) = send_raw_envelope_with_env(&envelope, Some("live"));
     assert_eq!(status, 202, "collector returned {status}: {body}");
 
     let resp: Value = serde_json::from_str(&body).unwrap();

@@ -367,6 +367,7 @@ type collectorState struct {
 	deliveryQueue            chan spoolDelivery
 	deliverySlots            chan struct{}
 	deliverySpace            chan struct{}
+	deliveryStop             chan struct{}
 	ingestClosed             bool
 	deliveryWG               sync.WaitGroup
 	spoolFileSyncs           atomic.Int64

@@ -67,6 +67,8 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e',
+      headers: { 'X-Loza-Env': 'live' },
       batchSize: 1,        // flush immediately
       flushIntervalMs: 100,
       retries: 2,
@@ -79,6 +81,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
 
     const loza = createLoza({
       service: 'loza-js-e2e',
+      environment: 'live',
       sink,
     });
 
@@ -116,12 +119,14 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e-gzip',
+      headers: { 'X-Loza-Env': 'live' },
       enableCompression: true,
       batchSize: 1,
       flushIntervalMs: 100,
     });
 
-    const loza = createLoza({ service: 'loza-js-e2e-gzip', sink });
+    const loza = createLoza({ service: 'loza-js-e2e-gzip', environment: 'live', sink });
     const ctx = loza.startEvent({ event: 'e2e.gzip' });
     loza.finish(ctx, 'success');
     await loza.emit(ctx);
@@ -138,12 +143,14 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e-ndjson',
+      headers: { 'X-Loza-Env': 'live' },
       ndjson: true,
       batchSize: 1,
       flushIntervalMs: 100,
     });
 
-    const loza = createLoza({ service: 'loza-js-e2e-ndjson', sink });
+    const loza = createLoza({ service: 'loza-js-e2e-ndjson', environment: 'live', sink });
     const ctx = loza.startEvent({ event: 'e2e.ndjson' });
     loza.finish(ctx, 'success');
     await loza.emit(ctx);
@@ -160,6 +167,8 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const acks: any[] = [];
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
+      service: 'loza-js-e2e-batch',
+      headers: { 'X-Loza-Env': 'live' },
       batchSize: 10,       // batch up to 10
       apiKey: COLLECTOR_API_KEY,
       flushIntervalMs: 500,
@@ -168,7 +177,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
       },
     });
 
-    const loza = createLoza({ service: 'loza-js-e2e-batch', sink });
+    const loza = createLoza({ service: 'loza-js-e2e-batch', environment: 'live', sink });
 
     // Emit 5 events quickly
     for (let i = 0; i < 5; i++) {
