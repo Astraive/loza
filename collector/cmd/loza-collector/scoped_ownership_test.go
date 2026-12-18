@@ -899,19 +899,22 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 		t.Fatalf("forged legacy event was stored")
 	}
 
-	// 3. Legacy /replay stamps ownership and rejects forged collector/environment with 400 ownership_conflict.
+	// 3. Legacy /replay rejects collector-scoped principals with 400 scoped_operation_unsupported
+	// without storing either valid or forged payloads.
+	countBefore = len(sink.events)
 	validReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.ok","service":"svc"}`))
 	status, body = doReq("/replay", "staging", `{"events":["`+validReplayB64+`"]}`)
-	if status != http.StatusAccepted {
-		t.Fatalf("legacy valid replay status = %d, want 202 (body=%s)", status, body)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"scoped_operation_unsupported"`) {
+		t.Fatalf("legacy scoped replay = (%d, %s), want 400 scoped_operation_unsupported", status, body)
 	}
-	assertLastStoredOwnership("collector-a", "staging")
+	if len(sink.events) != countBefore {
+		t.Fatalf("scoped replay event was stored")
+	}
 
-	countBefore = len(sink.events)
 	forgedReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.forged","service":"svc","collector":"collector-b","environment":"prod"}`))
 	status, body = doReq("/replay", "staging", `{"events":["`+forgedReplayB64+`"]}`)
-	if status != http.StatusBadRequest || !strings.Contains(body, `"ownership_conflict"`) {
-		t.Fatalf("legacy forged replay = (%d, %s), want 400 ownership_conflict", status, body)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"scoped_operation_unsupported"`) {
+		t.Fatalf("legacy forged scoped replay = (%d, %s), want 400 scoped_operation_unsupported", status, body)
 	}
 	if len(sink.events) != countBefore {
 		t.Fatalf("forged replay event was stored")
