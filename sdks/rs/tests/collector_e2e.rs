@@ -25,15 +25,22 @@ fn collector_health() -> bool {
 }
 
 fn send_raw_envelope(envelope: &Value) -> (u16, String) {
+    send_raw_envelope_with_env(envelope, None)
+}
+
+fn send_raw_envelope_with_env(envelope: &Value, env_name: Option<&str>) -> (u16, String) {
     let client = HTTPClient::with_timeout_ms(5_000);
     let body = serde_json::to_vec(envelope).unwrap();
-    let req = HTTPRequest::new("POST", format!("{}/events", collector_url()))
+    let mut req = HTTPRequest::new("POST", format!("{}/events", collector_url()))
         .with_header(
             "Authorization",
             format!("Bearer {}", env::var("LOZA_API_KEY").unwrap_or_default()),
         )
         .with_header("Content-Type", "application/json")
         .with_body(body);
+    if let Some(env_name) = env_name {
+        req = req.with_header("X-Loza-Env", env_name);
+    }
     let resp = client.send(&req).unwrap();
     (resp.status_code, resp.body)
 }
@@ -387,7 +394,7 @@ fn full_sdk_flow_emit_to_collector() {
     let envelope = client.envelope(&[payload]);
     client.validate_envelope(&envelope).expect("envelope valid");
 
-    let (status, body) = send_raw_envelope(&envelope);
+    let (status, body) = send_raw_envelope_with_env(&envelope, Some("production"));
     assert_eq!(status, 202, "collector returned {status}: {body}");
 
     let resp: Value = serde_json::from_str(&body).unwrap();
