@@ -1352,3 +1352,63 @@ func TestLQLCustomSchemaAndPlaintextRawExtraction(t *testing.T) {
 		t.Fatalf("got (%q, %q), want (evt-raw-1, boom)", evtID, msg)
 	}
 }
+
+func TestNormalizeLQLPlanForSchema(t *testing.T) {
+	duckSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "custom_events",
+		RawColumn:  "raw",
+		StoreRaw:   true,
+		EncryptRaw: false,
+		Schema: map[string]string{
+			"event_name": "event",
+			"collector":  "collector",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument duckdb: %v", err)
+	}
+
+	gotDuck := normalizeLQLPlanForSchema("duckdb", duckSchema,
+		`SELECT q."event", q."message" FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE q."collector" = ?) AS q`)
+	for _, want := range []string{
+		`FROM "custom_events"`,
+		`"custom_events"."event_name" AS "event"`,
+		`json_extract_string("custom_events"."raw", '$.message') AS "message"`,
+	} {
+		if !strings.Contains(gotDuck, want) {
+			t.Fatalf("duckdb normalized SQL missing %q:\n%s", want, gotDuck)
+		}
+	}
+
+	chSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "clickhouse",
+		Table:      "loza_events",
+		RawColumn:  "raw",
+		StoreRaw:   true,
+		EncryptRaw: false,
+		Schema: map[string]string{
+			"collector": "collector",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument clickhouse: %v", err)
+	}
+
+	gotCH := normalizeLQLPlanForSchema("clickhouse", chSchema,
+		`SELECT * FROM (SELECT * FROM "events") AS q WHERE q."collector" = 'q."literal"'`)
+	for _, want := range []string{
+		"FROM `loza_events`",
+		"q.`collector`",
+		`'q."literal"'`,
+	} {
+		if !strings.Contains(gotCH, want) {
+			t.Fatalf("clickhouse normalized SQL missing %q:\n%s", want, gotCH)
+		}
+	}
+
+	modernSQL := `SELECT q."event" FROM (SELECT "events"."event_name" AS "event" FROM "events") AS q`
+	if got := normalizeLQLPlanForSchema("duckdb", duckSchema, modernSQL); got != modernSQL {
+		t.Fatalf("expected modern explicit-scan SQL to be untouched, got:\n%s", got)
+	}
+}
