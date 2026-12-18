@@ -46,6 +46,8 @@ jobs:
   build-test:
     name: Build & Test
     runs-on: ubuntu-latest
+    env:
+      CARGO_LLVM_COV_VERSION: "0.9.2"
     defaults:
       run:
         working-directory: sdks/rs
@@ -64,15 +66,25 @@ jobs:
         run: cargo test --all-features --all-targets
 
       - name: Cache cargo-llvm-cov
-        id: cache-cargo-llvm-cov
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/cargo-llvm-cov
-          key: ${{ runner.os }}-cargo-llvm-cov-0.9.2
+          # Keep the coverage tool separate from rust-cache's Cargo home.
+          path: ${{ runner.temp }}/loza-cargo-llvm-cov/bin/cargo-llvm-cov
+          key: ${{ runner.os }}-${{ runner.arch }}-loza-cargo-llvm-cov-${{ env.CARGO_LLVM_COV_VERSION }}
 
-      - name: Install cargo-llvm-cov
-        if: steps.cache-cargo-llvm-cov.outputs.cache-hit != 'true'
-        run: cargo install cargo-llvm-cov --version 0.9.2 --locked
+      - name: Ensure pinned cargo-llvm-cov
+        shell: bash
+        run: |
+          install_root="$RUNNER_TEMP/loza-cargo-llvm-cov"
+          cov="$install_root/bin/cargo-llvm-cov"
+          expected_version="cargo-llvm-cov $CARGO_LLVM_COV_VERSION"
+          if ! installed_version="$("$cov" llvm-cov --version 2>/dev/null)" || [[ "$installed_version" != "$expected_version" ]]; then
+            cargo install cargo-llvm-cov --version "$CARGO_LLVM_COV_VERSION" --locked --root "$install_root" --force
+          fi
+          if ! installed_version="$("$cov" llvm-cov --version)" || [[ "$installed_version" != "$expected_version" ]]; then
+            echo "::error::cargo-llvm-cov does not match the required version"
+            exit 1
+          fi
 
       - name: Coverage
         # Cargo 1.100's new build-dir layout moves test binaries where cargo-llvm-cov
@@ -81,7 +93,7 @@ jobs:
           __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
         # Set below the measured suite baseline so coverage remains enforced.
         run: >
-          cargo llvm-cov --all-features --all-targets
+          "$RUNNER_TEMP/loza-cargo-llvm-cov/bin/cargo-llvm-cov" llvm-cov --all-features --all-targets
           --ignore-filename-regex 'coverage_tests\.rs$'
           --fail-under-lines 60
           --lcov --output-path lcov.info

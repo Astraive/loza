@@ -76,6 +76,7 @@ class HTTPBatchSink:
     overflow_policy: str = "drop-oldest"
     block_timeout_ms: int = DEFAULT_BLOCK_TIMEOUT_MS
     stats_handler: Any = None
+    _environment_header: bytes | None = field(default=None, kw_only=True, repr=False)
     _handles_retries: bool = field(default=True, init=False, repr=False)
     _last_response: dict | None = field(default=None, init=False, repr=False)
     _buffer: deque[str] = field(default_factory=deque, init=False, repr=False)
@@ -231,6 +232,9 @@ class HTTPBatchSink:
     def write_batch(self, encoded_events: Iterable[str]) -> None:
         events_list = list(encoded_events)
         headers: dict[str, str] = dict(self.headers)
+        if self._environment_header is not None:
+            # http.client writes str header values as Latin-1. This reversible view emits the original UTF-8 bytes.
+            headers["X-Loza-Env"] = self._environment_header.decode("latin-1")
 
         if self.ndjson:
             if not events_list:
