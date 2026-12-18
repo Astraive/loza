@@ -531,11 +531,14 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	var schemaDoc *LQLSchemaDocument
 	var schema any
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if req.Schema != nil {
+		schemaDoc = req.Schema
 		schema = req.Schema
 	} else if (target == "" || target == "duckdb") && w.schema != nil {
+		schemaDoc = w.schema
 		schema = w.schema
 	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
@@ -646,8 +649,11 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		}
 	}
 	sql := body.Plan.SQL
+	if schemaDoc != nil {
+		sql = normalizeLQLPlanWithSchema(sql, target, schemaDoc)
+	}
 	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
-		sql, args = normalizeDuckDBLQLPlan(sql, args)
+		sql, args = normalizeDuckDBLQLPlanWithOptions(sql, args, schemaDoc == nil)
 	}
 	w.restartFailures = 0
 	w.restartNotBefore = time.Time{}
@@ -704,6 +710,10 @@ func injectInitialStageScope(source string, params map[string]QueryValue, scope 
 //  3. DuckDB's `NOW()` returns `TIMESTAMPTZ`, which rejects `NOW() - (? * INTERVAL ...)`
 //     binder arithmetic; cast to `TIMESTAMP` so relative time windows execute cleanly.
 func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
+	return normalizeDuckDBLQLPlanWithOptions(sql, args, true)
+}
+
+func normalizeDuckDBLQLPlanWithOptions(sql string, args []any, remapDotted bool) (string, []any) {
 	out := strings.ReplaceAll(sql, "NOW()", "CAST(NOW() AS TIMESTAMP)")
 	outArgs := args
 	if tbStart := strings.Index(out, "time_bucket("); tbStart >= 0 && !strings.Contains(out, `AS "bin"`) {
@@ -749,19 +759,21 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 			}
 		}
 	}
-	for _, dotted := range []struct {
-		ident string
-		col   string
-	}{
-		{ident: `q."error.type"`, col: `q."error_type"`},
-		{ident: `q."error.stack"`, col: `q."error_stack"`},
-	} {
-		if !strings.Contains(out, dotted.ident) {
-			continue
+	if remapDotted {
+		for _, dotted := range []struct {
+			ident string
+			col   string
+		}{
+			{ident: `q."error.type"`, col: `q."error_type"`},
+			{ident: `q."error.stack"`, col: `q."error_stack"`},
+		} {
+			if !strings.Contains(out, dotted.ident) {
+				continue
+			}
+			colName := strings.TrimPrefix(dotted.ident, "q.")
+			out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
+			out = strings.ReplaceAll(out, dotted.ident, dotted.col)
 		}
-		colName := strings.TrimPrefix(dotted.ident, "q.")
-		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
-		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
 	}
 	// 4. lql v0.5.1 emits `quantile_cont(?, q."col")` with reversed arguments and
 	//    a non-constant placeholder; DuckDB requires `quantile_cont(q."col", <const>)`.
@@ -807,6 +819,88 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 		outArgs = nextArgs
 	}
 	return out, outArgs
+}
+
+// normalizeLQLPlanWithSchema adapts lql v0.5.1 SQL output (which always emits
+// `SELECT * FROM "events"` with logical column names and double quotes) to the
+// physical table, physical projected columns, plaintext raw extractions, and
+// dialect quoting declared in the active LQLSchemaDocument. If the compiler
+// already emitted a rewritten physical table scan, this function is a no-op.
+func normalizeLQLPlanWithSchema(sql string, target string, schema *LQLSchemaDocument) string {
+	if schema == nil || !strings.Contains(sql, `FROM "events"`) {
+		return sql
+	}
+	src, ok := schema.Sources["events"]
+	if !ok {
+		return sql
+	}
+	normalizedTarget := strings.ToLower(strings.TrimSpace(target))
+	isClickHouse := normalizedTarget == "clickhouse"
+	quoteIdent := func(ident string) string {
+		if isClickHouse {
+			return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+		}
+		return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+	}
+
+	physicalTable := strings.TrimSpace(src.Physical)
+	if physicalTable == "" {
+		physicalTable = "events"
+	}
+	quotedTable := quoteIdent(physicalTable)
+
+	referenced := make([]LQLSchemaField, 0, len(src.Fields))
+	needsProjectionRewrite := false
+	for _, field := range src.Fields {
+		if !strings.Contains(sql, `q."`+field.Name+`"`) {
+			continue
+		}
+		referenced = append(referenced, field)
+		if field.Physical.Storage == "raw" || (field.Physical.Column != "" && field.Physical.Column != field.Name) {
+			needsProjectionRewrite = true
+		}
+	}
+
+	out := sql
+	if needsProjectionRewrite && len(referenced) > 0 && strings.Contains(out, `SELECT * FROM "events"`) {
+		projections := make([]string, 0, len(referenced))
+		for _, field := range referenced {
+			alias := quoteIdent(field.Name)
+			if field.Physical.Storage == "raw" {
+				rawCol := strings.TrimSpace(field.Physical.Column)
+				if rawCol == "" {
+					rawCol = "raw"
+				}
+				rawRef := quotedTable + "." + quoteIdent(rawCol)
+				var expr string
+				switch normalizedTarget {
+				case "clickhouse":
+					expr = fmt.Sprintf("JSONExtractString(%s, '%s')", rawRef, strings.ReplaceAll(field.Name, "'", "''"))
+				case "postgres", "postgresql":
+					expr = fmt.Sprintf("(%s::jsonb->>'%s')", rawRef, strings.ReplaceAll(field.Name, "'", "''"))
+				default:
+					expr = fmt.Sprintf("json_extract_string(%s, '$.%s')", rawRef, strings.ReplaceAll(field.Name, "'", "''"))
+				}
+				projections = append(projections, expr+" AS "+alias)
+				continue
+			}
+			physCol := strings.TrimSpace(field.Physical.Column)
+			if physCol == "" {
+				physCol = field.Name
+			}
+			projections = append(projections, quoteIdent(physCol)+" AS "+alias)
+		}
+		out = strings.Replace(out, `SELECT * FROM "events"`, "SELECT "+strings.Join(projections, ", ")+" FROM "+quotedTable, 1)
+	} else if physicalTable != "events" || isClickHouse {
+		out = strings.Replace(out, `FROM "events"`, "FROM "+quotedTable, 1)
+	}
+
+	if isClickHouse {
+		for _, field := range referenced {
+			out = strings.ReplaceAll(out, `q."`+field.Name+`"`, "q."+quoteIdent(field.Name))
+		}
+	}
+	return out
 }
 
 // normalizeCompiledParameterValue converts JSON-decoded whole numbers into

@@ -13,7 +13,10 @@ function parseVersion(content: string): string | undefined {
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
     if (trimmed.startsWith('version:')) {
-      const value = trimmed.slice('version:'.length).trim().replace(/^["']|["']$/g, '');
+      const value = trimmed
+        .slice('version:'.length)
+        .trim()
+        .replace(/^["']|["']$/g, '');
       if (value) return value;
     }
   }
@@ -29,12 +32,11 @@ function parseVersion(content: string): string | undefined {
  */
 async function loadVersion(): Promise<string> {
   try {
-    const [{ existsSync, readFileSync }, { resolve, join, dirname }, { fileURLToPath }] =
-      await Promise.all([
-        import('node:fs'),
-        import('node:path'),
-        import('node:url'),
-      ]);
+    const [{ existsSync, readFileSync }, { resolve, join, dirname }, { fileURLToPath }] = await Promise.all([
+      import('node:fs'),
+      import('node:path'),
+      import('node:url'),
+    ]);
 
     let packageRoot: string;
     try {
@@ -44,10 +46,7 @@ async function loadVersion(): Promise<string> {
       packageRoot = process.cwd();
     }
 
-    const candidates = [
-      join(packageRoot, 'loza-js.yaml'),
-      join(process.cwd(), 'loza-js.yaml'),
-    ];
+    const candidates = [join(packageRoot, 'loza-js.yaml'), join(process.cwd(), 'loza-js.yaml')];
 
     for (const path of candidates) {
       if (existsSync(path)) {

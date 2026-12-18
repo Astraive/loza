@@ -21,9 +21,7 @@ import {
   redactPatterns,
 } from '../src/index.ts';
 
-const fixturePath = fileURLToPath(
-  new URL('../../../spec/fixtures/redaction/redaction-contract.json', import.meta.url),
-);
+const fixturePath = fileURLToPath(new URL('../../../spec/fixtures/redaction/redaction-contract.json', import.meta.url));
 const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'));
 
 describe('Redaction Contract Conformance (JS)', () => {
@@ -128,7 +126,10 @@ describe('Redaction Contract Conformance (JS)', () => {
       assert.notEqual(out[fixture.hashing.key], fixture.hashing.bare_sha256);
       assert.equal(out[fixture.hashing.key].length, 64);
 
-      const explicit = HashKeysWithSecret(fixture.hashing.secret, fixture.hashing.key)({
+      const explicit = HashKeysWithSecret(
+        fixture.hashing.secret,
+        fixture.hashing.key,
+      )({
         [fixture.hashing.key]: fixture.hashing.value,
         safe_field: 'unchanged',
       });
@@ -145,7 +146,10 @@ describe('Redaction Contract Conformance (JS)', () => {
       assert.equal(explicitBytes[fixture.hashing.key], fixture.hashing.expected_hmac_sha256);
       assert.equal(explicitBytes.safe_field, 'unchanged');
 
-      const emptyBytes = hashKeysWithSecret(new Uint8Array(0), fixture.hashing.key)({
+      const emptyBytes = hashKeysWithSecret(
+        new Uint8Array(0),
+        fixture.hashing.key,
+      )({
         [fixture.hashing.key]: fixture.hashing.value,
       });
       assert.equal(emptyBytes[fixture.hashing.key], fixture.hashing.expected_hmac_sha256);
@@ -156,8 +160,8 @@ describe('Redaction Contract Conformance (JS)', () => {
 
     // Delimiter-only wanted terms and keys are ignored safely without redacting.
     const delimRedactor = redactKeys('___', 'secret');
-    assert.deepEqual(delimRedactor({ '___': 'keep', secret: 'hide' }), {
-      '___': 'keep',
+    assert.deepEqual(delimRedactor({ ___: 'keep', secret: 'hide' }), {
+      ___: 'keep',
       secret: fixture.redacted_value,
     });
 

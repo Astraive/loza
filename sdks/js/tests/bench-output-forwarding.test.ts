@@ -8,11 +8,7 @@ const helperPath = fileURLToPath(new URL('../bench/forward-output.js', import.me
 function runChild(source: string) {
   return spawnSync(
     process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `import { forwardOutput } from ${JSON.stringify(helperPath)};\n${source}`,
-    ],
+    ['--input-type=module', '-e', `import { forwardOutput } from ${JSON.stringify(helperPath)};\n${source}`],
     { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
   );
 }

@@ -5,19 +5,9 @@ import { EventView } from '../src/core/event-view.ts';
 import { DefaultSchema } from '../src/core/schema.ts';
 import { setPath } from '../src/core/paths.ts';
 
-const DANGEROUS_PATHS = [
-  '__proto__.polluted',
-  'constructor.prototype.polluted',
-  'prototype.polluted',
-];
+const DANGEROUS_PATHS = ['__proto__.polluted', 'constructor.prototype.polluted', 'prototype.polluted'];
 
-const BUILT_IN_PROTOTYPES = [
-  Object.prototype,
-  Function.prototype,
-  Array.prototype,
-  String.prototype,
-  Number.prototype,
-];
+const BUILT_IN_PROTOTYPES = [Object.prototype, Function.prototype, Array.prototype, String.prototype, Number.prototype];
 
 function encodeAttr(key: string, value: any): Record<string, any> {
   const event = new Event({ event: 'security.test', service: 'svc' }, 'svc', 'test');
@@ -46,11 +36,11 @@ describe('prototype pollution hardening', () => {
   });
 
   it('leaves every built-in prototype untouched even after all crafted paths', () => {
-    const before = BUILT_IN_PROTOTYPES.map(p => Reflect.ownKeys(p).length);
+    const before = BUILT_IN_PROTOTYPES.map((p) => Reflect.ownKeys(p).length);
     for (const path of DANGEROUS_PATHS) {
       encodeAttr(path, 'YES');
     }
-    const after = BUILT_IN_PROTOTYPES.map(p => Reflect.ownKeys(p).length);
+    const after = BUILT_IN_PROTOTYPES.map((p) => Reflect.ownKeys(p).length);
     assert.deepEqual(after, before);
   });
 
@@ -74,14 +64,17 @@ describe('prototype pollution hardening', () => {
   });
 
   it('hardens setPath in core/paths.ts against the same crafted paths', () => {
-    const before = BUILT_IN_PROTOTYPES.map(p => Reflect.ownKeys(p).length);
+    const before = BUILT_IN_PROTOTYPES.map((p) => Reflect.ownKeys(p).length);
     for (const path of DANGEROUS_PATHS) {
       const root: Record<string, any> = {};
       setPath(root, path, 'YES');
       assert.equal(({} as any).polluted, undefined);
       assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, 'polluted'), false);
     }
-    assert.deepEqual(BUILT_IN_PROTOTYPES.map(p => Reflect.ownKeys(p).length), before);
+    assert.deepEqual(
+      BUILT_IN_PROTOTYPES.map((p) => Reflect.ownKeys(p).length),
+      before,
+    );
   });
 
   it('still encodes legitimate nested attribute keys normally', () => {

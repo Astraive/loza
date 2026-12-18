@@ -8,10 +8,7 @@ describe('Sinks', () => {
     sink.write('{"event":"test1"}');
     sink.write('{"event":"test2"}');
     assert.equal(sink.getLength(), 2);
-    assert.deepEqual(sink.getEvents(), [
-      '{"event":"test1"}',
-      '{"event":"test2"}',
-    ]);
+    assert.deepEqual(sink.getEvents(), ['{"event":"test1"}', '{"event":"test2"}']);
   });
 
   it('MemorySink clear resets', () => {

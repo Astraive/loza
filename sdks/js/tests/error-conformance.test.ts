@@ -92,22 +92,31 @@ describe('Error conformance', () => {
     const boom3 = new Error('user callback failed 3');
 
     await assert.rejects(
-      () => logger.runEvent({ event: 'job.one' }, () => { throw boom1; }),
-      err => err === boom1,
+      () =>
+        logger.runEvent({ event: 'job.one' }, () => {
+          throw boom1;
+        }),
+      (err) => err === boom1,
     );
 
     const ctx2 = logger.startEvent({ event: 'job.two' });
     await assert.rejects(
-      () => logger.run(ctx2, () => { throw boom2; }),
-      err => err === boom2,
+      () =>
+        logger.run(ctx2, () => {
+          throw boom2;
+        }),
+      (err) => err === boom2,
     );
 
     configure(logger.getConfig());
     try {
       const ctx3 = logger.startEvent({ event: 'job.three' });
       await assert.rejects(
-        () => run(ctx3, () => { throw boom3; }),
-        err => err === boom3,
+        () =>
+          run(ctx3, () => {
+            throw boom3;
+          }),
+        (err) => err === boom3,
       );
     } finally {
       await reset();

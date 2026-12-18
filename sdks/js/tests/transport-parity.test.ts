@@ -56,16 +56,18 @@ describe('HTTPBatchSink transport parity', () => {
     const srv = await startServer((_req, res) => {
       attempts++;
       res.writeHead(207, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
-        request_id: 'r-q',
-        status: 'partial',
-        accepted: 1,
-        rejected: 0,
-        invalid: 0,
-        quarantined: 1,
-        acks: [{ index: 1, event_id: 'evt-q', status: 'quarantined', retryable: false }],
-        errors: [{ index: 1, event_id: 'evt-q', code: 'unknown_field', message: 'quarantined', retryable: false }],
-      }));
+      res.end(
+        JSON.stringify({
+          request_id: 'r-q',
+          status: 'partial',
+          accepted: 1,
+          rejected: 0,
+          invalid: 0,
+          quarantined: 1,
+          acks: [{ index: 1, event_id: 'evt-q', status: 'quarantined', retryable: false }],
+          errors: [{ index: 1, event_id: 'evt-q', code: 'unknown_field', message: 'quarantined', retryable: false }],
+        }),
+      );
     });
     try {
       const sink = new HTTPBatchSink({
@@ -218,7 +220,9 @@ describe('HTTPBatchSink transport parity', () => {
       setTimeout(() => {
         if (!res.writableEnded) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ request_id: 'slow', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }));
+          res.end(
+            JSON.stringify({ request_id: 'slow', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [] }),
+          );
         }
       }, 400);
     });

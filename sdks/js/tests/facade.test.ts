@@ -2,16 +2,49 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { Logger } from '../src/core/logger.ts';
 import {
-  loza, configure, reset, startEvent, append, enrich, finish, finishError, emit,
-  checkpoint, set, get, del, getGroup, merge, shutdown,
-  startProcess, finishProcess, finishProcessError,
-  startGroup, finishGroup, finishGroupError, groupHandle, timer, stopTimer,
-  defaultLogger, Default, MemorySink,
-  production, dev, test as testPreset,
-  stdoutSink, memorySink, noopSink,
-  userId, cartId, featureFlag, int, group,
-  EventView, ConfigBuilder,
-  createLoza, alias,
+  loza,
+  configure,
+  reset,
+  startEvent,
+  append,
+  enrich,
+  finish,
+  finishError,
+  emit,
+  checkpoint,
+  set,
+  get,
+  del,
+  getGroup,
+  merge,
+  shutdown,
+  startProcess,
+  finishProcess,
+  finishProcessError,
+  startGroup,
+  finishGroup,
+  finishGroupError,
+  groupHandle,
+  timer,
+  stopTimer,
+  defaultLogger,
+  Default,
+  MemorySink,
+  production,
+  dev,
+  test as testPreset,
+  stdoutSink,
+  memorySink,
+  noopSink,
+  userId,
+  cartId,
+  featureFlag,
+  int,
+  group,
+  EventView,
+  ConfigBuilder,
+  createLoza,
+  alias,
 } from '../src/index.ts';
 
 describe('Facade', () => {
@@ -62,7 +95,7 @@ describe('Facade', () => {
     assert.equal(group.name, 'Alice');
     del(ctx, 'user.id');
     assert.equal(get(ctx, 'user.id'), undefined);
-    merge(ctx, { 'extra': 'value' });
+    merge(ctx, { extra: 'value' });
     assert.equal(get(ctx, 'extra'), 'value');
   });
 
@@ -155,10 +188,16 @@ describe('Facade', () => {
     let closed = false;
     const sink = {
       name: () => 'reset-test',
-      write: (encoded: string) => { events.push(encoded); },
+      write: (encoded: string) => {
+        events.push(encoded);
+      },
       flush: () => {},
-      drain: () => { drained = true; },
-      close: () => { closed = true; },
+      drain: () => {
+        drained = true;
+      },
+      close: () => {
+        closed = true;
+      },
     };
     configure(production('configured-service').withSink(sink));
     const logger = defaultLogger();
@@ -177,11 +216,7 @@ describe('Facade', () => {
   });
 
   it('production preset supports fluent builder', () => {
-    const cfg = production('checkout')
-      .withVersion('1.2.0')
-      .withEnvironment('prod')
-      .withSink(memorySink())
-      .build();
+    const cfg = production('checkout').withVersion('1.2.0').withEnvironment('prod').withSink(memorySink()).build();
     assert.equal(cfg.service, 'checkout');
     assert.equal(cfg.version, '1.2.0');
     assert.equal(cfg.environment, 'prod');

@@ -9,9 +9,7 @@ afterEach(() => mock.restore());
 describe('version loading in browser / non-Node environments', () => {
   it('falls back instead of throwing when node:fs is unavailable', async () => {
     if (process.versions.bun) {
-      const fixture = fileURLToPath(
-        new URL('./fixtures/version-browser-guard.child.ts', import.meta.url),
-      );
+      const fixture = fileURLToPath(new URL('./fixtures/version-browser-guard.child.ts', import.meta.url));
       const result = spawnSync('bun', ['test', fixture], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         encoding: 'utf-8',
@@ -20,7 +18,6 @@ describe('version loading in browser / non-Node environments', () => {
       assert.equal(result.status, 0);
       return;
     }
-
 
     // Vitest runs under Node, so mock directly rather than starting a Bun-only test fixture.
     mock.module('node:fs', () => ({
@@ -37,9 +34,7 @@ describe('version loading in browser / non-Node environments', () => {
 
   it('falls back when version metadata is missing or invalid', async () => {
     if (process.versions.bun) {
-      const fixture = fileURLToPath(
-        new URL('./fixtures/version-browser-guard.child.ts', import.meta.url),
-      );
+      const fixture = fileURLToPath(new URL('./fixtures/version-browser-guard.child.ts', import.meta.url));
       const result = spawnSync('bun', ['test', fixture], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         encoding: 'utf-8',

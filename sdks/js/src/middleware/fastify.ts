@@ -14,11 +14,7 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
   // the rest of the request lifecycle inside `done()`. Scoping `done()` with
   // `runWithEvent` propagates the active event to route handlers and awaited
   // helpers without ever calling `AsyncLocalStorage.enterWith`.
-  return function lozaFastifyOnRequest(
-    request: any,
-    reply: any,
-    done?: (err?: Error) => void,
-  ): void {
+  return function lozaFastifyOnRequest(request: any, reply: any, done?: (err?: Error) => void): void {
     const startedAt = Date.now();
     // Fastify's request.url includes the query string. Strip it before recording
     // so secrets/PII in query params never land in telemetry attributes.
@@ -40,7 +36,8 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
       request.lozaEvent = ev;
     }
 
-    loza.enrich(ev,
+    loza.enrich(
+      ev,
       AttrString('http.user_agent', request.headers?.['user-agent'] || ''),
       AttrString('http.remote_ip', request.ip || request.socket?.remoteAddress || ''),
     );
@@ -63,10 +60,7 @@ export function lozaFastifyPlugin(opts: FastifyPluginOptions = {}) {
         const durationMs = Date.now() - startedAt;
         const outcome = reply.statusCode >= 500 ? 'error' : 'success';
         settle(() => {
-          loza.finish(ev, outcome,
-            AttrInt('status_code', reply.statusCode),
-            AttrInt('duration_ms', durationMs),
-          );
+          loza.finish(ev, outcome, AttrInt('status_code', reply.statusCode), AttrInt('duration_ms', durationMs));
         });
       },
       (err: any) => {

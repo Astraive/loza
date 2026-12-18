@@ -1,4 +1,4 @@
-import { EventClosedError } from "./errors.ts";
+import { EventClosedError } from './errors.ts';
 /** Timing primitives: Process, Timer, Group, Stopwatch. */
 
 export interface ProcessEntry {
@@ -27,28 +27,11 @@ export interface TimerEntry {
   [key: string]: any;
 }
 
-const RESERVED_PROCESS_KEYS = new Set([
-  "step",
-  "name",
-  "started_at_ms",
-  "ended_at_ms",
-  "duration_ms",
-  "status_code",
-]);
+const RESERVED_PROCESS_KEYS = new Set(['step', 'name', 'started_at_ms', 'ended_at_ms', 'duration_ms', 'status_code']);
 
-const RESERVED_GROUP_KEYS = new Set([
-  "name",
-  "started_at_ms",
-  "ended_at_ms",
-  "duration_ms",
-  "status_code",
-]);
+const RESERVED_GROUP_KEYS = new Set(['name', 'started_at_ms', 'ended_at_ms', 'duration_ms', 'status_code']);
 
-const RESERVED_TIMER_KEYS = new Set([
-  "name",
-  "duration_ms",
-  "status_code",
-]);
+const RESERVED_TIMER_KEYS = new Set(['name', 'duration_ms', 'status_code']);
 
 function flattenExtraAttrs(
   target: Record<string, any>,
@@ -56,12 +39,7 @@ function flattenExtraAttrs(
   reserved: ReadonlySet<string>,
 ): void {
   for (const [key, value] of Object.entries(extra)) {
-    if (
-      reserved.has(key) ||
-      key === "__proto__" ||
-      key === "constructor" ||
-      key === "prototype"
-    ) {
+    if (reserved.has(key) || key === '__proto__' || key === 'constructor' || key === 'prototype') {
       continue;
     }
     target[key] = value;
@@ -69,9 +47,9 @@ function flattenExtraAttrs(
 }
 
 function ensureEventMutable(event: unknown): void {
-  if (event && typeof event === "object" && "ensureMutable" in event) {
+  if (event && typeof event === 'object' && 'ensureMutable' in event) {
     const guard = event.ensureMutable;
-    if (typeof guard === "function") guard.call(event);
+    if (typeof guard === 'function') guard.call(event);
   }
 }
 
@@ -87,7 +65,7 @@ function extractStatusCode(attrs: any[]): {
   const extra: Record<string, any> = {};
   for (const a of attrs) {
     if (a && a.key) {
-      if (a.key === "status_code" && typeof a.value === "number") {
+      if (a.key === 'status_code' && typeof a.value === 'number') {
         code = a.value;
       } else {
         extra[a.key] = a.value;
@@ -106,13 +84,7 @@ export class ProcessHandle {
   private _startedAtMs: number;
   private _attrs: any[];
 
-  constructor(
-    event: any,
-    name: string,
-    step: number,
-    startedAt: number,
-    attrs: any[] = [],
-  ) {
+  constructor(event: any, name: string, step: number, startedAt: number, attrs: any[] = []) {
     this._event = event;
     this._name = name;
     this._step = step;
@@ -125,10 +97,7 @@ export class ProcessHandle {
     ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
-    const { code: statusCode, extra } = extractStatusCode([
-      ...this._attrs,
-      ...attrs,
-    ]);
+    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
     ensureEventMutable(this._event);
     const entry: ProcessEntry = {
       step: this._step,
@@ -151,7 +120,7 @@ export class ProcessHandle {
 
   finishError(err: unknown, ...attrs: any[]): void {
     ensureEventMutable(this._event);
-    this.finish({ key: "error_message", value: String(err) }, ...attrs);
+    this.finish({ key: 'error_message', value: String(err) }, ...attrs);
   }
 
   duration(): number {
@@ -176,10 +145,7 @@ export class TimerHandle {
   stop(...attrs: any[]): void {
     ensureEventMutable(this._event);
     const durationMs = Date.now() - this._startedAt;
-    const { code: statusCode, extra } = extractStatusCode([
-      ...this._attrs,
-      ...attrs,
-    ]);
+    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
     ensureEventMutable(this._event);
     const entry: TimerEntry = {
       name: this._name,
@@ -202,7 +168,7 @@ export class TimerHandle {
 
   stopError(err: unknown, ...attrs: any[]): void {
     ensureEventMutable(this._event);
-    this.stop({ key: "error_message", value: String(err) }, ...attrs);
+    this.stop({ key: 'error_message', value: String(err) }, ...attrs);
   }
 
   duration(): number {
@@ -211,12 +177,7 @@ export class TimerHandle {
 }
 
 /** withProcess wraps fn inside a named process step. */
-export function withProcess(
-  event: any,
-  name: string,
-  fn: () => void,
-  ...attrs: any[]
-): void {
+export function withProcess(event: any, name: string, fn: () => void, ...attrs: any[]): void {
   const h = event.startProcess(name, ...attrs);
   try {
     fn();
@@ -232,12 +193,7 @@ export function withProcess(
 }
 
 /** withGroup wraps fn inside a named group phase. */
-export function withGroup(
-  event: any,
-  name: string,
-  fn: () => void,
-  ...attrs: any[]
-): void {
+export function withGroup(event: any, name: string, fn: () => void, ...attrs: any[]): void {
   const h = event.startGroup(name, ...attrs);
   try {
     fn();
@@ -253,12 +209,7 @@ export function withGroup(
 }
 
 /** withTimer wraps fn inside a named timer. */
-export function withTimer(
-  event: any,
-  name: string,
-  fn: () => void,
-  ...attrs: any[]
-): void {
+export function withTimer(event: any, name: string, fn: () => void, ...attrs: any[]): void {
   const h = event.startTimer(name, ...attrs);
   try {
     fn();
@@ -293,10 +244,7 @@ export class GroupHandle {
     ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
-    const { code: statusCode, extra } = extractStatusCode([
-      ...this._attrs,
-      ...attrs,
-    ]);
+    const { code: statusCode, extra } = extractStatusCode([...this._attrs, ...attrs]);
     ensureEventMutable(this._event);
     const entry: GroupEntry = {
       name: this._name,
@@ -318,7 +266,7 @@ export class GroupHandle {
 
   finishError(err: unknown, ...attrs: any[]): void {
     ensureEventMutable(this._event);
-    this.finish({ key: "error_message", value: String(err) }, ...attrs);
+    this.finish({ key: 'error_message', value: String(err) }, ...attrs);
   }
 
   finishGroupError(err: unknown, ...attrs: any[]): void {

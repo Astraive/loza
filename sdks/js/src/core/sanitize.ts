@@ -51,9 +51,7 @@ function sanitizeValue(
   }
   if (Array.isArray(value)) {
     seen.add(value);
-    const out = value.map(item =>
-      sanitizeValue(item, depth, maxFieldBytes, maxAttrsDepth, seen),
-    );
+    const out = value.map((item) => sanitizeValue(item, depth, maxFieldBytes, maxAttrsDepth, seen));
     seen.delete(value);
     return out;
   }

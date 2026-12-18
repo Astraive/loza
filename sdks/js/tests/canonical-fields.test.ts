@@ -1,10 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  ALLOWED_KINDS,
-  ALLOWED_LEVELS,
-  isCanonical,
-} from '../src/generated/spec-contract.ts';
+import { ALLOWED_KINDS, ALLOWED_LEVELS, isCanonical } from '../src/generated/spec-contract.ts';
 import { Logger } from '../src/core/logger.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import { String as AttrString } from '../src/core/event.ts';

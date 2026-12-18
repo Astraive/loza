@@ -6,7 +6,9 @@ import { Client, ErrorCategory, QueryError } from '../src/index.ts';
 test('query uses scoped route, typed parameters, and bearer precedence', async () => {
   const server = createServer((request, response) => {
     let body = '';
-    request.on('data', chunk => { body += chunk; });
+    request.on('data', (chunk) => {
+      body += chunk;
+    });
     request.on('end', () => {
       assert.equal(request.url, '/collectors/demo/lql/query');
       assert.equal(request.headers.authorization, 'Bearer api');
@@ -15,15 +17,34 @@ test('query uses scoped route, typed parameters, and bearer precedence', async (
       const parsed = JSON.parse(body);
       assert.equal(parsed.parameters.id.type, 'string');
       response.setHeader('content-type', 'application/json');
-      response.end(JSON.stringify({ columns: [{ name: 'event_id', type: 'string' }], rows: [{ event_id: 'evt-1' }], duration_ms: 2, row_count: 1 }));
+      response.end(
+        JSON.stringify({
+          columns: [{ name: 'event_id', type: 'string' }],
+          rows: [{ event_id: 'evt-1' }],
+          duration_ms: 2,
+          row_count: 1,
+        }),
+      );
     });
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const address = server.address();
   assert.ok(address && typeof address === 'object');
   try {
-    const client = new Client({ endpoint: `http://127.0.0.1:${address.port}`, collector: 'demo', apiKey: 'api', username: 'user', password: 'pass', env: 'prod', service: 'cli' });
-    const result = await client.query('from events | where event_id = $id', { id: { type: 'string', value: 'evt-1' } }, 10);
+    const client = new Client({
+      endpoint: `http://127.0.0.1:${address.port}`,
+      collector: 'demo',
+      apiKey: 'api',
+      username: 'user',
+      password: 'pass',
+      env: 'prod',
+      service: 'cli',
+    });
+    const result = await client.query(
+      'from events | where event_id = $id',
+      { id: { type: 'string', value: 'evt-1' } },
+      10,
+    );
     assert.equal(result.rowCount, 1);
   } finally {
     server.close();
@@ -31,10 +52,13 @@ test('query uses scoped route, typed parameters, and bearer precedence', async (
 });
 
 test('invalid configuration exposes stable category', () => {
-  assert.throws(() => new Client({ endpoint: 'http://remote.example', collector: '', username: 'u', password: 'p' }), error => {
-    if (!(error instanceof Error) || !('category' in error)) return false;
-    return error.category === ErrorCategory.InvalidConfiguration;
-  });
+  assert.throws(
+    () => new Client({ endpoint: 'http://remote.example', collector: '', username: 'u', password: 'p' }),
+    (error) => {
+      if (!(error instanceof Error) || !('category' in error)) return false;
+      return error.category === ErrorCategory.InvalidConfiguration;
+    },
+  );
 });
 
 test('query encodes inferred parameter types and basic authorization', async () => {
@@ -49,14 +73,18 @@ test('query encodes inferred parameter types and basic authorization', async () 
       return new Response(JSON.stringify({ columns: ['id'], rows: [{ id: 1 }] }), { status: 200 });
     },
   });
-  const result = await client.query('from events', {
-    nil: null,
-    flag: true,
-    count: 2,
-    ratio: 1.5,
-    text: 'hello',
-    typed: { type: 'bytes', value: 'raw' },
-  }, 5000);
+  const result = await client.query(
+    'from events',
+    {
+      nil: null,
+      flag: true,
+      count: 2,
+      ratio: 1.5,
+      text: 'hello',
+      typed: { type: 'bytes', value: 'raw' },
+    },
+    5000,
+  );
   assert.equal(result.rowCount, 1);
   assert.ok(request);
   assert.equal(request.url, 'http://localhost:9308/collectors/demo/lql/query');
@@ -99,10 +127,13 @@ test('query decodes columns and applies result defaults', async () => {
     endpoint: 'https://api.example',
     collector: 'demo',
     apiKey: 'key',
-    fetch: async () => new Response(JSON.stringify({
-      columns: ['id', { name: 'value', type: 42, nullable: 'yes' }, { name: 'flag', type: 'bool', nullable: true }],
-      rows: [{ id: 1 }],
-    })),
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          columns: ['id', { name: 'value', type: 42, nullable: 'yes' }, { name: 'flag', type: 'bool', nullable: true }],
+          rows: [{ id: 1 }],
+        }),
+      ),
   });
   const result = await client.query('from events');
   assert.deepEqual(result.columns, [
@@ -136,7 +167,7 @@ test('query accepts public DSN credentials with automatic TLS', async () => {
   let requestURL = '';
   const client = new Client({
     dsn: 'loza://lz_pub_token@api.example/demo',
-    fetch: async url => {
+    fetch: async (url) => {
       requestURL = url;
       return new Response(JSON.stringify({ columns: [], rows: [] }));
     },
@@ -147,7 +178,10 @@ test('query accepts public DSN credentials with automatic TLS', async () => {
 
 test('rejects malformed DSNs and invalid DSN credentials', () => {
   for (const dsn of ['not a dsn', 'loza:///demo', 'loza://user@localhost/demo', 'loza://localhost/demo?tls=maybe']) {
-    assert.throws(() => new Client({ dsn }), error => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration);
+    assert.throws(
+      () => new Client({ dsn }),
+      (error) => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration,
+    );
   }
 });
 
@@ -160,7 +194,10 @@ test('rejects invalid endpoint and authentication configurations', () => {
     { endpoint: 'http://remote.example', collector: 'demo', username: 'user', password: 'pass' },
   ];
   for (const config of invalidConfigurations) {
-    assert.throws(() => new Client(config), error => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration);
+    assert.throws(
+      () => new Client(config),
+      (error) => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration,
+    );
   }
 });
 
@@ -171,7 +208,10 @@ test('rejects credentials sent as Bearer over plaintext HTTP to non-local endpoi
     { endpoint: 'http://remote.example', collector: 'demo', apiKey: 'secret', username: 'user', password: 'pass' },
   ];
   for (const config of insecureConfigurations) {
-    assert.throws(() => new Client(config), error => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration);
+    assert.throws(
+      () => new Client(config),
+      (error) => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration,
+    );
   }
 });
 
@@ -196,22 +236,47 @@ test('rejects bearer API keys over plaintext HTTP for non-local endpoints', () =
     { dsn: 'loza://collector.example/demo?tls=false', apiKey: 'lz_sec_live_key' },
   ];
   for (const config of invalidConfigurations) {
-    assert.throws(() => new Client(config), error => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration && /require TLS/.test(error.message));
+    assert.throws(
+      () => new Client(config),
+      (error) =>
+        error instanceof QueryError &&
+        error.category === ErrorCategory.InvalidConfiguration &&
+        /require TLS/.test(error.message),
+    );
   }
   assert.doesNotThrow(() => new Client({ endpoint: 'http://127.0.0.1:9308', collector: 'demo', apiKey: 'local-key' }));
 });
 
 test('rejects an empty query source before making a request', async () => {
-  const client = new Client({ endpoint: 'http://localhost', collector: 'demo', fetch: async () => {
-    throw new Error('request should not be made');
-  } });
-  await assert.rejects(client.query('   '), error => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration);
+  const client = new Client({
+    endpoint: 'http://localhost',
+    collector: 'demo',
+    fetch: async () => {
+      throw new Error('request should not be made');
+    },
+  });
+  await assert.rejects(
+    client.query('   '),
+    (error) => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration,
+  );
 });
 
 test('maps HTTP errors to stable categories, messages, and diagnostics', async () => {
   const responses: Array<[number, string, string, Record<string, unknown>[], string]> = [
-    [400, JSON.stringify({ error: 'bad query', diagnostics: [{ line: 1 }, 'invalid'] }), 'bad query', [], ErrorCategory.Diagnostics],
-    [401, JSON.stringify({ message: 'unauthorized', diagnostics: [{ code: 'auth' }] }), 'unauthorized', [{ code: 'auth' }], ErrorCategory.Authentication],
+    [
+      400,
+      JSON.stringify({ error: 'bad query', diagnostics: [{ line: 1 }, 'invalid'] }),
+      'bad query',
+      [],
+      ErrorCategory.Diagnostics,
+    ],
+    [
+      401,
+      JSON.stringify({ message: 'unauthorized', diagnostics: [{ code: 'auth' }] }),
+      'unauthorized',
+      [{ code: 'auth' }],
+      ErrorCategory.Authentication,
+    ],
     [403, 'not json', 'LQL query failed with HTTP 403', [], ErrorCategory.Scope],
     [503, JSON.stringify({}), 'LQL query failed with HTTP 503', [], ErrorCategory.CompilerUnavailable],
     [500, JSON.stringify({ error: 42 }), 'LQL query failed with HTTP 500', [], ErrorCategory.Execution],
@@ -222,7 +287,7 @@ test('maps HTTP errors to stable categories, messages, and diagnostics', async (
       collector: 'demo',
       fetch: async () => new Response(body, { status }),
     });
-    await assert.rejects(client.query('from events'), error => {
+    await assert.rejects(client.query('from events'), (error) => {
       assert.ok(error instanceof QueryError);
       assert.equal(error.category, category);
       assert.equal(error.message, message);
@@ -248,7 +313,10 @@ test('rejects oversized responses and malformed result envelopes', async () => {
       maxResponseBytes,
       fetch: async () => new Response(body),
     });
-    await assert.rejects(client.query('from events'), error => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse);
+    await assert.rejects(
+      client.query('from events'),
+      (error) => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse,
+    );
   }
 });
 
@@ -262,7 +330,9 @@ test('streams the response body and cancels once the size limit is exceeded', as
       controller.enqueue(encoder.encode('x'.repeat(1024)));
       if (pulls >= 64) controller.close();
     },
-    cancel() { cancelled = true; },
+    cancel() {
+      cancelled = true;
+    },
   });
   const client = new Client({
     endpoint: 'https://api.example',
@@ -270,23 +340,35 @@ test('streams the response body and cancels once the size limit is exceeded', as
     maxResponseBytes: 4096,
     fetch: async () => new Response(body),
   });
-  await assert.rejects(client.query('from events'), error => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse);
+  await assert.rejects(
+    client.query('from events'),
+    (error) => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse,
+  );
   assert.equal(cancelled, true, 'the body stream must be cancelled when the limit is exceeded');
   assert.ok(pulls < 64, 'reading must stop before the whole body is pulled into memory');
 });
 
 test('rejects an oversized Content-Length before consuming the body', async () => {
   let pulls = 0;
-  const body = new ReadableStream<Uint8Array>({
-    pull(controller) { pulls += 1; controller.enqueue(new TextEncoder().encode('x')); },
-  }, { highWaterMark: 0 });
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(new TextEncoder().encode('x'));
+      },
+    },
+    { highWaterMark: 0 },
+  );
   const client = new Client({
     endpoint: 'https://api.example',
     collector: 'demo',
     maxResponseBytes: 16,
     fetch: async () => new Response(body, { headers: { 'Content-Length': '1024' } }),
   });
-  await assert.rejects(client.query('from events'), error => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse);
+  await assert.rejects(
+    client.query('from events'),
+    (error) => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse,
+  );
   assert.equal(pulls, 0, 'the body must not be read when Content-Length already exceeds the limit');
 });
 
@@ -313,7 +395,10 @@ test('reassembles a chunked streamed body and handles an empty body', async () =
     collector: 'demo',
     fetch: async () => new Response(null),
   });
-  await assert.rejects(empty.query('from events'), error => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse);
+  await assert.rejects(
+    empty.query('from events'),
+    (error) => error instanceof QueryError && error.category === ErrorCategory.MalformedResponse,
+  );
 });
 
 test('maps transport failures and aborts to transport and timeout errors', async () => {
@@ -324,17 +409,24 @@ test('maps transport failures and aborts to transport and timeout errors', async
       throw new Error('offline');
     },
   });
-  await assert.rejects(transportClient.query('from events'), error => error instanceof QueryError && error.category === ErrorCategory.Transport);
+  await assert.rejects(
+    transportClient.query('from events'),
+    (error) => error instanceof QueryError && error.category === ErrorCategory.Transport,
+  );
 
   const timeoutClient = new Client({
     endpoint: 'https://api.example',
     collector: 'demo',
     timeoutMs: 1,
-    fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
-      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
-    }),
+    fetch: async (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      }),
   });
-  await assert.rejects(timeoutClient.query('from events'), error => error instanceof QueryError && error.category === ErrorCategory.Timeout);
+  await assert.rejects(
+    timeoutClient.query('from events'),
+    (error) => error instanceof QueryError && error.category === ErrorCategory.Timeout,
+  );
 });
 
 test('exposes QueryError metadata', () => {
@@ -379,7 +471,10 @@ test('clears the timeout timer when basic-auth setup throws before the request',
     tracking = true;
     const pending = client.query('from events');
     tracking = false;
-    await assert.rejects(pending, error => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration);
+    await assert.rejects(
+      pending,
+      (error) => error instanceof QueryError && error.category === ErrorCategory.InvalidConfiguration,
+    );
 
     assert.ok(createdTimer, 'the query should have created a timeout timer');
     assert.equal(clearedTimer, createdTimer, 'the timeout timer must be cleared even when setup throws');

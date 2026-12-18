@@ -19,11 +19,7 @@
  */
 
 /** Segments that must never be used as raw object keys. */
-export const UNSAFE_SEGMENTS: ReadonlySet<string> = new Set([
-  '__proto__',
-  'constructor',
-  'prototype',
-]);
+export const UNSAFE_SEGMENTS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Namespace prefix used to store a sanitized form of an unsafe segment. */
 const SANITIZED_PREFIX = 'loza_';

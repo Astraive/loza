@@ -105,7 +105,9 @@ describe('lifecycle parity contract', () => {
     assert.equal(sink.getLength(), 1);
 
     const failingSink: Sink = {
-      write: async () => { throw new Error('sink down'); },
+      write: async () => {
+        throw new Error('sink down');
+      },
       flush: async () => {},
       close: async () => {},
     };
@@ -123,8 +125,12 @@ describe('lifecycle parity contract', () => {
     const countingSink: Sink = {
       write: async () => {},
       flush: async () => {},
-      drain: async () => { drainCalls++; },
-      close: async () => { closeCalls++; },
+      drain: async () => {
+        drainCalls++;
+      },
+      close: async () => {
+        closeCalls++;
+      },
     };
     const logger = loza.createLoza({ service: 'parity-js', sink: countingSink });
     await logger.shutdown();

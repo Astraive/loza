@@ -2,16 +2,27 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
-  CortexClient, CortexHttpError, normalizeIncidentContext, normalizeGraphView, normalizeRemediation,
-  validateIncidentContext, validateGraphView, validateRemediation, validateFeedback,
+  CortexClient,
+  CortexHttpError,
+  normalizeIncidentContext,
+  normalizeGraphView,
+  normalizeRemediation,
+  validateIncidentContext,
+  validateGraphView,
+  validateRemediation,
+  validateFeedback,
 } from '../src/cortex/client.ts';
 
 async function startCortex(): Promise<{ server: http.Server; url: string }> {
   const server = http.createServer((req, res) => {
     res.statusCode = req.url === '/readyz' ? 503 : 200;
     res.setHeader('content-type', 'application/json');
-    if (req.url === '/reconstruct') res.end(JSON.stringify({ incident_id: ' incident ', timestamp: '', confidence: 2, similar_incidents: [{ id: 1 }] }));
-    else if (req.url?.startsWith('/graph/')) res.end(JSON.stringify({ nodes: [{ id: ' node ' }], edges: [{ source: 'node', target: 'node' }] }));
+    if (req.url === '/reconstruct')
+      res.end(
+        JSON.stringify({ incident_id: ' incident ', timestamp: '', confidence: 2, similar_incidents: [{ id: 1 }] }),
+      );
+    else if (req.url?.startsWith('/graph/'))
+      res.end(JSON.stringify({ nodes: [{ id: ' node ' }], edges: [{ source: 'node', target: 'node' }] }));
     else res.end('{}');
   });
   const gate = Promise.withResolvers<void>();
@@ -28,7 +39,7 @@ async function stopCortex(server: http.Server): Promise<void> {
   // Bun also stops the listener here; Node leaves it listening.
   if (!server.listening) return;
   const gate = Promise.withResolvers<void>();
-  server.close(error => error ? gate.reject(error) : gate.resolve());
+  server.close((error) => (error ? gate.reject(error) : gate.resolve()));
   await gate.promise;
 }
 
@@ -61,17 +72,10 @@ describe('Cortex client boundaries', () => {
     assert.throws(() => validateFeedback({ incident_id: 'id' }), /outcome/);
   });
 
-
   it('does not transmit the API key to a plaintext remote host', () => {
     // Regression: an http:// URL used to send x-api-key without TLS.
-    assert.throws(
-      () => new CortexClient({ url: 'http://example.com', apiKey: 'secret' }),
-      /require HTTPS/,
-    );
-    assert.throws(
-      () => new CortexClient({ url: 'http://cortex.internal:9308/', apiKey: 'secret' }),
-      /require HTTPS/,
-    );
+    assert.throws(() => new CortexClient({ url: 'http://example.com', apiKey: 'secret' }), /require HTTPS/);
+    assert.throws(() => new CortexClient({ url: 'http://cortex.internal:9308/', apiKey: 'secret' }), /require HTTPS/);
     // No credential, TLS, and loopback endpoints remain allowed.
     assert.doesNotThrow(() => new CortexClient({ url: 'http://example.com' }));
     assert.doesNotThrow(() => new CortexClient({ url: 'https://example.com', apiKey: 'secret' }));
@@ -106,7 +110,10 @@ describe('Cortex client boundaries', () => {
     assert.throws(() => validateGraphView({ nodes: [null], edges: [] }), /node 0 missing 'id'/);
     assert.throws(() => validateGraphView({ nodes: [undefined], edges: [] }), /node 0 missing 'id'/);
     assert.throws(() => validateGraphView({ nodes: [], edges: [null] }), /edge 0 missing 'source' or 'from_node_id'/);
-    assert.throws(() => validateGraphView({ nodes: [], edges: [undefined] }), /edge 0 missing 'source' or 'from_node_id'/);
+    assert.throws(
+      () => validateGraphView({ nodes: [], edges: [undefined] }),
+      /edge 0 missing 'source' or 'from_node_id'/,
+    );
     const graph = { nodes: [null, { id: ' node ' }] } as any;
     assert.doesNotThrow(() => normalizeGraphView(graph));
     assert.equal(graph.nodes[1].id, 'node');
@@ -114,14 +121,8 @@ describe('Cortex client boundaries', () => {
   });
 
   it('rejects API-key auth over non-local plaintext HTTP', () => {
-    assert.throws(
-      () => new CortexClient({ url: 'http://cortex.example', apiKey: 'lz_sec_live_key' }),
-      /require HTTPS/
-    );
-    assert.throws(
-      () => new CortexClient({ url: 'loza://cortex.example' }),
-      /must use HTTP\(S\)/
-    );
+    assert.throws(() => new CortexClient({ url: 'http://cortex.example', apiKey: 'lz_sec_live_key' }), /require HTTPS/);
+    assert.throws(() => new CortexClient({ url: 'loza://cortex.example' }), /must use HTTP\(S\)/);
     assert.doesNotThrow(() => new CortexClient({ url: 'http://127.0.0.1:9308', apiKey: 'local-key' }));
     assert.doesNotThrow(() => new CortexClient({ url: 'https://cortex.example', apiKey: 'lz_sec_live_key' }));
   });
@@ -142,7 +143,9 @@ describe('Cortex client boundaries', () => {
     const bodies: string[] = [];
     const server = http.createServer((req, res) => {
       let body = '';
-      req.on('data', chunk => { body += chunk.toString(); });
+      req.on('data', (chunk) => {
+        body += chunk.toString();
+      });
       req.on('end', () => {
         bodies.push(body);
         res.statusCode = 200;
@@ -168,7 +171,7 @@ describe('Cortex client boundaries', () => {
       assert.equal('operator' in sent, false);
       assert.equal('timestamp' in sent, false);
     } finally {
-      await new Promise<void>((resolve, reject) => server.close(err => err ? reject(err) : resolve()));
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
     }
   });
 
@@ -184,8 +187,14 @@ describe('Cortex client boundaries', () => {
       assert.equal(reconstruction.incident_id, 'incident');
       assert.equal(reconstruction.confidence, 1);
       assert.deepEqual(await client.similarIncidents('incident', 1), [{ id: 1 }]);
-      assert.deepEqual(await client.serviceGraph('checkout'), { nodes: [{ id: 'node' }], edges: [{ source: 'node', target: 'node' }] });
-      assert.deepEqual(await client.incidentGraph('incident id'), { nodes: [{ id: 'node' }], edges: [{ source: 'node', target: 'node' }] });
+      assert.deepEqual(await client.serviceGraph('checkout'), {
+        nodes: [{ id: 'node' }],
+        edges: [{ source: 'node', target: 'node' }],
+      });
+      assert.deepEqual(await client.incidentGraph('incident id'), {
+        nodes: [{ id: 'node' }],
+        edges: [{ source: 'node', target: 'node' }],
+      });
       await client.recordRemediation({ incident_id: 'id', action: 'fix' });
       await client.recordFeedback({ incident_id: 'id', outcome: 'resolved' });
       const unreachable = new CortexClient({ url: 'http://127.0.0.1:1', timeout: 10 });

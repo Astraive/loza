@@ -16,11 +16,14 @@ describe('middleware', () => {
       path: '/api/users',
       route: '/api/users',
     });
-    logger.enrich(ctx,
+    logger.enrich(
+      ctx,
       { key: 'http.user_agent', value: 'Mozilla/5.0', kind: 'string' },
       { key: 'http.remote_ip', value: '127.0.0.1', kind: 'string' },
     );
-    logger.finish(ctx, 'success',
+    logger.finish(
+      ctx,
+      'success',
       { key: 'status_code', value: 200, kind: 'int' },
       { key: 'duration_ms', value: 15, kind: 'int' },
     );

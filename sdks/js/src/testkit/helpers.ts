@@ -57,7 +57,9 @@ function bindCapture(store: string[]): {
   return {
     events: () => [...store],
     lastEvent: () => store[store.length - 1],
-    clearEvents: () => { store.length = 0; },
+    clearEvents: () => {
+      store.length = 0;
+    },
   };
 }
 
@@ -149,24 +151,41 @@ export function snapshotEvent(eventJson: string, snapshot: string): void {
 export class MockSink {
   public events: string[] = [];
   public failNext = false;
-  name() { return 'mock'; }
+  name() {
+    return 'mock';
+  }
   async write(encoded: string): Promise<void> {
-    if (this.failNext) { this.failNext = false; throw new Error('mock write failure'); }
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error('mock write failure');
+    }
     this.events.push(encoded);
   }
   flush() {}
   close() {}
-  getEvents(): string[] { return [...this.events]; }
-  clear(): void { this.events = []; }
+  getEvents(): string[] {
+    return [...this.events];
+  }
+  clear(): void {
+    this.events = [];
+  }
 }
 
 /** Mock clock for deterministic timing. */
 export class FakeClock {
   private _now: number;
-  constructor(now: number = Date.now()) { this._now = now; }
-  now(): number { return this._now; }
-  advance(ms: number): void { this._now += ms; }
-  setTime(ms: number): void { this._now = ms; }
+  constructor(now: number = Date.now()) {
+    this._now = now;
+  }
+  now(): number {
+    return this._now;
+  }
+  advance(ms: number): void {
+    this._now += ms;
+  }
+  setTime(ms: number): void {
+    this._now = ms;
+  }
 }
 
 export function setClock(clock: FakeClock | (() => number)): FakeClock | (() => number) {

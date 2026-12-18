@@ -210,7 +210,7 @@ export class CortexClient {
 
   /** Ingest events as NDJSON. */
   async ingestJsonl(events: Record<string, any>[]): Promise<void> {
-    const body = events.map(e => JSON.stringify(e)).join('\n');
+    const body = events.map((e) => JSON.stringify(e)).join('\n');
     await this.request('POST', '/events/jsonl', body, 'application/x-ndjson');
   }
 
@@ -271,7 +271,12 @@ export class CortexClient {
     return this.request('POST', path, JSON.stringify(body));
   }
 
-  private request(method: string, path: string, body?: string, contentType?: string): Promise<{ statusCode: number; body: string }> {
+  private request(
+    method: string,
+    path: string,
+    body?: string,
+    contentType?: string,
+  ): Promise<{ statusCode: number; body: string }> {
     return new Promise((resolve, reject) => {
       const url = new URL(`${this.url}${path}`);
       const isHttps = url.protocol === 'https:';
@@ -285,37 +290,43 @@ export class CortexClient {
         headers['Content-Length'] = Buffer.byteLength(body).toString();
       }
 
-      const req = mod.request({
-        hostname: url.hostname,
-        port: url.port || (isHttps ? 443 : 80),
-        path: `${url.pathname}${url.search}`,
-        method,
-        headers,
-        timeout: this.timeout,
-      }, (res) => {
-        const chunks: Buffer[] = [];
-        let bytes = 0;
-        res.on('data', (chunk: Buffer) => {
-          bytes += chunk.length;
-          if (bytes > this.maxResponseBytes) {
-            req.destroy(new Error(`response exceeds ${this.maxResponseBytes} bytes`));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on('end', () => {
-          const statusCode = res.statusCode || 0;
-          const body = Buffer.concat(chunks).toString('utf8');
-          if (statusCode >= 300) {
-            reject(new CortexHttpError(statusCode, body));
-            return;
-          }
-          resolve({ statusCode, body });
-        });
-      });
+      const req = mod.request(
+        {
+          hostname: url.hostname,
+          port: url.port || (isHttps ? 443 : 80),
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers,
+          timeout: this.timeout,
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          let bytes = 0;
+          res.on('data', (chunk: Buffer) => {
+            bytes += chunk.length;
+            if (bytes > this.maxResponseBytes) {
+              req.destroy(new Error(`response exceeds ${this.maxResponseBytes} bytes`));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => {
+            const statusCode = res.statusCode || 0;
+            const body = Buffer.concat(chunks).toString('utf8');
+            if (statusCode >= 300) {
+              reject(new CortexHttpError(statusCode, body));
+              return;
+            }
+            resolve({ statusCode, body });
+          });
+        },
+      );
 
       req.on('error', reject);
-      req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+      req.on('timeout', () => {
+        req.destroy();
+        reject(new Error('timeout'));
+      });
       if (body) req.write(body);
       req.end();
     });

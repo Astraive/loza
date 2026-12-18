@@ -35,9 +35,9 @@ describe('W3C Trace Context Conformance (JS)', () => {
       expect(parsed!.spanId).toBe(c.expected.span_id);
       expect(parsed!.traceFlags).toBe(c.expected.trace_flags);
       expect(isSampledTraceFlags(parsed!.traceFlags)).toBe(c.expected.sampled);
-      expect(
-        formatTraceparent(parsed!.traceId, parsed!.spanId, parsed!.traceFlags, parsed!.version),
-      ).toBe(c.expected.formatted);
+      expect(formatTraceparent(parsed!.traceId, parsed!.spanId, parsed!.traceFlags, parsed!.version)).toBe(
+        c.expected.formatted,
+      );
     }
   });
 
@@ -57,9 +57,7 @@ describe('W3C Trace Context Conformance (JS)', () => {
 
       const outbound: Record<string, string> = {};
       injectHeaders(outbound, extracted);
-      expect(outbound['traceparent']).toBe(
-        `00-${c.expected.trace_id}-${c.expected.span_id}-${c.expected.trace_flags}`,
-      );
+      expect(outbound['traceparent']).toBe(`00-${c.expected.trace_id}-${c.expected.span_id}-${c.expected.trace_flags}`);
       expect(outbound['tracestate']).toBe(c.expected.tracestate);
     }
   });

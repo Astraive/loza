@@ -32,9 +32,7 @@ function resolveHashKey(secret?: string | Uint8Array): Buffer | Uint8Array {
  * unkeyed SHA-256.
  */
 export function secureHash(value: unknown, secret?: string | Uint8Array): string {
-  return createHmac('sha256', resolveHashKey(secret))
-    .update(String(value), 'utf8')
-    .digest('hex');
+  return createHmac('sha256', resolveHashKey(secret)).update(String(value), 'utf8').digest('hex');
 }
 
 /**
@@ -47,13 +45,28 @@ export function redact(...keys: string[]): Redactor {
 
 /** Safety-net keys for obviously sensitive fields. Collector owns full PII policy. */
 const DEFAULT_KEYS: Set<string> = new Set([
-  'password', 'passwd', 'pwd', 'secret', 'token', 'access_token', 'refresh_token',
-  'api_key', 'apikey', 'auth', 'authorization', 'credential', 'private_key', 'client_secret',
+  'password',
+  'passwd',
+  'pwd',
+  'secret',
+  'token',
+  'access_token',
+  'refresh_token',
+  'api_key',
+  'apikey',
+  'auth',
+  'authorization',
+  'credential',
+  'private_key',
+  'client_secret',
 ]);
 
 /** Split a lowercased key into non-empty segments delimited by _, ., or -. */
 function splitKeySegments(key: string): string[] {
-  return key.toLowerCase().split(/[._-]+/).filter(Boolean);
+  return key
+    .toLowerCase()
+    .split(/[._-]+/)
+    .filter(Boolean);
 }
 
 /** Return true when `needle` appears as a contiguous run of segments in `haystack`. */
@@ -93,15 +106,13 @@ function matchesKey(key: string, wantedSegments: string[][]): boolean {
  *  instances, while leaving opaque built-ins (Date, Map, Set, RegExp, typed arrays,
  *  ...) untouched so their internal data is not flattened into an empty object. */
 function isDictionaryObject(obj: any): boolean {
-  return obj !== null
-    && typeof obj === 'object'
-    && Object.prototype.toString.call(obj) === '[object Object]';
+  return obj !== null && typeof obj === 'object' && Object.prototype.toString.call(obj) === '[object Object]';
 }
 
 /** Walk a payload recursively, applying a transform to matching keys. */
 function walk(obj: any, transform: (key: string, value: any) => [boolean, any]): any {
   if (Array.isArray(obj)) {
-    return obj.map(item => walk(item, transform));
+    return obj.map((item) => walk(item, transform));
   }
   if (isDictionaryObject(obj)) {
     const out: Record<string, any> = {};
@@ -141,42 +152,46 @@ export function noopRedactor(): Redactor {
 /** Redactor that replaces matching key values with [REDACTED]. */
 export function redactKeys(...keys: string[]): Redactor {
   const wanted = compileWantedSegments(keys);
-  return (payload) => walk(payload, (key, value) => {
-    if (matchesKey(key, wanted)) return [true, REDACTED];
-    return [true, value];
-  });
+  return (payload) =>
+    walk(payload, (key, value) => {
+      if (matchesKey(key, wanted)) return [true, REDACTED];
+      return [true, value];
+    });
 }
 
 /** Redactor that replaces matching key values with a keyed HMAC-SHA256 raw lowercase hex digest. */
 export function hashKeys(...keys: string[]): Redactor {
   const wanted = compileWantedSegments(keys);
-  return (payload) => walk(payload, (key, value) => {
-    if (matchesKey(key, wanted)) {
-      return [true, secureHash(value)];
-    }
-    return [true, value];
-  });
+  return (payload) =>
+    walk(payload, (key, value) => {
+      if (matchesKey(key, wanted)) {
+        return [true, secureHash(value)];
+      }
+      return [true, value];
+    });
 }
 
 /** Redactor like hashKeys that uses an explicit HMAC secret when non-empty. */
 export function hashKeysWithSecret(secret: string | Uint8Array, ...keys: string[]): Redactor {
   const wanted = compileWantedSegments(keys);
   const keyCopy = typeof secret === 'string' ? secret : new Uint8Array(secret);
-  return (payload) => walk(payload, (key, value) => {
-    if (matchesKey(key, wanted)) {
-      return [true, secureHash(value, keyCopy)];
-    }
-    return [true, value];
-  });
+  return (payload) =>
+    walk(payload, (key, value) => {
+      if (matchesKey(key, wanted)) {
+        return [true, secureHash(value, keyCopy)];
+      }
+      return [true, value];
+    });
 }
 
 /** Redactor that drops matching keys entirely. */
 export function dropKeys(...keys: string[]): Redactor {
   const wanted = compileWantedSegments(keys);
-  return (payload) => walk(payload, (key, value) => {
-    if (matchesKey(key, wanted)) return [false, value];
-    return [true, value];
-  });
+  return (payload) =>
+    walk(payload, (key, value) => {
+      if (matchesKey(key, wanted)) return [false, value];
+      return [true, value];
+    });
 }
 
 /** Redactor that masks matching key values (first 2 + last 2 chars visible).
@@ -184,14 +199,15 @@ export function dropKeys(...keys: string[]): Redactor {
  *  value escapes unmasked. */
 export function maskKeys(...keys: string[]): Redactor {
   const wanted = compileWantedSegments(keys);
-  return (payload) => walk(payload, (key, value) => {
-    if (matchesKey(key, wanted)) {
-      const str = String(value);
-      if (str.length <= 4) return [true, '****'];
-      return [true, str.slice(0, 2) + '*'.repeat(str.length - 4) + str.slice(-2)];
-    }
-    return [true, value];
-  });
+  return (payload) =>
+    walk(payload, (key, value) => {
+      if (matchesKey(key, wanted)) {
+        const str = String(value);
+        if (str.length <= 4) return [true, '****'];
+        return [true, str.slice(0, 2) + '*'.repeat(str.length - 4) + str.slice(-2)];
+      }
+      return [true, value];
+    });
 }
 
 /** Redactor that chains multiple redactors, applying each one in order to the
@@ -209,22 +225,24 @@ export function composeRedactors(...redactors: Redactor[]): Redactor {
 
 /** Redactor that replaces values of keys matching any regex pattern (case-insensitive) with [REDACTED]. */
 export function redactKeyPatterns(...patterns: string[]): Redactor {
-  const regexes = patterns.map(p => new RegExp(p, 'i'));
-  return (payload) => walk(payload, (key, value) => {
-    if (regexes.some(r => r.test(key))) return [true, REDACTED];
-    return [true, value];
-  });
+  const regexes = patterns.map((p) => new RegExp(p, 'i'));
+  return (payload) =>
+    walk(payload, (key, value) => {
+      if (regexes.some((r) => r.test(key))) return [true, REDACTED];
+      return [true, value];
+    });
 }
 
 /** Redactor that replaces string values matching any regex pattern (case-sensitive) with [REDACTED]. */
 export function redactValuePatterns(...patterns: string[]): Redactor {
-  const regexes = patterns.map(p => new RegExp(p));
-  return (payload) => walk(payload, (_key, value) => {
-    if (typeof value === 'string' && regexes.some(r => r.test(value))) {
-      return [true, REDACTED];
-    }
-    return [true, value];
-  });
+  const regexes = patterns.map((p) => new RegExp(p));
+  return (payload) =>
+    walk(payload, (_key, value) => {
+      if (typeof value === 'string' && regexes.some((r) => r.test(value))) {
+        return [true, REDACTED];
+      }
+      return [true, value];
+    });
 }
 
 /**

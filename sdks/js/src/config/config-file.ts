@@ -107,11 +107,7 @@ function stripInlineComment(value: string): string {
 /** Parse a YAML scalar value (string, boolean, integer). */
 function parseScalar(value: string): unknown {
   // Strip surrounding quotes
-  if (
-    value.length >= 2 &&
-    value[0] === value[value.length - 1] &&
-    (value[0] === '"' || value[0] === "'")
-  ) {
+  if (value.length >= 2 && value[0] === value[value.length - 1] && (value[0] === '"' || value[0] === "'")) {
     value = value.slice(1, -1);
   }
 
@@ -198,10 +194,7 @@ function overlayRaw(base: YamlRecord, override: YamlRecord): YamlRecord {
       result[key] !== null &&
       !Array.isArray(result[key])
     ) {
-      result[key] = overlayRaw(
-        result[key] as YamlRecord,
-        value as YamlRecord,
-      );
+      result[key] = overlayRaw(result[key] as YamlRecord, value as YamlRecord);
     } else {
       result[key] = value;
     }
@@ -309,10 +302,13 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
     if (a.queue_size !== undefined && typeof a.queue_size === 'number') async.queueSize = a.queue_size;
     if (a.queueSize !== undefined && typeof a.queueSize === 'number') async.queueSize = a.queueSize;
     if (a.workers !== undefined && typeof a.workers === 'number') async.workers = a.workers;
-    if (a.max_batch_bytes !== undefined && typeof a.max_batch_bytes === 'number') async.maxBatchBytes = a.max_batch_bytes;
+    if (a.max_batch_bytes !== undefined && typeof a.max_batch_bytes === 'number')
+      async.maxBatchBytes = a.max_batch_bytes;
     if (a.maxBatchBytes !== undefined && typeof a.maxBatchBytes === 'number') async.maxBatchBytes = a.maxBatchBytes;
-    if (a.flush_interval_ms !== undefined && typeof a.flush_interval_ms === 'number') async.flushIntervalMs = a.flush_interval_ms;
-    if (a.flushIntervalMs !== undefined && typeof a.flushIntervalMs === 'number') async.flushIntervalMs = a.flushIntervalMs;
+    if (a.flush_interval_ms !== undefined && typeof a.flush_interval_ms === 'number')
+      async.flushIntervalMs = a.flush_interval_ms;
+    if (a.flushIntervalMs !== undefined && typeof a.flushIntervalMs === 'number')
+      async.flushIntervalMs = a.flushIntervalMs;
     const overflow = a.overflow_policy ?? a.overflowPolicy;
     if (overflow === 'drop-oldest' || overflow === 'drop-newest' || overflow === 'block') {
       async.overflowPolicy = overflow;
@@ -330,13 +326,17 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
     if (s.redactByDefault !== undefined) security.redactByDefault = Boolean(s.redactByDefault);
     if (s.allow_pii !== undefined) security.allowPII = Boolean(s.allow_pii);
     if (s.allowPII !== undefined) security.allowPII = Boolean(s.allowPII);
-    if (s.max_field_bytes !== undefined && typeof s.max_field_bytes === 'number') security.maxFieldBytes = s.max_field_bytes;
+    if (s.max_field_bytes !== undefined && typeof s.max_field_bytes === 'number')
+      security.maxFieldBytes = s.max_field_bytes;
     if (s.maxFieldBytes !== undefined && typeof s.maxFieldBytes === 'number') security.maxFieldBytes = s.maxFieldBytes;
-    if (s.max_event_bytes !== undefined && typeof s.max_event_bytes === 'number') security.maxEventBytes = s.max_event_bytes;
+    if (s.max_event_bytes !== undefined && typeof s.max_event_bytes === 'number')
+      security.maxEventBytes = s.max_event_bytes;
     if (s.maxEventBytes !== undefined && typeof s.maxEventBytes === 'number') security.maxEventBytes = s.maxEventBytes;
-    if (s.max_attr_count !== undefined && typeof s.max_attr_count === 'number') security.maxAttrCount = s.max_attr_count;
+    if (s.max_attr_count !== undefined && typeof s.max_attr_count === 'number')
+      security.maxAttrCount = s.max_attr_count;
     if (s.maxAttrCount !== undefined && typeof s.maxAttrCount === 'number') security.maxAttrCount = s.maxAttrCount;
-    if (s.max_attrs_depth !== undefined && typeof s.max_attrs_depth === 'number') security.maxAttrsDepth = s.max_attrs_depth;
+    if (s.max_attrs_depth !== undefined && typeof s.max_attrs_depth === 'number')
+      security.maxAttrsDepth = s.max_attrs_depth;
     if (s.maxAttrsDepth !== undefined && typeof s.maxAttrsDepth === 'number') security.maxAttrsDepth = s.maxAttrsDepth;
     if (s.drop_oversized_events !== undefined) security.dropOversizedEvents = Boolean(s.drop_oversized_events);
     if (s.dropOversizedEvents !== undefined) security.dropOversizedEvents = Boolean(s.dropOversizedEvents);
@@ -358,12 +358,7 @@ export function mergeFileConfig(base: Config, raw: YamlRecord): Config {
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 /** Apply a string YAML value to a Config field. */
-function applyString(
-  raw: YamlRecord,
-  cfg: Config,
-  yamlKey: string,
-  cfgKey: keyof Config,
-): void {
+function applyString(raw: YamlRecord, cfg: Config, yamlKey: string, cfgKey: keyof Config): void {
   const value = raw[yamlKey];
   if (typeof value === 'string' && value !== '') {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -372,12 +367,7 @@ function applyString(
 }
 
 /** Apply a numeric YAML value to a Config field. */
-function applyNumber(
-  raw: YamlRecord,
-  cfg: Config,
-  yamlKey: string,
-  cfgKey: keyof Config,
-): void {
+function applyNumber(raw: YamlRecord, cfg: Config, yamlKey: string, cfgKey: keyof Config): void {
   const value = raw[yamlKey];
   if (typeof value === 'number' && !isNaN(value)) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -386,12 +376,7 @@ function applyNumber(
 }
 
 /** Apply a boolean YAML value to a Config field. */
-function applyBoolean(
-  raw: YamlRecord,
-  cfg: Config,
-  yamlKey: string,
-  cfgKey: keyof Config,
-): void {
+function applyBoolean(raw: YamlRecord, cfg: Config, yamlKey: string, cfgKey: keyof Config): void {
   const value = raw[yamlKey];
   if (typeof value === 'boolean') {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any

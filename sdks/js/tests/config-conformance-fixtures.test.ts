@@ -233,8 +233,22 @@ describe('config conformance fixtures', () => {
         service: 'code-svc',
         collectorUrl: '',
         version: undefined,
-        async: { enabled: true, queueSize: 1024, overflowPolicy: 'drop-oldest', workers: 2, maxBatchBytes: 65536, flushIntervalMs: 50 },
-        security: { redactByDefault: false, allowPII: true, maxFieldBytes: 2048, maxEventBytes: 131072, maxAttrCount: 256, dropOversizedEvents: false },
+        async: {
+          enabled: true,
+          queueSize: 1024,
+          overflowPolicy: 'drop-oldest',
+          workers: 2,
+          maxBatchBytes: 65536,
+          flushIntervalMs: 50,
+        },
+        security: {
+          redactByDefault: false,
+          allowPII: true,
+          maxFieldBytes: 2048,
+          maxEventBytes: 131072,
+          maxAttrCount: 256,
+          dropOversizedEvents: false,
+        },
       });
 
       assert.equal(cfg.service, 'code-svc');

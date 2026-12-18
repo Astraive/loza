@@ -15,7 +15,7 @@ export function lozaHttpMiddleware(opts: HttpMiddlewareOptions = {}) {
     const startedAt = Date.now();
     const extracted = extractHeaders(req?.headers);
     const parentId = extracted.hasTraceparent ? extracted.spanId : '';
-    const spanId = extracted.hasTraceparent ? generateSpanId() : (extracted.spanId || '');
+    const spanId = extracted.hasTraceparent ? generateSpanId() : extracted.spanId || '';
 
     const ev = loza.startHTTPEvent({
       event: `${req.method} ${req.url}`,
@@ -32,7 +32,8 @@ export function lozaHttpMiddleware(opts: HttpMiddlewareOptions = {}) {
       traceVersion: extracted.traceVersion || undefined,
     });
 
-    loza.enrich(ev,
+    loza.enrich(
+      ev,
       AttrString('http.user_agent', req.headers?.['user-agent'] || ''),
       AttrString('http.remote_ip', req.socket?.remoteAddress || ''),
     );
@@ -54,10 +55,7 @@ export function lozaHttpMiddleware(opts: HttpMiddlewareOptions = {}) {
       const durationMs = Date.now() - startedAt;
       finishAndEmit(() => {
         const outcome = res.statusCode >= 500 ? 'error' : 'success';
-        loza.finish(ev, outcome,
-          AttrInt('status_code', res.statusCode),
-          AttrInt('duration_ms', durationMs),
-        );
+        loza.finish(ev, outcome, AttrInt('status_code', res.statusCode), AttrInt('duration_ms', durationMs));
       });
       return originalEnd.apply(res, args);
     };

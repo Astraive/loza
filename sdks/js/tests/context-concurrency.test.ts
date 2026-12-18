@@ -1,9 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { Event } from '../src/core/event.ts';
-import {
-  getEvent, runWithEvent, withoutEvent,
-} from '../src/core/context.ts';
+import { getEvent, runWithEvent, withoutEvent } from '../src/core/context.ts';
 import { lozaHttpMiddleware } from '../src/middleware/http.ts';
 import { lozaMiddleware } from '../src/middleware/express.ts';
 import { run } from '../src/core/logger.ts';
@@ -18,15 +16,18 @@ describe('context concurrency and lifecycle', () => {
   it('scopes concurrent async work with runWithEvent so contexts do not bleed', async () => {
     const events = [makeEvent('req-a'), makeEvent('req-b'), makeEvent('req-c')];
 
-    const results = await Promise.all(events.map((ev) =>
-      runWithEvent(ev, async () => {
-        await tick();
-        const before = getEvent();
-        await tick();
-        const after = getEvent();
-        await tick();
-        return { expected: ev, before, after };
-      })));
+    const results = await Promise.all(
+      events.map((ev) =>
+        runWithEvent(ev, async () => {
+          await tick();
+          const before = getEvent();
+          await tick();
+          const after = getEvent();
+          await tick();
+          return { expected: ev, before, after };
+        }),
+      ),
+    );
 
     for (const result of results) {
       assert.equal(result.before, result.expected);
@@ -45,16 +46,21 @@ describe('context concurrency and lifecycle', () => {
     async function worker() {
       for (const name of ['job-1', 'job-2', 'job-3']) {
         const ev = makeEvent(name);
-        seen.push(await runWithEvent(ev, async () => {
-          await tick();
-          return getEvent();
-        }));
+        seen.push(
+          await runWithEvent(ev, async () => {
+            await tick();
+            return getEvent();
+          }),
+        );
         assert.equal(getEvent(), undefined);
       }
     }
 
     await worker();
-    assert.deepEqual(seen.map((ev) => ev?.event), ['job-1', 'job-2', 'job-3']);
+    assert.deepEqual(
+      seen.map((ev) => ev?.event),
+      ['job-1', 'job-2', 'job-3'],
+    );
     assert.equal(getEvent(), undefined);
   });
 
@@ -104,10 +110,7 @@ describe('context concurrency and lifecycle', () => {
     // Regression: the res.end override / error handler must be installed
     // before next() runs, otherwise a synchronous res.end() bypasses them and
     // the event is never finished or emitted.
-    const factories = [
-      () => lozaHttpMiddleware({ service: 'edge' }),
-      () => lozaMiddleware({ service: 'edge' }),
-    ];
+    const factories = [() => lozaHttpMiddleware({ service: 'edge' }), () => lozaMiddleware({ service: 'edge' })];
 
     for (const makeMiddleware of factories) {
       const middleware = makeMiddleware();
@@ -116,7 +119,10 @@ describe('context concurrency and lifecycle', () => {
 
       const res = {
         statusCode: 200,
-        end() { ended = true; return 'ended'; },
+        end() {
+          ended = true;
+          return 'ended';
+        },
         on() {},
       };
       const req = { method: 'GET', url: '/sync', path: '/sync', headers: {}, socket: {} };

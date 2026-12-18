@@ -35,35 +35,30 @@ function runCheckCoverage(lcov: string): { status: number | null; stdout: string
 }
 
 test('counts DA lines that carry an lcov checksum', () => {
-  const { status, output } = runCoverageCheck([
-    'TN:',
-    'SF:src/index.ts',
-    'DA:1,1,sha1',
-    'DA:2,1,sha2',
-    'DA:3,1,sha3',
-    'DA:4,1',
-    'end_of_record',
-    '',
-  ].join('\n'));
+  const { status, output } = runCoverageCheck(
+    ['TN:', 'SF:src/index.ts', 'DA:1,1,sha1', 'DA:2,1,sha2', 'DA:3,1,sha3', 'DA:4,1', 'end_of_record', ''].join('\n'),
+  );
   assert.equal(status, 0, output);
   assert.match(output, /Production line coverage: 4\/4 \(100\.00%\)/);
 });
 
 test('uncovered checksum lines count against the 95% gate', () => {
-  const { status, output } = runCoverageCheck([
-    'TN:',
-    'SF:src/index.ts',
-    'DA:1,1,sha1',
-    'DA:2,0,sha2',
-    'DA:3,1,sha3',
-    'DA:4,0,sha4',
-    'DA:5,1',
-    'DA:6,1',
-    'LF:6',
-    'LH:4',
-    'end_of_record',
-    '',
-  ].join('\n'));
+  const { status, output } = runCoverageCheck(
+    [
+      'TN:',
+      'SF:src/index.ts',
+      'DA:1,1,sha1',
+      'DA:2,0,sha2',
+      'DA:3,1,sha3',
+      'DA:4,0,sha4',
+      'DA:5,1',
+      'DA:6,1',
+      'LF:6',
+      'LH:4',
+      'end_of_record',
+      '',
+    ].join('\n'),
+  );
   assert.notEqual(status, 0, 'a 4/6 (66.67%) result must fail the 95% gate');
   assert.match(output, /Production line coverage: 4\/6 \(66\.67%\)/);
   assert.match(output, /below the required 95%/);

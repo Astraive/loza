@@ -15,7 +15,10 @@ describe('Config file boundaries', () => {
       empty: { nested: false },
     });
     assert.deepEqual(parseSimpleYAML('a: one # comment\nb: two\n  child: value\nc: 3\n'), {
-      a: 'one', b: 'two', child: 'value', c: 3,
+      a: 'one',
+      b: 'two',
+      child: 'value',
+      c: 3,
     });
   });
 
@@ -26,12 +29,17 @@ describe('Config file boundaries', () => {
     const previousDefaults = process.env.LOZA_JS_DEFAULTS;
     const previousConfig = process.env.LOZA_JS_CONFIG;
     try {
-      fs.writeFileSync(defaultsPath, 'service_name: defaults\nasync:\n  workers: 1\nsecurity:\n  max_event_bytes: 100\n');
+      fs.writeFileSync(
+        defaultsPath,
+        'service_name: defaults\nasync:\n  workers: 1\nsecurity:\n  max_event_bytes: 100\n',
+      );
       fs.writeFileSync(userPath, 'service_name: user\nasync:\n  queue_size: 10\nsecurity:\n  max_event_bytes: 200\n');
       process.env.LOZA_JS_DEFAULTS = defaultsPath;
       process.env.LOZA_JS_CONFIG = userPath;
       assert.deepEqual(loadFileConfig(), {
-        service_name: 'user', async: { workers: 1, queue_size: 10 }, security: { max_event_bytes: 200 },
+        service_name: 'user',
+        async: { workers: 1, queue_size: 10 },
+        security: { max_event_bytes: 200 },
       });
     } finally {
       if (previousDefaults === undefined) delete process.env.LOZA_JS_DEFAULTS;
@@ -45,19 +53,49 @@ describe('Config file boundaries', () => {
   it('applies all scalar, async, security, DSN, and max-buffer overlays', () => {
     const cfg = mergeFileConfig(defaultConfig(), {
       collector_url: 'loza://localhost:9308/project?env=staging&service=payments',
-      service_name: 'service', service: 'override', service_version: '2', version: '3',
-      environment: 'production', release: 'release', namespace: 'namespace', api_key: 'key', level: 'debug', duplicate_policy: 'drop',
-      batch_size: 2, flush_interval: 3, max_retries: 4, max_backoff: 5, timeout: 6,
-      strict: true, enable_compression: false, include_host: false, include_runtime: false,
+      service_name: 'service',
+      service: 'override',
+      service_version: '2',
+      version: '3',
+      environment: 'production',
+      release: 'release',
+      namespace: 'namespace',
+      api_key: 'key',
+      level: 'debug',
+      duplicate_policy: 'drop',
+      batch_size: 2,
+      flush_interval: 3,
+      max_retries: 4,
+      max_backoff: 5,
+      timeout: 6,
+      strict: true,
+      enable_compression: false,
+      include_host: false,
+      include_runtime: false,
       async: {
-        enabled: true, queue_size: 10, queueSize: 11, workers: 2,
-        max_batch_bytes: 12, maxBatchBytes: 13, flush_interval_ms: 14, flushIntervalMs: 15,
+        enabled: true,
+        queue_size: 10,
+        queueSize: 11,
+        workers: 2,
+        max_batch_bytes: 12,
+        maxBatchBytes: 13,
+        flush_interval_ms: 14,
+        flushIntervalMs: 15,
       },
       async_config: { enabled: false, workers: 3 },
       security: {
-        redact_by_default: false, redactByDefault: true, allow_pii: true, allowPII: false,
-        max_field_bytes: 10, maxFieldBytes: 11, max_event_bytes: 12, maxEventBytes: 13,
-        max_attr_count: 14, maxAttrCount: 15, drop_oversized_events: false, dropOversizedEvents: true,
+        redact_by_default: false,
+        redactByDefault: true,
+        allow_pii: true,
+        allowPII: false,
+        max_field_bytes: 10,
+        maxFieldBytes: 11,
+        max_event_bytes: 12,
+        maxEventBytes: 13,
+        max_attr_count: 14,
+        maxAttrCount: 15,
+        drop_oversized_events: false,
+        dropOversizedEvents: true,
       },
       max_buffer_size: 99,
     });

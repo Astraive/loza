@@ -1,8 +1,16 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  sampleAll, sampleNone, sampleRandom, sampleRate, sampleErrors,
-  sampleStatusCodes, sampleRoutes, anySampler, allSampler, notSampler,
+  sampleAll,
+  sampleNone,
+  sampleRandom,
+  sampleRate,
+  sampleErrors,
+  sampleStatusCodes,
+  sampleRoutes,
+  anySampler,
+  allSampler,
+  notSampler,
 } from '../src/sampling/sampler.ts';
 import { Event } from '../src/core/event.ts';
 

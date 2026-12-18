@@ -6,10 +6,17 @@ import { defaultConfig, withOptions } from '../src/config/config.ts';
 import { mergeFileConfig } from '../src/config/config-file.ts';
 
 const acceptedResponse = JSON.stringify({
-  request_id: 'req-ok', status: 'accepted', accepted: 1, rejected: 0, invalid: 0, acks: [],
+  request_id: 'req-ok',
+  status: 'accepted',
+  accepted: 1,
+  rejected: 0,
+  invalid: 0,
+  acks: [],
 });
 
-async function listenServer(handler: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<{ server: http.Server; endpoint: string }> {
+async function listenServer(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+): Promise<{ server: http.Server; endpoint: string }> {
   const server = http.createServer(handler);
   const gate = Promise.withResolvers<void>();
   server.once('error', gate.reject);
@@ -22,7 +29,7 @@ async function listenServer(handler: (req: http.IncomingMessage, res: http.Serve
 
 async function closeServer(server: http.Server): Promise<void> {
   const gate = Promise.withResolvers<void>();
-  server.close(error => error ? gate.reject(error) : gate.resolve());
+  server.close((error) => (error ? gate.reject(error) : gate.resolve()));
   await gate.promise;
 }
 
@@ -52,7 +59,11 @@ describe('HTTPBatchSink bounded buffer', () => {
       batchSize: 100,
       flushIntervalMs: 100000,
       overflowPolicy: 'drop-oldest',
-      statsHandler: { onBufferOverflow: () => { notified++; } },
+      statsHandler: {
+        onBufferOverflow: () => {
+          notified++;
+        },
+      },
     });
     try {
       for (let i = 0; i < 10; i++) await sink.write(`{"n":${i}}`);
@@ -87,7 +98,9 @@ describe('HTTPBatchSink bounded buffer', () => {
     const bodies: string[] = [];
     const { server, endpoint } = await listenServer((req, res) => {
       let body = '';
-      req.on('data', chunk => { body += chunk.toString(); });
+      req.on('data', (chunk) => {
+        body += chunk.toString();
+      });
       req.on('end', () => {
         bodies.push(body);
         res.statusCode = 500;
@@ -95,16 +108,17 @@ describe('HTTPBatchSink bounded buffer', () => {
       });
     });
     try {
-      const make = (overflowPolicy: sdk.OverflowPolicy) => new sdk.HTTPBatchSink({
-        endpoint,
-        enableCompression: false,
-        ndjson: true,
-        retries: 0,
-        maxQueueSize: 3,
-        batchSize: 100,
-        flushIntervalMs: 100000,
-        overflowPolicy,
-      });
+      const make = (overflowPolicy: sdk.OverflowPolicy) =>
+        new sdk.HTTPBatchSink({
+          endpoint,
+          enableCompression: false,
+          ndjson: true,
+          retries: 0,
+          maxQueueSize: 3,
+          batchSize: 100,
+          flushIntervalMs: 100000,
+          overflowPolicy,
+        });
 
       const keepNewest = make('drop-oldest');
       for (let i = 0; i < 5; i++) await keepNewest.write(JSON.stringify({ n: i }));
@@ -116,8 +130,20 @@ describe('HTTPBatchSink bounded buffer', () => {
 
       keepNewest.pause();
       keepOldest.pause();
-      assert.deepEqual(bodies[0].trim().split('\n').map(line => JSON.parse(line).n), [2, 3, 4]);
-      assert.deepEqual(bodies[1].trim().split('\n').map(line => JSON.parse(line).n), [0, 1, 2]);
+      assert.deepEqual(
+        bodies[0]
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line).n),
+        [2, 3, 4],
+      );
+      assert.deepEqual(
+        bodies[1]
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line).n),
+        [0, 1, 2],
+      );
     } finally {
       await closeServer(server);
     }
@@ -201,8 +227,14 @@ describe('HTTPBatchSink bounded buffer', () => {
     assert.equal(built.async.queueSize, 9);
     assert.equal(built.async.overflowPolicy, 'drop-newest');
 
-    assert.equal(mergeFileConfig(defaultConfig(), { async: { overflow_policy: 'block' } }).async.overflowPolicy, 'block');
-    assert.equal(mergeFileConfig(defaultConfig(), { async: { overflow_policy: 'bogus' } }).async.overflowPolicy, 'drop-oldest');
+    assert.equal(
+      mergeFileConfig(defaultConfig(), { async: { overflow_policy: 'block' } }).async.overflowPolicy,
+      'block',
+    );
+    assert.equal(
+      mergeFileConfig(defaultConfig(), { async: { overflow_policy: 'bogus' } }).async.overflowPolicy,
+      'drop-oldest',
+    );
 
     const logger = sdk.createLoza({
       service: 'overflow',

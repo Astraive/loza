@@ -23,9 +23,10 @@ describe('RotatingFileSink backup collision', () => {
       sink.write('FIRST');
       sink.write('SECOND');
 
-      const backups = fs.readdirSync(tempDir)
-        .filter(name => name.startsWith('events.ndjson.'))
-        .map(name => ({
+      const backups = fs
+        .readdirSync(tempDir)
+        .filter((name) => name.startsWith('events.ndjson.'))
+        .map((name) => ({
           name,
           content: fs.readFileSync(path.join(tempDir, name), 'utf8'),
         }));
@@ -34,11 +35,17 @@ describe('RotatingFileSink backup collision', () => {
       // present before each one. The old second-truncated naming overwrote
       // the first backup here, losing "ORIGINAL".
       assert.equal(backups.length, 2, `expected two distinct backups, got ${backups.length}`);
-      const names = backups.map(b => b.name);
+      const names = backups.map((b) => b.name);
       assert.equal(new Set(names).size, 2, `expected unique backup names, got ${names}`);
-      const contents = backups.map(b => b.content);
-      assert.ok(contents.some(c => c.includes('ORIGINAL')), 'content from the first rotation was lost');
-      assert.ok(contents.some(c => c.includes('FIRST')), 'content from the second rotation was lost');
+      const contents = backups.map((b) => b.content);
+      assert.ok(
+        contents.some((c) => c.includes('ORIGINAL')),
+        'content from the first rotation was lost',
+      );
+      assert.ok(
+        contents.some((c) => c.includes('FIRST')),
+        'content from the second rotation was lost',
+      );
       assert.equal(fs.readFileSync(file, 'utf8'), 'SECOND\n');
     } finally {
       Date.prototype.toISOString = realToISOString;
@@ -64,11 +71,17 @@ describe('RotatingFileSink backup collision', () => {
       // Directly trigger a rotation whose computed name already exists.
       (sinkFor(file) as unknown as { rotate(): void }).rotate();
 
-      assert.equal(fs.readFileSync(bySecond, 'utf8'), 'PREEXISTING-SECOND\n',
-        'an existing second-named backup must not be overwritten');
-      assert.equal(fs.readFileSync(byMillisecond, 'utf8'), 'PREEXISTING-MILLISECOND\n',
-        'an existing millisecond-named backup must not be overwritten');
-      const backups = fs.readdirSync(tempDir).filter(name => name.startsWith('events.ndjson.'));
+      assert.equal(
+        fs.readFileSync(bySecond, 'utf8'),
+        'PREEXISTING-SECOND\n',
+        'an existing second-named backup must not be overwritten',
+      );
+      assert.equal(
+        fs.readFileSync(byMillisecond, 'utf8'),
+        'PREEXISTING-MILLISECOND\n',
+        'an existing millisecond-named backup must not be overwritten',
+      );
+      const backups = fs.readdirSync(tempDir).filter((name) => name.startsWith('events.ndjson.'));
       assert.equal(backups.length, 3, 'a new backup should be created under a unique name');
     } finally {
       Date.prototype.toISOString = realToISOString;

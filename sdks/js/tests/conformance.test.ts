@@ -81,8 +81,9 @@ function lookupAttr(payload: Record<string, any>, key: string): any {
 
 function isValidRfc3339(value: unknown): boolean {
   if (typeof value !== 'string') return false;
-  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(value)
-    && !Number.isNaN(Date.parse(value));
+  return (
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(value) && !Number.isNaN(Date.parse(value))
+  );
 }
 
 const BASE_EVENT_SCHEMA = loadJson(path.join(SPEC_ROOT, 'schemas', 'json', 'event.schema.json'));
@@ -137,13 +138,7 @@ function validateIngestEnvelope(payload: any): boolean {
   return payload.events.every((ev: any) => ev && typeof ev === 'object' && !Array.isArray(ev));
 }
 
-const ALLOWED_COLLECTOR_STATUSES = new Set([
-  'accepted',
-  'partial',
-  'rejected',
-  'invalid',
-  'quarantined',
-]);
+const ALLOWED_COLLECTOR_STATUSES = new Set(['accepted', 'partial', 'rejected', 'invalid', 'quarantined']);
 
 function validateCollectorResponse(payload: any): boolean {
   if (!payload || typeof payload !== 'object') return false;
@@ -318,9 +313,9 @@ describe('Spec Conformance (Manifest-Driven)', () => {
           assert.ok(err, `expected failure for ${path.basename(file)}`);
           if (fixture.expected.message_contains) {
             assert.ok(
-              err.message.toLowerCase().includes(String(fixture.expected.message_contains).toLowerCase())
-                || String(fixture.http_status) === '429'
-                || fixture.response.status === 'partial',
+              err.message.toLowerCase().includes(String(fixture.expected.message_contains).toLowerCase()) ||
+                String(fixture.http_status) === '429' ||
+                fixture.response.status === 'partial',
               `unexpected error message for ${path.basename(file)}: ${err.message}`,
             );
           }

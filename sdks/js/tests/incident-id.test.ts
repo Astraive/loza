@@ -4,11 +4,15 @@ import { Event, MemorySink, createLoza, IncidentID } from '../src/index.ts';
 
 describe('IncidentID', () => {
   it('sets incidentId from params', () => {
-    const ev = new Event({
-      event: 'test.incident',
-      service: 'test-svc',
-      incidentId: 'inc-test-001',
-    }, 'test-svc', 'development');
+    const ev = new Event(
+      {
+        event: 'test.incident',
+        service: 'test-svc',
+        incidentId: 'inc-test-001',
+      },
+      'test-svc',
+      'development',
+    );
     assert.equal(ev.incidentId, 'inc-test-001');
   });
 

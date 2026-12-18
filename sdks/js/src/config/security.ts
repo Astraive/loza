@@ -1,8 +1,4 @@
-import {
-  MAX_ATTRS_DEPTH,
-  MAX_ATTR_VALUE_LENGTH,
-  MAX_EVENT_BYTES,
-} from '../generated/spec-contract.ts';
+import { MAX_ATTRS_DEPTH, MAX_ATTR_VALUE_LENGTH, MAX_EVENT_BYTES } from '../generated/spec-contract.ts';
 
 export interface SecurityConfig {
   redactByDefault?: boolean;

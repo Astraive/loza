@@ -28,7 +28,8 @@ export function lozaHonoMiddleware(opts: HonoMiddlewareOptions = {}) {
     // cannot forge the recorded IP by setting that header.
     const remoteIP = c.req.ip || '';
 
-    loza.enrich(ev,
+    loza.enrich(
+      ev,
       AttrString('http.user_agent', c.req.header('user-agent') || ''),
       AttrString('http.remote_ip', remoteIP),
     );
@@ -38,15 +39,10 @@ export function lozaHonoMiddleware(opts: HonoMiddlewareOptions = {}) {
       await runWithEvent(ev, () => next());
       const durationMs = Date.now() - startedAt;
       const outcome = c.res.status >= 500 ? 'error' : 'success';
-      loza.finish(ev, outcome,
-        AttrInt('status_code', c.res.status),
-        AttrInt('duration_ms', durationMs),
-      );
+      loza.finish(ev, outcome, AttrInt('status_code', c.res.status), AttrInt('duration_ms', durationMs));
     } catch (err: any) {
       const durationMs = Date.now() - startedAt;
-      loza.finishError(ev, err,
-        AttrInt('duration_ms', durationMs),
-      );
+      loza.finishError(ev, err, AttrInt('duration_ms', durationMs));
     }
     await loza.emit(ev).catch(() => {});
   };

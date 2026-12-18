@@ -6,7 +6,8 @@ describe('encoder', () => {
 
   bench('emit with 4 enriched attrs', () => {
     const ctx = logger.startEvent({ event: 'bench.encode', kind: 'http' });
-    logger.enrich(ctx,
+    logger.enrich(
+      ctx,
       string('user.id', 'u-abc123'),
       int('status_code', 200),
       float64('duration_ms', 42.5),
@@ -18,7 +19,8 @@ describe('encoder', () => {
 
   bench('emit with 12 enriched attrs', () => {
     const ctx = logger.startEvent({ event: 'bench.encode-heavy', kind: 'http' });
-    logger.enrich(ctx,
+    logger.enrich(
+      ctx,
       string('user.id', 'u-abc123'),
       string('tenant.id', 'tenant-acme'),
       string('session.id', 'sess-xyz'),

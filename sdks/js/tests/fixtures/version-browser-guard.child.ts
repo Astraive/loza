@@ -42,4 +42,3 @@ test('version module falls back when metadata has no version', async () => {
   const { SDK_VERSION } = await import('../../src/config/version.ts?metadata-invalid');
   expect(SDK_VERSION).toBe('0.4.1');
 });
-

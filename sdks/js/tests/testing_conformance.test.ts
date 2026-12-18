@@ -105,8 +105,5 @@ it('snapshotEvent detects conformance drift instead of silently passing', async 
   // Regression: a change to any conformance-relevant field must now fail.
   const drifted = JSON.parse(events[0]);
   drifted.attrs.family = 'drifted';
-  assert.throws(
-    () => loza.snapshotEvent(JSON.stringify(drifted), EXPECTED_CAPTURE_EVENT),
-    /does not match/,
-  );
+  assert.throws(() => loza.snapshotEvent(JSON.stringify(drifted), EXPECTED_CAPTURE_EVENT), /does not match/);
 });

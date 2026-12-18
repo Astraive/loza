@@ -72,12 +72,7 @@ export function parseTraceparent(header: unknown): W3CTraceContext | null {
   const parts = header.trim().split('-');
   if (parts.length !== 4) return null;
   const [version, traceId, spanId, flags] = parts;
-  if (
-    !isValidVersion(version) ||
-    !isValidTraceId(traceId) ||
-    !isValidSpanId(spanId) ||
-    !isValidTraceFlags(flags)
-  ) {
+  if (!isValidVersion(version) || !isValidTraceId(traceId) || !isValidSpanId(spanId) || !isValidTraceFlags(flags)) {
     return null;
   }
   return {
@@ -91,12 +86,7 @@ export function parseTraceparent(header: unknown): W3CTraceContext | null {
 /**
  * Format a W3C `traceparent` header value, or return null if any field is invalid.
  */
-export function formatTraceparent(
-  traceId: string,
-  spanId: string,
-  traceFlags = '01',
-  version = '00',
-): string | null {
+export function formatTraceparent(traceId: string, spanId: string, traceFlags = '01', version = '00'): string | null {
   const effVersion = version || '00';
   const effFlags = traceFlags || '01';
   if (
