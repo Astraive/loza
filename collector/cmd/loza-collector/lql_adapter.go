@@ -139,15 +139,17 @@ func readLineBounded(reader *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 type lqlStdioPool struct {
-	workers   []*lqlStdioWorker
-	idle      chan *lqlStdioWorker
-	cache     *lru.Cache[string, ParameterizedPlan]
-	protocol  int
-	compiler  string
-	language  string
-	closeOnce sync.Once
-	closeCh   chan struct{}
-	closed    atomic.Bool
+	workers             []*lqlStdioWorker
+	idle                chan *lqlStdioWorker
+	cache               *lru.Cache[string, ParameterizedPlan]
+	protocol            int
+	compiler            string
+	language            string
+	closeOnce           sync.Once
+	closeCh             chan struct{}
+	closed              atomic.Bool
+	rawDecryptProbeOnce sync.Once
+	rawDecryptSupported bool
 }
 
 type lqlPlanCacheKey struct {
@@ -387,6 +389,88 @@ func (p *lqlStdioPool) Close(context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// SupportsRawDecryptFunction probes once whether the connected LQL compiler
+// honors source.raw_decrypt_function for DuckDB raw-column extraction. Older
+// LQL releases (e.g. v0.5.1) silently ignore raw_decrypt_function; detecting
+// this prevents Collector from exposing encrypted raw columns to a compiler
+// that would emit json_extract_string() directly on enc:v2: ciphertext.
+func (p *lqlStdioPool) SupportsRawDecryptFunction() bool {
+	if p == nil || p.closed.Load() {
+		return false
+	}
+	p.rawDecryptProbeOnce.Do(func() {
+		probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		probeSchema := &LQLSchemaDocument{
+			SchemaVersion: lqlSchemaVersionV1,
+			Sources: map[string]LQLSchemaSource{
+				"events": {
+					Physical:           "events",
+					RowIdentity:        "event_id",
+					RawDecryptFunction: duckDBRawDecryptFunctionName,
+					Fields: []LQLSchemaField{
+						{
+							Name:        "event_id",
+							FieldType:   "string",
+							Nullable:    false,
+							Sensitivity: "public",
+							Physical: LQLSchemaPhysical{
+								Source:  "events",
+								Column:  "event_id",
+								Storage: "projection",
+							},
+						},
+						{
+							Name:        "timestamp",
+							FieldType:   "timestamp",
+							Nullable:    false,
+							Sensitivity: "public",
+							Physical: LQLSchemaPhysical{
+								Source:  "events",
+								Column:  "timestamp",
+								Storage: "projection",
+							},
+						},
+						{
+							Name:        "collector",
+							FieldType:   "string",
+							Nullable:    true,
+							Sensitivity: "public",
+							Physical: LQLSchemaPhysical{
+								Source:  "events",
+								Column:  "collector",
+								Storage: "projection",
+							},
+						},
+						{
+							Name:        "message",
+							FieldType:   "string",
+							Nullable:    true,
+							Sensitivity: "public",
+							Physical: LQLSchemaPhysical{
+								Source:  "events",
+								Column:  "raw",
+								Storage: "raw",
+							},
+						},
+					},
+				},
+			},
+		}
+		plan, err := p.Compile(probeCtx, LQLCompileRequest{
+			Source: "from events | project message | limit 1",
+			Limit:  1,
+			Target: "duckdb",
+			Schema: probeSchema,
+			Scope:  LQLScope{Collector: "probe"},
+		})
+		if err == nil && strings.Contains(plan.SQL, duckDBRawDecryptFunctionName+"(") {
+			p.rawDecryptSupported = true
+		}
+	})
+	return p.rawDecryptSupported
 }
 
 func (p *lqlStdioPool) planCacheKey(source string, req LQLCompileRequest) (string, bool) {

@@ -79,6 +79,44 @@ func TestBuildDuckDBLQLSchemaIncludesCanonicalAndOwnershipProjections(t *testing
 			t.Fatalf("backend %s must not set raw_decrypt_function: %q", backend, gotEvents.RawDecryptFunction)
 		}
 	}
+
+	// When the connected LQL compiler does not support raw_decrypt_function
+	// (e.g. pinned v0.5.1), DuckDB falls back safely to projection-only schema
+	// so encrypted raw columns are never passed to json_extract_string().
+	legacyState := &collectorState{
+		cfg:         cfg,
+		lqlCompiler: stubRawDecryptCapCompiler{supported: false},
+	}
+	primaryDuck := &fakeDatabaseConnection{info: database.Metadata{Name: "primary", Backend: "duckdb"}}
+	fallbackDoc, err := legacyState.lqlSchemaForConnection("", primaryDuck)
+	if err != nil {
+		t.Fatalf("legacy compiler lqlSchemaForConnection: %v", err)
+	}
+	fallbackEvents := fallbackDoc.Sources["events"]
+	if fallbackEvents.RawDecryptFunction != "" {
+		t.Fatalf("legacy compiler must omit raw_decrypt_function, got %q", fallbackEvents.RawDecryptFunction)
+	}
+	for _, field := range fallbackEvents.Fields {
+		if field.Physical.Storage == "raw" {
+			t.Fatalf("legacy compiler fallback must not expose raw-storage field %q", field.Name)
+		}
+	}
+}
+
+type stubRawDecryptCapCompiler struct {
+	supported bool
+}
+
+func (s stubRawDecryptCapCompiler) Compile(context.Context, LQLCompileRequest) (ParameterizedPlan, error) {
+	return ParameterizedPlan{}, nil
+}
+
+func (s stubRawDecryptCapCompiler) Close(context.Context) error {
+	return nil
+}
+
+func (s stubRawDecryptCapCompiler) SupportsRawDecryptFunction() bool {
+	return s.supported
 }
 
 func TestDuckDBRawDecryptUDFSafeHandlingAndConnectionPool(t *testing.T) {
@@ -318,6 +356,23 @@ func TestEncryptedDuckDBLQLAndDatabaseQueryEndToEnd(t *testing.T) {
 		return out
 	}
 
+	// Criterion 2: Projected query executes ZERO calls to the raw decryption UDF.
+	// This runs against all LQL compiler versions (including older releases without raw_decrypt_function).
+	t.Run("projected query executes zero decrypt UDF calls", func(t *testing.T) {
+		primaryUDFCalls.Store(0)
+		res := runQuery(t, "/lql/query", "", "from events | project event_id, service, level | limit 5", "acme", "prod")
+		if res.RowCount != 2 {
+			t.Fatalf("projected row_count = %d, want 2", res.RowCount)
+		}
+		if calls := primaryUDFCalls.Load(); calls != 0 {
+			t.Fatalf("projected query invoked raw decryption UDF %d times, want 0", calls)
+		}
+	})
+
+	if !compiler.SupportsRawDecryptFunction() {
+		t.Skip("lql binary does not support raw_decrypt_function; skipping raw-field decryption E2E assertions")
+	}
+
 	// Criterion 1: Default Explore query `from events | limit 100` succeeds with decrypted canonical fields.
 	t.Run("default explore query decrypts canonical fields with unscoped environment", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -351,18 +406,6 @@ func TestEncryptedDuckDBLQLAndDatabaseQueryEndToEnd(t *testing.T) {
 			if !found {
 				t.Fatalf("evt-1 missing from %s conn=%q result: %+v", tc.endpoint, tc.conn, res.Rows)
 			}
-		}
-	})
-
-	// Criterion 2: Projected query executes ZERO calls to the raw decryption UDF.
-	t.Run("projected query executes zero decrypt UDF calls", func(t *testing.T) {
-		primaryUDFCalls.Store(0)
-		res := runQuery(t, "/lql/query", "", "from events | project event_id, service, level | limit 5", "acme", "prod")
-		if res.RowCount != 2 {
-			t.Fatalf("projected row_count = %d, want 2", res.RowCount)
-		}
-		if calls := primaryUDFCalls.Load(); calls != 0 {
-			t.Fatalf("projected query invoked raw decryption UDF %d times, want 0", calls)
 		}
 	})
 
