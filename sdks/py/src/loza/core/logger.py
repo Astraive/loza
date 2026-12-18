@@ -127,6 +127,19 @@ class Logger:
             )
             self._pipeline.start(self._config.async_config.workers)
 
+    @staticmethod
+    def _collector_environment_header(environment: str) -> bytes | None:
+        # Go strips surrounding whitespace from the route header but not from the event.
+        # Keep legacy body-only delivery for values that cannot name an exact HTTP scope.
+        if not environment or environment != environment.strip():
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 for char in environment):
+            return None
+        try:
+            return environment.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+
     def _install_default_collector_sink(self) -> None:
         endpoint = self._config.collector_endpoint.strip()
         if not endpoint:
@@ -143,6 +156,7 @@ class Logger:
                         username=self._config.username,
                         password=self._config.password,
                         service=self._config.service,
+                        _environment_header=self._collector_environment_header(self._config.environment),
                     )
                 ],
             )
