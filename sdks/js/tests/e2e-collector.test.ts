@@ -67,6 +67,8 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e',
+      headers: { 'X-Loza-Env': 'development' },
       batchSize: 1,        // flush immediately
       flushIntervalMs: 100,
       retries: 2,
@@ -116,6 +118,8 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e-gzip',
+      headers: { 'X-Loza-Env': 'development' },
       enableCompression: true,
       batchSize: 1,
       flushIntervalMs: 100,
@@ -138,6 +142,7 @@ describeE2E('E2E: loza-js → loza-collector', () => {
     const sink = new HTTPBatchSink({
       endpoint: `${COLLECTOR_URL}/events`,
       apiKey: COLLECTOR_API_KEY,
+      headers: { 'X-Loza-Env': 'development' },
       ndjson: true,
       batchSize: 1,
       flushIntervalMs: 100,
@@ -162,6 +167,8 @@ describeE2E('E2E: loza-js → loza-collector', () => {
       endpoint: `${COLLECTOR_URL}/events`,
       batchSize: 10,       // batch up to 10
       apiKey: COLLECTOR_API_KEY,
+      service: 'loza-js-e2e-batch',
+      headers: { 'X-Loza-Env': 'development' },
       flushIntervalMs: 500,
       statsHandler: {
         onCollectorAck(data) { acks.push(data); },

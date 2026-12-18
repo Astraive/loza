@@ -531,12 +531,16 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
-	var schema any
+	var schemaDoc *LQLSchemaDocument
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if req.Schema != nil {
-		schema = req.Schema
+		schemaDoc = req.Schema
 	} else if (target == "" || target == "duckdb") && w.schema != nil {
-		schema = w.schema
+		schemaDoc = w.schema
+	}
+	var schema any
+	if schemaDoc != nil {
+		schema = schemaDoc
 	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
 		"query":      source,
@@ -646,7 +650,14 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		}
 	}
 	sql := body.Plan.SQL
-	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
+	if schemaDoc != nil {
+		var mapErr error
+		sql, mapErr = applyLQLSchemaPhysicalMapping(sql, target, schemaDoc)
+		if mapErr != nil {
+			return ParameterizedPlan{}, mapErr
+		}
+	}
+	if target == "duckdb" {
 		sql, args = normalizeDuckDBLQLPlan(sql, args)
 	}
 	w.restartFailures = 0
@@ -689,6 +700,197 @@ func injectInitialStageScope(source string, params map[string]QueryValue, scope 
 		merged["__loza_scope_environment"] = QueryValue{Type: "string", Value: env}
 	}
 	return trimmed[:len("from events")] + filter + rest, merged, true
+}
+
+func quoteLQLTargetIdent(ident, target string) string {
+	if target == "clickhouse" {
+		return "`" + strings.ReplaceAll(ident, "`", "``") + "`"
+	}
+	return `"` + strings.ReplaceAll(ident, `"`, `""`) + `"`
+}
+
+// applyLQLSchemaPhysicalMapping applies a per-connection LQLSchemaDocument's
+// physical table name, projected column mappings, raw-backed extraction, and
+// field visibility onto compiled SQL when the underlying lql binary (such as
+// pinned v0.5.1) ignores params.schema and emits default `"events"` table
+// references or logical field names. When the compiler already honored
+// params.schema, the replacements are no-ops.
+func applyLQLSchemaPhysicalMapping(sql, target string, schemaDoc *LQLSchemaDocument) (string, error) {
+	if schemaDoc == nil {
+		return sql, nil
+	}
+	eventsSrc, ok := schemaDoc.Sources["events"]
+	if !ok {
+		return sql, nil
+	}
+	out := sql
+	physTable := strings.TrimSpace(eventsSrc.Physical)
+	if physTable == "" {
+		physTable = "events"
+	}
+	quotedTable := quoteLQLTargetIdent(physTable, target)
+	if physTable != "events" || target == "clickhouse" {
+		out = strings.ReplaceAll(out, `FROM "events"`, "FROM "+quotedTable)
+		out = strings.ReplaceAll(out, "FROM `events`", "FROM "+quotedTable)
+	}
+
+	knownNames := make(map[string]struct{}, len(eventsSrc.Fields)*2+4)
+	knownNames["bin"] = struct{}{}
+	rawProjections := make([]string, 0)
+	for _, field := range eventsSrc.Fields {
+		knownNames[field.Name] = struct{}{}
+		storage := strings.ToLower(strings.TrimSpace(field.Physical.Storage))
+		physCol := strings.TrimSpace(field.Physical.Column)
+		if physCol != "" {
+			knownNames[physCol] = struct{}{}
+		}
+		switch storage {
+		case "projection":
+			if physCol == "" {
+				continue
+			}
+			physIdent := "q." + quoteLQLTargetIdent(physCol, target)
+			aliasIdent := quoteLQLTargetIdent(field.Name, target)
+			needsAlias := physCol != field.Name
+			for _, logicalIdent := range []string{
+				`q."` + strings.ReplaceAll(field.Name, `"`, `""`) + `"`,
+				"q.`" + strings.ReplaceAll(field.Name, "`", "``") + "`",
+			} {
+				if logicalIdent == physIdent || !strings.Contains(out, logicalIdent) {
+					continue
+				}
+				out = replaceQualifiedLQLIdent(out, logicalIdent, physIdent, aliasIdent, needsAlias)
+			}
+		case "raw":
+			rawCol := physCol
+			if rawCol == "" {
+				rawCol = "raw"
+			}
+			logicalDouble := `q."` + strings.ReplaceAll(field.Name, `"`, `""`) + `"`
+			logicalBack := "q.`" + strings.ReplaceAll(field.Name, "`", "``") + "`"
+			if strings.Contains(out, logicalDouble) || strings.Contains(out, logicalBack) {
+				if target == "" || target == "duckdb" {
+					quotedRawCol := quoteLQLTargetIdent(rawCol, target)
+					quotedAlias := quoteLQLTargetIdent(field.Name, target)
+					jsonPath := "'$." + strings.ReplaceAll(field.Name, "'", "''") + "'"
+					rawProjections = append(rawProjections, fmt.Sprintf("json_extract_string(%s.%s, %s) AS %s", quotedTable, quotedRawCol, jsonPath, quotedAlias))
+				}
+			}
+		}
+	}
+
+	// Reject any q."<field>" reference that is neither declared in schemaDoc nor
+	// introduced as an explicit AS "<alias>" in the compiled query.
+	for _, ref := range extractQualifiedLQLIdents(out) {
+		if _, ok := knownNames[ref]; ok {
+			continue
+		}
+		if strings.Contains(out, ` AS "`+strings.ReplaceAll(ref, `"`, `""`)+`"`) ||
+			strings.Contains(out, " AS `"+strings.ReplaceAll(ref, "`", "``")+"`") {
+			continue
+		}
+		return "", &LQLCompileError{
+			Diagnostics: []LQLDiagnostic{{
+				Code:     "LQL102",
+				Severity: "error",
+				Message:  fmt.Sprintf("unknown or unprojected field %q", ref),
+			}},
+		}
+	}
+
+	if len(rawProjections) > 0 {
+		baseScan := "SELECT * FROM " + quotedTable
+		if strings.Contains(out, baseScan) {
+			out = strings.Replace(out, baseScan, "SELECT *, "+strings.Join(rawProjections, ", ")+" FROM "+quotedTable, 1)
+		}
+	}
+	return out, nil
+}
+
+func extractQualifiedLQLIdents(sql string) []string {
+	var idents []string
+	seen := make(map[string]struct{})
+	for i := 0; i < len(sql)-3; i++ {
+		if sql[i] != 'q' || sql[i+1] != '.' {
+			continue
+		}
+		if i > 0 {
+			prev := sql[i-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_' {
+				continue
+			}
+		}
+		quote := sql[i+2]
+		if quote != '"' && quote != '`' {
+			continue
+		}
+		var b strings.Builder
+		j := i + 3
+		for j < len(sql) {
+			if sql[j] == quote {
+				if j+1 < len(sql) && sql[j+1] == quote {
+					b.WriteByte(quote)
+					j += 2
+					continue
+				}
+				break
+			}
+			b.WriteByte(sql[j])
+			j++
+		}
+		if j < len(sql) && sql[j] == quote {
+			name := b.String()
+			if _, ok := seen[name]; !ok {
+				seen[name] = struct{}{}
+				idents = append(idents, name)
+			}
+			i = j
+		}
+	}
+	return idents
+}
+
+func replaceQualifiedLQLIdent(sql, logicalIdent, physIdent, aliasIdent string, needsAlias bool) string {
+	var b strings.Builder
+	b.Grow(len(sql) + 32)
+	pos := 0
+	for {
+		idx := strings.Index(sql[pos:], logicalIdent)
+		if idx < 0 {
+			b.WriteString(sql[pos:])
+			break
+		}
+		abs := pos + idx
+		b.WriteString(sql[pos:abs])
+		after := abs + len(logicalIdent)
+		if needsAlias && isBareSelectListIdent(sql, abs, after) {
+			b.WriteString(physIdent)
+			b.WriteString(" AS ")
+			b.WriteString(aliasIdent)
+		} else {
+			b.WriteString(physIdent)
+		}
+		pos = after
+	}
+	return b.String()
+}
+
+func isBareSelectListIdent(sql string, start, end int) bool {
+	prefix := sql[:start]
+	suffix := sql[end:]
+	if !(strings.HasPrefix(suffix, ",") || strings.HasPrefix(suffix, " FROM ")) {
+		return false
+	}
+	selectIdx := strings.LastIndex(prefix, "SELECT ")
+	if selectIdx < 0 {
+		return false
+	}
+	between := prefix[selectIdx+len("SELECT "):]
+	if strings.Contains(between, " FROM ") || strings.Contains(between, " WHERE ") || strings.Contains(between, " GROUP BY ") || strings.Contains(between, " ORDER BY ") {
+		return false
+	}
+	trimmedBetween := strings.TrimRight(between, " ")
+	return trimmedBetween == "" || strings.HasSuffix(trimmedBetween, ",")
 }
 
 // normalizeDuckDBLQLPlan adapts known lql v0.5.1 DuckDB codegen quirks to the
