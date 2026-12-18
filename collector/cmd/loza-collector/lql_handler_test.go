@@ -797,41 +797,44 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		db:   db,
 		meta: database.Metadata{Name: "primary", Backend: "duckdb"},
 	}
-	state := &collectorState{
-		cfg: collectorConfig{
-			authEnabled: false,
-			duckDBTable: "events",
-		},
-		queryDB:         db,
-		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+	const collectorName, environment = "collector-a", "production"
+	withScope := func(next http.Handler, _ string, resolve publichttp.CollectorResolver, mode publichttp.CollectorRouteMode) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			collector, ok := resolve(r)
+			if !ok || collector != collectorName || mode != publichttp.CanonicalCollectorRoute {
+				http.NotFound(w, r)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(publichttp.WithAuthorizedCollector(r.Context(), collector, environment)))
+		})
 	}
-
-	mux := http.NewServeMux()
-	withScope := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			next(w, r.WithContext(publichttp.WithAuthorizedCollector(r.Context(), "collector-a", "production")))
+	newCLI := func(t *testing.T, compiler LQLCompiler) func(...string) ([]byte, error) {
+		t.Helper()
+		state := &collectorState{
+			cfg:             collectorConfig{duckDBTable: "events"},
+			queryDB:         db,
+			queryConnection: conn,
+			lqlCompiler:     compiler,
 		}
-	}
-	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
-	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+		mux := publichttp.BuildMux("", "", "", "", false, nil, nil, state, nil, withScope, "")
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
 
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-
-	cfgPath := filepath.Join(t.TempDir(), "loza-cli.yaml")
-	if err := os.WriteFile(cfgPath, []byte("collector_url: "+srv.URL+"\n"), 0o600); err != nil {
-		t.Fatalf("write cli config: %v", err)
-	}
-
-	runCLI := func(args ...string) ([]byte, error) {
-		cmd := exec.Command(cliBin, args...)
-		cmd.Dir = cliDir
-		cmd.Env = append(os.Environ(), "LOZA_CLI_CONFIG="+cfgPath)
-		return cmd.CombinedOutput()
+		cfgPath := filepath.Join(t.TempDir(), "loza-cli.yaml")
+		config := fmt.Sprintf("collector_url: %s\ncollector: %s\nenv: %s\n", srv.URL, collectorName, environment)
+		if err := os.WriteFile(cfgPath, []byte(config), 0o600); err != nil {
+			t.Fatalf("write cli config: %v", err)
+		}
+		return func(args ...string) ([]byte, error) {
+			cmd := exec.Command(cliBin, args...)
+			cmd.Dir = cliDir
+			cmd.Env = append(os.Environ(), "LOZA_CLI_CONFIG="+cfgPath)
+			return cmd.CombinedOutput()
+		}
 	}
 
 	t.Run("query_lql_json", func(t *testing.T) {
+		runCLI := newCLI(t, &eventsRecordingLQLCompiler{})
 		out, err := runCLI("query", "-q", "FROM events", "--limit", "10", "--format", "json")
 		if err != nil {
 			t.Fatalf("loza query failed: %v\n%s", err, string(out))
@@ -852,8 +855,8 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	})
 
-	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
-		state.lqlCompiler = nil
+	t.Run("export_succeeds_with_lql_disabled", func(t *testing.T) {
+		runCLI := newCLI(t, nil)
 
 		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
 		out, err := runCLI("export", "--output", exportPath)
@@ -884,9 +887,25 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
 
+	})
+
+	t.Run("debug_event_uses_lql", func(t *testing.T) {
+		compiler := &eventsRecordingLQLCompiler{compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+			param := req.Parameters["event_id"]
+			eventID, ok := param.Value.(string)
+			if !ok || param.Type != "string" || req.Source != "from events | where event_id = $event_id | limit 1" {
+				return ParameterizedPlan{}, errors.New("unexpected debug fixture query")
+			}
+			return ParameterizedPlan{
+				SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? LIMIT ?",
+				Args:  []any{req.Scope.Collector, req.Scope.Environment, eventID, req.Limit},
+				Limit: req.Limit,
+			}, nil
+		}}
+		runCLI := newCLI(t, compiler)
 		debugOut, err := runCLI("debug", "event", "a-1")
 		if err != nil {
-			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
+			t.Fatalf("loza debug event failed: %v\n%s", err, string(debugOut))
 		}
 		if !strings.Contains(string(debugOut), "a-1") || !strings.Contains(string(debugOut), "checkout") {
 			t.Fatalf("unexpected debug event output: %s", string(debugOut))
@@ -904,14 +923,14 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	})
 
-	t.Run("raw_sql_exits_nonzero_with_lql_guidance", func(t *testing.T) {
-		out, err := runCLI("query", "-q", "SELECT * FROM events", "--raw-sql")
+	t.Run("removed_raw_sql_flag_is_rejected", func(t *testing.T) {
+		runCLI := newCLI(t, nil)
+		out, err := runCLI("query", "-q", "FROM events", "--raw-sql")
 		if err == nil {
 			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
 		}
-		msg := string(out)
-		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
-			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		if !strings.Contains(string(out), "flag provided but not defined: -raw-sql") {
+			t.Fatalf("expected flag rejection before querying, got: %s", string(out))
 		}
 	})
 }
