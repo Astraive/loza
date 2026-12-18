@@ -1176,15 +1176,19 @@ func (s *collectorState) retrySpoolEvent(item spoolDelivery, backoff, maxBackoff
 			s.metrics.sinkWriteErrors.Add(int64(failures))
 		}
 
-		if result.Err == nil {
+		if result.Err == nil && !result.Deduped {
 			s.sinkHealthy.Store(true)
 			s.markSpoolDelivered(item)
 			return true
 		}
 
+		deliveryErr := result.Err
+		if deliveryErr == nil && result.Deduped {
+			deliveryErr = errors.New("spool retry blocked by dedupe reservation")
+		}
 		s.sinkHealthy.Store(false)
-		logJSON("error", "spool_delivery_failed", map[string]any{"error": result.Err.Error()})
-		if result.DLQWritten || s.maybeWriteDLQ(raw, result.Err) {
+		logJSON("error", "spool_delivery_failed", map[string]any{"error": deliveryErr.Error()})
+		if result.DLQWritten || s.maybeWriteDLQ(raw, deliveryErr) {
 			s.markSpoolDelivered(item)
 			return true
 		}

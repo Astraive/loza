@@ -229,6 +229,30 @@ func TestMemoryDedupeCacheEdgeCases(t *testing.T) {
 			t.Fatalf("second call expected true, nil; got %v, %v", dup, err)
 		}
 	})
+
+	t.Run("delete removes reservation and handles nil or missing keys", func(t *testing.T) {
+		var nilCache *MemoryDedupeCache
+		nilCache.Delete("evt-nil")
+
+		c := NewMemoryDedupeCache(100)
+		c.Delete("")
+		c.Delete("   ")
+		c.Delete("evt-missing")
+
+		if c.SeenBefore("evt-del", time.Minute) {
+			t.Fatalf("first SeenBefore expected false")
+		}
+		if c.Len() != 1 {
+			t.Fatalf("expected len 1, got %d", c.Len())
+		}
+		c.Delete("evt-del")
+		if c.Len() != 0 {
+			t.Fatalf("expected len 0 after Delete, got %d", c.Len())
+		}
+		if c.SeenBefore("evt-del", time.Minute) {
+			t.Fatalf("SeenBefore after Delete expected false")
+		}
+	})
 }
 
 func TestMemoryDedupeCacheConcurrentRaceSafety(t *testing.T) {

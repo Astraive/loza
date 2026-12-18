@@ -146,6 +146,97 @@ func TestProcessorDedupeSkipsSecondWrite(t *testing.T) {
 	}
 }
 
+func TestProcessorDedupeReleasesReservationOnFailedDeliveryWithoutDLQ(t *testing.T) {
+	t.Run("Process releases dedupe reservation on failure and dedupes after recovery", func(t *testing.T) {
+		primary := &fakeSink{errs: []error{errors.New("transient primary failure")}}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-retry-1","event":"a"}`)
+		first := p.Process(context.Background(), raw)
+		if first.Err == nil || first.Accepted || first.Deduped || first.DLQWritten {
+			t.Fatalf("expected failed first attempt without DLQ, got %+v", first)
+		}
+
+		retry := p.Process(context.Background(), raw)
+		if retry.Err != nil || !retry.Accepted || retry.Deduped {
+			t.Fatalf("expected retry to deliver instead of deduping, got %+v", retry)
+		}
+		if got := primary.Writes(); got != 2 {
+			t.Fatalf("expected 2 sink write attempts (1 failed + 1 succeeded), got %d", got)
+		}
+
+		dup := p.Process(context.Background(), raw)
+		if dup.Err != nil || !dup.Accepted || !dup.Deduped {
+			t.Fatalf("expected post-delivery duplicate to be deduped, got %+v", dup)
+		}
+		if got := primary.Writes(); got != 2 {
+			t.Fatalf("expected duplicate to skip sink write, got %d", got)
+		}
+	})
+
+	t.Run("ProcessBatch releases dedupe reservation on failure without DLQ", func(t *testing.T) {
+		primary := &fakeSink{errs: []error{errors.New("transient batch failure")}}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-batch-retry-1","event":"a"}`)
+		res1 := p.ProcessBatch(context.Background(), [][]byte{raw})
+		if len(res1) != 1 || res1[0].Err == nil || res1[0].Deduped || res1[0].DLQWritten {
+			t.Fatalf("expected failed batch attempt without DLQ, got %+v", res1)
+		}
+
+		retry := p.Process(context.Background(), raw)
+		if retry.Err != nil || !retry.Accepted || retry.Deduped {
+			t.Fatalf("expected retry after failed batch to deliver, got %+v", retry)
+		}
+	})
+
+	t.Run("Process keeps dedupe reservation when failure is durably written to DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		primary := &fakeSink{errs: []error{errors.New("primary failure")}}
+		p, err := New(Config{
+			DedupeEnabled:       true,
+			DedupeKey:           "event_id",
+			DedupeWindow:        time.Minute,
+			DLQEnabled:          true,
+			DLQPath:             dlqPath,
+			DLQOnPrimaryFail:    true,
+			ValidateJSONObjects: true,
+		}, primary, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raw := []byte(`{"event_id":"evt-dlq-1","event":"a"}`)
+		first := p.Process(context.Background(), raw)
+		if first.Err == nil || !first.DLQWritten {
+			t.Fatalf("expected failed attempt with DLQWritten=true, got %+v", first)
+		}
+		second := p.Process(context.Background(), raw)
+		if second.Err != nil || !second.Accepted || !second.Deduped {
+			t.Fatalf("expected second attempt after durable DLQ to dedupe, got %+v", second)
+		}
+	})
+}
+
 func TestProcessorBestEffortUsesSecondarySuccess(t *testing.T) {
 	primary := &fakeSink{errs: []error{errors.New("primary failed")}}
 	secondary := &fakeSink{}

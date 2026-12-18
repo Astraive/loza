@@ -1842,3 +1842,140 @@ func TestLargeSpoolStartupReplayWithProcessorInitDeliversAllOnceAndCompacts(t *t
 		t.Fatalf("unexpected spool_checkpoint_gap during startup replay: %s", logs.String())
 	}
 }
+
+func TestSpoolRetryWithDedupeEnabledDoesNotDiscardFailedRecord(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = time.Minute
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 5 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	sink := &failFirstNSink{err: errors.New("transient sink outage")}
+	sink.failCount.Store(2)
+
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	ev := []byte(`{"event_id":"dedupe-retry-1","event":"must-not-drop"}`)
+	if err := state.appendAndEnqueueSpool(context.Background(), ev); err != nil {
+		t.Fatalf("appendAndEnqueueSpool: %v", err)
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state.metrics.spoolBytes.Load() == 0 {
+			if st, err := os.Stat(spoolPath); err == nil && st.Size() == 0 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if gotDelivered := sink.Len(); gotDelivered != 1 {
+		t.Fatalf("delivered = %d, want 1 (failed write's dedupe reservation must not discard record)", gotDelivered)
+	}
+	if sink.failCount.Load() >= 0 {
+		t.Fatalf("expected at least 2 transient failures before delivery, remaining failCount=%d", sink.failCount.Load())
+	}
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("spool file size = %d, want 0 after confirmed delivery", st.Size())
+	}
+
+	// A subsequent duplicate with the same event_id after confirmed delivery must still be deduped.
+	dupRes, err := state.processWithProcessor(context.Background(), ev)
+	if err != nil {
+		t.Fatalf("processWithProcessor duplicate: %v", err)
+	}
+	if !dupRes.Accepted || !dupRes.Deduped {
+		t.Fatalf("expected post-delivery duplicate to be deduped, got %+v", dupRes)
+	}
+}
+
+func TestSpoolRetryWithStaleDedupeReservationDoesNotAdvanceCheckpoint(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.spoolFile = "events.spool"
+	cfg.maxSpoolBytes = 1024 * 1024
+	cfg.deliveryQueueSize = 16
+	cfg.maxQueueBytes = 1024 * 1024
+	cfg.dlqEnabled = false
+	cfg.dedupeEnabled = true
+	cfg.dedupeKey = "event_id"
+	cfg.dedupeWindow = 60 * time.Millisecond
+	cfg.retryEnabled = false
+	cfg.retryInitialBackoff = 10 * time.Millisecond
+	cfg.retryMaxBackoff = 20 * time.Millisecond
+
+	sink := &capturedSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+		rng:         randSourceForTests(),
+	}
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+
+	if err := state.ensureProcessor(); err != nil {
+		t.Fatalf("ensureProcessor: %v", err)
+	}
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("initReliability: %v", err)
+	}
+	defer state.closeReliability()
+
+	ev := []byte(`{"event_id":"stale-dedupe-1","event":"must-wait-for-delivery"}`)
+	// Pre-populate a dedupe entry to simulate a stale dedupe reservation that could not be cleared.
+	seedRes, err := state.processWithProcessor(context.Background(), ev)
+	if err != nil || !seedRes.Accepted {
+		t.Fatalf("seed dedupe reservation: res=%+v err=%v", seedRes, err)
+	}
+
+	item, err := state.appendSpool(ev)
+	if err != nil {
+		t.Fatalf("appendSpool: %v", err)
+	}
+
+	// retrySpoolEvent must not advance the checkpoint on a dedupe hit; it must
+	// wait until the reservation expires and actual delivery succeeds.
+	ok := state.retrySpoolEvent(item, cfg.retryInitialBackoff, cfg.retryMaxBackoff)
+	if !ok {
+		t.Fatalf("expected retrySpoolEvent to succeed once dedupe reservation expired")
+	}
+	if got := sink.Len(); got != 2 {
+		t.Fatalf("sink deliveries = %d, want 2 (1 seed + 1 confirmed retry delivery)", got)
+	}
+	if state.metrics.spoolBytes.Load() != 0 {
+		t.Fatalf("spoolBytes = %d, want 0 after confirmed retry delivery", state.metrics.spoolBytes.Load())
+	}
+}

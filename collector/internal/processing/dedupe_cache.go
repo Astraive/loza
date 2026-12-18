@@ -164,6 +164,29 @@ func (c *MemoryDedupeCache) SeenBefore(value string, window time.Duration) bool 
 	return false
 }
 
+// Delete removes value from the cache if present so a failed delivery without
+// durable storage does not leave a stale dedupe reservation that suppresses
+// retries.
+func (c *MemoryDedupeCache) Delete(value string) {
+	if c == nil || strings.TrimSpace(value) == "" {
+		return
+	}
+	c.ensureInit()
+
+	shardIdx := fnv1a64(value) % uint64(len(c.shards))
+	shard := &c.shards[shardIdx]
+
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	if shard.entries == nil {
+		return
+	}
+	if entry, ok := shard.entries[value]; ok {
+		shard.removeLocked(entry)
+	}
+}
+
 // Len returns the total number of entries currently stored across all shards.
 func (c *MemoryDedupeCache) Len() int {
 	if c == nil {
