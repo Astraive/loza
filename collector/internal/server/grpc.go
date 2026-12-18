@@ -676,9 +676,9 @@ func (s *collectorIngestServer) Ping(ctx context.Context, req *lozav1.PingReques
 	}, nil
 }
 
-// eventProtoToMap converts a proto Event message to a map[string]interface{} for JSON serialization.
-func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
-	rawMap := make(map[string]interface{})
+// eventProtoToMap converts a proto Event message to a map[string]any for JSON serialization.
+func eventProtoToMap(event *lozav1.Event) (map[string]any, error) {
+	rawMap := make(map[string]any)
 
 	if event.EventId != "" {
 		rawMap["id"] = event.EventId
@@ -764,7 +764,7 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// HTTP context
 	if event.Http != nil {
-		httpMap := make(map[string]interface{})
+		httpMap := make(map[string]any)
 		if event.Http.Method != "" {
 			httpMap["method"] = event.Http.Method
 		}
@@ -794,7 +794,7 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Error
 	if event.Error != nil {
-		errMap := make(map[string]interface{})
+		errMap := make(map[string]any)
 		if event.Error.Type != "" {
 			errMap["type"] = event.Error.Type
 		}
@@ -831,9 +831,9 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Errors (repeated)
 	if len(event.Errors) > 0 {
-		errors := make([]interface{}, 0, len(event.Errors))
+		errors := make([]any, 0, len(event.Errors))
 		for _, e := range event.Errors {
-			errMap := make(map[string]interface{})
+			errMap := make(map[string]any)
 			if e.Type != "" {
 				errMap["type"] = e.Type
 			}
@@ -856,9 +856,9 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Lifecycle: Checkpoints
 	if len(event.Checkpoints) > 0 {
-		cps := make([]interface{}, 0, len(event.Checkpoints))
+		cps := make([]any, 0, len(event.Checkpoints))
 		for _, cp := range event.Checkpoints {
-			cpMap := map[string]interface{}{"name": cp.Name, "at_ms": cp.AtMs}
+			cpMap := map[string]any{"name": cp.Name, "at_ms": cp.AtMs}
 			if cp.Attrs != nil {
 				cpMap["attrs"] = cp.Attrs.AsMap()
 			}
@@ -869,9 +869,9 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Lifecycle: Processes
 	if len(event.Process) > 0 {
-		procs := make([]interface{}, 0, len(event.Process))
+		procs := make([]any, 0, len(event.Process))
 		for _, p := range event.Process {
-			procMap := map[string]interface{}{
+			procMap := map[string]any{
 				"step":          p.Step,
 				"name":          p.Name,
 				"started_at_ms": p.StartedAtMs,
@@ -892,7 +892,7 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 				procMap["outcome"] = p.Outcome
 			}
 			if p.Error != nil {
-				errMap := map[string]interface{}{
+				errMap := map[string]any{
 					"type":    p.Error.Type,
 					"message": p.Error.Message,
 				}
@@ -908,9 +908,9 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Lifecycle: Groups
 	if len(event.Groups) > 0 {
-		grps := make([]interface{}, 0, len(event.Groups))
+		grps := make([]any, 0, len(event.Groups))
 		for _, g := range event.Groups {
-			grpMap := map[string]interface{}{
+			grpMap := map[string]any{
 				"name":          g.Name,
 				"started_at_ms": g.StartedAtMs,
 			}
@@ -930,7 +930,7 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 				grpMap["outcome"] = g.Outcome
 			}
 			if g.Error != nil {
-				errMap := map[string]interface{}{
+				errMap := map[string]any{
 					"type":    g.Error.Type,
 					"message": g.Error.Message,
 				}
@@ -946,9 +946,9 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Lifecycle: Timers
 	if len(event.Timers) > 0 {
-		timers := make([]interface{}, 0, len(event.Timers))
+		timers := make([]any, 0, len(event.Timers))
 		for _, t := range event.Timers {
-			timerMap := map[string]interface{}{
+			timerMap := map[string]any{
 				"name":        t.Name,
 				"duration_ms": t.DurationMs,
 			}
@@ -965,9 +965,9 @@ func eventProtoToMap(event *lozav1.Event) (map[string]interface{}, error) {
 
 	// Lifecycle: Links
 	if len(event.Links) > 0 {
-		links := make([]interface{}, 0, len(event.Links))
+		links := make([]any, 0, len(event.Links))
 		for _, l := range event.Links {
-			linkMap := map[string]interface{}{
+			linkMap := map[string]any{
 				"type":   l.Type,
 				"target": l.Target,
 			}

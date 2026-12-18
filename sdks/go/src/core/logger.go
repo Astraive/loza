@@ -270,7 +270,7 @@ func (l *Logger) Append(ctx context.Context, attrs ...Attr) error {
 
 // Add appends a value to an array field on the active event.
 // Requirements: 2.4
-func (l *Logger) Add(ctx context.Context, key string, value interface{}) error {
+func (l *Logger) Add(ctx context.Context, key string, value any) error {
 	ev := loadEvent(ctx)
 	if ev == nil {
 		return nil

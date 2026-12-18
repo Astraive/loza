@@ -8,10 +8,10 @@ import (
 
 // QueryResult holds the result of a query against the collector.
 type QueryResult struct {
-	Columns    []string                 `json:"columns"`
-	Rows       []map[string]interface{} `json:"rows"`
-	DurationMS int64                    `json:"duration_ms,omitempty"`
-	RowCount   int                      `json:"row_count"`
+	Columns    []string         `json:"columns"`
+	Rows       []map[string]any `json:"rows"`
+	DurationMS int64            `json:"duration_ms,omitempty"`
+	RowCount   int              `json:"row_count"`
 }
 
 // QueryValue is a typed value supplied to an LQL query.

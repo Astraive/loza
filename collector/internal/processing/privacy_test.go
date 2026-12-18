@@ -8,21 +8,21 @@ import (
 func TestRedactPIIBlocklist(t *testing.T) {
 	tests := []struct {
 		name      string
-		input     map[string]interface{}
+		input     map[string]any
 		blocklist []string
-		expected  map[string]interface{}
+		expected  map[string]any
 	}{
 		{
 			name: "redact email field",
-			input: map[string]interface{}{
-				"user": map[string]interface{}{
+			input: map[string]any{
+				"user": map[string]any{
 					"name":  "Alice",
 					"email": "alice@example.com",
 				},
 			},
 			blocklist: []string{"email"},
-			expected: map[string]interface{}{
-				"user": map[string]interface{}{
+			expected: map[string]any{
+				"user": map[string]any{
 					"name":  "Alice",
 					"email": "[REDACTED]",
 				},
@@ -30,15 +30,15 @@ func TestRedactPIIBlocklist(t *testing.T) {
 		},
 		{
 			name: "redact password field",
-			input: map[string]interface{}{
-				"auth": map[string]interface{}{
+			input: map[string]any{
+				"auth": map[string]any{
 					"username": "alice",
 					"password": "secret123",
 				},
 			},
 			blocklist: []string{"password"},
-			expected: map[string]interface{}{
-				"auth": map[string]interface{}{
+			expected: map[string]any{
+				"auth": map[string]any{
 					"username": "alice",
 					"password": "[REDACTED]",
 				},
@@ -46,8 +46,8 @@ func TestRedactPIIBlocklist(t *testing.T) {
 		},
 		{
 			name: "redact multiple fields",
-			input: map[string]interface{}{
-				"user": map[string]interface{}{
+			input: map[string]any{
+				"user": map[string]any{
 					"name":  "Alice",
 					"email": "alice@example.com",
 					"ssn":   "123-45-6789",
@@ -55,8 +55,8 @@ func TestRedactPIIBlocklist(t *testing.T) {
 				},
 			},
 			blocklist: []string{"email", "ssn", "phone"},
-			expected: map[string]interface{}{
-				"user": map[string]interface{}{
+			expected: map[string]any{
+				"user": map[string]any{
 					"name":  "Alice",
 					"email": "[REDACTED]",
 					"ssn":   "[REDACTED]",
@@ -83,7 +83,7 @@ func TestRedactPIIBlocklist(t *testing.T) {
 				t.Fatalf("redactPII failed: %v", err)
 			}
 
-			var result map[string]interface{}
+			var result map[string]any
 			if err := json.Unmarshal(redacted, &result); err != nil {
 				t.Fatalf("unmarshal result failed: %v", err)
 			}
@@ -108,7 +108,7 @@ func TestRedactPIIAllowlist(t *testing.T) {
 		},
 	}
 
-	input := map[string]interface{}{
+	input := map[string]any{
 		"name":  "Alice",
 		"age":   30,
 		"email": "alice@example.com",
@@ -121,7 +121,7 @@ func TestRedactPIIAllowlist(t *testing.T) {
 		t.Fatalf("redactPII failed: %v", err)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	_ = json.Unmarshal(redacted, &result)
 
 	// name and age should be unchanged
@@ -145,21 +145,21 @@ func TestRedactPIIAllowlistNestedPaths(t *testing.T) {
 	tests := []struct {
 		name      string
 		allowlist []string
-		input     map[string]interface{}
-		expected  map[string]interface{}
+		input     map[string]any
+		expected  map[string]any
 	}{
 		{
 			name:      "dotted nested path preserves allowlisted leaf and redacts siblings",
 			allowlist: []string{"user.email"},
-			input: map[string]interface{}{
-				"user": map[string]interface{}{
+			input: map[string]any{
+				"user": map[string]any{
 					"name":  "Alice",
 					"email": "alice@example.com",
 					"ssn":   "123-45-6789",
 				},
 			},
-			expected: map[string]interface{}{
-				"user": map[string]interface{}{
+			expected: map[string]any{
+				"user": map[string]any{
 					"name":  "[REDACTED]",
 					"email": "alice@example.com",
 					"ssn":   "[REDACTED]",
@@ -169,25 +169,25 @@ func TestRedactPIIAllowlistNestedPaths(t *testing.T) {
 		{
 			name:      "dotted nested path traverses array containers",
 			allowlist: []string{"users.email"},
-			input: map[string]interface{}{
-				"users": []interface{}{
-					map[string]interface{}{
+			input: map[string]any{
+				"users": []any{
+					map[string]any{
 						"name":  "Alice",
 						"email": "alice@example.com",
 					},
-					map[string]interface{}{
+					map[string]any{
 						"name":  "Bob",
 						"email": "bob@example.com",
 					},
 				},
 			},
-			expected: map[string]interface{}{
-				"users": []interface{}{
-					map[string]interface{}{
+			expected: map[string]any{
+				"users": []any{
+					map[string]any{
 						"name":  "[REDACTED]",
 						"email": "alice@example.com",
 					},
-					map[string]interface{}{
+					map[string]any{
 						"name":  "[REDACTED]",
 						"email": "bob@example.com",
 					},
@@ -197,18 +197,18 @@ func TestRedactPIIAllowlistNestedPaths(t *testing.T) {
 		{
 			name:      "deeply nested dotted path redacts non-allowlisted leaves",
 			allowlist: []string{"user.profile.email"},
-			input: map[string]interface{}{
-				"user": map[string]interface{}{
-					"profile": map[string]interface{}{
+			input: map[string]any{
+				"user": map[string]any{
+					"profile": map[string]any{
 						"email": "alice@example.com",
 						"phone": "555-1234",
 					},
 					"ssn": "123-45-6789",
 				},
 			},
-			expected: map[string]interface{}{
-				"user": map[string]interface{}{
-					"profile": map[string]interface{}{
+			expected: map[string]any{
+				"user": map[string]any{
+					"profile": map[string]any{
 						"email": "alice@example.com",
 						"phone": "[REDACTED]",
 					},
@@ -235,7 +235,7 @@ func TestRedactPIIAllowlistNestedPaths(t *testing.T) {
 				t.Fatalf("redactPII failed: %v", err)
 			}
 
-			var result map[string]interface{}
+			var result map[string]any
 			if err := json.Unmarshal(redacted, &result); err != nil {
 				t.Fatalf("unmarshal result failed: %v", err)
 			}
@@ -258,7 +258,7 @@ func TestRedactPIIDisabled(t *testing.T) {
 		},
 	}
 
-	input := map[string]interface{}{
+	input := map[string]any{
 		"email":    "alice@example.com",
 		"password": "secret",
 	}
@@ -285,13 +285,13 @@ func TestRedactNestedArrays(t *testing.T) {
 		},
 	}
 
-	input := map[string]interface{}{
-		"users": []interface{}{
-			map[string]interface{}{
+	input := map[string]any{
+		"users": []any{
+			map[string]any{
 				"name":     "Alice",
 				"password": "secret1",
 			},
-			map[string]interface{}{
+			map[string]any{
 				"name":     "Bob",
 				"password": "secret2",
 			},
@@ -304,12 +304,12 @@ func TestRedactNestedArrays(t *testing.T) {
 		t.Fatalf("redactPII failed: %v", err)
 	}
 
-	var result map[string]interface{}
+	var result map[string]any
 	_ = json.Unmarshal(redacted, &result)
 
-	users := result["users"].([]interface{})
-	alice := users[0].(map[string]interface{})
-	bob := users[1].(map[string]interface{})
+	users := result["users"].([]any)
+	alice := users[0].(map[string]any)
+	bob := users[1].(map[string]any)
 
 	if alice["password"] != "[REDACTED]" {
 		t.Errorf("Alice's password should be redacted, got %v", alice["password"])
@@ -378,7 +378,7 @@ func TestMatchesPatternMetacharactersDoNotPanic(t *testing.T) {
 }
 
 // Helper function to compare nested structures
-func structsEqual(a, b interface{}) bool {
+func structsEqual(a, b any) bool {
 	aJSON, _ := json.Marshal(a)
 	bJSON, _ := json.Marshal(b)
 	return string(aJSON) == string(bJSON)

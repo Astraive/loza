@@ -221,7 +221,7 @@ func buildReconIncidentGraph(store *fakeReconGraphStore, incidentID string) {
 		ID:    "metric-1",
 		Type:  models.NodeTypeMetric,
 		Label: "svc-a",
-		Attributes: map[string]interface{}{
+		Attributes: map[string]any{
 			"service":     "svc-a",
 			"metric_name": "error_rate",
 			"anomaly":     true,
@@ -233,7 +233,7 @@ func buildReconIncidentGraph(store *fakeReconGraphStore, incidentID string) {
 		ID:    "log-1",
 		Type:  models.NodeTypeLog,
 		Label: "svc-b",
-		Attributes: map[string]interface{}{
+		Attributes: map[string]any{
 			"service": "svc-b",
 			"level":   "error",
 			"message": "boom",
@@ -556,42 +556,42 @@ func TestSignalScoreNumericAttributeTypes(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		attributes map[string]interface{}
+		attributes map[string]any
 		want       float64
 	}{
 		{
 			name:       "float64 value above float64 threshold",
-			attributes: map[string]interface{}{"value": 0.9, "threshold": 0.8},
+			attributes: map[string]any{"value": 0.9, "threshold": 0.8},
 			want:       0.85,
 		},
 		{
 			name:       "float32 value above float32 threshold",
-			attributes: map[string]interface{}{"value": float32(0.9), "threshold": float32(0.8)},
+			attributes: map[string]any{"value": float32(0.9), "threshold": float32(0.8)},
 			want:       0.85,
 		},
 		{
 			name:       "float32 value above float64 threshold",
-			attributes: map[string]interface{}{"value": float32(0.9), "threshold": 0.8},
+			attributes: map[string]any{"value": float32(0.9), "threshold": 0.8},
 			want:       0.85,
 		},
 		{
 			name:       "float64 value above float32 threshold",
-			attributes: map[string]interface{}{"value": 0.9, "threshold": float32(0.8)},
+			attributes: map[string]any{"value": 0.9, "threshold": float32(0.8)},
 			want:       0.85,
 		},
 		{
 			name:       "float32 value below threshold",
-			attributes: map[string]interface{}{"value": float32(0.5), "threshold": float32(0.8)},
+			attributes: map[string]any{"value": float32(0.5), "threshold": float32(0.8)},
 			want:       0.3,
 		},
 		{
 			name:       "non-numeric value falls back",
-			attributes: map[string]interface{}{"value": "0.9", "threshold": 0.8},
+			attributes: map[string]any{"value": "0.9", "threshold": 0.8},
 			want:       0.3,
 		},
 		{
 			name:       "anomaly flag takes precedence over threshold",
-			attributes: map[string]interface{}{"anomaly": true, "value": float32(0.1), "threshold": float32(0.8)},
+			attributes: map[string]any{"anomaly": true, "value": float32(0.1), "threshold": float32(0.8)},
 			want:       0.9,
 		},
 	}
@@ -614,7 +614,7 @@ func TestSignalScoreNumericAttributeTypes(t *testing.T) {
 // value, keeping it consistent with signalScore.
 func TestExtractSymptomsFloat32Value(t *testing.T) {
 	r := &IncidentReconstructor{}
-	attrs := map[string]interface{}{
+	attrs := map[string]any{
 		"metric_name": "error_rate",
 		"anomaly":     true,
 		"value":       float32(0.9),
@@ -637,18 +637,18 @@ func TestExtractSymptomsLogLevels(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		attributes  map[string]interface{}
+		attributes  map[string]any
 		wantSymptom bool
 	}{
-		{name: "error", attributes: map[string]interface{}{"level": "error"}, wantSymptom: true},
-		{name: "ERROR", attributes: map[string]interface{}{"level": "ERROR"}, wantSymptom: true},
-		{name: "err", attributes: map[string]interface{}{"level": "err"}, wantSymptom: true},
-		{name: "fatal", attributes: map[string]interface{}{"level": "fatal"}, wantSymptom: true},
-		{name: "FATAL uppercase", attributes: map[string]interface{}{"level": "FATAL"}, wantSymptom: true},
-		{name: "critical severity", attributes: map[string]interface{}{"severity": "critical"}, wantSymptom: true},
-		{name: "CRITICAL severity uppercase", attributes: map[string]interface{}{"severity": "CRITICAL"}, wantSymptom: true},
-		{name: "warn", attributes: map[string]interface{}{"level": "warn"}, wantSymptom: false},
-		{name: "info with info severity", attributes: map[string]interface{}{"level": "info", "severity": "info"}, wantSymptom: false},
+		{name: "error", attributes: map[string]any{"level": "error"}, wantSymptom: true},
+		{name: "ERROR", attributes: map[string]any{"level": "ERROR"}, wantSymptom: true},
+		{name: "err", attributes: map[string]any{"level": "err"}, wantSymptom: true},
+		{name: "fatal", attributes: map[string]any{"level": "fatal"}, wantSymptom: true},
+		{name: "FATAL uppercase", attributes: map[string]any{"level": "FATAL"}, wantSymptom: true},
+		{name: "critical severity", attributes: map[string]any{"severity": "critical"}, wantSymptom: true},
+		{name: "CRITICAL severity uppercase", attributes: map[string]any{"severity": "CRITICAL"}, wantSymptom: true},
+		{name: "warn", attributes: map[string]any{"level": "warn"}, wantSymptom: false},
+		{name: "info with info severity", attributes: map[string]any{"level": "info", "severity": "info"}, wantSymptom: false},
 	}
 
 	for _, tt := range tests {

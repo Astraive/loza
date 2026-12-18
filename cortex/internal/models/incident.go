@@ -26,12 +26,12 @@ type Symptom struct {
 }
 
 type IncidentSignal struct {
-	SignalID   string                 `json:"signal_id" db:"signal_id"`
-	Timestamp  time.Time              `json:"timestamp" db:"timestamp"`
-	Service    string                 `json:"service" db:"service"`
-	SignalType string                 `json:"signal_type" db:"signal_type"`
-	Severity   string                 `json:"severity" db:"severity"`
-	Attributes map[string]interface{} `json:"attributes" db:"attributes"`
+	SignalID   string         `json:"signal_id" db:"signal_id"`
+	Timestamp  time.Time      `json:"timestamp" db:"timestamp"`
+	Service    string         `json:"service" db:"service"`
+	SignalType string         `json:"signal_type" db:"signal_type"`
+	Severity   string         `json:"severity" db:"severity"`
+	Attributes map[string]any `json:"attributes" db:"attributes"`
 }
 
 type Incident struct {

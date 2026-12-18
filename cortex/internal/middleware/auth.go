@@ -330,8 +330,8 @@ func (m *AuthMiddleware) RequireRole(role string) func(http.Handler) http.Handle
 	return m.auth.RequireRole(role)
 }
 
-func logAuthJSON(level, event string, fields map[string]interface{}) {
-	output := map[string]interface{}{
+func logAuthJSON(level, event string, fields map[string]any) {
+	output := map[string]any{
 		"level":   level,
 		"event":   event,
 		"context": fields,
@@ -342,7 +342,7 @@ func logAuthJSON(level, event string, fields map[string]interface{}) {
 }
 
 func (a *Auth) logAuthFailure(r *http.Request, keyName, reason, code string) {
-	logAuthJSON("warn", "auth_failure", map[string]interface{}{
+	logAuthJSON("warn", "auth_failure", map[string]any{
 		"key_name":     keyName,
 		"path":         r.URL.Path,
 		"method":       r.Method,

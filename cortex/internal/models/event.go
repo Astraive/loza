@@ -59,49 +59,49 @@ var validEventKinds = map[EventKind]bool{
 
 // EventCheckpoint represents a named breadcrumb at a point in time
 type EventCheckpoint struct {
-	Name  string                 `json:"name"`
-	AtMs  int64                  `json:"at_ms"`
-	Attrs map[string]interface{} `json:"attrs,omitempty"`
+	Name  string         `json:"name"`
+	AtMs  int64          `json:"at_ms"`
+	Attrs map[string]any `json:"attrs,omitempty"`
 }
 
 // EventProcess represents an ordered numbered step inside an event
 type EventProcess struct {
-	Step        int                    `json:"step"`
-	Name        string                 `json:"name"`
-	StatusCode  int                    `json:"status_code,omitempty"`
-	StartedAtMs int64                  `json:"started_at_ms"`
-	EndedAtMs   int64                  `json:"ended_at_ms,omitempty"`
-	DurationMs  int64                  `json:"duration_ms,omitempty"`
-	Attrs       map[string]interface{} `json:"attrs,omitempty"`
-	Outcome     string                 `json:"outcome,omitempty"`
-	Error       *EventError            `json:"error,omitempty"`
+	Step        int            `json:"step"`
+	Name        string         `json:"name"`
+	StatusCode  int            `json:"status_code,omitempty"`
+	StartedAtMs int64          `json:"started_at_ms"`
+	EndedAtMs   int64          `json:"ended_at_ms,omitempty"`
+	DurationMs  int64          `json:"duration_ms,omitempty"`
+	Attrs       map[string]any `json:"attrs,omitempty"`
+	Outcome     string         `json:"outcome,omitempty"`
+	Error       *EventError    `json:"error,omitempty"`
 }
 
 // EventGroup represents a named phase/block with duration
 type EventGroup struct {
-	Name        string                 `json:"name"`
-	StatusCode  int                    `json:"status_code,omitempty"`
-	StartedAtMs int64                  `json:"started_at_ms"`
-	EndedAtMs   int64                  `json:"ended_at_ms,omitempty"`
-	DurationMs  int64                  `json:"duration_ms,omitempty"`
-	Attrs       map[string]interface{} `json:"attrs,omitempty"`
-	Outcome     string                 `json:"outcome,omitempty"`
-	Error       *EventError            `json:"error,omitempty"`
+	Name        string         `json:"name"`
+	StatusCode  int            `json:"status_code,omitempty"`
+	StartedAtMs int64          `json:"started_at_ms"`
+	EndedAtMs   int64          `json:"ended_at_ms,omitempty"`
+	DurationMs  int64          `json:"duration_ms,omitempty"`
+	Attrs       map[string]any `json:"attrs,omitempty"`
+	Outcome     string         `json:"outcome,omitempty"`
+	Error       *EventError    `json:"error,omitempty"`
 }
 
 // EventTimer represents a named latency measurement
 type EventTimer struct {
-	Name       string                 `json:"name"`
-	DurationMs int64                  `json:"duration_ms"`
-	StatusCode int                    `json:"status_code,omitempty"`
-	Attrs      map[string]interface{} `json:"attrs,omitempty"`
+	Name       string         `json:"name"`
+	DurationMs int64          `json:"duration_ms"`
+	StatusCode int            `json:"status_code,omitempty"`
+	Attrs      map[string]any `json:"attrs,omitempty"`
 }
 
 // EventLink represents a cross-event relationship
 type EventLink struct {
-	Type   string                 `json:"type"`
-	Target string                 `json:"target"`
-	Attrs  map[string]interface{} `json:"attrs,omitempty"`
+	Type   string         `json:"type"`
+	Target string         `json:"target"`
+	Attrs  map[string]any `json:"attrs,omitempty"`
 }
 
 // EventError represents error context
@@ -153,13 +153,13 @@ type Event struct {
 	RequestID  string `json:"request_id,omitempty" db:"request_id"`
 
 	// Rich contexts
-	HTTP   *HttpContext           `json:"http,omitempty" db:"-"`
-	User   map[string]interface{} `json:"user,omitempty" db:"-"`
-	Tenant map[string]interface{} `json:"tenant,omitempty" db:"-"`
+	HTTP   *HttpContext   `json:"http,omitempty" db:"-"`
+	User   map[string]any `json:"user,omitempty" db:"-"`
+	Tenant map[string]any `json:"tenant,omitempty" db:"-"`
 
 	// Structured attributes (typed key-value pairs)
-	Attrs map[string]interface{} `json:"attrs,omitempty" db:"-"`
-	Error *EventError            `json:"error,omitempty" db:"-"`
+	Attrs map[string]any `json:"attrs,omitempty" db:"-"`
+	Error *EventError    `json:"error,omitempty" db:"-"`
 
 	// Lifecycle primitives
 	Checkpoints []*EventCheckpoint `json:"checkpoints,omitempty" db:"-"`
@@ -174,9 +174,9 @@ type Event struct {
 	SDKLanguage string `json:"sdk_language,omitempty" db:"sdk_language"`
 
 	// Raw payload (original event JSON)
-	Raw        map[string]interface{} `json:"raw,omitempty" db:"raw"`
-	Provenance string                 `json:"provenance" db:"provenance"`
-	CreatedAt  time.Time              `json:"created_at" db:"created_at"`
+	Raw        map[string]any `json:"raw,omitempty" db:"raw"`
+	Provenance string         `json:"provenance" db:"provenance"`
+	CreatedAt  time.Time      `json:"created_at" db:"created_at"`
 
 	// Cortex-specific fields
 	IncidentID string `json:"incident_id,omitempty" db:"incident_id"`
