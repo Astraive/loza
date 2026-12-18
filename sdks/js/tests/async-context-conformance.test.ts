@@ -137,4 +137,18 @@ describe('async context propagation conformance (JavaScript)', () => {
     }
     assert.equal(seen.size, 50);
   });
+
+  it('Fastify hook records error outcome on 5xx responses and handles missing request.url', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-5xx').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-5xx', logger });
+
+    const req: any = { method: 'GET', headers: {} };
+    await simulateFastifyRequest(hook, req, async () => 503);
+
+    assert.equal(sink.getLength(), 1);
+    const payload = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(payload.outcome, 'error');
+    assert.equal(payload.status_code ?? payload.attrs?.status_code, 503);
+  });
 });
