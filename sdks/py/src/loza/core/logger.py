@@ -134,6 +134,9 @@ class Logger:
         if any(isinstance(sink, HTTPBatchSink) for sink in self._config.sinks):
             return
         if not self._config.sinks or all(self._is_default_terminal_sink(sink) for sink in self._config.sinks):
+            headers: dict[str, str] = {}
+            if self._config.environment:
+                headers["X-Loza-Env"] = self._config.environment
             self._config = replace(
                 self._config,
                 sinks=[
@@ -143,6 +146,7 @@ class Logger:
                         username=self._config.username,
                         password=self._config.password,
                         service=self._config.service,
+                        headers=headers,
                     )
                 ],
             )

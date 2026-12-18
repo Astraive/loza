@@ -14,6 +14,17 @@ def test_collector_base_url_targets_ingest_route(logger_type):
     sink = next(sink for sink in logger._config.sinks if isinstance(sink, HTTPBatchSink))
 
     assert sink.endpoint == "https://collector.example/events"
+    assert sink.headers == {"X-Loza-Env": "production"}
+
+
+@pytest.mark.parametrize("logger_type", [Logger, ClientLogger])
+def test_collector_default_sink_omits_env_header_when_environment_blank(logger_type):
+    logger = logger_type(Config(service="checkout", environment="", collector_endpoint="https://collector.example/"))
+
+    sink = next(sink for sink in logger._config.sinks if isinstance(sink, HTTPBatchSink))
+
+    assert sink.endpoint == "https://collector.example/events"
+    assert sink.headers == {}
 
 
 @pytest.mark.parametrize(
