@@ -36,7 +36,10 @@ func (f *fakeDatabaseConnection) Ping(context.Context) error  { return nil }
 func (f *fakeDatabaseConnection) Close(context.Context) error { return nil }
 
 type fakeLQLCompiler struct {
-	planLimit int
+	planLimit   int
+	checkResult LQLCheckResult
+	checkErr    error
+	lastCheck   *LQLCheckRequest
 }
 
 func (f fakeLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
@@ -45,6 +48,18 @@ func (f fakeLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (Para
 		limit = req.Limit
 	}
 	return ParameterizedPlan{SQL: "SELECT value", Args: []any{}, Limit: limit}, nil
+}
+func (f fakeLQLCompiler) Check(_ context.Context, req LQLCheckRequest) (LQLCheckResult, error) {
+	if f.lastCheck != nil {
+		*f.lastCheck = req
+	}
+	if f.checkErr != nil {
+		return LQLCheckResult{}, f.checkErr
+	}
+	if f.checkResult.Diagnostics != nil || f.checkResult.OK {
+		return f.checkResult, nil
+	}
+	return LQLCheckResult{OK: true, Diagnostics: []LQLDiagnostic{}}, nil
 }
 func (fakeLQLCompiler) Close(context.Context) error { return nil }
 
@@ -57,6 +72,9 @@ type unsafePlanCompiler struct {
 
 func (c unsafePlanCompiler) Compile(context.Context, LQLCompileRequest) (ParameterizedPlan, error) {
 	return ParameterizedPlan{SQL: c.sql, Args: c.args}, nil
+}
+func (unsafePlanCompiler) Check(context.Context, LQLCheckRequest) (LQLCheckResult, error) {
+	return LQLCheckResult{OK: true, Diagnostics: []LQLDiagnostic{}}, nil
 }
 func (unsafePlanCompiler) Close(context.Context) error { return nil }
 
@@ -509,12 +527,18 @@ func stringContains(body, needle string) bool {
 }
 
 type capturingLQLCompiler struct {
-	lastReq LQLCompileRequest
+	lastReq   LQLCompileRequest
+	lastCheck LQLCheckRequest
 }
 
 func (c *capturingLQLCompiler) Compile(_ context.Context, req LQLCompileRequest) (ParameterizedPlan, error) {
 	c.lastReq = req
 	return ParameterizedPlan{SQL: "SELECT value", Args: []any{}, Limit: req.Limit}, nil
+}
+
+func (c *capturingLQLCompiler) Check(_ context.Context, req LQLCheckRequest) (LQLCheckResult, error) {
+	c.lastCheck = req
+	return LQLCheckResult{OK: true, Diagnostics: []LQLDiagnostic{}}, nil
 }
 
 func (*capturingLQLCompiler) Close(context.Context) error { return nil }

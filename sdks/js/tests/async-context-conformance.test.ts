@@ -7,7 +7,12 @@ import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
 import { String as AttrString, Int as AttrInt } from '../src/core/event.ts';
 import { getEvent } from '../src/core/context.ts';
+import { extractError } from '../src/core/errors.ts';
+import { EventView } from '../src/core/event-view.ts';
+import { configure, reset } from '../src/loza.ts';
 import { lozaFastifyPlugin } from '../src/middleware/fastify.ts';
+import { lozaHonoMiddleware } from '../src/middleware/hono.ts';
+import { lozaKoaMiddleware } from '../src/middleware/koa.ts';
 
 function simulateFastifyRequest(
   hook: ReturnType<typeof lozaFastifyPlugin>,
@@ -53,7 +58,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +142,75 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 5xx outcomes, missing URL fallbacks, and rejected replies', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-edges').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-edges', logger });
+
+    const req500: any = { method: 'GET', socket: { remoteAddress: '10.0.0.2' } };
+    await simulateFastifyRequest(hook, req500, async () => 503);
+
+    const reqReject: any = { method: 'POST', url: '/boom' };
+    await simulateFastifyRequest(hook, reqReject, async () => {
+      throw new Error('handler boom');
+    });
+
+    assert.equal(sink.getLength(), 2);
+    const first = JSON.parse(sink.getEvents()[0]!);
+    const second = JSON.parse(sink.getEvents()[1]!);
+    assert.equal(first.outcome, 'error');
+    assert.equal(first.http.remote_ip, '10.0.0.2');
+    assert.equal(second.outcome, 'error');
+  });
+
+  it('covers Hono/Koa 5xx fallbacks, extractError aliases, and EventView Date cloning', async () => {
+    const sink = new MemorySink();
+    configure(testConfig('middleware-edges').withSink(sink));
+    try {
+      const hono = lozaHonoMiddleware();
+      await hono(
+        {
+          req: { method: 'GET', path: '', header: () => '' },
+          res: { status: 502 },
+        },
+        async () => {},
+      );
+
+      const koa = lozaKoaMiddleware();
+      await koa(
+        {
+          method: 'GET',
+          path: '',
+          status: 504,
+        },
+        async () => {},
+      );
+
+      assert.equal(sink.getLength(), 2);
+      assert.equal(JSON.parse(sink.getEvents()[0]!).outcome, 'error');
+      assert.equal(JSON.parse(sink.getEvents()[1]!).outcome, 'error');
+    } finally {
+      reset();
+    }
+
+    const err = Object.assign(new Error('retry me'), {
+      name: '',
+      retryable: true,
+      cause: 'upstream-reset',
+    });
+    err.stack = undefined;
+    const extracted = extractError(err);
+    assert.equal(extracted.type, 'Error');
+    assert.equal(extracted.retriable, true);
+    assert.equal(extracted.cause, 'upstream-reset');
+
+    const logger = new Logger(testConfig('view-edges').withSink(new MemorySink()));
+    const ev = logger.startEvent({ event: 'view.date' });
+    ev.attrs.when = new Date('2026-01-02T00:00:00.000Z');
+    const view = new EventView(ev);
+    assert.ok(view.attrs.when instanceof Date);
+    assert.equal(Object.isFrozen(view.attrs.when), true);
   });
 });

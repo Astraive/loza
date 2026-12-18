@@ -383,6 +383,10 @@ func (r *schemaRecordingLQLCompiler) Compile(_ context.Context, req LQLCompileRe
 	return ParameterizedPlan{SQL: "SELECT 1", Args: []any{}, Limit: req.Limit}, nil
 }
 
+func (*schemaRecordingLQLCompiler) Check(_ context.Context, _ LQLCheckRequest) (LQLCheckResult, error) {
+	return LQLCheckResult{OK: true, Diagnostics: []LQLDiagnostic{}}, nil
+}
+
 func (*schemaRecordingLQLCompiler) Close(context.Context) error { return nil }
 
 func TestHandlersPassIdenticalConnectionSchema(t *testing.T) {

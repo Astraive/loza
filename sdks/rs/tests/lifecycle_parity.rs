@@ -1,6 +1,32 @@
 use loza::{Attr, Config, LozaError, MemorySinkStore, New, Params, SinkConfig};
 use serde_json::Value;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+// This integration test binary shares loza::testkit's process-wide clock.
+// Hold the same guard for readers and writers until cleanup finishes. The ID
+// hook is thread-local and is reset by the testkit helper on the calling thread.
+static GLOBAL_TESTKIT: Mutex<()> = Mutex::new(());
+
+struct IsolatedTestkit {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl IsolatedTestkit {
+    fn new() -> Self {
+        let lock = GLOBAL_TESTKIT
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loza::testkit::reset_for_test();
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for IsolatedTestkit {
+    fn drop(&mut self) {
+        loza::testkit::reset_for_test();
+    }
+}
 
 fn is_uuidv7(s: &str) -> bool {
     let b = s.as_bytes();
@@ -36,7 +62,7 @@ fn is_uuidv7(s: &str) -> bool {
 
 #[test]
 fn lifecycle_parity_uuidv7_monotonic_and_custom_hook() {
-    loza::testkit::reset_for_test();
+    let _testkit = IsolatedTestkit::new();
     let logger = New(Config::test("parity-rs"));
     let mut prev = String::new();
     for _ in 0..64 {
@@ -60,18 +86,16 @@ fn lifecycle_parity_uuidv7_monotonic_and_custom_hook() {
     loza::SetIDGenerator(|| "018f7f3a-0000-7000-8000-000000000042".to_string());
     let custom_ev = logger.start_event(Params::new("id.custom"));
     assert_eq!(custom_ev.event_id, "018f7f3a-0000-7000-8000-000000000042");
-    loza::testkit::reset_for_test();
 }
 
 #[test]
 fn lifecycle_parity_zero_duration_ms_serialized() {
-    loza::testkit::reset_for_test();
+    let _testkit = IsolatedTestkit::new();
     loza::testkit::fake_clock(1_700_000_000_000);
     let logger = New(Config::test("parity-rs"));
     let mut ev = logger.start_event(Params::new("zero.duration"));
     logger.finish(&mut ev, "success").expect("finish");
     let encoded = logger.emit(&ev).expect("emit");
-    loza::testkit::reset_for_test();
 
     let payload: Value = serde_json::from_str(&encoded).expect("valid json");
     assert_eq!(
@@ -83,6 +107,7 @@ fn lifecycle_parity_zero_duration_ms_serialized() {
 
 #[test]
 fn lifecycle_parity_post_finish_immutability_and_double_finish() {
+    let _testkit = IsolatedTestkit::new();
     let logger = New(Config::test("parity-rs"));
     let mut ev = logger.start_event(Params::new("immut.test"));
     logger.finish(&mut ev, "success").expect("finish");
@@ -130,6 +155,7 @@ fn lifecycle_parity_post_finish_immutability_and_double_finish() {
 
 #[test]
 fn lifecycle_parity_canonical_outcome_validation() {
+    let _testkit = IsolatedTestkit::new();
     let logger = New(Config::test("parity-rs"));
     let valid = [
         "success",
@@ -173,6 +199,7 @@ fn lifecycle_parity_canonical_outcome_validation() {
 
 #[test]
 fn lifecycle_parity_idempotent_reemit_no_double_count() {
+    let _testkit = IsolatedTestkit::new();
     let mem = MemorySinkStore::default();
     let mut cfg = Config::test("parity-rs");
     cfg.sinks = vec![SinkConfig::Memory(mem.clone())];
@@ -205,6 +232,7 @@ fn lifecycle_parity_idempotent_reemit_no_double_count() {
 
 #[test]
 fn lifecycle_parity_shutdown_idempotent_timeout_and_post_shutdown_reject() {
+    let _testkit = IsolatedTestkit::new();
     // Sync logger: idempotent shutdown + post-shutdown rejection
     let sync_logger = New(Config::test("parity-rs-sync"));
     sync_logger.shutdown().expect("first sync shutdown");

@@ -809,6 +809,124 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 	return out, outArgs
 }
 
+const lqlCheckMaxTimeout = 1500 * time.Millisecond
+
+func (p *lqlStdioPool) Check(ctx context.Context, req LQLCheckRequest) (LQLCheckResult, error) {
+	if p.closed.Load() {
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
+	}
+	var worker *lqlStdioWorker
+	select {
+	case <-p.closeCh:
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
+	case worker = <-p.idle:
+	default:
+		return LQLCheckResult{}, ErrLQLCompilerBusy
+	}
+	defer func() {
+		p.idle <- worker
+	}()
+	if p.closed.Load() {
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(errors.New("lql compiler closed"))
+	}
+	if req.Limit <= 0 {
+		req.Limit = 1000
+	}
+	if req.Limit > 1000 {
+		req.Limit = 1000
+	}
+	if strings.TrimSpace(req.Source) == "" {
+		return LQLCheckResult{
+			OK:          false,
+			Diagnostics: []LQLDiagnostic{{Code: "LQL000", Severity: "error", Message: "query is empty"}},
+		}, nil
+	}
+	return worker.check(ctx, req)
+}
+
+func (w *lqlStdioWorker) check(ctx context.Context, req LQLCheckRequest) (LQLCheckResult, error) {
+	deadline := w.timeout
+	if deadline <= 0 || deadline > lqlCheckMaxTimeout {
+		deadline = lqlCheckMaxTimeout
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, deadline)
+	defer cancel()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.ensureStartedLocked(checkCtx); err != nil {
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(err)
+	}
+	var schema any
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if req.Schema != nil {
+		schema = req.Schema
+	} else if (target == "" || target == "duckdb") && w.schema != nil {
+		schema = w.schema
+	}
+	response, err := w.requestLocked(checkCtx, "check", map[string]any{
+		"query":      req.Source,
+		"target":     req.Target,
+		"parameters": req.Parameters,
+		"schema":     schema,
+		"policy": map[string]any{
+			"allowed_sources": []string{"events"},
+			"max_result_rows": req.Limit,
+			"max_complexity":  lqlDefaultMaxComplexity,
+			"max_parameters":  lqlDefaultMaxParameters,
+		},
+		"scope": req.Scope,
+	})
+	if err != nil {
+		if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
+			!w.isReaderDoneLocked() &&
+			w.undrainedCount() <= maxLQLUndrainedResponses {
+			return LQLCheckResult{}, NewLQLCompilerUnavailable(err)
+		}
+		stderr := w.stderr
+		_ = w.killLocked()
+		err = wrapLQLStderr(err, stderr)
+		w.recordFailureLocked(err)
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(err)
+	}
+	if response.Error != nil {
+		if len(response.Error.Diagnostics) > 0 {
+			return LQLCheckResult{
+				OK:          false,
+				Diagnostics: response.Error.Diagnostics,
+			}, nil
+		}
+		code := strings.TrimSpace(response.Error.Code)
+		message := strings.TrimSpace(response.Error.Message)
+		if isLQLClientRPCErrorCode(code) {
+			if message == "" {
+				message = code
+			}
+			return LQLCheckResult{
+				OK: false,
+				Diagnostics: []LQLDiagnostic{{
+					Code:     code,
+					Severity: "error",
+					Message:  message,
+				}},
+			}, nil
+		}
+		if message == "" {
+			message = code
+		}
+		if message == "" {
+			message = "lql compiler error"
+		}
+		return LQLCheckResult{}, NewLQLCompilerUnavailable(errors.New(message))
+	}
+	w.restartFailures = 0
+	w.restartNotBefore = time.Time{}
+	w.lastRestartError = nil
+	return LQLCheckResult{
+		OK:          true,
+		Diagnostics: []LQLDiagnostic{},
+	}, nil
+}
+
 // normalizeCompiledParameterValue converts JSON-decoded whole numbers into
 // int64 when the LQL compiler declares an integer or duration binding, so
 // strict typed drivers (such as ClickHouse Int64 placeholders) bind natively.
