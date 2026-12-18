@@ -50,15 +50,19 @@ func isCanonicalCollectorRoute(r *http.Request) bool {
 	return r.PathValue("collector") != ""
 }
 
-func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
-	if !isCanonicalCollectorRoute(r) {
-		return publichttp.AuthorizedCollector{}, false
-	}
+func authorizedCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
 	scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context())
 	if !ok || strings.TrimSpace(scope.Name) == "" {
 		return publichttp.AuthorizedCollector{}, false
 	}
 	return scope, true
+}
+
+func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
+	if !isCanonicalCollectorRoute(r) {
+		return publichttp.AuthorizedCollector{}, false
+	}
+	return authorizedCollectorScope(r)
 }
 
 func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bool {
@@ -76,16 +80,23 @@ func stampAuthorizedOwnership(payload map[string]any, scope publichttp.Authorize
 	if value, exists := payload[collectorOwnershipColumn]; exists && value != scope.Name {
 		return false, &governanceError{Code: "ownership_conflict", Message: "event collector conflicts with authorized collector"}
 	}
-	if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
-		return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+	if scope.Environment != "" {
+		if value, exists := payload[environmentOwnershipColumn]; exists && value != scope.Environment {
+			return false, &governanceError{Code: "ownership_conflict", Message: "event environment conflicts with authorized environment"}
+		}
 	}
 	modified := false
 	if existing, exists := payload[collectorOwnershipColumn]; !exists || existing != scope.Name {
 		payload[collectorOwnershipColumn] = scope.Name
 		modified = true
 	}
-	if existing, exists := payload[environmentOwnershipColumn]; !exists || existing != scope.Environment {
-		payload[environmentOwnershipColumn] = scope.Environment
+	if scope.Environment != "" {
+		if existing, exists := payload[environmentOwnershipColumn]; !exists || existing != scope.Environment {
+			payload[environmentOwnershipColumn] = scope.Environment
+			modified = true
+		}
+	} else if existing, exists := payload[environmentOwnershipColumn]; !exists || existing == nil {
+		payload[environmentOwnershipColumn] = ""
 		modified = true
 	}
 	return modified, nil
@@ -751,12 +762,15 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				scope.Name = strings.TrimSpace(cfg.authDefaultCollector)
 			}
 		}
-		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
+		if len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
 			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
 				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
 				return resp, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
 			}
 			scoped = true
+			ctx = publichttp.WithAuthorizedCollector(ctx, scope.Name, scope.Environment)
+		} else if scoped {
+			ctx = publichttp.WithAuthorizedCollector(ctx, scope.Name, scope.Environment)
 		}
 	}
 	if scoped {
@@ -803,6 +817,8 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		return resp, nil
 	}
 
+	var firstOwnershipErr *governanceError
+
 	limitsEnabled := s.limitsEnabled()
 	schemaEnabled := s.schemaValidationEnabled()
 	dedupeEnabled := s.dedupeEnabled()
@@ -828,7 +844,6 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		pendingDirect = make([]pendingDirectBatchEvent, 0, len(rawEvents))
 		directBatch = make([]*processing.ParsedEvent, 0, len(rawEvents))
 	}
-
 	for i, raw := range rawEvents {
 		if len(raw) == 0 {
 			s.metrics.eventsInvalid.Add(1)
@@ -853,9 +868,8 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 		if gerr := s.prepareParsedEvent(ctx, ev, false); gerr != nil {
 			s.metrics.eventsInvalid.Add(1)
 			resp.AddInvalid(i, eventID, gerr.Code, gerr.Message)
-			if gerr.Code == "ownership_conflict" && httpScoped {
-				resp.Finalize()
-				return resp, gerr
+			if gerr.Code == "ownership_conflict" && httpScoped && firstOwnershipErr == nil {
+				firstOwnershipErr = gerr
 			}
 			continue
 		}
@@ -1018,6 +1032,9 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	s.forwardAcceptedToCortex(ctx, acceptedForCortex)
 
 	resp.Finalize()
+	if firstOwnershipErr != nil && resp.Accepted == 0 && resp.Rejected == 0 {
+		return resp, firstOwnershipErr
+	}
 	return resp, nil
 }
 

@@ -380,6 +380,86 @@ func TestLQLStdioCompilerCloseUnblocksInFlightCompile(t *testing.T) {
 	}
 }
 
+func TestBuildLQLSchemaDocumentFromDefaults(t *testing.T) {
+	defaults := shippedCollectorDefaults(t)
+	cfg := withOwnershipProjections(collectorConfig{
+		duckDBTable:       defaults.DuckDB.Table,
+		duckDBRawColumn:   defaults.DuckDB.RawColumn,
+		duckDBStoreRaw:    defaults.DuckDB.StoreRaw,
+		duckDBSchema:      defaults.DuckDB.Schema,
+		duckDBColumnTypes: defaults.DuckDB.ColumnTypes,
+	})
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     "duckdb",
+		Table:       cfg.duckDBTable,
+		RawColumn:   cfg.duckDBRawColumn,
+		StoreRaw:    cfg.duckDBStoreRaw,
+		EncryptRaw:  false,
+		Schema:      cfg.duckDBSchema,
+		ColumnTypes: cfg.duckDBColumnTypes,
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	if doc.SchemaVersion != "v1" {
+		t.Fatalf("schema_version = %q, want v1", doc.SchemaVersion)
+	}
+	events, ok := doc.Sources["events"]
+	if !ok {
+		t.Fatalf("sources missing events: %#v", doc.Sources)
+	}
+	if events.Physical != "events" {
+		t.Fatalf("physical = %q, want events", events.Physical)
+	}
+	if events.TsColumn != "timestamp" {
+		t.Fatalf("ts_column = %q, want timestamp", events.TsColumn)
+	}
+
+	fieldsByName := make(map[string]LQLSchemaField, len(events.Fields))
+	for _, field := range events.Fields {
+		fieldsByName[field.Name] = field
+	}
+
+	projectedExpectations := map[string]struct {
+		column    string
+		fieldType string
+	}{
+		"timestamp":         {column: "timestamp", fieldType: "timestamp"},
+		"collector":         {column: "collector", fieldType: "string"},
+		"environment":       {column: "environment", fieldType: "string"},
+		"event":             {column: "event_name", fieldType: "string"},
+		"duration_ms":       {column: "duration_ms", fieldType: "float"},
+		"status_code":       {column: "status_code", fieldType: "int"},
+		"http.status_code":  {column: "http_status", fieldType: "int"},
+		"deployment.region": {column: "region", fieldType: "string"},
+		"http.host":         {column: "host", fieldType: "string"},
+		"error.type":        {column: "error_type", fieldType: "string"},
+		"error.stack":       {column: "error_stack", fieldType: "string"},
+	}
+	for name, want := range projectedExpectations {
+		field, ok := fieldsByName[name]
+		if !ok {
+			t.Fatalf("missing projected field %q", name)
+		}
+		if field.Physical.Storage != "projection" || field.Physical.Column != want.column {
+			t.Fatalf("field %q physical = %#v, want projection/%s", name, field.Physical, want.column)
+		}
+		if field.FieldType != want.fieldType {
+			t.Fatalf("field %q type = %q, want %s", name, field.FieldType, want.fieldType)
+		}
+	}
+
+	for _, rawField := range []string{"error.message", "error.code", "route", "message"} {
+		field, ok := fieldsByName[rawField]
+		if !ok {
+			t.Fatalf("missing raw field %q", rawField)
+		}
+		if field.Physical.Storage != "raw" || field.Physical.Column != "raw" {
+			t.Fatalf("field %q physical = %#v, want raw/raw", rawField, field.Physical)
+		}
+	}
+}
+
 // TestNoDeadEscapeLQLStringHelper guards issue #481 (MASS-0109): escapeLQLString
 // was declared in lql_adapter.go but never referenced anywhere in the collector
 // tree. Assert the unused helper stays removed so it cannot silently reappear.
@@ -407,7 +487,13 @@ func TestNoDeadEscapeLQLStringHelper(t *testing.T) {
 }
 
 func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
+	defaults := shippedCollectorDefaults(t)
 	cfg := testLQLConfig(t, testLQLBinary(t))
+	cfg.duckDBTable = defaults.DuckDB.Table
+	cfg.duckDBStoreRaw = defaults.DuckDB.StoreRaw
+	cfg.duckDBRawColumn = defaults.DuckDB.RawColumn
+	cfg.duckDBSchema = defaults.DuckDB.Schema
+	cfg.duckDBColumnTypes = defaults.DuckDB.ColumnTypes
 	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -441,15 +527,7 @@ func TestLQLStdioCompilerHandshakeAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	defaults := shippedCollectorDefaults(t)
-	schemaCfg := collectorConfig{
-		duckDBTable:       defaults.DuckDB.Table,
-		duckDBStoreRaw:    defaults.DuckDB.StoreRaw,
-		duckDBRawColumn:   defaults.DuckDB.RawColumn,
-		duckDBSchema:      defaults.DuckDB.Schema,
-		duckDBColumnTypes: defaults.DuckDB.ColumnTypes,
-	}
-	if err := ensureSchema(db, schemaCfg); err != nil {
+	if err := ensureSchema(db, cfg); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(

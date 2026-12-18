@@ -811,10 +811,11 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 
 // normalizeCompiledParameterValue converts JSON-decoded whole numbers into
 // int64 when the LQL compiler declares an integer or duration binding, so
-// strict typed drivers (such as ClickHouse Int64 placeholders) bind natively.
+// strict typed drivers (such as ClickHouse Int64 placeholders and DuckDB
+// interval arithmetic) bind natively.
 func normalizeCompiledParameterValue(logicalType string, value any) any {
 	switch strings.ToLower(strings.TrimSpace(logicalType)) {
-	case "int", "duration":
+	case "int", "integer", "duration":
 		if num, ok := value.(float64); ok && !math.IsNaN(num) && !math.IsInf(num, 0) && math.Trunc(num) == num {
 			return int64(num)
 		}

@@ -263,17 +263,18 @@ func (s *collectorState) handleScopedQuery(w http.ResponseWriter, r *http.Reques
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	eventID := strings.TrimSpace(req.EventID)
-	var (
-		query string
-		args  []any
-	)
-	if eventID != "" {
-		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? AND event_id = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
-		args = []any{scope.Name, scope.Environment, eventID, req.Limit}
-	} else {
-		query = fmt.Sprintf("SELECT * FROM %s WHERE %s = ? AND %s = ? LIMIT ?", table, collectorOwnershipColumn, environmentOwnershipColumn)
-		args = []any{scope.Name, scope.Environment, req.Limit}
+	clauses := []string{fmt.Sprintf("%s = ?", collectorOwnershipColumn)}
+	args := []any{scope.Name}
+	if scope.Environment != "" {
+		clauses = append(clauses, fmt.Sprintf("%s = ?", environmentOwnershipColumn))
+		args = append(args, scope.Environment)
 	}
+	if eventID != "" {
+		clauses = append(clauses, "event_id = ?")
+		args = append(args, eventID)
+	}
+	args = append(args, req.Limit)
+	query := fmt.Sprintf("SELECT * FROM %s WHERE %s LIMIT ?", table, strings.Join(clauses, " AND "))
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Error().Err(err).Msg("scoped query failed")

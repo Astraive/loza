@@ -26,6 +26,7 @@ type LQLSchemaDocument struct {
 type LQLSchemaSource struct {
 	Physical    string           `json:"physical"`
 	RowIdentity string           `json:"row_identity,omitempty"`
+	TsColumn    string           `json:"ts_column,omitempty"`
 	Fields      []LQLSchemaField `json:"fields"`
 }
 
@@ -124,13 +125,13 @@ type lqlCanonicalField struct {
 var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
 	{name: "attrs", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "collector", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "collector", fieldType: "object", nullable: true, structured: true, duckDBColumn: "collector"},
 	{name: "delivery_attempts", fieldType: "int", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "deployment", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "deployment.environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "deployment.region", fieldType: "string", nullable: true, structured: false, duckDBColumn: "region"},
 	{name: "duration_ms", fieldType: "int", nullable: true, structured: false, duckDBColumn: "duration_ms"},
-	{name: "environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: "environment"},
 	{name: "error", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "error.cause", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "error.code", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
@@ -355,10 +356,22 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			seen[field.name] = true
 			physCol := rawColumn
 			storage := "raw"
+			fieldType := field.fieldType
+			structured := field.structured
 
 			if explicitCol, ok := logicalToPhysical[field.name]; ok {
 				physCol = explicitCol
 				storage = "projection"
+				if ct, ok := input.ColumnTypes[field.name]; ok {
+					fieldType = sqlTypeToLQLFieldType(ct)
+				} else if ct, ok := input.ColumnTypes[explicitCol]; ok {
+					fieldType = sqlTypeToLQLFieldType(ct)
+				} else if !isRawBackend && field.name == "collector" {
+					fieldType = "string"
+				}
+				if fieldType != "object" {
+					structured = false
+				}
 			} else if isRawBackend {
 				if field.name == "timestamp" {
 					physCol = "ts"
@@ -367,14 +380,21 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			} else if len(logicalToPhysical) == 0 && field.duckDBColumn != "" {
 				physCol = field.duckDBColumn
 				storage = "projection"
+				switch field.name {
+				case "collector":
+					fieldType = "string"
+					structured = false
+				case "timestamp":
+					fieldType = "timestamp"
+				}
 			}
 
 			fields = append(fields, LQLSchemaField{
 				Name:        field.name,
-				FieldType:   field.fieldType,
+				FieldType:   fieldType,
 				Nullable:    field.nullable,
 				Sensitivity: "public",
-				Structured:  field.structured,
+				Structured:  structured,
 				Physical: LQLSchemaPhysical{
 					Source:  table,
 					Column:  physCol,
@@ -382,7 +402,6 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 				},
 			})
 		}
-
 		extraPaths := make([]string, 0)
 		for logical := range logicalToPhysical {
 			if !seen[logical] {
@@ -415,12 +434,22 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			return nil, fmt.Errorf("lql schema: field count %d exceeds limit %d", len(fields), lqlMaxSchemaFields)
 		}
 
+		var tsColumn string
+		if !isRawBackend {
+			if tsCol, ok := logicalToPhysical["timestamp"]; ok && tsCol != "" {
+				tsColumn = tsCol
+			} else if len(logicalToPhysical) == 0 {
+				tsColumn = "timestamp"
+			}
+		}
+
 		return &LQLSchemaDocument{
 			SchemaVersion: lqlSchemaVersionV1,
 			Sources: map[string]LQLSchemaSource{
 				"events": {
 					Physical:    table,
 					RowIdentity: "event_id",
+					TsColumn:    tsColumn,
 					Fields:      fields,
 				},
 			},
@@ -479,11 +508,20 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 		return strings.Compare(a.Name, b.Name)
 	})
 
+	isRawBackend := backend == "clickhouse" || backend == "postgres" || backend == "postgresql"
+	var tsColumn string
+	if !isRawBackend {
+		if tsCol, ok := logicalToPhysical["timestamp"]; ok && tsCol != "" {
+			tsColumn = tsCol
+		}
+	}
+
 	return &LQLSchemaDocument{
 		SchemaVersion: lqlSchemaVersionV1,
 		Sources: map[string]LQLSchemaSource{
 			"events": {
 				Physical: table,
+				TsColumn: tsColumn,
 				Fields:   fields,
 			},
 		},

@@ -621,7 +621,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 
 			// 4. Query referencing an unprojected field returns LQL compile diagnostics (HTTP 400), not a DB error
 			unprojReq := httptest.NewRequest(http.MethodPost, "/lql/query",
-				strings.NewReader(`{"query":"from events | where error.stack = \"secret-stack-trace\""}`))
+				strings.NewReader(`{"query":"from events | where error.message = \"secret-error-message\""}`))
 			unprojReq = unprojReq.WithContext(publichttp.WithAuthorizedCollector(unprojReq.Context(), "acme", "prod"))
 			unprojRec := httptest.NewRecorder()
 			state.HandleLQLQuery(unprojRec, unprojReq)

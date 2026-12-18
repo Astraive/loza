@@ -184,6 +184,129 @@ func TestEnsureSchemaMigratesOwnershipProjectionColumns(t *testing.T) {
 	}
 }
 
+func TestLegacyIngestStampsAuthorizedOwnershipAndRejectsForgery(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.rateLimitEnabled = false
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:        cfg,
+		ingestSink: sink,
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"legacy_accepted","service":"api"}`))
+	req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), "default", ""))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	state.handleIngest(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected legacy event to be accepted, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("expected 1 stored event, got %d", len(sink.events))
+	}
+	var stored map[string]any
+	if err := json.Unmarshal(sink.events[0], &stored); err != nil {
+		t.Fatalf("decode stored event: %v", err)
+	}
+	if stored[collectorOwnershipColumn] != "default" || stored[environmentOwnershipColumn] != "" {
+		t.Fatalf("legacy event ownership = %#v, want default/''", stored)
+	}
+
+	withEnv := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"legacy_with_env","service":"api","environment":"production"}`))
+	withEnv = withEnv.WithContext(publichttp.WithAuthorizedCollector(withEnv.Context(), "default", ""))
+	withEnv.Header.Set("Content-Type", "application/json")
+	withEnvRec := httptest.NewRecorder()
+	state.handleIngest(withEnvRec, withEnv)
+	if withEnvRec.Code != http.StatusAccepted {
+		t.Fatalf("expected legacy event with environment to be accepted, got %d: %s", withEnvRec.Code, withEnvRec.Body.String())
+	}
+	if len(sink.events) != 2 {
+		t.Fatalf("expected 2 stored events, got %d", len(sink.events))
+	}
+	var storedWithEnv map[string]any
+	if err := json.Unmarshal(sink.events[1], &storedWithEnv); err != nil {
+		t.Fatalf("decode stored event with env: %v", err)
+	}
+	if storedWithEnv[collectorOwnershipColumn] != "default" || storedWithEnv[environmentOwnershipColumn] != "production" {
+		t.Fatalf("legacy event with env ownership = %#v, want default/production", storedWithEnv)
+	}
+
+	forgedEnv := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"forged_env","environment":"staging"}`))
+	forgedEnv = forgedEnv.WithContext(publichttp.WithAuthorizedCollector(forgedEnv.Context(), "default", "production"))
+	forgedEnv.Header.Set("Content-Type", "application/json")
+	forgedEnvRec := httptest.NewRecorder()
+	state.handleIngest(forgedEnvRec, forgedEnv)
+	if forgedEnvRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected conflicting environment to be rejected when scope.Environment is set, got %d: %s", forgedEnvRec.Code, forgedEnvRec.Body.String())
+	}
+
+	forged := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"event":"forged","collector":"other"}`))
+	forged = forged.WithContext(publichttp.WithAuthorizedCollector(forged.Context(), "default", ""))
+	forged.Header.Set("Content-Type", "application/json")
+	forgedRec := httptest.NewRecorder()
+	state.handleIngest(forgedRec, forged)
+	if forgedRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected forged legacy event to be rejected, got %d: %s", forgedRec.Code, forgedRec.Body.String())
+	}
+	if len(sink.events) != 2 {
+		t.Fatalf("forged legacy event was stored; got %d stored events", len(sink.events))
+	}
+}
+
+func TestEnsureSchemaBackfillsNullOwnershipIdempotently(t *testing.T) {
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (event_id VARCHAR, collector VARCHAR, environment VARCHAR, raw VARCHAR)`); err != nil {
+		t.Fatalf("create events table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO events VALUES
+		('legacy-null', NULL, NULL, '{}'),
+		('legacy-env-null', 'collector-a', NULL, '{}'),
+		('explicit-owned', 'collector-b', 'staging', '{}')`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	// When legacy default-collector routes are disabled, existing NULL rows are untouched.
+	cfgDisabled := testCollectorConfig()
+	cfgDisabled.authDefaultCollector = ""
+	if err := ensureSchema(db, cfgDisabled); err != nil {
+		t.Fatalf("ensureSchema disabled: %v", err)
+	}
+	var nullCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events WHERE collector IS NULL`).Scan(&nullCount); err != nil {
+		t.Fatalf("count null rows: %v", err)
+	}
+	if nullCount != 1 {
+		t.Fatalf("expected 1 NULL row when default collector is disabled, got %d", nullCount)
+	}
+
+	// When legacy default-collector routes are active, backfill runs idempotently.
+	cfgActive := testCollectorConfig()
+	cfgActive.authDefaultCollector = "default"
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ensureSchema(db, cfgActive); err != nil {
+			t.Fatalf("ensureSchema attempt %d: %v", attempt, err)
+		}
+	}
+
+	checkRow := func(eventID, wantCollector, wantEnv string) {
+		t.Helper()
+		var gotCollector, gotEnv string
+		if err := db.QueryRow(`SELECT collector, environment FROM events WHERE event_id = ?`, eventID).Scan(&gotCollector, &gotEnv); err != nil {
+			t.Fatalf("query %s: %v", eventID, err)
+		}
+		if gotCollector != wantCollector || gotEnv != wantEnv {
+			t.Fatalf("%s ownership = (%q, %q), want (%q, %q)", eventID, gotCollector, gotEnv, wantCollector, wantEnv)
+		}
+	}
+	checkRow("legacy-null", "default", "")
+	checkRow("legacy-env-null", "collector-a", "")
+	checkRow("explicit-owned", "collector-b", "staging")
+}
+
 func TestScopedReplayIsRejected(t *testing.T) {
 	state := &collectorState{cfg: testCollectorConfig()}
 	rec := httptest.NewRecorder()
@@ -802,6 +925,15 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 			permissions: []auth.Permission{auth.PermEventsWrite, auth.PermEventsRead, auth.PermLogsWrite},
 			allowedEnvs: []string{"staging"},
 		},
+		{
+			name:        "legacy-admin",
+			keyID:       "klegacyadmin",
+			secret:      "legacyadminsecret",
+			kind:        auth.KeyKindSecret,
+			roles:       []auth.Role{auth.RoleIngestServer, auth.RoleProjectAdmin},
+			permissions: []auth.Permission{auth.PermEventsWrite, auth.PermEventsRead, auth.PermLogsWrite},
+			allowedEnvs: []string{"staging"},
+		},
 	}
 
 	sink := &fakeSink{}
@@ -816,14 +948,15 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 	defer srv.Close()
 
 	keyA := "lz_sec_live_kwritera_writerasecret"
+	keyLegacyAdmin := "lz_sec_live_klegacyadmin_legacyadminsecret"
 
-	doReq := func(path, env, body string) (int, string) {
+	doReqWithKey := func(apiKey, path, env, body string) (int, string) {
 		t.Helper()
 		req, err := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(body))
 		if err != nil {
 			t.Fatalf("new request %s: %v", path, err)
 		}
-		req.Header.Set("X-API-Key", keyA)
+		req.Header.Set("X-API-Key", apiKey)
 		req.Header.Set("X-Loza-Env", env)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
@@ -836,6 +969,10 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 			t.Fatalf("read response %s: %v", path, err)
 		}
 		return resp.StatusCode, string(raw)
+	}
+	doReq := func(path, env, body string) (int, string) {
+		t.Helper()
+		return doReqWithKey(keyA, path, env, body)
 	}
 
 	assertLastStoredOwnership := func(wantCollector, wantEnv string) {
@@ -884,9 +1021,13 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 		t.Fatalf("forged legacy event was stored")
 	}
 
-	// 3. Legacy /replay stamps ownership and rejects forged collector/environment with 400 ownership_conflict.
+	// 3. Legacy /replay rejects collector-scoped keys and for unscoped legacy keys stamps ownership and rejects forged collector/environment with 400 ownership_conflict.
 	validReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.ok","service":"svc"}`))
 	status, body = doReq("/replay", "staging", `{"events":["`+validReplayB64+`"]}`)
+	if status != http.StatusBadRequest || !strings.Contains(body, `"scoped_operation_unsupported"`) {
+		t.Fatalf("scoped legacy replay = (%d, %s), want 400 scoped_operation_unsupported", status, body)
+	}
+	status, body = doReqWithKey(keyLegacyAdmin, "/replay", "staging", `{"events":["`+validReplayB64+`"]}`)
 	if status != http.StatusAccepted {
 		t.Fatalf("legacy valid replay status = %d, want 202 (body=%s)", status, body)
 	}
@@ -894,7 +1035,7 @@ func TestLegacyAndCanonicalOwnershipEnforcementHTTP(t *testing.T) {
 
 	countBefore = len(sink.events)
 	forgedReplayB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.forged","service":"svc","collector":"collector-b","environment":"prod"}`))
-	status, body = doReq("/replay", "staging", `{"events":["`+forgedReplayB64+`"]}`)
+	status, body = doReqWithKey(keyLegacyAdmin, "/replay", "staging", `{"events":["`+forgedReplayB64+`"]}`)
 	if status != http.StatusBadRequest || !strings.Contains(body, `"ownership_conflict"`) {
 		t.Fatalf("legacy forged replay = (%d, %s), want 400 ownership_conflict", status, body)
 	}
