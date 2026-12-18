@@ -189,7 +189,7 @@ Command routing in the released CLI:
 - `loza collector run|config print|config validate`: operate a configured Collector binary; normally a local/source workflow, not a package install.
 - `loza worker run`: operate a configured worker binary; normally a local/source workflow.
 - `loza emit sample [--service S] [--event E] [--kind K] [--outcome O] [--level L] [--attrs JSON] [--print] [--output FILE]`: create/send a sample event.
-- `loza query [-q LQL] [--engine duckdb|clickhouse] [--raw-sql] [--format table|json|csv] [--limit N] [--param key=value]`: query through Collector LQL or explicit raw SQL where supported.
+- `loza query -q LQL [--database-connection NAME] [--format table|json|csv] [--limit N] [--param key=value]`: query the configured Collector with LQL.
 - `loza tail [--kind K] [--service S] [--level L]`: stream events.
 - `loza watch [--kind K] [--service S] [--level L]`: live formatted event viewer.
 - `loza status`: show Collector status.
