@@ -1,6 +1,27 @@
 use loza::{Attr, Config, LozaError, MemorySinkStore, New, Params, SinkConfig};
 use serde_json::Value;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+static GLOBAL_TESTKIT_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestkitGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl TestkitGuard {
+    fn lock() -> Self {
+        let guard = GLOBAL_TESTKIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loza::testkit::reset_for_test();
+        Self(guard)
+    }
+}
+
+impl Drop for TestkitGuard {
+    fn drop(&mut self) {
+        loza::testkit::reset_for_test();
+    }
+}
 
 fn is_uuidv7(s: &str) -> bool {
     let b = s.as_bytes();
@@ -36,7 +57,7 @@ fn is_uuidv7(s: &str) -> bool {
 
 #[test]
 fn lifecycle_parity_uuidv7_monotonic_and_custom_hook() {
-    loza::testkit::reset_for_test();
+    let _guard = TestkitGuard::lock();
     let logger = New(Config::test("parity-rs"));
     let mut prev = String::new();
     for _ in 0..64 {
@@ -60,18 +81,16 @@ fn lifecycle_parity_uuidv7_monotonic_and_custom_hook() {
     loza::SetIDGenerator(|| "018f7f3a-0000-7000-8000-000000000042".to_string());
     let custom_ev = logger.start_event(Params::new("id.custom"));
     assert_eq!(custom_ev.event_id, "018f7f3a-0000-7000-8000-000000000042");
-    loza::testkit::reset_for_test();
 }
 
 #[test]
 fn lifecycle_parity_zero_duration_ms_serialized() {
-    loza::testkit::reset_for_test();
+    let _guard = TestkitGuard::lock();
     loza::testkit::fake_clock(1_700_000_000_000);
     let logger = New(Config::test("parity-rs"));
     let mut ev = logger.start_event(Params::new("zero.duration"));
     logger.finish(&mut ev, "success").expect("finish");
     let encoded = logger.emit(&ev).expect("emit");
-    loza::testkit::reset_for_test();
 
     let payload: Value = serde_json::from_str(&encoded).expect("valid json");
     assert_eq!(
