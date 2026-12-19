@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ClickHouse/clickhouse-go/v2"
+	chdriver "github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	collectorconfig "github.com/astraive/loza/collector/internal/config"
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
@@ -234,6 +236,224 @@ func TestBuildLQLSchemaDocumentPostgresAndClickHouse(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLQLStdioCompilerSendsSchemaDocumentAndPreservesClickHouseParamNames(t *testing.T) {
+	tests := []struct {
+		name      string
+		target    string
+		table     string
+		wantNamed bool
+	}{
+		{name: "duckdb", target: "duckdb", table: "custom_events", wantNamed: false},
+		{name: "postgres", target: "postgres", table: "loza_events", wantNamed: false},
+		{name: "clickhouse", target: "clickhouse", table: "loza_events", wantNamed: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reply := `{"id":1,"result":{"plan":{"sql":"SELECT 1 WHERE a = {p0:String} AND b = {p1:Int64}","parameters":[{"logical_type":"string","value":"error"},{"logical_type":"int","value":42}],"output_schema":[{"name":"a","field_type":"string","nullable":true}]}}}`
+			worker, written := newFramedTestWorker(t, []string{reply}, 0)
+			worker.cmd = &exec.Cmd{}
+			worker.timeout = time.Second
+			pool := make(chan *lqlStdioWorker, 1)
+			pool <- worker
+			compiler := &lqlStdioPool{
+				workers: []*lqlStdioWorker{worker},
+				idle:    pool,
+				closeCh: make(chan struct{}),
+			}
+
+			schema, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:    tt.target,
+				Table:      tt.table,
+				RawColumn:  "raw",
+				StoreRaw:   tt.target != "duckdb",
+				EncryptRaw: tt.target == "duckdb",
+				Schema: map[string]string{
+					"level":       "level",
+					"collector":   "collector",
+					"environment": "environment",
+				},
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s): %v", tt.target, err)
+			}
+
+			plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: "from events | where level = \"error\"",
+				Target: tt.target,
+				Limit:  10,
+				Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+				Schema: schema,
+			})
+			if err != nil {
+				t.Fatalf("Compile(%s): %v", tt.target, err)
+			}
+
+			var rpcReq struct {
+				Method string `json:"method"`
+				Params struct {
+					Target string             `json:"target"`
+					Schema *LQLSchemaDocument `json:"schema"`
+				} `json:"params"`
+			}
+			if err := json.Unmarshal(written.Bytes(), &rpcReq); err != nil {
+				t.Fatalf("unmarshal sent RPC request: %v", err)
+			}
+			if rpcReq.Method != "compile" {
+				t.Fatalf("method = %q, want compile", rpcReq.Method)
+			}
+			if rpcReq.Params.Schema == nil {
+				t.Fatal("expected non-nil schema document in compile RPC request")
+			}
+			if rpcReq.Params.Schema.SchemaVersion != "v1" {
+				t.Fatalf("schema_version = %q, want v1", rpcReq.Params.Schema.SchemaVersion)
+			}
+			if got := rpcReq.Params.Schema.Sources["events"].Physical; got != tt.table {
+				t.Fatalf("sent physical table = %q, want %q", got, tt.table)
+			}
+
+			if len(plan.Args) != 2 {
+				t.Fatalf("len(plan.Args) = %d, want 2", len(plan.Args))
+			}
+			if tt.wantNamed {
+				if plan.Args[0] != clickhouse.Named("p0", "error") || plan.Args[1] != clickhouse.Named("p1", int64(42)) {
+					t.Fatalf("unexpected ClickHouse named args: %#v", plan.Args)
+				}
+			} else {
+				if plan.Args[0] != "error" || plan.Args[1] != int64(42) {
+					t.Fatalf("unexpected positional args for %s: %#v", tt.target, plan.Args)
+				}
+			}
+		})
+	}
+}
+
+func TestLiveDuckDBLQLQueriesAgoAndClickHouseNamedParams(t *testing.T) {
+	binary := testLQLBinary(t)
+	lqlCfg := testLQLConfig(t, binary)
+	compiler, err := newLQLStdioCompiler(context.Background(), lqlCfg)
+	if err != nil {
+		t.Fatalf("start lql compiler: %v", err)
+	}
+	defer compiler.Close(context.Background())
+
+	now := time.Now().UTC()
+	recentTS := now.Add(-1 * time.Minute).Format("2006-01-02 15:04:05")
+	oldTS := now.Add(-20 * time.Minute).Format("2006-01-02 15:04:05")
+
+	t.Run("ago(5m) and custom duckdb.table", func(t *testing.T) {
+		db, err := sql.Open("duckdb", ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		cfg := collectorConfig{
+			authEnabled:     false,
+			duckDBTable:     "custom_events_tbl",
+			duckDBRawColumn: "raw",
+			duckDBStoreRaw:  false,
+			duckDBSchema: map[string]string{
+				"event_id":  "event_id",
+				"timestamp": "timestamp",
+				"level":     "level",
+			},
+			duckDBColumnTypes: map[string]string{
+				"timestamp": "TIMESTAMP",
+			},
+		}
+		if err := ensureSchema(db, cfg); err != nil {
+			t.Fatalf("ensureSchema: %v", err)
+		}
+		_, err = db.Exec(`INSERT INTO "custom_events_tbl" ("event_id", "timestamp", "level", "collector", "environment") VALUES
+			('ev-recent', CAST(? AS TIMESTAMP), 'error', 'acme', 'prod'),
+			('ev-old',    CAST(? AS TIMESTAMP), 'error', 'acme', 'prod'),
+			('ev-other',  CAST(? AS TIMESTAMP), 'error', 'other', 'prod')`,
+			recentTS, oldTS, recentTS,
+		)
+		if err != nil {
+			t.Fatalf("insert rows: %v", err)
+		}
+
+		conn := &database.SQL{DB: db, Info: database.Metadata{Name: "primary", Backend: "duckdb", Table: cfg.duckDBTable}}
+		state := &collectorState{
+			cfg:             cfg,
+			queryConnection: conn,
+			lqlCompiler:     compiler,
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(`{"query":"from events | where timestamp > ago(5m) | where level = \"error\" | project event_id, level"}`))
+		req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), "acme", "prod"))
+		rec := httptest.NewRecorder()
+		state.HandleLQLQuery(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			RowCount int              `json:"row_count"`
+			Rows     []map[string]any `json:"rows"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if payload.RowCount != 1 || len(payload.Rows) != 1 {
+			t.Fatalf("expected 1 recent scoped row, got %+v", payload)
+		}
+		if payload.Rows[0]["event_id"] != "ev-recent" || payload.Rows[0]["level"] != "error" {
+			t.Fatalf("unexpected row: %+v", payload.Rows[0])
+		}
+	})
+
+	t.Run("real lql binary compiles postgres and clickhouse active schemas with named args", func(t *testing.T) {
+		for _, backend := range []string{"postgres", "clickhouse"} {
+			t.Run(backend, func(t *testing.T) {
+				schema, err := buildLQLSchemaDocument(lqlSchemaInput{
+					Backend:    backend,
+					Table:      "loza_events",
+					RawColumn:  "raw",
+					StoreRaw:   true,
+					EncryptRaw: false,
+				})
+				if err != nil {
+					t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
+				}
+
+				plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+					Source: `from events | where level = "error" | project event_id, level`,
+					Target: backend,
+					Limit:  10,
+					Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+					Schema: schema,
+				})
+				if err != nil {
+					t.Fatalf("Compile(%s): %v", backend, err)
+				}
+				if !strings.Contains(plan.SQL, "loza_events") {
+					t.Fatalf("%s SQL did not target loza_events: %s", backend, plan.SQL)
+				}
+				if err := database.ValidateQuery(plan.SQL, plan.Args...); err != nil {
+					t.Fatalf("%s ValidateQuery failed: %v\nSQL: %s", backend, err, plan.SQL)
+				}
+				if backend == "clickhouse" {
+					if !strings.Contains(plan.SQL, "{p0:String}") {
+						t.Fatalf("ClickHouse SQL missing {p0:String}: %s", plan.SQL)
+					}
+					if len(plan.Args) < 3 {
+						t.Fatalf("ClickHouse expected at least 3 named args, got %#v", plan.Args)
+					}
+					for i, arg := range plan.Args {
+						named, ok := arg.(chdriver.NamedValue)
+						if !ok || named.Name != fmt.Sprintf("p%d", i) {
+							t.Fatalf("ClickHouse arg[%d] = %#v, want driver.NamedValue p%d", i, arg, i)
+						}
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestBuildLQLSchemaDocumentValidation(t *testing.T) {
@@ -621,7 +841,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 
 			// 4. Query referencing an unprojected field returns LQL compile diagnostics (HTTP 400), not a DB error
 			unprojReq := httptest.NewRequest(http.MethodPost, "/lql/query",
-				strings.NewReader(`{"query":"from events | where error.stack = \"secret-stack-trace\""}`))
+				strings.NewReader(`{"query":"from events | where error.cause = \"secret-cause\""}`))
 			unprojReq = unprojReq.WithContext(publichttp.WithAuthorizedCollector(unprojReq.Context(), "acme", "prod"))
 			unprojRec := httptest.NewRecorder()
 			state.HandleLQLQuery(unprojRec, unprojReq)
@@ -1130,5 +1350,65 @@ func TestLQLCustomSchemaAndPlaintextRawExtraction(t *testing.T) {
 	}
 	if evtID != "evt-raw-1" || msg != "boom" {
 		t.Fatalf("got (%q, %q), want (evt-raw-1, boom)", evtID, msg)
+	}
+}
+
+func TestNormalizeLQLPlanForSchema(t *testing.T) {
+	duckSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "custom_events",
+		RawColumn:  "raw",
+		StoreRaw:   true,
+		EncryptRaw: false,
+		Schema: map[string]string{
+			"event_name": "event",
+			"collector":  "collector",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument duckdb: %v", err)
+	}
+
+	gotDuck := normalizeLQLPlanForSchema("duckdb", duckSchema,
+		`SELECT q."event", q."message" FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE q."collector" = ?) AS q`)
+	for _, want := range []string{
+		`FROM "custom_events"`,
+		`"custom_events"."event_name" AS "event"`,
+		`json_extract_string("custom_events"."raw", '$.message') AS "message"`,
+	} {
+		if !strings.Contains(gotDuck, want) {
+			t.Fatalf("duckdb normalized SQL missing %q:\n%s", want, gotDuck)
+		}
+	}
+
+	chSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "clickhouse",
+		Table:      "loza_events",
+		RawColumn:  "raw",
+		StoreRaw:   true,
+		EncryptRaw: false,
+		Schema: map[string]string{
+			"collector": "collector",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument clickhouse: %v", err)
+	}
+
+	gotCH := normalizeLQLPlanForSchema("clickhouse", chSchema,
+		`SELECT * FROM (SELECT * FROM "events") AS q WHERE q."collector" = 'q."literal"'`)
+	for _, want := range []string{
+		"FROM `loza_events`",
+		"q.`collector`",
+		`'q."literal"'`,
+	} {
+		if !strings.Contains(gotCH, want) {
+			t.Fatalf("clickhouse normalized SQL missing %q:\n%s", want, gotCH)
+		}
+	}
+
+	modernSQL := `SELECT q."event" FROM (SELECT "events"."event_name" AS "event" FROM "events") AS q`
+	if got := normalizeLQLPlanForSchema("duckdb", duckSchema, modernSQL); got != modernSQL {
+		t.Fatalf("expected modern explicit-scan SQL to be untouched, got:\n%s", got)
 	}
 }

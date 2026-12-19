@@ -124,13 +124,13 @@ type lqlCanonicalField struct {
 var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
 	{name: "attrs", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "checkpoints", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "collector", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
+	{name: "collector", fieldType: "string", nullable: true, structured: false, duckDBColumn: "collector"},
 	{name: "delivery_attempts", fieldType: "int", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "deployment", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "deployment.environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "deployment.region", fieldType: "string", nullable: true, structured: false, duckDBColumn: "region"},
 	{name: "duration_ms", fieldType: "int", nullable: true, structured: false, duckDBColumn: "duration_ms"},
-	{name: "environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "environment", fieldType: "string", nullable: true, structured: false, duckDBColumn: "environment"},
 	{name: "error", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "error.cause", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "error.code", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
@@ -143,7 +143,7 @@ var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
 	{name: "event_id", fieldType: "string", nullable: false, structured: false, duckDBColumn: "event_id"},
 	{name: "event_state", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "event_version", fieldType: "string", nullable: false, structured: false, duckDBColumn: ""},
-	{name: "finished_at", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "finished_at", fieldType: "timestamp", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "groups", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "http", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "http.client_ip", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
@@ -163,6 +163,7 @@ var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
 	{name: "organization", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "organization.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "outcome", fieldType: "string", nullable: true, structured: false, duckDBColumn: "outcome"},
+	{name: "parent_span_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "partial", fieldType: "bool", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "partial_reason", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "path", fieldType: "string", nullable: true, structured: false, duckDBColumn: "http_path"},
@@ -183,16 +184,20 @@ var lqlCanonicalLozaV1Fields = []lqlCanonicalField{
 	{name: "sdk.name", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "sdk.version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "service", fieldType: "dynamic", nullable: false, structured: false, duckDBColumn: "service"},
+	{name: "service.name", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "service.version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "source", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "source.instance_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "source.sdk", fieldType: "dynamic", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "source.sdk.name", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "source.sdk.version", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "span_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "span_id"},
-	{name: "started_at", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
+	{name: "started_at", fieldType: "timestamp", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "status_code", fieldType: "int", nullable: true, structured: false, duckDBColumn: "status_code"},
 	{name: "tenant", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
 	{name: "tenant.id", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "timers", fieldType: "array<dynamic>", nullable: true, structured: false, duckDBColumn: ""},
-	{name: "timestamp", fieldType: "string", nullable: false, structured: false, duckDBColumn: "timestamp"},
+	{name: "timestamp", fieldType: "timestamp", nullable: false, structured: false, duckDBColumn: "timestamp"},
 	{name: "trace_flags", fieldType: "string", nullable: true, structured: false, duckDBColumn: ""},
 	{name: "trace_id", fieldType: "string", nullable: true, structured: false, duckDBColumn: "trace_id"},
 	{name: "user", fieldType: "object", nullable: true, structured: true, duckDBColumn: ""},
@@ -355,26 +360,36 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			seen[field.name] = true
 			physCol := rawColumn
 			storage := "raw"
+			fieldType := field.fieldType
+			structured := field.structured
 
 			if explicitCol, ok := logicalToPhysical[field.name]; ok {
 				physCol = explicitCol
 				storage = "projection"
+				structured = false
+				if ct, ok := input.ColumnTypes[field.name]; ok {
+					fieldType = sqlTypeToLQLFieldType(ct)
+				} else if ct, ok := input.ColumnTypes[explicitCol]; ok {
+					fieldType = sqlTypeToLQLFieldType(ct)
+				}
 			} else if isRawBackend {
-				if field.name == "timestamp" {
+				if field.name == "timestamp" && len(logicalToPhysical) == 0 {
 					physCol = "ts"
 					storage = "projection"
+					structured = false
 				}
 			} else if len(logicalToPhysical) == 0 && field.duckDBColumn != "" {
 				physCol = field.duckDBColumn
 				storage = "projection"
+				structured = false
 			}
 
 			fields = append(fields, LQLSchemaField{
 				Name:        field.name,
-				FieldType:   field.fieldType,
+				FieldType:   fieldType,
 				Nullable:    field.nullable,
 				Sensitivity: "public",
-				Structured:  field.structured,
+				Structured:  structured,
 				Physical: LQLSchemaPhysical{
 					Source:  table,
 					Column:  physCol,
@@ -382,7 +397,6 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 				},
 			})
 		}
-
 		extraPaths := make([]string, 0)
 		for logical := range logicalToPhysical {
 			if !seen[logical] {

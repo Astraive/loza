@@ -177,7 +177,7 @@ type LQLScope struct {
 }
 
 // LQLCompileRequest is the only input accepted by the Collector compiler
-// boundary. Callers cannot provide a target table or SQL.
+// boundary. Callers cannot provide a target table, schema, or SQL.
 type LQLCompileRequest struct {
 	Source     string                `json:"source"`
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`

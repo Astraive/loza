@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -623,7 +624,9 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 			OutputSchema []LQLColumn `json:"output_schema"`
 		} `json:"plan"`
 	}
-	if err := json.Unmarshal(response.Result, &body); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(response.Result))
+	decoder.UseNumber()
+	if err := decoder.Decode(&body); err != nil {
 		stderr := w.stderr
 		_ = w.killLocked()
 		err = wrapLQLStderr(err, stderr)
@@ -645,7 +648,8 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 			args = append(args, value)
 		}
 	}
-	sql := body.Plan.SQL
+	schemaDoc, _ := schema.(*LQLSchemaDocument)
+	sql := normalizeLQLPlanForSchema(req.Target, schemaDoc, body.Plan.SQL)
 	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
 		sql, args = normalizeDuckDBLQLPlan(sql, args)
 	}
@@ -653,6 +657,186 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	w.restartNotBefore = time.Time{}
 	w.lastRestartError = nil
 	return ParameterizedPlan{SQL: sql, Args: args, OutputSchema: body.Plan.OutputSchema, Limit: req.Limit}, nil
+}
+
+const legacyEventsScanToken = `SELECT * FROM "events"`
+
+// normalizeLQLPlanForSchema adapts legacy lql v0.5.1 compiled SQL (which always
+// emits `SELECT * FROM "events"` and logical field names) to the active backend
+// physical table, identifier quoting, projected physical columns, and plaintext
+// raw JSON extractions declared in schema. Newer lql binaries emit explicit
+// physical column scans rather than `SELECT * FROM "events"`, so this is a
+// no-op for them.
+func normalizeLQLPlanForSchema(target string, schema *LQLSchemaDocument, sql string) string {
+	if schema == nil || !strings.Contains(sql, legacyEventsScanToken) {
+		return sql
+	}
+	src, ok := schema.Sources["events"]
+	if !ok {
+		return sql
+	}
+	isClickHouse := strings.EqualFold(strings.TrimSpace(target), "clickhouse")
+	isPostgres := strings.EqualFold(strings.TrimSpace(target), "postgres") ||
+		strings.EqualFold(strings.TrimSpace(target), "postgresql")
+
+	table := strings.TrimSpace(src.Physical)
+	if table == "" {
+		table = defaultTableForBackend(target)
+	}
+	qTable := quoteLQLSQLIdent(table, isClickHouse)
+
+	out := sql
+	if isClickHouse {
+		out = rewriteClickHouseQuotedIdents(out)
+	}
+
+	aliases := make([]string, 0)
+	for _, field := range src.Fields {
+		qLogical := quoteLQLSQLIdent(field.Name, isClickHouse)
+		refToken := "q." + qLogical
+		if !strings.Contains(out, refToken) {
+			continue
+		}
+		switch field.Physical.Storage {
+		case "projection":
+			physCol := strings.TrimSpace(field.Physical.Column)
+			if physCol == "" || physCol == field.Name {
+				continue
+			}
+			aliases = append(aliases, fmt.Sprintf("%s.%s AS %s", qTable, quoteLQLSQLIdent(physCol, isClickHouse), qLogical))
+		case "raw":
+			rawCol := strings.TrimSpace(field.Physical.Column)
+			if rawCol == "" {
+				rawCol = "raw"
+			}
+			qRawCol := quoteLQLSQLIdent(rawCol, isClickHouse)
+			var expr string
+			switch {
+			case isClickHouse:
+				expr = rawExtractClickHouseExpr(qTable, qRawCol, field.Name, field.FieldType)
+			case isPostgres:
+				expr = rawExtractPostgresExpr(qTable, qRawCol, field.Name, field.FieldType)
+			default:
+				expr = rawExtractDuckDBExpr(qTable, qRawCol, field.Name, field.FieldType)
+			}
+			aliases = append(aliases, fmt.Sprintf("%s AS %s", expr, qLogical))
+		}
+	}
+
+	replacement := "SELECT * FROM " + qTable
+	if len(aliases) > 0 {
+		replacement = fmt.Sprintf("SELECT *, %s FROM %s", strings.Join(aliases, ", "), qTable)
+	}
+	return strings.Replace(out, legacyEventsScanToken, replacement, 1)
+}
+
+func quoteLQLSQLIdent(name string, clickHouse bool) string {
+	if clickHouse {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func rewriteClickHouseQuotedIdents(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	inSingle := false
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if inSingle {
+			b.WriteByte(ch)
+			if ch == '\\' && i+1 < len(sql) {
+				i++
+				b.WriteByte(sql[i])
+			} else if ch == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i++
+					b.WriteByte(sql[i])
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == 'q' && i+2 < len(sql) && sql[i+1] == '.' && sql[i+2] == '"' {
+			end := i + 3
+			for end < len(sql) && sql[end] != '"' {
+				end++
+			}
+			if end < len(sql) {
+				ident := sql[i+3 : end]
+				b.WriteString("q.")
+				b.WriteString(quoteLQLSQLIdent(ident, true))
+				i = end
+				continue
+			}
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func rawExtractDuckDBExpr(qTable, qRawCol, fieldName, fieldType string) string {
+	escaped := strings.ReplaceAll(fieldName, "'", "''")
+	base := fmt.Sprintf("json_extract_string(%s.%s, '$.%s')", qTable, qRawCol, escaped)
+	switch strings.ToLower(strings.TrimSpace(fieldType)) {
+	case "int", "integer":
+		return fmt.Sprintf("CAST(%s AS BIGINT)", base)
+	case "float", "decimal":
+		return fmt.Sprintf("CAST(%s AS DOUBLE)", base)
+	case "bool", "boolean":
+		return fmt.Sprintf("CAST(%s AS BOOLEAN)", base)
+	case "timestamp":
+		return fmt.Sprintf("CAST(%s AS TIMESTAMP)", base)
+	default:
+		return base
+	}
+}
+
+func rawExtractPostgresExpr(qTable, qRawCol, fieldName, fieldType string) string {
+	var base string
+	if strings.Contains(fieldName, ".") {
+		parts := strings.Split(fieldName, ".")
+		escaped := make([]string, len(parts))
+		for i, p := range parts {
+			escaped[i] = strings.ReplaceAll(p, "'", "''")
+		}
+		base = fmt.Sprintf("(%s.%s::jsonb #>> '{%s}')", qTable, qRawCol, strings.Join(escaped, ","))
+	} else {
+		escaped := strings.ReplaceAll(fieldName, "'", "''")
+		base = fmt.Sprintf("(%s.%s::jsonb ->> '%s')", qTable, qRawCol, escaped)
+	}
+	switch strings.ToLower(strings.TrimSpace(fieldType)) {
+	case "int", "integer":
+		return fmt.Sprintf("(%s)::bigint", base)
+	case "float", "decimal":
+		return fmt.Sprintf("(%s)::double precision", base)
+	case "bool", "boolean":
+		return fmt.Sprintf("(%s)::boolean", base)
+	case "timestamp":
+		return fmt.Sprintf("(%s)::timestamptz", base)
+	default:
+		return base
+	}
+}
+
+func rawExtractClickHouseExpr(qTable, qRawCol, fieldName, fieldType string) string {
+	escaped := strings.ReplaceAll(fieldName, "'", "''")
+	switch strings.ToLower(strings.TrimSpace(fieldType)) {
+	case "int", "integer":
+		return fmt.Sprintf("JSONExtractInt(%s.%s, '%s')", qTable, qRawCol, escaped)
+	case "float", "decimal":
+		return fmt.Sprintf("JSONExtractFloat(%s.%s, '%s')", qTable, qRawCol, escaped)
+	case "bool", "boolean":
+		return fmt.Sprintf("JSONExtractBool(%s.%s, '%s')", qTable, qRawCol, escaped)
+	default:
+		return fmt.Sprintf("JSONExtractString(%s.%s, '%s')", qTable, qRawCol, escaped)
+	}
 }
 
 func isPostStageScopeDiagnostic(diags []LQLDiagnostic) bool {
@@ -809,14 +993,40 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 	return out, outArgs
 }
 
-// normalizeCompiledParameterValue converts JSON-decoded whole numbers into
-// int64 when the LQL compiler declares an integer or duration binding, so
-// strict typed drivers (such as ClickHouse Int64 placeholders) bind natively.
+// normalizeCompiledParameterValue converts JSON-decoded numbers (json.Number
+// or float64) into int64 when the LQL compiler declares an integer or duration
+// binding, so strict typed drivers (such as DuckDB interval arithmetic and
+// ClickHouse Int64 placeholders) bind natively without float64 precision loss.
 func normalizeCompiledParameterValue(logicalType string, value any) any {
-	switch strings.ToLower(strings.TrimSpace(logicalType)) {
-	case "int", "duration":
-		if num, ok := value.(float64); ok && !math.IsNaN(num) && !math.IsInf(num, 0) && math.Trunc(num) == num {
-			return int64(num)
+	switch v := value.(type) {
+	case json.Number:
+		switch strings.ToLower(strings.TrimSpace(logicalType)) {
+		case "int", "integer", "duration":
+			if iv, err := v.Int64(); err == nil {
+				return iv
+			}
+			if fv, err := v.Float64(); err == nil {
+				return fv
+			}
+		case "float", "decimal":
+			if fv, err := v.Float64(); err == nil {
+				return fv
+			}
+		default:
+			if iv, err := v.Int64(); err == nil {
+				return iv
+			}
+			if fv, err := v.Float64(); err == nil {
+				return fv
+			}
+		}
+		return v.String()
+	case float64:
+		switch strings.ToLower(strings.TrimSpace(logicalType)) {
+		case "int", "integer", "duration":
+			if !math.IsNaN(v) && !math.IsInf(v, 0) && math.Trunc(v) == v {
+				return int64(v)
+			}
 		}
 	}
 	return value

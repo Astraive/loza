@@ -759,7 +759,7 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 			scoped = true
 		}
 	}
-	if scoped {
+	if scoped && strings.TrimSpace(scope.Name) != "" {
 		ctx = publichttp.WithAuthorizedCollector(ctx, scope.Name, scope.Environment)
 	}
 

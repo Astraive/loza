@@ -1,7 +1,6 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { Logger } from '../src/core/logger.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
@@ -53,7 +52,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(new URL('../src/middleware/fastify.ts', import.meta.url), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +136,19 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook records error outcome on 5xx responses and handles missing request.url', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-5xx').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-5xx', logger });
+
+    const req: any = { method: 'GET', headers: {} };
+    await simulateFastifyRequest(hook, req, async () => 503);
+
+    assert.equal(sink.getLength(), 1);
+    const payload = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(payload.outcome, 'error');
+    assert.equal(payload.status_code ?? payload.attrs?.status_code, 503);
   });
 });
