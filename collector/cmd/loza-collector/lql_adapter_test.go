@@ -1462,6 +1462,14 @@ func TestLQLStdioPoolCacheIsolatesTenantScopeTargetLimitAndParamTypes(t *testing
 			Schema:     customSchemaDoc,
 			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
 		},
+		{
+			Source:     "from events | where id = $v",
+			Target:     "duckdb",
+			Limit:      10,
+			Offset:     10,
+			Parameters: map[string]QueryValue{"v": {Type: "string", Value: "1"}},
+			Scope:      LQLScope{Collector: "tenant-a", Environment: "prod"},
+		},
 	}
 
 	seenCounts := make(map[int64]bool)

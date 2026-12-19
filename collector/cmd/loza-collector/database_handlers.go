@@ -24,6 +24,7 @@ type databaseQueryRequest struct {
 	Query      string                `json:"query"`
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit,omitempty"`
+	Cursor     string                `json:"cursor,omitempty"`
 }
 
 func (s *collectorState) databaseConnection(name string) (database.Connection, time.Duration, error) {
@@ -160,9 +161,6 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "query_required"})
 		return
 	}
-	if req.Limit <= 0 || req.Limit > 1000 {
-		req.Limit = 1000
-	}
 	connection, timeout, err := s.databaseConnection(req.Connection)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "connection_not_found"})
@@ -172,11 +170,33 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	if effectiveName == "" {
 		effectiveName = req.Connection
 	}
+	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
+	lqlScope := LQLScope{Collector: strings.TrimSpace(scope.Name), Environment: strings.TrimSpace(scope.Environment)}
+	fingerprint, err := queryCursorFingerprint(query, req.Parameters, lqlScope, effectiveName)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request"})
+		return
+	}
+	offset := 0
+	pageLimit := req.Limit
+	if strings.TrimSpace(req.Cursor) != "" {
+		cursor, err := decodeQueryCursor(req.Cursor, fingerprint)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_cursor", "message": err.Error()})
+			return
+		}
+		offset = cursor.Offset
+		if pageLimit <= 0 {
+			pageLimit = cursor.Limit
+		}
+	}
+	if pageLimit <= 0 || pageLimit > maxQueryPageLimit {
+		pageLimit = maxQueryPageLimit
+	}
 	if s.lqlCompiler == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
-	scope, _ := publichttp.AuthorizedCollectorFromContext(r.Context())
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
 	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
@@ -187,9 +207,9 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
-		Source: query, Parameters: req.Parameters, Limit: req.Limit,
+		Source: query, Parameters: req.Parameters, Limit: pageLimit + 1, Offset: offset,
 		Target: connection.Backend(), Schema: schemaDoc,
-		Scope: LQLScope{Collector: strings.TrimSpace(scope.Name), Environment: strings.TrimSpace(scope.Environment)},
+		Scope: lqlScope,
 	})
 	if err != nil {
 		writeLQLCompileError(w, requestID, err)
@@ -199,14 +219,20 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_query_plan"})
 		return
 	}
+	effectiveLimit := planRowLimit(plan, pageLimit)
+	if effectiveLimit > pageLimit {
+		effectiveLimit = pageLimit
+	}
 	start := time.Now()
-	result, err := connection.QueryWithLimit(ctx, planRowLimit(plan, req.Limit), plan.SQL, plan.Args...)
+	result, err := connection.QueryWithLimit(ctx, effectiveLimit+1, plan.SQL, plan.Args...)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "query_failed"})
 		return
 	}
-	if len(result.Rows) > req.Limit {
-		result.Rows = result.Rows[:req.Limit]
+	truncated := len(result.Rows) > effectiveLimit
+	hasMore := truncated
+	if truncated {
+		result.Rows = result.Rows[:effectiveLimit]
 	}
 	rows := make([]map[string]any, 0, len(result.Rows))
 	for _, values := range result.Rows {
@@ -218,9 +244,17 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 		}
 		rows = append(rows, row)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"connection": effectiveName, "backend": connection.Backend(),
 		"columns": result.Columns, "rows": rows, "row_count": len(rows),
 		"duration_ms": time.Since(start).Milliseconds(),
-	})
+		"truncated":   truncated,
+		"has_more":    hasMore,
+	}
+	if hasMore {
+		if nextCursor, err := encodeQueryCursor(offset+len(rows), effectiveLimit, fingerprint); err == nil {
+			response["next_cursor"] = nextCursor
+		}
+	}
+	writeJSON(w, http.StatusOK, response)
 }

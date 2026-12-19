@@ -912,17 +912,24 @@ func TestDebugPipelineShowsStatus(t *testing.T) {
 }
 
 func TestExportAcceptsOutputFlag(t *testing.T) {
-	var gotBody map[string]any
+	var gotQuery string
+	var gotLimit int
 	var gotEnv string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/collectors/default/query" {
+		if r.URL.Path != "/collectors/default/lql/query" {
 			t.Fatalf("unexpected path %s", r.URL.Path)
 		}
 		gotEnv = r.Header.Get("X-Loza-Env")
-		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
-			t.Fatalf("decode request body: %v", err)
+		var req struct {
+			Query string `json:"query"`
+			Limit int    `json:"limit"`
 		}
-		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"},{"event_id":"evt_2"}],"row_count":2}`))
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		gotQuery = req.Query
+		gotLimit = req.Limit
+		_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[{"event_id":"evt_1"}],"row_count":1,"truncated":false,"has_more":false}`))
 	}))
 	defer srv.Close()
 
@@ -934,31 +941,18 @@ func TestExportAcceptsOutputFlag(t *testing.T) {
 	if gotEnv != "default" {
 		t.Fatalf("X-Loza-Env = %q, want default", gotEnv)
 	}
-	if _, hasQuery := gotBody["query"]; hasQuery {
-		t.Fatalf("export must not send raw query field: %#v", gotBody)
+	if gotQuery != "from events" {
+		t.Fatalf("query = %q, want %q", gotQuery, "from events")
 	}
-	if _, hasSQL := gotBody["sql"]; hasSQL {
-		t.Fatalf("export must not send raw sql field: %#v", gotBody)
+	if gotLimit != 50 {
+		t.Fatalf("limit = %d, want 50", gotLimit)
 	}
-	if gotBody["limit"] != float64(50) {
-		t.Fatalf("unexpected export request body: %#v", gotBody)
-	}
-	raw, err := os.ReadFile(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("expected export output file at %s: %v", path, err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 NDJSON lines, got %d: %q", len(lines), string(raw))
-	}
-	for i, wantID := range []string{"evt_1", "evt_2"} {
-		var row map[string]any
-		if err := json.Unmarshal([]byte(lines[i]), &row); err != nil {
-			t.Fatalf("line %d is not valid JSON %q: %v", i, lines[i], err)
-		}
-		if row["event_id"] != wantID {
-			t.Fatalf("line %d event_id = %#v, want %q", i, row["event_id"], wantID)
-		}
+	if strings.TrimSpace(string(data)) != `{"event_id":"evt_1"}` {
+		t.Fatalf("unexpected ndjson content: %q", string(data))
 	}
 }
 

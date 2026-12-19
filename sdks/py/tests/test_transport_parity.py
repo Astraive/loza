@@ -75,7 +75,9 @@ def test_httpbatch_sink_default_retries_executes_four_attempts_and_clamps_retry_
 
     server, url = _start_server(RetryHandler)
     try:
-        sink = HTTPBatchSink(url, service="checkout", base_delay=0.005, max_delay=0.025, batch_size=1)
+        sink = HTTPBatchSink(
+            url, service="checkout", base_delay=0.005, max_delay=0.025, batch_size=1, flush_interval_ms=0
+        )
         assert sink.retries == 3
         started = time.monotonic()
         with pytest.raises(RuntimeError, match="retryable"):
@@ -151,7 +153,7 @@ def test_pipeline_does_not_stack_retries_with_httpbatch_sink() -> None:
 
     server, url = _start_server(Always429Handler)
     try:
-        sink = HTTPBatchSink(url, service="checkout", retries=3, base_delay=0.001, max_delay=0.005)
+        sink = HTTPBatchSink(url, service="checkout", retries=3, base_delay=0.001, max_delay=0.005, flush_interval_ms=0)
         pipe = Pipeline([sink], retry_policy=RetryPolicy(max_attempts=3, base_delay=0.001, max_delay=0.005))
         pipe.write_sync(_event("no.stack"))
         assert attempts["count"] == 4

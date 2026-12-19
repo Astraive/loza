@@ -219,8 +219,78 @@ func TestDatabaseQueryThreadsPlanLimitToCollector(t *testing.T) {
 	if connection.queries != 1 {
 		t.Fatalf("expected one collector query, got %d", connection.queries)
 	}
-	if connection.lastLimit != 3 {
-		t.Fatalf("collector limit = %d, want plan limit 3", connection.lastLimit)
+	if connection.lastLimit != 4 {
+		t.Fatalf("collector limit = %d, want plan limit + 1 (4)", connection.lastLimit)
+	}
+}
+
+func TestHandleDatabaseQueryPaginationAndCursorRejection(t *testing.T) {
+	conn := &pagedFakeDatabaseConnection{
+		info:    database.Metadata{Name: "analytics", Backend: "duckdb"},
+		columns: []string{"event_id"},
+		allRows: [][]any{{"evt_1"}, {"evt_2"}, {"evt_3"}},
+	}
+	state := &collectorState{
+		cfg: collectorConfig{
+			authEnabled:         false,
+			databaseConnections: []databaseConnectionConfig{{name: "analytics", queryTimeout: time.Second}},
+		},
+		databaseConnections: map[string]database.Connection{"analytics": conn},
+		lqlCompiler:         offsetEchoCompiler{},
+	}
+
+	doReq := func(body, collector, env string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/collectors/acme/database/query", strings.NewReader(body))
+		req = req.WithContext(publichttp.WithAuthorizedCollector(req.Context(), collector, env))
+		rec := httptest.NewRecorder()
+		state.HandleDatabaseQuery(rec, req)
+		return rec
+	}
+
+	rec := doReq(`{"connection":"analytics","query":"from events","limit":2}`, "acme", "prod")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("page 1 status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var p1 struct {
+		Rows       []map[string]any `json:"rows"`
+		RowCount   int              `json:"row_count"`
+		Truncated  bool             `json:"truncated"`
+		HasMore    bool             `json:"has_more"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &p1); err != nil {
+		t.Fatalf("decode page 1: %v", err)
+	}
+	if !p1.Truncated || !p1.HasMore || p1.NextCursor == "" || p1.RowCount != 2 {
+		t.Fatalf("unexpected page 1: %+v", p1)
+	}
+
+	// Mismatched scope must return 400.
+	bad := doReq(`{"connection":"analytics","query":"from events","cursor":"`+p1.NextCursor+`"}`, "other", "prod")
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched scope status = %d, want 400; body = %s", bad.Code, bad.Body.String())
+	}
+
+	// Final page: 1 row, truncated=false, has_more=false.
+	rec2 := doReq(`{"connection":"analytics","query":"from events","cursor":"`+p1.NextCursor+`"}`, "acme", "prod")
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("page 2 status = %d, body = %s", rec2.Code, rec2.Body.String())
+	}
+	var p2 struct {
+		Rows       []map[string]any `json:"rows"`
+		RowCount   int              `json:"row_count"`
+		Truncated  bool             `json:"truncated"`
+		HasMore    bool             `json:"has_more"`
+		NextCursor string           `json:"next_cursor"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &p2); err != nil {
+		t.Fatalf("decode page 2: %v", err)
+	}
+	if p2.Truncated || p2.HasMore || p2.NextCursor != "" || p2.RowCount != 1 {
+		t.Fatalf("unexpected page 2: %+v", p2)
+	}
+	if p2.Rows[0]["event_id"] != "evt_3" {
+		t.Fatalf("unexpected page 2 row: %+v", p2.Rows)
 	}
 }
 

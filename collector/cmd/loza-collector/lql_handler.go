@@ -56,6 +56,7 @@ type LQLRequest struct {
 type lqlCursorPayload struct {
 	Version     int    `json:"v"`
 	Offset      int    `json:"o"`
+	Limit       int    `json:"l,omitempty"`
 	Fingerprint string `json:"f"`
 	Collector   string `json:"c"`
 	Environment string `json:"e"`
@@ -90,6 +91,9 @@ func resolveLQLPageSize(req LQLRequest) int {
 }
 
 func lqlQueryFingerprint(query, connection string, parameters map[string]QueryValue) string {
+	if len(parameters) == 0 {
+		parameters = nil
+	}
 	canonical := struct {
 		Query      string                `json:"query"`
 		Connection string                `json:"connection"`
@@ -114,10 +118,11 @@ func signLQLCursor(secret, payload []byte) []byte {
 	return mac.Sum(nil)
 }
 
-func encodeLQLCursor(secret []byte, offset int, fingerprint string, scope LQLScope, connection string) (string, error) {
+func encodeLQLCursor(secret []byte, offset, limit int, fingerprint string, scope LQLScope, connection string) (string, error) {
 	payload, err := json.Marshal(lqlCursorPayload{
 		Version:     lqlCursorVersion,
 		Offset:      offset,
+		Limit:       limit,
 		Fingerprint: fingerprint,
 		Collector:   scope.Collector,
 		Environment: scope.Environment,
@@ -130,43 +135,43 @@ func encodeLQLCursor(secret []byte, offset int, fingerprint string, scope LQLSco
 	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-func decodeLQLCursor(secret []byte, rawCursor string, expectedFingerprint string, scope LQLScope, connection string) (int, error) {
+func decodeLQLCursor(secret []byte, rawCursor string, expectedFingerprint string, scope LQLScope, connection string) (int, int, error) {
 	parts := strings.Split(rawCursor, ".")
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return 0, errors.New("malformed cursor")
+		return 0, 0, errors.New("malformed cursor")
 	}
 	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return 0, errors.New("invalid cursor encoding")
+		return 0, 0, errors.New("invalid cursor encoding")
 	}
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return 0, errors.New("invalid cursor signature encoding")
+		return 0, 0, errors.New("invalid cursor signature encoding")
 	}
 	expectedSig := signLQLCursor(secret, payloadBytes)
 	if !hmac.Equal(sigBytes, expectedSig) {
-		return 0, errors.New("invalid cursor signature")
+		return 0, 0, errors.New("invalid cursor signature")
 	}
 	var payload lqlCursorPayload
 	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
-		return 0, errors.New("invalid cursor payload")
+		return 0, 0, errors.New("invalid cursor payload")
 	}
 	if payload.Version != lqlCursorVersion {
-		return 0, errors.New("unsupported cursor version")
+		return 0, 0, errors.New("unsupported cursor version")
 	}
 	if payload.Offset <= 0 || payload.Offset > maxLQLCursorOffset {
-		return 0, errors.New("cursor offset out of bounds")
+		return 0, 0, errors.New("cursor offset out of bounds")
 	}
 	if payload.Fingerprint != expectedFingerprint {
-		return 0, errors.New("cursor does not match query")
+		return 0, 0, errors.New("cursor does not match query")
 	}
 	if payload.Collector != scope.Collector || payload.Environment != scope.Environment {
-		return 0, errors.New("cursor does not match collector scope")
+		return 0, 0, errors.New("cursor does not match collector scope")
 	}
 	if payload.Connection != connection {
-		return 0, errors.New("cursor does not match connection")
+		return 0, 0, errors.New("cursor does not match connection")
 	}
-	return payload.Offset, nil
+	return payload.Offset, payload.Limit, nil
 }
 
 // LQLScope is server-owned authorization context. It is never read from the
@@ -182,6 +187,7 @@ type LQLCompileRequest struct {
 	Source     string                `json:"source"`
 	Parameters map[string]QueryValue `json:"parameters,omitempty"`
 	Limit      int                   `json:"limit"`
+	Offset     int                   `json:"offset,omitempty"`
 	Target     string                `json:"target"`
 	Schema     *LQLSchemaDocument    `json:"schema,omitempty"`
 	Scope      LQLScope              `json:"scope"`
@@ -315,12 +321,15 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	fingerprint := lqlQueryFingerprint(query, connectionName, req.Parameters)
 	offset := 0
 	if rawCursor := strings.TrimSpace(req.Cursor); rawCursor != "" {
-		decodedOffset, err := decodeLQLCursor(s.cursorSigningKey(), rawCursor, fingerprint, lqlScope, connectionName)
+		decodedOffset, decodedLimit, err := decodeLQLCursor(s.cursorSigningKey(), rawCursor, fingerprint, lqlScope, connectionName)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_cursor", "message": err.Error()})
 			return
 		}
 		offset = decodedOffset
+		if req.PageSize <= 0 && req.Limit <= 0 && decodedLimit > 0 && decodedLimit <= maxLQLPageSize {
+			pageSize = decodedLimit
+		}
 	}
 	ctx, cancel := database.BoundedContext(r.Context(), queryTimeout)
 	defer cancel()
@@ -398,7 +407,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 	if hasMore {
 		nextOffset := offset + len(pageRows)
 		if nextOffset <= maxLQLCursorOffset {
-			encoded, err := encodeLQLCursor(s.cursorSigningKey(), nextOffset, fingerprint, lqlScope, connectionName)
+			encoded, err := encodeLQLCursor(s.cursorSigningKey(), nextOffset, pageSize, fingerprint, lqlScope, connectionName)
 			if err != nil {
 				log.Error().Err(err).Str("request_id", requestID).Msg("failed to encode lql cursor")
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "cursor_encode_failed", "request_id": requestID})
