@@ -50,6 +50,7 @@ def test_httpbatch_sink_accepts_clean_batch() -> None:
         sink.write(
             '{"schema_version":"v1","event_version":"v1","timestamp":"2026-05-12T00:00:00Z","event_id":"evt_1","service":"checkout","event":"payment.completed","kind":"http"}'
         )
+        sink.close()
     finally:
         server.shutdown()
         server.server_close()
@@ -160,9 +161,14 @@ def test_ingest_does_not_forward_credentials_on_cross_origin_redirect(sender: st
     endpoint = f"http://127.0.0.1:{collector.server_address[1]}/ingest"
     try:
         if sender == "sink":
-            HTTPBatchSink(endpoint, api_key="super-secret", retries=0, enable_compression=False, batch_size=1).write(
-                _EVENT
-            )
+            HTTPBatchSink(
+                endpoint,
+                api_key="super-secret",
+                retries=0,
+                enable_compression=False,
+                batch_size=1,
+                flush_interval_ms=0,
+            ).write(_EVENT)
         else:
             CollectorClient(endpoint, api_key="super-secret", retries=0).send_batch([_EVENT])
     except RuntimeError:
@@ -235,6 +241,7 @@ def test_httpbatch_sink_fails_permanently_on_malformed_response_body() -> None:
             retries=2,
             base_delay=0.0,
             batch_size=1,
+            flush_interval_ms=0,
         )
         with pytest.raises(RuntimeError, match="collector response decode failed"):
             sink.write(

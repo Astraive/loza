@@ -610,7 +610,7 @@ def test_http_batch_auth_and_response_paths(monkeypatch: pytest.MonkeyPatch) -> 
         httpbatch_module, "_open_with_redirect_guard", lambda *_args, **_kwargs: (_ for _ in ()).throw(URLError("down"))
     )
     with pytest.raises(RuntimeError, match="collector send failed"):
-        HTTPBatchSink("https://collector/events", retries=0, batch_size=1).write(
+        HTTPBatchSink("https://collector/events", retries=0, batch_size=1, flush_interval_ms=0).write(
             '{"timestamp":"2025-01-01T00:00:00Z","schema_version":"v1","event_version":"v1","event_id":"e","service":"s","event":"x","kind":"event"}'
         )
 
