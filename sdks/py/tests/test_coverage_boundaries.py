@@ -434,6 +434,7 @@ def test_redaction_sampling_and_schemas_cover_boundaries() -> None:
     assert sampler.sample_by_outcome("error")(ctx) and sampler.should_sample(sampler.sample_all(), ctx)
     assert sampler.allow_fields("feature", "missing")(ctx) is False and sampler.block_fields("missing")(ctx)
 
+    ctx.finished_at = ctx.started_at + timedelta(seconds=1)
     view = schema.EventView(ctx)
     assert view.id() == ctx.event_id and view.name() == "test.event" and view.service() == "checkout"
     assert view.kind() == "event" and view.level() == "info" and view.outcome() == "error"

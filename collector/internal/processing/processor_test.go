@@ -184,10 +184,11 @@ func TestNewRedisDedupeClientHonorsContextTimeouts(t *testing.T) {
 	}
 	defer func() { _ = p.Close() }()
 
-	if p.redisClient == nil {
-		t.Fatal("expected a redis dedupe client")
+	store, ok := p.dedupeStore.(*RedisDedupeStore)
+	if !ok || store.Client() == nil {
+		t.Fatal("expected a redis dedupe store")
 	}
-	if !p.redisClient.Options().ContextTimeoutEnabled {
+	if !store.Client().Options().ContextTimeoutEnabled {
 		t.Fatal("redis dedupe client does not honor context timeouts")
 	}
 }
@@ -208,7 +209,7 @@ func TestProcessorRedisDedupeHonorsCanceledContext(t *testing.T) {
 			DedupeWindow:  time.Minute,
 		},
 		primarySink: &fakeSink{},
-		redisClient: client,
+		dedupeStore: NewRedisDedupeStoreWithClient(client, ""),
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -221,7 +222,7 @@ func TestProcessorRedisDedupeHonorsCanceledContext(t *testing.T) {
 	if dup {
 		t.Fatal("expected duplicate=false when the dedupe check fails")
 	}
-	if mr.Exists("evt-canceled") {
+	if mr.Exists(RedisDedupeKey("", "evt-canceled")) {
 		t.Fatal("dedupe key was written despite a canceled caller context")
 	}
 }
@@ -267,7 +268,7 @@ func TestProcessorRedisDedupeUsesCallerDeadline(t *testing.T) {
 			DedupeWindow:  time.Minute,
 		},
 		primarySink: &fakeSink{},
-		redisClient: client,
+		dedupeStore: NewRedisDedupeStoreWithClient(client, ""),
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)

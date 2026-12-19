@@ -719,6 +719,8 @@ func startStubRedisServer(t *testing.T) (string, func() [][]string) {
 					case "HELLO":
 						// Tell go-redis to fall back to RESP2 + AUTH/SELECT.
 						_, _ = io.WriteString(c, "-ERR unknown command 'HELLO'\r\n")
+					case "EVALSHA", "EVAL":
+						_, _ = io.WriteString(c, ":0\r\n")
 					default:
 						_, _ = io.WriteString(c, "+OK\r\n")
 					}
@@ -850,6 +852,10 @@ func TestEnsureProcessorPreservesRedisDedupeConfig(t *testing.T) {
 			}
 		case "SET":
 			if len(cmd) >= 2 && strings.HasPrefix(cmd[1], "loza:custom-dedupe:") {
+				sawSetWithPrefix = true
+			}
+		case "EVALSHA", "EVAL":
+			if len(cmd) >= 4 && strings.HasPrefix(cmd[3], "loza:custom-dedupe:") {
 				sawSetWithPrefix = true
 			}
 		}

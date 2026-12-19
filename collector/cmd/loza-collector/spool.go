@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	processing "github.com/astraive/loza/collector/internal/processing"
 )
 
 const (
@@ -1030,7 +1032,10 @@ func (s *collectorState) processSpoolBatch(batch []spoolDelivery) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	results, err := s.processBatchWithProcessor(ctx, deliverRaws)
+	// Events in the spool were already deduplicated (reserved and committed)
+	// at ingest time; skip deduplication during asynchronous delivery so the
+	// shared dedupe store does not drop them as duplicates.
+	results, err := s.processBatchWithProcessor(processing.WithSkipDedupe(ctx), deliverRaws)
 	if err != nil {
 		s.sinkHealthy.Store(false)
 		logJSON("error", "collector_pipeline_not_initialized", map[string]any{"error": err.Error()})

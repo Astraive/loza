@@ -17,7 +17,6 @@ import (
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/validation"
-	"github.com/redis/go-redis/v9"
 )
 
 var ErrInvalidEvent = errors.New("invalid event payload: expected JSON object")
@@ -96,11 +95,13 @@ type Config struct {
 	DedupeEnabled           bool
 	DedupeKey               string
 	DedupeWindow            time.Duration
+	DedupeLeaseTTL          time.Duration
 	DedupeBackend           string
 	DedupeRedisAddr         string
 	DedupeRedisPassword     string
 	DedupeRedisDB           int
 	DedupeRedisPrefix       string
+	DedupeStore             DedupeStore
 	ValidateJSONObjects     bool
 	OnDiskFull              func()
 	OnDLQWrite              func(n int64)
@@ -211,8 +212,28 @@ type Processor struct {
 	quarantineMu    sync.Mutex
 	dedupeCacheOnce sync.Once
 	dedupeCache     *MemoryDedupeCache
-	redisClient     *redis.Client
-	dedupePrefix    string
+	dedupeStore     DedupeStore
+	ownsDedupeStore bool
+}
+
+type skipDedupeCtxKey struct{}
+
+// WithSkipDedupe returns a derived context that instructs Processor.Process to
+// bypass deduplication. This is used when delivering already-spooled events
+// whose deduplication key was reserved and committed at ingest time.
+func WithSkipDedupe(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, skipDedupeCtxKey{}, true)
+}
+
+func shouldSkipDedupe(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	skip, _ := ctx.Value(skipDedupeCtxKey{}).(bool)
+	return skip
 }
 
 // appendAll writes the whole buffer to an O_APPEND file, retrying failures.
@@ -269,31 +290,32 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		fallbackSink:   fallback,
 		rng:            rng,
 		dedupeCache:    NewMemoryDedupeCache(maxDedupeEntries),
-		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
-	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
-	switch dedupeBackend {
-	case "", "memory":
-	case "redis":
-		if strings.TrimSpace(cfg.DedupeRedisAddr) == "" {
-			return nil, errors.New("dedupe redis addr is required when dedupe backend is redis")
+	if cfg.DedupeStore != nil {
+		p.dedupeStore = cfg.DedupeStore
+		p.ownsDedupeStore = false
+	} else {
+		dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
+		switch dedupeBackend {
+		case "", "memory":
+			// Leave p.dedupeStore nil so deduplication delegates to
+			// p.getDedupeCache(), allowing tests/benchmarks that reset
+			// p.dedupeCache to take effect immediately.
+		case "redis":
+			store, err := NewRedisDedupeStore(RedisDedupeOptions{
+				Addr:     cfg.DedupeRedisAddr,
+				Password: cfg.DedupeRedisPassword,
+				DB:       cfg.DedupeRedisDB,
+				Prefix:   cfg.DedupeRedisPrefix,
+			})
+			if err != nil {
+				return nil, err
+			}
+			p.dedupeStore = store
+			p.ownsDedupeStore = true
+		default:
+			return nil, fmt.Errorf("unsupported dedupe backend %q", cfg.DedupeBackend)
 		}
-		p.redisClient = redis.NewClient(&redis.Options{
-			Addr:     cfg.DedupeRedisAddr,
-			Password: cfg.DedupeRedisPassword,
-			DB:       cfg.DedupeRedisDB,
-			// Required so contexts passed to Redis commands (e.g. the bounded
-			// dedupe context in isDuplicate) actually cancel socket I/O.
-			ContextTimeoutEnabled: true,
-		})
-		pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if err := p.redisClient.Ping(pingCtx).Err(); err != nil {
-			_ = p.redisClient.Close()
-			return nil, fmt.Errorf("connect redis dedupe store: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported dedupe backend %q", cfg.DedupeBackend)
 	}
 	if cfg.DLQEnabled {
 		if strings.TrimSpace(cfg.DLQPath) == "" {
@@ -340,8 +362,8 @@ func (p *Processor) Close() error {
 			errs = append(errs, err.Error())
 		}
 	}
-	if p.redisClient != nil {
-		if err := p.redisClient.Close(); err != nil {
+	if p.ownsDedupeStore && p.dedupeStore != nil {
+		if err := p.dedupeStore.Close(); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -392,22 +414,65 @@ func (p *Processor) RewriteDLQ(rewrite func() (bool, error)) error {
 // spawned during a single ProcessBatch delivery wave.
 const maxParallelSinkFanout = 16
 
+type dedupeReservation struct {
+	key      string
+	token    string
+	tokenSeq uint64
+	mem      *MemoryDedupeCache
+	shard    *dedupeShard
+	entry    *dedupeEntry
+	store    DedupeStore
+}
+
+func (r *dedupeReservation) active() bool {
+	return r != nil && (r.mem != nil || r.store != nil)
+}
+
+func (p *Processor) finalizeDedupe(ctx context.Context, res *dedupeReservation, err error) {
+	if res == nil {
+		return
+	}
+	if res.mem != nil {
+		if err != nil {
+			res.mem.releaseLocalEntry(res.shard, res.entry, res.key, res.tokenSeq)
+		} else {
+			res.mem.commitLocalEntry(res.shard, res.entry, res.key, res.tokenSeq)
+		}
+		return
+	}
+	if res.store == nil {
+		return
+	}
+	if err != nil {
+		if relErr := res.store.Release(ctx, res.key, res.token); relErr != nil && p.cfg.LogFunc != nil {
+			p.cfg.LogFunc("warn", "dedupe_release_failed", map[string]any{"error": relErr.Error()})
+		}
+		return
+	}
+	if commitErr := res.store.Commit(ctx, res.key, res.token, p.cfg.DedupeWindow); commitErr != nil && p.cfg.LogFunc != nil {
+		p.cfg.LogFunc("warn", "dedupe_commit_failed", map[string]any{"error": commitErr.Error()})
+	}
+}
+
 // prepareForDelivery runs per-event validation, schema enforcement/quarantine,
-// fail-closed privacy redaction, and deduplication. When ready is false, the
-// returned Result is final and the event must not be delivered to sinks.
-func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte, Result, bool) {
+// fail-closed privacy redaction, and two-phase deduplication reservation. When
+// ready is false, either dupOfDeliverIdx >= 0 (indicating an intra-batch
+// duplicate of an earlier event in the same ProcessBatch call) or the returned
+// Result is final and the event must not be delivered to sinks.
+func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte, batchSeen map[string]int, reservation *dedupeReservation) ([]byte, int, Result, bool) {
 	if p.cfg.ValidateJSONObjects && !validation.IsJSONObject(raw) {
 		dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-		return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+		return nil, -1, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 	}
 
 	schemaMode := strings.ToLower(p.cfg.Schema.Mode)
 	schemaActive := schemaMode != "" && schemaMode != "off"
 	privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
 	privacyActive := privacyMode != "" && privacyMode != "off"
+	dedupeActive := p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx)
 
-	if !schemaActive && !privacyActive && !p.cfg.DedupeEnabled {
-		return raw, Result{}, true
+	if !schemaActive && !privacyActive && !dedupeActive {
+		return raw, -1, Result{}, true
 	}
 
 	ev, parseErr := ParseEventObject(raw)
@@ -422,10 +487,10 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 					fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", schemaErr)
 				}
 			case "reject", "enforce":
-				return nil, Result{Invalid: true, Err: schemaErr}, false
+				return nil, -1, Result{Invalid: true, Err: schemaErr}, false
 			case "quarantine":
 				p.writeQuarantine(raw, schemaErr)
-				return nil, Result{Accepted: true, Quarantined: true, Err: schemaErr}, false
+				return nil, -1, Result{Accepted: true, Quarantined: true, Err: schemaErr}, false
 			}
 		}
 		// Fail closed in every active privacy mode if JSON cannot be decoded.
@@ -433,18 +498,23 @@ func (p *Processor) prepareForDelivery(ctx context.Context, raw []byte) ([]byte,
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": parseErr.Error()})
 			}
-			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", parseErr)}, false
+			return nil, -1, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", parseErr)}, false
 		}
-		return raw, Result{}, true
+		return raw, -1, Result{}, true
 	}
 
-	return p.prepareParsedForDelivery(ctx, ev)
+	return p.prepareParsedForDeliveryWithFlags(ctx, ev, batchSeen, reservation, dedupeActive)
 }
 
 // prepareParsedForDelivery runs schema validation, fail-closed privacy
-// redaction, post-governance size enforcement, and deduplication on an
-// already-decoded ParsedEvent, re-marshaling at most once when modified.
-func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEvent) ([]byte, Result, bool) {
+// redaction, post-governance size enforcement, and two-phase deduplication
+// reservation on an already-decoded ParsedEvent, re-marshaling at most once
+// when modified.
+func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEvent, batchSeen map[string]int, reservation *dedupeReservation) ([]byte, int, Result, bool) {
+	return p.prepareParsedForDeliveryWithFlags(ctx, ev, batchSeen, reservation, p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx))
+}
+
+func (p *Processor) prepareParsedForDeliveryWithFlags(ctx context.Context, ev *ParsedEvent, batchSeen map[string]int, reservation *dedupeReservation, dedupeActive bool) ([]byte, int, Result, bool) {
 	if ev == nil || ev.Data == nil {
 		var raw []byte
 		if ev != nil {
@@ -452,16 +522,16 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 		}
 		if p.cfg.ValidateJSONObjects {
 			dlqWritten := p.writeDLQ(raw, ErrInvalidEvent)
-			return nil, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
+			return nil, -1, Result{Invalid: true, DLQWritten: dlqWritten, Err: ErrInvalidEvent}, false
 		}
 		privacyMode := strings.ToLower(p.cfg.Privacy.Mode)
 		if privacyMode != "" && privacyMode != "off" {
 			if p.cfg.LogFunc != nil {
 				p.cfg.LogFunc("warn", "privacy_redaction_failed", map[string]any{"error": ErrInvalidEvent.Error()})
 			}
-			return nil, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", ErrInvalidEvent)}, false
+			return nil, -1, Result{Invalid: true, Err: fmt.Errorf("privacy redaction failed: %w", ErrInvalidEvent)}, false
 		}
-		return nil, Result{Invalid: true, Err: ErrInvalidEvent}, false
+		return nil, -1, Result{Invalid: true, Err: ErrInvalidEvent}, false
 	}
 
 	if err := p.validateSchemaParsed(ev); err != nil {
@@ -474,7 +544,7 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 				fmt.Fprintf(os.Stderr, "[WARN] schema validation warning: %v\n", err)
 			}
 		case "reject", "enforce":
-			return nil, Result{Invalid: true, Err: err}, false
+			return nil, -1, Result{Invalid: true, Err: err}, false
 		case "quarantine":
 			qRaw := ev.Raw
 			if ev.Dirty {
@@ -483,7 +553,7 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 				}
 			}
 			p.writeQuarantine(qRaw, err)
-			return nil, Result{Accepted: true, Quarantined: true, Err: err}, false
+			return nil, -1, Result{Accepted: true, Quarantined: true, Err: err}, false
 		}
 	}
 
@@ -500,34 +570,79 @@ func (p *Processor) prepareParsedForDelivery(ctx context.Context, ev *ParsedEven
 	if ev.Dirty && ev.MaxEventBytes > 0 {
 		raw, err := ev.MarshalBytes()
 		if err != nil {
-			return nil, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
+			return nil, -1, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
 		}
 		if int64(len(raw)) > ev.MaxEventBytes {
-			return nil, Result{
+			return nil, -1, Result{
 				Invalid: true,
 				Err:     fmt.Errorf("%w (%d > %d)", ErrEventTooLargeAfterGovernance, len(raw), ev.MaxEventBytes),
 			}, false
 		}
 	}
 
-	if p.cfg.DedupeEnabled {
+	if dedupeActive {
 		eventID, ok := validation.ExtractStringPathFromMap(ev.Data, p.cfg.DedupeKey)
-		if ok {
-			duplicate, dedupeErr := p.isDuplicate(ctx, eventID)
-			if dedupeErr != nil {
-				return nil, Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
+		if ok && strings.TrimSpace(eventID) != "" {
+			if batchSeen != nil {
+				if firstDI, exists := batchSeen[eventID]; exists {
+					return nil, firstDI, Result{}, false
+				}
 			}
-			if duplicate {
-				return nil, Result{Accepted: true, Deduped: true}, false
+			var mem *MemoryDedupeCache
+			if p.dedupeStore == nil {
+				mem = p.getDedupeCache()
+			} else {
+				mem, _ = p.dedupeStore.(*MemoryDedupeCache)
+			}
+			if mem != nil {
+				status, seq, shard, entry := mem.reserveLocalEntry(eventID, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
+				switch status {
+				case DedupeDuplicate:
+					return nil, -1, Result{Accepted: true, Deduped: true}, false
+				case DedupeInFlight:
+					return nil, -1, Result{Err: ErrDedupeInFlight}, false
+				case DedupeReserved:
+					if reservation != nil {
+						*reservation = dedupeReservation{
+							key:      eventID,
+							tokenSeq: seq,
+							mem:      mem,
+							shard:    shard,
+							entry:    entry,
+						}
+					}
+				}
+			} else {
+				store := p.dedupeStore
+				token := NewDedupeToken()
+				status, dedupeErr := store.Reserve(ctx, eventID, token, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
+				if dedupeErr != nil {
+					return nil, -1, Result{Err: fmt.Errorf("%w: %v", ErrDedupeUnavailable, dedupeErr)}, false
+				}
+				switch status {
+				case DedupeDuplicate:
+					return nil, -1, Result{Accepted: true, Deduped: true}, false
+				case DedupeInFlight:
+					return nil, -1, Result{Err: ErrDedupeInFlight}, false
+				case DedupeReserved:
+					if reservation != nil {
+						*reservation = dedupeReservation{
+							key:   eventID,
+							token: token,
+							store: store,
+						}
+					}
+				}
 			}
 		}
 	}
 
 	raw, err := ev.MarshalBytes()
 	if err != nil {
-		return nil, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
+		p.finalizeDedupe(ctx, reservation, err)
+		return nil, -1, Result{Err: fmt.Errorf("marshal event: %w", err)}, false
 	}
-	return raw, Result{}, true
+	return raw, -1, Result{}, true
 }
 
 // SupportsBatch reports whether any configured sink implements BatchSink.
@@ -549,16 +664,36 @@ func (p *Processor) SupportsBatch() bool {
 }
 
 func (p *Processor) Process(ctx context.Context, raw []byte) Result {
-	prepared := raw
-	if p.cfg.ValidateJSONObjects || p.cfg.Schema.Mode != "" || p.cfg.Privacy.Mode != "" || p.cfg.DedupeEnabled {
+	if !p.cfg.ValidateJSONObjects && p.cfg.Schema.Mode == "" && p.cfg.Privacy.Mode == "" && !p.cfg.DedupeEnabled {
 		var (
-			early Result
-			ok    bool
+			outcome DeliveryOutcome
+			err     error
 		)
-		prepared, early, ok = p.prepareForDelivery(ctx, raw)
-		if !ok {
-			return early
+		if p.cfg.ConcurrentFanout && len(p.secondarySinks) > 0 {
+			outcome, err = p.deliverWithRetry(ctx, [][]byte{raw})
+		} else {
+			outcome, err = p.deliverSingleWithRetry(ctx, raw)
 		}
+		dlqWritten := false
+		if p.shouldWriteDLQ(outcome) {
+			dlqWritten = p.writeDLQ(raw, outcome.FirstError())
+		}
+		if err != nil {
+			return Result{Outcome: outcome, DLQWritten: dlqWritten, Err: err}
+		}
+		return Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	}
+
+	var (
+		reservation dedupeReservation
+		resPtr      *dedupeReservation
+	)
+	if p.cfg.DedupeEnabled {
+		resPtr = &reservation
+	}
+	prepared, _, early, ok := p.prepareForDelivery(ctx, raw, nil, resPtr)
+	if !ok {
+		return early
 	}
 
 	var (
@@ -569,6 +704,9 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 		outcome, err = p.deliverWithRetry(ctx, [][]byte{prepared})
 	} else {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
+	}
+	if resPtr != nil && reservation.active() {
+		p.finalizeDedupe(ctx, resPtr, err)
 	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
@@ -584,7 +722,14 @@ func (p *Processor) Process(ctx context.Context, raw []byte) Result {
 // validation, privacy redaction, deduplication, and sink delivery, re-marshaling
 // at most once when the event map was modified.
 func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
-	prepared, res, ready := p.prepareParsedForDelivery(ctx, ev)
+	var (
+		reservation dedupeReservation
+		resPtr      *dedupeReservation
+	)
+	if p.cfg.DedupeEnabled {
+		resPtr = &reservation
+	}
+	prepared, _, res, ready := p.prepareParsedForDelivery(ctx, ev, nil, resPtr)
 	if !ready {
 		return res
 	}
@@ -597,6 +742,9 @@ func (p *Processor) ProcessParsed(ctx context.Context, ev *ParsedEvent) Result {
 		outcome, err = p.deliverWithRetry(ctx, [][]byte{prepared})
 	} else {
 		outcome, err = p.deliverSingleWithRetry(ctx, prepared)
+	}
+	if resPtr != nil && reservation.active() {
+		p.finalizeDedupe(ctx, resPtr, err)
 	}
 	dlqWritten := false
 	if p.shouldWriteDLQ(outcome) {
@@ -621,14 +769,46 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	deliverIndices := make([]int, 0, len(raws))
 	deliverPayloads := make([][]byte, 0, len(raws))
 
+	var (
+		batchSeen           map[string]int
+		deliverReservations []dedupeReservation
+	)
+	if p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx) {
+		batchSeen = make(map[string]int, len(raws))
+		deliverReservations = make([]dedupeReservation, 0, len(raws))
+	}
+	type intraBatchDup struct {
+		origIdx    int
+		deliverIdx int
+	}
+	var intraBatchDups []intraBatchDup
+
 	for i, raw := range raws {
-		prepared, res, ready := p.prepareForDelivery(ctx, raw)
+		var (
+			reservation dedupeReservation
+			resPtr      *dedupeReservation
+		)
+		if deliverReservations != nil {
+			resPtr = &reservation
+		}
+		prepared, dupOf, res, ready := p.prepareForDelivery(ctx, raw, batchSeen, resPtr)
 		if !ready {
-			results[i] = res
+			if dupOf >= 0 {
+				intraBatchDups = append(intraBatchDups, intraBatchDup{origIdx: i, deliverIdx: dupOf})
+			} else {
+				results[i] = res
+			}
 			continue
+		}
+		di := len(deliverPayloads)
+		if batchSeen != nil && reservation.active() {
+			batchSeen[reservation.key] = di
 		}
 		deliverIndices = append(deliverIndices, i)
 		deliverPayloads = append(deliverPayloads, prepared)
+		if deliverReservations != nil {
+			deliverReservations = append(deliverReservations, reservation)
+		}
 	}
 
 	if len(deliverPayloads) == 0 {
@@ -639,6 +819,9 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 	for di, origIdx := range deliverIndices {
 		outcome := outcomes[di]
 		err := errs[di]
+		if deliverReservations != nil && deliverReservations[di].active() {
+			p.finalizeDedupe(ctx, &deliverReservations[di], err)
+		}
 		dlqWritten := false
 		if p.shouldWriteDLQ(outcome) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
@@ -649,6 +832,15 @@ func (p *Processor) ProcessBatch(ctx context.Context, raws [][]byte) []Result {
 		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
 	}
+
+	for _, dup := range intraBatchDups {
+		if err := errs[dup.deliverIdx]; err != nil {
+			results[dup.origIdx] = Result{Outcome: outcomes[dup.deliverIdx], Err: err}
+		} else {
+			results[dup.origIdx] = Result{Accepted: true, Deduped: true}
+		}
+	}
+
 	return results
 }
 
@@ -665,14 +857,46 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 	deliverIndices := make([]int, 0, len(events))
 	deliverPayloads := make([][]byte, 0, len(events))
 
+	var (
+		batchSeen           map[string]int
+		deliverReservations []dedupeReservation
+	)
+	if p.cfg.DedupeEnabled && !shouldSkipDedupe(ctx) {
+		batchSeen = make(map[string]int, len(events))
+		deliverReservations = make([]dedupeReservation, 0, len(events))
+	}
+	type intraBatchDup struct {
+		origIdx    int
+		deliverIdx int
+	}
+	var intraBatchDups []intraBatchDup
+
 	for i, ev := range events {
-		prepared, res, ready := p.prepareParsedForDelivery(ctx, ev)
+		var (
+			reservation dedupeReservation
+			resPtr      *dedupeReservation
+		)
+		if deliverReservations != nil {
+			resPtr = &reservation
+		}
+		prepared, dupOf, res, ready := p.prepareParsedForDelivery(ctx, ev, batchSeen, resPtr)
 		if !ready {
-			results[i] = res
+			if dupOf >= 0 {
+				intraBatchDups = append(intraBatchDups, intraBatchDup{origIdx: i, deliverIdx: dupOf})
+			} else {
+				results[i] = res
+			}
 			continue
+		}
+		di := len(deliverPayloads)
+		if batchSeen != nil && reservation.active() {
+			batchSeen[reservation.key] = di
 		}
 		deliverIndices = append(deliverIndices, i)
 		deliverPayloads = append(deliverPayloads, prepared)
+		if deliverReservations != nil {
+			deliverReservations = append(deliverReservations, reservation)
+		}
 	}
 
 	if len(deliverPayloads) == 0 {
@@ -683,6 +907,9 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 	for di, origIdx := range deliverIndices {
 		outcome := outcomes[di]
 		err := errs[di]
+		if deliverReservations != nil && deliverReservations[di].active() {
+			p.finalizeDedupe(ctx, &deliverReservations[di], err)
+		}
 		dlqWritten := false
 		if p.shouldWriteDLQ(outcome) {
 			dlqWritten = p.writeDLQ(deliverPayloads[di], outcome.FirstError())
@@ -692,6 +919,14 @@ func (p *Processor) ProcessParsedBatch(ctx context.Context, events []*ParsedEven
 			continue
 		}
 		results[origIdx] = Result{Accepted: true, DLQWritten: dlqWritten, Outcome: outcome}
+	}
+
+	for _, dup := range intraBatchDups {
+		if err := errs[dup.deliverIdx]; err != nil {
+			results[dup.origIdx] = Result{Outcome: outcomes[dup.deliverIdx], Err: err}
+		} else {
+			results[dup.origIdx] = Result{Accepted: true, Deduped: true}
+		}
 	}
 
 	return results
@@ -1585,11 +1820,6 @@ func (p *Processor) writeDLQWithWait(raw []byte, err error, wait func(time.Durat
 // maxDedupeEntries caps the in-memory dedupe cache to prevent unbounded growth.
 const maxDedupeEntries = DefaultMaxDedupeEntries
 
-// redisDedupeTimeout bounds each Redis dedupe operation so a slow or hung
-// Redis cannot block Process indefinitely. It is derived from the caller's
-// context so cancellation and earlier deadlines still take precedence.
-const redisDedupeTimeout = 3 * time.Second
-
 func (p *Processor) getDedupeCache() *MemoryDedupeCache {
 	p.dedupeCacheOnce.Do(func() {
 		if p.dedupeCache == nil {
@@ -1603,18 +1833,19 @@ func (p *Processor) isDuplicate(ctx context.Context, value string) (bool, error)
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
-	if p.redisClient != nil {
-		key := value
-		if strings.TrimSpace(p.dedupePrefix) != "" {
-			key = p.dedupePrefix + value
-		}
-		dedupeCtx, cancel := context.WithTimeout(ctx, redisDedupeTimeout)
-		defer cancel()
-		ok, err := p.redisClient.SetNX(dedupeCtx, key, "1", p.cfg.DedupeWindow).Result()
+	if p.dedupeStore != nil && p.dedupeStore != p.dedupeCache {
+		token := NewDedupeToken()
+		status, err := p.dedupeStore.Reserve(ctx, value, token, p.cfg.DedupeWindow, p.cfg.DedupeLeaseTTL)
 		if err != nil {
 			return false, err
 		}
-		return !ok, nil
+		if status == DedupeReserved {
+			if err := p.dedupeStore.Commit(ctx, value, token, p.cfg.DedupeWindow); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return true, nil
 	}
 	return p.getDedupeCache().SeenBefore(value, p.cfg.DedupeWindow), nil
 }

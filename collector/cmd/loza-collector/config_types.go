@@ -242,6 +242,7 @@ type collectorConfig struct {
 	dedupeEnabled           bool
 	dedupeKey               string
 	dedupeWindow            time.Duration
+	dedupeLeaseTTL          time.Duration
 	dedupeBackend           string
 	dedupeRedisAddr         string
 	dedupeRedisPassword     string
@@ -377,6 +378,7 @@ type collectorState struct {
 	metricsHTTP              http.Handler
 	dedupeCacheOnce          sync.Once
 	dedupeCache              *processing.MemoryDedupeCache
+	dedupeStoreMu            sync.Mutex
 	dedupeStore              dedupeStore
 	dlqMu                    sync.Mutex
 	tailMu                   sync.RWMutex

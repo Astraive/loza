@@ -83,6 +83,7 @@ func (s *collectorState) buildProcessorConfig() processing.Config {
 		DedupeEnabled:           s.dedupeEnabled(),
 		DedupeKey:               cfg.dedupeKey,
 		DedupeWindow:            cfg.dedupeWindow,
+		DedupeLeaseTTL:          cfg.dedupeLeaseTTL,
 		DedupeBackend:           cfg.dedupeBackend,
 		DedupeRedisAddr:         cfg.dedupeRedisAddr,
 		DedupeRedisPassword:     cfg.dedupeRedisPassword,
@@ -120,7 +121,13 @@ func (s *collectorState) newProcessorLocked() (*processing.Processor, error) {
 	if s.rng == nil {
 		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 	}
-	return processing.New(s.buildProcessorConfig(), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+	dedupeStore, err := s.sharedDedupeStore()
+	if err != nil {
+		return nil, err
+	}
+	procCfg := s.buildProcessorConfig()
+	procCfg.DedupeStore = dedupeStore
+	return processing.New(procCfg, s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
 }
 
 func (s *collectorState) ensureProcessor() error {
@@ -181,36 +188,6 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 		return processing.Result{}, false, nil
 	}
 	return s.processor.Process(ctx, raw), true, nil
-}
-
-// processParsedWithProcessor processes a pre-decoded event under a shared
-// processorMu read lock on the steady-state path, retrying initialization if
-// the processor was cleared by a concurrent reload or schema publish.
-func (s *collectorState) processParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, error) {
-	for {
-		result, ok, err := s.tryProcessParsedWithProcessor(ctx, ev)
-		if err != nil {
-			return processing.Result{}, err
-		}
-		if ok {
-			return result, nil
-		}
-		if err := s.ensureProcessor(); err != nil {
-			return processing.Result{}, err
-		}
-	}
-}
-
-func (s *collectorState) tryProcessParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, bool, error) {
-	s.processorMu.RLock()
-	defer s.processorMu.RUnlock()
-	if s.processorClosed {
-		return processing.Result{}, false, errProcessorClosed
-	}
-	if s.processor == nil {
-		return processing.Result{}, false, nil
-	}
-	return s.processor.ProcessParsed(ctx, ev), true, nil
 }
 
 // processBatchWithProcessor processes a batch of events under a shared
@@ -314,17 +291,111 @@ func (s *collectorState) getDedupeCache() *processing.MemoryDedupeCache {
 	return s.dedupeCache
 }
 
+// sharedDedupeStore returns the single DedupeStore instance shared between
+// collectorState ingest handlers and Processor.
+func (s *collectorState) sharedDedupeStore() (processing.DedupeStore, error) {
+	s.dedupeStoreMu.Lock()
+	defer s.dedupeStoreMu.Unlock()
+	if s.dedupeStore != nil {
+		return s.dedupeStore, nil
+	}
+	cfg := s.config()
+	if s.dedupeEnabled() && strings.EqualFold(strings.TrimSpace(cfg.dedupeBackend), "redis") {
+		store, err := newRedisDedupeStore(cfg)
+		if err != nil {
+			return nil, err
+		}
+		s.dedupeStore = store
+		return s.dedupeStore, nil
+	}
+	return s.getDedupeCache(), nil
+}
+
+func (s *collectorState) reserveDedupe(ctx context.Context, value string) (processing.DedupeStatus, string, error) {
+	if strings.TrimSpace(value) == "" {
+		return processing.DedupeReserved, "", nil
+	}
+	store, err := s.sharedDedupeStore()
+	if err != nil {
+		return processing.DedupeReserved, "", err
+	}
+	cfg := s.config()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dedupeCtx, cancel := context.WithTimeout(ctx, processing.DefaultRedisDedupeTimeout)
+	defer cancel()
+	token := processing.NewDedupeToken()
+	status, err := store.Reserve(dedupeCtx, value, token, cfg.dedupeWindow, cfg.dedupeLeaseTTL)
+	if err != nil {
+		return processing.DedupeReserved, "", err
+	}
+	if status != processing.DedupeReserved {
+		return status, "", nil
+	}
+	return processing.DedupeReserved, token, nil
+}
+
+func (s *collectorState) commitDedupe(ctx context.Context, value, token string) {
+	if strings.TrimSpace(value) == "" || token == "" {
+		return
+	}
+	store, err := s.sharedDedupeStore()
+	if err != nil {
+		logJSON("warn", "collector_dedupe_commit_failed", map[string]any{"error": err.Error()})
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	dedupeCtx, cancel := context.WithTimeout(baseCtx, processing.DefaultRedisDedupeTimeout)
+	defer cancel()
+	if err := store.Commit(dedupeCtx, value, token, s.config().dedupeWindow); err != nil {
+		logJSON("warn", "collector_dedupe_commit_failed", map[string]any{"error": err.Error()})
+	}
+}
+
+func (s *collectorState) releaseDedupe(ctx context.Context, value, token string) {
+	if strings.TrimSpace(value) == "" || token == "" {
+		return
+	}
+	store, err := s.sharedDedupeStore()
+	if err != nil {
+		logJSON("warn", "collector_dedupe_release_failed", map[string]any{"error": err.Error()})
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	dedupeCtx, cancel := context.WithTimeout(baseCtx, processing.DefaultRedisDedupeTimeout)
+	defer cancel()
+	if err := store.Release(dedupeCtx, value, token); err != nil {
+		logJSON("warn", "collector_dedupe_release_failed", map[string]any{"error": err.Error()})
+	}
+}
+
 func (s *collectorState) isDuplicate(value string) (bool, error) {
 	if strings.TrimSpace(value) == "" {
 		return false, nil
 	}
 	window := s.config().dedupeWindow
 	if s.dedupeStore != nil {
-		seen, err := s.dedupeStore.SeenBefore(context.Background(), value, window)
+		dedupeCtx, cancel := context.WithTimeout(context.Background(), processing.DefaultRedisDedupeTimeout)
+		defer cancel()
+		token := processing.NewDedupeToken()
+		status, err := s.dedupeStore.Reserve(dedupeCtx, value, token, window, s.config().dedupeLeaseTTL)
 		if err != nil {
 			return false, err
 		}
-		return seen, nil
+		if status == processing.DedupeReserved {
+			if err := s.dedupeStore.Commit(dedupeCtx, value, token, window); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return true, nil
 	}
 	return s.getDedupeCache().SeenBefore(value, window), nil
 }

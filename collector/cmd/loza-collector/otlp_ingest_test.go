@@ -19,6 +19,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/auth"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	processing "github.com/astraive/loza/collector/internal/processing"
 	serverruntime "github.com/astraive/loza/collector/internal/server"
 	_ "github.com/marcboeker/go-duckdb"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -42,10 +43,12 @@ func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 // the kind of internal detail that must never be reflected to an OTLP client.
 type errorDedupeStore struct{ err error }
 
-func (s errorDedupeStore) SeenBefore(context.Context, string, time.Duration) (bool, error) {
-	return false, s.err
+func (s errorDedupeStore) Reserve(context.Context, string, string, time.Duration, time.Duration) (processing.DedupeStatus, error) {
+	return processing.DedupeReserved, s.err
 }
-func (s errorDedupeStore) Close() error { return nil }
+func (s errorDedupeStore) Commit(context.Context, string, string, time.Duration) error { return s.err }
+func (s errorDedupeStore) Release(context.Context, string, string) error               { return s.err }
+func (s errorDedupeStore) Close() error                                                { return nil }
 
 func captureCollectorLogs(t *testing.T) *bytes.Buffer {
 	t.Helper()
