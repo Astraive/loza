@@ -114,9 +114,9 @@ def test_plaintext_http_remote_collector_without_credentials_is_allowed() -> Non
 @pytest.mark.parametrize(
     ("service", "environment", "expected_service_header", "expected_env_header"),
     [
-        ("東京", "本番", None, None),
-        ("東京", "production", None, "production"),
-        ("café", "préprod", None, None),
+        ("東京", "本番", "東京", "本番"),
+        ("東京", "production", "東京", "production"),
+        ("café", "préprod", "café", "préprod"),
         ("checkout\r\nX-Injected: 1", "prod\nnext", None, None),
     ],
 )
@@ -166,8 +166,12 @@ def test_unicode_and_unsafe_service_environment_deliver_over_http(
     assert len(received) == 1
     path, headers, payload = received[0]
     assert path == "/events"
-    assert headers.get("x-loza-service") == expected_service_header
-    assert headers.get("x-loza-env") == expected_env_header
+    raw_service = headers.get("x-loza-service")
+    raw_env = headers.get("x-loza-env")
+    decoded_service = raw_service.encode("latin-1").decode("utf-8") if raw_service is not None else None
+    decoded_env = raw_env.encode("latin-1").decode("utf-8") if raw_env is not None else None
+    assert decoded_service == expected_service_header
+    assert decoded_env == expected_env_header
     assert "x-injected" not in headers
     assert payload["source"]["service"] == service
     assert len(payload["events"]) == 1

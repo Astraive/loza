@@ -135,10 +135,10 @@ class Logger:
             return
         if not self._config.sinks or all(self._is_default_terminal_sink(sink) for sink in self._config.sinks):
             headers: dict[str, str] = {}
-            header_service = self._header_safe_ascii(self._config.service)
+            header_service = self._header_safe_value(self._config.service)
             if header_service is not None:
                 headers["X-Loza-Service"] = header_service
-            header_env = self._header_safe_ascii(self._config.environment)
+            header_env = self._header_safe_value(self._config.environment)
             if header_env is not None:
                 headers["X-Loza-Env"] = header_env
             self._config = replace(
@@ -156,9 +156,9 @@ class Logger:
             )
 
     @staticmethod
-    def _header_safe_ascii(value: str) -> str | None:
+    def _header_safe_value(value: str) -> str | None:
         stripped = value.strip()
-        if not stripped or not all(0x20 <= ord(ch) <= 0x7E for ch in stripped):
+        if not stripped or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
             return None
         return stripped
 
