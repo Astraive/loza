@@ -444,7 +444,7 @@ def test_httpbatch_sink_preserves_latin1_wire_bytes_for_custom_and_auth_headers(
             url,
             api_key="café",
             auth_header="X-Custom-Auth",
-            headers={"X-Custom-Auth": "ignored"},
+            headers={"X-Custom-Auth": "ignored", "x-custom-auth": "manual", "Content-Type": "text/plain"},
             enable_compression=False,
             batch_size=1,
             flush_interval_ms=0,
@@ -463,3 +463,4 @@ def test_httpbatch_sink_preserves_latin1_wire_bytes_for_custom_and_auth_headers(
 
     second = captured_headers[1]
     assert second[b"x-custom-auth"] == b"caf\xe9"
+    assert second[b"content-type"] == b"application/json"

@@ -226,12 +226,27 @@ def test_generated_scope_headers_utf8_wire_bytes_preserve_auth_and_overrides() -
         logger.emit(ctx2)
         logger.flush()
 
-        # Auth header targeting a generated scope header overrides it with
-        # Latin-1 wire bytes.
-        sink.auth_header = "X-Loza-Env"
-        ctx3 = logger.start_event(Params(event="unicode.scope.auth_override", message="hello"))
+        # Lowercase caller header overrides generated X-Loza-Env when auth_header
+        # targets a different header.
+        sink.headers["x-loza-env"] = "manual"
+        ctx3 = logger.start_event(Params(event="unicode.scope.lowercase_override", message="hello"))
         logger.finish(ctx3, "success")
         logger.emit(ctx3)
+        logger.flush()
+
+        # Mixed-case collision: generated X-Loza-Env + caller x-loza-env='manual'
+        # + auth_header='X-Loza-Env' with API key -> auth value must win.
+        sink.auth_header = "X-Loza-Env"
+        ctx4 = logger.start_event(Params(event="unicode.scope.auth_mixed_case_collision", message="hello"))
+        logger.finish(ctx4, "success")
+        logger.emit(ctx4)
+        logger.flush()
+
+        # Lowercase auth_header targeting generated/manual X-Loza-Env must also win.
+        sink.auth_header = "x-loza-env"
+        ctx5 = logger.start_event(Params(event="unicode.scope.lowercase_auth_override", message="hello"))
+        logger.finish(ctx5, "success")
+        logger.emit(ctx5)
         logger.flush()
     finally:
         if logger is not None:
@@ -239,7 +254,7 @@ def test_generated_scope_headers_utf8_wire_bytes_preserve_auth_and_overrides() -
         server.shutdown()
         server.server_close()
 
-    assert len(captured) == 3
+    assert len(captured) == 5
 
     default_headers = captured[0]
     assert default_headers[b"x-loza-service"] == "東京".encode("utf-8")
@@ -252,5 +267,12 @@ def test_generated_scope_headers_utf8_wire_bytes_preserve_auth_and_overrides() -
     assert override_headers[b"x-loza-env"] == "本番".encode("utf-8")
     assert override_headers[b"authorization"] == b"Bearer caf\xe9"
 
-    auth_override_headers = captured[2]
+    lowercase_override_headers = captured[2]
+    assert lowercase_override_headers[b"x-loza-env"] == b"manual"
+    assert lowercase_override_headers[b"authorization"] == b"Bearer caf\xe9"
+
+    auth_override_headers = captured[3]
     assert auth_override_headers[b"x-loza-env"] == b"caf\xe9"
+
+    lowercase_auth_override_headers = captured[4]
+    assert lowercase_auth_override_headers[b"x-loza-env"] == b"caf\xe9"
