@@ -1,7 +1,13 @@
+import gzip
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pytest
 
 from loza.core.client import Logger as ClientLogger
 from loza.core.config import Config
+from loza.core.event import Params
 from loza.core.http_client import CollectorClient
 from loza.core.logger import Logger
 from loza.sinks.httpbatch import HTTPBatchSink
@@ -103,3 +109,67 @@ def test_api_key_allows_https_and_local_http_collectors(endpoint) -> None:
 
 def test_plaintext_http_remote_collector_without_credentials_is_allowed() -> None:
     Config(collector_endpoint="http://remote.example/events").validate()
+
+
+@pytest.mark.parametrize(
+    ("service", "environment", "expected_service_header", "expected_env_header"),
+    [
+        ("東京", "本番", None, None),
+        ("東京", "production", None, "production"),
+        ("café", "préprod", None, None),
+        ("checkout\r\nX-Injected: 1", "prod\nnext", None, None),
+    ],
+)
+def test_unicode_and_unsafe_service_environment_deliver_over_http(
+    service: str,
+    environment: str,
+    expected_service_header: str | None,
+    expected_env_header: str | None,
+) -> None:
+    received: list[tuple[str, dict[str, str], dict]] = []
+
+    class _CaptureHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            if self.headers.get("Content-Encoding") == "gzip":
+                raw_body = gzip.decompress(raw_body)
+            payload = json.loads(raw_body.decode("utf-8"))
+            received.append((self.path, {k.lower(): v for k, v in self.headers.items()}, payload))
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"accepted","accepted":1}')
+
+        def log_message(self, fmt: str, *args: object) -> None:  # noqa: A003
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger: Logger | None = None
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        config = Config(service=service, environment=environment, collector_endpoint=url)
+        logger = Logger(config)
+
+        ctx = logger.start_event(Params(event="unicode.delivery.test", message="hello"))
+        logger.finish(ctx, "success")
+        logger.emit(ctx)
+        logger.flush()
+    finally:
+        if logger is not None:
+            logger.shutdown()
+        server.shutdown()
+        server.server_close()
+
+    assert len(received) == 1
+    path, headers, payload = received[0]
+    assert path == "/events"
+    assert headers.get("x-loza-service") == expected_service_header
+    assert headers.get("x-loza-env") == expected_env_header
+    assert "x-injected" not in headers
+    assert payload["source"]["service"] == service
+    assert len(payload["events"]) == 1
+    assert payload["events"][0]["service"] == service
+    assert payload["events"][0]["environment"] == environment
