@@ -397,3 +397,69 @@ def test_ndjson_sends_valid_events_as_raw_lines(monkeypatch: pytest.MonkeyPatch)
     request = sent["request"]
     assert request.headers.get("Content-type") == "application/x-ndjson"
     assert request.data == ("\n".join([_VALID_EVENT, _VALID_EVENT])).encode("utf-8")
+
+
+def test_httpbatch_sink_preserves_latin1_wire_bytes_for_custom_and_auth_headers() -> None:
+    captured_headers: list[dict[bytes, bytes]] = []
+
+    class _RawHeaderHandler(BaseHTTPRequestHandler):
+        def parse_request(self) -> bool:
+            raw_headers: dict[bytes, bytes] = {}
+            ok = super().parse_request()
+            if ok:
+                for key, value in self.headers.items():
+                    raw_headers[key.lower().encode("ascii")] = value.encode("latin-1")
+                self._raw_wire_headers = raw_headers
+            return ok
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            captured_headers.append(getattr(self, "_raw_wire_headers", {}))
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"status":"accepted","accepted":1}')
+
+        def log_message(self, fmt: str, *args: object) -> None:  # noqa: A003
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RawHeaderHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/events"
+    try:
+        sink = HTTPBatchSink(
+            url,
+            api_key="café",
+            headers={"X-Client": "café", "X-Loza-Service": "café"},
+            enable_compression=False,
+            batch_size=1,
+            flush_interval_ms=0,
+        )
+        sink.write(_EVENT)
+        sink.close()
+
+        auth_override_sink = HTTPBatchSink(
+            url,
+            api_key="café",
+            auth_header="X-Custom-Auth",
+            headers={"X-Custom-Auth": "ignored"},
+            enable_compression=False,
+            batch_size=1,
+            flush_interval_ms=0,
+        )
+        auth_override_sink.write(_EVENT)
+        auth_override_sink.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(captured_headers) == 2
+    first = captured_headers[0]
+    assert first[b"x-client"] == b"caf\xe9"
+    assert first[b"x-loza-service"] == b"caf\xe9"
+    assert first[b"authorization"] == b"Bearer caf\xe9"
+
+    second = captured_headers[1]
+    assert second[b"x-custom-auth"] == b"caf\xe9"

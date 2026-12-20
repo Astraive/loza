@@ -47,15 +47,6 @@ DEFAULT_BLOCK_TIMEOUT_MS = 1000
 VALID_OVERFLOW_POLICIES = {"drop-oldest", "drop-newest", "block"}
 
 
-def _encode_header_value(value: str) -> str:
-    if value.isascii():
-        return value
-    # Python's http.client encodes str header values with latin-1; transcode
-    # UTF-8 bytes through latin-1 so the exact UTF-8 bytes are sent on the
-    # wire, matching Go net/http and loza-collector header parsing.
-    return value.encode("utf-8").decode("latin-1")
-
-
 @dataclass(slots=True)
 class HTTPBatchSink:
     """Collector HTTP batch sink.
@@ -260,9 +251,8 @@ class HTTPBatchSink:
             headers["content-encoding"] = "gzip"
 
         headers.update(self._auth_headers())
-        wire_headers = {k: _encode_header_value(v) for k, v in headers.items()}
 
-        req = urllib.request.Request(self.endpoint, data=payload, headers=wire_headers, method="POST")
+        req = urllib.request.Request(self.endpoint, data=payload, headers=headers, method="POST")
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
