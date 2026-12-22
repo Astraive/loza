@@ -1718,88 +1718,126 @@ func TestLQLBridgePlaintextRawArrayAndDynamicEndToEnd(t *testing.T) {
 		t.Fatalf("source.sdk = null rows = %#v, want [(evt-missing, nil), (evt-wrongtype, nil)]", dynNullRes.Rows)
 	}
 
-	// 5. Verify PostgreSQL and ClickHouse pinned-v0.5.1 compilation preserves array/dynamic semantics,
-	//    tenant scope, and bind parameter counts without falling back to text / Nullable(String).
-	for _, tc := range []struct {
-		target        string
-		wantArrayExpr string
-		wantDynExpr   string
-		forbidExpr    string
-		wantLenFn     string
-	}{
-		{
-			target:        "postgres",
-			wantArrayExpr: `CASE WHEN jsonb_typeof("loza_events"."raw"::jsonb -> 'errors') = 'array' THEN ARRAY(SELECT elem FROM jsonb_array_elements(("loza_events"."raw"::jsonb -> 'errors')) AS elem) END AS "errors"`,
-			wantDynExpr:   `("loza_events"."raw"::jsonb -> 'source' ->> 'sdk') AS "source.sdk"`,
-			forbidExpr:    `("loza_events"."raw"::jsonb ->> 'errors') AS "errors"`,
-			wantLenFn:     `CARDINALITY(q."errors")`,
-		},
-		{
-			target:        "clickhouse",
-			wantArrayExpr: "JSONExtractArrayRaw(`loza_events`.`raw`, 'errors') AS `errors`",
-			wantDynExpr:   "if(JSONType(`loza_events`.`raw`, 'source', 'sdk') IN ('Null', ''), NULL, if(JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk'))) AS `source.sdk`",
-			forbidExpr:    "JSONExtract(`loza_events`.`raw`, 'errors', 'Nullable(String)')",
-			wantLenFn:     `length(q."errors")`,
-		},
-	} {
-		t.Run(tc.target, func(t *testing.T) {
-			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
-				Backend:    tc.target,
-				StoreRaw:   true,
-				EncryptRaw: false,
-				Schema: map[string]string{
-					"collector":   "collector",
-					"environment": "environment",
-					"event_id":    "event_id",
-				},
-			})
-			if err != nil {
-				t.Fatalf("buildLQLSchemaDocument(%s): %v", tc.target, err)
-			}
-
-			arrPlan, err := compiler.Compile(ctx, LQLCompileRequest{
-				Source: `from events | where array_length(errors) > 0 | project event_id, errors, checkpoints`,
-				Target: tc.target,
-				Limit:  10,
-				Schema: doc,
-				Scope:  scope,
-			})
-			if err != nil {
-				t.Fatalf("Compile(%s) array query: %v", tc.target, err)
-			}
-			if !strings.Contains(arrPlan.SQL, tc.wantArrayExpr) {
-				t.Fatalf("%s SQL missing array extraction %q:\n%s", tc.target, tc.wantArrayExpr, arrPlan.SQL)
-			}
-			if strings.Contains(arrPlan.SQL, tc.forbidExpr) {
-				t.Fatalf("%s SQL unexpectedly fell back to %q:\n%s", tc.target, tc.forbidExpr, arrPlan.SQL)
-			}
-			if !strings.Contains(arrPlan.SQL, tc.wantLenFn) {
-				t.Fatalf("%s SQL missing length function %q:\n%s", tc.target, tc.wantLenFn, arrPlan.SQL)
-			}
-			// Scope (collector, environment) + array_length threshold (0) + LIMIT (10) = 4 args.
-			if len(arrPlan.Args) != 4 {
-				t.Fatalf("%s array query args = %d (%#v), want 4\nSQL: %s", tc.target, len(arrPlan.Args), arrPlan.Args, arrPlan.SQL)
-			}
-
-			dynPlan, err := compiler.Compile(ctx, LQLCompileRequest{
-				Source: `from events | where source.sdk != null | project event_id, source.sdk`,
-				Target: tc.target,
-				Limit:  10,
-				Schema: doc,
-				Scope:  scope,
-			})
-			if err != nil {
-				t.Fatalf("Compile(%s) dynamic query: %v", tc.target, err)
-			}
-			if !strings.Contains(dynPlan.SQL, tc.wantDynExpr) {
-				t.Fatalf("%s SQL missing dynamic extraction %q:\n%s", tc.target, tc.wantDynExpr, dynPlan.SQL)
-			}
-			// Scope (collector, environment) + LIMIT (10) = 3 args.
-			if len(dynPlan.Args) != 3 {
-				t.Fatalf("%s dynamic query args = %d (%#v), want 3\nSQL: %s", tc.target, len(dynPlan.Args), dynPlan.Args, dynPlan.SQL)
-			}
+	// 5. Verify PostgreSQL pinned-v0.5.1 compilation preserves array/dynamic semantics,
+	//    tenant scope, and bind parameter counts without falling back to text,
+	//    and ClickHouse fails closed on raw array<dynamic> (cannot represent Nullable(Array))
+	//    while preserving dynamic extraction with valid Enum8 JSONType semantics.
+	t.Run("postgres", func(t *testing.T) {
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    "postgres",
+			StoreRaw:   true,
+			EncryptRaw: false,
+			Schema: map[string]string{
+				"collector":   "collector",
+				"environment": "environment",
+				"event_id":    "event_id",
+			},
 		})
-	}
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(postgres): %v", err)
+		}
+
+		arrPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | where array_length(errors) > 0 | project event_id, errors, checkpoints`,
+			Target: "postgres",
+			Limit:  10,
+			Schema: doc,
+			Scope:  scope,
+		})
+		if err != nil {
+			t.Fatalf("Compile(postgres) array query: %v", err)
+		}
+		wantArrayExpr := `CASE WHEN jsonb_typeof("loza_events"."raw"::jsonb -> 'errors') = 'array' THEN ARRAY(SELECT elem FROM jsonb_array_elements(("loza_events"."raw"::jsonb -> 'errors')) AS elem) END AS "errors"`
+		if !strings.Contains(arrPlan.SQL, wantArrayExpr) {
+			t.Fatalf("postgres SQL missing array extraction %q:\n%s", wantArrayExpr, arrPlan.SQL)
+		}
+		forbidExpr := `("loza_events"."raw"::jsonb ->> 'errors') AS "errors"`
+		if strings.Contains(arrPlan.SQL, forbidExpr) {
+			t.Fatalf("postgres SQL unexpectedly fell back to %q:\n%s", forbidExpr, arrPlan.SQL)
+		}
+		if !strings.Contains(arrPlan.SQL, `CARDINALITY(q."errors")`) {
+			t.Fatalf("postgres SQL missing CARDINALITY:\n%s", arrPlan.SQL)
+		}
+		// Scope (collector, environment) + array_length threshold (0) + LIMIT (10) = 4 args.
+		if len(arrPlan.Args) != 4 {
+			t.Fatalf("postgres array query args = %d (%#v), want 4\nSQL: %s", len(arrPlan.Args), arrPlan.Args, arrPlan.SQL)
+		}
+
+		dynPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | where source.sdk != null | project event_id, source.sdk`,
+			Target: "postgres",
+			Limit:  10,
+			Schema: doc,
+			Scope:  scope,
+		})
+		if err != nil {
+			t.Fatalf("Compile(postgres) dynamic query: %v", err)
+		}
+		wantDynExpr := `("loza_events"."raw"::jsonb -> 'source' ->> 'sdk') AS "source.sdk"`
+		if !strings.Contains(dynPlan.SQL, wantDynExpr) {
+			t.Fatalf("postgres SQL missing dynamic extraction %q:\n%s", wantDynExpr, dynPlan.SQL)
+		}
+		// Scope (collector, environment) + LIMIT (10) = 3 args.
+		if len(dynPlan.Args) != 3 {
+			t.Fatalf("postgres dynamic query args = %d (%#v), want 3\nSQL: %s", len(dynPlan.Args), dynPlan.Args, dynPlan.SQL)
+		}
+	})
+
+	t.Run("clickhouse", func(t *testing.T) {
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    "clickhouse",
+			StoreRaw:   true,
+			EncryptRaw: false,
+			Schema: map[string]string{
+				"collector":   "collector",
+				"environment": "environment",
+				"event_id":    "event_id",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(clickhouse): %v", err)
+		}
+
+		// ClickHouse does not support Nullable(Array(...)); raw array queries must fail closed
+		// rather than silently collapsing missing/null/non-array raw JSON values into [].
+		for _, src := range []string{
+			`from events | where array_length(errors) > 0 | project event_id, errors`,
+			`from events | where errors = null | project event_id, errors`,
+			`from events | where errors != null | project event_id, errors`,
+			`from events | project errors`,
+		} {
+			if _, err := compiler.Compile(ctx, LQLCompileRequest{
+				Source: src,
+				Target: "clickhouse",
+				Limit:  10,
+				Schema: doc,
+				Scope:  scope,
+			}); err == nil {
+				t.Fatalf("Compile(clickhouse, %q) unexpectedly succeeded; want fail-closed error for raw nullable array", src)
+			} else if !strings.Contains(err.Error(), `storage="projection"`) {
+				t.Fatalf("Compile(clickhouse, %q) error = %q, want guidance mentioning storage=\"projection\"", src, err.Error())
+			}
+		}
+
+		dynPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | where source.sdk != null | project event_id, source.sdk`,
+			Target: "clickhouse",
+			Limit:  10,
+			Schema: doc,
+			Scope:  scope,
+		})
+		if err != nil {
+			t.Fatalf("Compile(clickhouse) dynamic query: %v", err)
+		}
+		wantDynExpr := "if(JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'Null', NULL, if(JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk'))) AS `source.sdk`"
+		if !strings.Contains(dynPlan.SQL, wantDynExpr) {
+			t.Fatalf("clickhouse SQL missing dynamic extraction %q:\n%s", wantDynExpr, dynPlan.SQL)
+		}
+		// Scope (collector, environment) + LIMIT (10) = 3 args.
+		if len(dynPlan.Args) != 3 {
+			t.Fatalf("clickhouse dynamic query args = %d (%#v), want 3\nSQL: %s", len(dynPlan.Args), dynPlan.Args, dynPlan.SQL)
+		}
+	})
 }
 
 func TestLQLBridgePlaintextRawOwnershipScopeEndToEnd(t *testing.T) {
@@ -1951,16 +1989,21 @@ func TestLQLBridgePlaintextRawOwnershipScopeEndToEnd(t *testing.T) {
 				}
 			}
 
-			// Non-collector-projecting `from events | project errors` succeeds on PG/CH and emits string-only collector scope guard.
+			// Non-collector-projecting scoped projection succeeds and emits string-only collector scope guard.
+			// (Use `errors` on DuckDB/PostgreSQL; on ClickHouse `errors` fails closed as an unsupported raw array, so project `message`.)
+			projQuery := `from events | project errors`
+			if target == "clickhouse" {
+				projQuery = `from events | project message`
+			}
 			plan, err := compiler.Compile(ctx, LQLCompileRequest{
-				Source: `from events | project errors`,
+				Source: projQuery,
 				Target: target,
 				Limit:  10,
 				Schema: targetSchema,
 				Scope:  scopeProd,
 			})
 			if err != nil {
-				t.Fatalf("Compile(%s) scoped project errors with raw collector: %v", target, err)
+				t.Fatalf("Compile(%s) scoped projection with raw collector: %v", target, err)
 			}
 			switch target {
 			case "postgres":
@@ -1974,7 +2017,7 @@ func TestLQLBridgePlaintextRawOwnershipScopeEndToEnd(t *testing.T) {
 			}
 			// Scope (collector, environment) + LIMIT (10) = 3 args.
 			if len(plan.Args) != 3 {
-				t.Fatalf("%s scoped project errors args = %d (%#v), want 3\nSQL: %s", target, len(plan.Args), plan.Args, plan.SQL)
+				t.Fatalf("%s scoped projection args = %d (%#v), want 3\nSQL: %s", target, len(plan.Args), plan.Args, plan.SQL)
 			}
 		}
 	})
@@ -2131,10 +2174,17 @@ func TestLQLBridgePlaintextRawOwnershipScopeEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildLQLSchemaDocument(%s): %v", tc.target, err)
 			}
-			for _, src := range []string{
+			sources := []string{
 				`from events | project errors`,
 				`from events | project event_id, collector`,
-			} {
+			}
+			if tc.target == "clickhouse" {
+				sources = []string{
+					`from events | project message`,
+					`from events | project event_id, collector`,
+				}
+			}
+			for _, src := range sources {
 				plan, err := compiler.Compile(ctx, LQLCompileRequest{
 					Source: src,
 					Target: tc.target,
@@ -2270,7 +2320,7 @@ func TestLQLBridgePlaintextRawDynamicServiceAndUnsupportedTypes(t *testing.T) {
 		wantExpr string
 	}{
 		{target: "postgres", wantExpr: `("loza_events"."raw"::jsonb ->> 'service') AS "service"`},
-		{target: "clickhouse", wantExpr: "if(JSONType(`loza_events`.`raw`, 'service') IN ('Null', ''), NULL, if(JSONType(`loza_events`.`raw`, 'service') = 'String', JSONExtractString(`loza_events`.`raw`, 'service'), JSONExtractRaw(`loza_events`.`raw`, 'service'))) AS `service`"},
+		{target: "clickhouse", wantExpr: "if(JSONType(`loza_events`.`raw`, 'service') = 'Null', NULL, if(JSONType(`loza_events`.`raw`, 'service') = 'String', JSONExtractString(`loza_events`.`raw`, 'service'), JSONExtractRaw(`loza_events`.`raw`, 'service'))) AS `service`"},
 	} {
 		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
 			Backend:    tc.target,
@@ -2364,5 +2414,193 @@ func TestLQLBridgePlaintextRawDynamicServiceAndUnsupportedTypes(t *testing.T) {
 				t.Fatalf("Compile(%s, raw %s) unexpectedly succeeded; want fail-closed error", target, tc.fieldType)
 			}
 		}
+	}
+}
+
+func TestLQLBridgeScopedQueryCannotBypassScopeViaShadowing(t *testing.T) {
+	ctx := context.Background()
+	binary := testLQLBinary(t)
+
+	cfg := testCollectorDuckDBLQLConfig(t, binary)
+	compiler, err := newLQLStdioCompiler(ctx, cfg)
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(ctx)
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if err := ensureSchemaContext(ctx, db, cfg); err != nil {
+		t.Fatalf("ensureSchemaContext: %v", err)
+	}
+
+	seedRows := []struct {
+		id, collector, env, service, level string
+	}{
+		{"evt-acme-prod-1", "acme", "prod", "billing", "error"},
+		{"evt-acme-prod-2", "acme", "prod", "other", "info"},
+		{"evt-acme-staging", "acme", "staging", "billing", "error"},
+		{"evt-other-prod", "other", "prod", "billing", "error"},
+		{"evt-beta-staging", "beta", "staging", "billing", "error"},
+	}
+	for _, r := range seedRows {
+		if _, err := db.ExecContext(ctx, `INSERT INTO "events" ("event_id", "collector", "environment", "service", "level") VALUES (?, ?, ?, ?, ?)`, r.id, r.collector, r.env, r.service, r.level); err != nil {
+			t.Fatalf("insert %s: %v", r.id, err)
+		}
+	}
+
+	queryConn := &database.SQL{
+		DB:   db,
+		Info: database.Metadata{Name: "primary", Backend: "duckdb", Table: cfg.duckDBTable, Enabled: true, Primary: true},
+	}
+
+	// 1. User-controlled `extend collector = "acme" | extend environment = "prod"` MUST NOT
+	//    bypass trusted scope to leak rows from other collectors or environments.
+	for _, tc := range []struct {
+		name    string
+		source  string
+		scope   LQLScope
+		params  map[string]QueryValue
+		wantIDs []string
+	}{
+		{
+			name:    "extend shadows collector and environment before project event_id",
+			source:  `from events | extend collector = "acme" | extend environment = "prod" | project event_id | sort event_id asc`,
+			scope:   LQLScope{Collector: "acme", Environment: "prod"},
+			wantIDs: []string{"evt-acme-prod-1", "evt-acme-prod-2"},
+		},
+		{
+			name:    "extend shadows collector and environment and projects them",
+			source:  `from events | extend collector = "acme" | extend environment = "prod" | project event_id, collector, environment | sort event_id asc`,
+			scope:   LQLScope{Collector: "acme", Environment: "prod"},
+			wantIDs: []string{"evt-acme-prod-1", "evt-acme-prod-2"},
+		},
+		{
+			name:    "extend overwrites collector and environment with foreign values only after filtering authorized rows",
+			source:  `from events | extend collector = "other" | extend environment = "staging" | project event_id, collector, environment | sort event_id asc`,
+			scope:   LQLScope{Collector: "acme", Environment: "prod"},
+			wantIDs: []string{"evt-acme-prod-1", "evt-acme-prod-2"},
+		},
+		{
+			name:    "leading hash comments and extra whitespace before from events",
+			source:  "# comment\n  # second comment\n  from   events | extend collector = \"acme\" | extend environment = \"prod\" | project event_id | sort event_id asc",
+			scope:   LQLScope{Collector: "acme", Environment: "prod"},
+			wantIDs: []string{"evt-acme-prod-1", "evt-acme-prod-2"},
+		},
+		{
+			name:    "collector-only scope with extend shadowing collector",
+			source:  `from events | extend collector = "acme" | project event_id | sort event_id asc`,
+			scope:   LQLScope{Collector: "acme"},
+			wantIDs: []string{"evt-acme-prod-1", "evt-acme-prod-2", "evt-acme-staging"},
+		},
+		{
+			name:    "caller parameter named __loza_scope_collector cannot hijack trusted scope",
+			source:  `from events | where service = $__loza_scope_collector | extend collector = "acme" | project event_id | sort event_id asc`,
+			scope:   LQLScope{Collector: "acme", Environment: "prod"},
+			params:  map[string]QueryValue{"__loza_scope_collector": {Type: "string", Value: "other"}},
+			wantIDs: []string{"evt-acme-prod-2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := compiler.Compile(ctx, LQLCompileRequest{
+				Source:     tc.source,
+				Target:     "duckdb",
+				Limit:      20,
+				Parameters: tc.params,
+				Scope:      tc.scope,
+			})
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			res, err := queryConn.QueryWithLimit(ctx, 20, plan.SQL, plan.Args...)
+			if err != nil {
+				t.Fatalf("execute: %v\nSQL: %s\nArgs: %#v", err, plan.SQL, plan.Args)
+			}
+			gotIDs := make([]string, 0, len(res.Rows))
+			for _, row := range res.Rows {
+				gotIDs = append(gotIDs, fmt.Sprint(row[0]))
+			}
+			if len(gotIDs) != len(tc.wantIDs) {
+				t.Fatalf("got IDs %v, want %v\nSQL: %s\nArgs: %#v", gotIDs, tc.wantIDs, plan.SQL, plan.Args)
+			}
+			for i := range tc.wantIDs {
+				if gotIDs[i] != tc.wantIDs[i] {
+					t.Fatalf("row %d event_id = %q, want %q (all=%v)\nSQL: %s", i, gotIDs[i], tc.wantIDs[i], gotIDs, plan.SQL)
+				}
+			}
+		})
+	}
+
+	// 2. Verify PostgreSQL and ClickHouse also place trusted scope on the base scan BEFORE extend.
+	for _, target := range []string{"postgres", "clickhouse"} {
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    target,
+			StoreRaw:   false,
+			EncryptRaw: true,
+			Schema: map[string]string{
+				"collector":   "collector",
+				"environment": "environment",
+				"event_id":    "event_id",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", target, err)
+		}
+		plan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | extend collector = "acme" | extend environment = "prod" | project event_id`,
+			Target: target,
+			Limit:  10,
+			Schema: doc,
+			Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+		})
+		if err != nil {
+			t.Fatalf("Compile(%s) extend shadow: %v", target, err)
+		}
+		whereIdx := strings.Index(plan.SQL, `WHERE ((q."collector" = `)
+		extendIdx := strings.Index(plan.SQL, `AS "collector" FROM`)
+		if whereIdx < 0 {
+			t.Fatalf("%s SQL missing base-scan scope WHERE:\n%s", target, plan.SQL)
+		}
+		if extendIdx >= 0 && extendIdx > whereIdx {
+			t.Fatalf("%s SQL expected outer extend before inner base-scan WHERE:\n%s", target, plan.SQL)
+		}
+	}
+
+	// 3. Defense-in-depth unit checks: verifyLegacyInitialStageScope must fail closed
+	//    on any legacy plan that does not immediately guard every base scan.
+	for _, tc := range []struct {
+		name  string
+		sql   string
+		scope LQLScope
+	}{
+		{
+			name:  "post-stage scope after extend",
+			sql:   `SELECT * FROM (SELECT * FROM (SELECT q.*, ? AS "collector" FROM (SELECT * FROM "events") AS q) AS q WHERE (q."collector" = ?)) AS q`,
+			scope: LQLScope{Collector: "acme"},
+		},
+		{
+			name:  "missing environment predicate",
+			sql:   `SELECT * FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ?)) AS q`,
+			scope: LQLScope{Collector: "acme", Environment: "prod"},
+		},
+		{
+			name:  "OR in base scope predicate",
+			sql:   `SELECT * FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE ((q."collector" = ?) OR (1 = 1))) AS q`,
+			scope: LQLScope{Collector: "acme"},
+		},
+		{
+			name:  "second unguarded base scan",
+			sql:   `SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ?) UNION ALL SELECT * FROM (SELECT * FROM "events") AS q`,
+			scope: LQLScope{Collector: "acme"},
+		},
+	} {
+		t.Run("verifyLegacyInitialStageScope/"+tc.name, func(t *testing.T) {
+			if err := verifyLegacyInitialStageScope(tc.sql, tc.scope, false); err == nil {
+				t.Fatalf("expected verifyLegacyInitialStageScope to reject %q", tc.sql)
+			}
+		})
 	}
 }

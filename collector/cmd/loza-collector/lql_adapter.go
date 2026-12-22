@@ -566,6 +566,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		w.recordFailureLocked(err)
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	usedInitialStageScope := false
 	if response.Error != nil {
 		if len(response.Error.Diagnostics) > 0 {
 			if isPostStageScopeDiagnostic(response.Error.Diagnostics) && strings.TrimSpace(req.Scope.Collector) != "" {
@@ -585,6 +586,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 					})
 					if retryErr == nil && retryResp.Error == nil {
 						response = retryResp
+						usedInitialStageScope = true
 					} else if retryErr == nil && len(retryResp.Error.Diagnostics) > 0 {
 						return ParameterizedPlan{}, &LQLCompileError{Diagnostics: retryResp.Error.Diagnostics}
 					}
@@ -616,7 +618,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 			return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(message))
 		}
 	}
-	var body struct {
+	type lqlCompileResultBody struct {
 		Plan struct {
 			SQL        string `json:"sql"`
 			Parameters []struct {
@@ -626,6 +628,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 			OutputSchema []LQLColumn `json:"output_schema"`
 		} `json:"plan"`
 	}
+	var body lqlCompileResultBody
 	if err := json.Unmarshal(response.Result, &body); err != nil {
 		stderr := w.stderr
 		_ = w.killLocked()
@@ -633,13 +636,89 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		w.recordFailureLocked(err)
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
+	isClickHouse := strings.EqualFold(strings.TrimSpace(req.Target), "clickhouse")
+	if strings.TrimSpace(req.Scope.Collector) != "" && hasLegacyUnaliasedEventsScan(body.Plan.SQL) {
+		if !usedInitialStageScope {
+			scopedSource, scopedParams, ok := injectInitialStageScope(source, req.Parameters, req.Scope)
+			if !ok {
+				return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
+					Code:     "invalid_scope",
+					Severity: "error",
+					Message:  "lql schema bridge: cannot enforce trusted initial-stage scope before user transformations on legacy query",
+				})
+			}
+			retryResp, retryErr := w.requestLocked(compileCtx, "compile", map[string]any{
+				"query":      scopedSource,
+				"target":     req.Target,
+				"parameters": scopedParams,
+				"schema":     schema,
+				"policy": map[string]any{
+					"allowed_sources": []string{"events"},
+					"max_result_rows": req.Limit,
+					"max_complexity":  lqlDefaultMaxComplexity,
+					"max_parameters":  lqlDefaultMaxParameters,
+				},
+				"scope": nil,
+			})
+			if retryErr != nil {
+				if (errors.Is(retryErr, context.Canceled) || errors.Is(retryErr, context.DeadlineExceeded)) &&
+					!w.isReaderDoneLocked() &&
+					w.undrainedCount() <= maxLQLUndrainedResponses {
+					return ParameterizedPlan{}, NewLQLCompilerUnavailable(retryErr)
+				}
+				stderr := w.stderr
+				_ = w.killLocked()
+				retryErr = wrapLQLStderr(retryErr, stderr)
+				w.recordFailureLocked(retryErr)
+				return ParameterizedPlan{}, NewLQLCompilerUnavailable(retryErr)
+			}
+			if retryResp.Error != nil {
+				if len(retryResp.Error.Diagnostics) > 0 {
+					return ParameterizedPlan{}, &LQLCompileError{Diagnostics: retryResp.Error.Diagnostics}
+				}
+				code := strings.TrimSpace(retryResp.Error.Code)
+				message := strings.TrimSpace(retryResp.Error.Message)
+				if isLQLClientRPCErrorCode(code) {
+					if message == "" {
+						message = code
+					}
+					return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
+						Code:     code,
+						Severity: "error",
+						Message:  message,
+					})
+				}
+				if message == "" {
+					message = code
+				}
+				if message == "" {
+					message = "lql compiler error"
+				}
+				return ParameterizedPlan{}, NewLQLCompilerUnavailable(errors.New(message))
+			}
+			body = lqlCompileResultBody{}
+			if err := json.Unmarshal(retryResp.Result, &body); err != nil {
+				stderr := w.stderr
+				_ = w.killLocked()
+				err = wrapLQLStderr(err, stderr)
+				w.recordFailureLocked(err)
+				return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
+			}
+		}
+		if err := verifyLegacyInitialStageScope(body.Plan.SQL, req.Scope, isClickHouse); err != nil {
+			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
+				Code:     "invalid_scope",
+				Severity: "error",
+				Message:  err.Error(),
+			})
+		}
+	}
 	for index := range body.Plan.OutputSchema {
 		if body.Plan.OutputSchema[index].Type == "" {
 			body.Plan.OutputSchema[index].Type = body.Plan.OutputSchema[index].FieldType
 		}
 	}
 	args := make([]any, 0, len(body.Plan.Parameters))
-	isClickHouse := strings.EqualFold(strings.TrimSpace(req.Target), "clickhouse")
 	for index, parameter := range body.Plan.Parameters {
 		value := normalizeCompiledParameterValue(parameter.LogicalType, parameter.Value)
 		if isClickHouse {
@@ -678,31 +757,177 @@ func isPostStageScopeDiagnostic(diags []LQLDiagnostic) bool {
 	return false
 }
 
-// injectInitialStageScope rewrites `from events | ...` into
-// `from events | where collector = $__loza_scope_collector ... | ...` using
-// bound parameters so aggregate stages (summarize, distinct) still enforce
-// server-owned collector/environment isolation before dropping columns.
+// injectInitialStageScope rewrites `[# comments] from <ws> events [| ...]` into
+// `[# comments] from <ws> events | where collector = $<col> [and environment = $<env>] [| ...]`
+// using collision-free bound parameters so server-owned collector/environment
+// isolation is always evaluated directly on the base events source before any
+// user-controlled stage (extend, project, summarize, distinct, etc.).
 func injectInitialStageScope(source string, params map[string]QueryValue, scope LQLScope) (string, map[string]QueryValue, bool) {
-	trimmed := strings.TrimSpace(source)
-	lower := strings.ToLower(trimmed)
-	if !strings.HasPrefix(lower, "from events") {
+	pos := skipLQLWhitespaceAndComments(source, 0)
+	if len(source)-pos < len("from") || !strings.EqualFold(source[pos:pos+len("from")], "from") {
 		return "", nil, false
 	}
-	rest := trimmed[len("from events"):]
-	if rest != "" && rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\n' && rest[0] != '\r' && rest[0] != '|' {
+	afterFrom := pos + len("from")
+	if afterFrom >= len(source) || !isSQLWhitespace(source[afterFrom]) {
 		return "", nil, false
 	}
+	evStart := skipLQLWhitespaceAndComments(source, afterFrom)
+	if len(source)-evStart < len("events") || !strings.EqualFold(source[evStart:evStart+len("events")], "events") {
+		return "", nil, false
+	}
+	insertAt := evStart + len("events")
+	if insertAt < len(source) && isSQLWordChar(source[insertAt]) {
+		return "", nil, false
+	}
+	nextToken := skipLQLWhitespaceAndComments(source, insertAt)
+	if nextToken < len(source) && source[nextToken] != '|' {
+		return "", nil, false
+	}
+
 	merged := make(map[string]QueryValue, len(params)+2)
 	for k, v := range params {
 		merged[k] = v
 	}
-	filter := " | where collector = $__loza_scope_collector"
-	merged["__loza_scope_collector"] = QueryValue{Type: "string", Value: scope.Collector}
+	collectorParam := allocateScopeParamName("__loza_scope_collector", source, merged)
+	filter := " | where collector = $" + collectorParam
+	merged[collectorParam] = QueryValue{Type: "string", Value: scope.Collector}
 	if env := strings.TrimSpace(scope.Environment); env != "" {
-		filter += " and environment = $__loza_scope_environment"
-		merged["__loza_scope_environment"] = QueryValue{Type: "string", Value: env}
+		envParam := allocateScopeParamName("__loza_scope_environment", source, merged)
+		filter += " and environment = $" + envParam
+		merged[envParam] = QueryValue{Type: "string", Value: env}
 	}
-	return trimmed[:len("from events")] + filter + rest, merged, true
+	return source[:insertAt] + filter + source[insertAt:], merged, true
+}
+
+func skipLQLWhitespaceAndComments(s string, i int) int {
+	for i < len(s) {
+		if isSQLWhitespace(s[i]) {
+			i++
+			continue
+		}
+		if s[i] == '#' {
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	return i
+}
+
+func allocateScopeParamName(base string, source string, params map[string]QueryValue) string {
+	candidate := base
+	for suffix := 1; ; suffix++ {
+		if _, exists := params[candidate]; !exists && !strings.Contains(source, "$"+candidate) {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s_%d", base, suffix)
+	}
+}
+
+// verifyLegacyInitialStageScope verifies that every unquoted legacy base scan
+// `(SELECT * FROM "events") AS q` in a scoped plan is immediately followed by a
+// WHERE clause enforcing the trusted collector (and optional environment)
+// predicate before any user-controlled projection, extend, or aggregation stage.
+func verifyLegacyInitialStageScope(sql string, scope LQLScope, clickhouseEscapes bool) error {
+	scopedCollector := strings.TrimSpace(scope.Collector) != ""
+	scopedEnvironment := strings.TrimSpace(scope.Environment) != ""
+	if !scopedCollector {
+		return nil
+	}
+	positions := findUnquotedTokenPositions(sql, legacyEventsBaseScanToken, clickhouseEscapes)
+	if len(positions) == 0 {
+		return nil
+	}
+	for _, pos := range positions {
+		after := strings.TrimLeft(sql[pos+len(legacyEventsBaseScanToken):], " \t\r\n")
+		if len(after) < len("WHERE")+1 || !strings.EqualFold(after[:len("WHERE")], "WHERE") || (!isSQLWhitespace(after[len("WHERE")]) && after[len("WHERE")] != '(') {
+			return errors.New("lql schema bridge: legacy scoped plan does not apply trusted scope directly on base events scan")
+		}
+		pred := extractWhereClauseAtDepthZero(after[len("WHERE"):], clickhouseEscapes)
+		if len(findUnquotedTokenPositions(pred, `q."collector" = `, clickhouseEscapes)) == 0 &&
+			len(findUnquotedTokenPositions(pred, "q.`collector` = ", clickhouseEscapes)) == 0 {
+			return errors.New("lql schema bridge: legacy scoped plan missing collector predicate on base events scan")
+		}
+		if scopedEnvironment {
+			if len(findUnquotedTokenPositions(pred, `q."environment" = `, clickhouseEscapes)) == 0 &&
+				len(findUnquotedTokenPositions(pred, "q.`environment` = ", clickhouseEscapes)) == 0 {
+				return errors.New("lql schema bridge: legacy scoped plan missing environment predicate on base events scan")
+			}
+		}
+		if hasTopLevelSQLOr(pred, clickhouseEscapes) {
+			return errors.New("lql schema bridge: legacy scoped plan contains unexpected OR in base scope predicate")
+		}
+	}
+	return nil
+}
+
+func extractWhereClauseAtDepthZero(s string, clickhouseEscapes bool) string {
+	depth := 0
+	inSingle := false
+	for i := 0; i < len(s); i++ {
+		if inSingle {
+			if clickhouseEscapes && s[i] == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch s[i] {
+		case '\'':
+			inSingle = true
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return s[:i]
+			}
+			depth--
+		}
+	}
+	return s
+}
+
+func hasTopLevelSQLOr(pred string, clickhouseEscapes bool) bool {
+	inSingle := false
+	for i := 0; i < len(pred); i++ {
+		if inSingle {
+			if clickhouseEscapes && pred[i] == '\\' && i+1 < len(pred) {
+				i++
+				continue
+			}
+			if pred[i] == '\'' {
+				if i+1 < len(pred) && pred[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if pred[i] == '\'' {
+			inSingle = true
+			continue
+		}
+		if isSQLWordChar(pred[i]) {
+			start := i
+			for i+1 < len(pred) && isSQLWordChar(pred[i+1]) {
+				i++
+			}
+			if strings.EqualFold(pred[start:i+1], "OR") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // normalizeDuckDBLQLPlan adapts known lql v0.5.1 DuckDB codegen quirks to the
@@ -1042,9 +1267,12 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		case field.Structured || fieldType == "object":
 			return fmt.Sprintf("if(JSONType(%s, %s) = 'Object', JSONExtractRaw(%s, %s), NULL) AS %s", rawRef, segArgs, rawRef, segArgs, quotedAlias), nil
 		case isLQLArrayFieldType(fieldType):
-			return fmt.Sprintf("JSONExtractArrayRaw(%s, %s) AS %s", rawRef, segArgs, quotedAlias), nil
+			// ClickHouse does not support Nullable(Array(...)) and JSONExtractArrayRaw
+			// silently collapses missing keys, JSON null, and non-array values into [].
+			// Fail closed rather than breaking declared nullable array semantics.
+			return "", fmt.Errorf("lql schema bridge: unsupported raw array field %q (%q) for target %q: ClickHouse cannot represent nullable arrays or distinguish missing/null/non-array raw JSON values from empty arrays []; project this field as a physical column (storage=\"projection\") instead", field.Name, field.FieldType, target)
 		case fieldType == "dynamic":
-			return fmt.Sprintf("if(JSONType(%s, %s) IN ('Null', ''), NULL, if(JSONType(%s, %s) = 'String', JSONExtractString(%s, %s), JSONExtractRaw(%s, %s))) AS %s", rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, quotedAlias), nil
+			return fmt.Sprintf("if(JSONType(%s, %s) = 'Null', NULL, if(JSONType(%s, %s) = 'String', JSONExtractString(%s, %s), JSONExtractRaw(%s, %s))) AS %s", rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, quotedAlias), nil
 		case fieldType == "string":
 			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(String)') AS %s", rawRef, segArgs, quotedAlias), nil
 		case fieldType == "int":
