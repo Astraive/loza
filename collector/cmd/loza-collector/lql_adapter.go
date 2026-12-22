@@ -650,7 +650,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	}
 	sql := body.Plan.SQL
 	if activeSchema != nil {
-		adaptedSQL, err := adaptLegacyLQLPlanToSchema(sql, target, activeSchema, body.Plan.OutputSchema)
+		adaptedSQL, err := adaptLegacyLQLPlanToSchema(sql, target, activeSchema, body.Plan.OutputSchema, req.Scope)
 		if err != nil {
 			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
 				Code:     "invalid_schema",
@@ -837,7 +837,23 @@ func hasLegacyUnaliasedEventsScan(sql string) bool {
 // quoting. Schema-aware LQL compilers (such as LQL #180+) emit their own
 // physical base scan and pass through unchanged. Zero SQL bind parameters are
 // added, removed, or reordered.
-func adaptLegacyLQLPlanToSchema(sql string, target string, schema *LQLSchemaDocument, outputSchema []LQLColumn) (string, error) {
+//
+// Trusted ownership scope fallback for plaintext raw schemas:
+// The canonical `collector` field is declared structured/object in
+// buildLQLSchemaDocument, whereas legacy v0.5.1 scope predicates compare
+// `q."collector"` against the trusted collector slug string.
+//   - Recommended fallback: project physical `collector` (and `environment`)
+//     columns with storage="projection" (as done by withOwnershipProjections).
+//   - When `collector` is storage="raw" and scope.Collector is set:
+//   - If the query output projects `collector` (explicitly or via SELECT *),
+//     the bridge fails closed because a single `q."collector"` base-scan
+//     column cannot safely preserve both object projection and string-slug
+//     scope comparison.
+//   - If the query output omits `collector` (only referencing it in the scope
+//     predicate), the bridge projects `q."collector"` with a string-only raw
+//     JSON guard so raw string collector slugs match while raw object-shaped
+//     collector values evaluate to NULL without raising JSON conversion errors.
+func adaptLegacyLQLPlanToSchema(sql string, target string, schema *LQLSchemaDocument, outputSchema []LQLColumn, scope LQLScope) (string, error) {
 	if schema == nil {
 		return sql, nil
 	}
@@ -857,9 +873,20 @@ func adaptLegacyLQLPlanToSchema(sql string, target string, schema *LQLSchemaDocu
 
 	needed := collectReferencedLogicalFields(sql, eventsSrc.Fields, outputSchema, clickhouseEscapes)
 	quotedTable := quoteLQLIdentifier(eventsSrc.Physical, normalizedTarget)
+	scopedCollector := strings.TrimSpace(scope.Collector) != ""
+	scopedEnvironment := strings.TrimSpace(scope.Environment) != ""
+	collectorInOutput := isFieldInQueryOutput(sql, collectorOwnershipColumn, outputSchema, clickhouseEscapes)
+	sawCollectorField := false
+	sawEnvironmentField := false
 
 	selectExprs := make([]string, 0, len(eventsSrc.Fields))
 	for _, field := range eventsSrc.Fields {
+		if field.Name == collectorOwnershipColumn {
+			sawCollectorField = true
+		}
+		if field.Name == environmentOwnershipColumn {
+			sawEnvironmentField = true
+		}
 		if !needed[field.Name] {
 			continue
 		}
@@ -869,8 +896,31 @@ func adaptLegacyLQLPlanToSchema(sql string, target string, schema *LQLSchemaDocu
 		if !isValidLQLIdent(field.Physical.Column) || !isSafeLQLSchemaName(field.Physical.Column) {
 			return "", fmt.Errorf("lql schema bridge: invalid physical column name %q", field.Physical.Column)
 		}
-		expr := buildLegacyBaseScanFieldExpr(quotedTable, field, normalizedTarget)
+		var (
+			expr string
+			err  error
+		)
+		if field.Name == collectorOwnershipColumn && scopedCollector && strings.EqualFold(strings.TrimSpace(field.Physical.Storage), "raw") {
+			if collectorInOutput {
+				return "", fmt.Errorf(
+					"lql schema bridge: scoped query projects %q while schema declares it as raw %q (structured=%t); cannot safely preserve both object projection and trusted collector-slug scope predicate—project physical %q column (storage=\"projection\") or omit %q from query output",
+					collectorOwnershipColumn, field.FieldType, field.Structured, collectorOwnershipColumn, collectorOwnershipColumn,
+				)
+			}
+			expr = buildLegacyRawCollectorScopeExpr(quotedTable, field.Physical.Column, normalizedTarget)
+		} else {
+			expr, err = buildLegacyBaseScanFieldExpr(quotedTable, field, normalizedTarget)
+			if err != nil {
+				return "", err
+			}
+		}
 		selectExprs = append(selectExprs, expr)
+	}
+	if scopedCollector && !sawCollectorField {
+		return "", fmt.Errorf("lql schema bridge: scoped query requires %q field in schema", collectorOwnershipColumn)
+	}
+	if scopedEnvironment && !sawEnvironmentField {
+		return "", fmt.Errorf("lql schema bridge: scoped query requires %q field in schema", environmentOwnershipColumn)
 	}
 
 	var baseScan string
@@ -941,11 +991,41 @@ func isLQLArrayFieldType(fieldType string) bool {
 	return fieldType == "array" || strings.HasPrefix(fieldType, "array<")
 }
 
-func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, target string) string {
+func isFieldInQueryOutput(sql string, fieldName string, outputSchema []LQLColumn, clickhouseEscapes bool) bool {
+	if len(findUnquotedTokenPositions(sql, "q.*", clickhouseEscapes)) > 0 {
+		return true
+	}
+	for _, col := range outputSchema {
+		if col.Name == fieldName {
+			return true
+		}
+	}
+	return false
+}
+
+// buildLegacyRawCollectorScopeExpr extracts the top-level raw JSON "collector"
+// value only when it is a JSON string so legacy string-slug scope predicates
+// (`q."collector" = <slug>`) match stamped raw string collectors while raw
+// object-shaped collector values evaluate to NULL without JSON conversion errors.
+func buildLegacyRawCollectorScopeExpr(quotedTable string, rawColumn string, target string) string {
+	rawRef := quotedTable + "." + quoteLQLIdentifier(rawColumn, target)
+	quotedAlias := quoteLQLIdentifier(collectorOwnershipColumn, target)
+	switch target {
+	case "clickhouse":
+		return fmt.Sprintf("if(JSONType(%s, 'collector') = 'String', JSONExtractString(%s, 'collector'), NULL) AS %s", rawRef, rawRef, quotedAlias)
+	case "postgres":
+		jsonbRef := rawRef + "::jsonb"
+		return fmt.Sprintf("CASE WHEN jsonb_typeof(%s -> 'collector') = 'string' THEN (%s ->> 'collector') END AS %s", jsonbRef, jsonbRef, quotedAlias)
+	default:
+		return fmt.Sprintf("CASE WHEN json_valid(%s) THEN CASE WHEN json_type(json_extract(%s, '$.collector')) = 'VARCHAR' THEN json_extract_string(%s, '$.collector') END END AS %s", rawRef, rawRef, rawRef, quotedAlias)
+	}
+}
+
+func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, target string) (string, error) {
 	quotedCol := quoteLQLIdentifier(field.Physical.Column, target)
 	quotedAlias := quoteLQLIdentifier(field.Name, target)
 	if !strings.EqualFold(strings.TrimSpace(field.Physical.Storage), "raw") {
-		return fmt.Sprintf("%s.%s AS %s", quotedTable, quotedCol, quotedAlias)
+		return fmt.Sprintf("%s.%s AS %s", quotedTable, quotedCol, quotedAlias), nil
 	}
 
 	rawRef := quotedTable + "." + quotedCol
@@ -960,19 +1040,21 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		segArgs := strings.Join(escaped, ", ")
 		switch {
 		case field.Structured || fieldType == "object":
-			return fmt.Sprintf("if(JSONType(%s, %s) = 'Object', JSONExtractRaw(%s, %s), NULL) AS %s", rawRef, segArgs, rawRef, segArgs, quotedAlias)
+			return fmt.Sprintf("if(JSONType(%s, %s) = 'Object', JSONExtractRaw(%s, %s), NULL) AS %s", rawRef, segArgs, rawRef, segArgs, quotedAlias), nil
 		case isLQLArrayFieldType(fieldType):
-			return fmt.Sprintf("JSONExtractArrayRaw(%s, %s) AS %s", rawRef, segArgs, quotedAlias)
+			return fmt.Sprintf("JSONExtractArrayRaw(%s, %s) AS %s", rawRef, segArgs, quotedAlias), nil
 		case fieldType == "dynamic":
-			return fmt.Sprintf("if(JSONType(%s, %s) IN ('Null', ''), NULL, if(JSONType(%s, %s) = 'String', JSONExtractString(%s, %s), JSONExtractRaw(%s, %s))) AS %s", rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, quotedAlias)
+			return fmt.Sprintf("if(JSONType(%s, %s) IN ('Null', ''), NULL, if(JSONType(%s, %s) = 'String', JSONExtractString(%s, %s), JSONExtractRaw(%s, %s))) AS %s", rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, quotedAlias), nil
+		case fieldType == "string":
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(String)') AS %s", rawRef, segArgs, quotedAlias), nil
 		case fieldType == "int":
-			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Int64)') AS %s", rawRef, segArgs, quotedAlias)
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Int64)') AS %s", rawRef, segArgs, quotedAlias), nil
 		case fieldType == "float":
-			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Float64)') AS %s", rawRef, segArgs, quotedAlias)
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Float64)') AS %s", rawRef, segArgs, quotedAlias), nil
 		case fieldType == "bool":
-			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Bool)') AS %s", rawRef, segArgs, quotedAlias)
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Bool)') AS %s", rawRef, segArgs, quotedAlias), nil
 		default:
-			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(String)') AS %s", rawRef, segArgs, quotedAlias)
+			return "", fmt.Errorf("lql schema bridge: unsupported raw field %q with field_type %q for target %q; project this field as a physical column (storage=\"projection\") instead", field.Name, field.FieldType, target)
 		}
 	case "postgres":
 		jsonbRef := rawRef + "::jsonb"
@@ -1001,17 +1083,23 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		textExpr := textPath.String()
 		switch {
 		case field.Structured || fieldType == "object":
-			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'object' THEN %s END AS %s", jsonPath.String(), jsonExpr, quotedAlias)
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'object' THEN %s END AS %s", jsonPath.String(), jsonExpr, quotedAlias), nil
 		case isLQLArrayFieldType(fieldType):
-			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'array' THEN ARRAY(SELECT elem FROM jsonb_array_elements(%s) AS elem) END AS %s", jsonPath.String(), jsonExpr, quotedAlias)
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'array' THEN ARRAY(SELECT elem FROM jsonb_array_elements(%s) AS elem) END AS %s", jsonPath.String(), jsonExpr, quotedAlias), nil
+		case fieldType == "dynamic":
+			// PostgreSQL `->>` yields unquoted text for JSON strings, JSON text for
+			// objects/arrays/numbers/booleans, and SQL NULL for JSON null or missing keys.
+			return fmt.Sprintf("%s AS %s", textExpr, quotedAlias), nil
+		case fieldType == "string":
+			return fmt.Sprintf("%s AS %s", textExpr, quotedAlias), nil
 		case fieldType == "int":
-			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' AND %s ~ '^-?[0-9]+$' THEN %s::bigint END AS %s", jsonPath.String(), textExpr, textExpr, quotedAlias)
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' AND %s ~ '^-?[0-9]+$' THEN %s::bigint END AS %s", jsonPath.String(), textExpr, textExpr, quotedAlias), nil
 		case fieldType == "float":
-			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' THEN %s::double precision END AS %s", jsonPath.String(), textExpr, quotedAlias)
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' THEN %s::double precision END AS %s", jsonPath.String(), textExpr, quotedAlias), nil
 		case fieldType == "bool":
-			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'boolean' THEN %s::boolean END AS %s", jsonPath.String(), textExpr, quotedAlias)
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'boolean' THEN %s::boolean END AS %s", jsonPath.String(), textExpr, quotedAlias), nil
 		default:
-			return fmt.Sprintf("%s AS %s", textExpr, quotedAlias)
+			return "", fmt.Errorf("lql schema bridge: unsupported raw field %q with field_type %q for target %q; project this field as a physical column (storage=\"projection\") instead", field.Name, field.FieldType, target)
 		}
 	default:
 		jsonPath := "$." + escapeSQLStringLiteral(field.Name, target)
@@ -1023,6 +1111,8 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 			extractExpr = fmt.Sprintf("CASE WHEN json_type(json_extract(%s, '%s')) = 'ARRAY' THEN CAST(json_extract(%s, '%s') AS JSON[]) END", rawRef, jsonPath, rawRef, jsonPath)
 		case fieldType == "dynamic":
 			extractExpr = fmt.Sprintf("CASE WHEN json_type(json_extract(%s, '%s')) = 'VARCHAR' THEN json_extract_string(%s, '%s') WHEN json_type(json_extract(%s, '%s')) IS NOT NULL AND json_type(json_extract(%s, '%s')) != 'NULL' THEN CAST(json_extract(%s, '%s') AS VARCHAR) END", rawRef, jsonPath, rawRef, jsonPath, rawRef, jsonPath, rawRef, jsonPath, rawRef, jsonPath)
+		case fieldType == "string":
+			extractExpr = fmt.Sprintf("json_extract_string(%s, '%s')", rawRef, jsonPath)
 		case fieldType == "int":
 			extractExpr = fmt.Sprintf("TRY_CAST(json_extract_string(%s, '%s') AS BIGINT)", rawRef, jsonPath)
 		case fieldType == "float":
@@ -1030,9 +1120,9 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		case fieldType == "bool":
 			extractExpr = fmt.Sprintf("TRY_CAST(json_extract_string(%s, '%s') AS BOOLEAN)", rawRef, jsonPath)
 		default:
-			extractExpr = fmt.Sprintf("json_extract_string(%s, '%s')", rawRef, jsonPath)
+			return "", fmt.Errorf("lql schema bridge: unsupported raw field %q with field_type %q for target %q; project this field as a physical column (storage=\"projection\") instead", field.Name, field.FieldType, target)
 		}
-		return fmt.Sprintf("CASE WHEN json_valid(%s) THEN %s END AS %s", rawRef, extractExpr, quotedAlias)
+		return fmt.Sprintf("CASE WHEN json_valid(%s) THEN %s END AS %s", rawRef, extractExpr, quotedAlias), nil
 	}
 }
 

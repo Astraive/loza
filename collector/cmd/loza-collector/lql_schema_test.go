@@ -1192,7 +1192,7 @@ func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
 		adapted, err := adaptLegacyLQLPlanToSchema(legacy, "postgres", schemaFor("postgres", "audit_pg_events", false, true), []LQLColumn{
 			{Name: "event", Type: "string"},
 			{Name: "http.status_code", Type: "int"},
-		})
+		}, LQLScope{Collector: "acme"})
 		if err != nil {
 			t.Fatalf("adaptLegacyLQLPlanToSchema: %v", err)
 		}
@@ -1220,7 +1220,7 @@ func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
 		adapted, err := adaptLegacyLQLPlanToSchema(legacy, "clickhouse", schemaFor("clickhouse", "custom_ch_events", false, true), []LQLColumn{
 			{Name: "event", Type: "string"},
 			{Name: "http.status_code", Type: "int"},
-		})
+		}, LQLScope{Collector: "acme", Environment: "prod"})
 		if err != nil {
 			t.Fatalf("adaptLegacyLQLPlanToSchema: %v", err)
 		}
@@ -1252,7 +1252,7 @@ func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
 			{target: "postgres", want: `("loza_events"."raw"::jsonb -> 'error' ->> 'code') AS "error.code"`},
 			{target: "clickhouse", want: "JSONExtract(`loza_events`.`raw`, 'error', 'code', 'Nullable(String)') AS `error.code`"},
 		} {
-			adapted, err := adaptLegacyLQLPlanToSchema(legacy, tc.target, schemaFor(tc.target, "", true, false), []LQLColumn{{Name: "error.code", Type: "string"}})
+			adapted, err := adaptLegacyLQLPlanToSchema(legacy, tc.target, schemaFor(tc.target, "", true, false), []LQLColumn{{Name: "error.code", Type: "string"}}, LQLScope{})
 			if err != nil {
 				t.Fatalf("adaptLegacyLQLPlanToSchema(%s): %v", tc.target, err)
 			}
@@ -1264,7 +1264,7 @@ func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
 
 	t.Run("does not rewrite token inside single-quoted string literal and is no-op on schema-aware SQL", func(t *testing.T) {
 		schemaAware := `SELECT * FROM (SELECT "events"."event_name" AS "event" FROM "events") AS q WHERE (q."event" = '(SELECT * FROM "events") AS q')`
-		adapted, err := adaptLegacyLQLPlanToSchema(schemaAware, "duckdb", schemaFor("duckdb", "custom_events", false, true), nil)
+		adapted, err := adaptLegacyLQLPlanToSchema(schemaAware, "duckdb", schemaFor("duckdb", "custom_events", false, true), nil, LQLScope{})
 		if err != nil {
 			t.Fatalf("adaptLegacyLQLPlanToSchema: %v", err)
 		}
@@ -1281,7 +1281,7 @@ func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
 				"events": {Physical: `events"; DROP TABLE events; --`},
 			},
 		}
-		if _, err := adaptLegacyLQLPlanToSchema(legacy, "duckdb", badTable, nil); err == nil {
+		if _, err := adaptLegacyLQLPlanToSchema(legacy, "duckdb", badTable, nil, LQLScope{}); err == nil {
 			t.Fatal("expected unsafe physical table name to be rejected")
 		}
 
@@ -1298,7 +1298,7 @@ func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
 				},
 			},
 		}
-		if _, err := adaptLegacyLQLPlanToSchema(`SELECT q."level" FROM (SELECT * FROM "events") AS q`, "duckdb", badCol, nil); err == nil {
+		if _, err := adaptLegacyLQLPlanToSchema(`SELECT q."level" FROM (SELECT * FROM "events") AS q`, "duckdb", badCol, nil, LQLScope{}); err == nil {
 			t.Fatal("expected unsafe physical column name to be rejected")
 		}
 	})
@@ -1799,5 +1799,570 @@ func TestLQLBridgePlaintextRawArrayAndDynamicEndToEnd(t *testing.T) {
 				t.Fatalf("%s dynamic query args = %d (%#v), want 3\nSQL: %s", tc.target, len(dynPlan.Args), dynPlan.Args, dynPlan.SQL)
 			}
 		})
+	}
+}
+
+func TestLQLBridgePlaintextRawOwnershipScopeEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	binary := testLQLBinary(t)
+
+	compiler, err := newLQLStdioCompiler(ctx, testLQLConfig(t, binary))
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(ctx)
+
+	scopeProd := LQLScope{Collector: "acme", Environment: "prod"}
+	scopeAllEnv := LQLScope{Collector: "acme"}
+
+	t.Run("unprojected raw collector: string-only scope guard and fail-closed on collector projection", func(t *testing.T) {
+		rawOnlySchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    "duckdb",
+			Table:      "raw_events",
+			RawColumn:  "raw",
+			StoreRaw:   true,
+			EncryptRaw: false,
+			Schema:     map[string]string{"event_id": "event_id"},
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument: %v", err)
+		}
+
+		db, err := sql.Open("duckdb", ":memory:")
+		if err != nil {
+			t.Fatalf("open duckdb: %v", err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, `CREATE TABLE "raw_events" ("event_id" VARCHAR, "raw" VARCHAR)`); err != nil {
+			t.Fatalf("create raw_events: %v", err)
+		}
+
+		seedRows := []struct {
+			id  string
+			raw string
+		}{
+			{
+				id:  "evt-str-acme-prod",
+				raw: `{"event_id":"evt-str-acme-prod","collector":"acme","environment":"prod","errors":[{"code":"E_ACME_STR"}],"service":"billing"}`,
+			},
+			{
+				id:  "evt-obj-acme-prod",
+				raw: `{"event_id":"evt-obj-acme-prod","collector":{"id":"acme","received_at":"2026-06-01T00:00:00Z"},"environment":"prod","errors":[{"code":"E_ACME_OBJ"}],"service":{"name":"billing"}}`,
+			},
+			{
+				id:  "evt-str-acme-staging",
+				raw: `{"event_id":"evt-str-acme-staging","collector":"acme","environment":"staging","errors":[{"code":"E_ACME_STAGE"}],"service":"billing"}`,
+			},
+			{
+				id:  "evt-str-other-prod",
+				raw: `{"event_id":"evt-str-other-prod","collector":"other","environment":"prod","errors":[{"code":"E_OTHER_STR"}],"service":"billing"}`,
+			},
+			{
+				id:  "evt-obj-other-prod",
+				raw: `{"event_id":"evt-obj-other-prod","collector":{"id":"other"},"environment":"prod","errors":[{"code":"E_OTHER_OBJ"}],"service":"billing"}`,
+			},
+		}
+		for _, r := range seedRows {
+			if _, err := db.ExecContext(ctx, `INSERT INTO "raw_events" ("event_id", "raw") VALUES (?, ?)`, r.id, r.raw); err != nil {
+				t.Fatalf("insert %s: %v", r.id, err)
+			}
+		}
+
+		queryConn := &database.SQL{
+			DB:   db,
+			Info: database.Metadata{Name: "primary", Backend: "duckdb", Table: "raw_events", Enabled: true, Primary: true},
+		}
+
+		// 1. Scoped `from events | project errors` triggers LQL102 -> injectInitialStageScope
+		//    and executes cleanly in DuckDB without JSON conversion errors on object-shaped collectors.
+		projErrPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | project errors`,
+			Target: "duckdb",
+			Limit:  10,
+			Schema: rawOnlySchema,
+			Scope:  scopeProd,
+		})
+		if err != nil {
+			t.Fatalf("Compile scoped project errors: %v", err)
+		}
+		projErrRes, err := queryConn.QueryWithLimit(ctx, 10, projErrPlan.SQL, projErrPlan.Args...)
+		if err != nil {
+			t.Fatalf("execute scoped project errors: %v\nSQL: %s\nArgs: %#v", err, projErrPlan.SQL, projErrPlan.Args)
+		}
+		if len(projErrRes.Rows) != 1 {
+			t.Fatalf("scoped project errors row count = %d, want 1 (evt-str-acme-prod only); rows = %#v", len(projErrRes.Rows), projErrRes.Rows)
+		}
+		errSlice, ok := projErrRes.Rows[0][0].([]any)
+		if !ok || len(errSlice) != 1 {
+			t.Fatalf("projected errors = %#v (%T), want 1-element slice", projErrRes.Rows[0][0], projErrRes.Rows[0][0])
+		}
+		encoded, err := json.Marshal(errSlice)
+		if err != nil || !strings.Contains(string(encoded), "E_ACME_STR") {
+			t.Fatalf("projected errors JSON = %s (err=%v), want E_ACME_STR", string(encoded), err)
+		}
+
+		// 2. Omitted environment scope returns both prod and staging string-collector rows for acme, excluding other and object-shaped collectors.
+		allEnvPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | project event_id | sort event_id asc`,
+			Target: "duckdb",
+			Limit:  10,
+			Schema: rawOnlySchema,
+			Scope:  scopeAllEnv,
+		})
+		if err != nil {
+			t.Fatalf("Compile omitted-env project event_id: %v", err)
+		}
+		allEnvRes, err := queryConn.QueryWithLimit(ctx, 10, allEnvPlan.SQL, allEnvPlan.Args...)
+		if err != nil {
+			t.Fatalf("execute omitted-env project event_id: %v\nSQL: %s", err, allEnvPlan.SQL)
+		}
+		if len(allEnvRes.Rows) != 2 ||
+			allEnvRes.Rows[0][0] != "evt-str-acme-prod" ||
+			allEnvRes.Rows[1][0] != "evt-str-acme-staging" {
+			t.Fatalf("omitted-env rows = %#v, want [evt-str-acme-prod, evt-str-acme-staging]", allEnvRes.Rows)
+		}
+
+		// 3. Scoped queries that project `collector` (explicitly or via implicit SELECT *) MUST fail closed across all 3 targets.
+		for _, target := range []string{"duckdb", "postgres", "clickhouse"} {
+			targetSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:    target,
+				RawColumn:  "raw",
+				StoreRaw:   true,
+				EncryptRaw: false,
+				Schema:     map[string]string{"event_id": "event_id"},
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s): %v", target, err)
+			}
+			for _, src := range []string{
+				`from events | project event_id, collector`,
+				`from events | where errors != null`,
+			} {
+				if _, err := compiler.Compile(ctx, LQLCompileRequest{
+					Source: src,
+					Target: target,
+					Limit:  10,
+					Schema: targetSchema,
+					Scope:  scopeProd,
+				}); err == nil {
+					t.Fatalf("expected fail-closed error for %s scoped query %q with raw object collector", target, src)
+				} else if !strings.Contains(err.Error(), `storage="projection"`) {
+					t.Fatalf("%s fail-closed error for %q = %q, want guidance mentioning storage=\"projection\"", target, src, err.Error())
+				}
+			}
+
+			// Non-collector-projecting `from events | project errors` succeeds on PG/CH and emits string-only collector scope guard.
+			plan, err := compiler.Compile(ctx, LQLCompileRequest{
+				Source: `from events | project errors`,
+				Target: target,
+				Limit:  10,
+				Schema: targetSchema,
+				Scope:  scopeProd,
+			})
+			if err != nil {
+				t.Fatalf("Compile(%s) scoped project errors with raw collector: %v", target, err)
+			}
+			switch target {
+			case "postgres":
+				if !strings.Contains(plan.SQL, `CASE WHEN jsonb_typeof("loza_events"."raw"::jsonb -> 'collector') = 'string' THEN ("loza_events"."raw"::jsonb ->> 'collector') END AS "collector"`) {
+					t.Fatalf("postgres SQL missing string-only raw collector scope guard:\n%s", plan.SQL)
+				}
+			case "clickhouse":
+				if !strings.Contains(plan.SQL, "if(JSONType(`loza_events`.`raw`, 'collector') = 'String', JSONExtractString(`loza_events`.`raw`, 'collector'), NULL) AS `collector`") {
+					t.Fatalf("clickhouse SQL missing string-only raw collector scope guard:\n%s", plan.SQL)
+				}
+			}
+			// Scope (collector, environment) + LIMIT (10) = 3 args.
+			if len(plan.Args) != 3 {
+				t.Fatalf("%s scoped project errors args = %d (%#v), want 3\nSQL: %s", target, len(plan.Args), plan.Args, plan.SQL)
+			}
+		}
+	})
+
+	t.Run("supported fallback: projected physical ownership columns handle both raw string and raw object collector payloads", func(t *testing.T) {
+		fallbackSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    "duckdb",
+			Table:      "events",
+			RawColumn:  "raw",
+			StoreRaw:   true,
+			EncryptRaw: false,
+			Schema: map[string]string{
+				"collector":   "collector",
+				"environment": "environment",
+				"event_id":    "event_id",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument: %v", err)
+		}
+
+		db, err := sql.Open("duckdb", ":memory:")
+		if err != nil {
+			t.Fatalf("open duckdb: %v", err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, `CREATE TABLE "events" ("event_id" VARCHAR, "collector" VARCHAR, "environment" VARCHAR, "raw" VARCHAR)`); err != nil {
+			t.Fatalf("create events: %v", err)
+		}
+
+		seedRows := []struct {
+			id        string
+			collector string
+			env       string
+			raw       string
+		}{
+			{
+				id:        "evt-str-acme-prod",
+				collector: "acme",
+				env:       "prod",
+				raw:       `{"event_id":"evt-str-acme-prod","collector":"acme","environment":"prod","errors":[{"code":"E_STR"}]}`,
+			},
+			{
+				id:        "evt-obj-acme-prod",
+				collector: "acme",
+				env:       "prod",
+				raw:       `{"event_id":"evt-obj-acme-prod","collector":{"id":"acme","received_at":"2026-06-01T00:00:00Z"},"environment":"prod","errors":[{"code":"E_OBJ"}]}`,
+			},
+			{
+				id:        "evt-obj-acme-staging",
+				collector: "acme",
+				env:       "staging",
+				raw:       `{"event_id":"evt-obj-acme-staging","collector":{"id":"acme"},"environment":"staging","errors":[{"code":"E_STAGE"}]}`,
+			},
+			{
+				id:        "evt-spoofed-other-prod",
+				collector: "other",
+				env:       "prod",
+				raw:       `{"event_id":"evt-spoofed-other-prod","collector":"acme","environment":"prod","errors":[{"code":"E_SPOOF"}]}`,
+			},
+		}
+		for _, r := range seedRows {
+			if _, err := db.ExecContext(ctx, `INSERT INTO "events" ("event_id", "collector", "environment", "raw") VALUES (?, ?, ?, ?)`, r.id, r.collector, r.env, r.raw); err != nil {
+				t.Fatalf("insert %s: %v", r.id, err)
+			}
+		}
+
+		queryConn := &database.SQL{
+			DB:   db,
+			Info: database.Metadata{Name: "primary", Backend: "duckdb", Table: "events", Enabled: true, Primary: true},
+		}
+
+		// 1. Scoped `from events | project errors` returns both raw string and raw object collector rows for acme/prod,
+		//    excluding other/prod (even with spoofed raw collector) and acme/staging.
+		projErrPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | project errors`,
+			Target: "duckdb",
+			Limit:  10,
+			Schema: fallbackSchema,
+			Scope:  scopeProd,
+		})
+		if err != nil {
+			t.Fatalf("Compile fallback scoped project errors: %v", err)
+		}
+		projErrRes, err := queryConn.QueryWithLimit(ctx, 10, projErrPlan.SQL, projErrPlan.Args...)
+		if err != nil {
+			t.Fatalf("execute fallback scoped project errors: %v\nSQL: %s", err, projErrPlan.SQL)
+		}
+		if len(projErrRes.Rows) != 2 {
+			t.Fatalf("fallback scoped project errors rows = %d, want 2; rows = %#v", len(projErrRes.Rows), projErrRes.Rows)
+		}
+
+		// 2. Scoped `from events | project event_id, collector` succeeds and returns both authorized rows without error.
+		projColPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | project event_id, collector | sort event_id asc`,
+			Target: "duckdb",
+			Limit:  10,
+			Schema: fallbackSchema,
+			Scope:  scopeProd,
+		})
+		if err != nil {
+			t.Fatalf("Compile fallback project event_id, collector: %v", err)
+		}
+		projColRes, err := queryConn.QueryWithLimit(ctx, 10, projColPlan.SQL, projColPlan.Args...)
+		if err != nil {
+			t.Fatalf("execute fallback project event_id, collector: %v\nSQL: %s", err, projColPlan.SQL)
+		}
+		if len(projColRes.Rows) != 2 ||
+			projColRes.Rows[0][0] != "evt-obj-acme-prod" || projColRes.Rows[0][1] != "acme" ||
+			projColRes.Rows[1][0] != "evt-str-acme-prod" || projColRes.Rows[1][1] != "acme" {
+			t.Fatalf("fallback project event_id, collector rows = %#v", projColRes.Rows)
+		}
+
+		// 3. Omitted environment scope returns all 3 acme rows across prod+staging, excluding spoofed other/prod.
+		allEnvPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | project event_id | sort event_id asc`,
+			Target: "duckdb",
+			Limit:  10,
+			Schema: fallbackSchema,
+			Scope:  scopeAllEnv,
+		})
+		if err != nil {
+			t.Fatalf("Compile fallback omitted env: %v", err)
+		}
+		allEnvRes, err := queryConn.QueryWithLimit(ctx, 10, allEnvPlan.SQL, allEnvPlan.Args...)
+		if err != nil {
+			t.Fatalf("execute fallback omitted env: %v\nSQL: %s", err, allEnvPlan.SQL)
+		}
+		if len(allEnvRes.Rows) != 3 ||
+			allEnvRes.Rows[0][0] != "evt-obj-acme-prod" ||
+			allEnvRes.Rows[1][0] != "evt-obj-acme-staging" ||
+			allEnvRes.Rows[2][0] != "evt-str-acme-prod" {
+			t.Fatalf("fallback omitted env rows = %#v", allEnvRes.Rows)
+		}
+
+		// 4. Verify PostgreSQL and ClickHouse fallback plans project physical collector column directly.
+		for _, tc := range []struct {
+			target        string
+			wantCollector string
+		}{
+			{target: "postgres", wantCollector: `"loza_events"."collector" AS "collector"`},
+			{target: "clickhouse", wantCollector: "`loza_events`.`collector` AS `collector`"},
+		} {
+			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:    tc.target,
+				StoreRaw:   true,
+				EncryptRaw: false,
+				Schema: map[string]string{
+					"collector":   "collector",
+					"environment": "environment",
+					"event_id":    "event_id",
+				},
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s): %v", tc.target, err)
+			}
+			for _, src := range []string{
+				`from events | project errors`,
+				`from events | project event_id, collector`,
+			} {
+				plan, err := compiler.Compile(ctx, LQLCompileRequest{
+					Source: src,
+					Target: tc.target,
+					Limit:  10,
+					Schema: doc,
+					Scope:  scopeProd,
+				})
+				if err != nil {
+					t.Fatalf("Compile(%s, %q): %v", tc.target, src, err)
+				}
+				if !strings.Contains(plan.SQL, tc.wantCollector) {
+					t.Fatalf("%s SQL for %q missing physical collector projection %q:\n%s", tc.target, src, tc.wantCollector, plan.SQL)
+				}
+			}
+		}
+	})
+}
+
+func TestLQLBridgePlaintextRawDynamicServiceAndUnsupportedTypes(t *testing.T) {
+	ctx := context.Background()
+	binary := testLQLBinary(t)
+
+	compiler, err := newLQLStdioCompiler(ctx, testLQLConfig(t, binary))
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(ctx)
+
+	scope := LQLScope{Collector: "acme", Environment: "prod"}
+
+	// 1. Canonical raw dynamic `service` (unprojected, storage="raw") across DuckDB (live), PostgreSQL, and ClickHouse.
+	rawServiceSchema, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		RawColumn:  "raw",
+		StoreRaw:   true,
+		EncryptRaw: false,
+		Schema: map[string]string{
+			"collector":   "collector",
+			"environment": "environment",
+			"event_id":    "event_id",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE "events" ("event_id" VARCHAR, "collector" VARCHAR, "environment" VARCHAR, "raw" VARCHAR)`); err != nil {
+		t.Fatalf("create events: %v", err)
+	}
+	for _, r := range []struct{ id, col, env, raw string }{
+		{"evt-svc-str", "acme", "prod", `{"event_id":"evt-svc-str","service":"billing"}`},
+		{"evt-svc-obj", "acme", "prod", `{"event_id":"evt-svc-obj","service":{"name":"billing","tier":1}}`},
+		{"evt-svc-null", "acme", "prod", `{"event_id":"evt-svc-null","service":null}`},
+		{"evt-svc-missing", "acme", "prod", `{"event_id":"evt-svc-missing"}`},
+		{"evt-svc-other", "other", "prod", `{"event_id":"evt-svc-other","service":"billing"}`},
+	} {
+		if _, err := db.ExecContext(ctx, `INSERT INTO "events" ("event_id", "collector", "environment", "raw") VALUES (?, ?, ?, ?)`, r.id, r.col, r.env, r.raw); err != nil {
+			t.Fatalf("insert %s: %v", r.id, err)
+		}
+	}
+	queryConn := &database.SQL{
+		DB:   db,
+		Info: database.Metadata{Name: "primary", Backend: "duckdb", Table: "events", Enabled: true, Primary: true},
+	}
+
+	svcEqPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where service = "billing" | project event_id, service`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawServiceSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile service = billing: %v", err)
+	}
+	svcEqRes, err := queryConn.QueryWithLimit(ctx, 10, svcEqPlan.SQL, svcEqPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute service = billing: %v\nSQL: %s", err, svcEqPlan.SQL)
+	}
+	if len(svcEqRes.Rows) != 1 || svcEqRes.Rows[0][0] != "evt-svc-str" || svcEqRes.Rows[0][1] != "billing" {
+		t.Fatalf("service = billing rows = %#v, want [(evt-svc-str, billing)]", svcEqRes.Rows)
+	}
+
+	svcNotNullPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where service != null | project event_id, service | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawServiceSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile service != null: %v", err)
+	}
+	svcNotNullRes, err := queryConn.QueryWithLimit(ctx, 10, svcNotNullPlan.SQL, svcNotNullPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute service != null: %v\nSQL: %s", err, svcNotNullPlan.SQL)
+	}
+	if len(svcNotNullRes.Rows) != 2 ||
+		svcNotNullRes.Rows[0][0] != "evt-svc-obj" ||
+		svcNotNullRes.Rows[1][0] != "evt-svc-str" || svcNotNullRes.Rows[1][1] != "billing" {
+		t.Fatalf("service != null rows = %#v, want [(evt-svc-obj, obj), (evt-svc-str, billing)]", svcNotNullRes.Rows)
+	}
+
+	svcNullPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where service = null | project event_id, service | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawServiceSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile service = null: %v", err)
+	}
+	svcNullRes, err := queryConn.QueryWithLimit(ctx, 10, svcNullPlan.SQL, svcNullPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute service = null: %v\nSQL: %s", err, svcNullPlan.SQL)
+	}
+	if len(svcNullRes.Rows) != 2 ||
+		svcNullRes.Rows[0][0] != "evt-svc-missing" || svcNullRes.Rows[0][1] != nil ||
+		svcNullRes.Rows[1][0] != "evt-svc-null" || svcNullRes.Rows[1][1] != nil {
+		t.Fatalf("service = null rows = %#v, want [(evt-svc-missing, nil), (evt-svc-null, nil)]", svcNullRes.Rows)
+	}
+
+	// Verify PG and CH compile raw dynamic `service` with explicit dynamic extraction.
+	for _, tc := range []struct {
+		target   string
+		wantExpr string
+	}{
+		{target: "postgres", wantExpr: `("loza_events"."raw"::jsonb ->> 'service') AS "service"`},
+		{target: "clickhouse", wantExpr: "if(JSONType(`loza_events`.`raw`, 'service') IN ('Null', ''), NULL, if(JSONType(`loza_events`.`raw`, 'service') = 'String', JSONExtractString(`loza_events`.`raw`, 'service'), JSONExtractRaw(`loza_events`.`raw`, 'service'))) AS `service`"},
+	} {
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    tc.target,
+			StoreRaw:   true,
+			EncryptRaw: false,
+			Schema: map[string]string{
+				"collector":   "collector",
+				"environment": "environment",
+				"event_id":    "event_id",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", tc.target, err)
+		}
+		plan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | where service = "billing" | project event_id, service`,
+			Target: tc.target,
+			Limit:  10,
+			Schema: doc,
+			Scope:  scope,
+		})
+		if err != nil {
+			t.Fatalf("Compile(%s) raw dynamic service: %v", tc.target, err)
+		}
+		if !strings.Contains(plan.SQL, tc.wantExpr) {
+			t.Fatalf("%s SQL missing dynamic service expr %q:\n%s", tc.target, tc.wantExpr, plan.SQL)
+		}
+	}
+
+	// 2. Unsupported raw field types (`decimal`, `timestamp`, `duration`, and unknown types)
+	//    must fail closed rather than silently falling back to string extraction.
+	for _, target := range []string{"duckdb", "postgres", "clickhouse"} {
+		for _, fieldType := range []string{"decimal", "timestamp", "duration", "custom_unsupported"} {
+			field := LQLSchemaField{
+				Name:      "raw_typed_field",
+				FieldType: fieldType,
+				Nullable:  true,
+				Physical:  LQLSchemaPhysical{Source: "events", Column: "raw", Storage: "raw"},
+			}
+			if _, err := buildLegacyBaseScanFieldExpr(quoteLQLIdentifier("events", target), field, target); err == nil {
+				t.Fatalf("buildLegacyBaseScanFieldExpr(%s, %s) unexpectedly succeeded; want fail-closed error", target, fieldType)
+			}
+		}
+
+		// Verify end-to-end with the real pinned v0.5.1 compiler:
+		// - `decimal` is rejected by v0.5.1 itself (invalid_schema)
+		// - `timestamp` and `duration` in storage="raw" are accepted by v0.5.1 and rejected fail-closed by the bridge.
+		for _, tc := range []struct {
+			fieldType string
+			query     string
+		}{
+			{fieldType: "decimal", query: `from events | project raw_typed_field`},
+			{fieldType: "timestamp", query: `from events | where raw_typed_field > now() - 5m | project raw_typed_field`},
+			{fieldType: "duration", query: `from events | where raw_typed_field > 5s | project raw_typed_field`},
+		} {
+			rawTypedSchema := &LQLSchemaDocument{
+				SchemaVersion: lqlSchemaVersionV1,
+				Sources: map[string]LQLSchemaSource{
+					"events": {
+						Physical: "events",
+						Fields: []LQLSchemaField{
+							{
+								Name:      "collector",
+								FieldType: "string",
+								Nullable:  true,
+								Physical:  LQLSchemaPhysical{Source: "events", Column: "collector", Storage: "projection"},
+							},
+							{
+								Name:      "environment",
+								FieldType: "string",
+								Nullable:  true,
+								Physical:  LQLSchemaPhysical{Source: "events", Column: "environment", Storage: "projection"},
+							},
+							{
+								Name:      "raw_typed_field",
+								FieldType: tc.fieldType,
+								Nullable:  true,
+								Physical:  LQLSchemaPhysical{Source: "events", Column: "raw", Storage: "raw"},
+							},
+						},
+					},
+				},
+			}
+			if _, err := compiler.Compile(ctx, LQLCompileRequest{
+				Source: tc.query,
+				Target: target,
+				Limit:  10,
+				Schema: rawTypedSchema,
+				Scope:  scope,
+			}); err == nil {
+				t.Fatalf("Compile(%s, raw %s) unexpectedly succeeded; want fail-closed error", target, tc.fieldType)
+			}
+		}
 	}
 }
