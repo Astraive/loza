@@ -1161,3 +1161,302 @@ func TestLQLCustomSchemaAndPlaintextRawExtraction(t *testing.T) {
 		t.Fatalf("got (%q, %q), want (evt-raw-1, boom)", evtID, msg)
 	}
 }
+
+func TestAdaptLegacyLQLPlanToSchemaTargetsQuotingAndParamOrder(t *testing.T) {
+	schemaFor := func(backend, table string, storeRaw, encryptRaw bool) *LQLSchemaDocument {
+		t.Helper()
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    backend,
+			Table:      table,
+			RawColumn:  "raw",
+			StoreRaw:   storeRaw,
+			EncryptRaw: encryptRaw,
+			Schema: map[string]string{
+				"ev_name":     "event",
+				"http_status": "http.status_code",
+				"level":       "level",
+				"err_stack":   "error.stack",
+			},
+			ColumnTypes: map[string]string{
+				"http.status_code": "INTEGER",
+			},
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
+		}
+		return doc
+	}
+
+	t.Run("postgres custom table with omitted environment and preserved $N placeholders", func(t *testing.T) {
+		legacy := `SELECT * FROM (SELECT q."event", q."http.status_code" FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."collector" = $1)) AS q WHERE (q."level" = $2)) AS q) AS q LIMIT $3`
+		adapted, err := adaptLegacyLQLPlanToSchema(legacy, "postgres", schemaFor("postgres", "audit_pg_events", false, true), []LQLColumn{
+			{Name: "event", Type: "string"},
+			{Name: "http.status_code", Type: "int"},
+		})
+		if err != nil {
+			t.Fatalf("adaptLegacyLQLPlanToSchema: %v", err)
+		}
+		for _, want := range []string{
+			`FROM "audit_pg_events"`,
+			`"audit_pg_events"."collector" AS "collector"`,
+			`"audit_pg_events"."ev_name" AS "event"`,
+			`"audit_pg_events"."http_status" AS "http.status_code"`,
+			`"audit_pg_events"."level" AS "level"`,
+			`q."collector" = $1`,
+			`q."level" = $2`,
+			`LIMIT $3`,
+		} {
+			if !strings.Contains(adapted, want) {
+				t.Fatalf("adapted postgres SQL missing %q:\n%s", want, adapted)
+			}
+		}
+		if strings.Contains(strings.ToLower(adapted), "environment") {
+			t.Fatalf("adapted postgres SQL unexpectedly included unreferenced environment column:\n%s", adapted)
+		}
+	})
+
+	t.Run("clickhouse custom table uses backtick quoting and preserves named placeholders", func(t *testing.T) {
+		legacy := `SELECT * FROM (SELECT q."event", q."http.status_code" FROM (SELECT * FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE ((q."collector" = {p0:String}) AND (q."environment" = {p1:String}))) AS q WHERE (q."level" = {p2:String})) AS q) AS q LIMIT {p3:Int64}`
+		adapted, err := adaptLegacyLQLPlanToSchema(legacy, "clickhouse", schemaFor("clickhouse", "custom_ch_events", false, true), []LQLColumn{
+			{Name: "event", Type: "string"},
+			{Name: "http.status_code", Type: "int"},
+		})
+		if err != nil {
+			t.Fatalf("adaptLegacyLQLPlanToSchema: %v", err)
+		}
+		for _, want := range []string{
+			"FROM `custom_ch_events`",
+			"`custom_ch_events`.`collector` AS `collector`",
+			"`custom_ch_events`.`environment` AS `environment`",
+			"`custom_ch_events`.`ev_name` AS `event`",
+			"`custom_ch_events`.`http_status` AS `http.status_code`",
+			"`custom_ch_events`.`level` AS `level`",
+			"{p0:String}",
+			"{p1:String}",
+			"{p2:String}",
+			"{p3:Int64}",
+		} {
+			if !strings.Contains(adapted, want) {
+				t.Fatalf("adapted clickhouse SQL missing %q:\n%s", want, adapted)
+			}
+		}
+	})
+
+	t.Run("plaintext raw extraction emits dialect-specific nested JSON path expressions", func(t *testing.T) {
+		legacy := `SELECT * FROM (SELECT q."error.code" FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."error.code" = ?)) AS q) AS q LIMIT ?`
+		for _, tc := range []struct {
+			target string
+			want   string
+		}{
+			{target: "duckdb", want: `CASE WHEN json_valid("events"."raw") THEN json_extract_string("events"."raw", '$.error.code') END AS "error.code"`},
+			{target: "postgres", want: `("loza_events"."raw"::jsonb -> 'error' ->> 'code') AS "error.code"`},
+			{target: "clickhouse", want: "JSONExtract(`loza_events`.`raw`, 'error', 'code', 'Nullable(String)') AS `error.code`"},
+		} {
+			adapted, err := adaptLegacyLQLPlanToSchema(legacy, tc.target, schemaFor(tc.target, "", true, false), []LQLColumn{{Name: "error.code", Type: "string"}})
+			if err != nil {
+				t.Fatalf("adaptLegacyLQLPlanToSchema(%s): %v", tc.target, err)
+			}
+			if !strings.Contains(adapted, tc.want) {
+				t.Fatalf("adapted %s raw SQL missing %q:\n%s", tc.target, tc.want, adapted)
+			}
+		}
+	})
+
+	t.Run("does not rewrite token inside single-quoted string literal and is no-op on schema-aware SQL", func(t *testing.T) {
+		schemaAware := `SELECT * FROM (SELECT "events"."event_name" AS "event" FROM "events") AS q WHERE (q."event" = '(SELECT * FROM "events") AS q')`
+		adapted, err := adaptLegacyLQLPlanToSchema(schemaAware, "duckdb", schemaFor("duckdb", "custom_events", false, true), nil)
+		if err != nil {
+			t.Fatalf("adaptLegacyLQLPlanToSchema: %v", err)
+		}
+		if adapted != schemaAware {
+			t.Fatalf("schema-aware SQL with quoted literal was modified:\ngot:  %s\nwant: %s", adapted, schemaAware)
+		}
+	})
+
+	t.Run("rejects unsafe schema identifiers fail-closed", func(t *testing.T) {
+		legacy := `SELECT * FROM (SELECT * FROM "events") AS q LIMIT ?`
+		badTable := &LQLSchemaDocument{
+			SchemaVersion: "v1",
+			Sources: map[string]LQLSchemaSource{
+				"events": {Physical: `events"; DROP TABLE events; --`},
+			},
+		}
+		if _, err := adaptLegacyLQLPlanToSchema(legacy, "duckdb", badTable, nil); err == nil {
+			t.Fatal("expected unsafe physical table name to be rejected")
+		}
+
+		badCol := &LQLSchemaDocument{
+			SchemaVersion: "v1",
+			Sources: map[string]LQLSchemaSource{
+				"events": {
+					Physical: "events",
+					Fields: []LQLSchemaField{{
+						Name:      "level",
+						FieldType: "string",
+						Physical:  LQLSchemaPhysical{Column: `level" FROM x --`, Storage: "projection"},
+					}},
+				},
+			},
+		}
+		if _, err := adaptLegacyLQLPlanToSchema(`SELECT q."level" FROM (SELECT * FROM "events") AS q`, "duckdb", badCol, nil); err == nil {
+			t.Fatal("expected unsafe physical column name to be rejected")
+		}
+	})
+}
+
+func TestLQLBridgeEndToEndCustomSchemaOwnershipAndParamOrder(t *testing.T) {
+	ctx := context.Background()
+	binary := testLQLBinary(t)
+
+	customCfg := testLQLConfig(t, binary)
+	customCfg.duckDBTable = "tenant_custom_events"
+	customCfg.duckDBStoreRaw = false
+	customCfg.duckDBSchema = map[string]string{
+		"ev_id":     "event_id",
+		"sev":       "severity",
+		"svc":       "service",
+		"err_kind":  "error.type",
+		"err_trace": "error.stack",
+	}
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if err := ensureSchemaContext(ctx, db, customCfg); err != nil {
+		t.Fatalf("ensureSchemaContext: %v", err)
+	}
+	rowsToInsert := [][]any{
+		{"evt-1", "fatal", "billing", "TimeoutError", `(SELECT * FROM "events") AS q`, "acme", "prod"},
+		{"evt-2", "fatal", "billing", "TimeoutError", "other-stack", "acme", "staging"},
+		{"evt-3", "fatal", "billing", "TimeoutError", `(SELECT * FROM "events") AS q`, "other", "prod"},
+	}
+	for _, r := range rowsToInsert {
+		if _, err := db.ExecContext(ctx, `INSERT INTO "tenant_custom_events" ("ev_id", "sev", "svc", "err_kind", "err_trace", "collector", "environment") VALUES (?, ?, ?, ?, ?, ?, ?)`, r...); err != nil {
+			t.Fatalf("insert row: %v", err)
+		}
+	}
+
+	compiler, err := newLQLStdioCompiler(ctx, customCfg)
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(ctx)
+
+	// 1. Parameterized custom-schema query with dotted error fields and a parameter
+	//    whose value is literally `(SELECT * FROM "events") AS q`.
+	plan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where service = $svc and severity = "fatal" and error.stack = $needle | project event_id, error.type, error.stack`,
+		Target: "duckdb",
+		Limit:  5,
+		Parameters: map[string]QueryValue{
+			"svc":    {Type: "string", Value: "billing"},
+			"needle": {Type: "string", Value: `(SELECT * FROM "events") AS q`},
+		},
+		Scope: LQLScope{Collector: "acme", Environment: "prod"},
+	})
+	if err != nil {
+		t.Fatalf("Compile custom schema query: %v", err)
+	}
+	rows, err := db.QueryContext(ctx, plan.SQL, plan.Args...)
+	if err != nil {
+		t.Fatalf("execute custom schema query: %v\nSQL: %s\nArgs: %#v", err, plan.SQL, plan.Args)
+	}
+	cols, err := rows.Columns()
+	if err != nil {
+		rows.Close()
+		t.Fatalf("rows.Columns: %v", err)
+	}
+	if len(cols) != 3 || cols[0] != "event_id" || cols[1] != "error.type" || cols[2] != "error.stack" {
+		rows.Close()
+		t.Fatalf("columns = %v, want [event_id error.type error.stack]", cols)
+	}
+	var gotCount int
+	for rows.Next() {
+		var id, errType, errStack string
+		if err := rows.Scan(&id, &errType, &errStack); err != nil {
+			rows.Close()
+			t.Fatalf("scan row: %v", err)
+		}
+		if id != "evt-1" || errType != "TimeoutError" || errStack != `(SELECT * FROM "events") AS q` {
+			rows.Close()
+			t.Fatalf("unexpected row: (%q, %q, %q)", id, errType, errStack)
+		}
+		gotCount++
+	}
+	rows.Close()
+	if gotCount != 1 {
+		t.Fatalf("got %d rows, want 1 (scoped to acme/prod)", gotCount)
+	}
+
+	// 2. Mixed where + summarize group-by on custom-mapped dotted fields.
+	aggPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where severity = "fatal" | summarize total = count() by error.type`,
+		Target: "duckdb",
+		Limit:  5,
+		Scope:  LQLScope{Collector: "acme"},
+	})
+	if err != nil {
+		t.Fatalf("Compile aggregate query: %v", err)
+	}
+	aggRows, err := db.QueryContext(ctx, aggPlan.SQL, aggPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute aggregate query: %v\nSQL: %s\nArgs: %#v", err, aggPlan.SQL, aggPlan.Args)
+	}
+	if !aggRows.Next() {
+		aggRows.Close()
+		t.Fatal("expected 1 aggregate row")
+	}
+	var aggType string
+	var aggTotal int64
+	if err := aggRows.Scan(&aggType, &aggTotal); err != nil {
+		aggRows.Close()
+		t.Fatalf("scan aggregate row: %v", err)
+	}
+	aggRows.Close()
+	if aggType != "TimeoutError" || aggTotal != 2 {
+		t.Fatalf("aggregate row = (%q, %d), want (TimeoutError, 2 across acme prod+staging)", aggType, aggTotal)
+	}
+
+	// 3. Verify PostgreSQL and ClickHouse bind parameter order and identifier quoting.
+	for _, tc := range []struct {
+		target     string
+		table      string
+		wantTable  string
+		wantCol    string
+		wantParams int
+	}{
+		{target: "postgres", table: "pg_custom_events", wantTable: `FROM "pg_custom_events"`, wantCol: `"pg_custom_events"."ev_id" AS "event_id"`, wantParams: 5},
+		{target: "clickhouse", table: "ch_custom_events", wantTable: "FROM `ch_custom_events`", wantCol: "`ch_custom_events`.`ev_id` AS `event_id`", wantParams: 5},
+	} {
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+			Backend:    tc.target,
+			Table:      tc.table,
+			EncryptRaw: true,
+			Schema:     customCfg.duckDBSchema,
+		})
+		if err != nil {
+			t.Fatalf("buildLQLSchemaDocument(%s): %v", tc.target, err)
+		}
+		targetPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+			Source: `from events | where service = $svc and severity = "fatal" | project event_id, error.type`,
+			Target: tc.target,
+			Limit:  7,
+			Parameters: map[string]QueryValue{
+				"svc": {Type: "string", Value: "billing"},
+			},
+			Schema: doc,
+			Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+		})
+		if err != nil {
+			t.Fatalf("Compile(%s): %v", tc.target, err)
+		}
+		if !strings.Contains(targetPlan.SQL, tc.wantTable) || !strings.Contains(targetPlan.SQL, tc.wantCol) {
+			t.Fatalf("%s SQL missing expected table/column mapping:\n%s", tc.target, targetPlan.SQL)
+		}
+		if len(targetPlan.Args) != tc.wantParams {
+			t.Fatalf("%s args count = %d, want %d: %#v\nSQL: %s", tc.target, len(targetPlan.Args), tc.wantParams, targetPlan.Args, targetPlan.SQL)
+		}
+	}
+}

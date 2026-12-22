@@ -532,11 +532,14 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
 	var schema any
+	var activeSchema *LQLSchemaDocument
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if req.Schema != nil {
 		schema = req.Schema
+		activeSchema = req.Schema
 	} else if (target == "" || target == "duckdb") && w.schema != nil {
 		schema = w.schema
+		activeSchema = w.schema
 	}
 	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
 		"query":      source,
@@ -646,6 +649,17 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		}
 	}
 	sql := body.Plan.SQL
+	if activeSchema != nil {
+		adaptedSQL, err := adaptLegacyLQLPlanToSchema(sql, target, activeSchema, body.Plan.OutputSchema)
+		if err != nil {
+			return ParameterizedPlan{}, NewLQLCompileError(LQLDiagnostic{
+				Code:     "invalid_schema",
+				Severity: "error",
+				Message:  err.Error(),
+			})
+		}
+		sql = adaptedSQL
+	}
 	if strings.EqualFold(strings.TrimSpace(req.Target), "duckdb") {
 		sql, args = normalizeDuckDBLQLPlan(sql, args)
 	}
@@ -749,22 +763,20 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 			}
 		}
 	}
-	for _, dotted := range []struct {
-		ident string
-		col   string
-	}{
-		{ident: `q."error.type"`, col: `q."error_type"`},
-		{ident: `q."error.stack"`, col: `q."error_stack"`},
-	} {
-		if !strings.Contains(out, dotted.ident) {
-			continue
+	if hasLegacyUnaliasedEventsScan(out) {
+		for _, dotted := range []struct {
+			ident string
+			col   string
+		}{
+			{ident: `q."error.type"`, col: `q."error_type"`},
+			{ident: `q."error.stack"`, col: `q."error_stack"`},
+		} {
+			if !strings.Contains(out, dotted.ident) {
+				continue
+			}
+			colName := strings.TrimPrefix(dotted.ident, "q.")
+			out = rewriteLegacyDottedColumn(out, dotted.ident, dotted.col, colName)
 		}
-		colName := strings.TrimPrefix(dotted.ident, "q.")
-		if strings.Contains(out, "AS "+colName) {
-			continue
-		}
-		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
-		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
 	}
 	// 4. lql v0.5.1 emits `quantile_cont(?, q."col")` with reversed arguments and
 	//    a non-constant placeholder; DuckDB requires `quantile_cont(q."col", <const>)`.
@@ -810,6 +822,369 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 		outArgs = nextArgs
 	}
 	return out, outArgs
+}
+
+const legacyEventsBaseScanToken = `(SELECT * FROM "events") AS q`
+
+func hasLegacyUnaliasedEventsScan(sql string) bool {
+	return len(findUnquotedTokenPositions(sql, legacyEventsBaseScanToken, false)) > 0
+}
+
+// adaptLegacyLQLPlanToSchema bridges pinned LQL v0.5.1 SQL plans—which validate
+// against params.schema but always emit a hardcoded `(SELECT * FROM "events") AS q`
+// base scan—to the requested physical table, projected columns, plaintext raw
+// extractions (when permitted by the schema), and target-specific identifier
+// quoting. Schema-aware LQL compilers (such as LQL #180+) emit their own
+// physical base scan and pass through unchanged. Zero SQL bind parameters are
+// added, removed, or reordered.
+func adaptLegacyLQLPlanToSchema(sql string, target string, schema *LQLSchemaDocument, outputSchema []LQLColumn) (string, error) {
+	if schema == nil {
+		return sql, nil
+	}
+	eventsSrc, ok := schema.Sources["events"]
+	if !ok {
+		return sql, nil
+	}
+	normalizedTarget := normalizeLQLTarget(target)
+	clickhouseEscapes := normalizedTarget == "clickhouse"
+	positions := findUnquotedTokenPositions(sql, legacyEventsBaseScanToken, clickhouseEscapes)
+	if len(positions) == 0 {
+		return sql, nil
+	}
+	if !isSafeLQLSchemaName(eventsSrc.Physical) {
+		return "", fmt.Errorf("lql schema bridge: unsafe physical table name %q", eventsSrc.Physical)
+	}
+
+	needed := collectReferencedLogicalFields(sql, eventsSrc.Fields, outputSchema, clickhouseEscapes)
+	quotedTable := quoteLQLIdentifier(eventsSrc.Physical, normalizedTarget)
+
+	selectExprs := make([]string, 0, len(eventsSrc.Fields))
+	for _, field := range eventsSrc.Fields {
+		if !needed[field.Name] {
+			continue
+		}
+		if !isValidLQLFieldName(field.Name) || !isSafeLQLSchemaName(field.Name) {
+			return "", fmt.Errorf("lql schema bridge: invalid logical field name %q", field.Name)
+		}
+		if !isValidLQLIdent(field.Physical.Column) || !isSafeLQLSchemaName(field.Physical.Column) {
+			return "", fmt.Errorf("lql schema bridge: invalid physical column name %q", field.Physical.Column)
+		}
+		expr := buildLegacyBaseScanFieldExpr(quotedTable, field, normalizedTarget)
+		selectExprs = append(selectExprs, expr)
+	}
+
+	var baseScan string
+	if len(selectExprs) == 0 {
+		baseScan = fmt.Sprintf("(SELECT 1 FROM %s) AS q", quotedTable)
+	} else {
+		baseScan = fmt.Sprintf("(SELECT %s FROM %s) AS q", strings.Join(selectExprs, ", "), quotedTable)
+	}
+
+	var b strings.Builder
+	b.Grow(len(sql) + len(positions)*len(baseScan))
+	last := 0
+	for _, pos := range positions {
+		b.WriteString(sql[last:pos])
+		b.WriteString(baseScan)
+		last = pos + len(legacyEventsBaseScanToken)
+	}
+	b.WriteString(sql[last:])
+	return b.String(), nil
+}
+
+func normalizeLQLTarget(target string) string {
+	switch strings.ToLower(strings.TrimSpace(target)) {
+	case "clickhouse":
+		return "clickhouse"
+	case "postgres", "postgresql":
+		return "postgres"
+	default:
+		return "duckdb"
+	}
+}
+
+func quoteLQLIdentifier(name string, target string) string {
+	if target == "clickhouse" {
+		return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+	}
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+func escapeSQLStringLiteral(value string, target string) string {
+	if target == "clickhouse" {
+		var b strings.Builder
+		b.Grow(len(value))
+		for i := 0; i < len(value); i++ {
+			switch value[i] {
+			case '\\':
+				b.WriteString(`\\`)
+			case '\'':
+				b.WriteString(`\'`)
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			case 0:
+				b.WriteString(`\0`)
+			default:
+				b.WriteByte(value[i])
+			}
+		}
+		return b.String()
+	}
+	return strings.ReplaceAll(value, "'", "''")
+}
+
+func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, target string) string {
+	quotedCol := quoteLQLIdentifier(field.Physical.Column, target)
+	quotedAlias := quoteLQLIdentifier(field.Name, target)
+	if !strings.EqualFold(strings.TrimSpace(field.Physical.Storage), "raw") {
+		return fmt.Sprintf("%s.%s AS %s", quotedTable, quotedCol, quotedAlias)
+	}
+
+	rawRef := quotedTable + "." + quotedCol
+	fieldType := strings.ToLower(strings.TrimSpace(field.FieldType))
+	switch target {
+	case "clickhouse":
+		segments := strings.Split(field.Name, ".")
+		escaped := make([]string, len(segments))
+		for i, seg := range segments {
+			escaped[i] = "'" + escapeSQLStringLiteral(seg, target) + "'"
+		}
+		segArgs := strings.Join(escaped, ", ")
+		switch {
+		case field.Structured || fieldType == "object":
+			return fmt.Sprintf("if(JSONType(%s, %s) = 'Object', JSONExtractRaw(%s, %s), NULL) AS %s", rawRef, segArgs, rawRef, segArgs, quotedAlias)
+		case fieldType == "int":
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Int64)') AS %s", rawRef, segArgs, quotedAlias)
+		case fieldType == "float":
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Float64)') AS %s", rawRef, segArgs, quotedAlias)
+		case fieldType == "bool":
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Bool)') AS %s", rawRef, segArgs, quotedAlias)
+		default:
+			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(String)') AS %s", rawRef, segArgs, quotedAlias)
+		}
+	case "postgres":
+		jsonbRef := rawRef + "::jsonb"
+		segments := strings.Split(field.Name, ".")
+		var jsonPath strings.Builder
+		jsonPath.WriteString(jsonbRef)
+		for _, seg := range segments {
+			jsonPath.WriteString(" -> '")
+			jsonPath.WriteString(escapeSQLStringLiteral(seg, target))
+			jsonPath.WriteByte('\'')
+		}
+		var textPath strings.Builder
+		textPath.WriteByte('(')
+		textPath.WriteString(jsonbRef)
+		for i, seg := range segments {
+			if i == len(segments)-1 {
+				textPath.WriteString(" ->> '")
+			} else {
+				textPath.WriteString(" -> '")
+			}
+			textPath.WriteString(escapeSQLStringLiteral(seg, target))
+			textPath.WriteByte('\'')
+		}
+		textPath.WriteByte(')')
+		jsonExpr := "(" + jsonPath.String() + ")"
+		textExpr := textPath.String()
+		switch {
+		case field.Structured || fieldType == "object":
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'object' THEN %s END AS %s", jsonPath.String(), jsonExpr, quotedAlias)
+		case fieldType == "int":
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' AND %s ~ '^-?[0-9]+$' THEN %s::bigint END AS %s", jsonPath.String(), textExpr, textExpr, quotedAlias)
+		case fieldType == "float":
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' THEN %s::double precision END AS %s", jsonPath.String(), textExpr, quotedAlias)
+		case fieldType == "bool":
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'boolean' THEN %s::boolean END AS %s", jsonPath.String(), textExpr, quotedAlias)
+		default:
+			return fmt.Sprintf("%s AS %s", textExpr, quotedAlias)
+		}
+	default:
+		jsonPath := "$." + escapeSQLStringLiteral(field.Name, target)
+		var extractExpr string
+		switch {
+		case field.Structured || fieldType == "object":
+			extractExpr = fmt.Sprintf("CASE WHEN json_type(json_extract(%s, '%s')) = 'OBJECT' THEN json_extract(%s, '%s') END", rawRef, jsonPath, rawRef, jsonPath)
+		case fieldType == "int":
+			extractExpr = fmt.Sprintf("TRY_CAST(json_extract_string(%s, '%s') AS BIGINT)", rawRef, jsonPath)
+		case fieldType == "float":
+			extractExpr = fmt.Sprintf("TRY_CAST(json_extract_string(%s, '%s') AS DOUBLE)", rawRef, jsonPath)
+		case fieldType == "bool":
+			extractExpr = fmt.Sprintf("TRY_CAST(json_extract_string(%s, '%s') AS BOOLEAN)", rawRef, jsonPath)
+		default:
+			extractExpr = fmt.Sprintf("json_extract_string(%s, '%s')", rawRef, jsonPath)
+		}
+		return fmt.Sprintf("CASE WHEN json_valid(%s) THEN %s END AS %s", rawRef, extractExpr, quotedAlias)
+	}
+}
+
+func collectReferencedLogicalFields(sql string, fields []LQLSchemaField, outputSchema []LQLColumn, clickhouseEscapes bool) map[string]bool {
+	known := make(map[string]bool, len(fields))
+	for _, field := range fields {
+		known[field.Name] = true
+	}
+	needed := make(map[string]bool, len(fields))
+	if len(findUnquotedTokenPositions(sql, "q.*", clickhouseEscapes)) > 0 {
+		for _, field := range fields {
+			needed[field.Name] = true
+		}
+		return needed
+	}
+	for _, col := range outputSchema {
+		if known[col.Name] {
+			needed[col.Name] = true
+		}
+	}
+	for _, field := range fields {
+		if needed[field.Name] {
+			continue
+		}
+		if len(findUnquotedTokenPositions(sql, `q."`+field.Name+`"`, clickhouseEscapes)) > 0 ||
+			len(findUnquotedTokenPositions(sql, "q.`"+field.Name+"`", clickhouseEscapes)) > 0 {
+			needed[field.Name] = true
+		}
+	}
+	return needed
+}
+
+// findUnquotedTokenPositions returns byte offsets of exact occurrences of token
+// in sql that do not lie inside single-quoted SQL string literals.
+func findUnquotedTokenPositions(sql string, token string, clickhouseEscapes bool) []int {
+	if token == "" || len(sql) < len(token) {
+		return nil
+	}
+	var positions []int
+	inSingle := false
+	for i := 0; i < len(sql); {
+		if inSingle {
+			if clickhouseEscapes && sql[i] == '\\' && i+1 < len(sql) {
+				i += 2
+				continue
+			}
+			if sql[i] == '\'' {
+				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				inSingle = false
+			}
+			i++
+			continue
+		}
+		if sql[i] == '\'' {
+			inSingle = true
+			i++
+			continue
+		}
+		if strings.HasPrefix(sql[i:], token) {
+			positions = append(positions, i)
+			i += len(token)
+			continue
+		}
+		i++
+	}
+	return positions
+}
+
+// rewriteLegacyDottedColumn rewrites unquoted occurrences of ident (such as
+// q."error.stack") to col (q."error_stack") on unaliased legacy v0.5.1 plans.
+// Bare SELECT list items without an existing AS alias receive `AS "error.stack"`
+// so the canonical output column name is preserved regardless of column position.
+func rewriteLegacyDottedColumn(sql string, ident string, col string, colName string) string {
+	positions := findUnquotedTokenPositions(sql, ident, false)
+	if len(positions) == 0 {
+		return sql
+	}
+	var b strings.Builder
+	b.Grow(len(sql) + len(positions)*(len(colName)+4))
+	last := 0
+	for _, pos := range positions {
+		b.WriteString(sql[last:pos])
+		after := strings.TrimLeft(sql[pos+len(ident):], " \t\r\n")
+		alreadyAliased := len(after) >= 3 && strings.EqualFold(after[:2], "AS") && isSQLWhitespace(after[2])
+		if !alreadyAliased && isBareSelectItemAt(sql, pos, pos+len(ident)) {
+			b.WriteString(col)
+			b.WriteString(" AS ")
+			b.WriteString(colName)
+		} else {
+			b.WriteString(col)
+		}
+		last = pos + len(ident)
+	}
+	b.WriteString(sql[last:])
+	return b.String()
+}
+
+func isSQLWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func isSQLWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// isBareSelectItemAt reports whether sql[start:end] is a standalone item in a
+// SELECT projection list (at the SELECT's own parenthesis depth, followed by
+// ',' or FROM, and with SELECT as the nearest preceding clause keyword at that
+// same parenthesis depth).
+func isBareSelectItemAt(sql string, start int, end int) bool {
+	after := strings.TrimLeft(sql[end:], " \t\r\n")
+	if after != "" && after[0] != ',' {
+		if len(after) < 4 || !strings.EqualFold(after[:4], "FROM") || (len(after) > 4 && isSQLWordChar(after[4])) {
+			return false
+		}
+	}
+
+	// Scan backwards from start, skipping any nested parenthesized expressions
+	// and string literals, to find the nearest clause keyword at this paren depth.
+	depth := 0
+	inSingle := false
+	for i := start - 1; i >= 0; i-- {
+		ch := sql[i]
+		if inSingle {
+			if ch == '\'' {
+				if i > 0 && sql[i-1] == '\'' {
+					i--
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case ')':
+			depth++
+		case '(':
+			if depth == 0 {
+				// Reached an enclosing '(' before seeing a clause keyword:
+				// inside a function call or parenthesized expression, not a bare SELECT item.
+				return false
+			}
+			depth--
+		default:
+			if depth != 0 || !isSQLWordChar(ch) {
+				continue
+			}
+			wordEnd := i + 1
+			for i > 0 && isSQLWordChar(sql[i-1]) {
+				i--
+			}
+			word := strings.ToUpper(sql[i:wordEnd])
+			switch word {
+			case "SELECT":
+				return true
+			case "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "JOIN", "ON", "UNION":
+				return false
+			}
+		}
+	}
+	return false
 }
 
 // normalizeCompiledParameterValue converts JSON-decoded whole numbers into
