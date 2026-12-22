@@ -937,6 +937,10 @@ func escapeSQLStringLiteral(value string, target string) string {
 	return strings.ReplaceAll(value, "'", "''")
 }
 
+func isLQLArrayFieldType(fieldType string) bool {
+	return fieldType == "array" || strings.HasPrefix(fieldType, "array<")
+}
+
 func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, target string) string {
 	quotedCol := quoteLQLIdentifier(field.Physical.Column, target)
 	quotedAlias := quoteLQLIdentifier(field.Name, target)
@@ -957,6 +961,10 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		switch {
 		case field.Structured || fieldType == "object":
 			return fmt.Sprintf("if(JSONType(%s, %s) = 'Object', JSONExtractRaw(%s, %s), NULL) AS %s", rawRef, segArgs, rawRef, segArgs, quotedAlias)
+		case isLQLArrayFieldType(fieldType):
+			return fmt.Sprintf("JSONExtractArrayRaw(%s, %s) AS %s", rawRef, segArgs, quotedAlias)
+		case fieldType == "dynamic":
+			return fmt.Sprintf("if(JSONType(%s, %s) IN ('Null', ''), NULL, if(JSONType(%s, %s) = 'String', JSONExtractString(%s, %s), JSONExtractRaw(%s, %s))) AS %s", rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, rawRef, segArgs, quotedAlias)
 		case fieldType == "int":
 			return fmt.Sprintf("JSONExtract(%s, %s, 'Nullable(Int64)') AS %s", rawRef, segArgs, quotedAlias)
 		case fieldType == "float":
@@ -994,6 +1002,8 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		switch {
 		case field.Structured || fieldType == "object":
 			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'object' THEN %s END AS %s", jsonPath.String(), jsonExpr, quotedAlias)
+		case isLQLArrayFieldType(fieldType):
+			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'array' THEN ARRAY(SELECT elem FROM jsonb_array_elements(%s) AS elem) END AS %s", jsonPath.String(), jsonExpr, quotedAlias)
 		case fieldType == "int":
 			return fmt.Sprintf("CASE WHEN jsonb_typeof(%s) = 'number' AND %s ~ '^-?[0-9]+$' THEN %s::bigint END AS %s", jsonPath.String(), textExpr, textExpr, quotedAlias)
 		case fieldType == "float":
@@ -1009,6 +1019,10 @@ func buildLegacyBaseScanFieldExpr(quotedTable string, field LQLSchemaField, targ
 		switch {
 		case field.Structured || fieldType == "object":
 			extractExpr = fmt.Sprintf("CASE WHEN json_type(json_extract(%s, '%s')) = 'OBJECT' THEN json_extract(%s, '%s') END", rawRef, jsonPath, rawRef, jsonPath)
+		case isLQLArrayFieldType(fieldType):
+			extractExpr = fmt.Sprintf("CASE WHEN json_type(json_extract(%s, '%s')) = 'ARRAY' THEN CAST(json_extract(%s, '%s') AS JSON[]) END", rawRef, jsonPath, rawRef, jsonPath)
+		case fieldType == "dynamic":
+			extractExpr = fmt.Sprintf("CASE WHEN json_type(json_extract(%s, '%s')) = 'VARCHAR' THEN json_extract_string(%s, '%s') WHEN json_type(json_extract(%s, '%s')) IS NOT NULL AND json_type(json_extract(%s, '%s')) != 'NULL' THEN CAST(json_extract(%s, '%s') AS VARCHAR) END", rawRef, jsonPath, rawRef, jsonPath, rawRef, jsonPath, rawRef, jsonPath, rawRef, jsonPath)
 		case fieldType == "int":
 			extractExpr = fmt.Sprintf("TRY_CAST(json_extract_string(%s, '%s') AS BIGINT)", rawRef, jsonPath)
 		case fieldType == "float":

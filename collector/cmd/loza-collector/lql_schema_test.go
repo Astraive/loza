@@ -1460,3 +1460,344 @@ func TestLQLBridgeEndToEndCustomSchemaOwnershipAndParamOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestLQLBridgePlaintextRawArrayAndDynamicEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	binary := testLQLBinary(t)
+
+	rawCfg := testCollectorDuckDBLQLConfig(t, binary)
+	rawSchema := buildCollectorLQLSchema(rawCfg, false)
+	if rawSchema == nil {
+		t.Fatal("buildCollectorLQLSchema returned nil")
+	}
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if err := ensureSchemaContext(ctx, db, rawCfg); err != nil {
+		t.Fatalf("ensureSchemaContext: %v", err)
+	}
+
+	seedRows := []struct {
+		id        string
+		collector string
+		env       string
+		raw       string
+	}{
+		{
+			id:        "evt-nonempty",
+			collector: "acme",
+			env:       "prod",
+			raw:       `{"event_id":"evt-nonempty","errors":[{"code":"E_TIMEOUT","retriable":true},{"code":"E_RETRY","count":2}],"checkpoints":["auth","charge"],"source":{"sdk":{"name":"loza-go","version":"1.0"}}}`,
+		},
+		{
+			id:        "evt-empty",
+			collector: "acme",
+			env:       "prod",
+			raw:       `{"event_id":"evt-empty","errors":[],"checkpoints":null,"source":{"sdk":"go-sdk"}}`,
+		},
+		{
+			id:        "evt-missing",
+			collector: "acme",
+			env:       "prod",
+			raw:       `{"event_id":"evt-missing"}`,
+		},
+		{
+			id:        "evt-wrongtype",
+			collector: "acme",
+			env:       "prod",
+			raw:       `{"event_id":"evt-wrongtype","errors":"not-an-array","checkpoints":123,"source":{"sdk":null}}`,
+		},
+		{
+			id:        "evt-other-tenant",
+			collector: "other",
+			env:       "prod",
+			raw:       `{"event_id":"evt-other-tenant","errors":[{"code":"E_OTHER"}],"checkpoints":["other"],"source":{"sdk":"go-sdk"}}`,
+		},
+		{
+			id:        "evt-staging",
+			collector: "acme",
+			env:       "staging",
+			raw:       `{"event_id":"evt-staging","errors":[{"code":"E_STAGING"}],"checkpoints":["stage"],"source":{"sdk":"go-sdk"}}`,
+		},
+	}
+	for _, row := range seedRows {
+		if _, err := db.ExecContext(ctx, `INSERT INTO "events" ("event_id", "collector", "environment", "raw") VALUES (?, ?, ?, ?)`, row.id, row.collector, row.env, row.raw); err != nil {
+			t.Fatalf("insert %s: %v", row.id, err)
+		}
+	}
+
+	compiler, err := newLQLStdioCompiler(ctx, rawCfg)
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(ctx)
+
+	scope := LQLScope{Collector: "acme", Environment: "prod"}
+	queryConn := &database.SQL{
+		DB:   db,
+		Info: database.Metadata{Name: "primary", Backend: "duckdb", Table: rawCfg.duckDBTable, Enabled: true, Primary: true},
+	}
+
+	// 1. Filter by array_length(errors) > 0 and project raw array<dynamic> fields.
+	nonEmptyPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where array_length(errors) > 0 | project event_id, errors, checkpoints`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile array_length(errors) > 0: %v", err)
+	}
+	if strings.Contains(nonEmptyPlan.SQL, `json_extract_string("events"."raw", '$.errors')`) {
+		t.Fatalf("raw array<dynamic> must not fall back to json_extract_string:\n%s", nonEmptyPlan.SQL)
+	}
+	nonEmptyRes, err := queryConn.QueryWithLimit(ctx, 10, nonEmptyPlan.SQL, nonEmptyPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute array_length(errors) > 0: %v\nSQL: %s\nArgs: %#v", err, nonEmptyPlan.SQL, nonEmptyPlan.Args)
+	}
+	if len(nonEmptyRes.Rows) != 1 {
+		t.Fatalf("array_length(errors) > 0 row count = %d, want 1; rows = %#v", len(nonEmptyRes.Rows), nonEmptyRes.Rows)
+	}
+	if nonEmptyRes.Rows[0][0] != "evt-nonempty" {
+		t.Fatalf("event_id = %v, want evt-nonempty", nonEmptyRes.Rows[0][0])
+	}
+	errSlice, ok := nonEmptyRes.Rows[0][1].([]any)
+	if !ok || len(errSlice) != 2 {
+		t.Fatalf("errors = %#v (%T), want 2-element slice", nonEmptyRes.Rows[0][1], nonEmptyRes.Rows[0][1])
+	}
+	errJSON, err := json.Marshal(errSlice)
+	if err != nil {
+		t.Fatalf("marshal errors slice: %v", err)
+	}
+	if !strings.Contains(string(errJSON), "E_TIMEOUT") || !strings.Contains(string(errJSON), "E_RETRY") {
+		t.Fatalf("errors slice JSON = %s, want both E_TIMEOUT and E_RETRY elements", string(errJSON))
+	}
+	cpSlice, ok := nonEmptyRes.Rows[0][2].([]any)
+	if !ok || len(cpSlice) != 2 {
+		t.Fatalf("checkpoints = %#v (%T), want 2-element slice", nonEmptyRes.Rows[0][2], nonEmptyRes.Rows[0][2])
+	}
+	cpJSON, err := json.Marshal(cpSlice)
+	if err != nil {
+		t.Fatalf("marshal checkpoints slice: %v", err)
+	}
+	if !strings.Contains(string(cpJSON), "auth") || !strings.Contains(string(cpJSON), "charge") {
+		t.Fatalf("checkpoints slice JSON = %s, want both auth and charge elements", string(cpJSON))
+	}
+
+	// 2. Extend with array_length(errors) and filter errors != null (includes empty array, excludes null/missing/non-array/other-tenant).
+	notNullPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where errors != null | extend err_count = array_length(errors) | project event_id, err_count, errors | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile errors != null: %v", err)
+	}
+	notNullRes, err := queryConn.QueryWithLimit(ctx, 10, notNullPlan.SQL, notNullPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute errors != null: %v\nSQL: %s\nArgs: %#v", err, notNullPlan.SQL, notNullPlan.Args)
+	}
+	if len(notNullRes.Rows) != 2 {
+		t.Fatalf("errors != null row count = %d, want 2 (evt-empty, evt-nonempty); rows = %#v", len(notNullRes.Rows), notNullRes.Rows)
+	}
+	if notNullRes.Rows[0][0] != "evt-empty" || fmt.Sprint(notNullRes.Rows[0][1]) != "0" {
+		t.Fatalf("row 0 = %#v, want (evt-empty, 0)", notNullRes.Rows[0])
+	}
+	emptyArr, ok := notNullRes.Rows[0][2].([]any)
+	if !ok || len(emptyArr) != 0 {
+		t.Fatalf("evt-empty errors = %#v (%T), want empty slice", notNullRes.Rows[0][2], notNullRes.Rows[0][2])
+	}
+	if notNullRes.Rows[1][0] != "evt-nonempty" || fmt.Sprint(notNullRes.Rows[1][1]) != "2" {
+		t.Fatalf("row 1 = %#v, want (evt-nonempty, 2)", notNullRes.Rows[1])
+	}
+
+	// 3. Filter errors = null and checkpoints = null (matches JSON null, missing, and wrong-type values only within tenant scope).
+	nullErrorsPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where errors = null | project event_id, errors | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile errors = null: %v", err)
+	}
+	nullErrorsRes, err := queryConn.QueryWithLimit(ctx, 10, nullErrorsPlan.SQL, nullErrorsPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute errors = null: %v\nSQL: %s", err, nullErrorsPlan.SQL)
+	}
+	if len(nullErrorsRes.Rows) != 2 ||
+		nullErrorsRes.Rows[0][0] != "evt-missing" || nullErrorsRes.Rows[0][1] != nil ||
+		nullErrorsRes.Rows[1][0] != "evt-wrongtype" || nullErrorsRes.Rows[1][1] != nil {
+		t.Fatalf("errors = null rows = %#v, want [(evt-missing, nil), (evt-wrongtype, nil)]", nullErrorsRes.Rows)
+	}
+
+	nullCPPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where checkpoints = null | project event_id, checkpoints | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile checkpoints = null: %v", err)
+	}
+	nullCPRes, err := queryConn.QueryWithLimit(ctx, 10, nullCPPlan.SQL, nullCPPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute checkpoints = null: %v\nSQL: %s", err, nullCPPlan.SQL)
+	}
+	if len(nullCPRes.Rows) != 3 ||
+		nullCPRes.Rows[0][0] != "evt-empty" || nullCPRes.Rows[0][1] != nil ||
+		nullCPRes.Rows[1][0] != "evt-missing" || nullCPRes.Rows[1][1] != nil ||
+		nullCPRes.Rows[2][0] != "evt-wrongtype" || nullCPRes.Rows[2][1] != nil {
+		t.Fatalf("checkpoints = null rows = %#v, want [(evt-empty, nil), (evt-missing, nil), (evt-wrongtype, nil)]", nullCPRes.Rows)
+	}
+
+	// 4. Raw dynamic field (source.sdk) supports both object/string projection, null filtering, and string equality.
+	dynNotNullPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where source.sdk != null | project event_id, source.sdk | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile source.sdk != null: %v", err)
+	}
+	dynNotNullRes, err := queryConn.QueryWithLimit(ctx, 10, dynNotNullPlan.SQL, dynNotNullPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute source.sdk != null: %v\nSQL: %s", err, dynNotNullPlan.SQL)
+	}
+	if len(dynNotNullRes.Rows) != 2 ||
+		dynNotNullRes.Rows[0][0] != "evt-empty" || dynNotNullRes.Rows[0][1] != "go-sdk" ||
+		dynNotNullRes.Rows[1][0] != "evt-nonempty" {
+		t.Fatalf("source.sdk != null rows = %#v, want [(evt-empty, go-sdk), (evt-nonempty, object)]", dynNotNullRes.Rows)
+	}
+
+	dynEqPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where source.sdk = "go-sdk" | project event_id, source.sdk`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile source.sdk = go-sdk: %v", err)
+	}
+	dynEqRes, err := queryConn.QueryWithLimit(ctx, 10, dynEqPlan.SQL, dynEqPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute source.sdk = go-sdk: %v\nSQL: %s", err, dynEqPlan.SQL)
+	}
+	if len(dynEqRes.Rows) != 1 || dynEqRes.Rows[0][0] != "evt-empty" || dynEqRes.Rows[0][1] != "go-sdk" {
+		t.Fatalf("source.sdk = go-sdk rows = %#v, want [(evt-empty, go-sdk)]", dynEqRes.Rows)
+	}
+
+	dynNullPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+		Source: `from events | where source.sdk = null | project event_id, source.sdk | sort event_id asc`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: rawSchema,
+		Scope:  scope,
+	})
+	if err != nil {
+		t.Fatalf("Compile source.sdk = null: %v", err)
+	}
+	dynNullRes, err := queryConn.QueryWithLimit(ctx, 10, dynNullPlan.SQL, dynNullPlan.Args...)
+	if err != nil {
+		t.Fatalf("execute source.sdk = null: %v\nSQL: %s", err, dynNullPlan.SQL)
+	}
+	if len(dynNullRes.Rows) != 2 ||
+		dynNullRes.Rows[0][0] != "evt-missing" || dynNullRes.Rows[0][1] != nil ||
+		dynNullRes.Rows[1][0] != "evt-wrongtype" || dynNullRes.Rows[1][1] != nil {
+		t.Fatalf("source.sdk = null rows = %#v, want [(evt-missing, nil), (evt-wrongtype, nil)]", dynNullRes.Rows)
+	}
+
+	// 5. Verify PostgreSQL and ClickHouse pinned-v0.5.1 compilation preserves array/dynamic semantics,
+	//    tenant scope, and bind parameter counts without falling back to text / Nullable(String).
+	for _, tc := range []struct {
+		target        string
+		wantArrayExpr string
+		wantDynExpr   string
+		forbidExpr    string
+		wantLenFn     string
+	}{
+		{
+			target:        "postgres",
+			wantArrayExpr: `CASE WHEN jsonb_typeof("loza_events"."raw"::jsonb -> 'errors') = 'array' THEN ARRAY(SELECT elem FROM jsonb_array_elements(("loza_events"."raw"::jsonb -> 'errors')) AS elem) END AS "errors"`,
+			wantDynExpr:   `("loza_events"."raw"::jsonb -> 'source' ->> 'sdk') AS "source.sdk"`,
+			forbidExpr:    `("loza_events"."raw"::jsonb ->> 'errors') AS "errors"`,
+			wantLenFn:     `CARDINALITY(q."errors")`,
+		},
+		{
+			target:        "clickhouse",
+			wantArrayExpr: "JSONExtractArrayRaw(`loza_events`.`raw`, 'errors') AS `errors`",
+			wantDynExpr:   "if(JSONType(`loza_events`.`raw`, 'source', 'sdk') IN ('Null', ''), NULL, if(JSONType(`loza_events`.`raw`, 'source', 'sdk') = 'String', JSONExtractString(`loza_events`.`raw`, 'source', 'sdk'), JSONExtractRaw(`loza_events`.`raw`, 'source', 'sdk'))) AS `source.sdk`",
+			forbidExpr:    "JSONExtract(`loza_events`.`raw`, 'errors', 'Nullable(String)')",
+			wantLenFn:     `length(q."errors")`,
+		},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:    tc.target,
+				StoreRaw:   true,
+				EncryptRaw: false,
+				Schema: map[string]string{
+					"collector":   "collector",
+					"environment": "environment",
+					"event_id":    "event_id",
+				},
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s): %v", tc.target, err)
+			}
+
+			arrPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+				Source: `from events | where array_length(errors) > 0 | project event_id, errors, checkpoints`,
+				Target: tc.target,
+				Limit:  10,
+				Schema: doc,
+				Scope:  scope,
+			})
+			if err != nil {
+				t.Fatalf("Compile(%s) array query: %v", tc.target, err)
+			}
+			if !strings.Contains(arrPlan.SQL, tc.wantArrayExpr) {
+				t.Fatalf("%s SQL missing array extraction %q:\n%s", tc.target, tc.wantArrayExpr, arrPlan.SQL)
+			}
+			if strings.Contains(arrPlan.SQL, tc.forbidExpr) {
+				t.Fatalf("%s SQL unexpectedly fell back to %q:\n%s", tc.target, tc.forbidExpr, arrPlan.SQL)
+			}
+			if !strings.Contains(arrPlan.SQL, tc.wantLenFn) {
+				t.Fatalf("%s SQL missing length function %q:\n%s", tc.target, tc.wantLenFn, arrPlan.SQL)
+			}
+			// Scope (collector, environment) + array_length threshold (0) + LIMIT (10) = 4 args.
+			if len(arrPlan.Args) != 4 {
+				t.Fatalf("%s array query args = %d (%#v), want 4\nSQL: %s", tc.target, len(arrPlan.Args), arrPlan.Args, arrPlan.SQL)
+			}
+
+			dynPlan, err := compiler.Compile(ctx, LQLCompileRequest{
+				Source: `from events | where source.sdk != null | project event_id, source.sdk`,
+				Target: tc.target,
+				Limit:  10,
+				Schema: doc,
+				Scope:  scope,
+			})
+			if err != nil {
+				t.Fatalf("Compile(%s) dynamic query: %v", tc.target, err)
+			}
+			if !strings.Contains(dynPlan.SQL, tc.wantDynExpr) {
+				t.Fatalf("%s SQL missing dynamic extraction %q:\n%s", tc.target, tc.wantDynExpr, dynPlan.SQL)
+			}
+			// Scope (collector, environment) + LIMIT (10) = 3 args.
+			if len(dynPlan.Args) != 3 {
+				t.Fatalf("%s dynamic query args = %d (%#v), want 3\nSQL: %s", tc.target, len(dynPlan.Args), dynPlan.Args, dynPlan.SQL)
+			}
+		})
+	}
+}
