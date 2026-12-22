@@ -89,12 +89,23 @@ func TestNormalizeDuckDBLQLSQL(t *testing.T) {
 		t.Fatalf("open duckdb: %v", err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE "events" ("timestamp" TIMESTAMP, "collector" TEXT, "level" TEXT, "error_type" TEXT, "duration_ms" DOUBLE, "status_code" INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE "events" ("timestamp" TIMESTAMP, "collector" TEXT, "level" TEXT, "error_type" TEXT, "error_stack" TEXT, "duration_ms" DOUBLE, "status_code" INTEGER)`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO "events" VALUES (?, 'default', 'error', 'PaymentGatewayTimeout', 145.5, 502)`, time.Now().UTC()); err != nil {
+	if _, err := db.Exec(`INSERT INTO "events" VALUES (?, 'default', 'error', 'PaymentGatewayTimeout', 'stack-line-1', 145.5, 502)`, time.Now().UTC()); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
+
+	aliasedStackSQL := `SELECT * FROM (SELECT * FROM (SELECT "events"."collector" AS "collector", "events"."error_type" AS "error.type", "events"."error_stack" AS "error.stack" FROM "events") AS q WHERE (q."collector" = ?)) AS q WHERE (q."error.stack" = ?)`
+	gotAliasedStack, gotAliasedStackArgs := normalizeDuckDBLQLPlan(aliasedStackSQL, []any{"default", "stack-line-1"})
+	if !strings.Contains(gotAliasedStack, `q."error.stack"`) || strings.Contains(gotAliasedStack, `q."error_stack"`) {
+		t.Fatalf("schema-aliased error.stack must not be rewritten to q.\"error_stack\", got %s", gotAliasedStack)
+	}
+	rowsAliased, err := db.Query(gotAliasedStack, gotAliasedStackArgs...)
+	if err != nil {
+		t.Fatalf("schema-aliased error.stack query failed in DuckDB: %v\nSQL: %s", err, gotAliasedStack)
+	}
+	rowsAliased.Close()
 
 	rows, err := db.Query(gotBin, gotArgs...)
 	if err != nil {

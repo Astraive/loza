@@ -760,6 +760,9 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 			continue
 		}
 		colName := strings.TrimPrefix(dotted.ident, "q.")
+		if strings.Contains(out, "AS "+colName) {
+			continue
+		}
 		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
 		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
 	}

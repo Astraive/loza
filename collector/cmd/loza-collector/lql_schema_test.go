@@ -70,6 +70,8 @@ func TestBuildLQLSchemaDocumentPrimaryDuckDBDefaults(t *testing.T) {
 		"http.status_code":  {column: "http_status", fieldType: "int"},
 		"duration_ms":       {column: "duration_ms", fieldType: "float"},
 		"deployment.region": {column: "region", fieldType: "string"},
+		"error.type":        {column: "error_type", fieldType: "string"},
+		"error.stack":       {column: "error_stack", fieldType: "string"},
 		"http.host":         {column: "host", fieldType: "string"},
 		"method":            {column: "http_method", fieldType: "string"},
 		"path":              {column: "http_path", fieldType: "string"},
@@ -499,6 +501,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 					"deployment":  map[string]any{"region": "us-east-1"},
 					"collector":   "acme",
 					"environment": "prod",
+					"message":     "secret-raw-message",
 					"error":       map[string]any{"stack": "secret-stack-trace"},
 				},
 				{
@@ -619,9 +622,32 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 				t.Fatalf("expected 2 rows across acme environments without X-Loza-Env, got %d: %#v", noEnvResp.RowCount, noEnvResp.Rows)
 			}
 
-			// 4. Query referencing an unprojected field returns LQL compile diagnostics (HTTP 400), not a DB error
+			// 4. Query referencing projected error.stack (projected in loza-collector.defaults.yaml) succeeds
+			projStackReq := httptest.NewRequest(http.MethodPost, "/lql/query",
+				strings.NewReader(`{"query":"from events | where error.stack = \"secret-stack-trace\" | project event_id, error.stack"}`))
+			projStackReq = projStackReq.WithContext(publichttp.WithAuthorizedCollector(projStackReq.Context(), "acme", "prod"))
+			projStackRec := httptest.NewRecorder()
+			state.HandleLQLQuery(projStackRec, projStackReq)
+			if projStackRec.Code != http.StatusOK {
+				t.Fatalf("projected error.stack status = %d, want 200; body = %s", projStackRec.Code, projStackRec.Body.String())
+			}
+			var projStackResp struct {
+				RowCount int              `json:"row_count"`
+				Rows     []map[string]any `json:"rows"`
+			}
+			if err := json.Unmarshal(projStackRec.Body.Bytes(), &projStackResp); err != nil {
+				t.Fatalf("decode projected error.stack response: %v", err)
+			}
+			if projStackResp.RowCount != 1 || len(projStackResp.Rows) != 1 ||
+				projStackResp.Rows[0]["event_id"] != "evt-acme-prod" ||
+				projStackResp.Rows[0]["error.stack"] != "secret-stack-trace" {
+				t.Fatalf("unexpected projected error.stack rows: %#v", projStackResp)
+			}
+
+			// 5. Query referencing an unprojected field (message is not projected in loza-collector.defaults.yaml)
+			// returns LQL compile diagnostics (HTTP 400), not a DB error
 			unprojReq := httptest.NewRequest(http.MethodPost, "/lql/query",
-				strings.NewReader(`{"query":"from events | where error.stack = \"secret-stack-trace\""}`))
+				strings.NewReader(`{"query":"from events | where message = \"secret-raw-message\""}`))
 			unprojReq = unprojReq.WithContext(publichttp.WithAuthorizedCollector(unprojReq.Context(), "acme", "prod"))
 			unprojRec := httptest.NewRecorder()
 			state.HandleLQLQuery(unprojRec, unprojReq)
@@ -637,6 +663,9 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 			}
 			if diagResp.Error != "lql_compile_failed" || len(diagResp.Diagnostics) == 0 {
 				t.Fatalf("expected lql_compile_failed with diagnostics, got %#v", diagResp)
+			}
+			if !strings.Contains(diagResp.Diagnostics[0].Message, "message") {
+				t.Fatalf("expected diagnostic mentioning unprojected field 'message', got %q", diagResp.Diagnostics[0].Message)
 			}
 		})
 	}
