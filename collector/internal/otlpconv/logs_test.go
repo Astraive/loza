@@ -52,7 +52,7 @@ func TestConvertExportLogsRequestUniqueEventIDsForSharedTimestamp(t *testing.T) 
 
 	seen := map[string]int{}
 	for i, raw := range out {
-		var evt map[string]interface{}
+		var evt map[string]any
 		if err := json.Unmarshal(raw, &evt); err != nil {
 			t.Fatalf("event %d unmarshal: %v", i, err)
 		}
@@ -133,7 +133,7 @@ func TestConvertExportLogsRequestEventIDIsStableForIdenticalRecord(t *testing.T)
 		if err != nil {
 			t.Fatalf("convert error: %v", err)
 		}
-		var evt map[string]interface{}
+		var evt map[string]any
 		if err := json.Unmarshal(out[0], &evt); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
@@ -343,7 +343,7 @@ func TestConvertExportLogsRequestBasic(t *testing.T) {
 	if len(out) != 1 {
 		t.Fatalf("expected 1 event, got %d", len(out))
 	}
-	var evt map[string]interface{}
+	var evt map[string]any
 	if err := json.Unmarshal(out[0], &evt); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestSeverityNumberIntAttributeOutcome(t *testing.T) {
 			if len(out) != 1 {
 				t.Fatalf("expected 1 event, got %d", len(out))
 			}
-			var evt map[string]interface{}
+			var evt map[string]any
 			if err := json.Unmarshal(out[0], &evt); err != nil {
 				t.Fatalf("unmarshal: %v", err)
 			}

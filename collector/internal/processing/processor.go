@@ -1652,7 +1652,7 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 		return raw, nil
 	}
 
-	var data map[string]interface{}
+	var data map[string]any
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return raw, err
 	}
@@ -1690,8 +1690,8 @@ func (p *Processor) redactMapInPlace(data map[string]any, prefix string) bool {
 			fieldPath = prefix + "." + key
 		}
 
-		nested, isMap := value.(map[string]interface{})
-		arr, isArray := value.([]interface{})
+		nested, isMap := value.(map[string]any)
+		arr, isArray := value.([]any)
 		isContainer := isMap || isArray
 
 		// Containers are never redacted based on their own key in allowlist

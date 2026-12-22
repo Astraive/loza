@@ -134,6 +134,13 @@ class Logger:
         if any(isinstance(sink, HTTPBatchSink) for sink in self._config.sinks):
             return
         if not self._config.sinks or all(self._is_default_terminal_sink(sink) for sink in self._config.sinks):
+            headers: dict[str, str] = {}
+            header_service = self._header_safe_value(self._config.service)
+            if header_service is not None:
+                headers["X-Loza-Service"] = self._encode_scope_header_value(header_service)
+            header_env = self._header_safe_value(self._config.environment)
+            if header_env is not None:
+                headers["X-Loza-Env"] = self._encode_scope_header_value(header_env)
             self._config = replace(
                 self._config,
                 sinks=[
@@ -143,9 +150,27 @@ class Logger:
                         username=self._config.username,
                         password=self._config.password,
                         service=self._config.service,
+                        headers=headers,
                     )
                 ],
             )
+
+    @staticmethod
+    def _header_safe_value(value: str) -> str | None:
+        stripped = value.strip()
+        if not stripped or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in stripped):
+            return None
+        return stripped
+
+    @staticmethod
+    def _encode_scope_header_value(value: str) -> str:
+        if value.isascii():
+            return value
+        # Python's http.client encodes str header values with latin-1; transcode
+        # UTF-8 bytes through latin-1 only for generated Loza scope headers so
+        # exact UTF-8 bytes are sent on the wire while caller/auth headers keep
+        # standard latin-1 wire behavior.
+        return value.encode("utf-8").decode("latin-1")
 
     @staticmethod
     def _is_default_terminal_sink(sink: object) -> bool:

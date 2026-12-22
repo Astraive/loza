@@ -89,11 +89,134 @@ func TestNormalizeDuckDBLQLSQL(t *testing.T) {
 		t.Fatalf("open duckdb: %v", err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE "events" ("timestamp" TIMESTAMP, "collector" TEXT, "level" TEXT, "error_type" TEXT, "duration_ms" DOUBLE, "status_code" INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE "events" ("event_id" TEXT, "timestamp" TIMESTAMP, "collector" TEXT, "level" TEXT, "error_type" TEXT, "error_stack" TEXT, "duration_ms" DOUBLE, "status_code" INTEGER)`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO "events" VALUES (?, 'default', 'error', 'PaymentGatewayTimeout', 145.5, 502)`, time.Now().UTC()); err != nil {
+	if _, err := db.Exec(`INSERT INTO "events" VALUES ('evt-1', ?, 'default', 'error', 'PaymentGatewayTimeout', 'stack-line-1', 145.5, 502)`, time.Now().UTC()); err != nil {
 		t.Fatalf("insert: %v", err)
+	}
+
+	// Schema-aware plan (LQL #180 / bridged): inner base scan already exposes
+	// "error.type" and "error.stack", so q."error.stack" must not be rewritten.
+	aliasedStackSQL := `SELECT * FROM (SELECT q."event_id", q."error.stack" FROM (SELECT * FROM (SELECT "events"."event_id" AS "event_id", "events"."collector" AS "collector", "events"."error_type" AS "error.type", "events"."error_stack" AS "error.stack" FROM "events") AS q WHERE (q."collector" = ?)) AS q WHERE (q."error.stack" = ?)) AS q LIMIT ?`
+	gotAliasedStack, gotAliasedStackArgs := normalizeDuckDBLQLPlan(aliasedStackSQL, []any{"default", "stack-line-1", int64(10)})
+	if !strings.Contains(gotAliasedStack, `q."error.stack"`) || strings.Contains(gotAliasedStack, `q."error_stack"`) {
+		t.Fatalf("schema-aliased error.stack must not be rewritten to q.\"error_stack\", got %s", gotAliasedStack)
+	}
+	if len(gotAliasedStackArgs) != 3 || gotAliasedStackArgs[0] != "default" || gotAliasedStackArgs[1] != "stack-line-1" || gotAliasedStackArgs[2] != int64(10) {
+		t.Fatalf("schema-aliased args mutated: %#v", gotAliasedStackArgs)
+	}
+	rowsAliased, err := db.Query(gotAliasedStack, gotAliasedStackArgs...)
+	if err != nil {
+		t.Fatalf("schema-aliased error.stack query failed in DuckDB: %v\nSQL: %s", err, gotAliasedStack)
+	}
+	if !rowsAliased.Next() {
+		rowsAliased.Close()
+		t.Fatal("schema-aliased error.stack query returned no rows")
+	}
+	var aliasedID, aliasedStack string
+	if err := rowsAliased.Scan(&aliasedID, &aliasedStack); err != nil {
+		rowsAliased.Close()
+		t.Fatalf("scan schema-aliased row: %v", err)
+	}
+	rowsAliased.Close()
+	if aliasedID != "evt-1" || aliasedStack != "stack-line-1" {
+		t.Fatalf("schema-aliased row = (%q, %q), want (evt-1, stack-line-1)", aliasedID, aliasedStack)
+	}
+
+	// Legacy v0.5.1 plan where an outer projection explicitly contains
+	// `q."error.stack" AS "error.stack"` while the inner relation is unaliased
+	// `(SELECT * FROM "events") AS q` (exposing only error_stack).
+	legacyOuterAliasSQL := `SELECT q."error.stack" AS "error.stack" FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ? AND q."error.stack" = ?)`
+	gotLegacyOuterAlias, gotLegacyOuterAliasArgs := normalizeDuckDBLQLPlan(legacyOuterAliasSQL, []any{"default", "stack-line-1"})
+	if strings.Contains(gotLegacyOuterAlias, `q."error.stack"`) {
+		t.Fatalf("legacy outer-aliased error.stack must still rewrite q.\"error.stack\" to q.\"error_stack\", got %s", gotLegacyOuterAlias)
+	}
+	if len(gotLegacyOuterAliasArgs) != 2 || gotLegacyOuterAliasArgs[0] != "default" || gotLegacyOuterAliasArgs[1] != "stack-line-1" {
+		t.Fatalf("legacy outer-aliased args mutated: %#v", gotLegacyOuterAliasArgs)
+	}
+	rowsOuterAlias, err := db.Query(gotLegacyOuterAlias, gotLegacyOuterAliasArgs...)
+	if err != nil {
+		t.Fatalf("legacy outer-aliased error.stack query failed in DuckDB: %v\nSQL: %s", err, gotLegacyOuterAlias)
+	}
+	outerAliasCols, err := rowsOuterAlias.Columns()
+	if err != nil {
+		rowsOuterAlias.Close()
+		t.Fatalf("outer-aliased columns: %v", err)
+	}
+	if len(outerAliasCols) != 1 || outerAliasCols[0] != "error.stack" {
+		rowsOuterAlias.Close()
+		t.Fatalf("outer-aliased columns = %v, want [error.stack]", outerAliasCols)
+	}
+	if !rowsOuterAlias.Next() {
+		rowsOuterAlias.Close()
+		t.Fatal("legacy outer-aliased query returned no rows")
+	}
+	var gotStackVal string
+	if err := rowsOuterAlias.Scan(&gotStackVal); err != nil {
+		rowsOuterAlias.Close()
+		t.Fatalf("scan outer-aliased row: %v", err)
+	}
+	rowsOuterAlias.Close()
+	if gotStackVal != "stack-line-1" {
+		t.Fatalf("outer-aliased stack = %q, want stack-line-1", gotStackVal)
+	}
+
+	// Legacy v0.5.1 `project event_id, error.type, error.stack` with WHERE filter:
+	// dotted fields in non-first and final SELECT positions must retain their canonical
+	// output column names and exact parameter order.
+	legacyProjectSQL := `SELECT * FROM (SELECT q."event_id", q."error.type", q."error.stack" FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ?)) AS q WHERE (q."error.stack" = ?)) AS q LIMIT ?`
+	gotLegacyProject, gotLegacyProjectArgs := normalizeDuckDBLQLPlan(legacyProjectSQL, []any{"default", "stack-line-1", int64(10)})
+	if len(gotLegacyProjectArgs) != 3 || gotLegacyProjectArgs[0] != "default" || gotLegacyProjectArgs[1] != "stack-line-1" || gotLegacyProjectArgs[2] != int64(10) {
+		t.Fatalf("legacy project args mutated: %#v", gotLegacyProjectArgs)
+	}
+	rowsLegacyProj, err := db.Query(gotLegacyProject, gotLegacyProjectArgs...)
+	if err != nil {
+		t.Fatalf("legacy project error.type/error.stack query failed in DuckDB: %v\nSQL: %s", err, gotLegacyProject)
+	}
+	legacyProjCols, err := rowsLegacyProj.Columns()
+	if err != nil {
+		rowsLegacyProj.Close()
+		t.Fatalf("legacy project columns: %v", err)
+	}
+	if len(legacyProjCols) != 3 || legacyProjCols[0] != "event_id" || legacyProjCols[1] != "error.type" || legacyProjCols[2] != "error.stack" {
+		rowsLegacyProj.Close()
+		t.Fatalf("legacy project columns = %v, want [event_id error.type error.stack]", legacyProjCols)
+	}
+	if !rowsLegacyProj.Next() {
+		rowsLegacyProj.Close()
+		t.Fatal("legacy project query returned no rows")
+	}
+	var lpID, lpType, lpStack string
+	if err := rowsLegacyProj.Scan(&lpID, &lpType, &lpStack); err != nil {
+		rowsLegacyProj.Close()
+		t.Fatalf("scan legacy project row: %v", err)
+	}
+	rowsLegacyProj.Close()
+	if lpID != "evt-1" || lpType != "PaymentGatewayTimeout" || lpStack != "stack-line-1" {
+		t.Fatalf("legacy project row = (%q, %q, %q), want (evt-1, PaymentGatewayTimeout, stack-line-1)", lpID, lpType, lpStack)
+	}
+
+	// Legacy v0.5.1 mixed where + summarize group-by on dotted error fields.
+	legacyMixedSQL := `SELECT * FROM (SELECT q."error.type", COUNT(*) AS "c" FROM (SELECT * FROM (SELECT * FROM "events") AS q WHERE (q."error.stack" = ?)) AS q GROUP BY q."error.type") AS q LIMIT ?`
+	gotLegacyMixed, gotLegacyMixedArgs := normalizeDuckDBLQLPlan(legacyMixedSQL, []any{"stack-line-1", int64(10)})
+	rowsLegacyMixed, err := db.Query(gotLegacyMixed, gotLegacyMixedArgs...)
+	if err != nil {
+		t.Fatalf("legacy mixed where/group query failed in DuckDB: %v\nSQL: %s", err, gotLegacyMixed)
+	}
+	if !rowsLegacyMixed.Next() {
+		rowsLegacyMixed.Close()
+		t.Fatal("legacy mixed where/group query returned no rows")
+	}
+	var mixedType string
+	var mixedCount int64
+	if err := rowsLegacyMixed.Scan(&mixedType, &mixedCount); err != nil {
+		rowsLegacyMixed.Close()
+		t.Fatalf("scan legacy mixed row: %v", err)
+	}
+	rowsLegacyMixed.Close()
+	if mixedType != "PaymentGatewayTimeout" || mixedCount != 1 {
+		t.Fatalf("legacy mixed row = (%q, %d), want (PaymentGatewayTimeout, 1)", mixedType, mixedCount)
 	}
 
 	rows, err := db.Query(gotBin, gotArgs...)

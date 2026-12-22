@@ -11,7 +11,7 @@ func TestPIIAuditLogging(t *testing.T) {
 	tests := []struct {
 		name          string
 		config        Config
-		event         map[string]interface{}
+		event         map[string]any
 		expectedLogs  []string // Expected logged field paths
 		expectedCount int
 	}{
@@ -23,7 +23,7 @@ func TestPIIAuditLogging(t *testing.T) {
 					Blocklist: []string{"password", "api_key", "email"},
 				},
 			},
-			event: map[string]interface{}{
+			event: map[string]any{
 				"username": "john_doe",
 				"password": "secret123",
 				"email":    "john@example.com",
@@ -40,12 +40,12 @@ func TestPIIAuditLogging(t *testing.T) {
 					Blocklist: []string{"password", "phone"},
 				},
 			},
-			event: map[string]interface{}{
-				"user": map[string]interface{}{
+			event: map[string]any{
+				"user": map[string]any{
 					"name":     "Alice",
 					"password": "secret",
 				},
-				"contact": map[string]interface{}{
+				"contact": map[string]any{
 					"phone": "555-1234",
 					"email": "alice@example.com",
 				},
@@ -61,7 +61,7 @@ func TestPIIAuditLogging(t *testing.T) {
 					Allowlist: []string{"name", "email"},
 				},
 			},
-			event: map[string]interface{}{
+			event: map[string]any{
 				"name":     "Bob",
 				"email":    "bob@example.com",
 				"password": "secret",
@@ -78,7 +78,7 @@ func TestPIIAuditLogging(t *testing.T) {
 					Blocklist: []string{"password"},
 				},
 			},
-			event: map[string]interface{}{
+			event: map[string]any{
 				"password": "secret123",
 			},
 			expectedLogs:  []string{},
@@ -91,7 +91,7 @@ func TestPIIAuditLogging(t *testing.T) {
 			// Set up audit log capture
 			var (
 				mu       sync.Mutex
-				logCalls []map[string]interface{}
+				logCalls []map[string]any
 			)
 
 			cfg := tt.config
@@ -100,7 +100,7 @@ func TestPIIAuditLogging(t *testing.T) {
 				defer mu.Unlock()
 
 				if message == "pii_redacted" {
-					logCalls = append(logCalls, map[string]interface{}{
+					logCalls = append(logCalls, map[string]any{
 						"level":   level,
 						"message": message,
 						"fields":  fields,
@@ -134,7 +134,7 @@ func TestPIIAuditLogging(t *testing.T) {
 			// Verify expected fields were logged
 			loggedFields := make(map[string]bool)
 			for _, call := range logCalls {
-				fields := call["fields"].(map[string]interface{})
+				fields := call["fields"].(map[string]any)
 				if field, ok := fields["field"].(string); ok {
 					loggedFields[field] = true
 				}
@@ -153,7 +153,7 @@ func TestPIIAuditLogging(t *testing.T) {
 func TestAuditLogFormat(t *testing.T) {
 	var (
 		mu       sync.Mutex
-		logCalls []map[string]interface{}
+		logCalls []map[string]any
 	)
 
 	cfg := Config{
@@ -166,7 +166,7 @@ func TestAuditLogFormat(t *testing.T) {
 			defer mu.Unlock()
 
 			if message == "pii_redacted" {
-				logCalls = append(logCalls, map[string]interface{}{
+				logCalls = append(logCalls, map[string]any{
 					"level":   level,
 					"message": message,
 					"fields":  fields,
@@ -175,7 +175,7 @@ func TestAuditLogFormat(t *testing.T) {
 		},
 	}
 
-	event := map[string]interface{}{
+	event := map[string]any{
 		"username": "test_user",
 		"password": "secret123",
 	}
@@ -207,7 +207,7 @@ func TestAuditLogFormat(t *testing.T) {
 	}
 
 	// Check fields structure
-	fields, ok := call["fields"].(map[string]interface{})
+	fields, ok := call["fields"].(map[string]any)
 	if !ok {
 		t.Fatal("Fields is not a map")
 	}
@@ -242,7 +242,7 @@ func TestAuditLoggingMultipleRedactions(t *testing.T) {
 		},
 	}
 
-	event := map[string]interface{}{
+	event := map[string]any{
 		"username": "test_user",
 		"password": "secret123",
 		"token":    "abc123xyz",
@@ -307,16 +307,16 @@ func TestAuditLoggingWithNestedStructures(t *testing.T) {
 		},
 	}
 
-	event := map[string]interface{}{
-		"user": map[string]interface{}{
+	event := map[string]any{
+		"user": map[string]any{
 			"name":     "Alice",
 			"password": "secret",
-			"profile": map[string]interface{}{
+			"profile": map[string]any{
 				"ssn":   "123-45-6789",
 				"phone": "555-1234",
 			},
 		},
-		"settings": map[string]interface{}{
+		"settings": map[string]any{
 			"password": "new_secret",
 		},
 	}

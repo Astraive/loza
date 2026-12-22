@@ -190,9 +190,9 @@ func TestAdapterCoreMirrorsBoundFieldsAndNamespaces(t *testing.T) {
 	if !ok {
 		t.Fatal("scope namespace missing from mirrored event")
 	}
-	scopeFields, ok := scope.(map[string]interface{})
+	scopeFields, ok := scope.(map[string]any)
 	if !ok {
-		t.Fatalf("scope namespace = %T, want map[string]interface{}", scope)
+		t.Fatalf("scope namespace = %T, want map[string]any", scope)
 	}
 	if got := scopeFields["bound"]; got != "nested bound value" {
 		t.Fatalf("scope.bound = %v, want nested bound value", got)
@@ -267,9 +267,9 @@ func TestAdapterCoreSnapshotsBoundObjectFields(t *testing.T) {
 	if !ok {
 		t.Fatal("bound object missing from mirrored event")
 	}
-	fields, ok := value.(map[string]interface{})
+	fields, ok := value.(map[string]any)
 	if !ok {
-		t.Fatalf("bound object = %T, want map[string]interface{}", value)
+		t.Fatalf("bound object = %T, want map[string]any", value)
 	}
 	if got := fields["id"]; got != "at with" {
 		t.Fatalf("bound.id = %v, want at with", got)
@@ -292,9 +292,9 @@ func TestAdapterCoreSnapshotsPointerJSONOnBoundSliceElements(t *testing.T) {
 	if !ok {
 		t.Fatal("bound object missing from mirrored event")
 	}
-	fields, ok := value.(map[string]interface{})
+	fields, ok := value.(map[string]any)
 	if !ok {
-		t.Fatalf("bound object = %T, want map[string]interface{}", value)
+		t.Fatalf("bound object = %T, want map[string]any", value)
 	}
 	encoded, err := json.Marshal(fields["values"])
 	if err != nil {
@@ -307,7 +307,7 @@ func TestAdapterCoreSnapshotsPointerJSONOnBoundSliceElements(t *testing.T) {
 
 func TestAdapterCoreSnapshotsBoundAnyMap(t *testing.T) {
 	logger, store, _ := configureMirroringTest(t)
-	value := map[string]interface{}{"state": "at with"}
+	value := map[string]any{"state": "at with"}
 	bound := logger.With(zap.Any("metadata", value))
 	value["state"] = "after with"
 	value["added"] = true
@@ -319,9 +319,9 @@ func TestAdapterCoreSnapshotsBoundAnyMap(t *testing.T) {
 	if !ok {
 		t.Fatal("bound metadata missing from mirrored event")
 	}
-	fields, ok := got.(map[string]interface{})
+	fields, ok := got.(map[string]any)
 	if !ok {
-		t.Fatalf("metadata = %T, want map[string]interface{}", got)
+		t.Fatalf("metadata = %T, want map[string]any", got)
 	}
 	if fields["state"] != "at with" {
 		t.Fatalf("metadata.state = %v, want at with", fields["state"])
@@ -457,7 +457,7 @@ func TestAdapterCoreSnapshotsNestedObjectMarshalErrorAtWith(t *testing.T) {
 	if !errorOK || got != want {
 		t.Fatalf("rootError = %v (present=%v), want %q", got, errorOK, want)
 	}
-	fields, ok := root.(map[string]interface{})
+	fields, ok := root.(map[string]any)
 	if !rootOK || !ok || fields["sibling"] != "preserved" {
 		t.Fatalf("root = %#v (present=%v), want partial sibling object", root, rootOK)
 	}
@@ -467,7 +467,7 @@ func TestAdapterCoreSnapshotsNestedObjectMarshalErrorAtWith(t *testing.T) {
 	if fields["nilBinary"] != nil {
 		t.Fatalf("root.nilBinary = %#v, want null", fields["nilBinary"])
 	}
-	payload, ok := fields["payload"].(map[string]interface{})
+	payload, ok := fields["payload"].(map[string]any)
 	if !ok || payload["required"] != "retained" {
 		t.Fatalf("root.payload = %#v, want retained required field", fields["payload"])
 	}
@@ -631,9 +631,9 @@ func TestAdapterCorePreservesInlineNamespaceForLaterBoundFields(t *testing.T) {
 	if !ok {
 		t.Fatal("scope namespace missing from mirrored event")
 	}
-	fields, ok := scope.(map[string]interface{})
+	fields, ok := scope.(map[string]any)
 	if !ok {
-		t.Fatalf("scope namespace = %T, want map[string]interface{}", scope)
+		t.Fatalf("scope namespace = %T, want map[string]any", scope)
 	}
 	if fields["inline"] != "bound" || fields["id"] != "entry" {
 		t.Fatalf("scope fields = %#v, want inline=bound and id=entry", fields)
@@ -699,7 +699,7 @@ func TestAdapterCoreRetainsBoundObjectMarshalError(t *testing.T) {
 	if !ok {
 		t.Fatal("partial object missing from mirrored event")
 	}
-	fields, ok := broken.(map[string]interface{})
+	fields, ok := broken.(map[string]any)
 	if !ok || fields["partial"] != "kept" {
 		t.Fatalf("broken = %#v, want partial field kept", broken)
 	}
@@ -719,7 +719,7 @@ func TestAdapterCoreRetainsEntryObjectMarshalError(t *testing.T) {
 	if !ok {
 		t.Fatal("partial object missing from mirrored event")
 	}
-	fields, ok := broken.(map[string]interface{})
+	fields, ok := broken.(map[string]any)
 	if !ok || fields["partial"] != "kept" {
 		t.Fatalf("broken = %#v, want partial field kept", broken)
 	}
@@ -731,7 +731,7 @@ type cloneTestPayload struct {
 }
 
 func TestCloneZapValueCopiesNestedStructsAndCycles(t *testing.T) {
-	source := map[string]interface{}{}
+	source := map[string]any{}
 	source["self"] = source
 	payload := cloneTestPayload{
 		Fields: map[string][]string{"items": {"before"}},
@@ -739,8 +739,8 @@ func TestCloneZapValueCopiesNestedStructsAndCycles(t *testing.T) {
 	}
 	source["payload"] = payload
 
-	cloned := cloneZapValue(source).(map[string]interface{})
-	self := cloned["self"].(map[string]interface{})
+	cloned := cloneZapValue(source).(map[string]any)
+	self := cloned["self"].(map[string]any)
 	if reflect.ValueOf(self).Pointer() != reflect.ValueOf(cloned).Pointer() {
 		t.Fatal("cyclic map reference was not preserved")
 	}

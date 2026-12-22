@@ -333,7 +333,7 @@ func (a *Analyzer) synthesizeCoOccurrence(ctx context.Context, events []*models.
 				ToNodeID:   to.ID,
 				Type:       models.EdgeTypeCoOccurred,
 				Weight:     weight,
-				Attributes: map[string]interface{}{
+				Attributes: map[string]any{
 					"time_delta_seconds": timeDelta,
 					"window_seconds":     windowSeconds,
 				},
@@ -417,7 +417,7 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 				ToNodeID:   event.ID,
 				Type:       models.EdgeTypeDeploymentAdjacent,
 				Weight:     weight,
-				Attributes: map[string]interface{}{
+				Attributes: map[string]any{
 					"deploy_service":   deploy.Service,
 					"affected_service": event.Service,
 					"seconds_after":    int(timeSinceDeploy.Seconds()),

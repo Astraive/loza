@@ -5,14 +5,14 @@ import (
 )
 
 type CausalEvent struct {
-	EventID       string                 `json:"event_id"`
-	Timestamp     time.Time              `json:"timestamp"`
-	Kind          string                 `json:"kind"`
-	Service       string                 `json:"service"`
-	Description   string                 `json:"description"`
-	Attributes    map[string]interface{} `json:"attributes"`
-	CausalEdge    string                 `json:"causal_edge"`
-	SignalDensity float64                `json:"signal_density"`
+	EventID       string         `json:"event_id"`
+	Timestamp     time.Time      `json:"timestamp"`
+	Kind          string         `json:"kind"`
+	Service       string         `json:"service"`
+	Description   string         `json:"description"`
+	Attributes    map[string]any `json:"attributes"`
+	CausalEdge    string         `json:"causal_edge"`
+	SignalDensity float64        `json:"signal_density"`
 }
 
 type RemediationAction struct {

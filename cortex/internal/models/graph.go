@@ -25,12 +25,12 @@ var validNodeTypes = map[NodeType]bool{
 }
 
 type Node struct {
-	ID         string                 `json:"id" db:"id"`
-	Type       NodeType               `json:"type" db:"type"`
-	Label      string                 `json:"label" db:"label"`
-	Attributes map[string]interface{} `json:"attributes" db:"attributes"`
-	CreatedAt  time.Time              `json:"created_at" db:"created_at"`
-	UpdatedAt  time.Time              `json:"updated_at" db:"updated_at"`
+	ID         string         `json:"id" db:"id"`
+	Type       NodeType       `json:"type" db:"type"`
+	Label      string         `json:"label" db:"label"`
+	Attributes map[string]any `json:"attributes" db:"attributes"`
+	CreatedAt  time.Time      `json:"created_at" db:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at" db:"updated_at"`
 }
 
 func (n *Node) Validate() error {
@@ -85,13 +85,13 @@ var validEdgeTypes = map[EdgeType]bool{
 }
 
 type Edge struct {
-	ID         string                 `json:"id" db:"id"`
-	FromNodeID string                 `json:"from_node_id" db:"from_node_id"`
-	ToNodeID   string                 `json:"to_node_id" db:"to_node_id"`
-	Type       EdgeType               `json:"type" db:"type"`
-	Weight     float64                `json:"weight" db:"weight"`
-	Attributes map[string]interface{} `json:"attributes" db:"attributes"`
-	CreatedAt  time.Time              `json:"created_at" db:"created_at"`
+	ID         string         `json:"id" db:"id"`
+	FromNodeID string         `json:"from_node_id" db:"from_node_id"`
+	ToNodeID   string         `json:"to_node_id" db:"to_node_id"`
+	Type       EdgeType       `json:"type" db:"type"`
+	Weight     float64        `json:"weight" db:"weight"`
+	Attributes map[string]any `json:"attributes" db:"attributes"`
+	CreatedAt  time.Time      `json:"created_at" db:"created_at"`
 }
 
 func (e *Edge) Validate() error {

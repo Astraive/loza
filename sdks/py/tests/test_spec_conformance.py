@@ -239,7 +239,14 @@ def test_collector_ack_behavior_manifest_fixtures() -> None:
         assert list(collector_validator.iter_errors(fixture["response"])) == []
         server, url, _ = _serve_sequence([(fixture["http_status"], json.dumps(fixture["response"]).encode("utf-8"))])
         try:
-            sink = HTTPBatchSink(url, service="checkout", retries=0, base_delay=0.0, batch_size=1)
+            sink = HTTPBatchSink(
+                url,
+                service="checkout",
+                retries=0,
+                base_delay=0.0,
+                batch_size=1,
+                flush_interval_ms=0,
+            )
             if fixture["expected"]["outcome"] == "success":
                 sink.write(sample_event)
             else:

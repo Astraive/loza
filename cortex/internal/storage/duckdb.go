@@ -347,7 +347,7 @@ func (s *DuckDBEventStore) findGroupAnchorIDs(ctx context.Context, groupCol stri
 		chunk := unique[start:end]
 
 		placeholders := make([]string, len(chunk))
-		args := make([]interface{}, len(chunk))
+		args := make([]any, len(chunk))
 		for i, id := range chunk {
 			placeholders[i] = "?"
 			args[i] = id
@@ -430,7 +430,7 @@ func (s *DuckDBEventStore) DistinctEventNames(ctx context.Context) ([]string, er
 
 func (s *DuckDBEventStore) ListLifecycleSummaries(ctx context.Context, filter *LifecycleFilter) ([]*models.LifecycleSummary, int, error) {
 	where := "WHERE 1=1"
-	var args []interface{}
+	var args []any
 	if filter != nil {
 		if filter.Service != "" {
 			where += " AND service = ?"
@@ -557,7 +557,7 @@ func (s *DuckDBTopologyStore) GetAliasesBatch(ctx context.Context, aliases []str
 		chunk := unique[start:end]
 
 		placeholders := make([]string, len(chunk))
-		args := make([]interface{}, len(chunk))
+		args := make([]any, len(chunk))
 		for i, alias := range chunk {
 			placeholders[i] = "?"
 			args[i] = alias
@@ -1013,7 +1013,7 @@ func (s *DuckDBGraphStore) Traverse(ctx context.Context, startNodeID string, opt
 		// Add node if not seen
 		if !seenNodes[nodeID] {
 			seenNodes[nodeID] = true
-			nodeAttrs := make(map[string]interface{})
+			nodeAttrs := make(map[string]any)
 			if err := json.Unmarshal(nodeAttrsJSON, &nodeAttrs); err != nil {
 				log.Warn().Err(err).Msg("failed to unmarshal node attrs JSON")
 			}
@@ -1028,7 +1028,7 @@ func (s *DuckDBGraphStore) Traverse(ctx context.Context, startNodeID string, opt
 		}
 
 		// Add edge
-		edgeAttrs := make(map[string]interface{})
+		edgeAttrs := make(map[string]any)
 		if err := json.Unmarshal(edgeAttrsJSON, &edgeAttrs); err != nil {
 			log.Warn().Err(err).Msg("failed to unmarshal edge attrs JSON")
 		}

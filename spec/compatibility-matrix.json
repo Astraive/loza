@@ -16,7 +16,8 @@
     "lql": {
       "repository": "Astraive/lql",
       "version": "0.5.1",
-      "ref": "main",
+      "ref": "ba6e02ccf29a1bd114dd23f3ca12e73233ad958a",
+      "ref_notes": "Temporary immutable pin to reviewed Astraive/lql PR #180 commit (reconciled schemas/loza-v1.json); restore to \"main\" after Astraive/lql#180 merges.",
       "manifest": "lql.yaml",
       "protocol_version": 1,
       "language_version": "0.1",

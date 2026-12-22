@@ -552,11 +552,11 @@ func TestGraphQLExecutesNamedOperationAliasesAndSelectionSets(t *testing.T) {
 	if len(result.Errors) != 0 {
 		t.Fatalf("unexpected GraphQL errors: %+v", result.Errors)
 	}
-	data, ok := result.Data.(map[string]interface{})
+	data, ok := result.Data.(map[string]any)
 	if !ok {
 		t.Fatalf("unexpected GraphQL data: %#v", result.Data)
 	}
-	chosen, ok := data["chosen"].(map[string]interface{})
+	chosen, ok := data["chosen"].(map[string]any)
 	if !ok || chosen["shape"] != "second" {
 		t.Fatalf("unexpected aliased selection: %#v", data)
 	}
@@ -694,7 +694,7 @@ func newRemediationTestServer(t *testing.T) (*GraphQLServer, *remediationMatcher
 func TestRemediationSuggestionsScopeSearchToIncidentSignature(t *testing.T) {
 	server, match := newRemediationTestServer(t)
 
-	suggestions, err := server.handleRemediationSuggestions(context.Background(), map[string]interface{}{
+	suggestions, err := server.handleRemediationSuggestions(context.Background(), map[string]any{
 		"incidentId": "inc-1",
 	})
 	if err != nil {
@@ -707,7 +707,7 @@ func TestRemediationSuggestionsScopeSearchToIncidentSignature(t *testing.T) {
 		t.Fatalf("FindSimilar scoped to %v, want [sig-1]", match.queriedSignatures)
 	}
 
-	got, ok := suggestions.([]map[string]interface{})
+	got, ok := suggestions.([]map[string]any)
 	if !ok || len(got) != 1 {
 		t.Fatalf("unexpected suggestions: %#v", suggestions)
 	}
@@ -723,16 +723,16 @@ func TestRemediationSuggestionsScopeSearchToIncidentSignature(t *testing.T) {
 func TestRemediationSuggestionsAreIncidentSpecific(t *testing.T) {
 	server, _ := newRemediationTestServer(t)
 
-	first, err := server.handleRemediationSuggestions(context.Background(), map[string]interface{}{"incidentId": "inc-1"})
+	first, err := server.handleRemediationSuggestions(context.Background(), map[string]any{"incidentId": "inc-1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := server.handleRemediationSuggestions(context.Background(), map[string]interface{}{"incidentId": "inc-2"})
+	second, err := server.handleRemediationSuggestions(context.Background(), map[string]any{"incidentId": "inc-2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstAction := first.([]map[string]interface{})[0]["action"]
-	secondAction := second.([]map[string]interface{})[0]["action"]
+	firstAction := first.([]map[string]any)[0]["action"]
+	secondAction := second.([]map[string]any)[0]["action"]
 	if firstAction == secondAction {
 		t.Fatalf("distinct incidents returned identical action %q", firstAction)
 	}
@@ -752,16 +752,16 @@ func TestGraphQLRemediationSuggestionsReturnIncidentSpecificAction(t *testing.T)
 	if len(result.Errors) != 0 {
 		t.Fatalf("unexpected GraphQL errors: %+v", result.Errors)
 	}
-	data := result.Data.(map[string]interface{})
-	suggestions := data["remediationSuggestions"].([]interface{})
+	data := result.Data.(map[string]any)
+	suggestions := data["remediationSuggestions"].([]any)
 	if len(suggestions) != 1 {
 		t.Fatalf("unexpected suggestions: %#v", suggestions)
 	}
-	suggestion := suggestions[0].(map[string]interface{})
+	suggestion := suggestions[0].(map[string]any)
 	if suggestion["action"] != "rollback-deploy" {
 		t.Fatalf("action = %v, want rollback-deploy", suggestion["action"])
 	}
-	signature := suggestion["signature"].(map[string]interface{})
+	signature := suggestion["signature"].(map[string]any)
 	if signature["signature_id"] != "sig-1" {
 		t.Fatalf("signature_id = %v, want sig-1", signature["signature_id"])
 	}
@@ -840,7 +840,7 @@ func TestHandleSimilarIncidentsRanksBySimilarityToTarget(t *testing.T) {
 		}},
 	}
 
-	got, err := server.handleSimilarIncidents(context.Background(), map[string]interface{}{"incidentId": "inc-target"})
+	got, err := server.handleSimilarIncidents(context.Background(), map[string]any{"incidentId": "inc-target"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -875,7 +875,7 @@ func TestHandleSimilarIncidentsWithoutSignatureReturnsEmpty(t *testing.T) {
 		match:      &similarIncidentMatcher{},
 	}
 
-	got, err := server.handleSimilarIncidents(context.Background(), map[string]interface{}{"incidentId": "inc-target"})
+	got, err := server.handleSimilarIncidents(context.Background(), map[string]any{"incidentId": "inc-target"})
 	if err != nil {
 		t.Fatal(err)
 	}

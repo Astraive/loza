@@ -47,6 +47,13 @@ DEFAULT_BLOCK_TIMEOUT_MS = 1000
 VALID_OVERFLOW_POLICIES = {"drop-oldest", "drop-newest", "block"}
 
 
+def _set_header_case_insensitive(headers: dict[str, str], name: str, value: str) -> None:
+    target = name.lower()
+    for existing in [key for key in headers if key.lower() == target]:
+        del headers[existing]
+    headers[name] = value
+
+
 @dataclass(slots=True)
 class HTTPBatchSink:
     """Collector HTTP batch sink.
@@ -230,7 +237,9 @@ class HTTPBatchSink:
 
     def write_batch(self, encoded_events: Iterable[str]) -> None:
         events_list = list(encoded_events)
-        headers: dict[str, str] = dict(self.headers)
+        headers: dict[str, str] = {}
+        for key, value in self.headers.items():
+            _set_header_case_insensitive(headers, key, value)
 
         if self.ndjson:
             if not events_list:
@@ -241,16 +250,17 @@ class HTTPBatchSink:
             for encoded in events_list:
                 _decode_event(encoded)
             payload = "\n".join(e.rstrip() for e in events_list).encode("utf-8")
-            headers["content-type"] = "application/x-ndjson"
+            _set_header_case_insensitive(headers, "content-type", "application/x-ndjson")
         else:
             payload = _build_ingest_body(events_list, self.sdk_name, self.sdk_version, self.service)
-            headers["content-type"] = "application/json"
+            _set_header_case_insensitive(headers, "content-type", "application/json")
 
         if self.enable_compression:
             payload = gzip_mod.compress(payload)
-            headers["content-encoding"] = "gzip"
+            _set_header_case_insensitive(headers, "content-encoding", "gzip")
 
-        headers.update(self._auth_headers())
+        for key, value in self._auth_headers().items():
+            _set_header_case_insensitive(headers, key, value)
 
         req = urllib.request.Request(self.endpoint, data=payload, headers=headers, method="POST")
         last_error: Exception | None = None

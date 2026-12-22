@@ -43,7 +43,7 @@ def test_collector_ack_behavior_fixtures() -> None:
         fixture = json.loads(path.read_text())
         server, url = _serve(fixture["http_status"], json.dumps(fixture["response"]).encode("utf-8"))
         try:
-            sink = HTTPBatchSink(url, service="checkout", batch_size=1)
+            sink = HTTPBatchSink(url, service="checkout", batch_size=1, flush_interval_ms=0)
             if fixture["expected"]["outcome"] == "success":
                 sink.write(
                     '{"event_id":"evt_1","service":"checkout","event":"payment.completed","schema_version":"v1","event_version":"v1","timestamp":"2026-01-01T00:00:00Z","kind":"event"}'

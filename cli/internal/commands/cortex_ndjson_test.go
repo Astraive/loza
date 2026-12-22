@@ -51,7 +51,7 @@ func TestParseNDJSONFileReportsMalformedLines(t *testing.T) {
 		`{"id":`,
 	)
 
-	var events []map[string]interface{}
+	var events []map[string]any
 	var err error
 	stderr := captureStderrForTest(t, func() {
 		events, err = parseNDJSONFile(path)

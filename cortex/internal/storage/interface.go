@@ -32,7 +32,7 @@ type LifecycleData struct {
 	Groups          []*models.EventGroup
 	Timers          []*models.EventTimer
 	Links           []*models.EventLink
-	Attrs           map[string]interface{}
+	Attrs           map[string]any
 }
 
 type Storage interface {

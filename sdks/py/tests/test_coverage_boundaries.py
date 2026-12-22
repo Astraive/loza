@@ -434,6 +434,7 @@ def test_redaction_sampling_and_schemas_cover_boundaries() -> None:
     assert sampler.sample_by_outcome("error")(ctx) and sampler.should_sample(sampler.sample_all(), ctx)
     assert sampler.allow_fields("feature", "missing")(ctx) is False and sampler.block_fields("missing")(ctx)
 
+    ctx.finished_at = ctx.started_at + timedelta(seconds=1)
     view = schema.EventView(ctx)
     assert view.id() == ctx.event_id and view.name() == "test.event" and view.service() == "checkout"
     assert view.kind() == "event" and view.level() == "info" and view.outcome() == "error"
@@ -610,7 +611,7 @@ def test_http_batch_auth_and_response_paths(monkeypatch: pytest.MonkeyPatch) -> 
         httpbatch_module, "_open_with_redirect_guard", lambda *_args, **_kwargs: (_ for _ in ()).throw(URLError("down"))
     )
     with pytest.raises(RuntimeError, match="collector send failed"):
-        HTTPBatchSink("https://collector/events", retries=0, batch_size=1).write(
+        HTTPBatchSink("https://collector/events", retries=0, batch_size=1, flush_interval_ms=0).write(
             '{"timestamp":"2025-01-01T00:00:00Z","schema_version":"v1","event_version":"v1","event_id":"e","service":"s","event":"x","kind":"event"}'
         )
 

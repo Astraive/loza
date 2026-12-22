@@ -445,7 +445,7 @@ func Append(ctx context.Context, attrs ...Attr) error {
 }
 
 // Add appends a value to an array field on the event in ctx.
-func Add(ctx context.Context, key string, value interface{}) error {
+func Add(ctx context.Context, key string, value any) error {
 	return Default().Add(ctx, key, value)
 }
 

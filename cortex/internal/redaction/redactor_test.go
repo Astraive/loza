@@ -20,7 +20,7 @@ func TestRedactMapFailsClosedForEmptyAndUnknownModes(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			input := map[string]interface{}{
+			input := map[string]any{
 				"message":  "contact alice@example.com today",
 				"password": "hunter2",
 			}
@@ -43,7 +43,7 @@ func TestRedactMapFailsClosedForEmptyAndUnknownModes(t *testing.T) {
 func TestNewWithConfigUnknownModeUsesEnforcePatterns(t *testing.T) {
 	r := NewWithConfig(Config{Mode: Mode("not-a-mode")})
 
-	output := r.RedactMap(map[string]interface{}{"message": "request came from 10.0.0.1"})
+	output := r.RedactMap(map[string]any{"message": "request came from 10.0.0.1"})
 
 	if got, _ := output["message"].(string); strings.Contains(got, "10.0.0.1") {
 		t.Errorf("IP was left unredacted: %q", got)
@@ -81,7 +81,7 @@ func TestConstructorsNormalizeMode(t *testing.T) {
 // documented detect-and-log (no mutation) behavior.
 func TestModeLogRemainsObserveOnly(t *testing.T) {
 	r := NewWithConfig(Config{Mode: ModeLog})
-	input := map[string]interface{}{"message": "contact bob@example.com"}
+	input := map[string]any{"message": "contact bob@example.com"}
 
 	output := r.RedactMap(input)
 
@@ -93,7 +93,7 @@ func TestModeLogRemainsObserveOnly(t *testing.T) {
 // TestRedactMapZeroValueAndNilReceiver checks defensive behavior for a
 // manually constructed zero-value Redactor and a nil receiver.
 func TestRedactMapZeroValueAndNilReceiver(t *testing.T) {
-	input := map[string]interface{}{"password": "hunter2"}
+	input := map[string]any{"password": "hunter2"}
 
 	if got, _ := (&Redactor{}).RedactMap(input)["password"].(string); got != "[REDACTED]" {
 		t.Errorf("zero-value redactor left sensitive field unredacted: %q", got)
@@ -140,7 +140,7 @@ func TestNewWithConfigNormalizesBlocklistViaRedactMap(t *testing.T) {
 		Blocklist: []string{"ApiKey"},
 	})
 
-	data := map[string]interface{}{
+	data := map[string]any{
 		"X-ApiKey": "topsecret",
 		"name":     "harmless",
 	}
@@ -180,7 +180,7 @@ func TestRedactMultiPatternString(t *testing.T) {
 		t.Errorf("RedactString() = %q, want %q", got, want)
 	}
 
-	mapped := r.RedactMap(map[string]interface{}{"message": input})
+	mapped := r.RedactMap(map[string]any{"message": input})
 	if mapped["message"] != want {
 		t.Errorf("RedactMap()[\"message\"] = %q, want %q", mapped["message"], want)
 	}
@@ -198,7 +198,7 @@ func TestModeDisabledPassThrough(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			input := map[string]interface{}{
+			input := map[string]any{
 				"email":         "alice@example.com",
 				"password":      "hunter2",
 				"custom_secret": "top-secret",

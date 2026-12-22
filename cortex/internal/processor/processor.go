@@ -173,7 +173,7 @@ func (p *EventProcessor) ProcessJSONL(ctx context.Context, reader io.Reader) err
 			line = bytes.TrimSuffix(line, []byte{'\n'})
 			line = bytes.TrimSuffix(line, []byte{'\r'})
 			if len(line) > 0 {
-				var rawEvent map[string]interface{}
+				var rawEvent map[string]any
 				if err := json.Unmarshal(line, &rawEvent); err != nil {
 					return fmt.Errorf("%w at line %d: failed to parse JSON: %w", ErrInvalidEvent, lineNum, err)
 				}
@@ -208,7 +208,7 @@ func (p *EventProcessor) normalizeEvent(event *models.Event) *models.Event {
 		normalized.CreatedAt = time.Now()
 	}
 	if normalized.Raw == nil {
-		normalized.Raw = make(map[string]interface{})
+		normalized.Raw = make(map[string]any)
 	}
 	if p.redactor != nil {
 		normalized.Raw = p.redactor.RedactMap(normalized.Raw)
@@ -892,7 +892,7 @@ func (p *EventProcessor) ensureLinkTargetsForEdges(
 				ID:    link.Target,
 				Type:  models.NodeTypeLog,
 				Label: link.Target,
-				Attributes: map[string]interface{}{
+				Attributes: map[string]any{
 					"placeholder": true,
 					"link_type":   link.Type,
 				},

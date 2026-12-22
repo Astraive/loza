@@ -521,7 +521,7 @@ func (s *PostgresEventStore) DistinctEventNames(ctx context.Context) ([]string, 
 
 func (s *PostgresEventStore) ListLifecycleSummaries(ctx context.Context, filter *LifecycleFilter) ([]*models.LifecycleSummary, int, error) {
 	where := "WHERE 1=1"
-	var args []interface{}
+	var args []any
 	argIdx := 1
 
 	if filter != nil {

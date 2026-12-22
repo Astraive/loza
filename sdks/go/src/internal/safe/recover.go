@@ -27,8 +27,8 @@ func SafeGo(fn func()) {
 // recovered panic value (and its error identity, when it implements error)
 // and the stack captured at the point of recovery.
 type PanicError struct {
-	Value interface{} // the value passed to panic
-	Stack []byte      // stack trace captured when the panic was recovered
+	Value any    // the value passed to panic
+	Stack []byte // stack trace captured when the panic was recovered
 }
 
 // Error implements error while preserving the historical "panic: <value>"

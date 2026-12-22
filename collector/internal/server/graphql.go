@@ -112,21 +112,21 @@ func (s *GraphQLServer) Start(ctx context.Context) error {
 		Fields: graphql.Fields{
 			"health": &graphql.Field{
 				Type: graphql.Boolean,
-				Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				Resolve: func(p graphql.ResolveParams) (any, error) {
 					return s.state.IsHealthy(), nil
 				},
 			},
 			"ready": &graphql.Field{
 				Type: graphql.Boolean,
-				Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				Resolve: func(p graphql.ResolveParams) (any, error) {
 					return s.state.IsReady(), nil
 				},
 			},
 			"metrics": &graphql.Field{
 				Type: metricsType,
-				Resolve: func(p graphql.ResolveParams) (interface{}, error) {
+				Resolve: func(p graphql.ResolveParams) (any, error) {
 					m := s.state.GetMetrics()
-					return map[string]interface{}{
+					return map[string]any{
 						"requestsTotal":   m.RequestsTotal,
 						"requestsAuthErr": m.RequestsAuthErr,
 						"requestsLimited": m.RequestsLimited,
@@ -174,9 +174,9 @@ func (s *GraphQLServer) newHandler(schema graphql.Schema) http.Handler {
 		r.Body = http.MaxBytesReader(w, r.Body, maxGraphQLBodyBytes)
 
 		var req struct {
-			Query         string                 `json:"query"`
-			OperationName string                 `json:"operationName"`
-			Variables     map[string]interface{} `json:"variables"`
+			Query         string         `json:"query"`
+			OperationName string         `json:"operationName"`
+			Variables     map[string]any `json:"variables"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			var maxBytesErr *http.MaxBytesError
@@ -271,9 +271,9 @@ func (s *GraphQLServer) handler(schema graphql.Schema) http.Handler {
 }
 
 type graphQLRequest struct {
-	Query         string                 `json:"query"`
-	OperationName string                 `json:"operationName"`
-	Variables     map[string]interface{} `json:"variables"`
+	Query         string         `json:"query"`
+	OperationName string         `json:"operationName"`
+	Variables     map[string]any `json:"variables"`
 }
 
 // serveGraphQL handles a single GraphQL request or a batch of them. A batch is

@@ -93,7 +93,7 @@ func UnaryAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret []
 	}
 	rateLimiter := NewKeyRateLimiter()
 
-	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		authCtx, err := grpcAuthenticate(ctx, store, cache, serverSecret, rateLimiter, ac.allowLocalDevKeys, ac.trustedProxies)
 		if err != nil {
 			return nil, err
@@ -121,7 +121,7 @@ func StreamAuthInterceptor(store KeyStore, cache *MemoryKeyCache, serverSecret [
 	}
 	rateLimiter := NewKeyRateLimiter()
 
-	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		authCtx, err := grpcAuthenticate(ss.Context(), store, cache, serverSecret, rateLimiter, ac.allowLocalDevKeys, ac.trustedProxies)
 		if err != nil {
 			return err

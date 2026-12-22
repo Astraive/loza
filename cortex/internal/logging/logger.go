@@ -64,7 +64,7 @@ func (l *Logger) Debug(msg string) {
 }
 
 // Debugf logs a formatted debug message
-func (l *Logger) Debugf(format string, args ...interface{}) {
+func (l *Logger) Debugf(format string, args ...any) {
 	l.logger.Debug().Msgf(format, args...)
 }
 
@@ -74,7 +74,7 @@ func (l *Logger) Info(msg string) {
 }
 
 // Infof logs a formatted info message
-func (l *Logger) Infof(format string, args ...interface{}) {
+func (l *Logger) Infof(format string, args ...any) {
 	l.logger.Info().Msgf(format, args...)
 }
 
@@ -84,7 +84,7 @@ func (l *Logger) Warn(msg string) {
 }
 
 // Warnf logs a formatted warning message
-func (l *Logger) Warnf(format string, args ...interface{}) {
+func (l *Logger) Warnf(format string, args ...any) {
 	l.logger.Warn().Msgf(format, args...)
 }
 
@@ -94,7 +94,7 @@ func (l *Logger) Error(msg string) {
 }
 
 // Errorf logs a formatted error message
-func (l *Logger) Errorf(format string, args ...interface{}) {
+func (l *Logger) Errorf(format string, args ...any) {
 	l.logger.Error().Msgf(format, args...)
 }
 
@@ -104,12 +104,12 @@ func (l *Logger) ErrorWithErr(err error, msg string) {
 }
 
 // WithField returns a logger with an additional field
-func (l *Logger) WithField(key string, value interface{}) *Logger {
+func (l *Logger) WithField(key string, value any) *Logger {
 	return &Logger{logger: l.logger.With().Interface(key, value).Logger()}
 }
 
 // WithFields returns a logger with additional fields
-func (l *Logger) WithFields(fields map[string]interface{}) *Logger {
+func (l *Logger) WithFields(fields map[string]any) *Logger {
 	ctx := l.logger.With()
 	for k, v := range fields {
 		ctx = ctx.Interface(k, v)
