@@ -804,7 +804,22 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		},
 		queryDB:         db,
 		queryConnection: conn,
-		lqlCompiler:     &eventsRecordingLQLCompiler{},
+		lqlCompiler: &eventsRecordingLQLCompiler{
+			compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+				if eventID, ok := req.Parameters["event_id"]; ok {
+					return ParameterizedPlan{
+						SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
+						Args:  []any{req.Scope.Collector, req.Scope.Environment, eventID.Value, req.Limit},
+						Limit: req.Limit,
+					}, nil
+				}
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			},
+		},
 	}
 
 	mux := http.NewServeMux()
@@ -855,10 +870,32 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 	})
 
 	t.Run("export_and_debug_succeed_with_lql_disabled", func(t *testing.T) {
-		state.lqlCompiler = nil
+		exportState := &collectorState{
+			cfg: collectorConfig{
+				authEnabled: false,
+				duckDBTable: "events",
+			},
+			queryDB:         db,
+			queryConnection: conn,
+		}
+		exportMux := http.NewServeMux()
+		exportMux.HandleFunc("POST /lql/query", withScope(exportState.HandleLQLQuery))
+		exportMux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(exportState.HandleLQLQuery))
+		exportMux.HandleFunc("POST /query", withScope(exportState.HandleQuery))
+		exportMux.HandleFunc("POST /collectors/{collector}/query", withScope(exportState.HandleQuery))
+		exportSrv := httptest.NewServer(exportMux)
+		defer exportSrv.Close()
+
+		exportCfgPath := filepath.Join(t.TempDir(), "loza-cli-export.yaml")
+		if err := os.WriteFile(exportCfgPath, []byte("collector_url: "+exportSrv.URL+"\n"), 0o600); err != nil {
+			t.Fatalf("write export cli config: %v", err)
+		}
 
 		exportPath := filepath.Join(t.TempDir(), "events.ndjson")
-		out, err := runCLI("export", "--output", exportPath)
+		exportCmd := exec.Command(cliBin, "export", "--output", exportPath)
+		exportCmd.Dir = cliDir
+		exportCmd.Env = append(os.Environ(), "LOZA_CLI_CONFIG="+exportCfgPath)
+		out, err := exportCmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("loza export failed with lql disabled: %v\n%s", err, string(out))
 		}
@@ -884,23 +921,6 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 		if exported != 2 {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
-		}
-
-		state.lqlCompiler = &eventsRecordingLQLCompiler{
-			compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
-				if eventID, ok := req.Parameters["event_id"]; ok {
-					return ParameterizedPlan{
-						SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
-						Args:  []any{req.Scope.Collector, req.Scope.Environment, eventID.Value, req.Limit},
-						Limit: req.Limit,
-					}, nil
-				}
-				return ParameterizedPlan{
-					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
-					Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
-					Limit: req.Limit,
-				}, nil
-			},
 		}
 
 		debugOut, err := runCLI("debug", "event", "a-1")
