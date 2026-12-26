@@ -29,10 +29,13 @@ loza init [path]
 |---|---|
 | `--validation-mode` | Validation mode: `off`, `warn`, `enforce`, `quarantine` |
 | `--force` | Overwrite the target file if it already exists |
+| `--collector-config` | Path to write a minimal local collector config (default: `loza.local.yaml` in standalone mode; `none` to skip) |
+| `--sdk` | Print a copy-pasteable SDK snippet (`go`, `python`, `py`, `rust`, `js`) |
 
 **Example**
 
 ```bash
+loza init --sdk go
 loza init --validation-mode warn --force ./my-project/.loza-cli.yaml
 ```
 
@@ -460,6 +463,7 @@ loza doctor
 | `--metrics` | Check metrics endpoints (default: `true`) |
 | `--cortex` | Run Cortex checks even if Cortex is not configured (default: `false`) |
 | `--probe-ingest` | Send a synthetic probe event to `POST /events` (default: `false`) |
+| `--monorepo` | Run monorepo repository path checks even in standalone mode (default: `false`) |
 
 **Example**
 
@@ -467,6 +471,7 @@ loza doctor
 loza doctor --verbose
 loza doctor --metrics=false
 loza doctor --cortex --probe-ingest
+loza doctor --monorepo
 ```
 
 ---

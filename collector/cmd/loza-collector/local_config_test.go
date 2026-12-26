@@ -230,3 +230,113 @@ func TestDevModeDiscoversLQLBinaryFromPath(t *testing.T) {
 		t.Fatalf("lqlBinary = %q, want %q", cfg.lqlBinary, fakeLQL)
 	}
 }
+
+func TestConfigFlagAliasAndConflictRejection(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+
+	path := filepath.Join("..", "..", "configs", "loza.local.yaml")
+
+	cfg, err := loadCollectorConfigFromArgs([]string{"--config", path})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs(--config %s): %v", path, err)
+	}
+	if cfg.configFile != path {
+		t.Fatalf("configFile = %q, want %q", cfg.configFile, path)
+	}
+	if cfg.authEnabled {
+		t.Fatal("expected authEnabled=false from --config loza.local.yaml")
+	}
+
+	// Matching -c and --config values should succeed.
+	cfgBoth, err := loadCollectorConfigFromArgs([]string{"-c", path, "--config", path})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs matching -c and --config: %v", err)
+	}
+	if cfgBoth.configFile != path {
+		t.Fatalf("configFile = %q, want %q", cfgBoth.configFile, path)
+	}
+
+	// Conflicting -c and --config values must be rejected.
+	_, err = loadCollectorConfigFromArgs([]string{"-c", path, "--config", "other.yaml"})
+	if err == nil || !strings.Contains(err.Error(), "conflicting config file flags") {
+		t.Fatalf("expected conflicting config file flags error, got: %v", err)
+	}
+
+	// loadPrintableConfig should also support --config and reject conflicts.
+	if _, err := loadPrintableConfig([]string{"--config", path}); err != nil {
+		t.Fatalf("loadPrintableConfig(--config %s): %v", path, err)
+	}
+	if _, err := loadPrintableConfig([]string{"-c", path, "--config", "other.yaml"}); err == nil || !strings.Contains(err.Error(), "conflicting config file flags") {
+		t.Fatalf("loadPrintableConfig expected conflicting flags error, got: %v", err)
+	}
+}
+
+func TestMinimalAuthDisabledConfigSkipsInheritedAuthSecrets(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+
+	// Minimal local config that disables auth without clearing inherited
+	// auth.server_secret or auth.keys from loza-collector.defaults.yaml.
+	cfgPath := filepath.Join(t.TempDir(), "loza.local.yaml")
+	content := strings.Join([]string{
+		`version: "1.0"`,
+		`collector:`,
+		`  addr: "127.0.0.1:9308"`,
+		`  server:`,
+		`    http:`,
+		`      addr: "127.0.0.1:9308"`,
+		`auth:`,
+		`  enabled: false`,
+		`storage:`,
+		`  primary: "duckdb"`,
+		`  allow_ephemeral_key: true`,
+		`duckdb:`,
+		`  path: "loza.db"`,
+		`lql:`,
+		`  enabled: false`,
+		`  optional: true`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatalf("write minimal config: %v", err)
+	}
+
+	cfg, err := loadCollectorConfigFromArgs([]string{"--config", cfgPath})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs minimal auth.enabled=false config: %v", err)
+	}
+	if cfg.authEnabled {
+		t.Fatal("expected authEnabled=false")
+	}
+	if cfg.addr != "127.0.0.1:9308" || cfg.serverConfig.HTTP.Addr != "127.0.0.1:9308" {
+		t.Fatalf("expected loopback bind 127.0.0.1:9308, got addr=%q http=%q", cfg.addr, cfg.serverConfig.HTTP.Addr)
+	}
+	if strings.TrimSpace(cfg.storageEncryptionKey) == "" {
+		t.Fatal("expected ephemeral storage encryption key to be generated")
+	}
+
+	// Strict validation must still fail closed when auth.enabled is true.
+	authEnabledPath := filepath.Join(t.TempDir(), "auth-enabled.yaml")
+	enabledContent := strings.Replace(content, "enabled: false", "enabled: true", 1)
+	if err := os.WriteFile(authEnabledPath, []byte(enabledContent), 0o600); err != nil {
+		t.Fatalf("write auth-enabled config: %v", err)
+	}
+	if _, err := loadCollectorConfigFromArgs([]string{"--config", authEnabledPath}); err == nil {
+		t.Fatal("expected auth.enabled=true without secrets to fail validation")
+	}
+}
