@@ -361,33 +361,36 @@ Verify SDK continues to work
 
 ## 7. Configuration Precedence Tests (MANDATORY)
 
-**Purpose**: Verify config priority: code/struct > env vars > file > defaults (noting `sdks/js` applies a Layer 3 environment overlay during `loadConfig()` before explicit code options)
+**Purpose**: Verify config priority: env vars > code/struct > file > defaults (canonical fixture: `spec/fixtures/config/precedence.json`)
 
-### Test 7.1: Explicit Code / Struct Override over Environment Variable
+### Test 7.1: Environment Variable Override over Explicit Code / Struct and Config File
 ```
-Export LOZA_SERVICE=env-service
-Create explicit config with service="struct-service"
+Create config file with service_name="file-service"
+Create explicit config with service="code-service"
+Export LOZA_SERVICE_NAME=env-service
 Load config
-Verify service="struct-service" (explicit code wins over env)
+Verify service="env-service" (env wins over explicit code and file)
 ```
-**Languages**: Go, Python, Rust ✅
+**Languages**: Go, Python, Rust, JavaScript ✅
 
-### Test 7.2: Environment Variable Override over Config File
+### Test 7.2: Explicit Code / Struct Override over Config File (When Env Unset)
 ```
-Create config file with service="file-service"
-Export LOZA_SERVICE=env-service
-Load config (without explicit code override for service)
-Verify service="env-service" (env wins over file)
-```
-**Languages**: Go, Python, Rust ✅
-
-### Test 7.3: Defaults When Not Set
-```
-No explicit code override, no env var, no config file
+Create config file with service_name="file-service"
+Create explicit config with service="code-service"
+Unset LOZA_SERVICE_NAME
 Load config
-Verify default service="loza" (or configured default)
+Verify service="code-service" (explicit code wins over file when env is unset)
 ```
-**Languages**: Go, Python, Rust ✅
+**Languages**: Go, Python, Rust, JavaScript ✅
+
+### Test 7.3: Config File Override over Defaults (When Code and Env Unset)
+```
+Create config file with service_name="file-service"
+No explicit code override, unset LOZA_SERVICE_NAME
+Load config
+Verify service="file-service" (file wins over built-in defaults; when no file is present, built-in defaults apply)
+```
+**Languages**: Go, Python, Rust, JavaScript ✅
 
 ---
 

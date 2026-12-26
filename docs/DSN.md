@@ -92,11 +92,11 @@ A parsed `loza://` DSN resolves to credential-free, collector-scoped endpoints:
 
 ## Credential Precedence
 
-Credential sources are applied with this precedence:
+Credential sources are applied with this precedence (highest to lowest):
 
-1. Explicit code API key or Basic credentials.
-2. Credentials in an explicitly supplied code DSN.
-3. Environment credential sources (`LOZA_API_KEY` and userinfo in `LOZA_DSN`).
+1. Environment credential sources (`LOZA_API_KEY` and userinfo in `LOZA_DSN`).
+2. Explicit code API key or Basic credentials.
+3. Credentials in an explicitly supplied code DSN.
 
 `LOZA_API_KEY` remains the highest-priority token credential. `LOZA_COLLECTOR_URL` overrides only the endpoint; it does not replace DSN-derived environment, service, or credentials. A DSN without userinfo never clears credentials configured separately.
 
