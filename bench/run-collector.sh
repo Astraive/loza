@@ -44,7 +44,8 @@ run_suite "collector-processing" "./internal/processing"               -bench=. 
 run_suite "collector-eventbus"   "./internal/eventbus"                 -bench=. -benchtime=100ms
 run_suite "collector-duckdb"     "./internal/sinks/duckdb"             -bench=. -benchtime=50ms
 run_suite "collector-projection" "./internal/sinks/internal/projection" -bench=. -benchtime=100ms
-run_suite "collector-load"       "./cmd/loza-collector"                -bench='^BenchmarkLoad$' -benchtime=5s
+run_suite "collector-otlpconv"   "./internal/otlpconv"                 -bench=. -benchtime=100ms
+run_suite "collector-load"       "./cmd/loza-collector"                -bench=. -benchtime=200ms
 
 cd "$REPO_ROOT"
 echo ""
