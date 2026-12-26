@@ -64,8 +64,8 @@ duckdb:
   batch_size: 0                          # 0 = per-event inserts
   flush_interval: "0s"                   # 0 = disabled
   writer_loop: false
-  # Appender mode (high-performance, requires writer_loop: true)
-  # use_appender: false
+  # Appender mode (high-performance, requires writer_loop: true and max_open_conns >= 2)
+  use_appender: false
 
   # Column mapping: schema field → DuckDB column
   schema:

@@ -52,6 +52,7 @@ duckdb:
   batch_size: 100
   flush_interval: 500ms
   writer_loop: false
+  use_appender: false
   writer_queue_size: 0
   checkpoint_interval: 0s
   export:
