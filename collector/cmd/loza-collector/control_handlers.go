@@ -380,12 +380,20 @@ func (s *collectorState) handleDLQList(w http.ResponseWriter, r *http.Request) {
 	if rejectUnsupportedScopedOperation(w, r) {
 		return
 	}
+	if !s.config().dlqEnabled {
+		writeJSON(w, http.StatusOK, map[string]any{"events": []any{}, "count": 0, "enabled": false})
+		return
+	}
 	events, err := s.readDLQRecords()
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeJSON(w, http.StatusOK, map[string]any{"events": []any{}, "count": 0, "enabled": true})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"events": []any{}, "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events)})
+	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events), "enabled": true})
 }
 
 func (s *collectorState) handleDLQShow(w http.ResponseWriter, r *http.Request) {

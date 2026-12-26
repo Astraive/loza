@@ -59,9 +59,10 @@ func IsOriginAllowed(origin string, allowedOrigins []string, allowLocalhost bool
 }
 
 // NewWebSocketUpgrader creates a websocket upgrader with origin allowlist checking.
-// Origins in allowedOrigins are always accepted. Localhost/loopback origins and
-// requests with no Origin header are development-only affordances: they are
-// accepted only when allowLocalhost is true and are rejected in production.
+// Same-origin upgrades (where the Origin host matches the request Host header)
+// and origins in allowedOrigins are accepted. Localhost/loopback cross-origin
+// upgrades and requests with no Origin header are development-only affordances:
+// they are accepted only when allowLocalhost is true and are rejected in production.
 func NewWebSocketUpgrader(allowedOrigins []string, allowLocalhost bool) websocket.Upgrader {
 	return websocket.Upgrader{
 		ReadBufferSize:  16 * 1024,
@@ -73,9 +74,32 @@ func NewWebSocketUpgrader(allowedOrigins []string, allowLocalhost bool) websocke
 				// Development: allow Origin-less non-browser clients; production: reject.
 				return allowLocalhost
 			}
+			if isSameOrigin(origin, r.Host) {
+				return true
+			}
 			return IsOriginAllowed(origin, allowedOrigins, allowLocalhost)
 		},
 	}
+}
+
+// isSameOrigin reports whether origin is a valid http:// or https:// browser
+// origin whose host (including port, when present) matches requestHost.
+func isSameOrigin(origin, requestHost string) bool {
+	requestHost = strings.TrimSpace(requestHost)
+	if origin == "" || requestHost == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.User != nil || u.Host == "" {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, requestHost)
 }
 
 // isLocalhostOrigin reports whether origin is an http:// loopback origin with
