@@ -33,6 +33,15 @@ func TestWebSocketUpgraderOriginPolicy(t *testing.T) {
 		{"prod/localhost allowed when explicitly configured", []string{"http://localhost:3000"}, false, "http://localhost:3000", true},
 		{"prod/localhost lookalike rejected", []string{"http://localhost:3000"}, false, "http://localhost:3000.evil.example", false},
 
+		// Production mode: same-origin upgrades matching Host are accepted.
+		{"prod/same-origin http allowed", nil, false, "http://collector.example", true},
+		{"prod/same-origin https allowed", nil, false, "https://collector.example", true},
+		{"prod/same-origin uppercase host allowed", nil, false, "http://COLLECTOR.EXAMPLE", true},
+		{"prod/same-origin wrong port rejected", nil, false, "http://collector.example:9308", false},
+		{"prod/same-origin with path rejected", nil, false, "http://collector.example/tail", false},
+		{"prod/same-origin with userinfo rejected", nil, false, "http://user@collector.example", false},
+		{"prod/same-origin non-http scheme rejected", nil, false, "ws://collector.example", false},
+
 		// Development mode: Origin-less and loopback requests are allowed, but
 		// unlisted remote origins still are not.
 		{"dev/empty origin allowed", nil, true, "", true},
@@ -92,5 +101,32 @@ func TestTailWebSocketHandlerRejectsDisallowedOriginsInProduction(t *testing.T) 
 				t.Fatalf("dial with origin %q returned status %v, want 403", origin, resp)
 			}
 		})
+	}
+}
+
+func TestTailWebSocketHandlerAcceptsSameOriginInProduction(t *testing.T) {
+	state := &websocketTailState{
+		filters:    make(chan TailFilters, 1),
+		subscriber: make(chan chan []byte, 1),
+		removed:    make(chan struct{}),
+	}
+	handler := NewTailWebSocketHandler(HTTPConfig{
+		AllowedOrigins:           nil,
+		DevAllowLocalhostOrigins: false,
+	}, state)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	header := http.Header{}
+	header.Set("Origin", srv.URL)
+
+	conn, resp, err := (&websocket.Dialer{}).Dial(wsURL, header)
+	if err != nil {
+		t.Fatalf("same-origin dial with Origin=%q failed: %v (resp=%v)", srv.URL, err, resp)
+	}
+	defer conn.Close()
+	if resp == nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("same-origin dial returned status %v, want 101", resp)
 	}
 }

@@ -551,6 +551,10 @@ func applyEnvOverrides(fc *fileConfig) error {
 	setString("COLLECTOR_TENANT_ID", &fc.Identity.TenantID)
 	setString("COLLECTOR_WORKSPACE_ID", &fc.Identity.WorkspaceID)
 	setString("COLLECTOR_ORGANIZATION_ID", &fc.Identity.OrganizationID)
+	setCSV("COLLECTOR_ALLOWED_ORIGINS", &fc.Identity.AllowedOrigins)
+	if err := setBool("COLLECTOR_DEV_ALLOW_LOCALHOST_ORIGINS", &fc.Collector.Server.HTTP.DevAllowLocalhostOrigins); err != nil {
+		return err
+	}
 	setStringLower("COLLECTOR_PRIVACY_MODE", &fc.Privacy.Mode)
 	if err := setBool("COLLECTOR_REDACTION_ENABLED", &fc.Privacy.CollectorRedaction); err != nil {
 		return err

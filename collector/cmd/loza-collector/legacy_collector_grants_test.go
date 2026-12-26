@@ -296,6 +296,7 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 	if err := os.WriteFile(dlqPath, []byte(dlqRecord), 0o600); err != nil {
 		t.Fatalf("write dlq file: %v", err)
 	}
+	state.cfg.dlqEnabled = true
 	state.cfg.dlqPath = dlqPath
 	state.cfg.schemaRegistryFile = filepath.Join(tmpDir, "registry.json")
 	state.cfg.authTokens = append(state.cfg.authTokens,
