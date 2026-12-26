@@ -9,22 +9,18 @@ import (
 // DuckDB and PostgreSQL so shared sub-store implementations can run against
 // both databases from a single canonical query definition.
 type sqlDialect struct {
-	numberedPlaceholders     bool
-	quoteUserColumn          bool
-	graphBatchChunkSize      int
-	updateNodeTypeOnConflict bool
+	numberedPlaceholders bool
+	quoteUserColumn      bool
+	graphBatchChunkSize  int
 }
 
 var (
-	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize, updateNodeTypeOnConflict: false}
-	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize, updateNodeTypeOnConflict: true}
+	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize}
+	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize}
 )
 
 func (d sqlDialect) nodeUpsertClause() string {
-	if d.updateNodeTypeOnConflict {
-		return " ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at"
-	}
-	return " ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at"
+	return " ON CONFLICT (id) DO UPDATE SET type = EXCLUDED.type, label = EXCLUDED.label, attributes = EXCLUDED.attributes, updated_at = EXCLUDED.updated_at"
 }
 
 const (

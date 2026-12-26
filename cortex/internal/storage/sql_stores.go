@@ -320,10 +320,15 @@ func scanEdgeRow(scanner rowScanner) (*models.Edge, error) {
 
 func (s sqlGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 	attrsJSON, _ := json.Marshal(node.Attributes)
+	now := time.Now()
+	createdAt := node.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
 	query := s.dialect.rebind(
 		"INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)" + s.dialect.nodeUpsertClause(),
 	)
-	_, err := s.db.ExecContext(ctx, query, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, time.Now())
+	_, err := s.db.ExecContext(ctx, query, node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
 	return err
 }
 
@@ -416,7 +421,11 @@ func (s sqlGraphStore) SaveBatch(ctx context.Context, nodes []*models.Node, edge
 			}
 			b.WriteString("(?, ?, ?, ?, ?, ?)")
 			attrsJSON, _ := json.Marshal(node.Attributes)
-			args = append(args, node.ID, node.Type, node.Label, attrsJSON, node.CreatedAt, now)
+			createdAt := node.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+			args = append(args, node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
 		}
 		b.WriteString(s.dialect.nodeUpsertClause())
 		if _, err := tx.ExecContext(ctx, s.dialect.rebind(b.String()), args...); err != nil {

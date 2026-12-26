@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -686,5 +687,390 @@ func TestDuckDBGraphStoreNodesExistEnsureNodeAndStubUpgradeWithEdges(t *testing.
 	}
 	if len(edges) != 1 || edges[0].ID != edge.ID {
 		t.Fatalf("GetEdges(evt-target) = %+v, want [%s]", edges, edge.ID)
+	}
+}
+
+func TestDuckDBGraphStoreSaveNodeZeroCreatedAtAndBatchStubTypeUpgrade(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "batch-upgrade.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	graph := stor.Graph()
+	batchGraph, ok := graph.(BatchGraphStore)
+	if !ok {
+		t.Fatal("DuckDBGraphStore must implement BatchGraphStore")
+	}
+
+	// SaveNode with zero CreatedAt defaults to a non-zero timestamp.
+	before := time.Now().Add(-time.Second)
+	if err := graph.SaveNode(ctx, &models.Node{
+		ID:    "evt-src",
+		Type:  models.NodeTypeLog,
+		Label: "src",
+	}); err != nil {
+		t.Fatalf("SaveNode(evt-src): %v", err)
+	}
+	srcGot, err := graph.GetNode(ctx, "evt-src")
+	if err != nil {
+		t.Fatalf("GetNode(evt-src): %v", err)
+	}
+	if srcGot.CreatedAt.IsZero() || srcGot.CreatedAt.Before(before) {
+		t.Fatalf("SaveNode with zero CreatedAt stored %v, want recent non-zero timestamp", srcGot.CreatedAt)
+	}
+
+	// Create a stub node with both incoming and outgoing edges.
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := graph.SaveNode(ctx, &models.Node{
+		ID:        "evt-dst",
+		Type:      models.NodeTypeLog,
+		Label:     "dst",
+		CreatedAt: t0,
+	}); err != nil {
+		t.Fatalf("SaveNode(evt-dst): %v", err)
+	}
+	if err := graph.EnsureNode(ctx, &models.Node{
+		ID:         "evt-stub",
+		Type:       models.NodeTypeLog,
+		Label:      "evt-stub",
+		Attributes: map[string]any{"placeholder": true},
+		CreatedAt:  t0,
+	}); err != nil {
+		t.Fatalf("EnsureNode(evt-stub): %v", err)
+	}
+	for _, edge := range []*models.Edge{
+		{ID: "in-edge", FromNodeID: "evt-src", ToNodeID: "evt-stub", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0},
+		{ID: "out-edge", FromNodeID: "evt-stub", ToNodeID: "evt-dst", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0},
+	} {
+		if err := graph.SaveEdge(ctx, edge); err != nil {
+			t.Fatalf("SaveEdge(%s): %v", edge.ID, err)
+		}
+	}
+
+	// Upgrade stub node type via SaveBatch while adding a new edge in the same transaction.
+	if err := batchGraph.SaveBatch(ctx,
+		[]*models.Node{
+			{
+				ID:         "evt-stub",
+				Type:       models.NodeTypeMetric,
+				Label:      "metric-upgraded",
+				Attributes: map[string]any{"service": "billing"},
+			},
+			{
+				ID:    "evt-extra",
+				Type:  models.NodeTypeService,
+				Label: "billing",
+			},
+		},
+		[]*models.Edge{
+			{ID: "batch-edge", FromNodeID: "evt-stub", ToNodeID: "evt-extra", Type: models.EdgeTypeDependsOn, Weight: 2, CreatedAt: t0},
+		},
+	); err != nil {
+		t.Fatalf("SaveBatch(upgrade stub): %v", err)
+	}
+
+	got, err := graph.GetNode(ctx, "evt-stub")
+	if err != nil {
+		t.Fatalf("GetNode(evt-stub): %v", err)
+	}
+	if got.Type != models.NodeTypeMetric || got.Label != "metric-upgraded" || got.Attributes["service"] != "billing" {
+		t.Fatalf("upgraded node = %+v, want type=%q label=%q service=billing", got, models.NodeTypeMetric, "metric-upgraded")
+	}
+	if !got.CreatedAt.Equal(t0) {
+		t.Errorf("upgraded node CreatedAt = %v, want preserved %v", got.CreatedAt, t0)
+	}
+
+	// ListNodes filtered by type reflects the upgraded type.
+	metricNodes, err := graph.ListNodes(ctx, string(models.NodeTypeMetric), 10)
+	if err != nil {
+		t.Fatalf("ListNodes(metric): %v", err)
+	}
+	if len(metricNodes) != 1 || metricNodes[0].ID != "evt-stub" {
+		t.Fatalf("ListNodes(metric) = %+v, want [evt-stub]", metricNodes)
+	}
+
+	// All pre-existing and newly added edges remain intact.
+	edges, err := graph.GetEdges(ctx, "evt-stub", "")
+	if err != nil {
+		t.Fatalf("GetEdges(evt-stub): %v", err)
+	}
+	if len(edges) != 3 {
+		t.Fatalf("GetEdges(evt-stub) returned %d edges, want 3: %+v", len(edges), edges)
+	}
+
+	// Verify SaveBatch atomicity: a failed edge FK rolls back the node type change in the same batch.
+	if err := batchGraph.SaveBatch(ctx,
+		[]*models.Node{{ID: "evt-stub", Type: models.NodeTypeIncident, Label: "should-rollback", CreatedAt: t0}},
+		[]*models.Edge{{ID: "bad-fk-edge", FromNodeID: "evt-stub", ToNodeID: "missing-target", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: t0}},
+	); err == nil {
+		t.Fatal("expected SaveBatch with missing FK target to fail")
+	}
+	afterRollback, err := graph.GetNode(ctx, "evt-stub")
+	if err != nil {
+		t.Fatalf("GetNode(evt-stub) after rollback: %v", err)
+	}
+	if afterRollback.Type != models.NodeTypeMetric || afterRollback.Label != "metric-upgraded" {
+		t.Fatalf("node after failed SaveBatch = %+v, want unchanged type=%q label=%q", afterRollback, models.NodeTypeMetric, "metric-upgraded")
+	}
+}
+
+func TestDuckDBInitDropsLegacyNodeTypeIndexForInPlaceUpgrades(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy-index.duckdb")
+
+	stor, err := NewDuckDBStorage(dbPath)
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	if err := stor.Init(ctx); err != nil {
+		_ = stor.Close()
+		t.Fatalf("initial Init: %v", err)
+	}
+
+	// Simulate an existing DuckDB file created before this change that still has idx_graph_nodes_type.
+	if _, err := stor.db.ExecContext(ctx, "CREATE INDEX idx_graph_nodes_type ON graph_nodes(type)"); err != nil {
+		_ = stor.Close()
+		t.Fatalf("create legacy index: %v", err)
+	}
+
+	var indexCount int
+	if err := stor.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM duckdb_indexes() WHERE index_name = 'idx_graph_nodes_type'").Scan(&indexCount); err != nil {
+		_ = stor.Close()
+		t.Fatalf("query duckdb_indexes: %v", err)
+	}
+	if indexCount != 1 {
+		_ = stor.Close()
+		t.Fatalf("legacy index count = %d, want 1", indexCount)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := stor.Graph().EnsureNode(ctx, &models.Node{ID: "n-src", Type: models.NodeTypeLog, Label: "src", CreatedAt: now}); err != nil {
+		_ = stor.Close()
+		t.Fatalf("EnsureNode(n-src): %v", err)
+	}
+	if err := stor.Graph().EnsureNode(ctx, &models.Node{ID: "n-target", Type: models.NodeTypeLog, Label: "stub", CreatedAt: now}); err != nil {
+		_ = stor.Close()
+		t.Fatalf("EnsureNode(n-target): %v", err)
+	}
+	if err := stor.Graph().SaveEdge(ctx, &models.Edge{ID: "e-legacy", FromNodeID: "n-src", ToNodeID: "n-target", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: now}); err != nil {
+		_ = stor.Close()
+		t.Fatalf("SaveEdge(e-legacy): %v", err)
+	}
+	if err := stor.Close(); err != nil {
+		t.Fatalf("close duckdb before migration: %v", err)
+	}
+
+	// Reopen and run Init twice to verify migration and idempotency.
+	migrated, err := NewDuckDBStorage(dbPath)
+	if err != nil {
+		t.Fatalf("reopen duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = migrated.Close() })
+	if err := migrated.Init(ctx); err != nil {
+		t.Fatalf("migration Init: %v", err)
+	}
+	if err := migrated.Init(ctx); err != nil {
+		t.Fatalf("idempotent second Init: %v", err)
+	}
+
+	if err := migrated.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM duckdb_indexes() WHERE index_name = 'idx_graph_nodes_type'").Scan(&indexCount); err != nil {
+		t.Fatalf("query duckdb_indexes after migration: %v", err)
+	}
+	if indexCount != 0 {
+		t.Fatalf("idx_graph_nodes_type still exists after Init migration (count=%d)", indexCount)
+	}
+
+	// Type upgrades via both SaveNode and SaveBatch must succeed in place with existing edge intact.
+	if err := migrated.Graph().SaveNode(ctx, &models.Node{ID: "n-target", Type: models.NodeTypeMetric, Label: "metric", CreatedAt: now}); err != nil {
+		t.Fatalf("SaveNode upgrade after migration: %v", err)
+	}
+	batchGraph := migrated.Graph().(BatchGraphStore)
+	if err := batchGraph.SaveBatch(ctx, []*models.Node{{ID: "n-target", Type: models.NodeTypeIncident, Label: "incident", CreatedAt: now}}, nil); err != nil {
+		t.Fatalf("SaveBatch upgrade after migration: %v", err)
+	}
+
+	got, err := migrated.Graph().GetNode(ctx, "n-target")
+	if err != nil {
+		t.Fatalf("GetNode(n-target): %v", err)
+	}
+	if got.Type != models.NodeTypeIncident || got.Label != "incident" {
+		t.Fatalf("migrated node = %+v, want type=%q label=%q", got, models.NodeTypeIncident, "incident")
+	}
+	edges, err := migrated.Graph().GetEdges(ctx, "n-target", "")
+	if err != nil {
+		t.Fatalf("GetEdges(n-target): %v", err)
+	}
+	if len(edges) != 1 || edges[0].ID != "e-legacy" {
+		t.Fatalf("GetEdges(n-target) = %+v, want [e-legacy]", edges)
+	}
+}
+
+func TestDuckDBGraphStoreCanceledContextPreservesNodeAndEdges(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "canceled-ctx.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	graph := stor.Graph()
+	batchGraph := graph.(BatchGraphStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	if err := graph.SaveNode(ctx, &models.Node{ID: "n-a", Type: models.NodeTypeLog, Label: "a", CreatedAt: now}); err != nil {
+		t.Fatalf("SaveNode(n-a): %v", err)
+	}
+	if err := graph.SaveNode(ctx, &models.Node{ID: "n-b", Type: models.NodeTypeLog, Label: "stub-b", CreatedAt: now}); err != nil {
+		t.Fatalf("SaveNode(n-b): %v", err)
+	}
+	if err := graph.SaveEdge(ctx, &models.Edge{ID: "e-ab", FromNodeID: "n-a", ToNodeID: "n-b", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: now}); err != nil {
+		t.Fatalf("SaveEdge(e-ab): %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if err := graph.SaveNode(canceledCtx, &models.Node{ID: "n-b", Type: models.NodeTypeMetric, Label: "metric-b", CreatedAt: now}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SaveNode with canceled ctx error = %v, want context.Canceled", err)
+	}
+	if err := batchGraph.SaveBatch(canceledCtx,
+		[]*models.Node{{ID: "n-b", Type: models.NodeTypeMetric, Label: "metric-b", CreatedAt: now}},
+		[]*models.Edge{{ID: "e-ba", FromNodeID: "n-b", ToNodeID: "n-a", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: now}},
+	); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SaveBatch with canceled ctx error = %v, want context.Canceled", err)
+	}
+
+	// Original node and edge must be completely untouched.
+	got, err := graph.GetNode(ctx, "n-b")
+	if err != nil {
+		t.Fatalf("GetNode(n-b): %v", err)
+	}
+	if got.Type != models.NodeTypeLog || got.Label != "stub-b" {
+		t.Fatalf("node after canceled writes = %+v, want unchanged type=%q label=%q", got, models.NodeTypeLog, "stub-b")
+	}
+	edges, err := graph.GetEdges(ctx, "n-b", "")
+	if err != nil {
+		t.Fatalf("GetEdges(n-b): %v", err)
+	}
+	if len(edges) != 1 || edges[0].ID != "e-ab" {
+		t.Fatalf("GetEdges(n-b) = %+v, want [e-ab]", edges)
+	}
+}
+
+func TestDuckDBGraphStoreConcurrentSaveNodeAndSaveEdge(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "concurrent-graph.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	graph := stor.Graph()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	if err := graph.SaveNode(ctx, &models.Node{ID: "node-src", Type: models.NodeTypeService, Label: "src", CreatedAt: now}); err != nil {
+		t.Fatalf("SaveNode(node-src): %v", err)
+	}
+	if err := graph.SaveNode(ctx, &models.Node{ID: "node-target", Type: models.NodeTypeLog, Label: "stub", CreatedAt: now}); err != nil {
+		t.Fatalf("SaveNode(node-target): %v", err)
+	}
+	if err := graph.SaveEdge(ctx, &models.Edge{ID: "edge-init", FromNodeID: "node-src", ToNodeID: "node-target", Type: models.EdgeTypeDependsOn, Weight: 1, CreatedAt: now}); err != nil {
+		t.Fatalf("SaveEdge(edge-init): %v", err)
+	}
+
+	const (
+		nodeIterations = 40
+		edgeWorkers    = 3
+		edgesPerWorker = 20
+	)
+	nodeTypes := []models.NodeType{
+		models.NodeTypeMetric,
+		models.NodeTypeIncident,
+		models.NodeTypeLog,
+		models.NodeTypeService,
+	}
+
+	var (
+		wg   sync.WaitGroup
+		mu   sync.Mutex
+		errs []error
+	)
+	recordErr := func(err error) {
+		mu.Lock()
+		errs = append(errs, err)
+		mu.Unlock()
+	}
+
+	// Continuously upgrade node-target's type via SaveNode.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range nodeIterations {
+			nt := nodeTypes[i%len(nodeTypes)]
+			if err := graph.SaveNode(ctx, &models.Node{
+				ID:         "node-target",
+				Type:       nt,
+				Label:      fmt.Sprintf("label-%d", i),
+				Attributes: map[string]any{"iter": float64(i)},
+				CreatedAt:  now,
+			}); err != nil {
+				recordErr(fmt.Errorf("SaveNode iter %d: %w", i, err))
+			}
+		}
+	}()
+
+	// Concurrently insert edges referencing node-target.
+	for w := range edgeWorkers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range edgesPerWorker {
+				edge := &models.Edge{
+					ID:         fmt.Sprintf("edge-w%d-%d", workerID, i),
+					FromNodeID: "node-src",
+					ToNodeID:   "node-target",
+					Type:       models.EdgeTypeDependsOn,
+					Weight:     1,
+					CreatedAt:  now,
+				}
+				if err := graph.SaveEdge(ctx, edge); err != nil {
+					recordErr(fmt.Errorf("SaveEdge worker %d iter %d: %w", workerID, i, err))
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	if len(errs) > 0 {
+		t.Fatalf("concurrent SaveNode/SaveEdge produced %d errors (first: %v)", len(errs), errs[0])
+	}
+
+	gotNode, err := graph.GetNode(ctx, "node-target")
+	if err != nil {
+		t.Fatalf("GetNode(node-target): %v", err)
+	}
+	wantType := nodeTypes[(nodeIterations-1)%len(nodeTypes)]
+	if gotNode.Type != wantType {
+		t.Errorf("final node-target type = %q, want %q", gotNode.Type, wantType)
+	}
+
+	wantEdges := 1 + edgeWorkers*edgesPerWorker
+	edges, err := graph.GetEdges(ctx, "node-target", "")
+	if err != nil {
+		t.Fatalf("GetEdges(node-target): %v", err)
+	}
+	if len(edges) != wantEdges {
+		t.Fatalf("GetEdges(node-target) returned %d edges, want %d", len(edges), wantEdges)
 	}
 }
