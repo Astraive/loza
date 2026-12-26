@@ -90,11 +90,11 @@ duckdb:
   checkpoint_interval: 0s
   max_open_conns: 4
   max_idle_conns: 4
-  batch_size: 128
+  batch_size: 2048
   flush_interval: 100ms
   writer_loop: true
   writer_queue_size: 0
-  use_appender: false
+  use_appender: true
   write_timeout: 10s
   retry_attempts: 0
   retry_backoff: 50ms

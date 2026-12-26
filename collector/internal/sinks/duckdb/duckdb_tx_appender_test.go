@@ -341,3 +341,113 @@ func TestWriterLoopAppenderConcurrentQueriesCheckpointAndParquetExport(t *testin
 		t.Fatalf("expected non-empty parquet file")
 	}
 }
+
+func TestWriterLoopAppenderWriteBatch2048ConcurrentQueriesCheckpointAndParquetExport(t *testing.T) {
+	db := openRealDuckDB(t, 4)
+	mustExec(t, db, `CREATE TABLE events (event_id TEXT, service TEXT, raw TEXT)`)
+
+	rawSink, err := New(Config{
+		DB:            db,
+		Table:         "events",
+		StoreRaw:      true,
+		RawColumn:     "raw",
+		BatchSize:     2048,
+		FlushInterval: 100 * time.Millisecond,
+		WriterLoop:    true,
+		UseAppender:   true,
+		Schema: map[string]string{
+			"event_id": "event_id",
+			"service":  "service",
+		},
+	})
+	if err != nil {
+		t.Fatalf("new appender sink: %v", err)
+	}
+	s := rawSink.(*sink)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const (
+		batchSize  = 2048
+		numBatches = 3
+		totalRows  = batchSize * numBatches
+	)
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for b := 0; b < numBatches; b++ {
+			events := make([][]byte, batchSize)
+			for i := 0; i < batchSize; i++ {
+				id := b*batchSize + i
+				events[i] = []byte(fmt.Sprintf(`{"event_id":"evt-%d","service":"svc-%d"}`, id, id%4))
+			}
+			if err := s.WriteBatch(ctx, events); err != nil {
+				errCh <- fmt.Errorf("write batch %d: %w", b, err)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			var count int
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM events`).Scan(&count); err != nil {
+				errCh <- fmt.Errorf("query %d: %w", i, err)
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	parquetPath := filepath.Join(t.TempDir(), "events_batch.parquet")
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(15 * time.Millisecond)
+		if _, err := db.ExecContext(ctx, `CHECKPOINT`); err != nil && !strings.Contains(err.Error(), "other write transactions active") {
+			errCh <- fmt.Errorf("checkpoint: %w", err)
+			return
+		}
+		copyQuery := fmt.Sprintf(`COPY events TO '%s' (FORMAT PARQUET)`, strings.ReplaceAll(parquetPath, "'", "''"))
+		if _, err := db.ExecContext(ctx, copyQuery); err != nil {
+			errCh <- fmt.Errorf("parquet export: %w", err)
+			return
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent operation failed: %v", err)
+	}
+
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("flush sink: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CHECKPOINT`); err != nil {
+		t.Fatalf("checkpoint while appender open failed: %v", err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("close sink: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CHECKPOINT`); err != nil {
+		t.Fatalf("final checkpoint failed: %v", err)
+	}
+
+	assertRowCount(t, db, totalRows)
+	info, err := os.Stat(parquetPath)
+	if err != nil {
+		t.Fatalf("expected exported parquet file: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatalf("expected non-empty parquet file")
+	}
+}

@@ -8,12 +8,16 @@ import (
 	"testing"
 	"time"
 
+	collectorevent "github.com/astraive/loza/collector/internal/event"
 	_ "github.com/marcboeker/go-duckdb"
 )
 
 func BenchmarkDuckDBSink(b *testing.B) {
 	dbPath := "bench_duckdb.db"
-	defer os.Remove(dbPath)
+	defer func() {
+		_ = os.Remove(dbPath)
+		_ = os.Remove(dbPath + ".wal")
+	}()
 
 	db, err := sql.Open("duckdb", dbPath)
 	if err != nil {
@@ -26,8 +30,9 @@ func BenchmarkDuckDBSink(b *testing.B) {
 		"medium": []byte(`{"event":"checkout.request","service":"checkout","user":{"id":"u-123","plan":"pro"},"http":{"method":"POST","path":"/checkout","status":200},"duration_ms":42,"outcome":"success"}`),
 	}
 	type scenario struct {
-		name string
-		cfg  Config
+		name      string
+		cfg       Config
+		batchCall int
 	}
 	scenarios := []scenario{
 		{name: "direct", cfg: Config{}},
@@ -35,6 +40,8 @@ func BenchmarkDuckDBSink(b *testing.B) {
 		{name: "batch-128", cfg: Config{BatchSize: 128}},
 		{name: "writer-loop-128", cfg: Config{BatchSize: 128, WriterLoop: true, FlushInterval: 25 * time.Millisecond}},
 		{name: "appender-128", cfg: Config{BatchSize: 128, WriterLoop: true, UseAppender: true, FlushInterval: 25 * time.Millisecond}},
+		{name: "appender-2048", cfg: Config{BatchSize: 2048, WriterLoop: true, UseAppender: true, FlushInterval: 100 * time.Millisecond}},
+		{name: "appender-writebatch-2048", cfg: Config{BatchSize: 2048, WriterLoop: true, UseAppender: true, FlushInterval: 100 * time.Millisecond}, batchCall: 2048},
 	}
 
 	for payloadName, payload := range payloads {
@@ -53,13 +60,47 @@ func BenchmarkDuckDBSink(b *testing.B) {
 					b.Fatal(err)
 				}
 				ctx := context.Background()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if err := sink.WriteEvent(ctx, payload, nil); err != nil {
-						b.Fatal(err)
+				closed := false
+				defer func() {
+					if !closed {
+						_ = sink.Close(context.Background())
+					}
+				}()
+
+				if sc.batchCall > 0 {
+					bs, ok := sink.(collectorevent.BatchSink)
+					if !ok {
+						b.Fatalf("expected sink to implement collectorevent.BatchSink")
+					}
+					batch := make([][]byte, sc.batchCall)
+					for i := range batch {
+						batch[i] = payload
+					}
+					b.ResetTimer()
+					for remaining := b.N; remaining > 0; {
+						n := sc.batchCall
+						if remaining < n {
+							n = remaining
+						}
+						if err := bs.WriteBatch(ctx, batch[:n]); err != nil {
+							b.Fatal(err)
+						}
+						remaining -= n
+					}
+				} else {
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if err := sink.WriteEvent(ctx, payload, nil); err != nil {
+							b.Fatal(err)
+						}
 					}
 				}
 				if err := sink.Flush(ctx); err != nil {
+					b.Fatal(err)
+				}
+				b.StopTimer()
+				closed = true
+				if err := sink.Close(ctx); err != nil {
 					b.Fatal(err)
 				}
 			})

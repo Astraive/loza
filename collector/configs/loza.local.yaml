@@ -55,6 +55,7 @@ duckdb:
   batch_size: 0
   flush_interval: "0s"
   writer_loop: false
+  use_appender: false
   export:
     enabled: false
     format: "parquet"
