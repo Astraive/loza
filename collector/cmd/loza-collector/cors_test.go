@@ -78,10 +78,13 @@ func TestNormalizeDuckDBLQLSQL(t *testing.T) {
 		t.Fatalf("expected 4 args after deduplicating GROUP BY bin, got %d", len(gotArgs))
 	}
 
-	errSQL := `SELECT * FROM (SELECT q."error.type", COUNT(*) AS "event_count" FROM (SELECT * FROM "events") AS q GROUP BY q."error.type") AS q ORDER BY q."event_count" DESC`
-	gotErr, _ := normalizeDuckDBLQLPlan(errSQL, nil)
-	if !strings.Contains(gotErr, `AS "error.type"`) || strings.Contains(gotErr, `q."error.type"`) {
-		t.Fatalf("expected error.type rewritten to error_type column, got %s", gotErr)
+	errSQL := `SELECT * FROM (SELECT q."error.type", COUNT(*) AS "event_count" FROM (SELECT "error_type" AS "error.type", "error_stack" AS "error.stack" FROM "events") AS q WHERE (q."error.stack" = ?) GROUP BY q."error.type") AS q ORDER BY q."event_count" DESC`
+	gotErr, gotErrArgs := normalizeDuckDBLQLPlan(errSQL, []any{"panic: gateway timeout"})
+	if !strings.Contains(gotErr, `q."error.type"`) || !strings.Contains(gotErr, `q."error.stack"`) {
+		t.Fatalf("expected schema-aliased error.type and error.stack references to be preserved, got %s", gotErr)
+	}
+	if strings.Contains(gotErr, `q."error_type"`) || strings.Contains(gotErr, `q."error_stack"`) {
+		t.Fatalf("expected no rewrite to unaliased error_type/error_stack, got %s", gotErr)
 	}
 
 	db, err := sql.Open("duckdb", "")
@@ -89,10 +92,10 @@ func TestNormalizeDuckDBLQLSQL(t *testing.T) {
 		t.Fatalf("open duckdb: %v", err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(`CREATE TABLE "events" ("timestamp" TIMESTAMP, "collector" TEXT, "level" TEXT, "error_type" TEXT, "duration_ms" DOUBLE, "status_code" INTEGER)`); err != nil {
+	if _, err := db.Exec(`CREATE TABLE "events" ("timestamp" TIMESTAMP, "collector" TEXT, "level" TEXT, "error_type" TEXT, "error_stack" TEXT, "duration_ms" DOUBLE, "status_code" INTEGER)`); err != nil {
 		t.Fatalf("create table: %v", err)
 	}
-	if _, err := db.Exec(`INSERT INTO "events" VALUES (?, 'default', 'error', 'PaymentGatewayTimeout', 145.5, 502)`, time.Now().UTC()); err != nil {
+	if _, err := db.Exec(`INSERT INTO "events" VALUES (?, 'default', 'error', 'PaymentGatewayTimeout', 'panic: gateway timeout', 145.5, 502)`, time.Now().UTC()); err != nil {
 		t.Fatalf("insert: %v", err)
 	}
 
@@ -102,11 +105,22 @@ func TestNormalizeDuckDBLQLSQL(t *testing.T) {
 	}
 	rows.Close()
 
-	rows2, err := db.Query(gotErr)
+	rows2, err := db.Query(gotErr, gotErrArgs...)
 	if err != nil {
-		t.Fatalf("error.type query failed in DuckDB: %v\nSQL: %s", err, gotErr)
+		t.Fatalf("schema-aliased error.type/error.stack query failed in DuckDB: %v\nSQL: %s\nArgs: %#v", err, gotErr, gotErrArgs)
 	}
-	rows2.Close()
+	defer rows2.Close()
+	if !rows2.Next() {
+		t.Fatalf("expected 1 row from schema-aliased error.type/error.stack query")
+	}
+	var gotErrType string
+	var gotCount int64
+	if err := rows2.Scan(&gotErrType, &gotCount); err != nil {
+		t.Fatalf("scan schema-aliased error.type row: %v", err)
+	}
+	if gotErrType != "PaymentGatewayTimeout" || gotCount != 1 {
+		t.Fatalf("unexpected schema-aliased error.type result: type=%q count=%d", gotErrType, gotCount)
+	}
 
 	p95SQL := `SELECT * FROM (SELECT quantile_cont(?, q."duration_ms") AS "duration_ms" FROM (SELECT * FROM "events") AS q WHERE (q."collector" = ?)) AS q LIMIT ?`
 	gotP95, gotP95Args := normalizeDuckDBLQLPlan(p95SQL, []any{0.95, "default", int64(500)})

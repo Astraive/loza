@@ -699,9 +699,7 @@ func injectInitialStageScope(source string, params map[string]QueryValue, scope 
 //     two distinct `?` placeholders for the SELECT vs GROUP BY expressions, so we
 //     alias it `AS "bin"`, rewrite the duplicate GROUP BY expression to `"bin"`,
 //     and drop the corresponding duplicate bound argument.
-//  2. Canonical dotted fields such as `error.type` and `error.stack` are mapped
-//     to their projected `error_type` and `error_stack` columns in duckdb.schema.
-//  3. DuckDB's `NOW()` returns `TIMESTAMPTZ`, which rejects `NOW() - (? * INTERVAL ...)`
+//  2. DuckDB's `NOW()` returns `TIMESTAMPTZ`, which rejects `NOW() - (? * INTERVAL ...)`
 //     binder arithmetic; cast to `TIMESTAMP` so relative time windows execute cleanly.
 func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 	out := strings.ReplaceAll(sql, "NOW()", "CAST(NOW() AS TIMESTAMP)")
@@ -749,21 +747,7 @@ func normalizeDuckDBLQLPlan(sql string, args []any) (string, []any) {
 			}
 		}
 	}
-	for _, dotted := range []struct {
-		ident string
-		col   string
-	}{
-		{ident: `q."error.type"`, col: `q."error_type"`},
-		{ident: `q."error.stack"`, col: `q."error_stack"`},
-	} {
-		if !strings.Contains(out, dotted.ident) {
-			continue
-		}
-		colName := strings.TrimPrefix(dotted.ident, "q.")
-		out = strings.ReplaceAll(out, "SELECT "+dotted.ident+",", "SELECT "+dotted.col+" AS "+colName+",")
-		out = strings.ReplaceAll(out, dotted.ident, dotted.col)
-	}
-	// 4. lql v0.5.1 emits `quantile_cont(?, q."col")` with reversed arguments and
+	// 3. lql v0.5.1 emits `quantile_cont(?, q."col")` with reversed arguments and
 	//    a non-constant placeholder; DuckDB requires `quantile_cont(q."col", <const>)`.
 	for {
 		idx := strings.Index(out, "quantile_cont(?, ")
