@@ -814,7 +814,9 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 		}
 	}
 	mux.HandleFunc("POST /lql/query", withScope(state.HandleLQLQuery))
+	mux.HandleFunc("POST /collectors/{collector}/lql/query", withScope(state.HandleLQLQuery))
 	mux.HandleFunc("POST /query", withScope(state.HandleQuery))
+	mux.HandleFunc("POST /collectors/{collector}/query", withScope(state.HandleQuery))
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -884,6 +886,23 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected 2 exported NDJSON rows, got %d (%q)", exported, string(raw))
 		}
 
+		state.lqlCompiler = &eventsRecordingLQLCompiler{
+			compile: func(req LQLCompileRequest) (ParameterizedPlan, error) {
+				if eventID, ok := req.Parameters["event_id"]; ok {
+					return ParameterizedPlan{
+						SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? AND event_id = ? ORDER BY event_id LIMIT ?",
+						Args:  []any{req.Scope.Collector, req.Scope.Environment, eventID.Value, req.Limit},
+						Limit: req.Limit,
+					}, nil
+				}
+				return ParameterizedPlan{
+					SQL:   "SELECT event_id, service, collector, environment FROM events WHERE collector = ? AND environment = ? ORDER BY event_id LIMIT ?",
+					Args:  []any{req.Scope.Collector, req.Scope.Environment, req.Limit},
+					Limit: req.Limit,
+				}, nil
+			},
+		}
+
 		debugOut, err := runCLI("debug", "event", "a-1")
 		if err != nil {
 			t.Fatalf("loza debug event failed with lql disabled: %v\n%s", err, string(debugOut))
@@ -910,8 +929,8 @@ func TestCLIQueryExportDebugEndToEndAgainstCollector(t *testing.T) {
 			t.Fatalf("expected non-zero exit for --raw-sql, got success: %s", string(out))
 		}
 		msg := string(out)
-		if !strings.Contains(msg, "LQL") || !strings.Contains(msg, "FROM events") {
-			t.Fatalf("expected actionable LQL migration message, got: %s", msg)
+		if !strings.Contains(msg, "raw-sql") {
+			t.Fatalf("expected removed --raw-sql flag rejection message, got: %s", msg)
 		}
 	})
 }
