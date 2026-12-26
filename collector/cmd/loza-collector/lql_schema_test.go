@@ -499,7 +499,7 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 					"deployment":  map[string]any{"region": "us-east-1"},
 					"collector":   "acme",
 					"environment": "prod",
-					"error":       map[string]any{"stack": "secret-stack-trace"},
+					"error":       map[string]any{"type": "PaymentGatewayTimeout", "stack": "secret-stack-trace"},
 				},
 				{
 					"event_id":    "evt-acme-staging",
@@ -619,9 +619,9 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 				t.Fatalf("expected 2 rows across acme environments without X-Loza-Env, got %d: %#v", noEnvResp.RowCount, noEnvResp.Rows)
 			}
 
-			// 4. Query referencing an unprojected field returns LQL compile diagnostics (HTTP 400), not a DB error
+			// 4. Query referencing a genuinely unprojected field returns LQL compile diagnostics (HTTP 400), not a DB error
 			unprojReq := httptest.NewRequest(http.MethodPost, "/lql/query",
-				strings.NewReader(`{"query":"from events | where error.stack = \"secret-stack-trace\""}`))
+				strings.NewReader(`{"query":"from events | where error.message = \"gateway timeout\""}`))
 			unprojReq = unprojReq.WithContext(publichttp.WithAuthorizedCollector(unprojReq.Context(), "acme", "prod"))
 			unprojRec := httptest.NewRecorder()
 			state.HandleLQLQuery(unprojRec, unprojReq)
@@ -637,6 +637,129 @@ func TestLQLEndToEndEncryptedDuckDBAndStoreRawFalse(t *testing.T) {
 			}
 			if diagResp.Error != "lql_compile_failed" || len(diagResp.Diagnostics) == 0 {
 				t.Fatalf("expected lql_compile_failed with diagnostics, got %#v", diagResp)
+			}
+
+			// 5. Projected error.stack, error.type, and summarize by error.type queries succeed on both endpoints
+			errorQueries := []struct {
+				name      string
+				query     string
+				checkRows func(t *testing.T, rows []map[string]any)
+			}{
+				{
+					name:  "where error.stack",
+					query: `from events | where error.stack = "secret-stack-trace" | project event_id, error.type, error.stack`,
+					checkRows: func(t *testing.T, rows []map[string]any) {
+						t.Helper()
+						if len(rows) != 1 || rows[0]["event_id"] != "evt-acme-prod" || rows[0]["error.stack"] != "secret-stack-trace" {
+							t.Fatalf("unexpected error.stack rows: %#v", rows)
+						}
+					},
+				},
+				{
+					name:  "where error.type",
+					query: `from events | where error.type = "PaymentGatewayTimeout" | project event_id, error.type`,
+					checkRows: func(t *testing.T, rows []map[string]any) {
+						t.Helper()
+						if len(rows) != 1 || rows[0]["event_id"] != "evt-acme-prod" || rows[0]["error.type"] != "PaymentGatewayTimeout" {
+							t.Fatalf("unexpected error.type rows: %#v", rows)
+						}
+					},
+				},
+				{
+					name:  "summarize by error.type",
+					query: `from events | summarize event_count = count() by error.type`,
+					checkRows: func(t *testing.T, rows []map[string]any) {
+						t.Helper()
+						if len(rows) != 1 || rows[0]["error.type"] != "PaymentGatewayTimeout" || rows[0]["event_count"] != float64(1) {
+							t.Fatalf("unexpected summarize by error.type rows: %#v", rows)
+						}
+					},
+				},
+			}
+
+			for _, eq := range errorQueries {
+				lqlPayload, err := json.Marshal(map[string]any{"query": eq.query})
+				if err != nil {
+					t.Fatalf("marshal %s /lql/query request: %v", eq.name, err)
+				}
+				errLQLReq := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(string(lqlPayload)))
+				errLQLReq = errLQLReq.WithContext(publichttp.WithAuthorizedCollector(errLQLReq.Context(), "acme", "prod"))
+				errLQLRec := httptest.NewRecorder()
+				state.HandleLQLQuery(errLQLRec, errLQLReq)
+				if errLQLRec.Code != http.StatusOK {
+					t.Fatalf("POST /lql/query (%s) status = %d, want 200; body = %s", eq.name, errLQLRec.Code, errLQLRec.Body.String())
+				}
+				var errLQLResp struct {
+					RowCount int              `json:"row_count"`
+					Rows     []map[string]any `json:"rows"`
+				}
+				if err := json.Unmarshal(errLQLRec.Body.Bytes(), &errLQLResp); err != nil {
+					t.Fatalf("decode /lql/query (%s) response: %v", eq.name, err)
+				}
+				eq.checkRows(t, errLQLResp.Rows)
+
+				dbPayload, err := json.Marshal(map[string]any{"connection": "primary", "query": eq.query})
+				if err != nil {
+					t.Fatalf("marshal %s /database/query request: %v", eq.name, err)
+				}
+				errDBReq := httptest.NewRequest(http.MethodPost, "/database/query", strings.NewReader(string(dbPayload)))
+				errDBReq = errDBReq.WithContext(publichttp.WithAuthorizedCollector(errDBReq.Context(), "acme", "prod"))
+				errDBRec := httptest.NewRecorder()
+				state.HandleDatabaseQuery(errDBRec, errDBReq)
+				if errDBRec.Code != http.StatusOK {
+					t.Fatalf("POST /database/query (%s) status = %d, want 200; body = %s", eq.name, errDBRec.Code, errDBRec.Body.String())
+				}
+				var errDBResp struct {
+					RowCount int              `json:"row_count"`
+					Rows     []map[string]any `json:"rows"`
+				}
+				if err := json.Unmarshal(errDBRec.Body.Bytes(), &errDBResp); err != nil {
+					t.Fatalf("decode /database/query (%s) response: %v", eq.name, err)
+				}
+				eq.checkRows(t, errDBResp.Rows)
+			}
+
+			// 6. Custom DuckDB schema omitting error_type and error_stack fails at LQL compile time with HTTP 400
+			customSchema := make(map[string]string, len(cfg.duckDBSchema))
+			for col, path := range cfg.duckDBSchema {
+				if col == "error_type" || col == "error_stack" {
+					continue
+				}
+				customSchema[col] = path
+			}
+			customCfg := cfg
+			customCfg.duckDBSchema = customSchema
+			customState := &collectorState{
+				cfg:             customCfg,
+				queryDB:         db,
+				queryConnection: queryConn,
+				lqlCompiler:     compiler,
+			}
+			for _, omittedQuery := range []string{
+				`from events | where error.type = "PaymentGatewayTimeout"`,
+				`from events | where error.stack = "secret-stack-trace"`,
+			} {
+				payload, err := json.Marshal(map[string]any{"query": omittedQuery})
+				if err != nil {
+					t.Fatalf("marshal omitted-field query: %v", err)
+				}
+				omittedReq := httptest.NewRequest(http.MethodPost, "/lql/query", strings.NewReader(string(payload)))
+				omittedReq = omittedReq.WithContext(publichttp.WithAuthorizedCollector(omittedReq.Context(), "acme", "prod"))
+				omittedRec := httptest.NewRecorder()
+				customState.HandleLQLQuery(omittedRec, omittedReq)
+				if omittedRec.Code != http.StatusBadRequest {
+					t.Fatalf("omitted field query %q status = %d, want 400; body = %s", omittedQuery, omittedRec.Code, omittedRec.Body.String())
+				}
+				var omittedDiag struct {
+					Error       string          `json:"error"`
+					Diagnostics []LQLDiagnostic `json:"diagnostics"`
+				}
+				if err := json.Unmarshal(omittedRec.Body.Bytes(), &omittedDiag); err != nil {
+					t.Fatalf("decode omitted-field diagnostic response: %v", err)
+				}
+				if omittedDiag.Error != "lql_compile_failed" || len(omittedDiag.Diagnostics) == 0 {
+					t.Fatalf("expected lql_compile_failed with diagnostics for %q, got %#v", omittedQuery, omittedDiag)
+				}
 			}
 		})
 	}
