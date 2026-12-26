@@ -263,7 +263,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 	if language == "" {
 		language = "0.1"
 	}
-	schema := buildCollectorLQLSchema(cfg, true)
+	schema := buildCollectorLQLSchema(cfg, encryptionEnabled(cfg.storageEncryptionKey))
 	planCache, err := lru.New[string, ParameterizedPlan](defaultLQLPlanCacheSize)
 	if err != nil {
 		return nil, fmt.Errorf("initialize lql plan cache: %w", err)

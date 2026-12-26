@@ -451,19 +451,27 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 		}
 	}
 
-	// Ownership columns are always projected physical columns so scope predicates
-	// never fall back to reading the raw column.
-	for _, ownershipCol := range []string{collectorOwnershipColumn, environmentOwnershipColumn} {
-		fieldsByName[ownershipCol] = LQLSchemaField{
-			Name:      ownershipCol,
-			FieldType: "string",
-			Nullable:  true,
-			Physical: LQLSchemaPhysical{
-				Source:  table,
-				Column:  ownershipCol,
-				Storage: "projection",
-			},
-			Sensitivity: "public",
+	// DuckDB tables managed by the collector always have physical ownership
+	// columns (via withOwnershipProjections / ensureSchema). For other backends
+	// (PostgreSQL, ClickHouse), only emit ownership projections when explicitly
+	// mapped in input.Schema so default raw-only tables do not reference
+	// non-existent physical columns.
+	if backend == "" || backend == "duckdb" {
+		for _, ownershipCol := range []string{collectorOwnershipColumn, environmentOwnershipColumn} {
+			if _, exists := fieldsByName[ownershipCol]; exists {
+				continue
+			}
+			fieldsByName[ownershipCol] = LQLSchemaField{
+				Name:      ownershipCol,
+				FieldType: "string",
+				Nullable:  true,
+				Physical: LQLSchemaPhysical{
+					Source:  table,
+					Column:  ownershipCol,
+					Storage: "projection",
+				},
+				Sensitivity: "public",
+			}
 		}
 	}
 
@@ -503,6 +511,8 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 		name = strings.TrimSpace(connection.Metadata().Name)
 	}
 
+	encryptRaw := encryptionEnabled(cfg.storageEncryptionKey)
+
 	for _, configured := range cfg.databaseConnections {
 		if configured.name != name {
 			continue
@@ -520,7 +530,7 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 			Table:       table,
 			RawColumn:   configured.rawColumn,
 			StoreRaw:    configured.storeRaw,
-			EncryptRaw:  true,
+			EncryptRaw:  encryptRaw,
 			Schema:      configured.schema,
 			ColumnTypes: configured.columnTypes,
 		})
@@ -536,13 +546,25 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 			table = strings.TrimSpace(connection.Metadata().Table)
 		}
 	}
+	schemaMap := cfg.duckDBSchema
+	columnTypes := cfg.duckDBColumnTypes
+	if strings.EqualFold(strings.TrimSpace(backend), "duckdb") {
+		if len(cfg.duckDBSchema) > 0 {
+			projectedCfg := withOwnershipProjections(cfg)
+			schemaMap = projectedCfg.duckDBSchema
+			columnTypes = projectedCfg.duckDBColumnTypes
+		} else {
+			schemaMap = defaultIdentityDuckDBSchema
+			columnTypes = defaultIdentityDuckDBColumnTypes
+		}
+	}
 	return buildLQLSchemaDocument(lqlSchemaInput{
 		Backend:     backend,
 		Table:       table,
 		RawColumn:   cfg.duckDBRawColumn,
 		StoreRaw:    cfg.duckDBStoreRaw,
-		EncryptRaw:  true,
-		Schema:      cfg.duckDBSchema,
-		ColumnTypes: cfg.duckDBColumnTypes,
+		EncryptRaw:  encryptRaw,
+		Schema:      schemaMap,
+		ColumnTypes: columnTypes,
 	})
 }
