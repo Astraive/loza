@@ -3,10 +3,13 @@ package middleware
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/astraive/loza/cortex/internal/config"
 )
@@ -372,4 +375,188 @@ func TestIsValidRole(t *testing.T) {
 			t.Errorf("IsValidRole(%q) = true, want false", role)
 		}
 	}
+}
+
+func TestWebSocketTicketStore_IssueRedeemExpiryAndReplay(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	store := NewWebSocketTicketStore(30 * time.Second)
+	store.now = func() time.Time { return now }
+
+	if store.TTL() != 30*time.Second {
+		t.Fatalf("TTL = %v, want 30s", store.TTL())
+	}
+
+	if _, _, err := store.Issue(nil); err == nil {
+		t.Fatal("expected error issuing ticket for nil AuthResult")
+	}
+	if _, _, err := store.Issue(&AuthResult{Authorized: false}); err == nil {
+		t.Fatal("expected error issuing ticket for unauthorized AuthResult")
+	}
+
+	ticket, expiresAt, err := store.Issue(&AuthResult{
+		Authorized: true,
+		KeyName:    "alerts-reader",
+		Role:       "reader",
+	})
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	if !strings.HasPrefix(ticket, WebSocketTicketPrefix) {
+		t.Fatalf("ticket %q missing prefix %q", ticket, WebSocketTicketPrefix)
+	}
+	if !expiresAt.Equal(now.Add(30 * time.Second)) {
+		t.Fatalf("expiresAt = %v, want %v", expiresAt, now.Add(30*time.Second))
+	}
+
+	// Single-use redemption succeeds once and clones AuthResult.
+	res, ok := store.Redeem(ticket)
+	if !ok || res == nil || !res.Authorized || res.KeyName != "alerts-reader" || res.Role != "reader" {
+		t.Fatalf("Redeem first attempt = (%+v, %v), want authorized alerts-reader/reader", res, ok)
+	}
+
+	// Replay is rejected.
+	if res2, ok := store.Redeem(ticket); ok || res2 != nil {
+		t.Fatalf("Redeem replay = (%+v, %v), want (nil, false)", res2, ok)
+	}
+
+	// Expiry rejects ticket and removes it.
+	expiringTicket, _, err := store.Issue(&AuthResult{
+		Authorized: true,
+		KeyName:    "expiring",
+		Role:       "reader",
+	})
+	if err != nil {
+		t.Fatalf("Issue expiring: %v", err)
+	}
+	now = now.Add(30 * time.Second)
+	if res, ok := store.Redeem(expiringTicket); ok || res != nil {
+		t.Fatalf("Redeem expired = (%+v, %v), want (nil, false)", res, ok)
+	}
+
+	// Non-ticket strings (such as raw API keys) are rejected immediately.
+	if res, ok := store.Redeem("raw-api-key"); ok || res != nil {
+		t.Fatalf("Redeem raw key = (%+v, %v), want (nil, false)", res, ok)
+	}
+}
+
+func TestAuthMiddleware_WebSocketTicketRedemption(t *testing.T) {
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	tickets := NewWebSocketTicketStore(30 * time.Second)
+	tickets.now = func() time.Time { return now }
+
+	auth := NewAuth(&config.AuthenticationConfig{
+		Enabled: true,
+		APIKeys: []config.APIKey{{Name: "reader-key", Key: "secret-api-key", Role: "reader"}},
+	}).WithWebSocketTicketStore(tickets)
+
+	wsReq := func(protocols string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		if protocols != "" {
+			req.Header.Set("Sec-WebSocket-Protocol", protocols)
+		}
+		return req
+	}
+
+	encodeProto := func(secret string) string {
+		return WebSocketCortexProtocol + ", " + WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(secret))
+	}
+
+	t.Run("valid ticket redeems once and rejects replay", func(t *testing.T) {
+		ticket, _, err := tickets.Issue(&AuthResult{
+			Authorized: true,
+			KeyName:    "reader-key",
+			Role:       "reader",
+		})
+		if err != nil {
+			t.Fatalf("Issue: %v", err)
+		}
+
+		rec := httptest.NewRecorder()
+		var gotResult *AuthResult
+		auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotResult = GetAuthResult(r.Context())
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, wsReq(encodeProto(ticket)))
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if gotResult == nil || !gotResult.Authorized || gotResult.KeyName != "reader-key" || gotResult.Role != "reader" {
+			t.Fatalf("auth result = %+v, want authorized reader-key/reader", gotResult)
+		}
+
+		// Replaying the same ticket must fail with 401.
+		recReplay := httptest.NewRecorder()
+		auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(recReplay, wsReq(encodeProto(ticket)))
+		if recReplay.Code != http.StatusUnauthorized {
+			t.Fatalf("replay status = %d, want 401", recReplay.Code)
+		}
+	})
+
+	t.Run("expired ticket is rejected", func(t *testing.T) {
+		ticket, _, err := tickets.Issue(&AuthResult{
+			Authorized: true,
+			KeyName:    "reader-key",
+			Role:       "reader",
+		})
+		if err != nil {
+			t.Fatalf("Issue: %v", err)
+		}
+		now = now.Add(31 * time.Second)
+
+		rec := httptest.NewRecorder()
+		auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, wsReq(encodeProto(ticket)))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expired ticket status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("raw API key in subprotocol is rejected", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, wsReq(encodeProto("secret-api-key")))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("raw API key subprotocol status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("raw API key in query parameter is rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/ws?api_key=secret-api-key", nil)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+		rec := httptest.NewRecorder()
+		auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("query api_key status = %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("ticket on non-upgrade HTTP request is rejected", func(t *testing.T) {
+		ticket, _, err := tickets.Issue(&AuthResult{
+			Authorized: true,
+			KeyName:    "reader-key",
+			Role:       "reader",
+		})
+		if err != nil {
+			t.Fatalf("Issue: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/alerts/monitors", nil)
+		req.Header.Set("Sec-WebSocket-Protocol", encodeProto(ticket))
+		rec := httptest.NewRecorder()
+		auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})).ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("non-upgrade ticket status = %d, want 401", rec.Code)
+		}
+	})
 }
