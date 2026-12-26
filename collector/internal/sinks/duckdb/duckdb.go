@@ -21,6 +21,10 @@ import (
 
 var identPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+const defaultAppenderBatchSize = 2048
+
+var _ collectorevent.BatchSink = (*sink)(nil)
+
 // DecryptRaw decodes a raw event written with Config.EncryptRaw.
 func DecryptRaw(data []byte, key string) ([]byte, error) {
 	return atrest.DecryptBytes(data, key)
@@ -134,7 +138,7 @@ type sink struct {
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
 
-	writerCh chan []any
+	writerCh chan [][]any
 	flushCh  chan chan error
 }
 
@@ -257,7 +261,11 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		s.retryBackoff = 50 * time.Millisecond
 	}
 	if s.batchSize <= 0 {
-		s.batchSize = 1
+		if s.writerLoop && s.useAppender {
+			s.batchSize = defaultAppenderBatchSize
+		} else {
+			s.batchSize = 1
+		}
 	}
 	s.insertQuery = s.rawQuery
 	if len(s.columns) > 0 {
@@ -292,7 +300,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 				queueSize = 1024
 			}
 		}
-		s.writerCh = make(chan []any, queueSize)
+		s.writerCh = make(chan [][]any, queueSize)
 		s.flushCh = make(chan chan error)
 		s.workerDone = make(chan struct{})
 		s.stopWG.Add(1)
@@ -433,7 +441,25 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	if err != nil {
 		return err
 	}
+	return s.writeRows(ctx, [][]any{args})
+}
 
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	rows := make([][]any, len(events))
+	for i, encoded := range events {
+		args, err := s.buildArgs(encoded)
+		if err != nil {
+			return err
+		}
+		rows[i] = args
+	}
+	return s.writeRows(ctx, rows)
+}
+
+func (s *sink) writeRows(ctx context.Context, rows [][]any) error {
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
 
@@ -467,6 +493,10 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		default:
 		}
 
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -474,7 +504,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			return s.getWorkerErr()
 		case <-s.stopCh:
 			return s.getWorkerErr()
-		case s.writerCh <- args:
+		case s.writerCh <- rows:
 			return nil
 		}
 	}
@@ -486,7 +516,10 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			return errors.New("duckdb sink closed")
 		}
 		s.mu.Unlock()
-		return s.execDirect(ctx, args)
+		if len(rows) == 1 {
+			return s.execDirect(ctx, rows[0])
+		}
+		return s.execBatch(ctx, rows)
 	}
 
 	var batch [][]any
@@ -497,7 +530,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		return errors.New("duckdb sink closed")
 	}
 	pendingErr = s.stickyErrLocked()
-	s.buffer = append(s.buffer, args)
+	s.buffer = append(s.buffer, rows...)
 	if len(s.buffer) >= s.batchSize {
 		batch = s.buffer
 		s.buffer = nil
@@ -798,8 +831,8 @@ func (s *sink) writerWorker() {
 					return
 				}
 				select {
-				case args := <-s.writerCh:
-					batch = append(batch, args)
+				case rows := <-s.writerCh:
+					batch = append(batch, rows...)
 					if len(batch) >= s.batchSize && !flushFailed {
 						if err := flushBatch(); err != nil {
 							flushFailed = true
@@ -812,8 +845,8 @@ func (s *sink) writerWorker() {
 					return
 				}
 			}
-		case args := <-s.writerCh:
-			batch = append(batch, args)
+		case rows := <-s.writerCh:
+			batch = append(batch, rows...)
 			if len(batch) >= s.batchSize {
 				_ = flushBatch()
 			}
@@ -824,8 +857,8 @@ func (s *sink) writerWorker() {
 		drainFlush:
 			for i := 0; i < queued; i++ {
 				select {
-				case args := <-s.writerCh:
-					batch = append(batch, args)
+				case rows := <-s.writerCh:
+					batch = append(batch, rows...)
 					if len(batch) >= s.batchSize && !flushFailed {
 						if err := flushBatch(); err != nil {
 							flushErr = errors.Join(flushErr, err)
@@ -1131,11 +1164,13 @@ func (s *sink) writerWorkerAppender() {
 					return
 				}
 				select {
-				case args := <-s.writerCh:
-					_ = appendOne(args)
-					if count >= s.batchSize && !flushFailed {
-						if err := flushBatch(); err != nil {
-							flushFailed = true
+				case rows := <-s.writerCh:
+					for _, args := range rows {
+						_ = appendOne(args)
+						if count >= s.batchSize && !flushFailed {
+							if err := flushBatch(); err != nil {
+								flushFailed = true
+							}
 						}
 					}
 				default:
@@ -1145,9 +1180,17 @@ func (s *sink) writerWorkerAppender() {
 					return
 				}
 			}
-		case args := <-s.writerCh:
-			if err := appendOne(args); err == nil && count >= s.batchSize {
-				_ = flushBatch()
+		case rows := <-s.writerCh:
+			hadErr := false
+			for _, args := range rows {
+				if err := appendOne(args); err != nil {
+					hadErr = true
+				}
+				if !hadErr && count >= s.batchSize {
+					if err := flushBatch(); err != nil {
+						hadErr = true
+					}
+				}
 			}
 		case ack := <-s.flushCh:
 			var flushErr error
@@ -1156,16 +1199,20 @@ func (s *sink) writerWorkerAppender() {
 		drainAppenderFlush:
 			for i := 0; i < queued; i++ {
 				select {
-				case args := <-s.writerCh:
-					if err := appendOne(args); err != nil {
-						flushErr = errors.Join(flushErr, err)
-					}
-					if count >= s.batchSize && !flushFailed {
-						if err := flushBatch(); err != nil {
+				case rows := <-s.writerCh:
+					for _, args := range rows {
+						if err := appendOne(args); err != nil {
 							flushErr = errors.Join(flushErr, err)
-							flushFailed = true
-							break drainAppenderFlush
 						}
+						if count >= s.batchSize && !flushFailed {
+							if err := flushBatch(); err != nil {
+								flushErr = errors.Join(flushErr, err)
+								flushFailed = true
+							}
+						}
+					}
+					if flushFailed {
+						break drainAppenderFlush
 					}
 				default:
 					break drainAppenderFlush

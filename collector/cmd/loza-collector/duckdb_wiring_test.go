@@ -22,8 +22,8 @@ func TestCollectorDefaultsMatchHighThroughputSettings(t *testing.T) {
 	if fc.DuckDB.MaxOpenConns != 4 || fc.DuckDB.MaxIdleConns != 4 {
 		t.Fatalf("expected default pool 4/4, got %d/%d", fc.DuckDB.MaxOpenConns, fc.DuckDB.MaxIdleConns)
 	}
-	if fc.DuckDB.BatchSize != 128 {
-		t.Fatalf("expected default batch_size 128, got %d", fc.DuckDB.BatchSize)
+	if fc.DuckDB.BatchSize != 2048 {
+		t.Fatalf("expected default batch_size 2048, got %d", fc.DuckDB.BatchSize)
 	}
 	if fc.DuckDB.FlushInterval != 100*time.Millisecond {
 		t.Fatalf("expected default flush_interval 100ms, got %s", fc.DuckDB.FlushInterval)
@@ -31,8 +31,45 @@ func TestCollectorDefaultsMatchHighThroughputSettings(t *testing.T) {
 	if !fc.DuckDB.WriterLoop {
 		t.Fatalf("expected default writer_loop true")
 	}
-	if fc.DuckDB.UseAppender {
-		t.Fatalf("expected default use_appender false")
+	if !fc.DuckDB.UseAppender {
+		t.Fatalf("expected default use_appender true")
+	}
+}
+
+func TestCollectorUseAppenderDefaultAndOptOutOverrides(t *testing.T) {
+	t.Setenv("LOZA_STORAGE_ENCRYPTION_KEY", "test-storage-key")
+	cfgPath := filepath.Join(t.TempDir(), "empty.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+
+	// Default config enables use_appender=true and batch_size=2048.
+	cfgDefault, err := loadCollectorConfigFromArgs([]string{"-c", cfgPath})
+	if err != nil {
+		t.Fatalf("load default config: %v", err)
+	}
+	if !cfgDefault.duckDBUseAppender || cfgDefault.duckDBMaxOpenConns != 4 || cfgDefault.duckDBBatchSize != 2048 {
+		t.Fatalf("unexpected default duckdb config: useAppender=%v maxOpenConns=%d batchSize=%d",
+			cfgDefault.duckDBUseAppender, cfgDefault.duckDBMaxOpenConns, cfgDefault.duckDBBatchSize)
+	}
+
+	// CLI flag --use-appender=false opts out of default true.
+	cfgFlagFalse, err := loadCollectorConfigFromArgs([]string{"-c", cfgPath, "--use-appender=false"})
+	if err != nil {
+		t.Fatalf("load flag opt-out config: %v", err)
+	}
+	if cfgFlagFalse.duckDBUseAppender {
+		t.Fatalf("expected --use-appender=false to disable use_appender")
+	}
+
+	// Env var DUCKDB_USE_APPENDER=false opts out of default true.
+	t.Setenv("DUCKDB_USE_APPENDER", "false")
+	cfgEnvFalse, err := loadCollectorConfigFromArgs([]string{"-c", cfgPath})
+	if err != nil {
+		t.Fatalf("load env opt-out config: %v", err)
+	}
+	if cfgEnvFalse.duckDBUseAppender {
+		t.Fatalf("expected DUCKDB_USE_APPENDER=false to disable use_appender")
 	}
 }
 

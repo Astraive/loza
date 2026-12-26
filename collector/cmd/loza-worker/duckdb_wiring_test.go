@@ -14,6 +14,60 @@ import (
 	_ "github.com/marcboeker/go-duckdb"
 )
 
+func TestWorkerDefaultsMatchHighThroughputSettings(t *testing.T) {
+	t.Setenv("LOZA_STORAGE_ENCRYPTION_KEY", "test-storage-key")
+	fc, err := collectorconfig.LoadDefaults()
+	if err != nil {
+		t.Fatalf("load defaults: %v", err)
+	}
+	if fc.DuckDB.MaxOpenConns != 4 || fc.DuckDB.MaxIdleConns != 4 {
+		t.Fatalf("expected default pool 4/4, got %d/%d", fc.DuckDB.MaxOpenConns, fc.DuckDB.MaxIdleConns)
+	}
+	if fc.DuckDB.BatchSize != 2048 {
+		t.Fatalf("expected default batch_size 2048, got %d", fc.DuckDB.BatchSize)
+	}
+	if fc.DuckDB.FlushInterval != 100*time.Millisecond {
+		t.Fatalf("expected default flush_interval 100ms, got %s", fc.DuckDB.FlushInterval)
+	}
+	if !fc.DuckDB.WriterLoop {
+		t.Fatalf("expected default writer_loop true")
+	}
+	if !fc.DuckDB.UseAppender {
+		t.Fatalf("expected default use_appender true")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "empty.yaml")
+	if err := os.WriteFile(cfgPath, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+
+	cfgDefault, err := loadWorkerConfigFromArgs([]string{"-c", cfgPath})
+	if err != nil {
+		t.Fatalf("load default worker config: %v", err)
+	}
+	if !cfgDefault.duckDBUseAppender || cfgDefault.duckDBMaxOpenConns != 4 || cfgDefault.duckDBBatchSize != 2048 {
+		t.Fatalf("unexpected default worker duckdb config: useAppender=%v maxOpenConns=%d batchSize=%d",
+			cfgDefault.duckDBUseAppender, cfgDefault.duckDBMaxOpenConns, cfgDefault.duckDBBatchSize)
+	}
+
+	cfgFlagFalse, err := loadWorkerConfigFromArgs([]string{"-c", cfgPath, "--use-appender=false"})
+	if err != nil {
+		t.Fatalf("load flag opt-out worker config: %v", err)
+	}
+	if cfgFlagFalse.duckDBUseAppender {
+		t.Fatalf("expected --use-appender=false to disable use_appender")
+	}
+
+	t.Setenv("DUCKDB_USE_APPENDER", "false")
+	cfgEnvFalse, err := loadWorkerConfigFromArgs([]string{"-c", cfgPath})
+	if err != nil {
+		t.Fatalf("load env opt-out worker config: %v", err)
+	}
+	if cfgEnvFalse.duckDBUseAppender {
+		t.Fatalf("expected DUCKDB_USE_APPENDER=false to disable use_appender")
+	}
+}
+
 func TestWorkerValidationRejectsUseAppenderWithSingleConn(t *testing.T) {
 	fc, err := collectorconfig.LoadDefaults()
 	if err != nil {
