@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/astraive/loza/cortex/internal/eventconv"
 	"github.com/astraive/loza/cortex/internal/middleware"
@@ -77,11 +78,46 @@ func (s *Server) broadcastAlertEvent(payload map[string]any) {
 	}
 }
 
-// newCortexWSUpgrader creates a websocket upgrader with origin allowlist.
+// IssueWebSocketTicket mints a short-lived, single-use WebSocket ticket bound
+// to the caller's authenticated identity.
+func (s *Server) IssueWebSocketTicket(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.config == nil || !s.config.Authentication.Enabled {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ticket":             "",
+			"expires_in_seconds": 0,
+		})
+		return
+	}
+	result := middleware.GetAuthResult(r.Context())
+	if result == nil || !result.Authorized {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	if s.wsTickets == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "websocket_ticket_store_unavailable"})
+		return
+	}
+	ticket, expiresAt, err := s.wsTickets.Issue(result)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket_issue_failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":             ticket,
+		"expires_at":         expiresAt.Format(time.RFC3339Nano),
+		"expires_in_seconds": int(s.wsTickets.TTL().Seconds()),
+	})
+}
+
+// newCortexWSUpgrader creates a websocket upgrader with origin allowlist and
+// negotiates only the canonical Cortex subprotocol so auth subprotocols are
+// never echoed back to the client.
 func newCortexWSUpgrader(allowedOrigins []string, allowLocalhost bool) websocket.Upgrader {
 	return websocket.Upgrader{
 		ReadBufferSize:  16 * 1024,
 		WriteBufferSize: 16 * 1024,
+		Subprotocols:    []string{middleware.WebSocketCortexProtocol},
 		CheckOrigin: func(r *http.Request) bool {
 			origin := r.Header.Get("Origin")
 			if origin == "" {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -490,5 +491,148 @@ func TestWebSocket_PerFrameRateLimitEnforcesAPIKeyLimit(t *testing.T) {
 	}
 	if limited2.Type != "error" || limited2.Error != "rate limit exceeded" {
 		t.Fatalf("bearer rate-limited response = %+v, want {Type:error Error:rate limit exceeded}", limited2)
+	}
+}
+
+func TestWebSocket_TicketMintRedeemReplayAndSubprotocolNegotiation(t *testing.T) {
+	srv, _ := newTestAlertsServer(t, true)
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	// Unauthenticated POST /ws/ticket must fail with 401.
+	unauthResp, err := http.Post(ts.URL+"/ws/ticket", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("unauthenticated POST /ws/ticket: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated POST /ws/ticket status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Authenticated POST /ws/ticket mints a single-use ticket with Cache-Control: no-store.
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/ws/ticket", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer sk-reader-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /ws/ticket: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /ws/ticket status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+
+	var minted struct {
+		Ticket           string `json:"ticket"`
+		ExpiresAt        string `json:"expires_at"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&minted); err != nil {
+		t.Fatalf("decode ticket response: %v", err)
+	}
+	if !strings.HasPrefix(minted.Ticket, middleware.WebSocketTicketPrefix) {
+		t.Fatalf("minted ticket = %q, want prefix %q", minted.Ticket, middleware.WebSocketTicketPrefix)
+	}
+	if minted.ExpiresInSeconds != int(middleware.DefaultWebSocketTicketTTL.Seconds()) {
+		t.Fatalf("expires_in_seconds = %d, want %d", minted.ExpiresInSeconds, int(middleware.DefaultWebSocketTicketTTL.Seconds()))
+	}
+	if _, err := time.Parse(time.RFC3339Nano, minted.ExpiresAt); err != nil {
+		t.Fatalf("invalid expires_at %q: %v", minted.ExpiresAt, err)
+	}
+
+	// Connect to /ws using Sec-WebSocket-Protocol with loza.cortex.v1 and loza.auth.v1.<base64url(ticket)>.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+	authSubprotocol := middleware.WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(minted.Ticket))
+	dialer := websocket.Dialer{
+		Subprotocols: []string{middleware.WebSocketCortexProtocol, authSubprotocol},
+	}
+	conn, upgradeResp, err := dialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws with ticket: %v", err)
+	}
+	defer conn.Close()
+
+	// Server must negotiate loza.cortex.v1 and never echo loza.auth.v1.*.
+	if got := conn.Subprotocol(); got != middleware.WebSocketCortexProtocol {
+		t.Fatalf("negotiated subprotocol = %q, want %q", got, middleware.WebSocketCortexProtocol)
+	}
+	if echoed := upgradeResp.Header.Get("Sec-WebSocket-Protocol"); echoed != middleware.WebSocketCortexProtocol {
+		t.Fatalf("response Sec-WebSocket-Protocol = %q, want %q", echoed, middleware.WebSocketCortexProtocol)
+	}
+
+	// Verify subscribe_alerts works over the ticket-authenticated connection.
+	sendFrameOrFail(t, conn.WriteMessage, websocket.TextMessage, []byte(`{"action":"subscribe_alerts"}`))
+	var subResp transportcontracts.WebSocketResponse
+	if err := conn.ReadJSON(&subResp); err != nil {
+		t.Fatalf("read subscribe_alerts response: %v", err)
+	}
+	if subResp.Type != "result" {
+		t.Fatalf("subscribe_alerts response = %+v, want result", subResp)
+	}
+
+	// Replaying the same ticket must fail with 401.
+	_, replayResp, err := dialer.Dial(wsURL, nil)
+	if err == nil {
+		t.Fatal("expected replayed ticket dial to fail")
+	}
+	if replayResp == nil || replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("replay status = %v, want 401", replayResp)
+	}
+
+	// Passing a raw API key in ?api_key= or Sec-WebSocket-Protocol must fail with 401.
+	_, queryResp, err := websocket.DefaultDialer.Dial(wsURL+"?api_key=sk-reader-test", nil)
+	if err == nil {
+		t.Fatal("expected ?api_key= dial to fail")
+	}
+	if queryResp == nil || queryResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query api_key status = %v, want 401", queryResp)
+	}
+
+	rawKeyDialer := websocket.Dialer{
+		Subprotocols: []string{
+			middleware.WebSocketCortexProtocol,
+			middleware.WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte("sk-reader-test")),
+		},
+	}
+	_, rawKeyResp, err := rawKeyDialer.Dial(wsURL, nil)
+	if err == nil {
+		t.Fatal("expected raw API key subprotocol dial to fail")
+	}
+	if rawKeyResp == nil || rawKeyResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("raw key subprotocol status = %v, want 401", rawKeyResp)
+	}
+}
+
+func TestWebSocket_TicketEndpointWhenAuthDisabled(t *testing.T) {
+	srv, _ := newTestAlertsServer(t, false)
+	ts := httptest.NewServer(srv.Router())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/ws/ticket", "application/json", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatalf("POST /ws/ticket: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /ws/ticket status = %d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+
+	var payload struct {
+		Ticket           string `json:"ticket"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if payload.Ticket != "" || payload.ExpiresInSeconds != 0 {
+		t.Fatalf("auth-disabled ticket payload = %+v, want empty ticket and 0 TTL", payload)
 	}
 }

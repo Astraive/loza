@@ -65,6 +65,7 @@ type Server struct {
 	alertEvaluator *alerts.Evaluator
 	alertScheduler *alerts.Scheduler
 	alertHub       *wsAlertHub
+	wsTickets      *middleware.WebSocketTicketStore
 	auth           *middleware.AuthMiddleware
 	rateLimit      *middleware.RateLimiter
 	ready          bool
@@ -108,7 +109,8 @@ func NewServer(cfg *config.Config, stor storage.Storage, graphStore ...storage.G
 	graphBuilder.WithDefaultMaxDepth(cfg.Reconstructor.Graph.DefaultMaxDepth)
 
 	eventProc := processor.NewConfiguredEventProcessor(stor.Events(), stor.Topology(), sharedGraphStore, cfg.PIIRedaction)
-	authMiddleware := middleware.NewAuthMiddleware(cfg.Authentication)
+	wsTickets := middleware.NewWebSocketTicketStore(middleware.DefaultWebSocketTicketTTL)
+	authMiddleware := middleware.NewAuthMiddleware(cfg.Authentication).WithWebSocketTicketStore(wsTickets)
 	graphqlServer := newGraphQLServer(cfg, stor, sharedGraphStore, graphBuilder)
 
 	corrCfg := correlation.FromConfig(
@@ -181,6 +183,7 @@ func NewServer(cfg *config.Config, stor storage.Storage, graphStore ...storage.G
 		alertEvaluator: alertEvaluator,
 		alertScheduler: alertScheduler,
 		alertHub:       alertHub,
+		wsTickets:      wsTickets,
 		auth:           authMiddleware,
 		rateLimit:      rateLimit,
 		ready:          true,
@@ -350,6 +353,7 @@ func (s *Server) Router() http.Handler {
 
 		// GraphQL and WebSocket: reader role required
 		rg.With(requireReader).Handle("/graphql", s.graphql.Handler())
+		rg.With(requireReader).Post("/ws/ticket", s.IssueWebSocketTicket)
 		rg.With(requireReader).Handle("/ws", s.WebSocketHandler())
 	})
 

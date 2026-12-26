@@ -22,6 +22,7 @@ type Auth struct {
 	enabled    bool
 	keyCache   map[string]*hashedAPIKey
 	hmacSecret []byte
+	wsTickets  *WebSocketTicketStore
 	initErr    error
 	once       sync.Once
 	// initCfg is a private copy of the configuration needed by the lazy init.
@@ -147,7 +148,18 @@ func (a *Auth) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// WithWebSocketTicketStore attaches a single-use WebSocket ticket store used to
+// redeem loza.auth.v1. subprotocol tickets during WebSocket upgrades.
+func (a *Auth) WithWebSocketTicketStore(store *WebSocketTicketStore) *Auth {
+	if a != nil {
+		a.wsTickets = store
+	}
+	return a
+}
+
 func (a *Auth) authenticate(r *http.Request) *AuthResult {
+	a.once.Do(a.init)
+
 	result := &AuthResult{Authorized: false}
 	if a.initErr != nil {
 		// Fail closed if no usable HMAC secret could be obtained.
@@ -164,6 +176,26 @@ func (a *Auth) authenticate(r *http.Request) *AuthResult {
 		if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
 			providedKey = strings.TrimSpace(authHeader[len("Bearer "):])
 		}
+	}
+	if providedKey == "" && isWebSocketUpgrade(r) {
+		ticket := WebSocketCredential(r)
+		if ticket == "" {
+			result.Failure = "missing credentials"
+			result.FailureCode = "missing"
+			return result
+		}
+		if a.wsTickets == nil {
+			result.Failure = "websocket ticket authentication is not configured"
+			result.FailureCode = "invalid_ws_ticket"
+			return result
+		}
+		redeemed, ok := a.wsTickets.Redeem(ticket)
+		if !ok {
+			result.Failure = "invalid or expired websocket ticket"
+			result.FailureCode = "invalid_ws_ticket"
+			return result
+		}
+		return redeemed
 	}
 	return a.AuthenticateToken(providedKey)
 }
@@ -314,6 +346,15 @@ type AuthMiddleware struct {
 
 func NewAuthMiddleware(cfg config.AuthenticationConfig) *AuthMiddleware {
 	return &AuthMiddleware{auth: NewAuth(&cfg)}
+}
+
+// WithWebSocketTicketStore attaches a single-use WebSocket ticket store to the
+// underlying Auth instance.
+func (m *AuthMiddleware) WithWebSocketTicketStore(store *WebSocketTicketStore) *AuthMiddleware {
+	if m != nil && m.auth != nil {
+		m.auth.WithWebSocketTicketStore(store)
+	}
+	return m
 }
 
 func (m *AuthMiddleware) Middleware(next http.Handler) http.Handler {
