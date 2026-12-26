@@ -58,6 +58,7 @@ func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error 
 	checkMetrics := fs.Bool("metrics", true, "check metrics endpoint")
 	checkCortex := fs.Bool("cortex", false, "run Cortex checks even when Cortex is not configured")
 	probeIngest := fs.Bool("probe-ingest", false, "send a synthetic event to POST /events to probe live ingest")
+	monorepo := fs.Bool("monorepo", false, "run monorepo repository path checks even in standalone mode")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -65,41 +66,69 @@ func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error 
 	fmt.Println("Running LOZA health checks...")
 	fmt.Println()
 
-	checks := []doctorCheck{
-		{
+	var checks []doctorCheck
+
+	collectorRepoPath := strings.TrimSpace(cfg.CollectorRepoPath)
+	if collectorRepoPath != "" || *monorepo {
+		path := collectorRepoPath
+		if path == "" {
+			path = "./collector"
+		}
+		checks = append(checks, doctorCheck{
 			name: "collector repo",
 			fn: func() error {
-				_, err := os.Stat(cfg.CollectorRepoPath)
+				_, err := os.Stat(path)
 				return err
 			},
-		},
-		{
+		})
+	} else {
+		checks = append(checks, doctorCheck{
+			name:       "collector repo",
+			skipReason: "standalone mode",
+		})
+	}
+
+	specRepoPath := strings.TrimSpace(cfg.SpecRepoPath)
+	if specRepoPath != "" || *monorepo {
+		path := specRepoPath
+		if path == "" {
+			path = "./spec"
+		}
+		checks = append(checks, doctorCheck{
 			name: "spec repo",
 			fn: func() error {
-				_, err := os.Stat(cfg.SpecRepoPath)
+				_, err := os.Stat(path)
 				return err
 			},
-		},
-		{
+		})
+	} else {
+		checks = append(checks, doctorCheck{
+			name:       "spec repo",
+			skipReason: "standalone mode",
+		})
+	}
+
+	checks = append(checks,
+		doctorCheck{
 			name: "collector health",
 			fn: func() error {
 				return client.CheckHealthContext(ctx, cfg.CollectorURL)
 			},
 		},
-		{
+		doctorCheck{
 			name: "collector ready",
 			fn: func() error {
 				return client.CheckReadyContext(ctx, cfg.CollectorURL)
 			},
 		},
-		{
+		doctorCheck{
 			name: "collector status",
 			fn: func() error {
 				_, err := client.FetchStatusContext(ctx, cfg.CollectorURL)
 				return err
 			},
 		},
-		{
+		doctorCheck{
 			name: "collector validate",
 			fn: func() error {
 				raw, err := buildDoctorEnvelope()
@@ -110,14 +139,14 @@ func DoctorCommand(ctx context.Context, cfg config.Config, args []string) error 
 				return err
 			},
 		},
-		{
+		doctorCheck{
 			name: "collector query",
 			fn: func() error {
 				_, err := client.QueryScopedContext(collectorScopeContext(ctx, cfg), cfg.CollectorURL, client.ScopedQueryRequest{Limit: 1})
 				return err
 			},
 		},
-	}
+	)
 
 	if *probeIngest {
 		checks = append(checks, doctorCheck{

@@ -46,6 +46,37 @@ sequenceDiagram
 
 ## 1. Start the Collector
 
+### Standalone CLI Quickstart
+
+Initialize a standalone LOZA workspace (generates `.loza-cli.yaml`, scaffolds a local-dev `loza.local.yaml`, and prints an SDK snippet for `go`, `python`/`py`, `rust`, or `js`):
+
+```bash
+loza init --sdk go
+```
+
+Start the local collector using `loza dev` (uses a `loza-collector` binary on `PATH` or a local source checkout):
+
+```bash
+loza dev
+```
+
+Or run the collector with Docker using the scaffolded `loza.local.yaml` (or `--dev` mode):
+
+```bash
+docker run --rm -p 127.0.0.1:9308:9308 \
+  -v "$PWD/loza.local.yaml:/etc/loza/loza.local.yaml:ro" \
+  ghcr.io/astraive/loza:latest run --config /etc/loza/loza.local.yaml
+```
+
+The collector starts on port 9308 by default. Verify it is running and accepting events:
+
+```bash
+curl http://127.0.0.1:9308/health
+# Expected: {"status":"ok"}
+
+loza doctor --probe-ingest
+```
+
 ### Build from Source
 
 Generated protobuf Go code under `gen/go/loza/core/` is committed, so a fresh
@@ -57,7 +88,7 @@ repository root to regenerate the code with pinned tools:
 make bootstrap
 ```
 
-Then build and run the collector:
+Then build and run the collector with the local development config:
 
 ```bash
 cd collector
@@ -65,18 +96,13 @@ go build -o loza-collector ./cmd/loza-collector
 ./loza-collector --config configs/loza.local.yaml
 ```
 
-### Run with Default Config
+### Run in Local Dev Mode
+
+To start the collector directly from source in loopback-only dev mode (no secret environment variables required):
 
 ```bash
 cd collector
-go run ./cmd/loza-collector --config loza-collector.defaults.yaml
-```
-
-The collector starts on port 9308 by default. Verify it is running:
-
-```bash
-curl http://localhost:9308/healthz
-# Expected: {"status":"ok"}
+go run ./cmd/loza-collector run --dev
 ```
 
 ### Docker Compose Alternative

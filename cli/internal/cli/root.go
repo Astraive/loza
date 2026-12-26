@@ -446,6 +446,8 @@ var commandRegistry = []CommandSpec{
 		Flags: []string{
 			"--validation-mode MODE   Validation mode: off, warn, enforce, quarantine",
 			"--force                  Overwrite target file if it already exists",
+			"--collector-config PATH  Write a minimal local collector config (default: loza.local.yaml in standalone mode; \"none\" to skip)",
+			"--sdk LANG               Print a copy-pasteable SDK snippet (go, python, py, rust, js)",
 		},
 		Handler: func(_ context.Context, cfg config.Config, args []string) error {
 			return commands.InitCommand(cfg, args)
@@ -570,8 +572,9 @@ var commandRegistry = []CommandSpec{
 			"--metrics        Check metrics endpoint (default: true)",
 			"--cortex         Run Cortex checks even when Cortex is not configured (default: false)",
 			"--probe-ingest   Send a synthetic event to POST /events to probe live ingest (default: false)",
+			"--monorepo       Run monorepo repository path checks even in standalone mode (default: false)",
 		},
-		Notes:   "Runs read-only collector checks (/health, /ready, /collectors/{collector}/status, /collectors/{collector}/validate, /collectors/{collector}/query) by default. Cortex checks are skipped unless Cortex is configured or --cortex is passed.",
+		Notes:   "Runs read-only collector checks (/health, /ready, /collectors/{collector}/status, /collectors/{collector}/validate, /collectors/{collector}/query) by default. Monorepo repo checks are skipped in standalone mode unless --monorepo is passed. Cortex checks are skipped unless Cortex is configured or --cortex is passed.",
 		Handler: commands.DoctorCommand,
 	},
 	{

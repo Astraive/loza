@@ -67,9 +67,28 @@ func ensureStorageEncryptionKey(fc *fileConfig) error {
 	return nil
 }
 
+func resolveConfigFlag(set map[string]bool, shortVal, longVal string) (string, bool, error) {
+	hasShort := set["c"]
+	hasLong := set["config"]
+	switch {
+	case hasShort && hasLong:
+		if strings.TrimSpace(shortVal) != strings.TrimSpace(longVal) {
+			return "", false, fmt.Errorf("conflicting config file flags: -c %q and --config %q", shortVal, longVal)
+		}
+		return shortVal, true, nil
+	case hasLong:
+		return longVal, true, nil
+	case hasShort:
+		return shortVal, true, nil
+	default:
+		return shortVal, false, nil
+	}
+}
+
 func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	cfgFile := fs.String("c", "loza.yaml", "path to config file")
+	cfgFileShort := fs.String("c", "loza.yaml", "path to config file")
+	cfgFileLong := fs.String("config", "loza.yaml", "path to config file (alias for -c)")
 	devMode := fs.Bool("dev", false, "enable local development mode (loopback only, auth disabled, unencrypted local storage, optional LQL)")
 	addr := fs.String("addr", "", "collector listen address (overrides config)")
 	apiKey := fs.String("api-key", "", "collector API key (overrides config)")
@@ -88,12 +107,17 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
+	cfgFile, cfgFileExplicit, err := resolveConfigFlag(set, *cfgFileShort, *cfgFileLong)
+	if err != nil {
+		return collectorConfig{}, err
+	}
+
 	fc, err := defaultFileConfig()
 	if err != nil {
 		return collectorConfig{}, err
 	}
-	if set["c"] || !*devMode {
-		if err := loadFileConfig(&fc, *cfgFile, set["c"]); err != nil {
+	if cfgFileExplicit || !*devMode {
+		if err := loadFileConfig(&fc, cfgFile, cfgFileExplicit); err != nil {
 			return collectorConfig{}, err
 		}
 	}
@@ -170,7 +194,7 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 	}
 	cfg := runtimeConfigFromFile(fc)
 	cfg.devMode = *devMode
-	cfg.configFile = *cfgFile
+	cfg.configFile = cfgFile
 	cfg.configArgs = append([]string(nil), args...)
 	return cfg, nil
 }
@@ -202,20 +226,27 @@ func configCommand(args []string) error {
 }
 
 func loadPrintableConfig(args []string) (fileConfig, error) {
-	cfgFile := "loza.yaml"
+	cfgFileShort := "loza.yaml"
+	cfgFileLong := "loza.yaml"
 	fs := flag.NewFlagSet("config", flag.ContinueOnError)
-	fs.StringVar(&cfgFile, "c", cfgFile, "path to config file")
+	fs.StringVar(&cfgFileShort, "c", cfgFileShort, "path to config file")
+	fs.StringVar(&cfgFileLong, "config", cfgFileLong, "path to config file (alias for -c)")
 	if err := fs.Parse(args); err != nil {
 		return fileConfig{}, err
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
+	cfgFile, cfgFileExplicit, err := resolveConfigFlag(set, cfgFileShort, cfgFileLong)
+	if err != nil {
+		return fileConfig{}, err
+	}
+
 	fc, err := defaultFileConfig()
 	if err != nil {
 		return fileConfig{}, err
 	}
-	if err := loadFileConfig(&fc, cfgFile, set["c"]); err != nil {
+	if err := loadFileConfig(&fc, cfgFile, cfgFileExplicit); err != nil {
 		return fileConfig{}, err
 	}
 	if err := applyEnvOverrides(&fc); err != nil {
@@ -1080,56 +1111,56 @@ func validateFileConfig(fc fileConfig) error {
 	if strings.TrimSpace(fc.Auth.Header) == "" {
 		return errors.New("auth.header must not be empty")
 	}
-	authServerSecret, authKeys, err := resolveAuthConfig(fc)
-	if err != nil {
-		return err
-	}
-	authTokens, err := resolveAuthTokens(fc)
-	if err != nil {
-		return err
-	}
-	authCollectors, authGrants, err := resolveCollectorAuthGrants(fc)
-	if err != nil {
-		return err
-	}
-	configuredCollectors := make(map[string]struct{}, len(authCollectors))
-	for _, collector := range authCollectors {
-		configuredCollectors[collector] = struct{}{}
-	}
-	for keyIndex, key := range authKeys {
-		if key.collector == "" {
-			continue
-		}
-		if _, exists := configuredCollectors[key.collector]; !exists {
-			return fmt.Errorf("auth.keys[%d].collector must name a configured collector", keyIndex)
-		}
-	}
-	for tokenIndex, token := range authTokens {
-		if token.collector == "" {
-			continue
-		}
-		if _, exists := configuredCollectors[token.collector]; !exists {
-			return fmt.Errorf("auth.tokens[%d].collector must name a configured collector", tokenIndex)
-		}
-	}
-	configuredCredentialIDs := make(map[string]struct{}, len(authKeys)+len(authGrants)+len(authTokens))
-	for _, key := range authKeys {
-		configuredCredentialIDs[key.keyID] = struct{}{}
-	}
-	for _, grant := range authGrants {
-		if _, exists := configuredCredentialIDs[grant.keyID]; exists {
-			return errors.New("configured credential identifiers must be unique")
-		}
-		configuredCredentialIDs[grant.keyID] = struct{}{}
-	}
-	for _, token := range authTokens {
-		tokenID := auth.TokenLookupID(token.token, []byte(authServerSecret))
-		if _, exists := configuredCredentialIDs[tokenID]; exists {
-			return errors.New("configured credential identifiers must be unique")
-		}
-		configuredCredentialIDs[tokenID] = struct{}{}
-	}
 	if fc.Auth.Enabled {
+		authServerSecret, authKeys, err := resolveAuthConfig(fc)
+		if err != nil {
+			return err
+		}
+		authTokens, err := resolveAuthTokens(fc)
+		if err != nil {
+			return err
+		}
+		authCollectors, authGrants, err := resolveCollectorAuthGrants(fc)
+		if err != nil {
+			return err
+		}
+		configuredCollectors := make(map[string]struct{}, len(authCollectors))
+		for _, collector := range authCollectors {
+			configuredCollectors[collector] = struct{}{}
+		}
+		for keyIndex, key := range authKeys {
+			if key.collector == "" {
+				continue
+			}
+			if _, exists := configuredCollectors[key.collector]; !exists {
+				return fmt.Errorf("auth.keys[%d].collector must name a configured collector", keyIndex)
+			}
+		}
+		for tokenIndex, token := range authTokens {
+			if token.collector == "" {
+				continue
+			}
+			if _, exists := configuredCollectors[token.collector]; !exists {
+				return fmt.Errorf("auth.tokens[%d].collector must name a configured collector", tokenIndex)
+			}
+		}
+		configuredCredentialIDs := make(map[string]struct{}, len(authKeys)+len(authGrants)+len(authTokens))
+		for _, key := range authKeys {
+			configuredCredentialIDs[key.keyID] = struct{}{}
+		}
+		for _, grant := range authGrants {
+			if _, exists := configuredCredentialIDs[grant.keyID]; exists {
+				return errors.New("configured credential identifiers must be unique")
+			}
+			configuredCredentialIDs[grant.keyID] = struct{}{}
+		}
+		for _, token := range authTokens {
+			tokenID := auth.TokenLookupID(token.token, []byte(authServerSecret))
+			if _, exists := configuredCredentialIDs[tokenID]; exists {
+				return errors.New("configured credential identifiers must be unique")
+			}
+			configuredCredentialIDs[tokenID] = struct{}{}
+		}
 		if authServerSecret == "" {
 			return errors.New("auth.enabled requires auth.server_secret")
 		}
@@ -1765,9 +1796,18 @@ func cloneStringMap(values map[string]string) map[string]string {
 }
 
 func runtimeConfigFromFile(fc fileConfig) collectorConfig {
-	authServerSecret, authKeys, _ := resolveAuthConfig(fc)
-	authTokens, _ := resolveAuthTokens(fc)
-	authCollectors, authGrants, _ := resolveCollectorAuthGrants(fc)
+	var (
+		authServerSecret string
+		authKeys         []collectorAuthKey
+		authTokens       []collectorAuthToken
+		authCollectors   []string
+		authGrants       []collectorAuthGrant
+	)
+	if fc.Auth.Enabled {
+		authServerSecret, authKeys, _ = resolveAuthConfig(fc)
+		authTokens, _ = resolveAuthTokens(fc)
+		authCollectors, authGrants, _ = resolveCollectorAuthGrants(fc)
+	}
 	authDefaultCollector := strings.TrimSpace(fc.Auth.DefaultCollector)
 	if len(authCollectors) == 0 {
 		// Configurations created before collector-scoped routes used the root

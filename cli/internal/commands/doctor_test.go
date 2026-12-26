@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -251,5 +252,98 @@ func TestDoctorCortexFlagForcesCortexChecks(t *testing.T) {
 	}
 	if strings.Contains(out, "SKIP  cortex") {
 		t.Fatalf("did not expect SKIP for Cortex checks when --cortex is passed, got:\n%s", out)
+	}
+}
+
+func TestDoctorStandaloneModeSkipsRepoChecks(t *testing.T) {
+	t.Setenv("LOZA_CORTEX_URL", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health", "/ready":
+			w.WriteHeader(http.StatusOK)
+		case "/collectors/default/status":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/collectors/default/validate":
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		case "/collectors/default/query":
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
+		case "/collectors/default/events":
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"accepted"}`))
+		case "/metrics":
+			_, _ = w.Write([]byte("loza_collector_events_accepted_total 1\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		CollectorRepoPath: "",
+		SpecRepoPath:      "",
+		CollectorURL:      srv.URL,
+	}
+
+	out, err := captureStdout(t, func() error {
+		return DoctorCommand(context.Background(), cfg, []string{"--probe-ingest"})
+	})
+	if err != nil {
+		t.Fatalf("DoctorCommand in standalone mode failed: %v\noutput:\n%s", err, out)
+	}
+	if !strings.Contains(out, "SKIP  collector repo (standalone mode)") {
+		t.Fatalf("expected collector repo skip in standalone mode, got:\n%s", out)
+	}
+	if !strings.Contains(out, "SKIP  spec repo (standalone mode)") {
+		t.Fatalf("expected spec repo skip in standalone mode, got:\n%s", out)
+	}
+}
+
+func TestDoctorMonorepoFlagForcesRepoChecks(t *testing.T) {
+	t.Setenv("LOZA_CORTEX_URL", "")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health", "/ready":
+			w.WriteHeader(http.StatusOK)
+		case "/collectors/default/status":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/collectors/default/validate":
+			_, _ = w.Write([]byte(`{"valid":true}`))
+		case "/collectors/default/query":
+			_, _ = w.Write([]byte(`{"columns":["event_id"],"rows":[]}`))
+		case "/metrics":
+			_, _ = w.Write([]byte("loza_collector_events_accepted_total 0\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Empty repo paths in a temp directory without ./collector or ./spec.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	tmpDir := t.TempDir()
+	if err := os.Chdir(tmpDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	cfg := config.Config{
+		CollectorRepoPath: "",
+		SpecRepoPath:      "",
+		CollectorURL:      srv.URL,
+	}
+
+	out, err := captureStdout(t, func() error {
+		return DoctorCommand(context.Background(), cfg, []string{"--monorepo"})
+	})
+	if err == nil {
+		t.Fatalf("expected DoctorCommand --monorepo to fail when repos are missing, output:\n%s", out)
+	}
+	if !strings.Contains(out, "FAIL  collector repo") || !strings.Contains(out, "FAIL  spec repo") {
+		t.Fatalf("expected FAIL for collector repo and spec repo with --monorepo, got:\n%s", out)
 	}
 }
