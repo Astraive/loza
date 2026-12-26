@@ -541,9 +541,9 @@ defer client.Close()
 See [Authentication](authentication.md) for key configuration.
 
 Configuration precedence:
-1. Code options
-2. Environment variables (`LOZA_*`)
-3. `./loza.yaml`
+1. Environment variables (`LOZA_*`)
+2. Code options
+3. User config file (`./loza.yaml` or `~/.loza/config.yaml`)
 4. Defaults
 
 ### Python SDK

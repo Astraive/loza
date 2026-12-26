@@ -114,9 +114,9 @@ CORTEX_POSTGRES_PASSWORD=xxx
 
 ### 4. Code (SDKs)
 
-Credential precedence is: explicit code API key or Basic credentials, then credentials in an explicitly supplied code DSN, then environment credentials (`LOZA_API_KEY` or userinfo in `LOZA_DSN`). `LOZA_API_KEY` remains the highest-priority token credential. `LOZA_COLLECTOR_URL` overrides only the endpoint and does not replace DSN-derived environment, service, or credentials. A DSN without userinfo does not clear separately configured credentials.
+Credential precedence (highest to lowest) is: environment credentials (`LOZA_API_KEY` or userinfo in `LOZA_DSN`), then explicit code API key or Basic credentials, then credentials in an explicitly supplied code DSN. `LOZA_API_KEY` remains the highest-priority token credential. `LOZA_COLLECTOR_URL` overrides only the endpoint and does not replace DSN-derived environment, service, or credentials. A DSN without userinfo does not clear separately configured credentials.
 
-Explicit code configuration otherwise remains the highest-precedence source for the fields it sets:
+For SDK configuration overall, `LOZA_*` environment variables take highest precedence over explicit code configuration, user config files, and built-in defaults (`Environment → Code → File → Defaults`):
 
 ```go
 loza.Configure(loza.Production("checkout").

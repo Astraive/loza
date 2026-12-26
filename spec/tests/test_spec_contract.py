@@ -67,6 +67,7 @@ def _copy_schema_and_contract(tmp_path: Path) -> tuple[Path, Path]:
     repo_root = tmp_path / "repo"
     spec_root = repo_root / "spec"
     (spec_root / "schemas" / "json").mkdir(parents=True)
+    (spec_root / "fixtures" / "config").mkdir(parents=True)
     (spec_root / "docs").mkdir(parents=True)
     (spec_root / "generated" / "contract").mkdir(parents=True)
     (spec_root / "generated" / "python").mkdir(parents=True)
@@ -74,10 +75,12 @@ def _copy_schema_and_contract(tmp_path: Path) -> tuple[Path, Path]:
     (spec_root / "scripts").mkdir(parents=True)
     (spec_root / "conformance").mkdir(parents=True)
     (repo_root / "docs").mkdir(parents=True)
+    (repo_root / "sdks" / "py" / "docs").mkdir(parents=True)
     (repo_root / "cortex" / "docs").mkdir(parents=True)
 
     for rel in (
         "schemas/json/event.schema.json",
+        "fixtures/config/precedence.json",
         "generated/contract/loza-contract.json",
         "generated/python/loza_contract.py",
         "generated/go/contract/contract.go",
@@ -95,7 +98,15 @@ def _copy_schema_and_contract(tmp_path: Path) -> tuple[Path, Path]:
         dst = spec_root / rel
         dst.write_bytes(src.read_bytes())
 
-    for repo_rel in ("docs/architecture.md", "cortex/docs/architecture.md"):
+    for repo_rel in (
+        "docs/architecture.md",
+        "docs/configuration.md",
+        "docs/DSN.md",
+        "docs/authentication.md",
+        "docs/ports.md",
+        "sdks/py/docs/SDK.md",
+        "cortex/docs/architecture.md",
+    ):
         src = SPEC_ROOT.parent / repo_rel
         dst = repo_root / repo_rel
         dst.write_bytes(src.read_bytes())
@@ -131,18 +142,44 @@ def test_sdk_conformance_enums_detects_invalid_and_missing_values(tmp_path: Path
     spec_root, _ = _copy_schema_and_contract(tmp_path)
     doc = spec_root / "docs" / "SDK_CONFORMANCE_CONTRACT.md"
     text = doc.read_text(encoding="utf-8")
-    text = text.replace(
-        "- kind (event, http, job, queue, cli, cron, log, checkpoint, agent, ai)",
-        "- kind (http, async, batch, cron, etc.)",
-    ).replace(
-        "- level (debug, info, notice, warn, error, fatal)",
-        "- level (info, warn, error, debug, trace)",
+    text = (
+        text.replace(
+            "- kind (event, http, job, queue, cli, cron, log, checkpoint, agent, ai)",
+            "- kind (http, async, batch, cron, etc.)",
+        )
+        .replace(
+            "- level (debug, info, notice, warn, error, fatal)",
+            "- level (info, warn, error, debug, trace)",
+        )
+        .replace(
+            "- outcome (success, error, partial, abandoned, retried, cancelled, timeout, skipped, rejected, quarantined, unknown)",
+            "- outcome (success, error, partial, abandoned, retried, bogus)",
+        )
     )
     doc.write_text(text, encoding="utf-8")
     errors = checker.check_sdk_conformance_enums(spec_root=spec_root)
     assert any("async" in e or "batch" in e for e in errors)
     assert any("trace" in e for e in errors)
     assert any("notice" in e or "fatal" in e for e in errors)
+    assert any("outcome" in e and "cancelled" in e for e in errors)
+    assert any("outcome" in e and "bogus" in e for e in errors)
+
+
+def test_alias_contract_consistency_passes() -> None:
+    assert checker.check_alias_contract_consistency() == []
+
+
+def test_alias_contract_consistency_detects_service_mutation(tmp_path: Path) -> None:
+    spec_root, _ = _copy_schema_and_contract(tmp_path)
+    doc = spec_root / "docs" / "SDK_CONFORMANCE_CONTRACT.md"
+    text = doc.read_text(encoding="utf-8").replace(
+        "- MUST create a new Logger preserving parent config, including `service`, and emit custom metadata key `loza.alias` with the alias name",
+        "- MUST create a new Logger with identical config but different `service` field",
+    )
+    doc.write_text(text, encoding="utf-8")
+    errors = checker.check_alias_contract_consistency(spec_root=spec_root)
+    assert any("Section 12.3" in e and "service" in e for e in errors)
+    assert any("loza.alias" in e for e in errors)
 
 
 def test_lifecycle_state_alignment_passes() -> None:
@@ -172,32 +209,97 @@ def test_config_precedence_alignment_passes() -> None:
 
 def test_config_precedence_alignment_detects_inverted_order(tmp_path: Path) -> None:
     spec_root, repo_root = _copy_schema_and_contract(tmp_path)
+
     contract_doc = spec_root / "docs" / "SDK_CONFORMANCE_CONTRACT.md"
     contract_doc.write_text(
         contract_doc.read_text(encoding="utf-8").replace(
+            "1. Environment variables (`LOZA_*`)\n2. Explicit code / SDK Config struct fields",
             "1. Explicit code / SDK Config struct fields\n2. Environment variables (`LOZA_*`)",
-            "1. Environment variables (LOZA_*)\n2. SDK Config struct fields",
         ),
         encoding="utf-8",
     )
+
     suite_doc = spec_root / "docs" / "SDK_CONFORMANCE_TEST_SUITE.md"
     suite_doc.write_text(
-        suite_doc.read_text(encoding="utf-8").replace(
+        suite_doc.read_text(encoding="utf-8")
+        .replace(
+            "env vars > code/struct > file > defaults",
             "code/struct > env vars > file > defaults",
-            "env vars > struct > file > defaults",
-        ),
+        )
+        .replace("LOZA_SERVICE_NAME=env-service", "LOZA_SERVICE=env-service"),
         encoding="utf-8",
     )
+
     arch_doc = repo_root / "docs" / "architecture.md"
     arch_doc.write_text(
         arch_doc.read_text(encoding="utf-8").replace(
+            "Environment → Code → File",
             "Code → Environment → File",
-            "Environment → File → Code",
         ),
         encoding="utf-8",
     )
+
+    cfg_doc = repo_root / "docs" / "configuration.md"
+    cfg_doc.write_text(
+        cfg_doc.read_text(encoding="utf-8").replace(
+            "1. Environment variables (`LOZA_*`)\n2. Code options",
+            "1. Code options\n2. Environment variables (`LOZA_*`)",
+        ),
+        encoding="utf-8",
+    )
+
+    dsn_doc = repo_root / "docs" / "DSN.md"
+    dsn_doc.write_text(
+        dsn_doc.read_text(encoding="utf-8").replace(
+            "1. Environment credential sources (`LOZA_API_KEY` and userinfo in `LOZA_DSN`).\n"
+            "2. Explicit code API key or Basic credentials.",
+            "1. Explicit code API key or Basic credentials.\n"
+            "2. Environment credential sources (`LOZA_API_KEY` and userinfo in `LOZA_DSN`).",
+        ),
+        encoding="utf-8",
+    )
+
+    auth_doc = repo_root / "docs" / "authentication.md"
+    auth_doc.write_text(
+        auth_doc.read_text(encoding="utf-8").replace(
+            "1. Environment credentials (`LOZA_API_KEY` and userinfo in `LOZA_DSN`).\n"
+            "2. Explicit code API key or Basic credentials.",
+            "1. Explicit code API key or Basic credentials.\n"
+            "2. Environment credentials (`LOZA_API_KEY` and userinfo in `LOZA_DSN`).",
+        ),
+        encoding="utf-8",
+    )
+
+    ports_doc = repo_root / "docs" / "ports.md"
+    ports_doc.write_text(
+        ports_doc.read_text(encoding="utf-8").replace(
+            "Credential precedence (highest to lowest) is: environment credentials (`LOZA_API_KEY` or userinfo in `LOZA_DSN`), "
+            "then explicit code API key or Basic credentials, then credentials in an explicitly supplied code DSN.",
+            "Credential precedence is: explicit code API key or Basic credentials, "
+            "then credentials in an explicitly supplied code DSN, then environment credentials (`LOZA_API_KEY` or userinfo in `LOZA_DSN`).",
+        ),
+        encoding="utf-8",
+    )
+
+    py_doc = repo_root / "sdks" / "py" / "docs" / "SDK.md"
+    py_doc.write_text(
+        py_doc.read_text(encoding="utf-8").replace(
+            "1. Environment variables (`LOZA_*`)\n2. Programmatic overrides (explicit code config)",
+            "1. Programmatic overrides (explicit code config)\n2. Environment variables (`LOZA_*`)",
+        ),
+        encoding="utf-8",
+    )
+
     errors = checker.check_config_precedence_alignment(spec_root=spec_root, repo_root=repo_root)
-    assert len(errors) >= 3
+    assert any("SDK_CONFORMANCE_CONTRACT.md" in e for e in errors)
+    assert any("SDK_CONFORMANCE_TEST_SUITE.md" in e and "inverted" in e for e in errors)
+    assert any("LOZA_SERVICE" in e for e in errors)
+    assert any("docs/architecture.md" in e for e in errors)
+    assert any("docs/configuration.md" in e for e in errors)
+    assert any("docs/DSN.md" in e for e in errors)
+    assert any("docs/authentication.md" in e for e in errors)
+    assert any("docs/ports.md" in e for e in errors)
+    assert any("sdks/py/docs/SDK.md" in e for e in errors)
 
 
 def test_readme_fences_and_contract_snippet_pass() -> None:

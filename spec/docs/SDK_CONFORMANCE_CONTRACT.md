@@ -97,7 +97,7 @@ These MUST NOT be overridden by custom attributes:
 - event (event name, from Params)
 - kind (event, http, job, queue, cli, cron, log, checkpoint, agent, ai)
 - level (debug, info, notice, warn, error, fatal)
-- outcome (success, error, partial, abandoned, retried)
+- outcome (success, error, partial, abandoned, retried, cancelled, timeout, skipped, rejected, quarantined, unknown)
 - duration_ms (calculated after Finish)
 - request_id (trace correlation)
 - trace_id (distributed trace ID, W3C compatible)
@@ -225,12 +225,10 @@ When kind="http", http object MUST contain:
 ## 7. Configuration Precedence
 
 ### 7.1 Priority Order (highest to lowest)
-1. Explicit code / SDK Config struct fields
-2. Environment variables (`LOZA_*`)
+1. Environment variables (`LOZA_*`)
+2. Explicit code / SDK Config struct fields
 3. Configuration file (e.g., `./loza.yaml` or `~/.loza/config.yaml`)
 4. Built-in defaults
-
-> Note: In the JavaScript/TypeScript SDK (`sdks/js`), `loadConfig()` applies a Layer 3 environment variable overlay on top of defaults and file configuration before explicit code options are applied.
 
 ### 7.2 Canonical Config Fields
 All SDKs MUST support:
@@ -398,7 +396,7 @@ The following capabilities are intentionally collector-owned and MUST NOT be tre
 
 ### 12.3 `Alias()` Method
 - All SDKs MUST support `Alias("name")` on Logger instances
-- MUST create a new Logger with identical config but different `service` field
+- MUST create a new Logger preserving parent config, including `service`, and emit custom metadata key `loza.alias` with the alias name
 - MUST NOT mutate the original logger
 - MUST be available as a module-level function delegating to `Default().Alias()`
 

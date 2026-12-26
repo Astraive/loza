@@ -88,12 +88,12 @@ The SDK has minimal dependencies:
 
 ## Configuration Sources
 
-Configuration can be loaded from multiple sources (layered):
+Configuration can be loaded from multiple sources (layered, highest to lowest precedence):
 
-1. Code defaults
-2. Config file (YAML)
-3. Environment variables
-4. Programmatic overrides
+1. Environment variables (`LOZA_*`)
+2. Programmatic overrides (explicit code config)
+3. Config file (YAML)
+4. Code defaults
 
 ```python
 from loza.core.config import load_layered_config
