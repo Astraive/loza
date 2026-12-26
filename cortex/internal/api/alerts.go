@@ -465,8 +465,30 @@ func (s *Server) TestAlertChannel(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusOK
 	if delivery.Status != "delivered" {
 		status = http.StatusBadGateway
+		delivery.Error = sanitizeTestDeliveryError(delivery)
 	}
 	writeJSON(w, status, map[string]any{"delivery": delivery})
+}
+
+func sanitizeTestDeliveryError(delivery *models.NotificationDelivery) string {
+	if delivery == nil {
+		return "notification delivery failed"
+	}
+	switch delivery.Error {
+	case "destination blocked by network policy",
+		"notification delivery timed out",
+		"notification delivery canceled",
+		"email delivery failed",
+		"notification delivery failed":
+		return delivery.Error
+	}
+	if delivery.HTTPStatus >= 400 {
+		return fmt.Sprintf("notification endpoint returned HTTP %d", delivery.HTTPStatus)
+	}
+	if delivery.ChannelType == "email" {
+		return "email delivery failed"
+	}
+	return "notification delivery failed"
 }
 
 func parsePositiveIntQuery(r *http.Request, key string, fallback, maxVal int) int {
