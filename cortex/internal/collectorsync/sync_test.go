@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +19,7 @@ import (
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/processor"
 	"github.com/astraive/loza/cortex/internal/storage"
+	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
 )
 
 type fakeBatchProcessor struct {
@@ -86,17 +86,22 @@ func TestRunSourceOfTruthSyncProcessesPollThenTail(t *testing.T) {
 	var queryCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/collectors/test/lql/query":
+		case "/collectors/test/v1/events/fetch":
 			call := queryCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			if call == 1 {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"columns": []string{"raw"},
-					"rows":    []map[string]any{{"raw": pollEvent}},
+				_ = json.NewEncoder(w).Encode(transportcontracts.CollectorEventsFetchResponse{
+					SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+					Events:        []map[string]any{pollEvent},
+					Count:         1,
 				})
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"columns": []string{"raw"}, "rows": []map[string]any{}})
+			_ = json.NewEncoder(w).Encode(transportcontracts.CollectorEventsFetchResponse{
+				SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+				Events:        []map[string]any{},
+				Count:         0,
+			})
 		case "/collectors/test/tail":
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			flusher, _ := w.(http.Flusher)
@@ -181,14 +186,15 @@ func TestRunPollCatchupDoesNotAdvanceCursorOnFailure(t *testing.T) {
 		"provenance":     "collector",
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/collectors/test/lql/query" {
+		if r.URL.Path != "/collectors/test/v1/events/fetch" {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"columns": []string{"raw"},
-			"rows":    []map[string]any{{"raw": event}},
+		_ = json.NewEncoder(w).Encode(transportcontracts.CollectorEventsFetchResponse{
+			SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+			Events:        []map[string]any{event},
+			Count:         1,
 		})
 	}))
 	defer server.Close()
@@ -243,33 +249,26 @@ func TestRunPollCatchupOrdersEqualTimestampsByEventID(t *testing.T) {
 	events := []map[string]any{makeEvent("evt-b"), makeEvent("evt-c"), makeEvent("evt-a")}
 	var queryCalls int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/collectors/test/lql/query" {
+		if r.URL.Path != "/collectors/test/v1/events/fetch" {
 			http.NotFound(w, r)
 			return
 		}
-		var request struct {
-			Query      string `json:"query"`
-			Parameters map[string]struct {
-				Value string `json:"value"`
-			} `json:"parameters"`
-			Limit int `json:"limit"`
-		}
+		var request transportcontracts.CollectorEventsFetchRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-			t.Errorf("decode query request: %v", err)
-			http.Error(w, "invalid query request", http.StatusBadRequest)
+			t.Errorf("decode fetch request: %v", err)
+			http.Error(w, "invalid fetch request", http.StatusBadRequest)
 			return
 		}
 		queryCalls++
-		compositeOrder := strings.Contains(request.Query, "| sort timestamp asc, event_id asc | limit 2")
-		if !compositeOrder {
-			t.Errorf("query lacks stable composite order: %q", request.Query)
+		if request.Order != transportcontracts.CollectorEventsOrderAsc {
+			t.Errorf("fetch order = %q, want %q", request.Order, transportcontracts.CollectorEventsOrderAsc)
 		}
 		if request.Limit != 2 {
-			t.Errorf("query limit = %d, want 2", request.Limit)
+			t.Errorf("fetch limit = %d, want 2", request.Limit)
 		}
 		after := ""
-		if binding, ok := request.Parameters["cursor_id"]; ok {
-			after = binding.Value
+		if request.After != nil {
+			after = request.After.EventID
 		}
 		page := make([]map[string]any, 0, len(events))
 		for _, event := range events {
@@ -277,24 +276,19 @@ func TestRunPollCatchupOrdersEqualTimestampsByEventID(t *testing.T) {
 				page = append(page, event)
 			}
 		}
-		if compositeOrder {
-			sort.Slice(page, func(i, j int) bool {
-				return page[i]["event_id"].(string) < page[j]["event_id"].(string)
-			})
-		}
+		sort.Slice(page, func(i, j int) bool {
+			return page[i]["event_id"].(string) < page[j]["event_id"].(string)
+		})
 		if len(page) > request.Limit {
 			page = page[:request.Limit]
 		}
-		rows := make([]map[string]any, 0, len(page))
-		for _, event := range page {
-			rows = append(rows, map[string]any{"raw": event})
-		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"columns": []string{"raw"},
-			"rows":    rows,
+		if err := json.NewEncoder(w).Encode(transportcontracts.CollectorEventsFetchResponse{
+			SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+			Events:        page,
+			Count:         len(page),
 		}); err != nil {
-			t.Errorf("encode query response: %v", err)
+			t.Errorf("encode fetch response: %v", err)
 		}
 	}))
 	defer server.Close()

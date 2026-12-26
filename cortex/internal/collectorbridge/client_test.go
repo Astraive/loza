@@ -26,29 +26,49 @@ import (
 
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/models"
+	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
 	"github.com/gorilla/websocket"
 )
 
-func TestFetchEventsSinceUsesScopedLQLRouteAndTypedCursorBindings(t *testing.T) {
+func TestFetchEventsSinceUsesScopedEventsFetchRouteAndCursor(t *testing.T) {
 	var gotPath string
 	var gotAuth string
-	var gotBody struct {
-		Query      string                    `json:"query"`
-		Parameters map[string]map[string]any `json:"parameters"`
-		Limit      int                       `json:"limit"`
-	}
+	var gotBody transportcontracts.CollectorEventsFetchRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
-		if r.URL.Path == "/query" {
-			http.Error(w, "legacy raw SQL route is forbidden", http.StatusNotFound)
+		if r.URL.Path == "/query" || strings.HasSuffix(r.URL.Path, "/lql/query") {
+			http.Error(w, "canonical fetch must not use LQL or legacy SQL route", http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"columns":["raw","ts"],"rows":[{"raw":"{\"event_id\":\"evt-1\",\"timestamp\":\"2026-01-01T00:00:01Z\",\"service\":\"checkout\",\"event\":\"checkout.request\"}","ts":"2026-01-01T00:00:01Z"}],"row_count":1}`))
+		resp := transportcontracts.CollectorEventsFetchResponse{
+			SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+			Connection:    "primary",
+			Backend:       "duckdb",
+			StorageMode:   transportcontracts.CollectorEventsStorageModeRaw,
+			Events: []map[string]any{
+				{
+					"schema_version": "v1",
+					"event_version":  "v1",
+					"kind":           "event",
+					"event_id":       "evt-1",
+					"timestamp":      "2026-01-01T00:00:01Z",
+					"service":        "checkout",
+					"event":          "checkout.request",
+					"attrs":          map[string]any{"currency": "USD"},
+					"error":          map[string]any{"type": "TimeoutError", "message": "upstream timeout"},
+					"http":           map[string]any{"method": "POST", "path": "/checkout", "status_code": 502},
+					"checkpoints":    []map[string]any{{"name": "validated", "at_ms": 5}},
+					"processes":      []map[string]any{{"name": "stripe", "duration_ms": 40, "outcome": "error"}},
+				},
+			},
+			Count: 1,
+		}
+		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer server.Close()
 
@@ -63,20 +83,103 @@ func TestFetchEventsSinceUsesScopedLQLRouteAndTypedCursorBindings(t *testing.T) 
 	if err != nil {
 		t.Fatalf("fetch events: %v", err)
 	}
-	if gotPath != "/collectors/demo/lql/query" {
+	if gotPath != "/collectors/demo/v1/events/fetch" {
 		t.Fatalf("unexpected route %q", gotPath)
 	}
 	if gotAuth != "Bearer secret" {
 		t.Fatalf("unexpected authorization header %q", gotAuth)
 	}
-	if !strings.Contains(gotBody.Query, "from events") || !strings.Contains(gotBody.Query, "$cursor_ts") || !strings.Contains(gotBody.Query, "$cursor_id") {
-		t.Fatalf("query is not source-oriented or cursor-bound: %q", gotBody.Query)
-	}
-	if gotBody.Parameters["cursor_id"]["value"] != "evt-0" {
-		t.Fatalf("cursor id binding missing: %#v", gotBody.Parameters)
+	if gotBody.After == nil || gotBody.After.EventID != "evt-0" || gotBody.After.Timestamp == "" {
+		t.Fatalf("cursor missing in request: %#v", gotBody.After)
 	}
 	if len(events) != 1 || events[0].ID != "evt-1" || next.EventID != "evt-1" {
 		t.Fatalf("unexpected event result: events=%+v next=%+v", events, next)
+	}
+	if events[0].Attrs["currency"] != "USD" || events[0].Error == nil || events[0].Error.Type != "TimeoutError" {
+		t.Fatalf("wide-event attrs/error lost: %+v", events[0])
+	}
+	if events[0].HTTP == nil || events[0].HTTP.Method != "POST" || len(events[0].Checkpoints) != 1 || len(events[0].Processes) != 1 {
+		t.Fatalf("wide-event http/checkpoints/processes lost: %+v", events[0])
+	}
+}
+
+func TestLookupMethodsRouteToEventsFetchAndDecodeModels(t *testing.T) {
+	var requests []transportcontracts.CollectorEventsFetchRequest
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		var req transportcontracts.CollectorEventsFetchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		requests = append(requests, req)
+		w.Header().Set("Content-Type", "application/json")
+		resp := transportcontracts.CollectorEventsFetchResponse{
+			SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+			Events: []map[string]any{
+				{
+					"schema_version": "v1",
+					"event_version":  "v1",
+					"kind":           "event",
+					"event_id":       "evt-lookup",
+					"timestamp":      "2026-01-01T00:00:05Z",
+					"service":        "checkout",
+					"event":          "payment.failed",
+					"trace_id":       "tr-42",
+					"incident_id":    "inc-7",
+				},
+			},
+			Count: 1,
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer server.Close()
+
+	client := NewClient(config.CollectorConfig{
+		URL:         server.URL,
+		Collector:   "demo",
+		Username:    "query-user",
+		Password:    "secret",
+		Environment: "prod",
+		Service:     "checkout",
+	})
+
+	ev, err := client.GetByID(context.Background(), "evt-lookup")
+	if err != nil || ev == nil || ev.ID != "evt-lookup" {
+		t.Fatalf("GetByID: ev=%+v err=%v", ev, err)
+	}
+	traceEvents, err := client.FindByTraceIDPage(context.Background(), "tr-42", 20, 5)
+	if err != nil || len(traceEvents) != 1 || traceEvents[0].TraceID != "tr-42" {
+		t.Fatalf("FindByTraceIDPage: events=%+v err=%v", traceEvents, err)
+	}
+	incEvents, err := client.FindByIncidentIDPage(context.Background(), "inc-7", 15, 3)
+	if err != nil || len(incEvents) != 1 || incEvents[0].IncidentID != "inc-7" {
+		t.Fatalf("FindByIncidentIDPage: events=%+v err=%v", incEvents, err)
+	}
+	svcEvents, err := client.FindByServicePage(context.Background(), "checkout", "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", 10, 2)
+	if err != nil || len(svcEvents) != 1 || svcEvents[0].Service != "checkout" {
+		t.Fatalf("FindByServicePage: events=%+v err=%v", svcEvents, err)
+	}
+
+	if len(paths) != 4 {
+		t.Fatalf("expected 4 requests, got %d", len(paths))
+	}
+	for i, p := range paths {
+		if p != "/collectors/demo/v1/events/fetch" {
+			t.Fatalf("request %d path = %q, want /collectors/demo/v1/events/fetch", i, p)
+		}
+	}
+	if requests[0].EventID != "evt-lookup" || requests[0].Limit != 1 {
+		t.Fatalf("unexpected GetByID req: %+v", requests[0])
+	}
+	if requests[1].TraceID != "tr-42" || requests[1].Limit != 20 || requests[1].Offset != 5 {
+		t.Fatalf("unexpected FindByTraceIDPage req: %+v", requests[1])
+	}
+	if requests[2].IncidentID != "inc-7" || requests[2].Limit != 15 || requests[2].Offset != 3 {
+		t.Fatalf("unexpected FindByIncidentIDPage req: %+v", requests[2])
+	}
+	if requests[3].Service != "checkout" || requests[3].From != "2026-01-01T00:00:00Z" || requests[3].To != "2026-01-01T01:00:00Z" || requests[3].Offset != 2 {
+		t.Fatalf("unexpected FindByServicePage req: %+v", requests[3])
 	}
 }
 
@@ -212,7 +315,45 @@ func TestLQLQueriesUseBasicAuthAndScopeHeaders(t *testing.T) {
 		gotEnv = r.Header.Get("X-Loza-Env")
 		gotService = r.Header.Get("X-Loza-Service")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"columns":["raw"],"rows":[],"row_count":0}`))
+		_, _ = w.Write([]byte(`{"columns":["service"],"rows":[{"service":"checkout"}],"row_count":1}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(config.CollectorConfig{
+		URL:         server.URL,
+		Collector:   "demo",
+		Username:    "query-user",
+		Password:    "secret",
+		Environment: "prod",
+		Service:     "checkout",
+	})
+	services, err := client.DistinctServices(context.Background())
+	if err != nil {
+		t.Fatalf("distinct services: %v", err)
+	}
+	if len(services) != 1 || services[0] != "checkout" {
+		t.Fatalf("unexpected services: %#v", services)
+	}
+	if gotPath != "/collectors/demo/lql/query" {
+		t.Fatalf("unexpected route %q", gotPath)
+	}
+	if gotAuth != "Basic "+base64.StdEncoding.EncodeToString([]byte("query-user:secret")) {
+		t.Fatalf("unexpected authorization header %q", gotAuth)
+	}
+	if gotEnv != "prod" || gotService != "checkout" {
+		t.Fatalf("unexpected scope headers env=%q service=%q", gotEnv, gotService)
+	}
+}
+
+func TestEventsFetchUsesBasicAuthAndScopeHeaders(t *testing.T) {
+	var gotPath, gotAuth, gotEnv, gotService string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		gotEnv = r.Header.Get("X-Loza-Env")
+		gotService = r.Header.Get("X-Loza-Service")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"schema_version":"v1","events":[],"count":0}`))
 	}))
 	defer server.Close()
 
@@ -227,7 +368,7 @@ func TestLQLQueriesUseBasicAuthAndScopeHeaders(t *testing.T) {
 	if _, err := client.FindByService(context.Background(), "checkout", "", "", 10); err != nil {
 		t.Fatalf("find by service: %v", err)
 	}
-	if gotPath != "/collectors/demo/lql/query" {
+	if gotPath != "/collectors/demo/v1/events/fetch" {
 		t.Fatalf("unexpected route %q", gotPath)
 	}
 	if gotAuth != "Basic "+base64.StdEncoding.EncodeToString([]byte("query-user:secret")) {

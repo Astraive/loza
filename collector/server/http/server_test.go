@@ -47,6 +47,9 @@ func (h *routeTestHandlers) HandleBlueprintList(w http.ResponseWriter, r *http.R
 }
 func (h *routeTestHandlers) HandleQuery(w http.ResponseWriter, r *http.Request)    { h.handle(w, r) }
 func (h *routeTestHandlers) HandleLQLQuery(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
+func (h *routeTestHandlers) HandleEventsFetch(w http.ResponseWriter, r *http.Request) {
+	h.handle(w, r)
+}
 func (h *routeTestHandlers) HandlePIIAudit(w http.ResponseWriter, r *http.Request) { h.handle(w, r) }
 func (h *routeTestHandlers) HandlePolicyValidate(w http.ResponseWriter, r *http.Request) {
 	h.handle(w, r)
@@ -144,6 +147,18 @@ func TestBuildMuxCollectorScopedAuthorization(t *testing.T) {
 	}
 	if response = request("/events", map[string]string{"Authorization": "Bearer test", "X-Loza-Env": "dev"}); response.Code != http.StatusNotFound {
 		t.Fatalf("unscoped write without default status = %d, want %d", response.Code, http.StatusNotFound)
+	}
+	if response = request("/collectors/orders/v1/events/fetch", map[string]string{"Authorization": "Bearer test", "X-Loza-Env": "dev"}); response.Code != http.StatusOK {
+		t.Fatalf("authorized scoped events fetch status = %d, want %d", response.Code, http.StatusOK)
+	}
+	if response = request("/collectors/payments/v1/events/fetch", map[string]string{"Authorization": "Bearer test", "X-Loza-Env": "dev"}); response.Code != http.StatusForbidden {
+		t.Fatalf("wrong collector events fetch status = %d, want %d", response.Code, http.StatusForbidden)
+	}
+	if response = request("/collectors/orders/v1/events/fetch", map[string]string{"Authorization": "Bearer test", "X-Loza-Env": "prod"}); response.Code != http.StatusForbidden {
+		t.Fatalf("wrong environment events fetch status = %d, want %d", response.Code, http.StatusForbidden)
+	}
+	if response = request("/collectors/orders/v1/events/fetch", nil); response.Code != http.StatusUnauthorized {
+		t.Fatalf("missing credentials events fetch status = %d, want %d", response.Code, http.StatusUnauthorized)
 	}
 
 	health := httptest.NewRecorder()

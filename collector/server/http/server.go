@@ -9,6 +9,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/auth"
 	internalserver "github.com/astraive/loza/collector/internal/server"
+	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
 )
 
 func New(cfg internalserver.HTTPConfig, state internalserver.State) *internalserver.HTTPServer {
@@ -37,6 +38,7 @@ type PublicHandlerSet interface {
 	HandleBlueprintList(http.ResponseWriter, *http.Request)
 	HandleQuery(http.ResponseWriter, *http.Request)
 	HandleLQLQuery(http.ResponseWriter, *http.Request)
+	HandleEventsFetch(http.ResponseWriter, *http.Request)
 	HandlePIIAudit(http.ResponseWriter, *http.Request)
 	HandlePolicyValidate(http.ResponseWriter, *http.Request)
 	HandleRetentionApply(http.ResponseWriter, *http.Request)
@@ -243,6 +245,14 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 		"/lql/query",
 		http.HandlerFunc(handlers.HandleLQLQuery),
 		http.HandlerFunc(handlers.HandleLQLQuery),
+		"events:read",
+		"events:read",
+	)
+	registerDataRoute(
+		"POST",
+		transportcontracts.CollectorEventsFetchPathV1,
+		http.HandlerFunc(handlers.HandleEventsFetch),
+		http.HandlerFunc(handlers.HandleEventsFetch),
 		"events:read",
 		"events:read",
 	)

@@ -11,6 +11,7 @@ import (
 
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/models"
+	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
 )
 
 // TestCollectorBackedEventStoreWritesAreNotSilentlyDiscarded guards against the
@@ -56,21 +57,32 @@ func TestCollectorBackedEventStoreWritesAreNotSilentlyDiscarded(t *testing.T) {
 }
 
 func TestCollectorBackedEventStoreAnchorLookupsUseLimitOne(t *testing.T) {
-	var queries []string
+	var paths []string
 	var limits []int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Query string `json:"query"`
-			Limit int    `json:"limit"`
-		}
+		paths = append(paths, r.URL.Path)
+		var req transportcontracts.CollectorEventsFetchRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		queries = append(queries, req.Query)
 		limits = append(limits, req.Limit)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"columns":["raw","ts"],"rows":[{"raw":"{\"event_id\":\"anchor-evt-1\",\"timestamp\":\"2026-05-01T10:00:00Z\",\"service\":\"checkout\",\"event\":\"checkout.request\"}","ts":"2026-05-01T10:00:00Z"}],"row_count":1}`))
+		_ = json.NewEncoder(w).Encode(transportcontracts.CollectorEventsFetchResponse{
+			SchemaVersion: transportcontracts.CollectorEventsFetchSchemaVersionV1,
+			Events: []map[string]any{
+				{
+					"schema_version": "v1",
+					"event_version":  "v1",
+					"kind":           "event",
+					"event_id":       "anchor-evt-1",
+					"timestamp":      "2026-05-01T10:00:00Z",
+					"service":        "checkout",
+					"event":          "checkout.request",
+				},
+			},
+			Count: 1,
+		})
 	}))
 	defer server.Close()
 
@@ -96,15 +108,15 @@ func TestCollectorBackedEventStoreAnchorLookupsUseLimitOne(t *testing.T) {
 		t.Fatalf("FindIncidentAnchorIDs = %+v, want anchor-evt-1", incAnchors)
 	}
 
-	if len(queries) != 2 {
-		t.Fatalf("expected 2 collector queries, got %d", len(queries))
+	if len(paths) != 2 {
+		t.Fatalf("expected 2 collector requests, got %d", len(paths))
 	}
-	for i, q := range queries {
-		if limits[i] != 1 && !strings.Contains(q, "limit 1") {
-			t.Fatalf("query[%d] = %q (limit=%d), want limit 1 (not 1000)", i, q, limits[i])
+	for i, p := range paths {
+		if p != "/collectors/test-collector/v1/events/fetch" {
+			t.Fatalf("path[%d] = %q, want /collectors/test-collector/v1/events/fetch", i, p)
 		}
-		if limits[i] == 1000 || strings.Contains(q, "limit 1000") {
-			t.Fatalf("query[%d] = %q (limit=%d) must not use limit 1000", i, q, limits[i])
+		if limits[i] != 1 {
+			t.Fatalf("limit[%d] = %d, want 1 (not 1000)", i, limits[i])
 		}
 	}
 }
