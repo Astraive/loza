@@ -344,7 +344,7 @@ jobs:
     name: Collector benchmark regression gate
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - name: Checkout full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -355,6 +355,12 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            collector/go.sum
+            gen/go/go.sum
+            spec/go.sum
 
       - name: Install benchstat
         run: go install golang.org/x/perf/cmd/benchstat@latest
@@ -365,7 +371,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection"
+          BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection ./internal/otlpconv"
           BIN_DIR="/tmp/bench-bins"
           rm -rf "$BIN_DIR" /tmp/bench-head.txt /tmp/bench-base.txt
           mkdir -p "$BIN_DIR/head" "$BIN_DIR/base"
@@ -439,6 +445,122 @@ jobs:
       - name: Gate on statistically significant regressions
         run: |
           python3 bench/lib/check-benchstat.py /tmp/benchstat.txt \
+            --max-time-regression 15 \
+            --max-allocs-regression 5 \
+            --alpha 0.05
+
+  benchmark-persistence-load:
+    name: Collector persistence & load benchmark gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+          cache: true
+          cache-dependency-path: |
+            go.work.sum
+            collector/go.sum
+            gen/go/go.sum
+            spec/go.sum
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Run paired base vs head persistence and load benchmarks
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          BENCH_PKGS="./internal/sinks/duckdb ./cmd/loza-collector"
+          BIN_DIR="/tmp/bench-persist-bins"
+          rm -rf "$BIN_DIR" /tmp/bench-persist-head.txt /tmp/bench-persist-base.txt
+          mkdir -p "$BIN_DIR/head" "$BIN_DIR/base"
+
+          echo "=== Compiling head persistence/load benchmark binaries (${HEAD_SHA}) ==="
+          for pkg in $BENCH_PKGS; do
+            name="${pkg#./}"
+            bin_name="${name//\//_}.test"
+            (cd collector && go test -c -o "$BIN_DIR/head/$bin_name" "$pkg")
+          done
+
+          echo "=== Checking out base commit (${BASE_SHA}) ==="
+          git checkout --detach "$BASE_SHA"
+
+          echo "=== Compiling base persistence/load benchmark binaries (${BASE_SHA}) ==="
+          for pkg in $BENCH_PKGS; do
+            name="${pkg#./}"
+            bin_name="${name//\//_}.test"
+            (cd collector && go test -c -o "$BIN_DIR/base/$bin_name" "$pkg") || echo "WARN: base package $pkg did not compile; skipping"
+          done
+
+          echo "=== Restoring head commit (${HEAD_SHA}) ==="
+          git checkout --detach "$HEAD_SHA"
+
+          run_pkg_bench() {
+            local bin="$1"
+            local name="$2"
+            local allow_fail="$3"
+            local import_path="github.com/astraive/loza/collector/${name}"
+            echo "pkg: ${import_path}"
+            if [ "$name" = "internal/sinks/duckdb" ]; then
+              (cd "collector/${name}" && "$bin" -test.run='^$' -test.bench='^BenchmarkDuckDB(Sink|Insert|BatchInsert)$' -test.benchmem -test.count=1 -test.benchtime=50ms) || [ "$allow_fail" = "true" ]
+              (cd "collector/${name}" && "$bin" -test.run='^$' -test.bench='^BenchmarkDuckDBPointLookup$' -test.benchmem -test.count=1 -test.benchtime=5x) || [ "$allow_fail" = "true" ]
+            else
+              (cd "collector/${name}" && "$bin" -test.run='^$' -test.bench=. -test.benchmem -test.count=1 -test.benchtime=200ms) || [ "$allow_fail" = "true" ]
+            fi
+          }
+
+          echo "=== Running 5 interleaved base vs head persistence/load rounds ==="
+          for round in 1 2 3 4 5; do
+            echo "--- Round ${round}/5 ---"
+            for pkg in $BENCH_PKGS; do
+              name="${pkg#./}"
+              bin_name="${name//\//_}.test"
+
+              if [ -x "$BIN_DIR/head/$bin_name" ]; then
+                run_pkg_bench "$BIN_DIR/head/$bin_name" "$name" "false" >> /tmp/bench-persist-head.txt
+              fi
+
+              if [ -x "$BIN_DIR/base/$bin_name" ]; then
+                run_pkg_bench "$BIN_DIR/base/$bin_name" "$name" "true" >> /tmp/bench-persist-base.txt
+              fi
+            done
+          done
+
+      - name: Compare with benchstat and publish summary
+        run: |
+          set -euo pipefail
+          benchstat /tmp/bench-persist-base.txt /tmp/bench-persist-head.txt | tee /tmp/benchstat-persist.txt
+          {
+            echo "## Collector Persistence & Load Benchmark Comparison (base vs head)"
+            echo ""
+            echo '```text'
+            cat /tmp/benchstat-persist.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload persistence & load benchstat artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: collector-benchstat-persistence-load-pr
+          path: |
+            /tmp/bench-persist-base.txt
+            /tmp/bench-persist-head.txt
+            /tmp/benchstat-persist.txt
+
+      - name: Gate on statistically significant regressions
+        run: |
+          python3 bench/lib/check-benchstat.py /tmp/benchstat-persist.txt \
             --max-time-regression 15 \
             --max-allocs-regression 5 \
             --alpha 0.05

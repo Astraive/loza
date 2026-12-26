@@ -49,7 +49,7 @@ json.dump({
 }
 
 # ============================================================
-# 1. Collector Benchmarks (bench, ingest, processing, eventbus, duckdb, projection, load)
+# 1. Collector Benchmarks (bench, ingest, processing, eventbus, duckdb, projection, otlpconv, load)
 # ============================================================
 if command -v go &>/dev/null; then
     BUDGET_FILE="$SCRIPT_DIR/budgets.json"
@@ -78,7 +78,8 @@ if command -v go &>/dev/null; then
     run_collector_suite "collector-eventbus"   "./internal/eventbus"                  -bench=. -benchtime=100ms
     run_collector_suite "collector-duckdb"     "./internal/sinks/duckdb"              -bench=. -benchtime=50ms
     run_collector_suite "collector-projection" "./internal/sinks/internal/projection" -bench=. -benchtime=100ms
-    run_collector_suite "collector-load"       "./cmd/loza-collector"                 -bench='^BenchmarkLoad$' -benchtime=5s
+    run_collector_suite "collector-otlpconv"   "./internal/otlpconv"                  -bench=. -benchtime=100ms
+    run_collector_suite "collector-load"       "./cmd/loza-collector"                 -bench=. -benchtime=200ms
 else
     echo "  SKIP: collector (go not found)"
     SKIPPED=$((SKIPPED+1))

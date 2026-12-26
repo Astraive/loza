@@ -2,6 +2,7 @@
 """Parse go test -json benchmark output into the benchmark result format."""
 import argparse
 import json
+import math
 import re
 import sys
 
@@ -14,6 +15,27 @@ METRIC_UNITS = {
 }
 
 CPU_SUFFIX_RE = re.compile(r"-\d+$")
+UNIT_TOKEN_RE = re.compile(r"^[\w./%-]+$")
+
+
+def _parse_finite_float(raw_value, output, label):
+    try:
+        value = float(raw_value)
+    except ValueError as exc:
+        raise ValueError(f"invalid {label} value {raw_value!r}: {output.rstrip()!r}") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite {label} value {raw_value!r}: {output.rstrip()!r}")
+    return value
+
+
+def _validate_custom_unit(unit, index, output):
+    if not UNIT_TOKEN_RE.fullmatch(unit) or not any(ch.isalpha() for ch in unit):
+        raise ValueError(f"invalid metric unit {unit!r} at token {index + 2}: {output.rstrip()!r}")
+    try:
+        float(unit)
+    except ValueError:
+        return
+    raise ValueError(f"invalid metric unit {unit!r} at token {index + 2}: {output.rstrip()!r}")
 
 
 def parse_benchmark(output):
@@ -25,20 +47,28 @@ def parse_benchmark(output):
     entry = {
         "name": parts[0],
         "iterations": int(parts[1]),
-        "ns_per_op": float(parts[2]),
+        "ns_per_op": _parse_finite_float(parts[2], output, "ns/op"),
         "pass": True,
     }
+    custom_metrics = {}
     index = 4
     while index < len(parts):
         if index + 1 >= len(parts):
             raise ValueError(f"expected metric unit after token {index + 1}: {output.rstrip()!r}")
         raw_value = parts[index]
         unit = parts[index + 1]
-        if unit not in METRIC_UNITS:
-            raise ValueError(f"unexpected metric unit {unit!r} at token {index + 2}: {output.rstrip()!r}")
-        key, converter = METRIC_UNITS[unit]
-        entry[key] = converter(raw_value)
+        if unit in METRIC_UNITS:
+            key, converter = METRIC_UNITS[unit]
+            if converter is float:
+                entry[key] = _parse_finite_float(raw_value, output, unit)
+            else:
+                entry[key] = converter(raw_value)
+        else:
+            _validate_custom_unit(unit, index, output)
+            custom_metrics[unit] = _parse_finite_float(raw_value, output, unit)
         index += 2
+    if custom_metrics:
+        entry["custom_metrics"] = custom_metrics
     return entry
 
 
@@ -120,16 +150,24 @@ def main():
             budget_config = json.load(fh)
 
     results = []
+    pending = {}
     for line in sys.stdin:
         try:
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid go test JSON: {line.rstrip()!r}") from exc
+        if obj.get("Action") != "output":
+            continue
         output = obj.get("Output", "")
-        if obj.get("Action") == "output" and output.lstrip().startswith("Benchmark"):
-            if len(output.strip().split()) == 1:
+        key = obj.get("Test", "")
+        combined = pending.pop(key, "") + output
+        if not combined.endswith("\n"):
+            pending[key] = combined
+            continue
+        if combined.lstrip().startswith("Benchmark"):
+            if len(combined.strip().split()) == 1:
                 continue
-            entry = parse_benchmark(output)
+            entry = parse_benchmark(combined)
             if budget_config is not None:
                 budget = resolve_budget(budget_config, args.suite, entry["name"])
                 evaluate_budget(entry, budget)

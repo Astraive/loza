@@ -1,28 +1,32 @@
 {
   "suites": {
     "collector-bench": {
-      "max_ns_per_op": 50000000,
-      "max_allocs_per_op": 5000
+      "max_ns_per_op": 12000000,
+      "max_allocs_per_op": 1000
     },
     "collector-ingest": {
-      "max_ns_per_op": 50000000,
-      "max_allocs_per_op": 5000
+      "max_ns_per_op": 9000000,
+      "max_allocs_per_op": 400
     },
     "collector-processing": {
-      "max_ns_per_op": 5000000,
-      "max_allocs_per_op": 2000
+      "max_ns_per_op": 250000,
+      "max_allocs_per_op": 400
     },
     "collector-eventbus": {
-      "max_ns_per_op": 5000000,
-      "max_allocs_per_op": 5000
+      "max_ns_per_op": 50000,
+      "max_allocs_per_op": 100
     },
     "collector-duckdb": {
-      "max_ns_per_op": 10000000000,
-      "max_allocs_per_op": 500000
+      "max_ns_per_op": 30000000,
+      "max_allocs_per_op": 200
     },
     "collector-projection": {
-      "max_ns_per_op": 500000,
-      "max_allocs_per_op": 1000
+      "max_ns_per_op": 160000,
+      "max_allocs_per_op": 250
+    },
+    "collector-otlpconv": {
+      "max_ns_per_op": 15000000,
+      "max_allocs_per_op": 45000
     },
     "collector-load": {
       "min_events_per_sec": 500
@@ -30,23 +34,389 @@
   },
   "benchmarks": {
     "BenchmarkAuthParseKey": {
-      "max_ns_per_op": 50000,
-      "max_allocs_per_op": 50
+      "max_ns_per_op": 5000,
+      "max_allocs_per_op": 8
+    },
+    "BenchmarkAuthHMAC": {
+      "max_ns_per_op": 18000,
+      "max_allocs_per_op": 15
+    },
+    "BenchmarkAuthHMACDirect": {
+      "max_ns_per_op": 15000,
+      "max_allocs_per_op": 15
+    },
+    "BenchmarkAuthMiddlewareHit": {
+      "max_ns_per_op": 120000,
+      "max_allocs_per_op": 85
+    },
+    "BenchmarkAuthMiddlewareMiss": {
+      "max_ns_per_op": 150000,
+      "max_allocs_per_op": 90
+    },
+    "BenchmarkAuthLocalKey": {
+      "max_ns_per_op": 90000,
+      "max_allocs_per_op": 65
+    },
+    "BenchmarkAuthHexEncode": {
+      "max_ns_per_op": 400,
+      "max_allocs_per_op": 1
+    },
+    "BenchmarkIngestParseEventsJSON": {
+      "max_ns_per_op": 330000,
+      "max_allocs_per_op": 140
+    },
+    "BenchmarkIngestParseEventsJSONArray": {
+      "max_ns_per_op": 6000000,
+      "max_allocs_per_op": 300
+    },
+    "BenchmarkIngestParseEventsEnvelope": {
+      "max_ns_per_op": 9000000,
+      "max_allocs_per_op": 350
+    },
+    "BenchmarkIngestParseEventsNDJSON": {
+      "max_ns_per_op": 11000000,
+      "max_allocs_per_op": 300
+    },
+    "BenchmarkIngestParseEventsGzip": {
+      "max_ns_per_op": 7800000,
+      "max_allocs_per_op": 350
+    },
+    "BenchmarkIngestParseEventsZstd": {
+      "max_ns_per_op": 10500000,
+      "max_allocs_per_op": 400
     },
     "BenchmarkIngestParseEventsSingleSmall": {
+      "max_ns_per_op": 130000,
+      "max_allocs_per_op": 70
+    },
+    "BenchmarkIngestParseEventsLarge": {
+      "max_ns_per_op": 780000,
+      "max_allocs_per_op": 480
+    },
+    "BenchmarkIngestEndToEndStandard": {
       "max_ns_per_op": 500000,
-      "max_allocs_per_op": 250
+      "max_allocs_per_op": 280
+    },
+    "BenchmarkIngestEndToEndLarge": {
+      "max_ns_per_op": 1700000,
+      "max_allocs_per_op": 700
+    },
+    "BenchmarkIngestEndToEndNDJSON": {
+      "max_ns_per_op": 40000000,
+      "max_allocs_per_op": 20000
+    },
+    "BenchmarkIngestEndToEndRedacted": {
+      "max_ns_per_op": 320000,
+      "max_allocs_per_op": 320
+    },
+    "BenchmarkParseEventsSingle": {
+      "max_ns_per_op": 270000,
+      "max_allocs_per_op": 120
+    },
+    "BenchmarkParseEventsArray": {
+      "max_ns_per_op": 4000000,
+      "max_allocs_per_op": 300
+    },
+    "BenchmarkParseEventsEnvelope": {
+      "max_ns_per_op": 5600000,
+      "max_allocs_per_op": 330
+    },
+    "BenchmarkParseEventsNDJSON": {
+      "max_ns_per_op": 8500000,
+      "max_allocs_per_op": 280
+    },
+    "BenchmarkParseEventsGzip": {
+      "max_ns_per_op": 5700000,
+      "max_allocs_per_op": 320
+    },
+    "BenchmarkParseEventsZstd": {
+      "max_ns_per_op": 5600000,
+      "max_allocs_per_op": 380
+    },
+    "BenchmarkParseNDJSON": {
+      "max_ns_per_op": 6800000,
+      "max_allocs_per_op": 220
+    },
+    "BenchmarkMemoryDedupeCache100KUnique": {
+      "max_ns_per_op": 12500,
+      "max_allocs_per_op": 3
+    },
+    "BenchmarkMemoryDedupeCache100KParallel": {
+      "max_ns_per_op": 1600,
+      "max_allocs_per_op": 2
+    },
+    "BenchmarkMemoryDedupeCache100KParallelWriteHeavy": {
+      "max_ns_per_op": 3800,
+      "max_allocs_per_op": 8
+    },
+    "BenchmarkProcessorValidation": {
+      "max_ns_per_op": 110000,
+      "max_allocs_per_op": 160
+    },
+    "BenchmarkProcessorPrivacyRedaction/blocklist": {
+      "max_ns_per_op": 230000,
+      "max_allocs_per_op": 350
+    },
+    "BenchmarkProcessorPrivacyRedaction/allowlist": {
+      "max_ns_per_op": 190000,
+      "max_allocs_per_op": 260
+    },
+    "BenchmarkProcessorDeduplication/duplicate": {
+      "max_ns_per_op": 110000,
+      "max_allocs_per_op": 160
+    },
+    "BenchmarkProcessorDeduplication/unique": {
+      "max_ns_per_op": 25000,
+      "max_allocs_per_op": 45
     },
     "BenchmarkProcessorSinkRouting": {
-      "max_ns_per_op": 50000,
+      "max_ns_per_op": 750,
+      "max_allocs_per_op": 1
+    },
+    "BenchmarkProcessorFullPipeline": {
+      "max_ns_per_op": 115000,
+      "max_allocs_per_op": 240
+    },
+    "BenchmarkProcessBatchVsProcess/before_sequential_process_100_events": {
+      "max_ns_per_op": 1200000000,
+      "max_allocs_per_op": 25
+    },
+    "BenchmarkProcessBatchVsProcess/after_parallel_process_batch_100_events": {
+      "max_ns_per_op": 7000000,
+      "max_allocs_per_op": 35
+    },
+    "BenchmarkEventBusPublish": {
+      "max_ns_per_op": 12500,
+      "max_allocs_per_op": 12
+    },
+    "BenchmarkEventBusPublishBatch10": {
+      "max_ns_per_op": 96000,
+      "max_allocs_per_op": 85
+    },
+    "BenchmarkEventBusPublishBatch100": {
+      "max_ns_per_op": 800000,
+      "max_allocs_per_op": 850
+    },
+    "BenchmarkEventBusSubscribeDispatch": {
+      "max_ns_per_op": 12500,
+      "max_allocs_per_op": 12
+    },
+    "BenchmarkEventBusFanout10": {
+      "max_ns_per_op": 72000,
+      "max_allocs_per_op": 90
+    },
+    "BenchmarkEventBusFanout100": {
+      "max_ns_per_op": 550000,
+      "max_allocs_per_op": 850
+    },
+    "BenchmarkEventBusQueueEnqueue": {
+      "max_ns_per_op": 9500,
+      "max_allocs_per_op": 10
+    },
+    "BenchmarkEventBusQueueDequeue": {
+      "max_ns_per_op": 13500,
+      "max_allocs_per_op": 12
+    },
+    "BenchmarkEventBusAck": {
+      "max_ns_per_op": 14500,
+      "max_allocs_per_op": 12
+    },
+    "BenchmarkEventBusRetry": {
+      "max_ns_per_op": 16500,
+      "max_allocs_per_op": 18
+    },
+    "BenchmarkEventBusDeadLetter": {
+      "max_ns_per_op": 15000,
+      "max_allocs_per_op": 8
+    },
+    "BenchmarkEventBusBackpressure": {
+      "max_ns_per_op": 9500,
+      "max_allocs_per_op": 16
+    },
+    "BenchmarkEventBusSerialization": {
+      "max_ns_per_op": 22500,
+      "max_allocs_per_op": 14
+    },
+    "BenchmarkEventBusDeserialization": {
+      "max_ns_per_op": 46500,
+      "max_allocs_per_op": 36
+    },
+    "BenchmarkEventBusE2E": {
+      "max_ns_per_op": 11500,
+      "max_allocs_per_op": 12
+    },
+    "BenchmarkDuckDBInsert": {
+      "max_ns_per_op": 6000000,
+      "max_allocs_per_op": 60
+    },
+    "BenchmarkDuckDBPointLookup": {
+      "max_ns_per_op": 6000000,
+      "max_allocs_per_op": 150
+    },
+    "BenchmarkDuckDBBatchInsert": {
+      "max_ns_per_op": 3000000000,
+      "max_allocs_per_op": 110000
+    },
+    "BenchmarkDuckDBSink/direct/small": {
+      "max_ns_per_op": 20000000,
       "max_allocs_per_op": 50
+    },
+    "BenchmarkDuckDBSink/direct/medium": {
+      "max_ns_per_op": 30000000,
+      "max_allocs_per_op": 50
+    },
+    "BenchmarkDuckDBSink/batch-32/small": {
+      "max_ns_per_op": 2500000,
+      "max_allocs_per_op": 40
+    },
+    "BenchmarkDuckDBSink/batch-32/medium": {
+      "max_ns_per_op": 4500000,
+      "max_allocs_per_op": 40
+    },
+    "BenchmarkDuckDBSink/batch-128/small": {
+      "max_ns_per_op": 2000000,
+      "max_allocs_per_op": 35
+    },
+    "BenchmarkDuckDBSink/batch-128/medium": {
+      "max_ns_per_op": 2000000,
+      "max_allocs_per_op": 35
+    },
+    "BenchmarkDuckDBSink/writer-loop-128/small": {
+      "max_ns_per_op": 1800000,
+      "max_allocs_per_op": 35
+    },
+    "BenchmarkDuckDBSink/writer-loop-128/medium": {
+      "max_ns_per_op": 2000000,
+      "max_allocs_per_op": 35
+    },
+    "BenchmarkDuckDBSink/appender-128/small": {
+      "max_ns_per_op": 180000,
+      "max_allocs_per_op": 10
+    },
+    "BenchmarkDuckDBSink/appender-128/medium": {
+      "max_ns_per_op": 300000,
+      "max_allocs_per_op": 10
+    },
+    "BenchmarkProjectValues": {
+      "max_ns_per_op": 27000,
+      "max_allocs_per_op": 28
+    },
+    "BenchmarkProjectorValues": {
+      "max_ns_per_op": 28000,
+      "max_allocs_per_op": 28
+    },
+    "BenchmarkProjectorEncoded": {
+      "max_ns_per_op": 16000,
+      "max_allocs_per_op": 3
+    },
+    "BenchmarkProjectEncoded": {
+      "max_ns_per_op": 18000,
+      "max_allocs_per_op": 3
+    },
+    "BenchmarkDecodeObject": {
+      "max_ns_per_op": 160000,
+      "max_allocs_per_op": 240
     },
     "BenchmarkExtractPath": {
-      "max_ns_per_op": 50000,
-      "max_allocs_per_op": 50
+      "max_ns_per_op": 2500,
+      "max_allocs_per_op": 3
+    },
+    "BenchmarkConvertExportLogsSingle": {
+      "max_ns_per_op": 90000,
+      "max_allocs_per_op": 280
+    },
+    "BenchmarkConvertExportLogsBatch100": {
+      "max_ns_per_op": 9000000,
+      "max_allocs_per_op": 27000
+    },
+    "BenchmarkConvertExportMetricsSingle": {
+      "max_ns_per_op": 360000,
+      "max_allocs_per_op": 1050
+    },
+    "BenchmarkConvertExportMetricsBatch100": {
+      "max_ns_per_op": 12000000,
+      "max_allocs_per_op": 35000
+    },
+    "BenchmarkConvertExportTraceSingle": {
+      "max_ns_per_op": 145000,
+      "max_allocs_per_op": 430
+    },
+    "BenchmarkConvertExportTraceBatch100": {
+      "max_ns_per_op": 13500000,
+      "max_allocs_per_op": 42000
     },
     "BenchmarkLoad": {
-      "min_events_per_sec": 500
+      "min_events_per_sec": 500,
+      "max_ns_per_op": 400000000,
+      "max_allocs_per_op": 16000
+    },
+    "BenchmarkCollectorStateIsDuplicate/M=1000": {
+      "max_ns_per_op": 2000,
+      "max_allocs_per_op": 2
+    },
+    "BenchmarkCollectorStateIsDuplicate/M=10000": {
+      "max_ns_per_op": 2000,
+      "max_allocs_per_op": 2
+    },
+    "BenchmarkCollectorStateIsDuplicate/M=50000": {
+      "max_ns_per_op": 2000,
+      "max_allocs_per_op": 2
+    },
+    "BenchmarkCollectorStateIsDuplicate/M=99999": {
+      "max_ns_per_op": 2200,
+      "max_allocs_per_op": 2
+    },
+    "BenchmarkCollectorStateIsDuplicate/M=100000": {
+      "max_ns_per_op": 2000,
+      "max_allocs_per_op": 2
+    },
+    "BenchmarkDirectIngestHTTP/batch_1000": {
+      "max_ns_per_op": 150000000,
+      "max_allocs_per_op": 170000
+    },
+    "BenchmarkDirectIngestHTTP/batch_5000": {
+      "max_ns_per_op": 700000000,
+      "max_allocs_per_op": 850000
+    },
+    "BenchmarkDirectIngestBatch/batch_1000": {
+      "max_ns_per_op": 115000000,
+      "max_allocs_per_op": 170000
+    },
+    "BenchmarkDirectIngestBatch/batch_5000": {
+      "max_ns_per_op": 560000000,
+      "max_allocs_per_op": 840000
+    },
+    "BenchmarkLQLStdioCompilerParallel/workers=1": {
+      "max_ns_per_op": 2800,
+      "max_allocs_per_op": 8
+    },
+    "BenchmarkLQLStdioCompilerParallel/workers=4": {
+      "max_ns_per_op": 2800,
+      "max_allocs_per_op": 8
+    },
+    "BenchmarkHandleIngestDirectModeConcurrent/workers=1": {
+      "max_ns_per_op": 7000000,
+      "max_allocs_per_op": 180
+    },
+    "BenchmarkHandleIngestDirectModeConcurrent/workers=4": {
+      "max_ns_per_op": 1800000,
+      "max_allocs_per_op": 180
+    },
+    "BenchmarkHandleIngestDirectModeConcurrent/workers=8": {
+      "max_ns_per_op": 1000000,
+      "max_allocs_per_op": 180
+    },
+    "BenchmarkHandleIngestDirectModeConcurrent/workers=16": {
+      "max_ns_per_op": 520000,
+      "max_allocs_per_op": 180
+    },
+    "BenchmarkHandleIngestDirectModeConcurrent/workers=32": {
+      "max_ns_per_op": 270000,
+      "max_allocs_per_op": 180
+    },
+    "BenchmarkSpoolGroupCommitFsync": {
+      "max_ns_per_op": 8000000,
+      "max_allocs_per_op": 200
     }
   }
 }

@@ -27,6 +27,7 @@ COLLECTOR_SUITES = (
     "collector-eventbus",
     "collector-duckdb",
     "collector-projection",
+    "collector-otlpconv",
     "collector-load",
 )
 
@@ -58,7 +59,7 @@ if [ "$AUDIT_MODE" = failure ]; then
     exit 7
 fi
 case "$*" in
-    *BenchmarkLoad*)
+    *loza-collector*)
         printf '%s\n' '{"Action":"output","Output":"BenchmarkLoad-1 10 1000000 ns/op 1000.0 events/sec 1024 B/op 10 allocs/op\n"}' '{"Action":"pass"}'
         ;;
     *)
