@@ -53,7 +53,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(join(import.meta.dirname, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +137,28 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 5xx responses, missing url/done, and socket remoteAddress fallback', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-edge').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-edge', logger });
+
+    const req500: any = {
+      method: 'GET',
+      headers: {},
+      socket: { remoteAddress: '192.0.2.1' },
+    };
+    await simulateFastifyRequest(hook, req500, async () => 503);
+
+    // Calling without a done callback and with an already-resolved reply still settles cleanly.
+    const resolvedReply: any = Object.assign(Promise.resolve(), { statusCode: 204 });
+    hook({ method: 'DELETE', url: '/items/1' }, resolvedReply);
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(sink.getLength(), 2);
+    const first = JSON.parse(sink.getEvents()[0]!);
+    assert.equal(first.outcome, 'error');
+    assert.equal(first.http.remote_ip, '192.0.2.1');
   });
 });

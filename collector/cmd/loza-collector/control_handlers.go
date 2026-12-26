@@ -91,7 +91,7 @@ func (s *collectorState) handleSinkTest(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	if !s.requireAdminMutationPermission(w, r, auth.PermProjectAdmin) {
 		return
 	}
 	name := r.PathValue("name")
@@ -319,9 +319,6 @@ func (s *collectorState) handleReplay(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
 	var req struct {
 		Events [][]byte `json:"events"`
 		Filter string   `json:"filter"`
@@ -377,13 +374,20 @@ func (s *collectorState) handleDLQList(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
+	scope, scoped := requestCollectorScope(r)
 	events, err := s.readDLQRecords()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"events": []any{}, "error": err.Error()})
 		return
+	}
+	if scoped {
+		filtered := make([]map[string]any, 0, len(events))
+		for _, event := range events {
+			if dlqRecordMatchesScope(event, scope) {
+				filtered = append(filtered, event)
+			}
+		}
+		events = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events, "count": len(events)})
 }
@@ -393,9 +397,7 @@ func (s *collectorState) handleDLQShow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
+	scope, scoped := requestCollectorScope(r)
 	id := r.PathValue("id")
 	events, err := s.readDLQRecords()
 	if err != nil {
@@ -403,7 +405,7 @@ func (s *collectorState) handleDLQShow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, event := range events {
-		if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
+		if (fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id) && (!scoped || dlqRecordMatchesScope(event, scope)) {
 			writeJSON(w, http.StatusOK, event)
 			return
 		}
@@ -416,9 +418,7 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
+	scope, scoped := requestCollectorScope(r)
 	id := r.PathValue("id")
 	events, err := s.readDLQRecords()
 	if err != nil {
@@ -426,7 +426,7 @@ func (s *collectorState) handleDLQReplay(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	for _, event := range events {
-		if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
+		if (fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id) && (!scoped || dlqRecordMatchesScope(event, scope)) {
 			raw, ok := event["raw_event"].(string)
 			if !ok {
 				raw, _ = event["raw"].(string)
@@ -469,9 +469,7 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
+	scope, scoped := requestCollectorScope(r)
 	events, err := s.readDLQRecords()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"accepted": 0, "replayed": 0, "error": err.Error()})
@@ -479,6 +477,9 @@ func (s *collectorState) handleDLQReplayAll(w http.ResponseWriter, r *http.Reque
 	}
 	rawEvents := make([][]byte, 0, len(events))
 	for _, event := range events {
+		if scoped && !dlqRecordMatchesScope(event, scope) {
+			continue
+		}
 		raw, ok := event["raw_event"].(string)
 		if !ok {
 			raw, _ = event["raw"].(string)
@@ -521,9 +522,7 @@ func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
-		return
-	}
+	scope, scoped := requestCollectorScope(r)
 	id := r.PathValue("id")
 	// Keep processor selection and teardown stable for the entire replacement.
 	// The Processor coordinates its append descriptor with the complete
@@ -544,7 +543,7 @@ func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request)
 		remaining := make([]map[string]any, 0, len(events))
 		deleted = 0
 		for _, event := range events {
-			if fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id {
+			if (fmt.Sprint(event["dlq_id"]) == id || fmt.Sprint(event["event_id"]) == id) && (!scoped || dlqRecordMatchesScope(event, scope)) {
 				deleted++
 				continue
 			}
@@ -574,6 +573,79 @@ func (s *collectorState) handleDLQDelete(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
+}
+
+// dlqRecordOwnership extracts collector and environment ownership metadata from
+// a DLQ record. It inspects top-level fields, nested event objects, and parsed
+// raw_event/raw JSON payloads. Records with conflicting, malformed, or missing
+// collector/environment metadata return ok=false so scoped principals fail closed.
+func dlqRecordOwnership(record map[string]any) (string, string, bool) {
+	if record == nil {
+		return "", "", false
+	}
+	var collector, environment string
+	merge := func(c, e string) bool {
+		c = strings.TrimSpace(c)
+		e = strings.TrimSpace(e)
+		if c != "" {
+			if collector != "" && collector != c {
+				return false
+			}
+			collector = c
+		}
+		if e != "" {
+			if environment != "" && environment != e {
+				return false
+			}
+			environment = e
+		}
+		return true
+	}
+
+	topC, _ := record[collectorOwnershipColumn].(string)
+	topE, _ := record[environmentOwnershipColumn].(string)
+	if !merge(topC, topE) {
+		return "", "", false
+	}
+
+	if evMap, ok := record["event"].(map[string]any); ok {
+		evC, _ := evMap[collectorOwnershipColumn].(string)
+		evE, _ := evMap[environmentOwnershipColumn].(string)
+		if !merge(evC, evE) {
+			return "", "", false
+		}
+	}
+
+	raw, ok := record["raw_event"].(string)
+	if !ok {
+		raw, _ = record["raw"].(string)
+	}
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && parsed != nil {
+			rawC, _ := parsed[collectorOwnershipColumn].(string)
+			rawE, _ := parsed[environmentOwnershipColumn].(string)
+			if !merge(rawC, rawE) {
+				return "", "", false
+			}
+		}
+	}
+
+	if collector == "" || environment == "" {
+		return "", "", false
+	}
+	return collector, environment, true
+}
+
+func dlqRecordMatchesScope(record map[string]any, scope publichttp.AuthorizedCollector) bool {
+	if scope.Name == "" || scope.Environment == "" {
+		return false
+	}
+	collector, environment, ok := dlqRecordOwnership(record)
+	if !ok {
+		return false
+	}
+	return collector == scope.Name && environment == scope.Environment
 }
 
 func (s *collectorState) readDLQRecords() ([]map[string]any, error) {

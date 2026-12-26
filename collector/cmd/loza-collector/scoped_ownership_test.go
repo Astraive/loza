@@ -184,19 +184,39 @@ func TestEnsureSchemaMigratesOwnershipProjectionColumns(t *testing.T) {
 	}
 }
 
-func TestScopedReplayIsRejected(t *testing.T) {
-	state := &collectorState{cfg: testCollectorConfig()}
+func TestScopedReplayEnforcesOwnership(t *testing.T) {
+	sink := &fakeSink{}
+	state := &collectorState{cfg: testCollectorConfig(), ingestSink: sink}
+
+	validB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.scoped","service":"svc"}`))
 	rec := httptest.NewRecorder()
-	state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", `{"events":[]}`))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected scoped replay to be rejected, got %d: %s", rec.Code, rec.Body.String())
+	state.handleReplay(rec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", `{"events":["`+validB64+`"]}`))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected scoped replay to succeed, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(sink.events) != 1 {
+		t.Fatalf("expected 1 stored event, got %d", len(sink.events))
+	}
+	var stored map[string]any
+	if err := json.Unmarshal(sink.events[0], &stored); err != nil {
+		t.Fatalf("decode stored event: %v", err)
+	}
+	if stored[collectorOwnershipColumn] != "collector-a" || stored[environmentOwnershipColumn] != "production" {
+		t.Fatalf("stored ownership = (%#v, %#v), want (collector-a, production)", stored[collectorOwnershipColumn], stored[environmentOwnershipColumn])
+	}
+
+	forgedB64 := base64.StdEncoding.EncodeToString([]byte(`{"event":"replay.forged","service":"svc","collector":"collector-b","environment":"staging"}`))
+	forgedRec := httptest.NewRecorder()
+	state.handleReplay(forgedRec, scopedRequest(http.MethodPost, "/collectors/collector-a/replay", "collector-a", "production", `{"events":["`+forgedB64+`"]}`))
+	if forgedRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected forged scoped replay to be rejected, got %d: %s", forgedRec.Code, forgedRec.Body.String())
 	}
 	var response map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+	if err := json.Unmarshal(forgedRec.Body.Bytes(), &response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if response["error"] != "scoped_operation_unsupported" {
-		t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
+	if response["error"] != "ownership_conflict" {
+		t.Fatalf("error = %#v, want ownership_conflict", response["error"])
 	}
 }
 
@@ -337,7 +357,7 @@ func TestScopedKeyCannotBypassLegacyOrCrossCollectorRoutes(t *testing.T) {
 	}
 }
 
-func TestCanonicalSchemaAndBlueprintPublishAreRejectedWithoutMutation(t *testing.T) {
+func TestCanonicalSchemaAndBlueprintPublishRequireProjectAdmin(t *testing.T) {
 	db, err := sql.Open("duckdb", ":memory:")
 	if err != nil {
 		t.Fatalf("open duckdb: %v", err)
@@ -349,6 +369,24 @@ func TestCanonicalSchemaAndBlueprintPublishAreRejectedWithoutMutation(t *testing
 
 	serverSecret := []byte("test-server-secret-32bytes!!!!!")
 	store := &memoryKeyStore{keys: make(map[string]*auth.KeyRecord)}
+	writerSecret := "schema-writer-secret-12345"
+	writerKeyID := "schemawrt1"
+	writerBearer := "lz_sec_live_" + writerKeyID + "_" + writerSecret
+	if err := store.CreateKey(&auth.KeyRecord{
+		ID:          writerKeyID,
+		KeyID:       writerKeyID,
+		SecretHash:  auth.HashSecret(writerSecret, serverSecret),
+		Kind:        auth.KeyKindSecret,
+		AllowedEnvs: []string{"live"},
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"live"},
+			Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true, auth.PermEventsRead: true},
+		}},
+	}); err != nil {
+		t.Fatalf("seed non-admin key: %v", err)
+	}
+
 	adminSecret := "schema-admin-secret-12345"
 	adminKeyID := "schemaadm1"
 	adminBearer := "lz_sec_live_" + adminKeyID + "_" + adminSecret
@@ -371,6 +409,7 @@ func TestCanonicalSchemaAndBlueprintPublishAreRejectedWithoutMutation(t *testing
 	cfg.authEnabled = true
 	cfg.authDefaultCollector = "collector-a"
 	cfg.duckDBTable = "events"
+	cfg.schemaRegistryFile = filepath.Join(t.TempDir(), "registry.json")
 	initialRegistryLen := len(cfg.schemaRegistry)
 
 	state := &collectorState{
@@ -396,10 +435,52 @@ func TestCanonicalSchemaAndBlueprintPublishAreRejectedWithoutMutation(t *testing
 		{
 			name: "blueprint_publish",
 			path: "/collectors/collector-a/schema/blueprint",
-			body: `{"name":"custom_bp","columns":[{"name":"extra_col","path":"extra_col","type":"string","duckdb_type":"TEXT"}]}`,
+			body: `{"name":"custom_bp","columns":{"extra_col":{"json_path":"extra_col","duckdb_type":"TEXT"}}}`,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.name+"_non_admin_denied", func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer "+writerBearer)
+			req.Header.Set("X-Loza-Env", "live")
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("non-admin status = %d, want 403: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	if got := len(state.config().schemaRegistry); got != initialRegistryLen {
+		t.Fatalf("schemaRegistry length changed from %d to %d after non-admin calls", initialRegistryLen, got)
+	}
+	var extraColCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'events' AND column_name = 'extra_col'`).Scan(&extraColCount); err != nil {
+		t.Fatalf("query duckdb columns: %v", err)
+	}
+	if extraColCount != 0 {
+		t.Fatalf("blueprint mutation altered DuckDB columns despite non-admin rejection: extra_col count = %d", extraColCount)
+	}
+
+	// Scoped project:admin key succeeds on canonical routes.
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "schema_publish",
+			path: "/collectors/collector-a/schema/publish",
+			body: `{"schema_version":"v2","event_version":"2.0","required_fields":["event_id","user_id"]}`,
+		},
+		{
+			name: "blueprint_publish",
+			path: "/collectors/collector-a/schema/blueprint",
+			body: `{"name":"custom_bp","columns":{"extra_col":{"json_path":"extra_col","duckdb_type":"TEXT"}}}`,
+		},
+	} {
+		t.Run(tc.name+"_admin_allowed", func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 			req.Header.Set("Authorization", "Bearer "+adminBearer)
 			req.Header.Set("X-Loza-Env", "live")
@@ -407,32 +488,14 @@ func TestCanonicalSchemaAndBlueprintPublishAreRejectedWithoutMutation(t *testing
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, req)
 
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
-			}
-			var response map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
-				t.Fatalf("decode response: %v", err)
-			}
-			if response["error"] != "scoped_operation_unsupported" {
-				t.Fatalf("error = %#v, want scoped_operation_unsupported", response["error"])
+			if rec.Code != http.StatusOK {
+				t.Fatalf("admin status = %d, want 200: %s", rec.Code, rec.Body.String())
 			}
 		})
 	}
-
-	if got := len(state.config().schemaRegistry); got != initialRegistryLen {
-		t.Fatalf("schemaRegistry length changed from %d to %d", initialRegistryLen, got)
-	}
-	var extraColCount int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'events' AND column_name = 'extra_col'`).Scan(&extraColCount); err != nil {
-		t.Fatalf("query duckdb columns: %v", err)
-	}
-	if extraColCount != 0 {
-		t.Fatalf("blueprint mutation altered DuckDB columns: extra_col count = %d", extraColCount)
-	}
 }
 
-func TestScopedSchemaAndBlueprintHandlersAreRejectedDirectly(t *testing.T) {
+func TestScopedSchemaAndBlueprintHandlersEnforceAdminDirectly(t *testing.T) {
 	db, err := sql.Open("duckdb", filepath.Join(t.TempDir(), "scoped_blueprint.db"))
 	if err != nil {
 		t.Fatalf("open duckdb: %v", err)
@@ -450,6 +513,7 @@ func TestScopedSchemaAndBlueprintHandlersAreRejectedDirectly(t *testing.T) {
 		},
 	}
 	cfg := testCollectorConfig()
+	cfg.authEnabled = true
 	cfg.duckDBDriver = "duckdb"
 	cfg.duckDBTable = "events"
 	cfg.schemaRegistryFile = filepath.Join(t.TempDir(), "registry.json")
@@ -460,6 +524,14 @@ func TestScopedSchemaAndBlueprintHandlersAreRejectedDirectly(t *testing.T) {
 		queryDB: db,
 	}
 
+	nonAdminAC := &auth.AuthContext{
+		CollectorGrants: []auth.CollectorGrant{{
+			Collector:    "collector-a",
+			Environments: []string{"prod"},
+			Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+		}},
+	}
+
 	schemaReq := scopedRequest(
 		http.MethodPost,
 		"/collectors/collector-a/schema/publish",
@@ -467,17 +539,11 @@ func TestScopedSchemaAndBlueprintHandlersAreRejectedDirectly(t *testing.T) {
 		"prod",
 		`{"schema_version":"v1","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp","only_collector_a_field"]}`,
 	)
+	schemaReq = schemaReq.WithContext(auth.WithAuthContext(schemaReq.Context(), nonAdminAC))
 	schemaRec := httptest.NewRecorder()
 	state.handleSchemaPublish(schemaRec, schemaReq)
-	if schemaRec.Code != http.StatusBadRequest {
-		t.Fatalf("direct scoped handleSchemaPublish status = %d, want %d (body=%s)", schemaRec.Code, http.StatusBadRequest, schemaRec.Body.String())
-	}
-	var schemaResp map[string]any
-	if err := json.Unmarshal(schemaRec.Body.Bytes(), &schemaResp); err != nil {
-		t.Fatalf("decode schema publish response: %v", err)
-	}
-	if schemaResp["error"] != "scoped_operation_unsupported" {
-		t.Fatalf("schema publish error = %#v, want scoped_operation_unsupported", schemaResp["error"])
+	if schemaRec.Code != http.StatusForbidden {
+		t.Fatalf("direct non-admin handleSchemaPublish status = %d, want %d (body=%s)", schemaRec.Code, http.StatusForbidden, schemaRec.Body.String())
 	}
 	if !reflect.DeepEqual(state.config().schemaRegistry, originalRegistry) {
 		t.Fatalf("schemaRegistry was mutated: got %#v, want %#v", state.config().schemaRegistry, originalRegistry)
@@ -490,20 +556,14 @@ func TestScopedSchemaAndBlueprintHandlersAreRejectedDirectly(t *testing.T) {
 		"prod",
 		`{"name":"a-bp","columns":{"collector_a_marker_col":{"json_path":"marker","duckdb_type":"TEXT"}}}`,
 	)
+	bpReq = bpReq.WithContext(auth.WithAuthContext(bpReq.Context(), nonAdminAC))
 	bpRec := httptest.NewRecorder()
 	state.handleBlueprintPublish(bpRec, bpReq)
-	if bpRec.Code != http.StatusBadRequest {
-		t.Fatalf("direct scoped handleBlueprintPublish status = %d, want %d (body=%s)", bpRec.Code, http.StatusBadRequest, bpRec.Body.String())
-	}
-	var bpResp map[string]any
-	if err := json.Unmarshal(bpRec.Body.Bytes(), &bpResp); err != nil {
-		t.Fatalf("decode blueprint publish response: %v", err)
-	}
-	if bpResp["error"] != "scoped_operation_unsupported" {
-		t.Fatalf("blueprint publish error = %#v, want scoped_operation_unsupported", bpResp["error"])
+	if bpRec.Code != http.StatusForbidden {
+		t.Fatalf("direct non-admin handleBlueprintPublish status = %d, want %d (body=%s)", bpRec.Code, http.StatusForbidden, bpRec.Body.String())
 	}
 	if columnExists(t, db, "collector_a_marker_col") {
-		t.Fatal("collector_a_marker_col was added to events table despite canonical scoped rejection")
+		t.Fatal("collector_a_marker_col was added to events table despite non-admin rejection")
 	}
 }
 
@@ -612,25 +672,47 @@ func TestScopedSchemaAndBlueprintHTTPIntegration(t *testing.T) {
 		return resp.StatusCode, string(raw)
 	}
 
-	// 1. Canonical scoped schema publish must be rejected with 400 scoped_operation_unsupported.
+	// 1. Non-admin scoped key must be rejected with 403 on canonical schema & blueprint publish.
 	status, body := doReq(
+		http.MethodPost,
+		"/collectors/collector-b/schema/publish",
+		keyIngestB,
+		"prod",
+		`{"schema_version":"v1","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp","only_collector_b_field"]}`,
+	)
+	if status != http.StatusForbidden {
+		t.Fatalf("non-admin scoped schema publish status = %d, want %d (body=%s)", status, http.StatusForbidden, body)
+	}
+	if !reflect.DeepEqual(state.config().schemaRegistry, originalRegistry) {
+		t.Fatalf("schemaRegistry was mutated by non-admin: got %#v, want %#v", state.config().schemaRegistry, originalRegistry)
+	}
+
+	status, body = doReq(
+		http.MethodPost,
+		"/collectors/collector-b/schema/blueprint",
+		keyIngestB,
+		"prod",
+		`{"name":"b-bp","columns":{"collector_b_marker_col":{"json_path":"marker","duckdb_type":"TEXT"}}}`,
+	)
+	if status != http.StatusForbidden {
+		t.Fatalf("non-admin scoped blueprint publish status = %d, want %d (body=%s)", status, http.StatusForbidden, body)
+	}
+	if columnExists(t, db, "collector_b_marker_col") {
+		t.Fatal("collector_b_marker_col was added to events table despite non-admin rejection")
+	}
+
+	// 2. Scoped project:admin key succeeds on canonical schema & blueprint publish.
+	status, body = doReq(
 		http.MethodPost,
 		"/collectors/collector-a/schema/publish",
 		keyAdminA,
 		"prod",
-		`{"schema_version":"v1","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp","only_collector_a_field"]}`,
+		`{"schema_version":"v3","event_version":"v1","required_fields":["schema_version","event_version","event_id","event","timestamp"]}`,
 	)
-	if status != http.StatusBadRequest {
-		t.Fatalf("scoped schema publish status = %d, want %d (body=%s)", status, http.StatusBadRequest, body)
-	}
-	if !strings.Contains(body, `"scoped_operation_unsupported"`) {
-		t.Fatalf("scoped schema publish body = %s, want scoped_operation_unsupported", body)
-	}
-	if !reflect.DeepEqual(state.config().schemaRegistry, originalRegistry) {
-		t.Fatalf("schemaRegistry was mutated: got %#v, want %#v", state.config().schemaRegistry, originalRegistry)
+	if status != http.StatusOK {
+		t.Fatalf("admin scoped schema publish status = %d, want %d (body=%s)", status, http.StatusOK, body)
 	}
 
-	// 2. Canonical scoped blueprint publish must be rejected with 400 scoped_operation_unsupported.
 	status, body = doReq(
 		http.MethodPost,
 		"/collectors/collector-a/schema/blueprint",
@@ -638,22 +720,19 @@ func TestScopedSchemaAndBlueprintHTTPIntegration(t *testing.T) {
 		"prod",
 		`{"name":"a-bp","columns":{"collector_a_marker_col":{"json_path":"marker","duckdb_type":"TEXT"}}}`,
 	)
-	if status != http.StatusBadRequest {
-		t.Fatalf("scoped blueprint publish status = %d, want %d (body=%s)", status, http.StatusBadRequest, body)
+	if status != http.StatusOK {
+		t.Fatalf("admin scoped blueprint publish status = %d, want %d (body=%s)", status, http.StatusOK, body)
 	}
-	if !strings.Contains(body, `"scoped_operation_unsupported"`) {
-		t.Fatalf("scoped blueprint publish body = %s, want scoped_operation_unsupported", body)
-	}
-	if columnExists(t, db, "collector_a_marker_col") {
-		t.Fatal("collector_a_marker_col was added to events table despite canonical scoped rejection")
+	if !columnExists(t, db, "collector_a_marker_col") {
+		t.Fatal("collector_a_marker_col was not added by admin scoped blueprint publish")
 	}
 
-	// 3. collector-b schema and blueprint reads must not show rejected fields/columns.
+	// 3. collector-b schema and blueprint reads work and do not show rejected non-admin fields.
 	status, body = doReq(http.MethodGet, "/collectors/collector-b/schema", keyIngestB, "prod", "")
 	if status != http.StatusOK {
 		t.Fatalf("collector-b GET schema status = %d, want %d (body=%s)", status, http.StatusOK, body)
 	}
-	if strings.Contains(body, "only_collector_a_field") {
+	if strings.Contains(body, "only_collector_b_field") {
 		t.Fatalf("collector-b schema unexpectedly contains rejected field: %s", body)
 	}
 
@@ -661,7 +740,7 @@ func TestScopedSchemaAndBlueprintHTTPIntegration(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("collector-b GET blueprint status = %d, want %d (body=%s)", status, http.StatusOK, body)
 	}
-	if strings.Contains(body, "collector_a_marker_col") {
+	if strings.Contains(body, "collector_b_marker_col") {
 		t.Fatalf("collector-b blueprint unexpectedly contains rejected column: %s", body)
 	}
 

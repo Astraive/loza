@@ -2,12 +2,10 @@ package httpserver
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
 
-	"github.com/astraive/loza/collector/internal/auth"
 	internalserver "github.com/astraive/loza/collector/internal/server"
 )
 
@@ -157,21 +155,6 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 		}
 	}
 
-	scopedOperationUnsupported := func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "scoped_operation_unsupported"})
-	}
-	rejectScopedPrincipal := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if ac := auth.GetAuthContext(r.Context()); ac != nil && len(ac.CollectorGrants) > 0 {
-				scopedOperationUnsupported(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-
 	// registerDataRoute registers the canonical collector-scoped endpoint and,
 	// only during an explicit migration, its legacy default-collector equivalent.
 	registerDataRoute := func(method, pattern string, canonical, legacy http.Handler, routePerm, collectorPerm string) {
@@ -201,9 +184,6 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute := func(method, pattern string, h http.Handler, routePerm, collectorPerm string) {
 		registerDataRoute(method, pattern, h, h, routePerm, collectorPerm)
 	}
-	globalRoute := func(method, pattern string, legacy http.Handler, routePerm, collectorPerm string) {
-		registerDataRoute(method, pattern, http.HandlerFunc(scopedOperationUnsupported), rejectScopedPrincipal(legacy), routePerm, collectorPerm)
-	}
 
 	// ── Ingest (events:write) ────────────────────────────────────────────
 	// The configurable ingest path is registered at the end of BuildMux, once
@@ -232,7 +212,7 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	// ── Read endpoints ───────────────────────────────────────────────────
 	dataRoute("GET", "/sinks", http.HandlerFunc(handlers.HandleSinks), "events:read", "events:read")
 	dataRoute("GET", "/sinks/{name}", http.HandlerFunc(handlers.HandleSink), "events:read", "events:read")
-	globalRoute("POST", "/sinks/{name}/test", http.HandlerFunc(handlers.HandleSinkTest), "events:write", "events:write")
+	dataRoute("POST", "/sinks/{name}/test", http.HandlerFunc(handlers.HandleSinkTest), "project:admin", "project:admin")
 	dataRoute("GET", "/schema", http.HandlerFunc(handlers.HandleSchemaList), "schema:read", "events:read")
 	dataRoute("GET", "/schema/fields", http.HandlerFunc(handlers.HandleSchemaFields), "schema:read", "events:read")
 	dataRoute("POST", "/schema/check", http.HandlerFunc(handlers.HandleSchemaCheck), "schema:read", "events:read")
@@ -257,16 +237,16 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("GET", "/tail", http.HandlerFunc(handlers.HandleTail), "events:read", "events:read")
 
 	// ── Write endpoints ──────────────────────────────────────────────────
-	globalRoute("POST", "/schema/publish", http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
-	globalRoute("POST", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
+	dataRoute("POST", "/schema/publish", http.HandlerFunc(handlers.HandleSchemaPublish), "schema:write", "project:admin")
+	dataRoute("POST", "/schema/blueprint", http.HandlerFunc(handlers.HandleBlueprintPublish), "schema:write", "project:admin")
 
 	// ── Replay ───────────────────────────────────────────────────────────
-	globalRoute("POST", "/replay", http.HandlerFunc(handlers.HandleReplay), "events:write", "events:write")
+	dataRoute("POST", "/replay", http.HandlerFunc(handlers.HandleReplay), "events:write", "events:write")
 
 	// ── Admin endpoints ──────────────────────────────────────────────────
-	globalRoute("POST", "/audit/pii", http.HandlerFunc(handlers.HandlePIIAudit), "pii_audit:read", "project:admin")
+	dataRoute("POST", "/audit/pii", http.HandlerFunc(handlers.HandlePIIAudit), "pii_audit:read", "project:admin")
 	dataRoute("POST", "/policy/validate", http.HandlerFunc(handlers.HandlePolicyValidate), "schema:read", "project:admin")
-	globalRoute("POST", "/retention/apply", http.HandlerFunc(handlers.HandleRetentionApply), "project:admin", "project:admin")
+	dataRoute("POST", "/retention/apply", http.HandlerFunc(handlers.HandleRetentionApply), "project:admin", "project:admin")
 	dataRoute("POST", "/keys", http.HandlerFunc(handlers.HandleKeyCreate), "project:admin", "project:admin")
 	dataRoute("POST", "/keys/{id}/revoke", http.HandlerFunc(handlers.HandleKeyRevoke), "project:admin", "project:admin")
 	dataRoute("DELETE", "/keys/{id}", http.HandlerFunc(handlers.HandleKeyRevoke), "project:admin", "project:admin")
@@ -277,11 +257,11 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("DELETE", "/events/{event_id}", http.HandlerFunc(handlers.HandleDeleteEvents), "events:delete", "events:delete")
 
 	// ── DLQ ──────────────────────────────────────────────────────────────
-	globalRoute("GET", "/dlq", http.HandlerFunc(handlers.HandleDLQList), "events:read", "events:read")
-	globalRoute("POST", "/dlq/replay", http.HandlerFunc(handlers.HandleDLQReplayAll), "events:write", "events:write")
-	globalRoute("GET", "/dlq/{id}", http.HandlerFunc(handlers.HandleDLQShow), "events:read", "events:read")
-	globalRoute("POST", "/dlq/{id}/replay", http.HandlerFunc(handlers.HandleDLQReplay), "events:write", "events:write")
-	globalRoute("DELETE", "/dlq/{id}", http.HandlerFunc(handlers.HandleDLQDelete), "events:delete", "events:delete")
+	dataRoute("GET", "/dlq", http.HandlerFunc(handlers.HandleDLQList), "events:read", "events:read")
+	dataRoute("POST", "/dlq/replay", http.HandlerFunc(handlers.HandleDLQReplayAll), "events:write", "events:write")
+	dataRoute("GET", "/dlq/{id}", http.HandlerFunc(handlers.HandleDLQShow), "events:read", "events:read")
+	dataRoute("POST", "/dlq/{id}/replay", http.HandlerFunc(handlers.HandleDLQReplay), "events:write", "events:write")
+	dataRoute("DELETE", "/dlq/{id}", http.HandlerFunc(handlers.HandleDLQDelete), "events:delete", "events:delete")
 
 	// ── WebSocket tail & tickets ─────────────────────────────────────────
 	dataRoute("POST", "/ws/ticket", http.HandlerFunc(handlers.HandleWebSocketTicket), "events:read", "events:read")

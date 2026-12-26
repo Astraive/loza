@@ -83,7 +83,7 @@ func (s *collectorState) handleRetentionApply(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	if !s.requireAdminMutationPermission(w, r, auth.PermProjectAdmin) {
 		return
 	}
 	if err := s.executeRetention(); err != nil {

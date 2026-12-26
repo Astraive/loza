@@ -11,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/astraive/loza/collector/internal/auth"
 	collectorconfig "github.com/astraive/loza/collector/internal/config"
+	publichttp "github.com/astraive/loza/collector/server/http"
 )
 
 type schemaEntryRequest struct {
@@ -70,7 +72,7 @@ func (s *collectorState) handleSchemaPublish(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	if !s.requireAdminMutationPermission(w, r, auth.PermSchemaWrite) {
 		return
 	}
 	entry, ok := decodeSchemaEntryRequest(w, r)
@@ -198,7 +200,9 @@ func (s *collectorState) handlePIIAudit(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	scope, scoped := requestCollectorScope(r)
+	if scoped && (scope.Name == "" || scope.Environment == "") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "collector_scope_required"})
 		return
 	}
 
@@ -210,7 +214,11 @@ func (s *collectorState) handlePIIAudit(w http.ResponseWriter, r *http.Request) 
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	findings, scanned, err := s.auditPII(ctx, req.Limit)
+	var scopePtr *publichttp.AuthorizedCollector
+	if scoped {
+		scopePtr = &scope
+	}
+	findings, scanned, err := s.auditPII(ctx, req.Limit, scopePtr)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "pii_audit_failed", "message": err.Error()})
 		return
@@ -222,7 +230,7 @@ func (s *collectorState) handlePIIAudit(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *collectorState) auditPII(ctx context.Context, limit int) ([]map[string]any, int, error) {
+func (s *collectorState) auditPII(ctx context.Context, limit int, scope *publichttp.AuthorizedCollector) ([]map[string]any, int, error) {
 	db := s.queryDB
 	var closeDB func()
 	if db == nil {
@@ -237,8 +245,24 @@ func (s *collectorState) auditPII(ctx context.Context, limit int) ([]map[string]
 		defer closeDB()
 	}
 
-	query := fmt.Sprintf("SELECT %s FROM %s LIMIT ?", mustQuoteSQLIdent(s.config().duckDBRawColumn), mustQuoteSQLIdent(s.config().duckDBTable))
-	rows, err := db.QueryContext(ctx, query, limit)
+	var (
+		query string
+		args  []any
+	)
+	if scope != nil {
+		query = fmt.Sprintf(
+			"SELECT %s FROM %s WHERE %s = ? AND %s = ? LIMIT ?",
+			mustQuoteSQLIdent(s.config().duckDBRawColumn),
+			mustQuoteSQLIdent(s.config().duckDBTable),
+			collectorOwnershipColumn,
+			environmentOwnershipColumn,
+		)
+		args = []any{scope.Name, scope.Environment, limit}
+	} else {
+		query = fmt.Sprintf("SELECT %s FROM %s LIMIT ?", mustQuoteSQLIdent(s.config().duckDBRawColumn), mustQuoteSQLIdent(s.config().duckDBTable))
+		args = []any{limit}
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -382,7 +406,7 @@ func (s *collectorState) handleBlueprintPublish(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "auth_failed"})
 		return
 	}
-	if rejectUnsupportedScopedOperation(w, r) {
+	if !s.requireAdminMutationPermission(w, r, auth.PermSchemaWrite) {
 		return
 	}
 	if r.Method != http.MethodPost {

@@ -43,4 +43,24 @@ describe('EventView redaction set boundaries', () => {
     assert.deepEqual([...view.sensitiveKeys], ['password']);
     assert.deepEqual([...view.hashKeys], ['token']);
   });
+
+  it('preserves frozen Date values and normalizes missing attrs and checkpoints', () => {
+    const when = new Date('2026-06-01T12:00:00.000Z');
+    const event = makeEventWithRedactionKeys();
+    event.attrs.recorded_at = when;
+
+    const view = new EventView(event);
+    assert.ok(view.attrs.recorded_at instanceof Date);
+    assert.equal(view.attrs.recorded_at.getTime(), when.getTime());
+    assert.notEqual(view.attrs.recorded_at, when);
+    assert.equal(Object.isFrozen(view.attrs.recorded_at), true);
+
+    const sparse = Object.assign(Object.create(Object.getPrototypeOf(event)), event, {
+      attrs: undefined,
+      checkpoints: undefined,
+    });
+    const sparseView = new EventView(sparse);
+    assert.deepEqual(sparseView.attrs, {});
+    assert.deepEqual(sparseView.checkpoints, []);
+  });
 });
