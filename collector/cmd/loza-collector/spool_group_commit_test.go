@@ -446,6 +446,435 @@ func TestSpoolCrashRecoveryBetweenBatchedCheckpoints(t *testing.T) {
 	}
 }
 
+type delayedErrSink struct {
+	delay       time.Duration
+	err         error
+	startedOnce sync.Once
+	started     chan struct{}
+	gate        <-chan struct{}
+}
+
+func (s *delayedErrSink) Name() string { return "delayed-err" }
+
+func (s *delayedErrSink) WriteEvent(ctx context.Context, _ []byte, _ *collectorevent.Event) error {
+	if s.started != nil {
+		s.startedOnce.Do(func() { close(s.started) })
+	}
+	if s.gate != nil {
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.err
+}
+
+func (s *delayedErrSink) Flush(_ context.Context) error { return nil }
+func (s *delayedErrSink) Close(_ context.Context) error { return nil }
+
+func assertNoBadSpoolRecords(t *testing.T, spoolPath string) {
+	t.Helper()
+	badPath := spoolPath + ".bad.ndjson"
+	st, err := os.Stat(badPath)
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("stat %s: %v", badPath, err)
+	}
+	if st.Size() != 0 {
+		raw, _ := os.ReadFile(badPath)
+		t.Fatalf("expected 0 bytes in %s, got %d bytes: %s", badPath, st.Size(), string(raw))
+	}
+}
+
+func extractTestEventIDs(t *testing.T, events [][]byte) []string {
+	t.Helper()
+	ids := make([]string, len(events))
+	for i, raw := range events {
+		var env struct {
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("unmarshal event[%d] %q: %v", i, string(raw), err)
+		}
+		ids[i] = env.EventID
+	}
+	return ids
+}
+
+func TestSpoolRestartAppendsAtEOF(t *testing.T) {
+	t.Run("pos_zero", func(t *testing.T) {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.spoolFsync = true
+
+		spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+
+		// Phase 1: ingest events with failing sink so they remain pending with .pos == 0.
+		state1 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
+		resp, err := state1.handleIngestBatch(context.Background(), [][]byte{
+			[]byte(`{"event_id":"pre-0","event":"before-restart"}`),
+			[]byte(`{"event_id":"pre-1","event":"before-restart"}`),
+			[]byte(`{"event_id":"pre-2","event":"before-restart"}`),
+		})
+		if err != nil || resp.Accepted != 3 {
+			t.Fatalf("phase 1 handleIngestBatch = (%d, %v), want (3, nil)", resp.Accepted, err)
+		}
+		state1.closeReliability()
+
+		preBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 1: %v", err)
+		}
+		if len(preBytes) == 0 {
+			t.Fatal("expected non-empty spool after phase 1")
+		}
+
+		// Phase 2: restart with failing sink (no truncation) and ingest new events.
+		state2 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
+		resp2, err := state2.handleIngestBatch(context.Background(), [][]byte{
+			[]byte(`{"event_id":"post-0","event":"after-restart"}`),
+			[]byte(`{"event_id":"post-1","event":"after-restart"}`),
+		})
+		if err != nil || resp2.Accepted != 2 {
+			t.Fatalf("phase 2 handleIngestBatch = (%d, %v), want (2, nil)", resp2.Accepted, err)
+		}
+		state2.closeReliability()
+
+		postBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 2: %v", err)
+		}
+		if !bytes.HasPrefix(postBytes, preBytes) {
+			t.Fatalf("phase 2 overwrote pre-restart spool bytes:\npre:  %q\npost: %q", string(preBytes), string(postBytes))
+		}
+		if len(postBytes) <= len(preBytes) {
+			t.Fatalf("expected spool to grow past %d bytes, got %d", len(preBytes), len(postBytes))
+		}
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		// Phase 3: second restart with working sink must deliver all 5 events cleanly.
+		sink3 := &capturedSink{}
+		state3 := newTestSpoolState(t, cfg, sink3)
+		defer state3.closeReliability()
+
+		waitForCondition(t, 2*time.Second, "all 5 events delivered after second restart", func() bool {
+			return sink3.Len() == 5 && state3.metrics.spoolBytes.Load() == 0
+		})
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		sink3.mu.Lock()
+		gotIDs := extractTestEventIDs(t, sink3.events)
+		sink3.mu.Unlock()
+		wantIDs := []string{"pre-0", "pre-1", "pre-2", "post-0", "post-1"}
+		if strings.Join(gotIDs, ",") != strings.Join(wantIDs, ",") {
+			t.Fatalf("delivered IDs = %v, want %v", gotIDs, wantIDs)
+		}
+	})
+
+	t.Run("pos_nonzero", func(t *testing.T) {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.spoolFsync = true
+
+		spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+		spoolFile, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatalf("open spool: %v", err)
+		}
+
+		// Phase 1: write 4 events and checkpoint first 2 so .pos > 0 while 2 remain pending.
+		state1 := &collectorState{
+			cfg:                      cfg,
+			spoolFile:                spoolFile,
+			spoolPosFile:             spoolPath + ".pos",
+			spoolCheckpointBatchSize: 2,
+			spoolCheckpointInterval:  time.Hour,
+		}
+		items := make([]spoolDelivery, 4)
+		for i := 0; i < 4; i++ {
+			item, err := state1.appendSpool([]byte(fmt.Sprintf(`{"event_id":"pos-%d","event":"checkpointed-prefix-payload"}`, i)))
+			if err != nil {
+				t.Fatalf("appendSpool %d: %v", i, err)
+			}
+			items[i] = item
+		}
+		state1.markSpoolDelivered(items[0])
+		state1.markSpoolDelivered(items[1]) // persists .pos = items[1].endOffset > 0
+		if err := spoolFile.Close(); err != nil {
+			t.Fatalf("close spool: %v", err)
+		}
+
+		preBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 1: %v", err)
+		}
+
+		// Phase 2: restart with failing sink and ingest a short event smaller than .pos
+		// (would have been silently dropped if written at offset 0) plus a second event.
+		state2 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
+		shortEvent := []byte(`{"event_id":"short-1","event":"s"}`)
+		if int64(len(shortEvent)+1) >= items[1].endOffset {
+			t.Fatalf("test setup error: shortEvent (%d) must be smaller than .pos (%d)", len(shortEvent)+1, items[1].endOffset)
+		}
+		resp2, err := state2.handleIngestBatch(context.Background(), [][]byte{
+			shortEvent,
+			[]byte(`{"event_id":"after-pos-2","event":"after-restart"}`),
+		})
+		if err != nil || resp2.Accepted != 2 {
+			t.Fatalf("phase 2 handleIngestBatch = (%d, %v), want (2, nil)", resp2.Accepted, err)
+		}
+		state2.closeReliability()
+
+		postBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 2: %v", err)
+		}
+		if !bytes.HasPrefix(postBytes, preBytes) {
+			t.Fatalf("phase 2 overwrote pre-restart spool bytes:\npre:  %q\npost: %q", string(preBytes), string(postBytes))
+		}
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		// Phase 3: second restart with working sink must deliver pending pos-2, pos-3 and both new events.
+		sink3 := &capturedSink{}
+		state3 := newTestSpoolState(t, cfg, sink3)
+		defer state3.closeReliability()
+
+		waitForCondition(t, 2*time.Second, "all 4 remaining events delivered after second restart", func() bool {
+			return sink3.Len() == 4 && state3.metrics.spoolBytes.Load() == 0
+		})
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		sink3.mu.Lock()
+		gotIDs := extractTestEventIDs(t, sink3.events)
+		sink3.mu.Unlock()
+		wantIDs := []string{"pos-2", "pos-3", "short-1", "after-pos-2"}
+		if strings.Join(gotIDs, ",") != strings.Join(wantIDs, ",") {
+			t.Fatalf("delivered IDs = %v, want %v", gotIDs, wantIDs)
+		}
+	})
+
+	t.Run("direct_appendSpool_after_restart", func(t *testing.T) {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.spoolFsync = true
+
+		spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+
+		// Phase 1: seed pending spool events.
+		state1 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
+		resp, err := state1.handleIngestBatch(context.Background(), [][]byte{
+			[]byte(`{"event_id":"dir-pre-0","event":"before"}`),
+			[]byte(`{"event_id":"dir-pre-1","event":"before"}`),
+		})
+		if err != nil || resp.Accepted != 2 {
+			t.Fatalf("phase 1 handleIngestBatch = (%d, %v), want (2, nil)", resp.Accepted, err)
+		}
+		state1.closeReliability()
+
+		preBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 1: %v", err)
+		}
+
+		// Phase 2: restart with failing sink and call appendSpool directly.
+		state2 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
+		item, err := state2.appendSpool([]byte(`{"event_id":"dir-post-0","event":"direct-after-restart"}`))
+		if err != nil {
+			t.Fatalf("direct appendSpool after restart: %v", err)
+		}
+		if item.startOffset != int64(len(preBytes)) {
+			t.Fatalf("direct appendSpool startOffset = %d, want %d (EOF)", item.startOffset, len(preBytes))
+		}
+		state2.closeReliability()
+
+		postBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 2: %v", err)
+		}
+		if !bytes.HasPrefix(postBytes, preBytes) {
+			t.Fatalf("direct appendSpool overwrote pre-restart spool bytes:\npre:  %q\npost: %q", string(preBytes), string(postBytes))
+		}
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		// Phase 3: second restart with working sink delivers all 3 events.
+		sink3 := &capturedSink{}
+		state3 := newTestSpoolState(t, cfg, sink3)
+		defer state3.closeReliability()
+
+		waitForCondition(t, 2*time.Second, "all 3 events delivered after second restart", func() bool {
+			return sink3.Len() == 3 && state3.metrics.spoolBytes.Load() == 0
+		})
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		sink3.mu.Lock()
+		gotIDs := extractTestEventIDs(t, sink3.events)
+		sink3.mu.Unlock()
+		wantIDs := []string{"dir-pre-0", "dir-pre-1", "dir-post-0"}
+		if strings.Join(gotIDs, ",") != strings.Join(wantIDs, ",") {
+			t.Fatalf("delivered IDs = %v, want %v", gotIDs, wantIDs)
+		}
+	})
+
+	t.Run("concurrent_ingest_during_replay", func(t *testing.T) {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.spoolFsync = true
+		cfg.deliveryQueueSize = 4
+
+		spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+
+		const replayCount = 12
+		state1 := newTestSpoolState(t, cfg, errSink{err: context.DeadlineExceeded})
+		seedEvents := make([][]byte, replayCount)
+		for i := 0; i < replayCount; i++ {
+			seedEvents[i] = []byte(fmt.Sprintf(`{"event_id":"replay-%d","event":"seeded"}`, i))
+		}
+		resp, err := state1.handleIngestBatch(context.Background(), seedEvents)
+		if err != nil || resp.Accepted != replayCount {
+			t.Fatalf("phase 1 handleIngestBatch = (%d, %v), want (%d, nil)", resp.Accepted, err, replayCount)
+		}
+		state1.closeReliability()
+
+		preBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 1: %v", err)
+		}
+
+		// Phase 2: restart with a gated, delayed failing sink so replaySpool is actively
+		// scanning and enqueuing while concurrent ingest goroutines write to the spool.
+		started := make(chan struct{})
+		gate := make(chan struct{})
+		sink2 := &delayedErrSink{
+			delay:   2 * time.Millisecond,
+			err:     context.DeadlineExceeded,
+			started: started,
+			gate:    gate,
+		}
+		state2 := &collectorState{
+			cfg:         cfg,
+			ingestSink:  sink2,
+			rateLimiter: rate.NewLimiter(rate.Inf, 100000),
+			rng:         randSourceForTests(),
+		}
+		state2.ready.Store(true)
+		state2.sinkHealthy.Store(true)
+		state2.spoolHealthy.Store(true)
+		state2.diskHealthy.Store(true)
+
+		initErrCh := make(chan error, 1)
+		go func() {
+			initErrCh <- state2.initReliability()
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for replay delivery to start")
+		}
+
+		const workers = 3
+		const eventsPerWorker = 3
+		const liveCount = workers * eventsPerWorker
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				batch := make([][]byte, eventsPerWorker)
+				for i := 0; i < eventsPerWorker; i++ {
+					batch[i] = []byte(fmt.Sprintf(`{"event_id":"live-%d-%d","event":"during-replay"}`, workerID, i))
+				}
+				r, err := state2.handleIngestBatch(context.Background(), batch)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d handleIngestBatch: %w", workerID, err)
+					return
+				}
+				if r.Accepted != eventsPerWorker {
+					errCh <- fmt.Errorf("worker %d accepted = %d, want %d", workerID, r.Accepted, eventsPerWorker)
+				}
+			}(w)
+		}
+
+		// Release deliveryWorker so replaySpool and concurrent ingesters progress together.
+		close(gate)
+
+		if err := <-initErrCh; err != nil {
+			t.Fatalf("phase 2 initReliability: %v", err)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+		state2.closeReliability()
+
+		postBytes, err := os.ReadFile(spoolPath)
+		if err != nil {
+			t.Fatalf("read spool after phase 2: %v", err)
+		}
+		if !bytes.HasPrefix(postBytes, preBytes) {
+			t.Fatalf("concurrent ingest during replay overwrote pre-restart spool bytes")
+		}
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		// Phase 3: second restart with working sink must deliver all replay + live events.
+		const totalEvents = replayCount + liveCount
+		sink3 := &capturedSink{}
+		state3 := newTestSpoolState(t, cfg, sink3)
+		defer state3.closeReliability()
+
+		waitForCondition(t, 3*time.Second, "all replayed and live events delivered after second restart", func() bool {
+			return sink3.Len() == totalEvents && state3.metrics.spoolBytes.Load() == 0
+		})
+		assertNoBadSpoolRecords(t, spoolPath)
+
+		sink3.mu.Lock()
+		gotIDs := extractTestEventIDs(t, sink3.events)
+		sink3.mu.Unlock()
+
+		seen := make(map[string]int, len(gotIDs))
+		for _, id := range gotIDs {
+			seen[id]++
+		}
+		if len(seen) != totalEvents {
+			t.Fatalf("delivered %d unique events (total %d), want %d: %v", len(seen), len(gotIDs), totalEvents, gotIDs)
+		}
+		for i := 0; i < replayCount; i++ {
+			id := fmt.Sprintf("replay-%d", i)
+			if seen[id] != 1 {
+				t.Fatalf("expected event %q exactly once, got %d", id, seen[id])
+			}
+		}
+		for w := 0; w < workers; w++ {
+			for i := 0; i < eventsPerWorker; i++ {
+				id := fmt.Sprintf("live-%d-%d", w, i)
+				if seen[id] != 1 {
+					t.Fatalf("expected event %q exactly once, got %d", id, seen[id])
+				}
+			}
+		}
+	})
+}
+
 func TestSpoolGroupCommitRollbackOnSyncFailure(t *testing.T) {
 	cfg := testCollectorConfig()
 	cfg.reliabilityMode = "spool"
