@@ -23,12 +23,16 @@ import (
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/eventconv"
 	"github.com/astraive/loza/cortex/internal/models"
+	lozadsn "github.com/astraive/loza/spec/dsn"
 	transportcontracts "github.com/astraive/loza/spec/transport/contracts"
 	lqlclient "github.com/astraive/lql/client/go"
 	"github.com/gorilla/websocket"
 )
 
-const maxCollectorQueryLimit = 1000
+const (
+	maxCollectorQueryLimit   = 1000
+	defaultMaxFetchBodyBytes = 10 << 20
+)
 
 var ErrCursorRecovered = errors.New("collector cursor recovered from backup")
 
@@ -106,35 +110,30 @@ func setCollectorScope(header http.Header, cfg config.CollectorConfig) {
 	if environment := strings.TrimSpace(cfg.Environment); environment != "" {
 		header.Set("X-Loza-Env", environment)
 	}
+	if service := strings.TrimSpace(cfg.Service); service != "" {
+		header.Set("X-Loza-Service", service)
+	}
 }
 
 func (c *Client) FetchEventsSince(ctx context.Context, cursor Cursor, limit int) ([]*models.Event, Cursor, error) {
 	limit = clampQueryLimit(limit, c.cfg.BatchSize)
-	conditions := make([]string, 0, 1)
-	parameters := make(map[string]lqlclient.QueryValue, 2)
+	req := transportcontracts.CollectorEventsFetchRequest{
+		Order: transportcontracts.CollectorEventsOrderAsc,
+		Limit: limit,
+	}
 	if !cursor.Timestamp.IsZero() {
-		conditions = append(conditions, "(timestamp > $cursor_ts or (timestamp = $cursor_ts and event_id > $cursor_id))")
-		parameters["cursor_ts"] = lqlclient.QueryValue{Type: "timestamp", Value: cursor.Timestamp.UTC().Format(time.RFC3339Nano)}
-		parameters["cursor_id"] = lqlclient.QueryValue{Type: "string", Value: cursor.EventID}
+		req.After = &transportcontracts.CollectorEventCursor{
+			Timestamp: cursor.Timestamp.UTC().Format(time.RFC3339Nano),
+			EventID:   cursor.EventID,
+		}
 	}
-	source := "from events"
-	if len(conditions) > 0 {
-		source += " | where " + strings.Join(conditions, " and ")
-	}
-	source += " | sort timestamp asc, event_id asc | limit " + strconv.Itoa(limit)
-	rows, err := c.queryLQLRows(ctx, source, parameters, limit)
+	events, _, err := c.fetchEvents(ctx, req)
 	if err != nil {
 		return nil, cursor, err
 	}
 
-	events := make([]*models.Event, 0, len(rows))
 	next := cursor
-	for _, row := range rows {
-		event, err := c.rowToEvent(row)
-		if err != nil {
-			return nil, cursor, err
-		}
-		events = append(events, event)
+	for _, event := range events {
 		next = Cursor{Timestamp: event.Timestamp, EventID: event.ID}
 	}
 	return events, next, nil
@@ -282,21 +281,21 @@ func (c *Client) streamTailWebSocket(ctx context.Context, handle func(*models.Ev
 }
 
 func (c *Client) FindByTraceIDPage(ctx context.Context, traceID string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where trace_id = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: traceID},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		TraceID: traceID,
+		Order:   transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
 func (c *Client) FindByTraceID(ctx context.Context, traceID string, limit int) ([]*models.Event, error) {
-	return c.queryEvents(ctx, "from events | where trace_id = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: traceID},
-	}, limit)
+	return c.FindByTraceIDPage(ctx, traceID, limit, 0)
 }
 
 func (c *Client) GetByID(ctx context.Context, id string) (*models.Event, error) {
-	events, err := c.queryEvents(ctx, "from events | where event_id = $value | limit 1", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: id},
-	}, 1)
+	events, err := c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		EventID: id,
+		Order:   transportcontracts.CollectorEventsOrderAsc,
+	}, 1, 0)
 	if err != nil || len(events) == 0 {
 		return nil, err
 	}
@@ -304,7 +303,9 @@ func (c *Client) GetByID(ctx context.Context, id string) (*models.Event, error) 
 }
 
 func (c *Client) ListRecentPage(ctx context.Context, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | sort timestamp desc", nil, limit, offset)
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Order: transportcontracts.CollectorEventsOrderDesc,
+	}, limit, offset)
 }
 
 func (c *Client) ListRecent(ctx context.Context, limit int) ([]*models.Event, error) {
@@ -312,8 +313,9 @@ func (c *Client) ListRecent(ctx context.Context, limit int) ([]*models.Event, er
 }
 
 func (c *Client) FindByIncidentIDPage(ctx context.Context, incidentID string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where incident_id = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: incidentID},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		IncidentID: incidentID,
+		Order:      transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
@@ -326,22 +328,12 @@ func (c *Client) FindByService(ctx context.Context, service, from, to string, li
 }
 
 func (c *Client) FindByServicePage(ctx context.Context, service, from, to string, limit, offset int) ([]*models.Event, error) {
-	conditions := []string{"service = $service"}
-	parameters := map[string]lqlclient.QueryValue{"service": {Type: "string", Value: service}}
-	appendTimeConditions(&conditions, parameters, from, to)
-	source := "from events | where " + strings.Join(conditions, " and ") + " | sort timestamp asc"
-	return c.queryEventsPage(ctx, source, parameters, limit, offset)
-}
-
-func appendTimeConditions(conditions *[]string, parameters map[string]lqlclient.QueryValue, from, to string) {
-	if strings.TrimSpace(from) != "" {
-		*conditions = append(*conditions, "timestamp >= $from")
-		parameters["from"] = lqlclient.QueryValue{Type: "timestamp", Value: from}
-	}
-	if strings.TrimSpace(to) != "" {
-		*conditions = append(*conditions, "timestamp <= $to")
-		parameters["to"] = lqlclient.QueryValue{Type: "timestamp", Value: to}
-	}
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Service: service,
+		From:    strings.TrimSpace(from),
+		To:      strings.TrimSpace(to),
+		Order:   transportcontracts.CollectorEventsOrderAsc,
+	}, limit, offset)
 }
 
 func (c *Client) LoadCursor() (Cursor, error) {
@@ -462,55 +454,133 @@ func (c *Client) queryLQLRows(ctx context.Context, source string, parameters map
 	return result.Rows, nil
 }
 
-func (c *Client) queryEventsPage(ctx context.Context, source string, parameters map[string]lqlclient.QueryValue, limit, offset int) ([]*models.Event, error) {
+func (c *Client) fetchEventsPage(ctx context.Context, req transportcontracts.CollectorEventsFetchRequest, limit, offset int) ([]*models.Event, error) {
 	if offset < 0 {
 		offset = 0
 	}
-	if offset > 0 {
-		source += " | offset " + strconv.Itoa(offset)
+	req.Limit = clampQueryLimit(limit, c.cfg.BatchSize)
+	req.Offset = offset
+	events, _, err := c.fetchEvents(ctx, req)
+	return events, err
+}
+
+func (c *Client) fetchEvents(ctx context.Context, req transportcontracts.CollectorEventsFetchRequest) ([]*models.Event, transportcontracts.CollectorEventsFetchResponse, error) {
+	if c.initErr != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, c.initErr
 	}
-	rows, err := c.queryLQLRows(ctx, source, parameters, limit)
+	if c.httpClient == nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, fmt.Errorf("collector HTTP client is unavailable")
+	}
+	if err := req.Validate(); err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, fmt.Errorf("invalid collector events fetch request: %w", err)
+	}
+
+	resolvedCfg, endpointURL, err := c.eventsFetchEndpoint()
 	if err != nil {
-		return nil, err
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, err
 	}
-	events := make([]*models.Event, 0, len(rows))
-	for _, row := range rows {
-		event, err := c.rowToEvent(row)
+
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+	setCollectorAuth(httpReq.Header, resolvedCfg)
+	setCollectorScope(httpReq.Header, resolvedCfg)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	maxBytes := c.cfg.MaxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxFetchBodyBytes
+	}
+	limitedBody, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, err
+	}
+	if int64(len(limitedBody)) > maxBytes {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, fmt.Errorf("collector events fetch response exceeded max_response_bytes (%d)", maxBytes)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, fmt.Errorf("collector events fetch failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(limitedBody)))
+	}
+
+	var decoded transportcontracts.CollectorEventsFetchResponse
+	if err := json.Unmarshal(limitedBody, &decoded); err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, fmt.Errorf("decode collector events fetch response: %w", err)
+	}
+	if err := decoded.Validate(); err != nil {
+		return nil, transportcontracts.CollectorEventsFetchResponse{}, fmt.Errorf("collector events fetch response contract violation: %w", err)
+	}
+
+	events := make([]*models.Event, 0, len(decoded.Events))
+	for _, rawEvent := range decoded.Events {
+		event, err := decodeCanonicalEvent(rawEvent)
 		if err != nil {
-			return nil, err
+			return nil, transportcontracts.CollectorEventsFetchResponse{}, err
 		}
 		events = append(events, event)
 	}
-	return events, nil
-
-}
-func (c *Client) queryEvents(ctx context.Context, source string, parameters map[string]lqlclient.QueryValue, limit int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, source, parameters, limit, 0)
+	return events, decoded, nil
 }
 
-func (c *Client) rowToEvent(row map[string]any) (*models.Event, error) {
-	rawValue, ok := row[c.cfg.RawColumn]
-	if !ok {
-		rawValue, ok = row["raw"]
+func (c *Client) eventsFetchEndpoint() (config.CollectorConfig, string, error) {
+	resolved := c.cfg
+	dsnRaw := strings.TrimSpace(resolved.DSN)
+	if dsnRaw == "" && strings.TrimSpace(resolved.URL) == "" {
+		dsnRaw = strings.TrimSpace(os.Getenv("LOZA_DSN"))
 	}
-	if !ok {
-		return nil, fmt.Errorf("collector query row missing raw column")
+	if dsnRaw != "" {
+		parsed, err := lozadsn.Parse(dsnRaw)
+		if err != nil {
+			return config.CollectorConfig{}, "", err
+		}
+		if strings.TrimSpace(resolved.URL) == "" {
+			resolved.URL = parsed.BaseURL
+		}
+		if strings.TrimSpace(resolved.Collector) == "" {
+			resolved.Collector = parsed.CollectorName
+		}
+		if strings.TrimSpace(resolved.Environment) == "" {
+			resolved.Environment = parsed.Env
+		}
+		if strings.TrimSpace(resolved.Service) == "" {
+			resolved.Service = parsed.Service
+		}
+		if strings.TrimSpace(resolved.APIKey) == "" && strings.TrimSpace(resolved.Username) == "" {
+			if parsed.Username != "" && parsed.Password == "" {
+				resolved.APIKey = parsed.Username
+			} else if parsed.Username != "" {
+				resolved.Username = parsed.Username
+				resolved.Password = parsed.Password
+			}
+		}
 	}
 
-	var payload map[string]any
-	switch typed := rawValue.(type) {
-	case string:
-		if err := json.Unmarshal([]byte(typed), &payload); err != nil {
-			return nil, err
-		}
-	case []byte:
-		if err := json.Unmarshal(typed, &payload); err != nil {
-			return nil, err
-		}
-	case map[string]any:
-		payload = typed
-	default:
-		return nil, fmt.Errorf("unsupported raw column type %T", rawValue)
+	base := strings.TrimRight(strings.TrimSpace(resolved.URL), "/")
+	if base == "" {
+		return config.CollectorConfig{}, "", fmt.Errorf("collector URL is required for canonical event fetch")
+	}
+	path := transportcontracts.CollectorEventsFetchPathV1
+	if collector := strings.TrimSpace(resolved.Collector); collector != "" {
+		path = "/collectors/" + url.PathEscape(collector) + path
+	}
+	return resolved, base + path, nil
+}
+
+func decodeCanonicalEvent(payload map[string]any) (*models.Event, error) {
+	if payload == nil {
+		return nil, fmt.Errorf("collector canonical event payload is nil")
 	}
 	if _, ok := payload["schema_version"]; !ok {
 		payload["schema_version"] = "v1"
@@ -537,7 +607,6 @@ func (c *Client) rowToEvent(row map[string]any) (*models.Event, error) {
 		event.ID = event.EventID
 	}
 	return event, nil
-
 }
 
 func clampQueryLimit(limit, fallback int) int {
@@ -555,8 +624,9 @@ func (c *Client) FindByEventName(ctx context.Context, eventName string, limit in
 }
 
 func (c *Client) FindByEventNamePage(ctx context.Context, eventName string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where event = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: eventName},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Event: eventName,
+		Order: transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
@@ -565,8 +635,9 @@ func (c *Client) FindByOutcome(ctx context.Context, outcome string, limit int) (
 }
 
 func (c *Client) FindByOutcomePage(ctx context.Context, outcome string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where outcome = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: outcome},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Outcome: outcome,
+		Order:   transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
@@ -589,8 +660,9 @@ func (c *Client) FindByLevel(ctx context.Context, level string, limit int) ([]*m
 }
 
 func (c *Client) FindByLevelPage(ctx context.Context, level string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where level = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: level},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Level: level,
+		Order: transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
@@ -599,8 +671,9 @@ func (c *Client) FindByEnvironment(ctx context.Context, env string, limit int) (
 }
 
 func (c *Client) FindByEnvironmentPage(ctx context.Context, env string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where environment = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: env},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Environment: env,
+		Order:       transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
@@ -609,8 +682,9 @@ func (c *Client) FindByRelease(ctx context.Context, release string, limit int) (
 }
 
 func (c *Client) FindByReleasePage(ctx context.Context, release string, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where release = $value | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"value": {Type: "string", Value: release},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		Release: release,
+		Order:   transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
@@ -619,9 +693,10 @@ func (c *Client) FindByDurationRange(ctx context.Context, minMs, maxMs float64, 
 }
 
 func (c *Client) FindByDurationRangePage(ctx context.Context, minMs, maxMs float64, limit, offset int) ([]*models.Event, error) {
-	return c.queryEventsPage(ctx, "from events | where duration_ms between $min and $max | sort timestamp asc", map[string]lqlclient.QueryValue{
-		"min": {Type: "float", Value: minMs},
-		"max": {Type: "float", Value: maxMs},
+	return c.fetchEventsPage(ctx, transportcontracts.CollectorEventsFetchRequest{
+		MinDurationMs: &minMs,
+		MaxDurationMs: &maxMs,
+		Order:         transportcontracts.CollectorEventsOrderAsc,
 	}, limit, offset)
 }
 
