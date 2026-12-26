@@ -169,3 +169,79 @@ func TestCollectorClientDLQListUsesGETAndQueryParams(t *testing.T) {
 		t.Fatalf("expected no HTTP request for malformed filter, got %d new hits", hits-beforeHits)
 	}
 }
+
+func TestCollectorClientReplayAndDLQUseCollectorPath(t *testing.T) {
+	var gotMethod, gotPath, gotQuery, gotEnv string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotEnv = r.Header.Get("X-Loza-Env")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	scoped := NewCollectorClient(CollectorClientConfig{
+		Endpoint:      srv.URL,
+		CollectorName: "prod-west",
+		Environment:   "prod",
+		APIKey:        "scoped-key",
+		Insecure:      true,
+		Client:        srv.Client(),
+	})
+
+	if _, err := scoped.Replay(context.Background(), json.RawMessage(`{"events":[]}`)); err != nil {
+		t.Fatalf("scoped Replay returned error: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/collectors/prod-west/replay" || gotEnv != "prod" {
+		t.Fatalf("unexpected scoped Replay request: %s %s (env=%q)", gotMethod, gotPath, gotEnv)
+	}
+
+	if _, err := scoped.DLQList(context.Background(), json.RawMessage(`{"limit":10}`)); err != nil {
+		t.Fatalf("scoped DLQList returned error: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/collectors/prod-west/dlq" || gotQuery != "limit=10" {
+		t.Fatalf("unexpected scoped DLQList request: %s %s?%s", gotMethod, gotPath, gotQuery)
+	}
+
+	if _, err := scoped.DLQRead(context.Background(), "dlq_1"); err != nil {
+		t.Fatalf("scoped DLQRead returned error: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/collectors/prod-west/dlq/dlq_1" {
+		t.Fatalf("unexpected scoped DLQRead request: %s %s", gotMethod, gotPath)
+	}
+
+	if _, err := scoped.DLQReplay(context.Background(), "dlq_1"); err != nil {
+		t.Fatalf("scoped DLQReplay returned error: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/collectors/prod-west/dlq/dlq_1/replay" {
+		t.Fatalf("unexpected scoped DLQReplay request: %s %s", gotMethod, gotPath)
+	}
+
+	// Unscoped client retains legacy paths when CollectorName is empty.
+	unscoped := NewCollectorClient(CollectorClientConfig{
+		Endpoint: srv.URL,
+		APIKey:   "legacy-key",
+		Insecure: true,
+		Client:   srv.Client(),
+	})
+	if _, err := unscoped.Replay(context.Background(), json.RawMessage(`{"events":[]}`)); err != nil {
+		t.Fatalf("unscoped Replay returned error: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/replay" {
+		t.Fatalf("unexpected unscoped Replay request: %s %s", gotMethod, gotPath)
+	}
+	if _, err := unscoped.DLQRead(context.Background(), "dlq_1"); err != nil {
+		t.Fatalf("unscoped DLQRead returned error: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/dlq/dlq_1" {
+		t.Fatalf("unexpected unscoped DLQRead request: %s %s", gotMethod, gotPath)
+	}
+	if _, err := unscoped.DLQReplay(context.Background(), "dlq_1"); err != nil {
+		t.Fatalf("unscoped DLQReplay returned error: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/dlq/dlq_1/replay" {
+		t.Fatalf("unexpected unscoped DLQReplay request: %s %s", gotMethod, gotPath)
+	}
+}

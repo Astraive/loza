@@ -161,12 +161,12 @@ func (c *CollectorClient) Delete(ctx context.Context, filter json.RawMessage) ([
 
 // Replay replays events through the collector.
 func (c *CollectorClient) Replay(ctx context.Context, request json.RawMessage) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, "/replay", request)
+	return c.do(ctx, http.MethodPost, c.collectorPath("/replay"), request)
 }
 
 // DLQList lists dead-letter queue entries.
 func (c *CollectorClient) DLQList(ctx context.Context, filter json.RawMessage) ([]byte, error) {
-	path, err := appendFilterQuery("/dlq", filter)
+	path, err := appendFilterQuery(c.collectorPath("/dlq"), filter)
 	if err != nil {
 		return nil, err
 	}
@@ -227,12 +227,12 @@ func appendFilterQuery(path string, filter json.RawMessage) (string, error) {
 
 // DLQRead reads a dead-letter queue entry by ID.
 func (c *CollectorClient) DLQRead(ctx context.Context, id string) ([]byte, error) {
-	return c.do(ctx, http.MethodGet, "/dlq/"+url.PathEscape(id), nil)
+	return c.do(ctx, http.MethodGet, c.collectorPath("/dlq/"+url.PathEscape(id)), nil)
 }
 
 // DLQReplay replays a dead-letter queue entry.
 func (c *CollectorClient) DLQReplay(ctx context.Context, id string) ([]byte, error) {
-	return c.do(ctx, http.MethodPost, "/dlq/"+url.PathEscape(id)+"/replay", nil)
+	return c.do(ctx, http.MethodPost, c.collectorPath("/dlq/"+url.PathEscape(id)+"/replay"), nil)
 }
 
 // KeysCreate creates a new API key.

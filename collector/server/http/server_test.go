@@ -393,7 +393,7 @@ func TestBuildMuxRegistersNonCollidingIngestPath(t *testing.T) {
 	}
 }
 
-func TestBuildMuxRejectsCanonicalScopedSchemaAndBlueprintWrites(t *testing.T) {
+func TestBuildMuxRoutesCanonicalAndLegacySchemaAndBlueprintWrites(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		canonicalPath string
@@ -435,19 +435,17 @@ func TestBuildMuxRejectsCanonicalScopedSchemaAndBlueprintWrites(t *testing.T) {
 
 			canonicalRec := httptest.NewRecorder()
 			mux.ServeHTTP(canonicalRec, httptest.NewRequest(http.MethodPost, tc.canonicalPath, nil))
-			if canonicalRec.Code != http.StatusBadRequest {
-				t.Fatalf("canonical %s status = %d, want %d (body=%s)", tc.canonicalPath, canonicalRec.Code, http.StatusBadRequest, canonicalRec.Body.String())
+			if canonicalRec.Code != http.StatusOK {
+				t.Fatalf("canonical %s status = %d, want %d (body=%s)", tc.canonicalPath, canonicalRec.Code, http.StatusOK, canonicalRec.Body.String())
 			}
 			if gotCollectorPerm != "project:admin" {
 				t.Fatalf("canonical %s collector permission = %q, want project:admin", tc.canonicalPath, gotCollectorPerm)
 			}
-			if handlers.seen {
-				t.Fatalf("canonical %s unexpectedly invoked publish handler", tc.canonicalPath)
-			}
-			if canonicalRec.Body.String() != "{\"error\":\"scoped_operation_unsupported\"}\n" {
-				t.Fatalf("canonical %s body = %q, want scoped_operation_unsupported", tc.canonicalPath, canonicalRec.Body.String())
+			if !handlers.seen {
+				t.Fatalf("canonical %s did not invoke publish handler", tc.canonicalPath)
 			}
 
+			handlers.seen = false
 			legacyRec := httptest.NewRecorder()
 			mux.ServeHTTP(legacyRec, httptest.NewRequest(http.MethodPost, tc.legacyPath, nil))
 			if legacyRec.Code != http.StatusOK {
@@ -463,22 +461,24 @@ func TestBuildMuxRejectsCanonicalScopedSchemaAndBlueprintWrites(t *testing.T) {
 	}
 }
 
-func TestBuildMuxRejectsScopedPrincipalsOnGlobalLegacyRoutes(t *testing.T) {
-	globalRoutes := []struct {
-		method string
-		path   string
+func TestBuildMuxRoutesOperationalEndpointsViaDataRoute(t *testing.T) {
+	operationalRoutes := []struct {
+		method        string
+		path          string
+		routePerm     string
+		collectorPerm string
 	}{
-		{method: http.MethodPost, path: "/sinks/stdout/test"},
-		{method: http.MethodPost, path: "/schema/publish"},
-		{method: http.MethodPost, path: "/schema/blueprint"},
-		{method: http.MethodPost, path: "/replay"},
-		{method: http.MethodPost, path: "/audit/pii"},
-		{method: http.MethodPost, path: "/retention/apply"},
-		{method: http.MethodGet, path: "/dlq"},
-		{method: http.MethodPost, path: "/dlq/replay"},
-		{method: http.MethodGet, path: "/dlq/rec-1"},
-		{method: http.MethodPost, path: "/dlq/rec-1/replay"},
-		{method: http.MethodDelete, path: "/dlq/rec-1"},
+		{method: http.MethodPost, path: "/sinks/stdout/test", routePerm: "project:admin", collectorPerm: "project:admin"},
+		{method: http.MethodPost, path: "/schema/publish", routePerm: "schema:write", collectorPerm: "project:admin"},
+		{method: http.MethodPost, path: "/schema/blueprint", routePerm: "schema:write", collectorPerm: "project:admin"},
+		{method: http.MethodPost, path: "/replay", routePerm: "events:write", collectorPerm: "events:write"},
+		{method: http.MethodPost, path: "/audit/pii", routePerm: "pii_audit:read", collectorPerm: "project:admin"},
+		{method: http.MethodPost, path: "/retention/apply", routePerm: "project:admin", collectorPerm: "project:admin"},
+		{method: http.MethodGet, path: "/dlq", routePerm: "events:read", collectorPerm: "events:read"},
+		{method: http.MethodPost, path: "/dlq/replay", routePerm: "events:write", collectorPerm: "events:write"},
+		{method: http.MethodGet, path: "/dlq/rec-1", routePerm: "events:read", collectorPerm: "events:read"},
+		{method: http.MethodPost, path: "/dlq/rec-1/replay", routePerm: "events:write", collectorPerm: "events:write"},
+		{method: http.MethodDelete, path: "/dlq/rec-1", routePerm: "events:delete", collectorPerm: "events:delete"},
 	}
 
 	scopedAC := &auth.AuthContext{
@@ -493,46 +493,80 @@ func TestBuildMuxRejectsScopedPrincipalsOnGlobalLegacyRoutes(t *testing.T) {
 		Roles: []auth.Role{auth.RoleProjectAdmin},
 	}
 
-	for _, tc := range globalRoutes {
+	for _, tc := range operationalRoutes {
 		t.Run(tc.method+"_"+tc.path, func(t *testing.T) {
 			handlers := &routeTestHandlers{}
-			mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, nil, nil, "collector-a")
+			var gotRoutePerm, gotCollectorPerm string
+			var gotMode CollectorRouteMode
+			protect := func(next http.Handler, perm string) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotRoutePerm = perm
+					next.ServeHTTP(w, r)
+				})
+			}
+			collectorProtect := func(next http.Handler, perm string, resolve CollectorResolver, mode CollectorRouteMode) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotCollectorPerm = perm
+					gotMode = mode
+					collector, ok := resolve(r)
+					if !ok {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					next.ServeHTTP(w, r.WithContext(WithAuthorizedCollector(r.Context(), collector, "prod")))
+				})
+			}
+			mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, protect, collectorProtect, "collector-a")
 
-			// Canonical route must return 400 scoped_operation_unsupported even when auth is disabled.
+			// Canonical route must pass through collectorProtect with expected collectorPerm and invoke handler.
 			canonicalRec := httptest.NewRecorder()
 			mux.ServeHTTP(canonicalRec, httptest.NewRequest(tc.method, "/collectors/collector-a"+tc.path, nil))
-			if canonicalRec.Code != http.StatusBadRequest {
-				t.Fatalf("canonical %s %s status = %d, want %d (body=%s)", tc.method, tc.path, canonicalRec.Code, http.StatusBadRequest, canonicalRec.Body.String())
+			if canonicalRec.Code != http.StatusOK {
+				t.Fatalf("canonical %s %s status = %d, want %d (body=%s)", tc.method, tc.path, canonicalRec.Code, http.StatusOK, canonicalRec.Body.String())
 			}
-			if canonicalRec.Body.String() != "{\"error\":\"scoped_operation_unsupported\"}\n" {
-				t.Fatalf("canonical %s %s body = %q, want scoped_operation_unsupported", tc.method, tc.path, canonicalRec.Body.String())
+			if !handlers.seen {
+				t.Fatalf("canonical %s %s did not invoke handler", tc.method, tc.path)
 			}
-			if handlers.seen {
-				t.Fatalf("canonical %s %s unexpectedly invoked handler", tc.method, tc.path)
+			if gotMode != CanonicalCollectorRoute {
+				t.Fatalf("canonical %s %s mode = %v, want CanonicalCollectorRoute", tc.method, tc.path, gotMode)
+			}
+			if gotCollectorPerm != tc.collectorPerm {
+				t.Fatalf("canonical %s %s collectorPerm = %q, want %q", tc.method, tc.path, gotCollectorPerm, tc.collectorPerm)
 			}
 
-			// Legacy route with collector-scoped principal must return 400 scoped_operation_unsupported.
+			// Legacy route with collector-scoped principal must pass through collectorProtect and invoke handler.
+			handlers.seen = false
 			scopedReq := httptest.NewRequest(tc.method, tc.path, nil)
 			scopedReq = scopedReq.WithContext(auth.WithAuthContext(scopedReq.Context(), scopedAC))
 			scopedRec := httptest.NewRecorder()
 			mux.ServeHTTP(scopedRec, scopedReq)
-			if scopedRec.Code != http.StatusBadRequest {
-				t.Fatalf("legacy scoped %s %s status = %d, want %d (body=%s)", tc.method, tc.path, scopedRec.Code, http.StatusBadRequest, scopedRec.Body.String())
+			if scopedRec.Code != http.StatusOK {
+				t.Fatalf("legacy scoped %s %s status = %d, want %d (body=%s)", tc.method, tc.path, scopedRec.Code, http.StatusOK, scopedRec.Body.String())
 			}
-			if scopedRec.Body.String() != "{\"error\":\"scoped_operation_unsupported\"}\n" {
-				t.Fatalf("legacy scoped %s %s body = %q, want scoped_operation_unsupported", tc.method, tc.path, scopedRec.Body.String())
+			if !handlers.seen {
+				t.Fatalf("legacy scoped %s %s did not invoke handler", tc.method, tc.path)
 			}
-			if handlers.seen {
-				t.Fatalf("legacy scoped %s %s unexpectedly invoked handler", tc.method, tc.path)
+			if gotMode != LegacyCollectorRoute {
+				t.Fatalf("legacy scoped %s %s mode = %v, want LegacyCollectorRoute", tc.method, tc.path, gotMode)
+			}
+			if gotRoutePerm != tc.routePerm {
+				t.Fatalf("legacy scoped %s %s routePerm = %q, want %q", tc.method, tc.path, gotRoutePerm, tc.routePerm)
+			}
+			if gotCollectorPerm != tc.collectorPerm {
+				t.Fatalf("legacy scoped %s %s collectorPerm = %q, want %q", tc.method, tc.path, gotCollectorPerm, tc.collectorPerm)
 			}
 
 			// Legacy route with unscoped principal must reach the handler.
+			handlers.seen = false
 			unscopedReq := httptest.NewRequest(tc.method, tc.path, nil)
 			unscopedReq = unscopedReq.WithContext(auth.WithAuthContext(unscopedReq.Context(), unscopedAC))
 			unscopedRec := httptest.NewRecorder()
 			mux.ServeHTTP(unscopedRec, unscopedReq)
 			if unscopedRec.Code != http.StatusOK {
 				t.Fatalf("legacy unscoped %s %s status = %d, want %d", tc.method, tc.path, unscopedRec.Code, http.StatusOK)
+			}
+			if !handlers.seen {
+				t.Fatalf("legacy unscoped %s %s did not invoke handler", tc.method, tc.path)
 			}
 		})
 	}

@@ -370,18 +370,21 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 		} {
 			t.Run(tc.name+"_"+route.kind, func(t *testing.T) {
 				rec := doReq(tc.method, route.path, "tok-a-all-perms", "prod", tc.body)
-				if rec.Code != http.StatusBadRequest {
-					t.Fatalf("%s %s status = %d, want 400 (body=%s)", tc.method, route.path, rec.Code, rec.Body.String())
-				}
-				var resp map[string]any
-				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-					t.Fatalf("decode response for %s %s: %v", tc.method, route.path, err)
-				}
-				if resp["error"] != "scoped_operation_unsupported" {
-					t.Fatalf("%s %s error = %#v, want scoped_operation_unsupported", tc.method, route.path, resp["error"])
+				if strings.Contains(rec.Body.String(), "scoped_operation_unsupported") {
+					t.Fatalf("%s %s unexpectedly returned scoped_operation_unsupported: %s", tc.method, route.path, rec.Body.String())
 				}
 				if strings.Contains(rec.Body.String(), "collector-b") || strings.Contains(rec.Body.String(), "secret-user") {
 					t.Fatalf("%s %s leaked collector-b data: %s", tc.method, route.path, rec.Body.String())
+				}
+				switch tc.name {
+				case "dlq_show", "dlq_replay_one", "dlq_delete":
+					if rec.Code != http.StatusNotFound {
+						t.Fatalf("%s %s status = %d, want 404 (body=%s)", tc.method, route.path, rec.Code, rec.Body.String())
+					}
+				case "dlq_list":
+					if rec.Code != http.StatusOK {
+						t.Fatalf("%s %s status = %d, want 200 (body=%s)", tc.method, route.path, rec.Code, rec.Body.String())
+					}
 				}
 			})
 		}
@@ -400,7 +403,8 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 		t.Fatalf("legacy POST /schema/publish with unscoped admin status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
 
-	// Direct handler invocations must also reject collector-scoped principals.
+	// Direct handler invocations with a collector-scoped principal lacking an
+	// authorized collector scope must fail closed with 403.
 	scopedAC := &auth.AuthContext{
 		Roles: []auth.Role{auth.RoleProjectAdmin},
 		CollectorGrants: []auth.CollectorGrant{{
@@ -424,15 +428,8 @@ func TestLegacyGlobalEndpointsRejectCollectorScopedPrincipals(t *testing.T) {
 			req = req.WithContext(auth.WithAuthContext(req.Context(), scopedAC))
 			rec := httptest.NewRecorder()
 			tc.handler(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("%s status = %d, want 400 (body=%s)", tc.name, rec.Code, rec.Body.String())
-			}
-			var resp map[string]any
-			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-				t.Fatalf("decode response for %s: %v", tc.name, err)
-			}
-			if resp["error"] != "scoped_operation_unsupported" {
-				t.Fatalf("%s error = %#v, want scoped_operation_unsupported", tc.name, resp["error"])
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s status = %d, want 403 (body=%s)", tc.name, rec.Code, rec.Body.String())
 			}
 		})
 	}

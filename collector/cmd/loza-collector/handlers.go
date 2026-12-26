@@ -61,14 +61,50 @@ func canonicalCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, b
 	return scope, true
 }
 
-func rejectUnsupportedScopedOperation(w http.ResponseWriter, r *http.Request) bool {
-	if !isCanonicalCollectorRoute(r) {
-		ac := auth.GetAuthContext(r.Context())
-		if ac == nil || len(ac.CollectorGrants) == 0 {
+// requestCollectorScope returns the authorized collector/environment scope when
+// a request targets a canonical collector route or is authenticated with
+// collector-scoped grants. When scoped is true and either Name or Environment
+// is empty, callers must fail closed.
+func requestCollectorScope(r *http.Request) (publichttp.AuthorizedCollector, bool) {
+	ac := auth.GetAuthContext(r.Context())
+	if !isCanonicalCollectorRoute(r) && (ac == nil || len(ac.CollectorGrants) == 0) {
+		return publichttp.AuthorizedCollector{}, false
+	}
+	scope, ok := publichttp.AuthorizedCollectorFromContext(r.Context())
+	if !ok {
+		return publichttp.AuthorizedCollector{}, true
+	}
+	scope.Name = strings.TrimSpace(scope.Name)
+	scope.Environment = strings.TrimSpace(scope.Environment)
+	if scope.Name == "" || scope.Environment == "" {
+		return publichttp.AuthorizedCollector{}, true
+	}
+	return scope, true
+}
+
+// requireAdminMutationPermission enforces project:admin authorization on
+// process-wide admin mutations as defense in depth when auth is enabled.
+func (s *collectorState) requireAdminMutationPermission(w http.ResponseWriter, r *http.Request, legacyPerm auth.Permission) bool {
+	if !s.config().authEnabled {
+		return true
+	}
+	ac := auth.GetAuthContext(r.Context())
+	if ac == nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_permission_required"})
+		return false
+	}
+	if isCanonicalCollectorRoute(r) || len(ac.CollectorGrants) > 0 {
+		scope, hasScope := publichttp.AuthorizedCollectorFromContext(r.Context())
+		if !hasScope || !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermProjectAdmin) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_permission_required"})
 			return false
 		}
+		return true
 	}
-	writeJSON(w, http.StatusBadRequest, map[string]any{"error": "scoped_operation_unsupported"})
+	if !ac.HasPermission(legacyPerm) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "admin_permission_required"})
+		return false
+	}
 	return true
 }
 
