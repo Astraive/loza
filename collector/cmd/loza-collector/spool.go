@@ -69,7 +69,14 @@ func (s *collectorState) initReliability() error {
 	if err != nil {
 		return fmt.Errorf("open spool file: %w", err)
 	}
+	currentSize, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("seek spool file to EOF: %w", err)
+	}
 	s.spoolFile = f
+	s.spoolWriteOffset = currentSize
+	s.spoolWriteOffsetInit = true
 
 	posFilePath := spoolPath + ".pos"
 	s.spoolPosFile = posFilePath
@@ -80,19 +87,14 @@ func (s *collectorState) initReliability() error {
 		s.spoolProcessedPos = 0
 	}
 
-	if st, err := f.Stat(); err == nil {
-		currentSize := st.Size()
-		s.spoolWriteOffset = currentSize
-		s.spoolWriteOffsetInit = true
-		s.metrics.spoolBytes.Store(currentSize)
-		if currentSize > s.config().maxSpoolBytes {
-			s.spoolHealthy.Store(false)
-		} else if s.spoolProcessedPos >= currentSize {
-			s.metrics.spoolBytes.Store(0)
-			s.spoolHealthy.Store(true)
-		} else {
-			s.spoolHealthy.Store(true)
-		}
+	s.metrics.spoolBytes.Store(currentSize)
+	if currentSize > s.config().maxSpoolBytes {
+		s.spoolHealthy.Store(false)
+	} else if s.spoolProcessedPos >= currentSize {
+		s.metrics.spoolBytes.Store(0)
+		s.spoolHealthy.Store(true)
+	} else {
+		s.spoolHealthy.Store(true)
 	}
 
 	s.spoolCommitCond = sync.NewCond(&s.spoolCommitMu)
@@ -568,9 +570,12 @@ func (s *collectorState) commitSpoolGroup(batch []*spoolCommitRequest) {
 	}
 
 	rollback := func(writeErr error) {
-		_ = s.spoolFile.Truncate(groupStartOffset)
-		_, _ = s.spoolFile.Seek(groupStartOffset, io.SeekStart)
-		s.spoolWriteOffset = groupStartOffset
+		if truncErr := s.spoolFile.Truncate(groupStartOffset); truncErr != nil {
+			s.spoolWriteOffsetInit = false
+		} else {
+			_, _ = s.spoolFile.Seek(groupStartOffset, io.SeekStart)
+			s.spoolWriteOffset = groupStartOffset
+		}
 		for _, req := range batch {
 			for j := range req.items {
 				if req.items[j].endOffset > req.items[j].startOffset {
@@ -581,7 +586,7 @@ func (s *collectorState) commitSpoolGroup(batch []*spoolCommitRequest) {
 		}
 	}
 
-	n, err := s.spoolFile.Write(s.spoolWriteBuf)
+	n, err := s.spoolFile.WriteAt(s.spoolWriteBuf, groupStartOffset)
 	if err != nil {
 		rollback(err)
 		return
@@ -749,21 +754,27 @@ func (s *collectorState) appendPreparedSpoolLocked(rec spoolPreparedRecord) (spo
 		)
 	}
 
-	n, err := s.spoolFile.Write(rec.stored)
-	if err != nil {
-		_ = s.spoolFile.Truncate(startOffset)
+	rollback := func() {
+		if truncErr := s.spoolFile.Truncate(startOffset); truncErr != nil {
+			s.spoolWriteOffsetInit = false
+			return
+		}
 		_, _ = s.spoolFile.Seek(startOffset, io.SeekStart)
+		s.spoolWriteOffset = startOffset
+	}
+
+	n, err := s.spoolFile.WriteAt(rec.stored, startOffset)
+	if err != nil {
+		rollback()
 		return spoolDelivery{}, err
 	}
 	if n != len(rec.stored) {
-		_ = s.spoolFile.Truncate(startOffset)
-		_, _ = s.spoolFile.Seek(startOffset, io.SeekStart)
+		rollback()
 		return spoolDelivery{}, io.ErrShortWrite
 	}
 	if s.config().spoolFsync {
 		if err := s.syncSpoolFileLocked(); err != nil {
-			_ = s.spoolFile.Truncate(startOffset)
-			_, _ = s.spoolFile.Seek(startOffset, io.SeekStart)
+			rollback()
 			return spoolDelivery{}, err
 		}
 	}
@@ -1223,9 +1234,9 @@ func (s *collectorState) replaySpool() (retErr error) {
 		return nil
 	}
 
-	if !s.spoolWriteOffsetInit {
-		s.spoolWriteOffset = currentSize
-		s.spoolWriteOffsetInit = true
+	if err := s.ensureSpoolWriteOffsetLocked(); err != nil {
+		s.spoolMu.Unlock()
+		return err
 	}
 	replayStart := s.spoolProcessedPos
 	s.spoolReplaying = true
