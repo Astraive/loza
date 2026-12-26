@@ -8,6 +8,7 @@ import {
   MemorySink,
   Retryable,
 } from '../src/index.ts';
+import { extractError, normalizeErrorInfo, truncateErrorStack } from '../src/core/errors.ts';
 import { Logger, configure, reset, run } from '../src/core/logger.ts';
 
 describe('Error conformance', () => {
@@ -147,5 +148,36 @@ describe('Error conformance', () => {
     assert.equal(ctx.getEventState(), 'failed_validation');
     assert.equal(sink.getLength(), 0);
     assert.equal(errors.length, 1);
+  });
+
+  it('normalizes and extracts legacy retryable, non-Error causes, and undefined stacks', () => {
+    assert.equal(truncateErrorStack(undefined), undefined);
+    assert.equal(truncateErrorStack('short'), 'short');
+
+    const plainDelivery = new DeliveryError('no cause');
+    assert.equal(plainDelivery.cause, undefined);
+
+    const normalized = normalizeErrorInfo({
+      type: 'CustomError',
+      message: 'boom',
+      retryable: true,
+    } as any);
+    assert.equal(normalized.retriable, true);
+    assert.equal(normalized.code, undefined);
+
+    const errWithLegacy = Object.assign(new Error('legacy'), {
+      name: '',
+      retryable: false,
+      cause: 'string-cause',
+    });
+    errWithLegacy.stack = undefined;
+    const extracted = extractError(errWithLegacy);
+    assert.equal(extracted.type, 'Error');
+    assert.equal(extracted.retriable, false);
+    assert.equal(extracted.cause, 'string-cause');
+    assert.equal(extracted.stack, undefined);
+
+    const fromPrimitive = extractError('raw failure');
+    assert.deepEqual(fromPrimitive, { type: 'Error', message: 'raw failure' });
   });
 });
