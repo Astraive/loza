@@ -1,11 +1,15 @@
 package alerts
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -321,5 +325,421 @@ func TestNotifier_SSRFBlockedOnSend(t *testing.T) {
 	}
 	if !errors.Is(ValidateDestinationURL("http://127.0.0.1:9999/steal", false), ErrBlockedDestination) {
 		t.Fatal("expected ErrBlockedDestination")
+	}
+}
+
+func TestValidateChannelDestinations_Email(t *testing.T) {
+	blockedHosts := []string{
+		"127.0.0.1",
+		"localhost",
+		"sub.localhost",
+		"relay.local",
+		"::1",
+		"[::1]",
+		"169.254.169.254",
+		"10.0.0.5",
+		"192.168.1.10",
+		"172.16.0.1",
+		"100.64.0.1",
+		"224.0.0.1",
+		"0.0.0.0",
+	}
+	for _, host := range blockedHosts {
+		ch := &models.NotificationChannel{
+			Type: "email",
+			Config: map[string]any{
+				"smtp_host": host,
+				"to":        "ops@example.com",
+			},
+		}
+		err := ValidateChannelDestinations(ch, false)
+		if !errors.Is(err, ErrBlockedDestination) {
+			t.Errorf("expected ErrBlockedDestination for smtp_host=%q, got %v", host, err)
+		}
+		if err := ValidateChannelDestinations(ch, true); err != nil {
+			t.Errorf("expected smtp_host=%q to pass when allowPrivate=true, got %v", host, err)
+		}
+	}
+
+	invalidConfigs := []struct {
+		name string
+		cfg  map[string]any
+	}{
+		{
+			name: "missing smtp_host",
+			cfg:  map[string]any{"to": "ops@example.com"},
+		},
+		{
+			name: "host with embedded port",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com:25", "to": "ops@example.com"},
+		},
+		{
+			name: "host with CRLF",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com\r\n", "to": "ops@example.com"},
+		},
+		{
+			name: "port zero number",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "smtp_port": float64(0), "to": "ops@example.com"},
+		},
+		{
+			name: "port above 65535 number",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "smtp_port": float64(65536), "to": "ops@example.com"},
+		},
+		{
+			name: "port non-integer float",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "smtp_port": float64(587.5), "to": "ops@example.com"},
+		},
+		{
+			name: "port invalid string",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "smtp_port": "smtp", "to": "ops@example.com"},
+		},
+		{
+			name: "port string with CRLF",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "smtp_port": "587\r\n", "to": "ops@example.com"},
+		},
+		{
+			name: "port bool",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "smtp_port": true, "to": "ops@example.com"},
+		},
+		{
+			name: "from with CRLF",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "from": "alerts@example.com\r\nBcc: evil@example.com", "to": "ops@example.com"},
+		},
+		{
+			name: "malformed from",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "from": "not-an-email", "to": "ops@example.com"},
+		},
+		{
+			name: "to with CRLF",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "to": "ops@example.com\r\n"},
+		},
+		{
+			name: "malformed to",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "to": "bad-address"},
+		},
+		{
+			name: "recipients with CRLF",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "recipients": []any{"ops@example.com", "evil@example.com\nCc: x@y.com"}},
+		},
+		{
+			name: "malformed recipient",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com", "recipients": []string{"ops@example.com", "invalid"}},
+		},
+		{
+			name: "missing recipients",
+			cfg:  map[string]any{"smtp_host": "smtp.example.com"},
+		},
+	}
+
+	for _, tc := range invalidConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := &models.NotificationChannel{Type: "email", Config: tc.cfg}
+			if err := ValidateChannelDestinations(ch, false); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	validConfigs := []map[string]any{
+		{
+			"smtp_host":  "smtp.example.com",
+			"smtp_port":  float64(587),
+			"from":       "Loza Alerts <alerts@example.com>",
+			"recipients": []any{"ops@example.com", "oncall@example.com"},
+		},
+		{
+			"smtp_host": "smtp.example.com",
+			"smtp_port": "2525",
+			"to":        "ops@example.com",
+		},
+		{
+			"smtp_host": "smtp.example.com",
+			"to":        "ops@example.com",
+		},
+	}
+	for i, cfg := range validConfigs {
+		ch := &models.NotificationChannel{Type: "email", Config: cfg}
+		if err := ValidateChannelDestinations(ch, false); err != nil {
+			t.Errorf("valid config %d failed: %v", i, err)
+		}
+	}
+}
+
+func TestNotifier_EmailSSRFBlockedOnSend(t *testing.T) {
+	cfg := config.AlertsConfig{AllowPrivateWebhooks: false, MaxRetries: 3}
+	n := NewNotifier(cfg, nil)
+	ch := &models.NotificationChannel{
+		ID:      "ch-email-ssrf",
+		Name:    "Internal SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": "127.0.0.1",
+			"smtp_port": float64(25),
+			"to":        "ops@example.com",
+		},
+	}
+	d := n.TestChannel(context.Background(), ch)
+	if d.Status != "failed" || d.Attempts != 1 {
+		t.Fatalf("expected immediate SSRF failure without retry, got %+v", d)
+	}
+	if d.Error != "destination blocked by network policy" {
+		t.Fatalf("expected sanitized blocked error, got %q", d.Error)
+	}
+	if strings.Contains(d.Error, "127.0.0.1") {
+		t.Fatalf("error leaked target IP: %q", d.Error)
+	}
+}
+
+func TestNotifier_EmailHangingTCPTimeout(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	defer func() {
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		connsMu.Unlock()
+	}()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, c)
+			connsMu.Unlock()
+			// Intentionally hang without sending an SMTP greeting.
+		}
+	}()
+
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	n := NewNotifier(config.AlertsConfig{AllowPrivateWebhooks: true, MaxRetries: 1}, nil)
+	n.smtpTimeout = 150 * time.Millisecond
+
+	ch := &models.NotificationChannel{
+		ID:      "ch-email-hang",
+		Name:    "Hanging SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": host,
+			"smtp_port": port,
+			"to":        "ops@example.com",
+		},
+	}
+
+	start := time.Now()
+	d := n.TestChannel(context.Background(), ch)
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected hanging SMTP attempt to time out quickly, took %v", elapsed)
+	}
+	if d.Status != "failed" {
+		t.Fatalf("expected failed delivery, got %+v", d)
+	}
+	if d.Error != "notification delivery timed out" {
+		t.Fatalf("expected sanitized timeout error, got %q", d.Error)
+	}
+}
+
+func TestNotifier_EmailHeaderSanitizationAndDelivery(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var mu sync.Mutex
+	var capturedData string
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		_, _ = conn.Write([]byte("220 fake.smtp.local ESMTP\r\n"))
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			upper := strings.ToUpper(strings.TrimSpace(line))
+			switch {
+			case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+				_, _ = conn.Write([]byte("250-fake.smtp.local\r\n250 OK\r\n"))
+			case strings.HasPrefix(upper, "MAIL FROM:"):
+				_, _ = conn.Write([]byte("250 OK\r\n"))
+			case strings.HasPrefix(upper, "RCPT TO:"):
+				_, _ = conn.Write([]byte("250 OK\r\n"))
+			case upper == "DATA":
+				_, _ = conn.Write([]byte("354 End data with <CR><LF>.<CR><LF>\r\n"))
+				var b strings.Builder
+				for {
+					dataLine, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if dataLine == ".\r\n" {
+						break
+					}
+					b.WriteString(dataLine)
+				}
+				mu.Lock()
+				capturedData = b.String()
+				mu.Unlock()
+				_, _ = conn.Write([]byte("250 Queued\r\n"))
+			case upper == "QUIT":
+				_, _ = conn.Write([]byte("221 Bye\r\n"))
+				return
+			default:
+				_, _ = conn.Write([]byte("250 OK\r\n"))
+			}
+		}
+	}()
+
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	n := NewNotifier(config.AlertsConfig{AllowPrivateWebhooks: true, MaxRetries: 1}, nil)
+	ch := &models.NotificationChannel{
+		ID:      "ch-email-ok",
+		Name:    "Local SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host":  host,
+			"smtp_port":  port,
+			"from":       "alerts@example.com",
+			"recipients": []string{"ops@example.com"},
+		},
+	}
+	event := NotificationEvent{
+		EventType: "firing\r\nBcc: attacker@evil.com",
+		Monitor: &models.AlertMonitor{
+			ID:    "mon-1",
+			Name:  "Checkout\r\nX-Injected: yes",
+			Query: "from events | summarize count()",
+		},
+		MeasuredText: "100",
+		Summary:      "Alert triggered",
+	}
+
+	d := n.DeliverToChannel(context.Background(), ch, event)
+	if d.Status != "delivered" {
+		t.Fatalf("expected delivered status, got %+v", d)
+	}
+
+	mu.Lock()
+	raw := capturedData
+	mu.Unlock()
+
+	headerSection, _, found := strings.Cut(raw, "\r\n\r\n")
+	if !found {
+		t.Fatalf("expected CRLF header separator in message: %q", raw)
+	}
+	headerLines := strings.Split(headerSection, "\r\n")
+	if len(headerLines) != 3 {
+		t.Fatalf("expected exactly 3 header lines (From, To, Subject), got %d: %q", len(headerLines), headerLines)
+	}
+	for _, h := range headerLines {
+		if strings.HasPrefix(strings.ToLower(h), "bcc:") || strings.HasPrefix(strings.ToLower(h), "x-injected:") {
+			t.Fatalf("header injection succeeded: %q", h)
+		}
+	}
+}
+
+func TestNotifier_EmailErrorRedaction(t *testing.T) {
+	// 1. Server returning an SMTP banner with sensitive internal details
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("550 5.7.1 internal-relay.corp.local rejected 10.20.30.40\r\n"))
+			_ = conn.Close()
+		}
+	}()
+
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	n := NewNotifier(config.AlertsConfig{AllowPrivateWebhooks: true, MaxRetries: 1}, nil)
+	ch := &models.NotificationChannel{
+		ID:      "ch-email-banner",
+		Name:    "Rejecting SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": host,
+			"smtp_port": port,
+			"to":        "ops@example.com",
+		},
+	}
+
+	d := n.TestChannel(context.Background(), ch)
+	if d.Status != "failed" {
+		t.Fatalf("expected failed delivery, got %+v", d)
+	}
+	if d.Error != "email delivery failed" {
+		t.Fatalf("expected sanitized email error, got %q", d.Error)
+	}
+	for _, leaked := range []string{"550", "internal-relay.corp.local", "10.20.30.40", "127.0.0.1"} {
+		if strings.Contains(d.Error, leaked) {
+			t.Fatalf("delivery.Error leaked %q: %q", leaked, d.Error)
+		}
+	}
+
+	// 2. Closed port (TCP connection refused)
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed: %v", err)
+	}
+	closedHost, closedPort, _ := net.SplitHostPort(closedLn.Addr().String())
+	_ = closedLn.Close()
+
+	chClosed := &models.NotificationChannel{
+		ID:      "ch-email-refused",
+		Name:    "Closed SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": closedHost,
+			"smtp_port": closedPort,
+			"to":        "ops@example.com",
+		},
+	}
+	d2 := n.TestChannel(context.Background(), chClosed)
+	if d2.Status != "failed" || d2.Error != "email delivery failed" {
+		t.Fatalf("expected sanitized email error for connection refused, got %+v", d2)
+	}
+	for _, leaked := range []string{"dial tcp", "connection refused", "127.0.0.1"} {
+		if strings.Contains(d2.Error, leaked) {
+			t.Fatalf("delivery.Error leaked %q: %q", leaked, d2.Error)
+		}
 	}
 }

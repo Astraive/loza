@@ -6,21 +6,26 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/mail"
 	"net/smtp"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/astraive/loza/cortex/internal/config"
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/storage"
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -53,20 +58,53 @@ func ValidateDestinationURL(rawURL string, allowPrivate bool) error {
 	if host == "" {
 		return errors.New("destination URL must include a host")
 	}
+	_, err = validateDestinationHost(host, allowPrivate)
+	return err
+}
+
+func containsCRLF(s string) bool {
+	return strings.ContainsAny(s, "\r\n")
+}
+
+func sanitizeHeaderValue(s string) string {
+	return strings.NewReplacer("\r", "", "\n", "").Replace(s)
+}
+
+func validateDestinationHost(rawHost string, allowPrivate bool) (string, error) {
+	if containsCRLF(rawHost) {
+		return "", errors.New("destination host must not contain CR or LF characters")
+	}
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return "", errors.New("destination host is required")
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		if net.ParseIP(inner) == nil {
+			return "", errors.New("invalid destination host")
+		}
+		host = inner
+	}
+	if strings.ContainsAny(host, " \t/?#@") {
+		return "", errors.New("invalid destination host")
+	}
+	if strings.Contains(host, ":") && net.ParseIP(host) == nil {
+		return "", errors.New("invalid destination host")
+	}
 	if allowPrivate {
-		return nil
+		return host, nil
 	}
 	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
 	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || strings.HasSuffix(lowerHost, ".local") {
-		return fmt.Errorf("%w: %s", ErrBlockedDestination, host)
+		return "", fmt.Errorf("%w: %s", ErrBlockedDestination, host)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		if isBlockedIP(ip) {
-			return fmt.Errorf("%w: %s", ErrBlockedDestination, ip.String())
+			return "", fmt.Errorf("%w: %s", ErrBlockedDestination, ip.String())
 		}
-		return nil
+		return host, nil
 	}
-	return nil
+	return host, nil
 }
 
 func isBlockedIP(ip net.IP) bool {
@@ -114,13 +152,204 @@ func ValidateChannelDestinations(ch *models.NotificationChannel, allowPrivate bo
 		}
 		return nil
 	case "email":
-		if strings.TrimSpace(channelStringConfig(ch, "to")) == "" && len(channelStringSliceConfig(ch, "recipients")) == 0 {
-			return errors.New("email channel requires at least one recipient")
-		}
-		return nil
+		_, err := parseAndValidateEmailConfig(ch, allowPrivate)
+		return err
 	default:
 		return fmt.Errorf("unsupported channel type %q", ch.Type)
 	}
+}
+
+type emailConfig struct {
+	host       string
+	port       string
+	from       string
+	recipients []string
+}
+
+func validateEmailAddress(raw string) (string, error) {
+	if containsCRLF(raw) {
+		return "", errors.New("email address must not contain CR or LF characters")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("email address is required")
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid email address: %w", err)
+	}
+	if containsCRLF(addr.Address) || strings.TrimSpace(addr.Address) == "" {
+		return "", errors.New("invalid email address")
+	}
+	return addr.Address, nil
+}
+
+func parseSMTPPort(raw any) (string, error) {
+	if raw == nil {
+		return "587", nil
+	}
+	switch v := raw.(type) {
+	case string:
+		if containsCRLF(v) {
+			return "", errors.New("email channel smtp_port must not contain CR or LF characters")
+		}
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return "587", nil
+		}
+		port, err := strconv.Atoi(trimmed)
+		if err != nil || port < 1 || port > 65535 {
+			return "", errors.New("email channel smtp_port must be between 1 and 65535")
+		}
+		return strconv.Itoa(port), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > 65535 {
+			return "", errors.New("email channel smtp_port must be between 1 and 65535")
+		}
+		return strconv.Itoa(int(v)), nil
+	case int:
+		if v < 1 || v > 65535 {
+			return "", errors.New("email channel smtp_port must be between 1 and 65535")
+		}
+		return strconv.Itoa(v), nil
+	case int64:
+		if v < 1 || v > 65535 {
+			return "", errors.New("email channel smtp_port must be between 1 and 65535")
+		}
+		return strconv.FormatInt(v, 10), nil
+	case json.Number:
+		port, err := v.Int64()
+		if err != nil || port < 1 || port > 65535 {
+			return "", errors.New("email channel smtp_port must be between 1 and 65535")
+		}
+		return strconv.FormatInt(port, 10), nil
+	default:
+		return "", errors.New("email channel smtp_port must be a valid port number")
+	}
+}
+
+func parseAndValidateEmailConfig(ch *models.NotificationChannel, allowPrivate bool) (emailConfig, error) {
+	if ch == nil || ch.Config == nil {
+		return emailConfig{}, errors.New("email channel requires smtp_host")
+	}
+
+	rawHost, ok := ch.Config["smtp_host"].(string)
+	if !ok || strings.TrimSpace(rawHost) == "" {
+		return emailConfig{}, errors.New("email channel requires smtp_host")
+	}
+	host, err := validateDestinationHost(rawHost, allowPrivate)
+	if err != nil {
+		return emailConfig{}, err
+	}
+
+	port, err := parseSMTPPort(ch.Config["smtp_port"])
+	if err != nil {
+		return emailConfig{}, err
+	}
+
+	from := "alerts@loza.local"
+	if rawFrom, exists := ch.Config["from"]; exists && rawFrom != nil {
+		fromStr, ok := rawFrom.(string)
+		if !ok {
+			return emailConfig{}, errors.New("email channel from must be a string")
+		}
+		if containsCRLF(fromStr) {
+			return emailConfig{}, errors.New("email channel from must not contain CR or LF characters")
+		}
+		if strings.TrimSpace(fromStr) != "" {
+			parsedFrom, err := validateEmailAddress(fromStr)
+			if err != nil {
+				return emailConfig{}, fmt.Errorf("invalid email channel from: %w", err)
+			}
+			from = parsedFrom
+		}
+	}
+
+	var validatedTo string
+	if rawTo, exists := ch.Config["to"]; exists && rawTo != nil {
+		toStr, ok := rawTo.(string)
+		if !ok {
+			return emailConfig{}, errors.New("email channel to must be a string")
+		}
+		if containsCRLF(toStr) {
+			return emailConfig{}, errors.New("email channel to must not contain CR or LF characters")
+		}
+		if strings.TrimSpace(toStr) != "" {
+			parsedTo, err := validateEmailAddress(toStr)
+			if err != nil {
+				return emailConfig{}, fmt.Errorf("invalid email channel to: %w", err)
+			}
+			validatedTo = parsedTo
+		}
+	}
+
+	var recipients []string
+	if rawRecipients, exists := ch.Config["recipients"]; exists && rawRecipients != nil {
+		switch v := rawRecipients.(type) {
+		case []string:
+			for _, item := range v {
+				if containsCRLF(item) {
+					return emailConfig{}, errors.New("email channel recipients must not contain CR or LF characters")
+				}
+				if strings.TrimSpace(item) == "" {
+					continue
+				}
+				addr, err := validateEmailAddress(item)
+				if err != nil {
+					return emailConfig{}, fmt.Errorf("invalid email channel recipient: %w", err)
+				}
+				recipients = append(recipients, addr)
+			}
+		case []any:
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return emailConfig{}, errors.New("email channel recipients must contain strings")
+				}
+				if containsCRLF(s) {
+					return emailConfig{}, errors.New("email channel recipients must not contain CR or LF characters")
+				}
+				if strings.TrimSpace(s) == "" {
+					continue
+				}
+				addr, err := validateEmailAddress(s)
+				if err != nil {
+					return emailConfig{}, fmt.Errorf("invalid email channel recipient: %w", err)
+				}
+				recipients = append(recipients, addr)
+			}
+		case string:
+			if containsCRLF(v) {
+				return emailConfig{}, errors.New("email channel recipients must not contain CR or LF characters")
+			}
+			for _, part := range strings.Split(v, ",") {
+				if strings.TrimSpace(part) == "" {
+					continue
+				}
+				addr, err := validateEmailAddress(part)
+				if err != nil {
+					return emailConfig{}, fmt.Errorf("invalid email channel recipient: %w", err)
+				}
+				recipients = append(recipients, addr)
+			}
+		default:
+			return emailConfig{}, errors.New("email channel recipients must be a list of email addresses")
+		}
+	}
+
+	if len(recipients) == 0 && validatedTo != "" {
+		recipients = []string{validatedTo}
+	}
+	if len(recipients) == 0 {
+		return emailConfig{}, errors.New("email channel requires at least one recipient")
+	}
+
+	return emailConfig{
+		host:       host,
+		port:       port,
+		from:       from,
+		recipients: recipients,
+	}, nil
 }
 
 func channelStringConfig(ch *models.NotificationChannel, key string) string {
@@ -145,43 +374,13 @@ func channelStringSecretOrConfig(ch *models.NotificationChannel, key string) str
 	return channelStringConfig(ch, key)
 }
 
-func channelStringSliceConfig(ch *models.NotificationChannel, key string) []string {
-	if ch == nil || ch.Config == nil {
-		return nil
-	}
-	switch v := ch.Config[key].(type) {
-	case []string:
-		return v
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, item := range v {
-			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, strings.TrimSpace(s))
-			}
-		}
-		return out
-	case string:
-		if strings.TrimSpace(v) == "" {
-			return nil
-		}
-		parts := strings.Split(v, ",")
-		out := make([]string, 0, len(parts))
-		for _, p := range parts {
-			if t := strings.TrimSpace(p); t != "" {
-				out = append(out, t)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
 // Notifier dispatches alert notifications with SSRF guards and bounded retries.
 type Notifier struct {
 	cfg            config.AlertsConfig
 	store          storage.AlertStore
 	httpClient     *http.Client
+	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
+	smtpTimeout    time.Duration
 	retryBaseDelay time.Duration
 }
 
@@ -191,8 +390,7 @@ func NewNotifier(cfg config.AlertsConfig, store storage.AlertStore) *Notifier {
 		cfg.MaxRetries = 3
 	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if !cfg.AllowPrivateWebhooks {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -202,17 +400,20 @@ func NewNotifier(cfg config.AlertsConfig, store storage.AlertStore) *Notifier {
 			if err != nil {
 				return nil, err
 			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %s", host)
+			}
 			for _, ipAddr := range ips {
 				if isBlockedIP(ipAddr.IP) {
 					return nil, fmt.Errorf("%w: %s resolved to %s", ErrBlockedDestination, host, ipAddr.IP.String())
 				}
 			}
-			if len(ips) > 0 {
-				addr = net.JoinHostPort(ips[0].IP.String(), port)
-			}
+			addr = net.JoinHostPort(ips[0].IP.String(), port)
 		}
 		return dialer.DialContext(ctx, network, addr)
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialContext
 
 	return &Notifier{
 		cfg:   cfg,
@@ -221,6 +422,8 @@ func NewNotifier(cfg config.AlertsConfig, store storage.AlertStore) *Notifier {
 			Transport: transport,
 			Timeout:   defaultHTTPTimeout,
 		},
+		dialContext:    dialContext,
+		smtpTimeout:    defaultHTTPTimeout,
 		retryBaseDelay: defaultRetryBaseDelay,
 	}
 }
@@ -380,13 +583,49 @@ func (n *Notifier) DeliverToChannel(ctx context.Context, ch *models.Notification
 
 	delivery.HTTPStatus = lastStatus
 	if lastErr != nil {
-		delivery.Error = lastErr.Error()
+		log.Warn().
+			Err(lastErr).
+			Str("channel_id", ch.ID).
+			Str("channel_type", ch.Type).
+			Str("event_type", event.EventType).
+			Int("attempts", delivery.Attempts).
+			Int("http_status", lastStatus).
+			Msg("alert notification delivery failed")
+		delivery.Error = SanitizeDeliveryError(ch.Type, lastStatus, lastErr)
 	}
 	delivery.DeliveredAt = time.Now().UTC()
 	if n.store != nil {
 		_ = n.store.SaveDelivery(ctx, delivery)
 	}
 	return delivery
+}
+
+// SanitizeDeliveryError maps raw transport or SMTP errors to short, generic
+// client-safe messages so internal network details and service banners are not leaked.
+func SanitizeDeliveryError(channelType string, httpStatus int, err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrBlockedDestination) {
+		return "destination blocked by network policy"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "notification delivery timed out"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "notification delivery timed out"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "notification delivery canceled"
+	}
+	if httpStatus >= 400 {
+		return fmt.Sprintf("notification endpoint returned HTTP %d", httpStatus)
+	}
+	if channelType == "email" {
+		return "email delivery failed"
+	}
+	return "notification delivery failed"
 }
 
 func (n *Notifier) sendOnce(ctx context.Context, ch *models.NotificationChannel, event NotificationEvent) (int, error) {
@@ -398,7 +637,7 @@ func (n *Notifier) sendOnce(ctx context.Context, ch *models.NotificationChannel,
 	case "webhook":
 		return n.sendWebhook(ctx, ch, event)
 	case "email":
-		return 0, n.sendEmail(ch, event)
+		return 0, n.sendEmail(ctx, ch, event)
 	default:
 		return 0, fmt.Errorf("unsupported channel type %q", ch.Type)
 	}
@@ -528,40 +767,144 @@ func (n *Notifier) sendWebhook(ctx context.Context, ch *models.NotificationChann
 	return n.postJSON(ctx, targetURL, payload, headers)
 }
 
-func (n *Notifier) sendEmail(ch *models.NotificationChannel, event NotificationEvent) error {
-	host := channelStringConfig(ch, "smtp_host")
-	if host == "" {
-		return errors.New("email channel requires smtp_host")
+func (n *Notifier) sendEmail(ctx context.Context, ch *models.NotificationChannel, event NotificationEvent) error {
+	emailCfg, err := parseAndValidateEmailConfig(ch, n.cfg.AllowPrivateWebhooks)
+	if err != nil {
+		return err
 	}
-	port := channelStringConfig(ch, "smtp_port")
-	if port == "" {
-		port = "587"
+
+	timeout := n.smtpTimeout
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
 	}
-	from := channelStringConfig(ch, "from")
-	if from == "" {
-		from = "alerts@loza.local"
+	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dial := n.dialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	}
-	recipients := channelStringSliceConfig(ch, "recipients")
-	if len(recipients) == 0 {
-		if single := channelStringConfig(ch, "to"); single != "" {
-			recipients = []string{single}
+	conn, err := dial(attemptCtx, "tcp", net.JoinHostPort(emailCfg.host, emailCfg.port))
+	if err != nil {
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+	if deadline, ok := attemptCtx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			return err
 		}
 	}
-	if len(recipients) == 0 {
-		return errors.New("email channel requires recipients")
+
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-attemptCtx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+	defer func() {
+		close(done)
+		_ = conn.Close()
+	}()
+
+	client, err := smtp.NewClient(conn, emailCfg.host)
+	if err != nil {
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+	defer func() { _ = client.Close() }()
+
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		tlsCfg := &tls.Config{
+			ServerName: emailCfg.host,
+			MinVersion: tls.VersionTLS12,
+		}
+		if err := client.StartTLS(tlsCfg); err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return err
+		}
 	}
 
-	var auth smtp.Auth
 	if user := channelStringConfig(ch, "smtp_user"); user != "" {
 		pass := channelStringSecretOrConfig(ch, "smtp_password")
-		auth = smtp.PlainAuth("", user, pass, host)
+		if ok, _ := client.Extension("AUTH"); !ok {
+			return errors.New("smtp server does not support AUTH")
+		}
+		auth := smtp.PlainAuth("", user, pass, emailCfg.host)
+		if err := client.Auth(auth); err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return err
+		}
 	}
 
-	subject := fmt.Sprintf("[Loza Alert][%s] %s", strings.ToUpper(event.EventType), event.Monitor.Name)
-	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s\r\nMeasured: %s\r\nQuery: %s\r\n",
-		from, strings.Join(recipients, ", "), subject, event.Summary, event.MeasuredText, event.Monitor.Query)
+	if err := client.Mail(emailCfg.from); err != nil {
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+	for _, rcpt := range emailCfg.recipients {
+		if err := client.Rcpt(rcpt); err != nil {
+			if attemptCtx.Err() != nil {
+				return attemptCtx.Err()
+			}
+			return err
+		}
+	}
 
-	return smtp.SendMail(net.JoinHostPort(host, port), auth, from, recipients, []byte(msg))
+	wc, err := client.Data()
+	if err != nil {
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+
+	monitorName := ""
+	monitorQuery := ""
+	if event.Monitor != nil {
+		monitorName = event.Monitor.Name
+		monitorQuery = event.Monitor.Query
+	}
+	safeFrom := sanitizeHeaderValue(emailCfg.from)
+	safeRecipients := make([]string, len(emailCfg.recipients))
+	for i, r := range emailCfg.recipients {
+		safeRecipients[i] = sanitizeHeaderValue(r)
+	}
+	subject := sanitizeHeaderValue(fmt.Sprintf("[Loza Alert][%s] %s", strings.ToUpper(event.EventType), monitorName))
+	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s\r\nMeasured: %s\r\nQuery: %s\r\n",
+		safeFrom, strings.Join(safeRecipients, ", "), subject, event.Summary, event.MeasuredText, monitorQuery)
+
+	if _, err := wc.Write([]byte(msg)); err != nil {
+		_ = wc.Close()
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+	if err := wc.Close(); err != nil {
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+	if err := client.Quit(); err != nil {
+		if attemptCtx.Err() != nil {
+			return attemptCtx.Err()
+		}
+		return err
+	}
+	return nil
 }
 
 func (n *Notifier) postJSON(ctx context.Context, targetURL string, payload any, headers map[string]string) (int, error) {

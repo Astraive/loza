@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -218,5 +219,185 @@ func TestWebSocket_AlertUpdateBroadcast(t *testing.T) {
 	}
 	if update.Type != "alert_update" {
 		t.Fatalf("expected type=alert_update, got %+v", update)
+	}
+}
+
+func TestAlertsAPI_EmailChannelValidationAndSanitizedTestErrors(t *testing.T) {
+	srv, stor := newTestAlertsServer(t, false)
+	router := srv.Router()
+
+	// Invalid/unsafe email configs must be rejected with 400 on POST /alerts/channels
+	badCreatePayloads := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "private loopback smtp_host",
+			body: `{"name":"Local SMTP","type":"email","enabled":true,"config":{"smtp_host":"127.0.0.1","smtp_port":25,"to":"ops@example.com"}}`,
+		},
+		{
+			name: "link-local metadata smtp_host",
+			body: `{"name":"Metadata SMTP","type":"email","enabled":true,"config":{"smtp_host":"169.254.169.254","smtp_port":80,"to":"ops@example.com"}}`,
+		},
+		{
+			name: "invalid smtp_port out of range",
+			body: `{"name":"Bad Port","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":70000,"to":"ops@example.com"}}`,
+		},
+		{
+			name: "CRLF injection in to address",
+			body: `{"name":"Injected To","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":587,"to":"ops@example.com\r\nBcc: evil@example.com"}}`,
+		},
+		{
+			name: "CRLF injection in from address",
+			body: `{"name":"Injected From","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":587,"from":"alerts@example.com\r\n","to":"ops@example.com"}}`,
+		},
+	}
+
+	for _, tc := range badCreatePayloads {
+		t.Run("create/"+tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels", strings.NewReader(tc.body)))
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d (%s)", tc.name, rr.Code, rr.Body.String())
+			}
+		})
+	}
+
+	// Valid email channel with numeric smtp_port succeeds -> 201
+	goodBody := `{"name":"Ops Email","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":587,"from":"alerts@example.com","recipients":["ops@example.com"]}}`
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels", strings.NewReader(goodBody)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for valid email channel, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	var created models.NotificationChannel
+	if err := json.NewDecoder(rr.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created channel: %v", err)
+	}
+
+	// PUT /alerts/channels/{channel_id} with private smtp_host or invalid port -> 400
+	badUpdatePayloads := []string{
+		`{"name":"Ops Email","type":"email","enabled":true,"config":{"smtp_host":"127.0.0.1","smtp_port":25,"to":"ops@example.com"}}`,
+		`{"name":"Ops Email","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":0,"to":"ops@example.com"}}`,
+		`{"name":"Ops Email","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":587,"recipients":["ops@example.com\nX-Evil: 1"]}}`,
+	}
+	for i, body := range badUpdatePayloads {
+		rr = httptest.NewRecorder()
+		router.ServeHTTP(rr, httptest.NewRequest(http.MethodPut, "/alerts/channels/"+created.ID, strings.NewReader(body)))
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("update case %d: expected 400, got %d (%s)", i, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Test send-time SSRF redaction via POST /alerts/channels/{id}/test
+	// Save a pre-existing channel pointing to loopback directly in storage to simulate legacy/DB-level data.
+	ssrfCh := &models.NotificationChannel{
+		ID:      "ch-legacy-ssrf",
+		Name:    "Legacy Internal SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": "127.0.0.1",
+			"smtp_port": float64(25),
+			"to":        "ops@example.com",
+		},
+	}
+	if err := stor.Alerts().SaveChannel(context.Background(), ssrfCh); err != nil {
+		t.Fatalf("SaveChannel: %v", err)
+	}
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels/"+ssrfCh.ID+"/test", nil))
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for blocked email test, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	var ssrfResp struct {
+		Delivery models.NotificationDelivery `json:"delivery"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&ssrfResp); err != nil {
+		t.Fatalf("decode test response: %v", err)
+	}
+	if ssrfResp.Delivery.Error != "destination blocked by network policy" {
+		t.Fatalf("expected sanitized blocked error, got %q", ssrfResp.Delivery.Error)
+	}
+	if strings.Contains(ssrfResp.Delivery.Error, "127.0.0.1") {
+		t.Fatalf("test error leaked IP: %q", ssrfResp.Delivery.Error)
+	}
+
+	// Test SMTP banner / dial error redaction with AllowPrivateWebhooks=true
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("550 5.7.1 secret-banner.internal rejected connection\r\n"))
+			_ = conn.Close()
+		}
+	}()
+	host, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+
+	cfgPriv, err := config.Default()
+	if err != nil {
+		t.Fatalf("config.Default: %v", err)
+	}
+	cfgPriv.Storage.Backend = "duckdb"
+	cfgPriv.Storage.DuckDB.Path = ":memory:"
+	cfgPriv.RateLimit.Enabled = false
+	cfgPriv.Alerts.AllowPrivateWebhooks = true
+	cfgPriv.Alerts.MaxRetries = 1
+	cfgPriv.Authentication.Enabled = false
+
+	storPriv, err := storage.NewDuckDBStorage(":memory:")
+	if err != nil {
+		t.Fatalf("NewDuckDBStorage: %v", err)
+	}
+	t.Cleanup(func() { _ = storPriv.Close() })
+	if err := storPriv.Init(context.Background()); err != nil {
+		t.Fatalf("storPriv.Init: %v", err)
+	}
+	srvPriv := NewServer(cfgPriv, storPriv)
+	t.Cleanup(srvPriv.Stop)
+
+	bannerCh := &models.NotificationChannel{
+		ID:      "ch-banner-test",
+		Name:    "Private SMTP",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": host,
+			"smtp_port": port,
+			"to":        "ops@example.com",
+		},
+	}
+	if err := storPriv.Alerts().SaveChannel(context.Background(), bannerCh); err != nil {
+		t.Fatalf("SaveChannel: %v", err)
+	}
+
+	rr = httptest.NewRecorder()
+	srvPriv.Router().ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels/"+bannerCh.ID+"/test", nil))
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for failed SMTP test, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	var bannerResp struct {
+		Delivery models.NotificationDelivery `json:"delivery"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&bannerResp); err != nil {
+		t.Fatalf("decode banner test response: %v", err)
+	}
+	if bannerResp.Delivery.Error != "email delivery failed" {
+		t.Fatalf("expected sanitized email error, got %q", bannerResp.Delivery.Error)
+	}
+	for _, leaked := range []string{"550", "secret-banner.internal", "dial tcp", "127.0.0.1"} {
+		if strings.Contains(bannerResp.Delivery.Error, leaked) {
+			t.Fatalf("test response leaked %q: %q", leaked, bannerResp.Delivery.Error)
+		}
 	}
 }
