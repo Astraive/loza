@@ -20,7 +20,8 @@
     "test": "bun test tests",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "coverage": "vitest run --coverage"
+    "coverage": "vitest run --coverage",
+    "docs:check": "bun scripts/check-docs.ts"
   },
   "keywords": [
     "loza",

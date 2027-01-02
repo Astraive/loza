@@ -9,11 +9,11 @@ The JS SDK can be used as a structured logging backend. Events follow the LOZA w
 ### Using LOZA as a Logging Backend
 
 ```typescript
-import { loza } from '@astraive/loza';
+import { loza, userId, string, errorCode } from '@astraive/loza';
 
 // These create and emit events with the appropriate level
-loza.info('User signed up', loza.userId('u-123'), loza.string('method', 'oauth'));
-loza.error('Payment failed', loza.errorCode('PAYMENT_DECLINED'), loza.string('order_id', 'ord-456'));
+await loza.info('User signed up', userId('u-123'), string('method', 'oauth'));
+await loza.error('Payment failed', errorCode('PAYMENT_DECLINED'), string('order_id', 'ord-456'));
 ```
 
 ### Bridging console.log
@@ -21,10 +21,10 @@ loza.error('Payment failed', loza.errorCode('PAYMENT_DECLINED'), loza.string('or
 Replace `console.log` with LOZA structured events:
 
 ```typescript
-import { loza } from '@astraive/loza';
+import { loza, string } from '@astraive/loza';
 
 function structuredLog(message: string, meta?: Record<string, any>) {
-  const attrs = Object.entries(meta || {}).map(([k, v]) => loza.string(k, String(v)));
+  const attrs = Object.entries(meta || {}).map(([k, v]) => string(k, String(v)));
   loza.info(message, ...attrs);
 }
 ```
@@ -50,16 +50,16 @@ The SDK reads:
 
 Create a Winston transport that emits LOZA events:
 
-```typescript
+```typescript no-run
 import winston from 'winston';
-import { loza } from '@astraive/loza';
+import { loza, string } from '@astraive/loza';
 
 const lozaTransport = new winston.transports.Console({
   log: (logInfo: any) => {
     const level = logInfo.level;
     const message = logInfo.message;
     const attrs = Object.entries(logInfo).filter(([k]) => !['level', 'message'].includes(k));
-    const lozaAttrs = attrs.map(([k, v]) => loza.string(k, String(v)));
+    const lozaAttrs = attrs.map(([k, v]) => string(k, String(v)));
 
     if (level === 'error') loza.error(message, ...lozaAttrs);
     else if (level === 'warn') loza.warn(message, ...lozaAttrs);
@@ -72,15 +72,15 @@ const lozaTransport = new winston.transports.Console({
 
 Pino is a popular fast JSON logger for Node.js. Bridge it to LOZA:
 
-```typescript
+```typescript no-run
 import pino from 'pino';
-import { loza } from '@astraive/loza';
+import { loza, string } from '@astraive/loza';
 
 const pinoLogger = pino({
   hooks: {
-    logMethod(inputArgs: any[], method: any) {
+    logMethod(this: unknown, inputArgs: any[], method: any) {
       const [msg, ...rest] = inputArgs;
-      const attrs = rest.map((v: any, i: number) => loza.string(`extra_${i}`, String(v)));
+      const attrs = rest.map((v: any, i: number) => string(`extra_${i}`, String(v)));
       loza.info(msg, ...attrs);
       method.apply(this, inputArgs);
     },

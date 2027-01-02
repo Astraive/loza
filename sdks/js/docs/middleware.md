@@ -6,7 +6,7 @@ JS framework middleware for automatic HTTP event creation. The SDK provides Expr
 
 Import from the sub-path export:
 
-```typescript
+```typescript no-run
 import { lozaMiddleware } from '@astraive/loza/middleware/express';
 import express from 'express';
 
@@ -35,7 +35,7 @@ The middleware:
 
 For raw `http.createServer` applications, use the middleware wrapper:
 
-```typescript
+```typescript no-run
 import http from 'http';
 import { configure, production } from '@astraive/loza';
 
@@ -83,13 +83,25 @@ async function someAsyncWork() {
 - Events are emitted after `res.end()` is called.
 - Errors on the response stream trigger `finishError`.
 
-### Koa (planned)
+### Koa
 
-- Sub-path export: `loza/middleware/koa`
+- Sub-path export: `@astraive/loza/middleware/koa` (`lozaKoaMiddleware`)
 
-### Fastify (planned)
+### Fastify
 
-- Sub-path export: `loza/middleware/fastify`
+- Sub-path export: `@astraive/loza/middleware/fastify` (`lozaFastifyPlugin`)
+
+### Hono
+
+- Sub-path export: `@astraive/loza/middleware/hono` (`lozaHonoMiddleware`)
+
+### Next.js
+
+- Sub-path export: `@astraive/loza/middleware/next` (`lozaNextMiddleware`)
+
+### Node.js `http`
+
+- Sub-path export: `@astraive/loza/middleware/http` (`lozaHttpMiddleware`)
 
 ## Sub-Path Exports
 
@@ -102,6 +114,8 @@ The SDK exports middleware from sub-paths defined in `package.json`:
     "./middleware/express": "./dist/middleware/express.js",
     "./middleware/koa": "./dist/middleware/koa.js",
     "./middleware/fastify": "./dist/middleware/fastify.js",
+    "./middleware/hono": "./dist/middleware/hono.js",
+    "./middleware/next": "./dist/middleware/next.js",
     "./middleware/http": "./dist/middleware/http.js"
   }
 }

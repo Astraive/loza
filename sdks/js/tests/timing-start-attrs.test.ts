@@ -21,13 +21,17 @@ it('persists start-time attrs passed through withProcess/withGroup/withTimer', (
   loza.withTimer(ctx, 'wrapped.timer', () => {}, loza.string('cache', 'miss'));
 
   assert.equal(ctx.processes.length, 1);
-  assert.deepEqual(ctx.processes[0].attrs, { phase: 'init', attempt: 2 });
+  assert.equal(ctx.processes[0].phase, 'init');
+  assert.equal(ctx.processes[0].attempt, 2);
+  assert.equal('attrs' in ctx.processes[0], false);
 
   assert.equal(ctx.groups.length, 1);
-  assert.deepEqual(ctx.groups[0].attrs, { phase: 'group-init' });
+  assert.equal(ctx.groups[0].phase, 'group-init');
+  assert.equal('attrs' in ctx.groups[0], false);
 
   assert.equal(ctx.timers.length, 1);
-  assert.deepEqual(ctx.timers[0].attrs, { cache: 'miss' });
+  assert.equal(ctx.timers[0].cache, 'miss');
+  assert.equal('attrs' in ctx.timers[0], false);
 });
 
 it('persists start-time attrs passed through the step/phase/span aliases', () => {
@@ -37,9 +41,9 @@ it('persists start-time attrs passed through the step/phase/span aliases', () =>
   loza.phase(ctx, 'alias.phase', loza.string('src', 'phase')).finish();
   loza.span(ctx, 'alias.span', loza.string('src', 'span')).stop();
 
-  assert.deepEqual(ctx.processes[0].attrs, { src: 'step' });
-  assert.deepEqual(ctx.groups[0].attrs, { src: 'phase' });
-  assert.deepEqual(ctx.timers[0].attrs, { src: 'span' });
+  assert.equal(ctx.processes[0].src, 'step');
+  assert.equal(ctx.groups[0].src, 'phase');
+  assert.equal(ctx.timers[0].src, 'span');
 });
 
 it('extracts status_code from start attrs and lets finish attrs override start attrs', () => {
@@ -48,12 +52,13 @@ it('extracts status_code from start attrs and lets finish attrs override start a
   loza.withProcess(ctx, 'wrapped.status', () => {}, loza.httpStatus(201), loza.string('k', 'start'));
 
   assert.equal(ctx.processes[0].status_code, 201);
-  assert.deepEqual(ctx.processes[0].attrs, { k: 'start' });
+  assert.equal(ctx.processes[0].k, 'start');
+  assert.equal('attrs' in ctx.processes[0], false);
 
   const handle = loza.startProcess(ctx, 'override.process', loza.string('k', 'start'), loza.string('only_start', 1));
   handle.finish(loza.string('k', 'finish'));
 
   const entry = ctx.processes[1];
-  assert.equal(entry.attrs.k, 'finish');
-  assert.equal(entry.attrs.only_start, 1);
+  assert.equal(entry.k, 'finish');
+  assert.equal(entry.only_start, 1);
 });

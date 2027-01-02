@@ -6,7 +6,7 @@ The JS SDK (`loza`) public API surface, aligned with the cross-language parity m
 
 The SDK exports from `loza` (main entry) and sub-path exports for middleware:
 
-```typescript
+```typescript no-check
 import { ... } from '@astraive/loza';
 import { lozaMiddleware } from '@astraive/loza/middleware/express';
 ```
@@ -31,7 +31,7 @@ import { lozaMiddleware } from '@astraive/loza/middleware/express';
 | `checkpoint(ctx, name, attrs?)` | Record a named checkpoint with timestamp. |
 | `finish(ctx, outcome, ...attrs)` | Finish the event with an outcome. |
 | `finishError(ctx, err, ...attrs)` | Finish the event with an error outcome. |
-| `emit(ctx)` | Serialize and send the event. Returns event ID. |
+| `emit(ctx)` | Serialize and send the event. Returns `Promise<string \| null>` with the encoded JSON payload (or `null` if sampled/dropped). |
 | `runEvent(params, fn, finishAttrs?)` | Run a function within an event context. |
 | `flush()` | Flush buffered events. |
 | `shutdown()` | Shut down the logger. |
@@ -60,7 +60,7 @@ import { lozaMiddleware } from '@astraive/loza/middleware/express';
 ### ConfigBuilder
 
 ```typescript
-import { production, httpBatchSink, sampleErrors } from '@astraive/loza';
+import { production, httpBatchSink, sampleErrors, defaultRedactor } from '@astraive/loza';
 
 const config = production('my-service')
   .withSink(httpBatchSink({ endpoint: 'http://collector:9308/events' }))

@@ -61,7 +61,7 @@ Benchmarks use `vitest` with the configuration in `vitest.config.ts`. The bench 
 
 Create a new file `sdks/js/bench/<name>.bench.ts`:
 
-```typescript
+```typescript no-run
 import { bench, describe } from 'vitest';
 import { createLoza, production, memorySink, string } from '../src';
 

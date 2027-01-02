@@ -113,14 +113,16 @@ checkpoint(ctx, 'payment_finished', { provider: 'stripe' });
 finish(ctx, 'success', int('status_code', 200));
 
 // Finish with error
+const paymentCtx = startEvent({ event: 'payment.charge' });
 try {
-  processPayment();
+  throw new Error('card declined');
 } catch (err) {
-  finishError(ctx, err, int('status_code', 500));
+  finishError(paymentCtx, err, int('status_code', 500));
 }
 
 // Emit
 await emit(ctx);
+await emit(paymentCtx);
 
 // Flush
 await flush();
@@ -133,10 +135,12 @@ await shutdown();
 
 ```typescript
 import {
-  enrich,
+  startEvent, enrich,
   string, int, int64, uint64, float64, bool, time, duration, any, group, nullAttr,
   String, Int, Int64, Uint64, Float64, Bool, Time, Duration, Any, Group, Null,
 } from '@astraive/loza';
+
+const ctx = startEvent({ event: 'checkout.request' });
 
 enrich(ctx,
   string('user.id', 'u_123'),
@@ -168,13 +172,15 @@ Both camelCase and PascalCase are exported. Use whichever fits your style.
 
 ```typescript
 import {
-  enrich,
+  startEvent, enrich,
   userId, tenantId, workspaceId, organizationId, sessionId,
   requestId, traceId, spanId,
   featureFlag, featureFlagBool, experiment,
   // PascalCase aliases:
   UserID, TenantID, RequestID, TraceID, FeatureFlag, Experiment,
 } from '@astraive/loza';
+
+const ctx = startEvent({ event: 'checkout.request' });
 
 enrich(ctx,
   userId('u_123'),
@@ -195,10 +201,12 @@ enrich(ctx,
 
 ```typescript
 import {
-  enrich,
+  startEvent, enrich,
   orderId, cartId, productId, customerId,
   plan, currency, amount, country, device, platform, appVersion,
 } from '@astraive/loza';
+
+const ctx = startEvent({ event: 'checkout.request' });
 
 enrich(ctx,
   orderId('ord_123'),
@@ -219,11 +227,13 @@ enrich(ctx,
 
 ```typescript
 import {
-  finishError, errorType, errorCode, errorMessage, errorStack, retryable,
+  startEvent, finishError, errorType, errorCode, errorMessage, errorStack, retryable,
 } from '@astraive/loza';
 
+const ctx = startEvent({ event: 'order.validate' });
+
 try {
-  process();
+  throw new Error('invalid payload');
 } catch (err) {
   finishError(ctx, err,
     errorType('ValidationError'),
@@ -273,12 +283,13 @@ const ctx = logger.startEvent({ event: 'checkout.request' });
 logger.enrich(ctx, string('key', 'value'));
 logger.finish(ctx, 'success');
 await logger.emit(ctx);
-await logger.flush();
-await logger.shutdown();
 
 // Immediate logs
 await logger.info('started');
 await logger.error('failed');
+
+await logger.flush();
+await logger.shutdown();
 ```
 
 ## Config API
@@ -407,7 +418,7 @@ const cfg7 = production('checkout').withSampler(
 
 ```typescript
 import {
-  production, enrich, string,
+  production, startEvent, enrich, string,
   defaultRedactor, redactKeys, redactPatterns, hashKeys, maskKeys, dropKeys,
   composeRedactors, sensitiveString, markSensitive, hashString,
 } from '@astraive/loza';
@@ -426,10 +437,11 @@ const cfg4 = production('checkout').withRedactor(
 );
 
 // Mark fields
+const ctx = startEvent({ event: 'user.register' });
 enrich(ctx,
-  sensitiveString('user.email', email),
-  markSensitive(string('credit_card', cardNo)),
-  hashString('user.ssn', ssn),
+  sensitiveString('user.email', 'user@example.com'),
+  markSensitive(string('credit_card', '4111-1111-1111-1111')),
+  hashString('user.ssn', '123-45-6789'),
 );
 ```
 
@@ -469,7 +481,9 @@ const cfg2 = production('checkout').withDuplicatePolicy('last_wins');
 ## Context Mutation
 
 ```typescript
-import { append, enrich, set, merge, del, get, getGroup, string, int } from '@astraive/loza';
+import { startEvent, append, enrich, set, merge, del, get, getGroup, string, int } from '@astraive/loza';
+
+const ctx = startEvent({ event: 'checkout.request' });
 
 append(ctx, string('user.id', 'u_123'), string('cart.id', 'cart_456'));
 enrich(ctx, int('payment.attempt', 1));
@@ -482,10 +496,12 @@ const group = getGroup(ctx, 'payment');
 
 ## Middleware
 
-```typescript
+```typescript no-run
 // Express
+import express from 'express';
 import { lozaMiddleware } from '@astraive/loza/middleware/express';
 
+const app = express();
 app.use(lozaMiddleware({ service: 'checkout' }));
 ```
 
@@ -493,8 +509,10 @@ app.use(lozaMiddleware({ service: 'checkout' }));
 
 ```typescript
 import {
-  enrich, featureFlag, featureFlagBool, experiment,
+  startEvent, enrich, featureFlag, featureFlagBool, experiment,
 } from '@astraive/loza';
+
+const ctx = startEvent({ event: 'checkout.request' });
 
 enrich(ctx,
   featureFlag('checkout_v2', 'enabled'),
@@ -506,12 +524,14 @@ enrich(ctx,
 ## Security
 
 ```typescript
-import { enrich, string, sensitiveString, markSensitive, hashString } from '@astraive/loza';
+import { startEvent, enrich, string, sensitiveString, markSensitive, hashString } from '@astraive/loza';
+
+const ctx = startEvent({ event: 'user.register' });
 
 enrich(ctx,
-  sensitiveString('user.email', email),
-  markSensitive(string('credit_card', cardNo)),
-  hashString('user.ssn', ssn),
+  sensitiveString('user.email', 'user@example.com'),
+  markSensitive(string('credit_card', '4111-1111-1111-1111')),
+  hashString('user.ssn', '123-45-6789'),
 );
 ```
 
@@ -529,7 +549,10 @@ if (hasEvent()) {
 ## Testing
 
 ```typescript
-import { testLogger, capture, assertEvent, assertRedacted, assertHasCheckpoint } from '@astraive/loza';
+import {
+  testLogger, capture, assertEvent, assertRedacted, assertHasCheckpoint,
+  userId, sensitiveString,
+} from '@astraive/loza';
 
 // Test logger with memory sink
 const { logger, sink } = testLogger();
@@ -537,13 +560,15 @@ const { logger, sink } = testLogger();
 // Capture events
 const events = await capture(async (logger) => {
   const ctx = logger.startEvent({ event: 'test' });
+  logger.enrich(ctx, userId('u_123'), sensitiveString('password', 'secret'));
+  logger.checkpoint(ctx, 'payment_started');
   logger.finish(ctx, 'success');
   await logger.emit(ctx);
 });
 
 // Assert
 assertEvent(events[0], 'user.id', 'u_123');
-assertRedacted(events[0], 'password');
+assertRedacted(events[0], 'attrs.password');
 assertHasCheckpoint(events[0], 'payment_started');
 ```
 
