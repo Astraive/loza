@@ -2,6 +2,7 @@ package nats
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -464,13 +465,29 @@ func TestSubscribeCloseCancelsHandlerContext(t *testing.T) {
 	}
 }
 
-// A zero-value natsBus with its closed flag set short-circuits inside Publish,
-// so PublishDLQ's header logic can be exercised without a running NATS server.
-func TestPublishDLQNilReason(t *testing.T) {
-	bus := &natsBus{}
-	bus.closed.Store(true)
+type capturingPublishJetStream struct {
+	jetstream.JetStream
+	mu       sync.Mutex
+	subjects []string
+	payloads [][]byte
+}
 
-	env := eventbus.Envelope{ID: "dlq-nil-reason", Headers: map[string]string{}}
+func (j *capturingPublishJetStream) Publish(_ context.Context, subject string, payload []byte, _ ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.subjects = append(j.subjects, subject)
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+	j.payloads = append(j.payloads, cp)
+	return &jetstream.PubAck{}, nil
+}
+
+func TestPublishDLQNilReason(t *testing.T) {
+	js := &capturingPublishJetStream{}
+	bus := &natsBus{js: js}
+
+	callerHeaders := map[string]string{"trace": "t-1"}
+	env := eventbus.Envelope{ID: "dlq-nil-reason", Headers: callerHeaders}
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -478,35 +495,83 @@ func TestPublishDLQNilReason(t *testing.T) {
 		}
 	}()
 
-	err := bus.PublishDLQ(context.Background(), env, nil)
-	if !errors.Is(err, eventbus.ErrBusClosed) {
-		t.Fatalf("PublishDLQ() error = %v, want %v", err, eventbus.ErrBusClosed)
+	if err := bus.PublishDLQ(context.Background(), env, nil); err != nil {
+		t.Fatalf("PublishDLQ() error = %v, want nil", err)
 	}
-	// A nil reason is now recorded with the default DLQ reason instead of
-	// being omitted (or dereferenced).
-	if got := env.Headers["dlq_reason"]; got != eventbus.DLQReasonUnknown {
+	if len(js.payloads) != 1 {
+		t.Fatalf("published payloads = %d, want 1", len(js.payloads))
+	}
+	var published eventbus.Envelope
+	if err := json.Unmarshal(js.payloads[0], &published); err != nil {
+		t.Fatalf("unmarshal published envelope: %v", err)
+	}
+	if got := published.Headers["dlq_reason"]; got != eventbus.DLQReasonUnknown {
 		t.Fatalf("PublishDLQ() dlq_reason = %q for a nil reason, want %q", got, eventbus.DLQReasonUnknown)
 	}
-	if env.Headers["dlq_time"] == "" {
+	if published.Headers["dlq_time"] == "" {
 		t.Fatal("PublishDLQ() did not set dlq_time")
+	}
+	if got := published.Headers["trace"]; got != "t-1" {
+		t.Fatalf("PublishDLQ() lost original header trace = %q, want %q", got, "t-1")
+	}
+	if _, ok := callerHeaders["dlq_reason"]; ok {
+		t.Fatal("PublishDLQ mutated caller Headers with dlq_reason")
+	}
+	if _, ok := callerHeaders["dlq_time"]; ok {
+		t.Fatal("PublishDLQ mutated caller Headers with dlq_time")
 	}
 }
 
 func TestPublishDLQNonNilReason(t *testing.T) {
+	js := &capturingPublishJetStream{}
+	bus := &natsBus{js: js}
+
+	callerHeaders := map[string]string{"source": "ingest"}
+	env := eventbus.Envelope{ID: "dlq-reason", Headers: callerHeaders}
+
+	if err := bus.PublishDLQ(context.Background(), env, errors.New("boom")); err != nil {
+		t.Fatalf("PublishDLQ() error = %v, want nil", err)
+	}
+	if len(js.payloads) != 1 {
+		t.Fatalf("published payloads = %d, want 1", len(js.payloads))
+	}
+	var published eventbus.Envelope
+	if err := json.Unmarshal(js.payloads[0], &published); err != nil {
+		t.Fatalf("unmarshal published envelope: %v", err)
+	}
+	if got := published.Headers["dlq_reason"]; got != "boom" {
+		t.Fatalf("dlq_reason = %q, want %q", got, "boom")
+	}
+	if published.Headers["dlq_time"] == "" {
+		t.Fatal("PublishDLQ() did not set dlq_time")
+	}
+	if got := published.Headers["source"]; got != "ingest" {
+		t.Fatalf("PublishDLQ() lost original header source = %q, want %q", got, "ingest")
+	}
+	if _, ok := callerHeaders["dlq_reason"]; ok {
+		t.Fatal("PublishDLQ mutated caller Headers with dlq_reason")
+	}
+	if _, ok := callerHeaders["dlq_time"]; ok {
+		t.Fatal("PublishDLQ mutated caller Headers with dlq_time")
+	}
+}
+
+func TestPublishDLQClosedBusDoesNotMutateHeaders(t *testing.T) {
 	bus := &natsBus{}
 	bus.closed.Store(true)
 
-	env := eventbus.Envelope{ID: "dlq-reason", Headers: map[string]string{}}
+	callerHeaders := map[string]string{"k": "v"}
+	env := eventbus.Envelope{ID: "dlq-closed", Headers: callerHeaders}
 
 	err := bus.PublishDLQ(context.Background(), env, errors.New("boom"))
 	if !errors.Is(err, eventbus.ErrBusClosed) {
 		t.Fatalf("PublishDLQ() error = %v, want %v", err, eventbus.ErrBusClosed)
 	}
-	if got := env.Headers["dlq_reason"]; got != "boom" {
-		t.Fatalf("dlq_reason = %q, want %q", got, "boom")
+	if _, ok := callerHeaders["dlq_reason"]; ok {
+		t.Fatal("PublishDLQ mutated caller Headers on closed bus")
 	}
-	if env.Headers["dlq_time"] == "" {
-		t.Fatal("PublishDLQ() did not set dlq_time")
+	if _, ok := callerHeaders["dlq_time"]; ok {
+		t.Fatal("PublishDLQ mutated caller Headers on closed bus")
 	}
 }
 
@@ -599,5 +664,142 @@ func TestSubscribeCallerContextCancelsHandler(t *testing.T) {
 	defer b.mu.Unlock()
 	if len(b.subs) != 0 {
 		t.Fatalf("caller cancellation left %d subscriptions registered", len(b.subs))
+	}
+}
+
+type orderCheckMsg struct {
+	jetstream.Msg
+	data       []byte
+	connClosed *atomic.Bool
+	ackCalled  atomic.Bool
+	ackAfter   atomic.Bool
+}
+
+func (m *orderCheckMsg) Data() []byte { return m.data }
+func (m *orderCheckMsg) Ack() error {
+	if m.connClosed.Load() {
+		m.ackAfter.Store(true)
+	}
+	m.ackCalled.Store(true)
+	return nil
+}
+func (m *orderCheckMsg) Nak() error { return nil }
+
+func TestCloseWaitsForInFlightHandlerAckBeforeClosingConn(t *testing.T) {
+	busCtx, busCancel := context.WithCancel(context.Background())
+	var connClosed atomic.Bool
+	msg := &orderCheckMsg{
+		data:       []byte(`{"id":"inflight-1"}`),
+		connClosed: &connClosed,
+	}
+	iter := &contextTestIterator{
+		first:   msg,
+		stopped: make(chan struct{}),
+	}
+	b := &natsBus{
+		ctx:    busCtx,
+		cancel: busCancel,
+		js:     contextTestJetStream{consumer: contextTestConsumer{iter: iter}},
+		closeConnFn: func() {
+			connClosed.Store(true)
+		},
+	}
+
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	if err := b.Subscribe(context.Background(), "events", "worker", func(ctx context.Context, m eventbus.Message) error {
+		close(handlerStarted)
+		<-releaseHandler
+		return m.Ack(ctx)
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		closeDone <- b.Close(closeCtx)
+	}()
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned before in-flight handler finished: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	if connClosed.Load() {
+		t.Fatal("connection was closed while handler was still in flight")
+	}
+
+	close(releaseHandler)
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after handler finished")
+	}
+
+	if !msg.ackCalled.Load() {
+		t.Fatal("handler Ack was not called")
+	}
+	if msg.ackAfter.Load() {
+		t.Fatal("handler Ack ran after connection was closed")
+	}
+	if !connClosed.Load() {
+		t.Fatal("expected connection to be closed after Close finished")
+	}
+}
+
+func TestCloseReturnsCtxErrOnTimeout(t *testing.T) {
+	busCtx, busCancel := context.WithCancel(context.Background())
+	var connClosed atomic.Bool
+	iter := &contextTestIterator{
+		first:   ackTestMsg(t, "stuck-1"),
+		stopped: make(chan struct{}),
+	}
+	b := &natsBus{
+		ctx:    busCtx,
+		cancel: busCancel,
+		js:     contextTestJetStream{consumer: contextTestConsumer{iter: iter}},
+		closeConnFn: func() {
+			connClosed.Store(true)
+		},
+	}
+
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+
+	if err := b.Subscribe(context.Background(), "events", "worker", func(_ context.Context, _ eventbus.Message) error {
+		close(handlerStarted)
+		<-releaseHandler
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := b.Close(closeCtx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close() error = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if !connClosed.Load() {
+		t.Fatal("expected connection to be closed even when Close times out")
 	}
 }

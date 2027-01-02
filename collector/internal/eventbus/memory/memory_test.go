@@ -374,7 +374,7 @@ func TestHandlersDoNotShareHeaders(t *testing.T) {
 		}
 	}
 
-	msgs := memBus.DLQMessages()
+	msgs := waitForDLQ(t, memBus, 2)
 	if len(msgs) != 2 {
 		t.Fatalf("expected 2 DLQ messages, got %d", len(msgs))
 	}
@@ -503,4 +503,260 @@ func TestConcurrentPublishersAndMultiHandlerFanoutRace(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for concurrent fanout deliveries")
 	}
+}
+
+func TestConcurrentPublishAndCloseRace(t *testing.T) {
+	const (
+		iterations = 25
+		publishers = 8
+	)
+
+	for iter := 0; iter < iterations; iter++ {
+		bus, err := New(context.Background(), eventbus.Config{
+			Memory: eventbus.MemoryConfig{BufferSize: 128},
+		})
+		if err != nil {
+			t.Fatalf("new bus: %v", err)
+		}
+
+		ctx := context.Background()
+		if err := bus.Subscribe(ctx, "existing-topic", "g1", func(_ context.Context, _ eventbus.Message) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for p := 0; p < publishers; p++ {
+			wg.Add(1)
+			go func(pubID int) {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 20; i++ {
+					topic := "existing-topic"
+					if i%2 == 1 {
+						topic = fmt.Sprintf("dynamic-topic-%d-%d", pubID, i)
+					}
+					err := bus.Publish(ctx, topic, []eventbus.Envelope{
+						{
+							ID:        fmt.Sprintf("iter-%d-p-%d-%d", iter, pubID, i),
+							Event:     "race.event",
+							Timestamp: time.Now(),
+							Headers:   map[string]string{"k": "v"},
+							Body:      []byte(`{}`),
+						},
+					})
+					if err != nil && !errors.Is(err, eventbus.ErrBusClosed) {
+						t.Errorf("unexpected Publish error: %v", err)
+						return
+					}
+				}
+			}(p)
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := bus.Close(context.Background()); err != nil {
+				t.Errorf("Close returned error: %v", err)
+			}
+		}()
+
+		close(start)
+		wg.Wait()
+	}
+}
+
+func TestSubscribeContextPropagation(t *testing.T) {
+	t.Run("caller context cancellation reaches handler", func(t *testing.T) {
+		bus, err := New(context.Background(), eventbus.Config{
+			Memory: eventbus.MemoryConfig{BufferSize: 16},
+		})
+		if err != nil {
+			t.Fatalf("new bus: %v", err)
+		}
+		defer bus.Close(context.Background())
+
+		subCtx, subCancel := context.WithCancel(context.Background())
+		defer subCancel()
+
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		if err := bus.Subscribe(subCtx, "ctx-topic", "g1", func(ctx context.Context, _ eventbus.Message) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return nil
+		}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+
+		if err := bus.Publish(context.Background(), "ctx-topic", []eventbus.Envelope{{ID: "1"}}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not start")
+		}
+
+		subCancel()
+
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler context was not canceled when Subscribe context was canceled")
+		}
+	})
+
+	t.Run("bus Close cancels handler context", func(t *testing.T) {
+		bus, err := New(context.Background(), eventbus.Config{
+			Memory: eventbus.MemoryConfig{BufferSize: 16},
+		})
+		if err != nil {
+			t.Fatalf("new bus: %v", err)
+		}
+
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		if err := bus.Subscribe(context.Background(), "close-ctx-topic", "g1", func(ctx context.Context, _ eventbus.Message) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return errors.New("canceled during close")
+		}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+
+		if err := bus.Publish(context.Background(), "close-ctx-topic", []eventbus.Envelope{{ID: "1"}}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not start")
+		}
+
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer closeCancel()
+		if err := bus.Close(closeCtx); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		select {
+		case <-canceled:
+		case <-time.After(time.Second):
+			t.Fatal("handler context was not canceled by Close")
+		}
+
+		// Handler returned an error during Close; handleFailure must not deadlock
+		// and should record the envelope in the DLQ.
+		msgs := bus.(*Bus).DLQMessages()
+		if len(msgs) != 1 {
+			t.Fatalf("expected 1 DLQ message after failure during Close, got %d", len(msgs))
+		}
+	})
+}
+
+func TestCloseWaitsForActiveHandlersAndRespectsTimeout(t *testing.T) {
+	t.Run("waits for active handler to finish", func(t *testing.T) {
+		bus, err := New(context.Background(), eventbus.Config{
+			Memory: eventbus.MemoryConfig{BufferSize: 16},
+		})
+		if err != nil {
+			t.Fatalf("new bus: %v", err)
+		}
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var finished atomic.Bool
+		if err := bus.Subscribe(context.Background(), "drain-topic", "g1", func(_ context.Context, _ eventbus.Message) error {
+			close(started)
+			<-release
+			finished.Store(true)
+			return nil
+		}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+
+		if err := bus.Publish(context.Background(), "drain-topic", []eventbus.Envelope{{ID: "1"}}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not start")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			closeDone <- bus.Close(closeCtx)
+		}()
+
+		select {
+		case err := <-closeDone:
+			t.Fatalf("Close returned early before active handler finished: %v", err)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(release)
+
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close returned error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after handler finished")
+		}
+
+		if !finished.Load() {
+			t.Fatal("expected handler to finish before Close returned")
+		}
+	})
+
+	t.Run("returns ctx error on timeout", func(t *testing.T) {
+		bus, err := New(context.Background(), eventbus.Config{
+			Memory: eventbus.MemoryConfig{BufferSize: 16},
+		})
+		if err != nil {
+			t.Fatalf("new bus: %v", err)
+		}
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
+		if err := bus.Subscribe(context.Background(), "timeout-topic", "g1", func(_ context.Context, _ eventbus.Message) error {
+			close(started)
+			<-release
+			return nil
+		}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+
+		if err := bus.Publish(context.Background(), "timeout-topic", []eventbus.Envelope{{ID: "1"}}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("handler did not start")
+		}
+
+		closeCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		err = bus.Close(closeCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close() error = %v, want %v", err, context.DeadlineExceeded)
+		}
+	})
 }

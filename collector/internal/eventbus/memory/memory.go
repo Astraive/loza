@@ -33,6 +33,9 @@ type Bus struct {
 	dlqMu  sync.Mutex
 	closed bool
 	cfg    eventbus.Config
+	ctx    context.Context
+	cancel context.CancelFunc
+	subsWg sync.WaitGroup
 }
 
 type topic struct {
@@ -46,6 +49,8 @@ type topic struct {
 type handlerEntry struct {
 	group   string
 	handler eventbus.Handler
+	ctx     context.Context
+	cleanup func()
 }
 
 // Message implements eventbus.Message for the memory adapter. It records the
@@ -93,9 +98,12 @@ func (m *Message) decision() (nacked bool, nackErr error) {
 
 // New creates a new memory bus.
 func New(_ context.Context, cfg eventbus.Config) (eventbus.Bus, error) {
+	busCtx, cancel := context.WithCancel(context.Background())
 	return &Bus{
 		topics: make(map[string]*topic),
 		cfg:    cfg,
+		ctx:    busCtx,
+		cancel: cancel,
 	}, nil
 }
 
@@ -127,16 +135,23 @@ func cloneEnvelope(env eventbus.Envelope) eventbus.Envelope {
 	return env
 }
 
-func (b *Bus) getOrCreateTopic(name string) *topic {
+func (b *Bus) getOrCreateTopic(name string) (*topic, error) {
 	b.mu.RLock()
+	if b.closed {
+		b.mu.RUnlock()
+		return nil, eventbus.ErrBusClosed
+	}
 	t, ok := b.topics[name]
 	b.mu.RUnlock()
 	if ok {
-		return t
+		return t, nil
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return nil, eventbus.ErrBusClosed
+	}
 	t, ok = b.topics[name]
 	if !ok {
 		t = &topic{
@@ -145,7 +160,7 @@ func (b *Bus) getOrCreateTopic(name string) *topic {
 		}
 		b.topics[name] = t
 	}
-	return t
+	return t, nil
 }
 
 // Publish sends envelopes to the in-process channel for the given topic.
@@ -156,10 +171,20 @@ func (b *Bus) Publish(ctx context.Context, topicName string, events []eventbus.E
 		return eventbus.ErrBusClosed
 	}
 	t, ok := b.topics[topicName]
-	b.mu.RUnlock()
 	if !ok {
-		t = b.getOrCreateTopic(topicName)
+		b.mu.RUnlock()
+		var err error
+		t, err = b.getOrCreateTopic(topicName)
+		if err != nil {
+			return err
+		}
+		b.mu.RLock()
+		if b.closed {
+			b.mu.RUnlock()
+			return eventbus.ErrBusClosed
+		}
 	}
+	defer b.mu.RUnlock()
 
 	for _, env := range events {
 		// Take ownership of the data at the boundary so a caller reusing its
@@ -178,42 +203,83 @@ func (b *Bus) Publish(ctx context.Context, topicName string, events []eventbus.E
 }
 
 // Subscribe registers a handler for the given topic and consumer group.
-func (b *Bus) Subscribe(_ context.Context, topicName string, group string, handler eventbus.Handler) error {
+func (b *Bus) Subscribe(ctx context.Context, topicName string, group string, handler eventbus.Handler) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	t, err := b.getOrCreateTopic(topicName)
+	if err != nil {
+		return err
+	}
+
 	b.mu.RLock()
 	if b.closed {
 		b.mu.RUnlock()
 		return eventbus.ErrBusClosed
 	}
-	b.mu.RUnlock()
-
-	t := b.getOrCreateTopic(topicName)
 
 	t.mu.Lock()
 	// Check for duplicate group subscription
 	for _, h := range t.handlers {
 		if h.group == group {
 			t.mu.Unlock()
+			b.mu.RUnlock()
 			return fmt.Errorf("memory bus: group %q already subscribed to topic %q", group, topicName)
 		}
 	}
+
+	subCtx, subCancel := context.WithCancel(ctx)
+	var stopBus func() bool
+	if b.ctx != nil {
+		stopBus = context.AfterFunc(b.ctx, subCancel)
+	}
+	cleanup := func() {
+		if stopBus != nil {
+			stopBus()
+		}
+		subCancel()
+	}
+
 	// Copy-on-write so consumeLoop can read the slice header under RLock
 	// without allocating a copy on every delivered message.
 	next := make([]handlerEntry, len(t.handlers)+1)
 	copy(next, t.handlers)
-	next[len(t.handlers)] = handlerEntry{group: group, handler: handler}
+	next[len(t.handlers)] = handlerEntry{
+		group:   group,
+		handler: handler,
+		ctx:     subCtx,
+		cleanup: cleanup,
+	}
 	t.handlers = next
 
 	// Start consumer goroutine if not already started
 	if !t.started {
 		t.started = true
-		go b.consumeLoop(t)
+		b.subsWg.Add(1)
+		go func() {
+			defer b.subsWg.Done()
+			b.consumeLoop(t)
+		}()
 	}
 	t.mu.Unlock()
+	b.mu.RUnlock()
 
 	return nil
 }
 
 func (b *Bus) consumeLoop(t *topic) {
+	defer func() {
+		t.mu.RLock()
+		handlers := t.handlers
+		t.mu.RUnlock()
+		for _, h := range handlers {
+			if h.cleanup != nil {
+				h.cleanup()
+			}
+		}
+	}()
+
 	for env := range t.ch {
 		t.mu.RLock()
 		handlers := t.handlers
@@ -233,7 +299,7 @@ func (b *Bus) consumeLoop(t *topic) {
 				topic:    t.name,
 				envelope: env,
 			}
-			if failure := invokeHandler(handlers[0].handler, msg); failure != nil {
+			if failure := invokeHandler(handlers[0].ctx, handlers[0].handler, msg); failure != nil {
 				b.handleFailure(t, cloneEnvelope(msg.envelope), failure)
 			}
 			continue
@@ -251,7 +317,7 @@ func (b *Bus) consumeLoop(t *topic) {
 				topic:    t.name,
 				envelope: handlerEnv,
 			}
-			if failure := invokeHandler(h.handler, msg); failure != nil {
+			if failure := invokeHandler(h.ctx, h.handler, msg); failure != nil {
 				// Clone before passing to handleFailure so retries and DLQ
 				// mutations cannot race with any reference retained by h.
 				failEnv := env
@@ -264,10 +330,13 @@ func (b *Bus) consumeLoop(t *topic) {
 	}
 }
 
-func invokeHandler(handler eventbus.Handler, msg *Message) error {
+func invokeHandler(ctx context.Context, handler eventbus.Handler, msg *Message) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// The returned error is the primary failure signal; an explicit
 	// Nack is the alternative for handlers that prefer the Message API.
-	handlerErr := handler(context.Background(), msg)
+	handlerErr := handler(ctx, msg)
 	nacked, nackErr := msg.decision()
 	switch {
 	case handlerErr != nil:
@@ -321,18 +390,41 @@ func (b *Bus) appendToDLQ(env eventbus.Envelope, reason error) {
 	b.dlqMu.Unlock()
 }
 
-// Close shuts down the memory bus.
-func (b *Bus) Close(_ context.Context) error {
+// Close shuts down the memory bus and waits for active consumers to finish,
+// bounded by ctx.
+func (b *Bus) Close(ctx context.Context) error {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.closed {
+		b.mu.Unlock()
 		return nil
 	}
 	b.closed = true
 	for _, t := range b.topics {
 		close(t.ch)
 	}
-	return nil
+	cancel := b.cancel
+	b.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		b.subsWg.Wait()
+		close(done)
+	}()
+
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Health returns the health status.
