@@ -1533,7 +1533,10 @@ func TestShutdownCollectorClosesActiveTailStreamsAndFlushesSinks(t *testing.T) {
 	}
 
 	select {
-	case <-httpTailClosed:
+	case readErr := <-httpTailClosed:
+		if readErr != nil {
+			t.Fatalf("HTTP /tail stream returned unexpected read error: %v", readErr)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("HTTP /tail stream did not close on shutdown")
 	}
