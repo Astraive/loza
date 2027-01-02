@@ -7,7 +7,51 @@ import (
 	"time"
 
 	processing "github.com/astraive/loza/collector/internal/processing"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 )
+
+func populateConfigCiphers(cfg *collectorConfig) {
+	if !encryptionEnabled(cfg.storageEncryptionKey) {
+		cfg.blobCipher = nil
+		cfg.rawDecryptor = nil
+		return
+	}
+	if bc, err := newBlobCipher(cfg.storageEncryptionKey); err == nil {
+		cfg.blobCipher = bc
+	} else {
+		cfg.blobCipher = nil
+	}
+	if rd, err := duckdbsink.NewRawDecryptor(cfg.storageEncryptionKey); err == nil {
+		cfg.rawDecryptor = rd
+	} else {
+		cfg.rawDecryptor = nil
+	}
+}
+
+func (cfg collectorConfig) encryptSpoolLine(plain []byte) ([]byte, error) {
+	if cfg.blobCipher != nil {
+		return cfg.blobCipher.encryptLine(plain)
+	}
+	enc, err := encryptBlob(plain, cfg.storageEncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	return append(enc, '\n'), nil
+}
+
+func (cfg collectorConfig) decryptBlob(data []byte) ([]byte, error) {
+	if cfg.blobCipher != nil {
+		return cfg.blobCipher.decrypt(data)
+	}
+	return decryptBlob(data, cfg.storageEncryptionKey)
+}
+
+func (cfg collectorConfig) decryptRaw(data []byte) ([]byte, error) {
+	if cfg.rawDecryptor != nil {
+		return cfg.rawDecryptor.DecryptRaw(data)
+	}
+	return duckdbsink.DecryptRaw(data, cfg.storageEncryptionKey)
+}
 
 // config returns a consistent snapshot of the runtime configuration.
 // A SIGHUP reload swaps cfg concurrently with request handling, so callers
@@ -24,6 +68,7 @@ func (s *collectorState) setConfig(cfg collectorConfig) {
 	if cfg.privacyBlocklistSet == nil && len(cfg.privacyBlocklist) > 0 {
 		cfg.privacyBlocklistSet = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
 	}
+	populateConfigCiphers(&cfg)
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfgMu.Unlock()

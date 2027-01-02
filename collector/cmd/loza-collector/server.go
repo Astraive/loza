@@ -219,6 +219,7 @@ func runCollector(cfg collectorConfig) error {
 			Capabilities: []string{"query", "health", "write"},
 		}}
 	}
+	populateConfigCiphers(&cfg)
 	state := &collectorState{
 		cfg:                 cfg,
 		startedAt:           time.Now(),

@@ -133,3 +133,95 @@ func TestConfigSnapshotIsolation(t *testing.T) {
 		t.Fatalf("unexpected schema version %q", after.schemaSchemaVersion)
 	}
 }
+
+func TestConfigCipherRotationConcurrentAndAtomic(t *testing.T) {
+	state := &collectorState{}
+	const key1 = "rotation-key-one-32-bytes-long!!"
+	const key2 = "rotation-key-two-32-bytes-long!!"
+
+	state.setConfig(collectorConfig{storageEncryptionKey: key1})
+	snap1 := state.config()
+	if snap1.blobCipher == nil || snap1.rawDecryptor == nil {
+		t.Fatalf("expected pre-built ciphers on config snapshot")
+	}
+
+	plain := []byte(`{"event_id":"evt-rot-1","service":"api"}`)
+	spoolLine1, err := snap1.encryptSpoolLine(plain)
+	if err != nil {
+		t.Fatalf("encryptSpoolLine(key1): %v", err)
+	}
+	if len(spoolLine1) == 0 || spoolLine1[len(spoolLine1)-1] != '\n' {
+		t.Fatalf("expected newline-framed spool line, got %q", spoolLine1)
+	}
+	dec1, err := snap1.decryptBlob(spoolLine1)
+	if err != nil {
+		t.Fatalf("decryptBlob(key1): %v", err)
+	}
+	if string(dec1) != string(plain) {
+		t.Fatalf("round-trip mismatch: got %q, want %q", dec1, plain)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				cfg := state.config()
+				if !encryptionEnabled(cfg.storageEncryptionKey) {
+					if cfg.blobCipher != nil || cfg.rawDecryptor != nil {
+						t.Errorf("expected nil ciphers when key is empty")
+						return
+					}
+					continue
+				}
+				if cfg.blobCipher == nil || cfg.rawDecryptor == nil {
+					t.Errorf("expected non-nil ciphers when key %q is configured", cfg.storageEncryptionKey)
+					return
+				}
+				enc, err := cfg.encryptSpoolLine(plain)
+				if err != nil {
+					t.Errorf("encryptSpoolLine: %v", err)
+					return
+				}
+				dec, err := cfg.decryptBlob(enc)
+				if err != nil {
+					t.Errorf("decryptBlob with same snapshot failed: %v", err)
+					return
+				}
+				if string(dec) != string(plain) {
+					t.Errorf("mismatch: got %q, want %q", dec, plain)
+					return
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 100; i++ {
+		switch i % 3 {
+		case 0:
+			state.setConfig(collectorConfig{storageEncryptionKey: key1})
+		case 1:
+			state.setConfig(collectorConfig{storageEncryptionKey: key2})
+		case 2:
+			state.setConfig(collectorConfig{storageEncryptionKey: ""})
+		}
+	}
+	state.setConfig(collectorConfig{storageEncryptionKey: key2})
+	close(stop)
+	wg.Wait()
+
+	finalCfg := state.config()
+	if finalCfg.blobCipher == nil || finalCfg.rawDecryptor == nil {
+		t.Fatal("expected pre-built ciphers after final key2 rotation")
+	}
+	if _, err := finalCfg.decryptBlob(spoolLine1); err == nil {
+		t.Fatal("expected key2 snapshot to reject blob encrypted with key1")
+	}
+}

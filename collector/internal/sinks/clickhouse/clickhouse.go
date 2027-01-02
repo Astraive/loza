@@ -45,6 +45,7 @@ type sink struct {
 	storeRaw    bool
 	encryptRaw  bool
 	encryptKey  string
+	cipher      *atrest.Cipher
 }
 
 var _ collectorevent.BatchSink = (*sink)(nil)
@@ -53,8 +54,16 @@ var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // New creates a ClickHouse sink.
 func New(cfg Config) (collectorevent.Sink, error) {
-	if cfg.EncryptRaw && strings.TrimSpace(cfg.EncryptKey) == "" {
-		return nil, fmt.Errorf("clickhouse: encrypt_key must not be empty when encrypt_raw is enabled")
+	var encCipher *atrest.Cipher
+	if cfg.EncryptRaw {
+		if strings.TrimSpace(cfg.EncryptKey) == "" {
+			return nil, fmt.Errorf("clickhouse: encrypt_key must not be empty when encrypt_raw is enabled")
+		}
+		var err error
+		encCipher, err = atrest.NewCipher(cfg.EncryptKey)
+		if err != nil {
+			return nil, fmt.Errorf("clickhouse: initialize encryption cipher: %w", err)
+		}
 	}
 	if len(cfg.Addrs) == 0 {
 		return nil, fmt.Errorf("clickhouse: Addrs is required")
@@ -137,16 +146,24 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		storeRaw:    storeRaw,
 		encryptRaw:  cfg.EncryptRaw,
 		encryptKey:  cfg.EncryptKey,
+		cipher:      encCipher,
 	}, nil
 }
 
 func (s *sink) Name() string { return "clickhouse" }
 
+func (s *sink) encryptRawPayload(encoded []byte) (string, error) {
+	if s.cipher != nil {
+		return s.cipher.EncryptString(encoded)
+	}
+	return atrest.EncryptString(encoded, s.encryptKey)
+}
+
 func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent.Event) error {
 	if len(s.columns) == 0 {
 		value := string(encoded)
 		if s.encryptRaw {
-			enc, err := atrest.EncryptString(encoded, s.encryptKey)
+			enc, err := s.encryptRawPayload(encoded)
 			if err != nil {
 				return err
 			}
@@ -171,7 +188,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	args = append(args, values...)
 	if s.storeRaw {
 		if s.encryptRaw {
-			enc, err := atrest.EncryptString(encoded, s.encryptKey)
+			enc, err := s.encryptRawPayload(encoded)
 			if err != nil {
 				return err
 			}
@@ -213,7 +230,7 @@ func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 		for _, e := range events {
 			val := string(e)
 			if s.encryptRaw {
-				enc, err := atrest.EncryptString(e, s.encryptKey)
+				enc, err := s.encryptRawPayload(e)
 				if err != nil {
 					_ = batch.Abort()
 					return err
@@ -252,7 +269,7 @@ func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 		args = append(args, values...)
 		if s.storeRaw {
 			if s.encryptRaw {
-				enc, err := atrest.EncryptString(e, s.encryptKey)
+				enc, err := s.encryptRawPayload(e)
 				if err != nil {
 					_ = batch.Abort()
 					return err

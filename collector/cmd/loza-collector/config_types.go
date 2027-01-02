@@ -20,6 +20,7 @@ import (
 	"github.com/astraive/loza/collector/internal/ingest"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverconfig "github.com/astraive/loza/collector/internal/server"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	"golang.org/x/time/rate"
 )
 
@@ -165,6 +166,8 @@ type collectorConfig struct {
 	storagePrimary          string
 	storageConnection       string
 	storageEncryptionKey    string
+	blobCipher              *blobCipher
+	rawDecryptor            *duckdbsink.RawDecryptor
 	errorTriageFile         string
 	databaseConnections     []databaseConnectionConfig
 	rateLimitEnabled        bool

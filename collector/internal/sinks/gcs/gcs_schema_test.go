@@ -73,3 +73,26 @@ func TestNewDefaultObjectKeyUsesArchiveConvention(t *testing.T) {
 		t.Fatalf("unexpected key format: %s", key)
 	}
 }
+
+func TestNewPrebuildsCipherWhenEncryptKeyConfigured(t *testing.T) {
+	gotSink, err := New(Config{
+		Client:     &storage.Client{},
+		Bucket:     "bucket",
+		EncryptKey: "gcs-test-encryption-key",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s := gotSink.(*sink)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	if s.cipher == nil {
+		t.Fatal("expected gcs.New to pre-build and retain *atrest.Cipher")
+	}
+	enc, err := s.cipher.EncryptBytes([]byte(`{"event_id":"evt-gcs"}`))
+	if err != nil {
+		t.Fatalf("EncryptBytes: %v", err)
+	}
+	if !strings.HasPrefix(string(enc), "enc:v2:") {
+		t.Fatalf("expected enc:v2: ciphertext, got %q", enc)
+	}
+}
