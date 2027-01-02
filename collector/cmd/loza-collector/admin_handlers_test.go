@@ -1395,3 +1395,368 @@ func TestLegacyKeyManagementEnforcesPrincipalCollectorScope(t *testing.T) {
 		t.Fatalf("legacy global admin rotate: status = %d, want 200: %s", globalRotateRec.Code, globalRotateRec.Body.String())
 	}
 }
+
+func TestKeyBelongsExclusivelyToScope(t *testing.T) {
+	scope := publichttp.AuthorizedCollector{Name: "collector-a", Environment: "live"}
+	singleGrant := []auth.CollectorGrant{{
+		Collector:    "collector-a",
+		Environments: []string{"live"},
+		Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+	}}
+
+	tests := []struct {
+		name   string
+		record *auth.KeyRecord
+		scope  publichttp.AuthorizedCollector
+		want   bool
+	}{
+		{
+			name: "pure_scoped_secret_key_with_matching_allowed_envs",
+			record: &auth.KeyRecord{
+				KeyID:           "kscoped",
+				Kind:            auth.KeyKindSecret,
+				AllowedEnvs:     []string{"live"},
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  true,
+		},
+		{
+			name: "pure_scoped_public_key_with_empty_allowed_envs",
+			record: &auth.KeyRecord{
+				KeyID:           "kpub",
+				Kind:            auth.KeyKindPublic,
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  true,
+		},
+		{
+			name: "rejects_single_grant_record_with_global_roles",
+			record: &auth.KeyRecord{
+				KeyID:           "kglobalrole",
+				Kind:            auth.KeyKindSecret,
+				Roles:           []auth.Role{auth.RoleProjectAdmin},
+				AllowedEnvs:     []string{"live"},
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name: "rejects_hybrid_auth_token_with_roles_and_grants",
+			record: &auth.KeyRecord{
+				KeyID:           "tokhash",
+				Kind:            auth.KeyKindToken,
+				Roles:           []auth.Role{auth.RoleProjectAdmin},
+				AllowedEnvs:     []string{"live"},
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name: "rejects_roleless_token_kind",
+			record: &auth.KeyRecord{
+				KeyID:           "tokroleless",
+				Kind:            auth.KeyKindToken,
+				AllowedEnvs:     []string{"live"},
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name: "rejects_local_dev_kind",
+			record: &auth.KeyRecord{
+				KeyID:           "klocal",
+				Kind:            auth.KeyKindLocal,
+				AllowedEnvs:     []string{"live"},
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name: "rejects_extra_allowed_envs_outside_scope",
+			record: &auth.KeyRecord{
+				KeyID:           "kmultienv",
+				Kind:            auth.KeyKindSecret,
+				AllowedEnvs:     []string{"live", "test"},
+				CollectorGrants: singleGrant,
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name: "rejects_wrong_collector_grant",
+			record: &auth.KeyRecord{
+				KeyID:       "kother",
+				Kind:        auth.KeyKindSecret,
+				AllowedEnvs: []string{"live"},
+				CollectorGrants: []auth.CollectorGrant{{
+					Collector:    "collector-b",
+					Environments: []string{"live"},
+					Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+				}},
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name: "rejects_multi_grant_record",
+			record: &auth.KeyRecord{
+				KeyID:       "kmulti",
+				Kind:        auth.KeyKindSecret,
+				AllowedEnvs: []string{"live"},
+				CollectorGrants: []auth.CollectorGrant{
+					{
+						Collector:    "collector-a",
+						Environments: []string{"live"},
+						Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+					},
+					{
+						Collector:    "collector-b",
+						Environments: []string{"live"},
+						Permissions:  map[auth.Permission]bool{auth.PermEventsWrite: true},
+					},
+				},
+			},
+			scope: scope,
+			want:  false,
+		},
+		{
+			name:   "rejects_nil_record",
+			record: nil,
+			scope:  scope,
+			want:   false,
+		},
+		{
+			name: "rejects_empty_scope",
+			record: &auth.KeyRecord{
+				KeyID:           "kscoped",
+				Kind:            auth.KeyKindSecret,
+				AllowedEnvs:     []string{"live"},
+				CollectorGrants: singleGrant,
+			},
+			scope: publichttp.AuthorizedCollector{},
+			want:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := keyBelongsExclusivelyToScope(tc.record, tc.scope); got != tc.want {
+				t.Fatalf("keyBelongsExclusivelyToScope() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopedKeyManagementPreventsPrivilegeEscalation(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authServerSecret = "test-server-secret-for-privesc-guard-32b!"
+	cfg.authDefaultCollector = "collector-a"
+	cfg.authCollectors = []string{"collector-a", "collector-b"}
+	cfg.authKeys = []collectorAuthKey{
+		{
+			name:   "global-admin",
+			keyID:  "kglobaladmin",
+			secret: "globaladminsecret1234567",
+			kind:   auth.KeyKindSecret,
+			mode:   auth.ModePrivate,
+			roles:  []auth.Role{auth.RoleProjectAdmin},
+		},
+		{
+			name:        "hybrid-key",
+			keyID:       "khybridkey",
+			secret:      "hybridkeysecret123456789",
+			kind:        auth.KeyKindSecret,
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectAdmin},
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin},
+			allowedEnvs: []string{"live"},
+		},
+	}
+	cfg.authGrants = []collectorAuthGrant{
+		{
+			name:        "scope-admin",
+			keyID:       "kscopeadmin",
+			secret:      "scopeadminsecret12345678",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin},
+			allowedEnvs: []string{"live"},
+		},
+		{
+			name:        "scope-admin-with-read",
+			keyID:       "kadminread",
+			secret:      "adminreadsecret123456789",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin, auth.PermEventsRead},
+			allowedEnvs: []string{"live"},
+		},
+		{
+			name:        "events-privileged",
+			keyID:       "keventspriv",
+			secret:      "eventsprivsecret12345678",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermEventsRead, auth.PermEventsWrite, auth.PermEventsDelete},
+			allowedEnvs: []string{"live"},
+		},
+		{
+			name:        "peer-admin",
+			keyID:       "kpeeradmin",
+			secret:      "peeradminsecret123456789",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin},
+			allowedEnvs: []string{"live"},
+		},
+		{
+			name:        "ingest-only",
+			keyID:       "kingestonly",
+			secret:      "ingestonlysecret12345678",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermEventsWrite},
+			allowedEnvs: []string{"live"},
+		},
+		{
+			name:        "read-write",
+			keyID:       "kreadwrite",
+			secret:      "readwritesecret123456789",
+			kind:        auth.KeyKindSecret,
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermEventsRead, auth.PermEventsWrite},
+			allowedEnvs: []string{"live"},
+		},
+	}
+	cfg.authTokens = []collectorAuthToken{
+		{
+			name:        "hybrid-token",
+			token:       "tok-hybrid-a-live",
+			mode:        auth.ModePrivate,
+			roles:       []auth.Role{auth.RoleProjectAdmin},
+			collector:   "collector-a",
+			permissions: []auth.Permission{auth.PermProjectAdmin},
+			allowedEnvs: []string{"live"},
+		},
+	}
+
+	state := &collectorState{cfg: cfg}
+	state.ready.Store(true)
+	mux := buildMux(state)
+
+	store := state.keyStore.(*memoryKeyStore)
+	hybridTokenID := auth.TokenLookupID("tok-hybrid-a-live", state.serverSecret)
+
+	scopeAdminBearer := "lz_sec_live_kscopeadmin_scopeadminsecret12345678"
+	adminReadBearer := "lz_sec_live_kadminread_adminreadsecret123456789"
+	hybridTokenBearer := "tok-hybrid-a-live"
+	globalAdminBearer := "lz_sec_live_kglobaladmin_globaladminsecret1234567"
+
+	doReq := func(method, path, bearer, env string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		if env != "" {
+			req.Header.Set("X-Loza-Env", env)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	assertErr := func(t *testing.T, rec *httptest.ResponseRecorder, wantStatus int, wantErr string) {
+		t.Helper()
+		if rec.Code != wantStatus {
+			t.Fatalf("status = %d, want %d: %s", rec.Code, wantStatus, rec.Body.String())
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v (%s)", err, rec.Body.String())
+		}
+		if resp["error"] != wantErr {
+			t.Fatalf("error = %v, want %q", resp["error"], wantErr)
+		}
+	}
+
+	// 1. Scoped project:admin cannot rotate a peer key with unheld permissions (events:read, events:delete).
+	for _, tc := range []struct {
+		name   string
+		bearer string
+		path   string
+	}{
+		{name: "canonical_roleless_scope_admin", bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/keventspriv/rotate"},
+		{name: "legacy_role_bound_scoped_token", bearer: hybridTokenBearer, path: "/keys/keventspriv/rotate"},
+	} {
+		t.Run("reject_higher_privilege_peer_"+tc.name, func(t *testing.T) {
+			assertErr(t, doReq(http.MethodPost, tc.path, tc.bearer, "live"), http.StatusForbidden, "insufficient_permissions")
+		})
+	}
+
+	// 2. Scoped project:admin cannot rotate or revoke hybrid keys or hybrid tokens carrying global roles.
+	for _, tc := range []struct {
+		name   string
+		method string
+		bearer string
+		path   string
+	}{
+		{name: "canonical_rotate_hybrid_key", method: http.MethodPost, bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/khybridkey/rotate"},
+		{name: "canonical_revoke_hybrid_key", method: http.MethodPost, bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/khybridkey/revoke"},
+		{name: "legacy_rotate_hybrid_key", method: http.MethodPost, bearer: hybridTokenBearer, path: "/keys/khybridkey/rotate"},
+		{name: "legacy_revoke_hybrid_key", method: http.MethodPost, bearer: hybridTokenBearer, path: "/keys/khybridkey/revoke"},
+		{name: "canonical_rotate_hybrid_token", method: http.MethodPost, bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/" + hybridTokenID + "/rotate"},
+		{name: "canonical_revoke_hybrid_token", method: http.MethodPost, bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/" + hybridTokenID + "/revoke"},
+		{name: "legacy_rotate_hybrid_token", method: http.MethodPost, bearer: hybridTokenBearer, path: "/keys/" + hybridTokenID + "/rotate"},
+		{name: "legacy_revoke_hybrid_token", method: http.MethodPost, bearer: hybridTokenBearer, path: "/keys/" + hybridTokenID + "/revoke"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertErr(t, doReq(tc.method, tc.path, tc.bearer, "live"), http.StatusNotFound, "key_not_found")
+		})
+	}
+
+	// 3. Scoped admin holding project:admin + events:read still cannot rotate keventspriv (lacks events:delete).
+	assertErr(
+		t,
+		doReq(http.MethodPost, "/collectors/collector-a/keys/keventspriv/rotate", adminReadBearer, "live"),
+		http.StatusForbidden,
+		"insufficient_permissions",
+	)
+
+	// Verify all protected targets remain active.
+	for _, id := range []string{"keventspriv", "khybridkey", hybridTokenID} {
+		rec, _ := store.FindByKeyID(context.Background(), id)
+		if rec == nil || rec.RevokedAt != nil {
+			t.Fatalf("protected key %q should remain active, got %#v", id, rec)
+		}
+	}
+
+	// 4. Scoped project:admin can rotate a peer key whose permissions it holds (project:admin) and an ingest-only key (events:write).
+	for _, tc := range []struct {
+		name   string
+		bearer string
+		path   string
+	}{
+		{name: "peer_same_permissions", bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/kpeeradmin/rotate"},
+		{name: "ingest_only_key", bearer: scopeAdminBearer, path: "/collectors/collector-a/keys/kingestonly/rotate"},
+		{name: "admin_with_read_rotates_read_write", bearer: adminReadBearer, path: "/collectors/collector-a/keys/kreadwrite/rotate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doReq(http.MethodPost, tc.path, tc.bearer, "live")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	// 5. Global unscoped admin retains full ability to rotate hybrid keys on legacy routes.
+	globalRotate := doReq(http.MethodPost, "/keys/khybridkey/rotate", globalAdminBearer, "")
+	if globalRotate.Code != http.StatusOK {
+		t.Fatalf("global admin rotate hybrid key: status = %d, want 200: %s", globalRotate.Code, globalRotate.Body.String())
+	}
+}
