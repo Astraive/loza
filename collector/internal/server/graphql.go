@@ -18,7 +18,6 @@ import (
 const (
 	defaultGraphQLDepthLimit = 10
 	defaultGraphQLBatchLimit = 10
-	maxGraphQLDepth          = 10
 
 	// These mirror the collector HTTP server defaults (see HTTPConfig and the
 	// default collector config) so the GraphQL endpoint is not left unbounded.
@@ -166,51 +165,13 @@ func (s *GraphQLServer) Start(ctx context.Context) error {
 	return s.server.Serve(lis)
 }
 
-// newHandler builds the GraphQL request handler, including authentication and
-// a hard cap on the request body size so oversized payloads cannot be decoded.
+// newHandler builds the GraphQL request handler, including authentication, and
+// delegates request handling to serveGraphQL where the body size cap and
+// configured depth and batch limits are enforced.
 func (s *GraphQLServer) newHandler(schema graphql.Schema) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/graphql", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxGraphQLBodyBytes)
-
-		var req struct {
-			Query         string                 `json:"query"`
-			OperationName string                 `json:"operationName"`
-			Variables     map[string]interface{} `json:"variables"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
-				return
-			}
-			http.Error(w, "Invalid request body", http.StatusBadRequest)
-			return
-		}
-
-		if isIntrospectionQuery(req.Query) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "introspection_disabled"})
-			return
-		}
-
-		if queryDepth(req.Query) > maxGraphQLDepth {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": "query_exceeds_maximum_depth"})
-			return
-		}
-
-		result := graphql.Do(graphql.Params{
-			Schema:         schema,
-			RequestString:  req.Query,
-			VariableValues: req.Variables,
-			OperationName:  req.OperationName,
-		})
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(result)
+		s.serveGraphQL(w, r, schema)
 	})
 
 	var handler http.Handler = mux
@@ -248,28 +209,6 @@ func (s *GraphQLServer) Stop(ctx context.Context) error {
 	return s.server.Shutdown(ctx)
 }
 
-// handler builds the GraphQL HTTP handler for the given schema, applying the
-// configured depth and batch limits enforced in serveGraphQL.
-func (s *GraphQLServer) handler(schema graphql.Schema) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/graphql", func(w http.ResponseWriter, r *http.Request) {
-		s.serveGraphQL(w, r, schema)
-	})
-
-	var handler http.Handler = mux
-	if s.authEnabled {
-		authMW := auth.Middleware(
-			s.keyStore,
-			s.keyCache,
-			s.serverSecret,
-			auth.WithAllowLocalDevKeys(s.allowLocalDevKeys),
-			auth.WithTrustedProxies(s.trustedProxies),
-		)
-		handler = authMW(auth.RequirePermission(mux, auth.PermStatusRead))
-	}
-	return handler
-}
-
 type graphQLRequest struct {
 	Query         string                 `json:"query"`
 	OperationName string                 `json:"operationName"`
@@ -280,8 +219,14 @@ type graphQLRequest struct {
 // a JSON array of request objects; its size is capped by the configured batch
 // limit. Each operation is subject to the configured depth limit.
 func (s *GraphQLServer) serveGraphQL(w http.ResponseWriter, r *http.Request, schema graphql.Schema) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxGraphQLBodyBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
