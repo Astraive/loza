@@ -33,6 +33,8 @@ type streamOptions struct {
 
 // tailExtraFields are the additional columns the tail command renders.
 var tailExtraFields = []streamExtraField{
+	{key: "trace_id"},
+	{key: "incident_id"},
 	{key: "release"},
 	{key: "trace_flags"},
 	{key: "errors", asJSON: true},
