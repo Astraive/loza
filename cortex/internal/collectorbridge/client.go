@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/astraive/loza/cortex/internal/config"
@@ -38,11 +39,15 @@ type Cursor struct {
 }
 
 type Client struct {
-	cfg        config.CollectorConfig
-	httpClient *http.Client
-	lqlClient  *lqlclient.Client
-	initErr    error
-	cursorMu   sync.Mutex
+	cfg            config.CollectorConfig
+	httpClient     *http.Client
+	lqlClient      *lqlclient.Client
+	initErr        error
+	cursorMu       sync.Mutex
+	cursorVerified bool
+	cursorExists   bool
+	syncFile       func(*os.File) error
+	linkFile       func(oldname, newname string) error
 }
 
 func NewClient(cfg config.CollectorConfig) *Client {
@@ -355,15 +360,33 @@ func (c *Client) LoadCursor() (Cursor, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return Cursor{}, nil
+			backupData, backupErr := os.ReadFile(path + ".bak")
+			if backupErr != nil {
+				if os.IsNotExist(backupErr) {
+					c.cursorVerified = true
+					c.cursorExists = false
+					return Cursor{}, nil
+				}
+				return Cursor{}, fmt.Errorf("read collector cursor backup: %w", backupErr)
+			}
+			backup, decodeErr := decodeCursor(backupData)
+			if decodeErr != nil {
+				return Cursor{}, fmt.Errorf("primary collector cursor is missing; decode backup: %w", decodeErr)
+			}
+			c.cursorVerified = true
+			c.cursorExists = false
+			return backup, fmt.Errorf("%w: primary cursor is missing", ErrCursorRecovered)
 		}
 		return Cursor{}, fmt.Errorf("read collector cursor: %w", err)
 	}
 	cur, err := decodeCursor(data)
 	if err == nil {
+		c.cursorVerified = true
+		c.cursorExists = true
 		return cur, nil
 	}
 
+	c.cursorVerified = false
 	backupData, backupErr := os.ReadFile(path + ".bak")
 	if backupErr != nil {
 		return Cursor{}, fmt.Errorf("decode collector cursor: %w; read backup: %v", err, backupErr)
@@ -387,20 +410,89 @@ func (c *Client) SaveCursor(cur Cursor) error {
 	if err != nil {
 		return err
 	}
-	if previous, readErr := os.ReadFile(path); readErr == nil {
-		if _, decodeErr := decodeCursor(previous); decodeErr != nil {
-			return fmt.Errorf("refusing to replace invalid collector cursor: %w", decodeErr)
+	if !c.cursorVerified {
+		if previous, readErr := os.ReadFile(path); readErr == nil {
+			if _, decodeErr := decodeCursor(previous); decodeErr != nil {
+				return fmt.Errorf("refusing to replace invalid collector cursor: %w", decodeErr)
+			}
+			c.cursorVerified = true
+			c.cursorExists = true
+		} else if os.IsNotExist(readErr) {
+			c.cursorVerified = true
+			c.cursorExists = false
+		} else {
+			return fmt.Errorf("read previous collector cursor: %w", readErr)
 		}
-		if err := atomicWriteFile(path+".bak", previous, 0o600); err != nil {
-			return fmt.Errorf("save collector cursor backup: %w", err)
-		}
-	} else if !os.IsNotExist(readErr) {
-		return fmt.Errorf("read previous collector cursor: %w", readErr)
 	}
-	if err := atomicWriteFile(path, data, 0o600); err != nil {
+
+	tempPath, err := c.writeSyncedTempFile(path, data, 0o600)
+	if err != nil {
 		return fmt.Errorf("save collector cursor: %w", err)
 	}
+	defer func() {
+		_ = os.Remove(tempPath)
+	}()
+
+	if c.cursorExists {
+		if err := c.rotateCursorBackup(path, tempPath); err != nil {
+			return fmt.Errorf("save collector cursor backup: %w", err)
+		}
+	}
+	if err := os.Rename(tempPath, path); err != nil {
+		return fmt.Errorf("save collector cursor: %w", err)
+	}
+	c.cursorExists = true
 	return nil
+}
+
+func (c *Client) doSyncFile(f *os.File) error {
+	if c.syncFile != nil {
+		return c.syncFile(f)
+	}
+	return f.Sync()
+}
+
+func (c *Client) doLinkFile(oldname, newname string) error {
+	if c.linkFile != nil {
+		return c.linkFile(oldname, newname)
+	}
+	return os.Link(oldname, newname)
+}
+
+func (c *Client) rotateCursorBackup(path, tempPath string) error {
+	backupPath := path + ".bak"
+	linkPath := tempPath + ".bak"
+	if err := c.doLinkFile(path, linkPath); err == nil {
+		if err := os.Rename(linkPath, backupPath); err != nil {
+			_ = os.Remove(linkPath)
+			return err
+		}
+		return nil
+	} else if os.IsNotExist(err) {
+		return nil
+	} else if !isHardLinkUnsupported(err) {
+		return err
+	}
+
+	previous, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return c.atomicWriteFile(backupPath, previous, 0o600)
+}
+
+func isHardLinkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EMLINK) ||
+		errors.Is(err, syscall.EINVAL)
 }
 
 func decodeCursor(data []byte) (Cursor, error) {
@@ -411,35 +503,50 @@ func decodeCursor(data []byte) (Cursor, error) {
 	return cur, nil
 }
 
-func atomicWriteFile(path string, data []byte, mode os.FileMode) (err error) {
+func (c *Client) writeSyncedTempFile(path string, data []byte, mode os.FileMode) (tempPath string, err error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return "", err
 	}
 	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return err
+		return "", err
 	}
-	tempPath := file.Name()
+	tempPath = file.Name()
+	cleanup := true
 	defer func() {
 		if file != nil {
 			_ = file.Close()
 		}
-		_ = os.Remove(tempPath)
+		if cleanup {
+			_ = os.Remove(tempPath)
+		}
 	}()
 	if err := file.Chmod(mode); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := file.Write(data); err != nil {
-		return err
+		return "", err
 	}
-	if err := file.Sync(); err != nil {
-		return err
+	if err := c.doSyncFile(file); err != nil {
+		return "", err
 	}
 	if err := file.Close(); err != nil {
-		return err
+		return "", err
 	}
 	file = nil
+	cleanup = false
+	return tempPath, nil
+}
+
+func (c *Client) atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	tempPath, err := c.writeSyncedTempFile(path, data, mode)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.Remove(tempPath)
+	}()
 	return os.Rename(tempPath, path)
 }
 

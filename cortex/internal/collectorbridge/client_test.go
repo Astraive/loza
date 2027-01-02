@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -379,6 +381,187 @@ func TestCursorPersistenceRejectsCorruptPrimaryAndBackup(t *testing.T) {
 	}
 	if err := client.SaveCursor(Cursor{EventID: "evt-new"}); err == nil {
 		t.Fatal("save must not overwrite an invalid primary cursor")
+	}
+}
+
+func TestSaveCursorRejectsUnverifiedCorruptPrimaryWithoutPriorLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collector.cursor")
+	if err := os.WriteFile(path, []byte(`{"timestamp":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(config.CollectorConfig{CursorPath: path})
+	if err := client.SaveCursor(Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), EventID: "evt-1"}); err == nil {
+		t.Fatal("save must refuse to overwrite an unverified corrupt primary cursor")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != `{"timestamp":` {
+		t.Fatalf("corrupt primary cursor was modified: %q", string(raw))
+	}
+}
+
+func TestSaveCursorUsesSingleFsyncAndRotatesBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collector.cursor")
+	client := NewClient(config.CollectorConfig{CursorPath: path})
+	var syncCalls atomic.Int32
+	client.syncFile = func(f *os.File) error {
+		syncCalls.Add(1)
+		return f.Sync()
+	}
+
+	first := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), EventID: "evt-1"}
+	second := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), EventID: "evt-2"}
+	third := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 2, 0, time.UTC), EventID: "evt-3"}
+
+	if err := client.SaveCursor(first); err != nil {
+		t.Fatalf("save first cursor: %v", err)
+	}
+	if got := syncCalls.Load(); got != 1 {
+		t.Fatalf("first SaveCursor fsync count = %d, want 1", got)
+	}
+
+	if err := client.SaveCursor(second); err != nil {
+		t.Fatalf("save second cursor: %v", err)
+	}
+	if got := syncCalls.Load(); got != 2 {
+		t.Fatalf("second SaveCursor cumulative fsync count = %d, want 2 (1 per save)", got)
+	}
+
+	if err := client.SaveCursor(third); err != nil {
+		t.Fatalf("save third cursor: %v", err)
+	}
+	if got := syncCalls.Load(); got != 3 {
+		t.Fatalf("third SaveCursor cumulative fsync count = %d, want 3 (1 per save)", got)
+	}
+
+	primaryInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat primary cursor: %v", err)
+	}
+	if perm := primaryInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("primary cursor perm = %o, want 600", perm)
+	}
+	backupInfo, err := os.Stat(path + ".bak")
+	if err != nil {
+		t.Fatalf("stat backup cursor: %v", err)
+	}
+	if perm := backupInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("backup cursor perm = %o, want 600", perm)
+	}
+
+	loaded, err := client.LoadCursor()
+	if err != nil {
+		t.Fatalf("load primary cursor: %v", err)
+	}
+	if loaded != third {
+		t.Fatalf("primary cursor = %+v, want %+v", loaded, third)
+	}
+	backupData, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("read backup cursor: %v", err)
+	}
+	backup, err := decodeCursor(backupData)
+	if err != nil || backup != second {
+		t.Fatalf("backup cursor = %+v, err=%v; want %+v", backup, err, second)
+	}
+}
+
+func TestSaveCursorFallsBackToCopyWhenHardLinksUnsupported(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collector.cursor")
+	client := NewClient(config.CollectorConfig{CursorPath: path})
+	var linkAttempts atomic.Int32
+	client.linkFile = func(_, _ string) error {
+		linkAttempts.Add(1)
+		return syscall.EOPNOTSUPP
+	}
+
+	first := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), EventID: "evt-1"}
+	second := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 1, 0, time.UTC), EventID: "evt-2"}
+	if err := client.SaveCursor(first); err != nil {
+		t.Fatalf("save first cursor: %v", err)
+	}
+	if err := client.SaveCursor(second); err != nil {
+		t.Fatalf("save second cursor with hard-link fallback: %v", err)
+	}
+	if linkAttempts.Load() != 1 {
+		t.Fatalf("expected 1 hard-link attempt before fallback, got %d", linkAttempts.Load())
+	}
+
+	backupData, err := os.ReadFile(path + ".bak")
+	if err != nil {
+		t.Fatalf("read backup cursor: %v", err)
+	}
+	backup, err := decodeCursor(backupData)
+	if err != nil || backup != first {
+		t.Fatalf("backup cursor = %+v, err=%v; want %+v", backup, err, first)
+	}
+	loaded, err := client.LoadCursor()
+	if err != nil || loaded != second {
+		t.Fatalf("primary cursor = %+v, err=%v; want %+v", loaded, err, second)
+	}
+}
+
+func TestLoadCursorRecoversFromBackupWhenPrimaryIsMissing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collector.cursor")
+	backupCursor := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 5, 0, time.UTC), EventID: "evt-5"}
+	backupBytes, err := json.Marshal(backupCursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".bak", backupBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(config.CollectorConfig{CursorPath: path})
+	recovered, err := client.LoadCursor()
+	if !errors.Is(err, ErrCursorRecovered) {
+		t.Fatalf("LoadCursor error = %v, want ErrCursorRecovered", err)
+	}
+	if recovered != backupCursor {
+		t.Fatalf("recovered cursor = %+v, want %+v", recovered, backupCursor)
+	}
+
+	// Saving a newer cursor after missing-primary recovery should succeed cleanly.
+	next := Cursor{Timestamp: time.Date(2026, 1, 1, 0, 0, 6, 0, time.UTC), EventID: "evt-6"}
+	if err := client.SaveCursor(next); err != nil {
+		t.Fatalf("SaveCursor after missing-primary recovery: %v", err)
+	}
+	loaded, err := client.LoadCursor()
+	if err != nil || loaded != next {
+		t.Fatalf("LoadCursor after save = %+v, err=%v; want %+v", loaded, err, next)
+	}
+}
+
+func TestLoadCursorFailsWhenPrimaryMissingAndBackupCorrupt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "collector.cursor")
+	if err := os.WriteFile(path+".bak", []byte(`{"timestamp":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client := NewClient(config.CollectorConfig{CursorPath: path})
+	if _, err := client.LoadCursor(); err == nil || errors.Is(err, ErrCursorRecovered) {
+		t.Fatalf("LoadCursor error = %v, want unrecoverable backup error", err)
+	}
+}
+
+func BenchmarkSaveCursor(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "collector.cursor")
+	client := NewClient(config.CollectorConfig{CursorPath: path})
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := client.SaveCursor(Cursor{Timestamp: base, EventID: "evt-init"}); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := client.SaveCursor(Cursor{
+			Timestamp: base.Add(time.Duration(i+1) * time.Millisecond),
+			EventID:   "evt-bench",
+		}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
