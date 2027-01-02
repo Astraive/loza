@@ -71,7 +71,12 @@ it('covers collector and cortex client families', async () => {
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(obj));
     };
-    if (path === '/healthz' || path === '/readyz') return writeJson(200, { status: 'ok', ready: true });
+    if (path === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OK');
+      return;
+    }
+    if (path === '/readyz') return writeJson(200, { status: 'ready', checks: {} });
     if (path.startsWith('/graph/')) return writeJson(200, { nodes: [{ id: 'checkout' }], edges: [] });
     writeJson(200, {
       incident_id: 'inc_123',

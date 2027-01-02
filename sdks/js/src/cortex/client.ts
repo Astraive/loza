@@ -345,15 +345,20 @@ export class CortexClient {
       }, (res) => {
         const chunks: Buffer[] = [];
         let bytes = 0;
+        let overflowed = false;
         res.on('data', (chunk: Buffer) => {
           bytes += chunk.length;
           if (bytes > this.maxResponseBytes) {
-            req.destroy(new Error(`response exceeds ${this.maxResponseBytes} bytes`));
+            overflowed = true;
+            const err = new Error(`response exceeds ${this.maxResponseBytes} bytes`);
+            req.destroy();
+            reject(err);
             return;
           }
           chunks.push(chunk);
         });
         res.on('end', () => {
+          if (overflowed) return;
           const statusCode = res.statusCode || 0;
           const body = Buffer.concat(chunks).toString('utf8');
           if (statusCode >= 300) {

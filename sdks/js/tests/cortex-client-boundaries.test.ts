@@ -353,8 +353,51 @@ describe('Cortex client boundaries', () => {
       assert.equal(seen[3].url, '/incidents/inc-42/reconstruct?mode=deep');
       assert.equal(seen[4].url, '/graph/service/svc-a?depth=3');
       assert.equal(seen[5].url, '/graph/incident/inc-42?depth=2');
+
+      // Empty mode omits ?mode query param.
+      await client.reconstructIncident('inc-42', '');
+      assert.equal(seen[6].url, '/incidents/inc-42/reconstruct');
+
+      // Oversized response rejected by maxResponseBytes cap.
+      const tinyClient = new CortexClient({ url, maxResponseBytes: 4 });
+      await assert.rejects(() => tinyClient.metrics(), /response exceeds 4 bytes/);
     } finally {
       await stopCortex(server);
     }
+
+    // Empty graph view (no nodes/edges) is valid, and long CortexHttpError body is truncated.
+    validateGraphView({});
+    const longErr = new CortexHttpError(500, 'x'.repeat(1005));
+    assert.equal(longErr.status, 500);
+    assert.equal(longErr.message.endsWith('…'), true);
+
+    // similarIncidents with limit=0 and missing similar_incidents/similar_past_incidents,
+    // plus ready() returning false on non-200 (<300) status.
+    const emptySimilarServer = http.createServer((req, res) => {
+      if (req.url === '/readyz') {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ incident_id: 'inc-empty', timestamp: '2026-01-01T00:00:00Z', confidence: 0.5 }));
+    });
+    const g2 = Promise.withResolvers<void>();
+    emptySimilarServer.listen(0, '127.0.0.1', () => g2.resolve());
+    await g2.promise;
+    const addr2 = emptySimilarServer.address();
+    if (!addr2 || typeof addr2 === 'string') throw new Error('missing address');
+    try {
+      const c2 = new CortexClient({ url: `http://127.0.0.1:${addr2.port}` });
+      assert.equal(await c2.ready(), false);
+      assert.deepEqual(await c2.similarIncidents('inc-empty', 0), []);
+    } finally {
+      await stopCortex(emptySimilarServer);
+    }
+
+    // Default-port http/https health probes fail closed when unreachable.
+    assert.equal(await new CortexClient({ url: 'http://127.0.0.1', timeout: 50 }).health(), false);
+    assert.equal(await new CortexClient({ url: 'https://127.0.0.1', timeout: 50 }).health(), false);
   });
 });
