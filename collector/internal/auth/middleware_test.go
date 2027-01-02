@@ -120,8 +120,8 @@ func TestMiddleware_WebSocketSubprotocolTicketAndScope(t *testing.T) {
 	ac := &AuthContext{
 		APIKeyID:        "ksec1",
 		KeyKind:         KeyKindSecret,
-		Roles:           []Role{RoleAdmin},
-		Permissions:     ExpandRoles([]Role{RoleAdmin}),
+		Roles:           []Role{RoleProjectAdmin},
+		Permissions:     ExpandRoles([]Role{RoleProjectAdmin}),
 		AllowedEnvs:     []string{"prod"},
 		AllowedServices: []string{"checkout-api"},
 	}
@@ -135,8 +135,19 @@ func TestMiddleware_WebSocketSubprotocolTicketAndScope(t *testing.T) {
 		if got := r.Header.Get("X-Loza-Service"); got != "checkout-api" {
 			t.Errorf("X-Loza-Service = %q, want checkout-api", got)
 		}
-		if gotAC := GetAuthContext(r.Context()); gotAC == nil || gotAC.APIKeyID != "ksec1" {
+		gotAC := GetAuthContext(r.Context())
+		if gotAC == nil || gotAC.APIKeyID != "ksec1" {
 			t.Errorf("unexpected auth context: %+v", gotAC)
+		} else {
+			if len(gotAC.Roles) != 0 {
+				t.Errorf("redeemed Roles = %v, want empty", gotAC.Roles)
+			}
+			if !gotAC.HasPermission(PermEventsRead) {
+				t.Errorf("redeemed context missing %q", PermEventsRead)
+			}
+			if gotAC.HasPermission(PermProjectAdmin) || gotAC.HasPermission(PermEventsDelete) {
+				t.Errorf("redeemed context retained elevated permissions: %v", gotAC.Permissions)
+			}
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -202,6 +213,73 @@ func TestMiddleware_WebSocketSubprotocolTicketAndScope(t *testing.T) {
 	handler.ServeHTTP(rec, newWSReq("/collectors/orders/ws/tail?environment=prod&service=checkout-api", "orders", expiringProto))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("expired ticket status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestMiddleware_WebSocketTicketRouteAndMethodRestrictions(t *testing.T) {
+	serverSecret := []byte("test-server-secret")
+	store := newTestStore(serverSecret)
+	cache := NewMemoryKeyCache(10*time.Second, 5*time.Second)
+	defer cache.Close()
+
+	tickets := NewWebSocketTicketStore(30 * time.Second)
+	adminAC := &AuthContext{
+		APIKeyID:    "kadmin1",
+		KeyKind:     KeyKindSecret,
+		Roles:       []Role{RoleProjectAdmin},
+		Permissions: ExpandRoles([]Role{RoleProjectAdmin}),
+	}
+
+	called := false
+	handler := Middleware(store, cache, serverSecret,
+		WithWebSocketTicketStore(tickets, "default"),
+	)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	disallowed := []struct {
+		name   string
+		method string
+		target string
+	}{
+		{name: "POST /keys", method: http.MethodPost, target: "/keys"},
+		{name: "DELETE /events/evt-1", method: http.MethodDelete, target: "/events/evt-1"},
+		{name: "POST /lql/query", method: http.MethodPost, target: "/lql/query"},
+		{name: "GET /status", method: http.MethodGet, target: "/status"},
+		{name: "GET /tail (SSE)", method: http.MethodGet, target: "/tail"},
+		{name: "GET /collectors/orders/status", method: http.MethodGet, target: "/collectors/orders/status"},
+		{name: "POST /ws/tail", method: http.MethodPost, target: "/ws/tail"},
+		{name: "DELETE /ws/tail", method: http.MethodDelete, target: "/ws/tail"},
+		{name: "POST /collectors/orders/ws/tail", method: http.MethodPost, target: "/collectors/orders/ws/tail"},
+		{name: "GET /ws/tail/ trailing slash", method: http.MethodGet, target: "/ws/tail/"},
+		{name: "GET /collectors//ws/tail empty collector", method: http.MethodGet, target: "/collectors//ws/tail"},
+		{name: "GET /collectors/../ws/tail traversal", method: http.MethodGet, target: "/collectors/../ws/tail"},
+		{name: "GET /collectors/a/b/ws/tail nested", method: http.MethodGet, target: "/collectors/a/b/ws/tail"},
+	}
+
+	for _, tc := range disallowed {
+		t.Run(tc.name, func(t *testing.T) {
+			called = false
+			ticket, _, err := tickets.Issue(adminAC, "default", "")
+			if err != nil {
+				t.Fatalf("issue ticket: %v", err)
+			}
+			proto := WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(ticket))
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Sec-WebSocket-Protocol", WebSocketTailProtocol+", "+proto)
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s status = %d, want %d", tc.method, tc.target, rec.Code, http.StatusUnauthorized)
+			}
+			if called {
+				t.Fatalf("%s %s invoked next handler", tc.method, tc.target)
+			}
+		})
 	}
 }
 

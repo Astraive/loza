@@ -277,6 +277,43 @@ func TestWebSocketTicketEndToEndMultiKeyAuth(t *testing.T) {
 		}
 		_ = conn.Close()
 	})
+
+	t.Run("rejects tail ticket on non-tail HTTP routes even with websocket upgrade headers", func(t *testing.T) {
+		cases := []struct {
+			method string
+			path   string
+		}{
+			{method: http.MethodPost, path: "/keys"},
+			{method: http.MethodDelete, path: "/events/evt-123"},
+			{method: http.MethodPost, path: "/lql/query"},
+			{method: http.MethodPost, path: "/collectors/orders/keys"},
+			{method: http.MethodDelete, path: "/collectors/orders/events/evt-123"},
+			{method: http.MethodPost, path: "/collectors/orders/lql/query"},
+		}
+		for _, tc := range cases {
+			ticket := issueTicket(t, "/collectors/orders/ws/ticket", "production")
+			authProto := auth.WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(ticket))
+
+			req, err := http.NewRequest(tc.method, srv.URL+tc.path, nil)
+			if err != nil {
+				t.Fatalf("new request %s %s: %v", tc.method, tc.path, err)
+			}
+			req.Header.Set("Origin", "https://lozana.example.test")
+			req.Header.Set("X-Loza-Env", "production")
+			req.Header.Set("Upgrade", "websocket")
+			req.Header.Set("Connection", "upgrade")
+			req.Header.Set("Sec-WebSocket-Protocol", auth.WebSocketTailProtocol+", "+authProto)
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("do %s %s: %v", tc.method, tc.path, err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s %s with ws ticket status = %d, want 401 or 403", tc.method, tc.path, resp.StatusCode)
+			}
+		}
+	})
 }
 
 func TestCanonicalTailLevelFilterAndWriteTimeoutExemption(t *testing.T) {

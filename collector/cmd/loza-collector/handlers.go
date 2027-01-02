@@ -647,6 +647,10 @@ func (s *collectorState) handleWebSocketTicket(w http.ResponseWriter, r *http.Re
 
 	ticket, expiresAt, err := s.wsTickets.Issue(ac, collector, environment)
 	if err != nil {
+		if errors.Is(err, auth.ErrWebSocketTicketForbidden) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "forbidden"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "ticket_issue_failed"})
 		return
 	}

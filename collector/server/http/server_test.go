@@ -1,9 +1,12 @@
 package httpserver
 
 import (
+	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/astraive/loza/collector/internal/auth"
 )
@@ -536,4 +539,197 @@ func TestBuildMuxRejectsScopedPrincipalsOnGlobalLegacyRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+type noopKeyStore struct{}
+
+func (noopKeyStore) FindByKeyID(context.Context, string) (*auth.KeyRecord, error) {
+	return nil, nil
+}
+
+func TestBuildMuxWebSocketTicketRestrictions(t *testing.T) {
+	wsTickets := auth.NewWebSocketTicketStore(30 * time.Second)
+	cache := auth.NewMemoryKeyCache(time.Minute, time.Second)
+	defer cache.Close()
+
+	var keyCreateCalled, deleteEventsCalled, lqlQueryCalled, tailCalled bool
+	handlers := &routeTestHandlers{}
+	tailHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tailCalled = true
+		ac := auth.GetAuthContext(r.Context())
+		if ac == nil {
+			t.Error("tail handler missing auth context")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if len(ac.Roles) != 0 {
+			t.Errorf("tail handler received non-empty roles: %v", ac.Roles)
+		}
+		if !ac.HasPermission(auth.PermEventsRead) {
+			t.Errorf("tail handler missing %q permission", auth.PermEventsRead)
+		}
+		if ac.HasPermission(auth.PermProjectAdmin) || ac.HasPermission(auth.PermEventsDelete) {
+			t.Errorf("tail handler received elevated permissions: %v", ac.Permissions)
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Wrap handlers to track sensitive handler invocations explicitly.
+	trackingHandlers := &wsTicketTestHandlers{
+		routeTestHandlers: handlers,
+		onKeyCreate:       func() { keyCreateCalled = true },
+		onDeleteEvents:    func() { deleteEventsCalled = true },
+		onLQLQuery:        func() { lqlQueryCalled = true },
+	}
+
+	mux := BuildMux(
+		"",
+		"/health",
+		"/ready",
+		"/metrics",
+		false,
+		nil,
+		tailHandler,
+		trackingHandlers,
+		auth.MakeRouteProtector(),
+		nil,
+		"default",
+	)
+	wrapped := auth.Middleware(
+		noopKeyStore{},
+		cache,
+		[]byte("test-server-secret"),
+		auth.WithWebSocketTicketStore(wsTickets, "default"),
+	)(mux)
+
+	adminAC := &auth.AuthContext{
+		APIKeyID:    "kadmin1",
+		KeyKind:     auth.KeyKindSecret,
+		Roles:       []auth.Role{auth.RoleProjectAdmin},
+		Permissions: auth.ExpandRoles([]auth.Role{auth.RoleProjectAdmin}),
+	}
+
+	makeUpgradeReq := func(method, target, ticket string) *http.Request {
+		req := httptest.NewRequest(method, target, nil)
+		req.Header.Set("Upgrade", "websocket")
+		req.Header.Set("Connection", "upgrade")
+		proto := auth.WebSocketAuthProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(ticket))
+		req.Header.Set("Sec-WebSocket-Protocol", auth.WebSocketTailProtocol+", "+proto)
+		return req
+	}
+
+	disallowedRoutes := []struct {
+		method string
+		path   string
+	}{
+		{method: http.MethodPost, path: "/keys"},
+		{method: http.MethodDelete, path: "/events/evt-123"},
+		{method: http.MethodPost, path: "/lql/query"},
+	}
+
+	for _, tc := range disallowedRoutes {
+		t.Run("reject_"+tc.method+"_"+tc.path, func(t *testing.T) {
+			keyCreateCalled, deleteEventsCalled, lqlQueryCalled = false, false, false
+			ticket, _, err := wsTickets.Issue(adminAC, "default", "")
+			if err != nil {
+				t.Fatalf("wsTickets.Issue: %v", err)
+			}
+			rec := httptest.NewRecorder()
+			wrapped.ServeHTTP(rec, makeUpgradeReq(tc.method, tc.path, ticket))
+			if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s status = %d, want 401 or 403", tc.method, tc.path, rec.Code)
+			}
+			if keyCreateCalled {
+				t.Fatalf("HandleKeyCreate was unexpectedly invoked on %s %s", tc.method, tc.path)
+			}
+			if deleteEventsCalled {
+				t.Fatalf("HandleDeleteEvents was unexpectedly invoked on %s %s", tc.method, tc.path)
+			}
+			if lqlQueryCalled {
+				t.Fatalf("HandleLQLQuery was unexpectedly invoked on %s %s", tc.method, tc.path)
+			}
+		})
+	}
+
+	t.Run("allow_legacy_GET_ws_tail_once_and_reject_replay", func(t *testing.T) {
+		tailCalled = false
+		ticket, _, err := wsTickets.Issue(adminAC, "default", "")
+		if err != nil {
+			t.Fatalf("wsTickets.Issue: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, makeUpgradeReq(http.MethodGet, "/ws/tail", ticket))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /ws/tail status = %d, want 200", rec.Code)
+		}
+		if !tailCalled {
+			t.Fatal("expected tail handler to be called for valid legacy ticket")
+		}
+
+		// Replay must be rejected with 401.
+		tailCalled = false
+		replayRec := httptest.NewRecorder()
+		wrapped.ServeHTTP(replayRec, makeUpgradeReq(http.MethodGet, "/ws/tail", ticket))
+		if replayRec.Code != http.StatusUnauthorized {
+			t.Fatalf("replay GET /ws/tail status = %d, want 401", replayRec.Code)
+		}
+		if tailCalled {
+			t.Fatal("tail handler must not be invoked on replayed ticket")
+		}
+	})
+
+	t.Run("allow_canonical_GET_collectors_ws_tail_once_and_reject_replay", func(t *testing.T) {
+		tailCalled = false
+		ticket, _, err := wsTickets.Issue(adminAC, "orders", "prod")
+		if err != nil {
+			t.Fatalf("wsTickets.Issue: %v", err)
+		}
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, makeUpgradeReq(http.MethodGet, "/collectors/orders/ws/tail?environment=prod", ticket))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /collectors/orders/ws/tail status = %d, want 200", rec.Code)
+		}
+		if !tailCalled {
+			t.Fatal("expected tail handler to be called for valid canonical ticket")
+		}
+
+		// Replay must be rejected with 401.
+		tailCalled = false
+		replayRec := httptest.NewRecorder()
+		wrapped.ServeHTTP(replayRec, makeUpgradeReq(http.MethodGet, "/collectors/orders/ws/tail?environment=prod", ticket))
+		if replayRec.Code != http.StatusUnauthorized {
+			t.Fatalf("replay GET /collectors/orders/ws/tail status = %d, want 401", replayRec.Code)
+		}
+		if tailCalled {
+			t.Fatal("tail handler must not be invoked on replayed canonical ticket")
+		}
+	})
+}
+
+type wsTicketTestHandlers struct {
+	*routeTestHandlers
+	onKeyCreate    func()
+	onDeleteEvents func()
+	onLQLQuery     func()
+}
+
+func (h *wsTicketTestHandlers) HandleKeyCreate(w http.ResponseWriter, r *http.Request) {
+	if h.onKeyCreate != nil {
+		h.onKeyCreate()
+	}
+	h.routeTestHandlers.HandleKeyCreate(w, r)
+}
+
+func (h *wsTicketTestHandlers) HandleDeleteEvents(w http.ResponseWriter, r *http.Request) {
+	if h.onDeleteEvents != nil {
+		h.onDeleteEvents()
+	}
+	h.routeTestHandlers.HandleDeleteEvents(w, r)
+}
+
+func (h *wsTicketTestHandlers) HandleLQLQuery(w http.ResponseWriter, r *http.Request) {
+	if h.onLQLQuery != nil {
+		h.onLQLQuery()
+	}
+	h.routeTestHandlers.HandleLQLQuery(w, r)
 }
