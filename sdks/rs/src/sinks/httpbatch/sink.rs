@@ -34,7 +34,7 @@ impl BatchBuffer {
         }
         let mut combined = VecDeque::with_capacity(batch.len() + self.events.len());
         combined.extend(batch);
-        combined.extend(self.events.drain(..));
+        combined.append(&mut self.events);
         let dropped = if combined.len() > max_queue_size {
             let excess = combined.len() - max_queue_size;
             match overflow_policy {
