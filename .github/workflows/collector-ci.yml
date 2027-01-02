@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/workflows/collector-ci.yml"
       - "collector/**"
+      - "bench/**"
       - "cortex/**"
       - "spec/**"
       - "proto/**"
@@ -176,6 +177,48 @@ jobs:
 
       - name: Run cortex unit tests
         run: go test ./...
+
+  cortex-match:
+    name: Cortex match (Rust)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cortex/crates/cortex-match
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cortex/crates/cortex-match
+
+      - name: Build cortex-match
+        run: cargo build --all-targets
+
+      - name: Test cortex-match
+        run: cargo test
+
+  bench-tests:
+    name: Benchmark harness tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run benchmark tests
+        run: python -m pytest -q bench/tests bench/lib
 
   integration:
     runs-on: ubuntu-latest
