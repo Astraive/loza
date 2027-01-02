@@ -22,7 +22,9 @@ it('covers collector and cortex client families', async () => {
     if (path === '/events' && method === 'POST') return writeJson(200, { accepted: 1, rejected: 0, invalid: 0 });
     if (path === '/query') return writeJson(200, { rows: [] });
     if (path === '/tail' && method === 'GET') return writeJson(200, { events: [] });
-    if (path === '/events' && method === 'DELETE') return writeJson(200, { deleted: 1 });
+    if (path.match(/^\/events\/[^/]+$/) && method === 'DELETE') return writeJson(200, { deleted: 1 });
+    if (path.match(/^\/events\/by-tenant\/[^/]+$/) && method === 'DELETE') return writeJson(200, { deleted: 1 });
+    if (path.match(/^\/events\/by-user\/[^/]+$/) && method === 'DELETE') return writeJson(200, { deleted: 1 });
     if (path === '/replay') return writeJson(202, { replayed: 1 });
     if (path === '/dlq') return writeJson(200, { events: [] });
     if (path.match(/^\/dlq\/[^/]+$/) && !path.endsWith('/replay')) return writeJson(200, { entry: {} });
@@ -49,7 +51,9 @@ it('covers collector and cortex client families', async () => {
   await collector.ingest([{ event_id: 'evt_1', event: 'catalog.ingest' }]);
   await collector.query({ query: 'select 1' });
   await collector.tail({ limit: 1 });
-  await collector.delete({ event: 'catalog.delete' });
+  await collector.delete({ event_id: 'evt_1' });
+  await collector.delete({ tenant_id: 't_1' });
+  await collector.delete({ user_id: 'u_1' });
   await collector.replay({ event_ids: ['evt_1'] });
   await collector.dlqList({ limit: 1 });
   await collector.dlqRead('dlq_1');
@@ -102,3 +106,89 @@ it('covers collector and cortex client families', async () => {
   await cortex.ingestJsonl([{ event: 'catalog' }]);
   await new Promise<void>((resolve) => cortexServer.close(() => resolve()));
 });
+
+it('scopes data routes, keeps global routes unscoped, sets JSON Content-Type, throws on 4xx/5xx, and caps response size', async () => {
+  const seen: Array<{ method: string; path: string; contentType: string | undefined }> = [];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://localhost');
+    seen.push({
+      method: req.method || 'GET',
+      path: url.pathname,
+      contentType: req.headers['content-type'],
+    });
+    if (url.pathname === '/collectors/prod-east/events' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ accepted: 1, rejected: 0, invalid: 0 }));
+      return;
+    }
+    if (url.pathname === '/dlq/replay' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ replayed: 2 }));
+      return;
+    }
+    if (url.pathname === '/dlq/dlq_1/replay' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ replayed: 1 }));
+      return;
+    }
+    if (url.pathname === '/collectors/prod-east/keys/key_1' && req.method === 'DELETE') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ revoked: true }));
+      return;
+    }
+    if (url.pathname === '/collectors/prod-east/sinks' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ sinks: [] }));
+      return;
+    }
+    if (url.pathname === '/collectors/prod-east/query' && req.method === 'POST') {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'internal_error' }));
+      return;
+    }
+    if (url.pathname === '/collectors/prod-east/status' && req.method === 'GET') {
+      const oversized = Buffer.alloc(10 * 1024 * 1024 + 64, 0x61);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(oversized.length) });
+      res.end(oversized);
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not_found' }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, resolve));
+  const port = (server.address() as any).port;
+  try {
+    const client = new loza.CollectorClient({
+      url: `http://127.0.0.1:${port}`,
+      collectorName: 'prod-east',
+      enableCompression: false,
+    });
+
+    await client.ingest([{ event_id: 'evt_1', event: 'test.event' }]);
+    await client.dlqReplay('dlq_1');
+    await client.dlqReplayAll();
+    await client.keysRevoke('key_1');
+    await client.sinksList();
+
+    const ingestReq = seen.find((r) => r.path === '/collectors/prod-east/events');
+    assert.ok(ingestReq, 'expected scoped /collectors/prod-east/events');
+    assert.equal(ingestReq?.contentType, 'application/json');
+    assert.ok(seen.some((r) => r.method === 'DELETE' && r.path === '/collectors/prod-east/keys/key_1'), 'expected scoped DELETE /collectors/prod-east/keys/key_1');
+    assert.ok(seen.some((r) => r.method === 'GET' && r.path === '/collectors/prod-east/sinks'), 'expected scoped GET /collectors/prod-east/sinks');
+    assert.ok(seen.some((r) => r.method === 'POST' && r.path === '/dlq/dlq_1/replay'), 'expected unscoped POST /dlq/dlq_1/replay');
+    assert.ok(seen.some((r) => r.method === 'POST' && r.path === '/dlq/replay'), 'expected unscoped POST /dlq/replay');
+
+    await assert.rejects(
+      () => client.query({ query: 'select 1' }),
+      (err: any) => err && err.statusCode === 500,
+    );
+
+    await assert.rejects(
+      () => client.status(),
+      /exceeds 10485760 bytes/,
+    );
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+

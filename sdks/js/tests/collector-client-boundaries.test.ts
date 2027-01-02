@@ -107,7 +107,10 @@ describe('CollectorClient boundaries', () => {
       assert.deepEqual(await client.query({ event: 'one' }), { ok: true });
       assert.deepEqual(await client.tail({ service: 'svc', limit: 2 }), { ok: true });
       assert.deepEqual(await client.tail(), { ok: true });
-      assert.deepEqual(await client.delete({ service: 'svc' }), { ok: true });
+      await assert.rejects(() => client.delete({ service: 'svc' }), /delete requires event_id, tenant_id, or user_id/);
+      assert.deepEqual(await client.delete({ event_id: 'evt_1' }), { ok: true });
+      assert.deepEqual(await client.delete({ tenant_id: 't_1' }), { ok: true });
+      assert.deepEqual(await client.delete({ user_id: 'u_1' }), { ok: true });
       assert.deepEqual(await client.replay({ id: 'id' }), { ok: true });
       assert.deepEqual(await client.dlqList({ limit: 2 }), { ok: true });
       assert.deepEqual(await client.dlqList(), { ok: true });

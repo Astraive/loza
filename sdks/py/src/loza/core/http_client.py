@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import http.client
 import json
 import socket
@@ -15,9 +16,11 @@ from urllib.parse import quote, urlencode, urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from ..generated.spec_contract import (
+    COLLECTOR_ROUTES,
     CollectorResponse,
     DEFAULT_MAX_RETRIES,
     LOZA_INGEST_API_VERSION,
+    MAX_COLLECTOR_RESPONSE_BYTES,
     build_ingest_envelope,
     clamp_retry_delay_ms,
     classify_collector_response,
@@ -145,6 +148,19 @@ def _retry_delay(attempt: int, base_delay: float, max_delay: float, retry_after:
     return min(max_delay, base_delay * (2**attempt))
 
 
+def _read_bounded(resp: Any, limit: int = MAX_COLLECTOR_RESPONSE_BYTES) -> bytes:
+    """Read at most ``limit`` bytes from an HTTP response body."""
+    try:
+        raw = resp.read(limit + 1)
+    except TypeError:
+        raw = resp.read()
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    if len(raw) > limit:
+        raise ValueError(f"collector response exceeds {limit} bytes")
+    return raw
+
+
 class CollectorClient:
     def __init__(
         self,
@@ -159,6 +175,8 @@ class CollectorClient:
         username: str = "",
         password: str = "",
         http_client: Any = None,
+        collector_name: str = "",
+        enable_compression: bool = False,
     ) -> None:
         _validate_collector_endpoint(endpoint)
         _validate_basic_auth_endpoint(endpoint, username, password)
@@ -174,11 +192,20 @@ class CollectorClient:
         self.service = service
         self.username = username
         self.password = password
+        self.collector_name = collector_name
+        self.enable_compression = enable_compression
         # An injected opener (with an ``open(request, timeout)`` method) handles
         # every request, enabling instrumentation and mocking. When none is
         # supplied we keep the legacy transport, including the redirect guard
         # on the credentialed batch path.
         self.http_client = http_client
+
+    def _route_path(self, route_key: str, resolved_path: str | None = None) -> str:
+        route = COLLECTOR_ROUTES[route_key]
+        path = resolved_path if resolved_path is not None else route["path"]
+        if route["scope"] == "dataRoute" and self.collector_name:
+            return f"/collectors/{_quote_segment(self.collector_name)}{path}"
+        return path
 
     def _open(self, request: Request, timeout: float, *, guarded: bool = False):
         """Open a request through the injected client, or the default transport.
@@ -209,8 +236,15 @@ class CollectorClient:
     def send_batch(self, encoded_events: Iterable[str]) -> CollectorResponse:
         body = self.envelope(encoded_events)
         headers = {"content-type": "application/json"}
+        if self.enable_compression:
+            body = gzip.compress(body)
+            headers["content-encoding"] = "gzip"
         headers.update(self._auth_headers())
-        request = Request(self.endpoint, data=body, headers=headers, method="POST")
+        target_url = self.endpoint
+        endpoint_path = urlparse(self.endpoint).path.rstrip("/")
+        if endpoint_path == "" or (self.collector_name and "/collectors/" not in endpoint_path):
+            target_url = f"{self._base_url()}{self._route_path('ingest')}"
+        request = Request(target_url, data=body, headers=headers, method=COLLECTOR_ROUTES["ingest"]["method"])
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
@@ -218,11 +252,11 @@ class CollectorClient:
                     with self._open(request, self.timeout, guarded=True) as response:
                         status = getattr(response, "status", response.getcode())
                         headers_obj = getattr(response, "headers", None)
-                        raw = response.read()
+                        raw = _read_bounded(response)
                 except HTTPError as exc:
                     status = exc.code
                     headers_obj = exc.headers
-                    raw = exc.read()
+                    raw = _read_bounded(exc)
                 payload, parsed = _parse_collector_response_body(raw)
                 outcome, reason = _collector_response_outcome(status, parsed)
                 if outcome == "success":
@@ -249,41 +283,59 @@ class CollectorClient:
 
     def health(self) -> bool:
         """Check if the collector is healthy."""
-        for path in ("/health", "/healthz"):
-            req = Request(f"{self._base_url()}{path}", headers=self._auth_headers(), method="GET")
+        for route_key in ("health", "healthz"):
+            path = self._route_path(route_key)
+            req = Request(
+                f"{self._base_url()}{path}",
+                headers=self._auth_headers(),
+                method=COLLECTOR_ROUTES[route_key]["method"],
+            )
             try:
                 with self._open(req, self.timeout) as resp:
-                    data = json.loads(resp.read())
+                    data = json.loads(_read_bounded(resp))
                     if isinstance(data, dict) and data.get("status") == "ok":
                         return True
-            except (URLError, HTTPError, OSError, json.JSONDecodeError):
+            except (URLError, HTTPError, OSError, ValueError, json.JSONDecodeError):
                 continue
         return False
 
     def ready(self) -> bool:
         """Check if the collector is ready to accept requests."""
-        for path in ("/ready", "/readyz"):
-            req = Request(f"{self._base_url()}{path}", headers=self._auth_headers(), method="GET")
+        for route_key in ("ready", "readyz"):
+            path = self._route_path(route_key)
+            req = Request(
+                f"{self._base_url()}{path}",
+                headers=self._auth_headers(),
+                method=COLLECTOR_ROUTES[route_key]["method"],
+            )
             try:
                 with self._open(req, self.timeout) as resp:
-                    data = json.loads(resp.read())
+                    data = json.loads(_read_bounded(resp))
                     if isinstance(data, dict) and data.get("status") in ("ok", "ready"):
                         return True
-            except (URLError, HTTPError, OSError, json.JSONDecodeError):
+            except (URLError, HTTPError, OSError, ValueError, json.JSONDecodeError):
                 continue
         return False
 
     def version(self) -> dict:
         """Fetch version info from the collector."""
-        req = Request(f"{self._base_url()}/version", headers=self._auth_headers(), method="GET")
+        req = Request(
+            f"{self._base_url()}{self._route_path('version')}",
+            headers=self._auth_headers(),
+            method=COLLECTOR_ROUTES["version"]["method"],
+        )
         with self._open(req, self.timeout) as resp:
-            return json.loads(resp.read())
+            return json.loads(_read_bounded(resp))
 
     def status(self) -> dict:
         """Fetch operational status from the collector."""
-        req = Request(f"{self._base_url()}/status", headers=self._auth_headers(), method="GET")
+        req = Request(
+            f"{self._base_url()}{self._route_path('status')}",
+            headers=self._auth_headers(),
+            method=COLLECTOR_ROUTES["status"]["method"],
+        )
         with self._open(req, self.timeout) as resp:
-            return json.loads(resp.read())
+            return json.loads(_read_bounded(resp))
 
     def tail_lines(
         self,
@@ -301,7 +353,7 @@ class CollectorClient:
             service: Filter events by service name.
             kind: Filter events by kind (event, log, http, etc.).
         """
-        url = f"{self._base_url()}/tail"
+        url = f"{self._base_url()}{self._route_path('tail')}"
         params = []
         if service:
             params.append(("service", service))
@@ -329,6 +381,14 @@ class CollectorClient:
     def query(self, **params: Any) -> dict:
         return _collector_query(self, **params)
 
+    def query_lql(
+        self,
+        query: str,
+        parameters: dict[str, Any] | None = None,
+        limit: int = 1000,
+    ) -> dict:
+        return _collector_query_lql(self, query, parameters=parameters, limit=limit)
+
     def tail(self, **params: Any) -> dict:
         return _collector_tail(self, **params)
 
@@ -346,6 +406,9 @@ class CollectorClient:
 
     def dlq_replay(self, dlq_id: Any) -> dict:
         return _collector_dlq_replay(self, dlq_id)
+
+    def dlq_replay_all(self) -> dict:
+        return _collector_dlq_replay_all(self)
 
     def keys_create(self, **params: Any) -> dict:
         return _collector_keys_create(self, **params)
@@ -657,96 +720,214 @@ def _collector_request(
     body: Any = None,
     params: dict[str, str] | None = None,
 ) -> dict:
-    from urllib.parse import urlencode
-
     url = client._base_url().rstrip("/") + "/" + path.lstrip("/")
     if params:
         url += "?" + urlencode(params)
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"content-type": "application/json"} if body else {}
+    headers = {"content-type": "application/json"} if body is not None else {}
     headers.update(client._auth_headers())
     req = Request(url, data=data, headers=headers, method=method)
     with client._open(req, client.timeout) as resp:
-        raw = resp.read()
+        raw = _read_bounded(resp)
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 
-def _collector_validate(self, payload):
-    return _collector_request(self, "POST", "/validate", payload)
+def _collector_validate(self: CollectorClient, payload: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["validate"]["method"],
+        self._route_path("validate"),
+        payload,
+    )
 
 
-def _collector_ingest(self, encoded_events):
+def _collector_ingest(self: CollectorClient, encoded_events: Any) -> Any:
     return self.send_batch(encoded_events)
 
 
-def _collector_query(self, **params):
-    return _collector_request(self, "POST", "/query", body=params)
+def _collector_query(self: CollectorClient, **params: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["query"]["method"],
+        self._route_path("query"),
+        body=params,
+    )
 
 
-def _collector_tail(self, **params):
-    return _collector_request(self, "GET", "/tail", params=params)
+def _collector_query_lql(
+    self: CollectorClient,
+    query: str,
+    parameters: dict[str, Any] | None = None,
+    limit: int = 1000,
+) -> dict:
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError("LQL query source is required")
+    normalized_limit = max(1, min(int(limit), 1000))
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["query_lql"]["method"],
+        self._route_path("query_lql"),
+        body={
+            "query": query,
+            "parameters": parameters or {},
+            "limit": normalized_limit,
+        },
+    )
 
 
-def _collector_delete(self, **params):
+def _collector_tail(self: CollectorClient, **params: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["tail"]["method"],
+        self._route_path("tail"),
+        params=params,
+    )
+
+
+def _collector_delete(self: CollectorClient, **params: Any) -> dict:
+    reason = params.get("reason")
+    body = {"reason": reason} if isinstance(reason, str) and reason.strip() else None
     event_id = params.get("event_id") or params.get("id")
     if event_id:
-        return _collector_request(self, "DELETE", _collector_path("events", event_id))
+        return _collector_request(
+            self,
+            COLLECTOR_ROUTES["delete_event"]["method"],
+            self._route_path("delete_event", _collector_path("events", event_id)),
+            body=body,
+        )
     tenant_id = params.get("tenant_id")
     if tenant_id:
-        return _collector_request(self, "DELETE", _collector_path("events", "by-tenant", tenant_id))
+        return _collector_request(
+            self,
+            COLLECTOR_ROUTES["delete_by_tenant"]["method"],
+            self._route_path("delete_by_tenant", _collector_path("events", "by-tenant", tenant_id)),
+            body=body,
+        )
     user_id = params.get("user_id")
     if user_id:
-        return _collector_request(self, "DELETE", _collector_path("events", "by-user", user_id))
+        return _collector_request(
+            self,
+            COLLECTOR_ROUTES["delete_by_user"]["method"],
+            self._route_path("delete_by_user", _collector_path("events", "by-user", user_id)),
+            body=body,
+        )
     raise ValueError("delete requires one of: event_id/id, tenant_id, user_id")
 
 
-def _collector_replay(self, **params):
-    return _collector_request(self, "POST", "/replay", body=params)
+def _collector_replay(self: CollectorClient, **params: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["replay"]["method"],
+        self._route_path("replay"),
+        body=params,
+    )
 
 
-def _collector_dlq_list(self, **params):
-    return _collector_request(self, "GET", "/dlq", params=params)
+def _collector_dlq_list(self: CollectorClient, **params: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["dlq_list"]["method"],
+        self._route_path("dlq_list"),
+        params=params,
+    )
 
 
-def _collector_dlq_read(self, dlq_id):
-    return _collector_request(self, "GET", _collector_path("dlq", dlq_id))
+def _collector_dlq_read(self: CollectorClient, dlq_id: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["dlq_read"]["method"],
+        self._route_path("dlq_read", _collector_path("dlq", dlq_id)),
+    )
 
 
-def _collector_dlq_replay(self, dlq_id):
-    return _collector_request(self, "POST", _collector_path("dlq", dlq_id, "replay"))
+def _collector_dlq_replay(self: CollectorClient, dlq_id: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["dlq_replay"]["method"],
+        self._route_path("dlq_replay", _collector_path("dlq", dlq_id, "replay")),
+    )
 
 
-def _collector_keys_create(self, **params):
-    return _collector_request(self, "POST", "/keys", body=params)
+def _collector_dlq_replay_all(self: CollectorClient) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["dlq_replay_all"]["method"],
+        self._route_path("dlq_replay_all"),
+    )
 
 
-def _collector_keys_revoke(self, key_id):
-    return _collector_request(self, "DELETE", f"/keys/{_quote_segment(key_id)}")
+def _collector_keys_create(self: CollectorClient, **params: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["keys_create"]["method"],
+        self._route_path("keys_create"),
+        body=params,
+    )
 
 
-def _collector_keys_rotate(self, key_id):
-    return _collector_request(self, "POST", _collector_path("keys", key_id, "rotate"))
+def _collector_keys_revoke(self: CollectorClient, key_id: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["keys_revoke"]["method"],
+        self._route_path("keys_revoke", _collector_path("keys", key_id)),
+    )
 
 
-def _collector_sinks_list(self):
-    return _collector_request(self, "GET", "/sinks")
+def _collector_keys_rotate(self: CollectorClient, key_id: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["keys_rotate"]["method"],
+        self._route_path("keys_rotate", _collector_path("keys", key_id, "rotate")),
+    )
 
 
-def _collector_sinks_test(self, name):
-    return _collector_request(self, "POST", _collector_path("sinks", name, "test"))
+def _collector_sinks_list(self: CollectorClient) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["sinks_list"]["method"],
+        self._route_path("sinks_list"),
+    )
 
 
-def _collector_policy_validate(self, policy):
-    return _collector_request(self, "POST", "/policy/validate", policy)
+def _collector_sinks_test(self: CollectorClient, name: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["sinks_test"]["method"],
+        self._route_path("sinks_test", _collector_path("sinks", name, "test")),
+    )
 
 
-def _collector_schema_check(self, event):
-    return _collector_request(self, "POST", "/schema/check", event)
+def _collector_policy_validate(self: CollectorClient, policy: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["policy_validate"]["method"],
+        self._route_path("policy_validate"),
+        policy,
+    )
 
 
-def _collector_schema_publish(self, schema):
-    return _collector_request(self, "POST", "/schema/publish", schema)
+def _collector_schema_check(self: CollectorClient, event: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["schema_check"]["method"],
+        self._route_path("schema_check"),
+        event,
+    )
 
 
-def _collector_retention_apply(self, policy=None):
-    return _collector_request(self, "POST", "/retention/apply", body=policy or {})
+def _collector_schema_publish(self: CollectorClient, schema: Any) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["schema_publish"]["method"],
+        self._route_path("schema_publish"),
+        schema,
+    )
+
+
+def _collector_retention_apply(self: CollectorClient, policy: Any = None) -> dict:
+    return _collector_request(
+        self,
+        COLLECTOR_ROUTES["retention_apply"]["method"],
+        self._route_path("retention_apply"),
+        body=policy or {},
+    )

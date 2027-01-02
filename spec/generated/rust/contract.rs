@@ -316,10 +316,272 @@ pub const CONTRACT_JSON: &str = r#"{
     "max_event_size_bytes": 65536,
     "max_batch_events": 1000,
     "max_batch_size_bytes": 1048576,
+    "max_collector_response_bytes": 10485760,
     "max_attrs_depth": 8,
     "max_attr_key_length": 128,
     "max_attr_value_length": 4096,
     "max_error_stack_length": 16384
+  },
+  "collector_routes": {
+    "scope_prefix": "/collectors/{collector}",
+    "max_response_bytes": 10485760,
+    "routes": {
+      "ingest": {
+        "method": "POST",
+        "path": "/events",
+        "scope": "dataRoute"
+      },
+      "ingest_legacy": {
+        "method": "POST",
+        "path": "/ingest",
+        "scope": "dataRoute"
+      },
+      "ingest_batch": {
+        "method": "POST",
+        "path": "/events/batch",
+        "scope": "dataRoute"
+      },
+      "ingest_ndjson": {
+        "method": "POST",
+        "path": "/events/ndjson",
+        "scope": "dataRoute"
+      },
+      "validate": {
+        "method": "POST",
+        "path": "/validate",
+        "scope": "dataRoute"
+      },
+      "otlp_logs": {
+        "method": "POST",
+        "path": "/otlp/logs",
+        "scope": "dataRoute"
+      },
+      "v1_logs": {
+        "method": "POST",
+        "path": "/v1/logs",
+        "scope": "dataRoute"
+      },
+      "v1_traces": {
+        "method": "POST",
+        "path": "/v1/traces",
+        "scope": "dataRoute"
+      },
+      "v1_metrics": {
+        "method": "POST",
+        "path": "/v1/metrics",
+        "scope": "dataRoute"
+      },
+      "health": {
+        "method": "GET",
+        "path": "/health",
+        "scope": "public"
+      },
+      "healthz": {
+        "method": "GET",
+        "path": "/healthz",
+        "scope": "public"
+      },
+      "ready": {
+        "method": "GET",
+        "path": "/ready",
+        "scope": "public"
+      },
+      "readyz": {
+        "method": "GET",
+        "path": "/readyz",
+        "scope": "public"
+      },
+      "version": {
+        "method": "GET",
+        "path": "/version",
+        "scope": "public"
+      },
+      "status": {
+        "method": "GET",
+        "path": "/status",
+        "scope": "dataRoute"
+      },
+      "sinks_list": {
+        "method": "GET",
+        "path": "/sinks",
+        "scope": "dataRoute"
+      },
+      "sink_get": {
+        "method": "GET",
+        "path": "/sinks/{name}",
+        "scope": "dataRoute"
+      },
+      "sinks_test": {
+        "method": "POST",
+        "path": "/sinks/{name}/test",
+        "scope": "globalRoute"
+      },
+      "schema_list": {
+        "method": "GET",
+        "path": "/schema",
+        "scope": "dataRoute"
+      },
+      "schema_fields": {
+        "method": "GET",
+        "path": "/schema/fields",
+        "scope": "dataRoute"
+      },
+      "schema_check": {
+        "method": "POST",
+        "path": "/schema/check",
+        "scope": "dataRoute"
+      },
+      "schema_diff": {
+        "method": "POST",
+        "path": "/schema/diff",
+        "scope": "dataRoute"
+      },
+      "schema_publish": {
+        "method": "POST",
+        "path": "/schema/publish",
+        "scope": "globalRoute"
+      },
+      "schema_blueprint_list": {
+        "method": "GET",
+        "path": "/schema/blueprint",
+        "scope": "dataRoute"
+      },
+      "schema_blueprint_publish": {
+        "method": "POST",
+        "path": "/schema/blueprint",
+        "scope": "globalRoute"
+      },
+      "query": {
+        "method": "POST",
+        "path": "/query",
+        "scope": "dataRoute"
+      },
+      "query_lql": {
+        "method": "POST",
+        "path": "/lql/query",
+        "scope": "dataRoute"
+      },
+      "database_connections": {
+        "method": "GET",
+        "path": "/database/connections",
+        "scope": "dataRoute"
+      },
+      "database_connection_test": {
+        "method": "POST",
+        "path": "/database/connections/{name}/test",
+        "scope": "dataRoute"
+      },
+      "database_query": {
+        "method": "POST",
+        "path": "/database/query",
+        "scope": "dataRoute"
+      },
+      "error_groups_triage_list": {
+        "method": "GET",
+        "path": "/error-groups/triage",
+        "scope": "dataRoute"
+      },
+      "error_group_triage_upsert": {
+        "method": "PUT",
+        "path": "/error-groups/{fingerprint}/triage",
+        "scope": "dataRoute"
+      },
+      "tail": {
+        "method": "GET",
+        "path": "/tail",
+        "scope": "dataRoute"
+      },
+      "replay": {
+        "method": "POST",
+        "path": "/replay",
+        "scope": "globalRoute"
+      },
+      "audit_pii": {
+        "method": "POST",
+        "path": "/audit/pii",
+        "scope": "globalRoute"
+      },
+      "policy_validate": {
+        "method": "POST",
+        "path": "/policy/validate",
+        "scope": "dataRoute"
+      },
+      "retention_apply": {
+        "method": "POST",
+        "path": "/retention/apply",
+        "scope": "globalRoute"
+      },
+      "keys_create": {
+        "method": "POST",
+        "path": "/keys",
+        "scope": "dataRoute"
+      },
+      "keys_revoke": {
+        "method": "DELETE",
+        "path": "/keys/{id}",
+        "scope": "dataRoute"
+      },
+      "keys_revoke_post": {
+        "method": "POST",
+        "path": "/keys/{id}/revoke",
+        "scope": "dataRoute"
+      },
+      "keys_rotate": {
+        "method": "POST",
+        "path": "/keys/{id}/rotate",
+        "scope": "dataRoute"
+      },
+      "delete_event": {
+        "method": "DELETE",
+        "path": "/events/{event_id}",
+        "scope": "dataRoute"
+      },
+      "delete_by_tenant": {
+        "method": "DELETE",
+        "path": "/events/by-tenant/{tenant_id}",
+        "scope": "dataRoute"
+      },
+      "delete_by_user": {
+        "method": "DELETE",
+        "path": "/events/by-user/{user_id}",
+        "scope": "dataRoute"
+      },
+      "dlq_list": {
+        "method": "GET",
+        "path": "/dlq",
+        "scope": "globalRoute"
+      },
+      "dlq_replay_all": {
+        "method": "POST",
+        "path": "/dlq/replay",
+        "scope": "globalRoute"
+      },
+      "dlq_read": {
+        "method": "GET",
+        "path": "/dlq/{id}",
+        "scope": "globalRoute"
+      },
+      "dlq_replay": {
+        "method": "POST",
+        "path": "/dlq/{id}/replay",
+        "scope": "globalRoute"
+      },
+      "dlq_delete": {
+        "method": "DELETE",
+        "path": "/dlq/{id}",
+        "scope": "globalRoute"
+      },
+      "ws_ticket": {
+        "method": "POST",
+        "path": "/ws/ticket",
+        "scope": "dataRoute"
+      },
+      "ws_tail": {
+        "method": "GET",
+        "path": "/ws/tail",
+        "scope": "dataRoute"
+      }
+    }
   },
   "fixtures": {
     "version": "v1",
@@ -469,6 +731,7 @@ pub const CONTRACT_JSON: &str = r#"{
     "loose_schema": "schemas/json/event.loose.schema.json",
     "ingest_schema": "schemas/json/ingest.schema.json",
     "collector_response_schema": "schemas/json/collector-response.schema.json",
+    "collector_routes": "collector-routes.json",
     "manifest": "conformance/manifest.json"
   }
 }"#;
@@ -478,10 +741,12 @@ pub const LOZA_EVENT_VERSION: &str = "v1";
 pub const MAX_EVENT_BYTES: usize = 65536;
 pub const MAX_BATCH_EVENTS: usize = 1000;
 pub const MAX_BATCH_BYTES: usize = 1048576;
+pub const MAX_COLLECTOR_RESPONSE_BYTES: usize = 10485760;
 pub const MAX_ATTRS_DEPTH: usize = 8;
 pub const MAX_ATTR_KEY_LENGTH: usize = 128;
 pub const MAX_ATTR_VALUE_LENGTH: usize = 4096;
 pub const MAX_ERROR_STACK_LENGTH: usize = 16384;
+pub const COLLECTOR_SCOPE_PREFIX: &str = "/collectors/{collector}";
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
 pub const DEFAULT_ENCODING: &str = "gzip";
 pub const DEFAULT_COMPRESSION: bool = true;
@@ -493,6 +758,71 @@ pub const DEFAULT_TOTAL_ATTEMPTS: u32 = 4;
 pub const DEFAULT_BASE_DELAY_MS: u64 = 100;
 pub const DEFAULT_MAX_DELAY_MS: u64 = 30000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CollectorRouteScope {
+    DataRoute,
+    GlobalRoute,
+    Public,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CollectorRoute {
+    pub method: &'static str,
+    pub path: &'static str,
+    pub scope: CollectorRouteScope,
+}
+
+pub const ROUTE_INGEST: CollectorRoute = CollectorRoute { method: "POST", path: "/events", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_INGEST_LEGACY: CollectorRoute = CollectorRoute { method: "POST", path: "/ingest", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_INGEST_BATCH: CollectorRoute = CollectorRoute { method: "POST", path: "/events/batch", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_INGEST_NDJSON: CollectorRoute = CollectorRoute { method: "POST", path: "/events/ndjson", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_VALIDATE: CollectorRoute = CollectorRoute { method: "POST", path: "/validate", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_OTLP_LOGS: CollectorRoute = CollectorRoute { method: "POST", path: "/otlp/logs", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_V1_LOGS: CollectorRoute = CollectorRoute { method: "POST", path: "/v1/logs", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_V1_TRACES: CollectorRoute = CollectorRoute { method: "POST", path: "/v1/traces", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_V1_METRICS: CollectorRoute = CollectorRoute { method: "POST", path: "/v1/metrics", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_HEALTH: CollectorRoute = CollectorRoute { method: "GET", path: "/health", scope: CollectorRouteScope::Public };
+pub const ROUTE_HEALTHZ: CollectorRoute = CollectorRoute { method: "GET", path: "/healthz", scope: CollectorRouteScope::Public };
+pub const ROUTE_READY: CollectorRoute = CollectorRoute { method: "GET", path: "/ready", scope: CollectorRouteScope::Public };
+pub const ROUTE_READYZ: CollectorRoute = CollectorRoute { method: "GET", path: "/readyz", scope: CollectorRouteScope::Public };
+pub const ROUTE_VERSION: CollectorRoute = CollectorRoute { method: "GET", path: "/version", scope: CollectorRouteScope::Public };
+pub const ROUTE_STATUS: CollectorRoute = CollectorRoute { method: "GET", path: "/status", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SINKS_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/sinks", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SINK_GET: CollectorRoute = CollectorRoute { method: "GET", path: "/sinks/{name}", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SINKS_TEST: CollectorRoute = CollectorRoute { method: "POST", path: "/sinks/{name}/test", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_SCHEMA_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/schema", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SCHEMA_FIELDS: CollectorRoute = CollectorRoute { method: "GET", path: "/schema/fields", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SCHEMA_CHECK: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/check", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SCHEMA_DIFF: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/diff", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SCHEMA_PUBLISH: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/publish", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_SCHEMA_BLUEPRINT_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/schema/blueprint", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_SCHEMA_BLUEPRINT_PUBLISH: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/blueprint", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_QUERY: CollectorRoute = CollectorRoute { method: "POST", path: "/query", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_QUERY_LQL: CollectorRoute = CollectorRoute { method: "POST", path: "/lql/query", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DATABASE_CONNECTIONS: CollectorRoute = CollectorRoute { method: "GET", path: "/database/connections", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DATABASE_CONNECTION_TEST: CollectorRoute = CollectorRoute { method: "POST", path: "/database/connections/{name}/test", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DATABASE_QUERY: CollectorRoute = CollectorRoute { method: "POST", path: "/database/query", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_ERROR_GROUPS_TRIAGE_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/error-groups/triage", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_ERROR_GROUP_TRIAGE_UPSERT: CollectorRoute = CollectorRoute { method: "PUT", path: "/error-groups/{fingerprint}/triage", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_TAIL: CollectorRoute = CollectorRoute { method: "GET", path: "/tail", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_REPLAY: CollectorRoute = CollectorRoute { method: "POST", path: "/replay", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_AUDIT_PII: CollectorRoute = CollectorRoute { method: "POST", path: "/audit/pii", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_POLICY_VALIDATE: CollectorRoute = CollectorRoute { method: "POST", path: "/policy/validate", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_RETENTION_APPLY: CollectorRoute = CollectorRoute { method: "POST", path: "/retention/apply", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_KEYS_CREATE: CollectorRoute = CollectorRoute { method: "POST", path: "/keys", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_KEYS_REVOKE: CollectorRoute = CollectorRoute { method: "DELETE", path: "/keys/{id}", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_KEYS_REVOKE_POST: CollectorRoute = CollectorRoute { method: "POST", path: "/keys/{id}/revoke", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_KEYS_ROTATE: CollectorRoute = CollectorRoute { method: "POST", path: "/keys/{id}/rotate", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DELETE_EVENT: CollectorRoute = CollectorRoute { method: "DELETE", path: "/events/{event_id}", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DELETE_BY_TENANT: CollectorRoute = CollectorRoute { method: "DELETE", path: "/events/by-tenant/{tenant_id}", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DELETE_BY_USER: CollectorRoute = CollectorRoute { method: "DELETE", path: "/events/by-user/{user_id}", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_DLQ_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/dlq", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_DLQ_REPLAY_ALL: CollectorRoute = CollectorRoute { method: "POST", path: "/dlq/replay", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_DLQ_READ: CollectorRoute = CollectorRoute { method: "GET", path: "/dlq/{id}", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_DLQ_REPLAY: CollectorRoute = CollectorRoute { method: "POST", path: "/dlq/{id}/replay", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_DLQ_DELETE: CollectorRoute = CollectorRoute { method: "DELETE", path: "/dlq/{id}", scope: CollectorRouteScope::GlobalRoute };
+pub const ROUTE_WS_TICKET: CollectorRoute = CollectorRoute { method: "POST", path: "/ws/ticket", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_WS_TAIL: CollectorRoute = CollectorRoute { method: "GET", path: "/ws/tail", scope: CollectorRouteScope::DataRoute };
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ValidationError { pub field: String, pub code: String, pub message: String, #[serde(default)] pub event_id: String, #[serde(default)] pub retryable: bool }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

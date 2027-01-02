@@ -9,10 +9,74 @@ export const LOZA_INGEST_API_VERSION = "v1";
 export const MAX_EVENT_BYTES = 65536;
 export const MAX_BATCH_EVENTS = 1000;
 export const MAX_BATCH_BYTES = 1048576;
+export const MAX_COLLECTOR_RESPONSE_BYTES = 10485760;
 export const MAX_ATTRS_DEPTH = 8;
 export const MAX_ATTR_KEY_LENGTH = 128;
 export const MAX_ATTR_VALUE_LENGTH = 4096;
 export const MAX_ERROR_STACK_LENGTH = 16384;
+export const COLLECTOR_SCOPE_PREFIX = "/collectors/{collector}";
+
+export type CollectorRouteScope = 'dataRoute' | 'globalRoute' | 'public';
+
+export interface CollectorRoute {
+  readonly method: string;
+  readonly path: string;
+  readonly scope: CollectorRouteScope;
+}
+
+export const COLLECTOR_ROUTES = {
+  ingest: { method: "POST", path: "/events", scope: "dataRoute" },
+  ingest_legacy: { method: "POST", path: "/ingest", scope: "dataRoute" },
+  ingest_batch: { method: "POST", path: "/events/batch", scope: "dataRoute" },
+  ingest_ndjson: { method: "POST", path: "/events/ndjson", scope: "dataRoute" },
+  validate: { method: "POST", path: "/validate", scope: "dataRoute" },
+  otlp_logs: { method: "POST", path: "/otlp/logs", scope: "dataRoute" },
+  v1_logs: { method: "POST", path: "/v1/logs", scope: "dataRoute" },
+  v1_traces: { method: "POST", path: "/v1/traces", scope: "dataRoute" },
+  v1_metrics: { method: "POST", path: "/v1/metrics", scope: "dataRoute" },
+  health: { method: "GET", path: "/health", scope: "public" },
+  healthz: { method: "GET", path: "/healthz", scope: "public" },
+  ready: { method: "GET", path: "/ready", scope: "public" },
+  readyz: { method: "GET", path: "/readyz", scope: "public" },
+  version: { method: "GET", path: "/version", scope: "public" },
+  status: { method: "GET", path: "/status", scope: "dataRoute" },
+  sinks_list: { method: "GET", path: "/sinks", scope: "dataRoute" },
+  sink_get: { method: "GET", path: "/sinks/{name}", scope: "dataRoute" },
+  sinks_test: { method: "POST", path: "/sinks/{name}/test", scope: "globalRoute" },
+  schema_list: { method: "GET", path: "/schema", scope: "dataRoute" },
+  schema_fields: { method: "GET", path: "/schema/fields", scope: "dataRoute" },
+  schema_check: { method: "POST", path: "/schema/check", scope: "dataRoute" },
+  schema_diff: { method: "POST", path: "/schema/diff", scope: "dataRoute" },
+  schema_publish: { method: "POST", path: "/schema/publish", scope: "globalRoute" },
+  schema_blueprint_list: { method: "GET", path: "/schema/blueprint", scope: "dataRoute" },
+  schema_blueprint_publish: { method: "POST", path: "/schema/blueprint", scope: "globalRoute" },
+  query: { method: "POST", path: "/query", scope: "dataRoute" },
+  query_lql: { method: "POST", path: "/lql/query", scope: "dataRoute" },
+  database_connections: { method: "GET", path: "/database/connections", scope: "dataRoute" },
+  database_connection_test: { method: "POST", path: "/database/connections/{name}/test", scope: "dataRoute" },
+  database_query: { method: "POST", path: "/database/query", scope: "dataRoute" },
+  error_groups_triage_list: { method: "GET", path: "/error-groups/triage", scope: "dataRoute" },
+  error_group_triage_upsert: { method: "PUT", path: "/error-groups/{fingerprint}/triage", scope: "dataRoute" },
+  tail: { method: "GET", path: "/tail", scope: "dataRoute" },
+  replay: { method: "POST", path: "/replay", scope: "globalRoute" },
+  audit_pii: { method: "POST", path: "/audit/pii", scope: "globalRoute" },
+  policy_validate: { method: "POST", path: "/policy/validate", scope: "dataRoute" },
+  retention_apply: { method: "POST", path: "/retention/apply", scope: "globalRoute" },
+  keys_create: { method: "POST", path: "/keys", scope: "dataRoute" },
+  keys_revoke: { method: "DELETE", path: "/keys/{id}", scope: "dataRoute" },
+  keys_revoke_post: { method: "POST", path: "/keys/{id}/revoke", scope: "dataRoute" },
+  keys_rotate: { method: "POST", path: "/keys/{id}/rotate", scope: "dataRoute" },
+  delete_event: { method: "DELETE", path: "/events/{event_id}", scope: "dataRoute" },
+  delete_by_tenant: { method: "DELETE", path: "/events/by-tenant/{tenant_id}", scope: "dataRoute" },
+  delete_by_user: { method: "DELETE", path: "/events/by-user/{user_id}", scope: "dataRoute" },
+  dlq_list: { method: "GET", path: "/dlq", scope: "globalRoute" },
+  dlq_replay_all: { method: "POST", path: "/dlq/replay", scope: "globalRoute" },
+  dlq_read: { method: "GET", path: "/dlq/{id}", scope: "globalRoute" },
+  dlq_replay: { method: "POST", path: "/dlq/{id}/replay", scope: "globalRoute" },
+  dlq_delete: { method: "DELETE", path: "/dlq/{id}", scope: "globalRoute" },
+  ws_ticket: { method: "POST", path: "/ws/ticket", scope: "dataRoute" },
+  ws_tail: { method: "GET", path: "/ws/tail", scope: "dataRoute" },
+} as const satisfies Record<string, CollectorRoute>;
 
 export const TRANSPORT_DEFAULTS = {
   defaultContentType: "application/json",

@@ -10,16 +10,18 @@ import (
 )
 
 const (
-	LOZASpecVersion      = "v1"
-	LOZAEventVersion     = "v1"
-	LOZAIngestAPIVersion = "v1"
-	MaxEventBytes        = 65536
-	MaxBatchEvents       = 1000
-	MaxBatchBytes        = 1048576
-	MaxAttrsDepth        = 8
-	MaxAttrKeyLength     = 128
-	MaxAttrValueLength   = 4096
-	MaxErrorStackLength  = 16384
+	LOZASpecVersion           = "v1"
+	LOZAEventVersion          = "v1"
+	LOZAIngestAPIVersion      = "v1"
+	MaxEventBytes             = 65536
+	MaxBatchEvents            = 1000
+	MaxBatchBytes             = 1048576
+	MaxCollectorResponseBytes = 10485760
+	MaxAttrsDepth             = 8
+	MaxAttrKeyLength          = 128
+	MaxAttrValueLength        = 4096
+	MaxErrorStackLength       = 16384
+	CollectorScopePrefix      = "/collectors/{collector}"
 
 	DefaultContentType     = "application/json"
 	DefaultEncoding        = "gzip"
@@ -33,6 +35,128 @@ const (
 	DefaultMaxDelayMS      = 30000
 	DefaultTimeoutMS       = 5000
 )
+
+type CollectorRouteScope string
+
+const (
+	CollectorRouteScopeData   CollectorRouteScope = "dataRoute"
+	CollectorRouteScopeGlobal CollectorRouteScope = "globalRoute"
+	CollectorRouteScopePublic CollectorRouteScope = "public"
+)
+
+type CollectorRoute struct {
+	Method string
+	Path   string
+	Scope  CollectorRouteScope
+}
+
+var (
+	RouteIngest                 = CollectorRoute{Method: "POST", Path: "/events", Scope: CollectorRouteScopeData}
+	RouteIngestLegacy           = CollectorRoute{Method: "POST", Path: "/ingest", Scope: CollectorRouteScopeData}
+	RouteIngestBatch            = CollectorRoute{Method: "POST", Path: "/events/batch", Scope: CollectorRouteScopeData}
+	RouteIngestNDJSON           = CollectorRoute{Method: "POST", Path: "/events/ndjson", Scope: CollectorRouteScopeData}
+	RouteValidate               = CollectorRoute{Method: "POST", Path: "/validate", Scope: CollectorRouteScopeData}
+	RouteOTLPLogs               = CollectorRoute{Method: "POST", Path: "/otlp/logs", Scope: CollectorRouteScopeData}
+	RouteV1Logs                 = CollectorRoute{Method: "POST", Path: "/v1/logs", Scope: CollectorRouteScopeData}
+	RouteV1Traces               = CollectorRoute{Method: "POST", Path: "/v1/traces", Scope: CollectorRouteScopeData}
+	RouteV1Metrics              = CollectorRoute{Method: "POST", Path: "/v1/metrics", Scope: CollectorRouteScopeData}
+	RouteHealth                 = CollectorRoute{Method: "GET", Path: "/health", Scope: CollectorRouteScopePublic}
+	RouteHealthz                = CollectorRoute{Method: "GET", Path: "/healthz", Scope: CollectorRouteScopePublic}
+	RouteReady                  = CollectorRoute{Method: "GET", Path: "/ready", Scope: CollectorRouteScopePublic}
+	RouteReadyz                 = CollectorRoute{Method: "GET", Path: "/readyz", Scope: CollectorRouteScopePublic}
+	RouteVersion                = CollectorRoute{Method: "GET", Path: "/version", Scope: CollectorRouteScopePublic}
+	RouteStatus                 = CollectorRoute{Method: "GET", Path: "/status", Scope: CollectorRouteScopeData}
+	RouteSinksList              = CollectorRoute{Method: "GET", Path: "/sinks", Scope: CollectorRouteScopeData}
+	RouteSinkGet                = CollectorRoute{Method: "GET", Path: "/sinks/{name}", Scope: CollectorRouteScopeData}
+	RouteSinksTest              = CollectorRoute{Method: "POST", Path: "/sinks/{name}/test", Scope: CollectorRouteScopeGlobal}
+	RouteSchemaList             = CollectorRoute{Method: "GET", Path: "/schema", Scope: CollectorRouteScopeData}
+	RouteSchemaFields           = CollectorRoute{Method: "GET", Path: "/schema/fields", Scope: CollectorRouteScopeData}
+	RouteSchemaCheck            = CollectorRoute{Method: "POST", Path: "/schema/check", Scope: CollectorRouteScopeData}
+	RouteSchemaDiff             = CollectorRoute{Method: "POST", Path: "/schema/diff", Scope: CollectorRouteScopeData}
+	RouteSchemaPublish          = CollectorRoute{Method: "POST", Path: "/schema/publish", Scope: CollectorRouteScopeGlobal}
+	RouteSchemaBlueprintList    = CollectorRoute{Method: "GET", Path: "/schema/blueprint", Scope: CollectorRouteScopeData}
+	RouteSchemaBlueprintPublish = CollectorRoute{Method: "POST", Path: "/schema/blueprint", Scope: CollectorRouteScopeGlobal}
+	RouteQuery                  = CollectorRoute{Method: "POST", Path: "/query", Scope: CollectorRouteScopeData}
+	RouteQueryLQL               = CollectorRoute{Method: "POST", Path: "/lql/query", Scope: CollectorRouteScopeData}
+	RouteDatabaseConnections    = CollectorRoute{Method: "GET", Path: "/database/connections", Scope: CollectorRouteScopeData}
+	RouteDatabaseConnectionTest = CollectorRoute{Method: "POST", Path: "/database/connections/{name}/test", Scope: CollectorRouteScopeData}
+	RouteDatabaseQuery          = CollectorRoute{Method: "POST", Path: "/database/query", Scope: CollectorRouteScopeData}
+	RouteErrorGroupsTriageList  = CollectorRoute{Method: "GET", Path: "/error-groups/triage", Scope: CollectorRouteScopeData}
+	RouteErrorGroupTriageUpsert = CollectorRoute{Method: "PUT", Path: "/error-groups/{fingerprint}/triage", Scope: CollectorRouteScopeData}
+	RouteTail                   = CollectorRoute{Method: "GET", Path: "/tail", Scope: CollectorRouteScopeData}
+	RouteReplay                 = CollectorRoute{Method: "POST", Path: "/replay", Scope: CollectorRouteScopeGlobal}
+	RouteAuditPII               = CollectorRoute{Method: "POST", Path: "/audit/pii", Scope: CollectorRouteScopeGlobal}
+	RoutePolicyValidate         = CollectorRoute{Method: "POST", Path: "/policy/validate", Scope: CollectorRouteScopeData}
+	RouteRetentionApply         = CollectorRoute{Method: "POST", Path: "/retention/apply", Scope: CollectorRouteScopeGlobal}
+	RouteKeysCreate             = CollectorRoute{Method: "POST", Path: "/keys", Scope: CollectorRouteScopeData}
+	RouteKeysRevoke             = CollectorRoute{Method: "DELETE", Path: "/keys/{id}", Scope: CollectorRouteScopeData}
+	RouteKeysRevokePost         = CollectorRoute{Method: "POST", Path: "/keys/{id}/revoke", Scope: CollectorRouteScopeData}
+	RouteKeysRotate             = CollectorRoute{Method: "POST", Path: "/keys/{id}/rotate", Scope: CollectorRouteScopeData}
+	RouteDeleteEvent            = CollectorRoute{Method: "DELETE", Path: "/events/{event_id}", Scope: CollectorRouteScopeData}
+	RouteDeleteByTenant         = CollectorRoute{Method: "DELETE", Path: "/events/by-tenant/{tenant_id}", Scope: CollectorRouteScopeData}
+	RouteDeleteByUser           = CollectorRoute{Method: "DELETE", Path: "/events/by-user/{user_id}", Scope: CollectorRouteScopeData}
+	RouteDLQList                = CollectorRoute{Method: "GET", Path: "/dlq", Scope: CollectorRouteScopeGlobal}
+	RouteDLQReplayAll           = CollectorRoute{Method: "POST", Path: "/dlq/replay", Scope: CollectorRouteScopeGlobal}
+	RouteDLQRead                = CollectorRoute{Method: "GET", Path: "/dlq/{id}", Scope: CollectorRouteScopeGlobal}
+	RouteDLQReplay              = CollectorRoute{Method: "POST", Path: "/dlq/{id}/replay", Scope: CollectorRouteScopeGlobal}
+	RouteDLQDelete              = CollectorRoute{Method: "DELETE", Path: "/dlq/{id}", Scope: CollectorRouteScopeGlobal}
+	RouteWSTicket               = CollectorRoute{Method: "POST", Path: "/ws/ticket", Scope: CollectorRouteScopeData}
+	RouteWSTail                 = CollectorRoute{Method: "GET", Path: "/ws/tail", Scope: CollectorRouteScopeData}
+)
+
+var CollectorRoutes = map[string]CollectorRoute{
+	"ingest":                    RouteIngest,
+	"ingest_legacy":             RouteIngestLegacy,
+	"ingest_batch":              RouteIngestBatch,
+	"ingest_ndjson":             RouteIngestNDJSON,
+	"validate":                  RouteValidate,
+	"otlp_logs":                 RouteOTLPLogs,
+	"v1_logs":                   RouteV1Logs,
+	"v1_traces":                 RouteV1Traces,
+	"v1_metrics":                RouteV1Metrics,
+	"health":                    RouteHealth,
+	"healthz":                   RouteHealthz,
+	"ready":                     RouteReady,
+	"readyz":                    RouteReadyz,
+	"version":                   RouteVersion,
+	"status":                    RouteStatus,
+	"sinks_list":                RouteSinksList,
+	"sink_get":                  RouteSinkGet,
+	"sinks_test":                RouteSinksTest,
+	"schema_list":               RouteSchemaList,
+	"schema_fields":             RouteSchemaFields,
+	"schema_check":              RouteSchemaCheck,
+	"schema_diff":               RouteSchemaDiff,
+	"schema_publish":            RouteSchemaPublish,
+	"schema_blueprint_list":     RouteSchemaBlueprintList,
+	"schema_blueprint_publish":  RouteSchemaBlueprintPublish,
+	"query":                     RouteQuery,
+	"query_lql":                 RouteQueryLQL,
+	"database_connections":      RouteDatabaseConnections,
+	"database_connection_test":  RouteDatabaseConnectionTest,
+	"database_query":            RouteDatabaseQuery,
+	"error_groups_triage_list":  RouteErrorGroupsTriageList,
+	"error_group_triage_upsert": RouteErrorGroupTriageUpsert,
+	"tail":                      RouteTail,
+	"replay":                    RouteReplay,
+	"audit_pii":                 RouteAuditPII,
+	"policy_validate":           RoutePolicyValidate,
+	"retention_apply":           RouteRetentionApply,
+	"keys_create":               RouteKeysCreate,
+	"keys_revoke":               RouteKeysRevoke,
+	"keys_revoke_post":          RouteKeysRevokePost,
+	"keys_rotate":               RouteKeysRotate,
+	"delete_event":              RouteDeleteEvent,
+	"delete_by_tenant":          RouteDeleteByTenant,
+	"delete_by_user":            RouteDeleteByUser,
+	"dlq_list":                  RouteDLQList,
+	"dlq_replay_all":            RouteDLQReplayAll,
+	"dlq_read":                  RouteDLQRead,
+	"dlq_replay":                RouteDLQReplay,
+	"dlq_delete":                RouteDLQDelete,
+	"ws_ticket":                 RouteWSTicket,
+	"ws_tail":                   RouteWSTail,
+}
 
 var rfc3339Pattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))$`)
 

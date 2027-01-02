@@ -123,10 +123,15 @@ def build_contract(spec_root: Path) -> dict[str, Any]:
         spec_root / "conformance" / "manifest.json",
         spec_root / "examples" / "golden" / "manifest.json",
     )
+    collector_routes_path = first_existing(
+        spec_root / "collector-routes.json",
+        Path(__file__).resolve().parents[1] / "collector-routes.json",
+    )
 
     event_schema = load_json(event_schema_path)
     ingest_schema = load_json(ingest_schema_path)
     collector_response_schema = load_json(collector_response_path)
+    collector_routes = load_json(collector_routes_path)
     product_version = _load_product_version(spec_root)
     manifest = normalize_manifest(load_json(manifest_path))
     manifest["product_version"] = product_version
@@ -274,11 +279,13 @@ def build_contract(spec_root: Path) -> dict[str, Any]:
             "max_event_size_bytes": 65536,
             "max_batch_events": 1000,
             "max_batch_size_bytes": 1048576,
+            "max_collector_response_bytes": collector_routes["max_response_bytes"],
             "max_attrs_depth": 8,
             "max_attr_key_length": 128,
             "max_attr_value_length": 4096,
             "max_error_stack_length": 16384,
         },
+        "collector_routes": collector_routes,
         "fixtures": manifest,
         "paths": {
             "event_schema": str(event_schema_path.relative_to(spec_root)).replace("\\", "/"),
@@ -286,6 +293,11 @@ def build_contract(spec_root: Path) -> dict[str, Any]:
             "loose_schema": str(loose_schema_path.relative_to(spec_root)).replace("\\", "/"),
             "ingest_schema": str(ingest_schema_path.relative_to(spec_root)).replace("\\", "/"),
             "collector_response_schema": str(collector_response_path.relative_to(spec_root)).replace("\\", "/"),
+            "collector_routes": (
+                str(collector_routes_path.relative_to(spec_root)).replace("\\", "/")
+                if collector_routes_path.is_relative_to(spec_root)
+                else "collector-routes.json"
+            ),
             "manifest": str(manifest_path.relative_to(spec_root)).replace("\\", "/"),
         },
     }

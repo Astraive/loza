@@ -7,11 +7,57 @@ def _go_list(values: list[str]) -> str:
     return ", ".join(f'"{value}"' for value in values)
 
 
+def _go_camel(name: str) -> str:
+    acronyms = {"dlq": "DLQ", "lql": "LQL", "otlp": "OTLP", "pii": "PII", "ws": "WS", "ndjson": "NDJSON", "id": "ID"}
+    return "".join(acronyms.get(part, part.capitalize()) for part in name.split("_"))
+
+
+def _render_go_collector_routes(collector_routes: dict[str, Any]) -> str:
+    routes = collector_routes["routes"]
+    lines = [
+        'type CollectorRouteScope string',
+        '',
+        'const (',
+        '\tCollectorRouteScopeData   CollectorRouteScope = "dataRoute"',
+        '\tCollectorRouteScopeGlobal CollectorRouteScope = "globalRoute"',
+        '\tCollectorRouteScopePublic CollectorRouteScope = "public"',
+        ')',
+        '',
+        'type CollectorRoute struct {',
+        '\tMethod string',
+        '\tPath   string',
+        '\tScope  CollectorRouteScope',
+        '}',
+        '',
+        'var (',
+    ]
+    scope_const = {
+        "dataRoute": "CollectorRouteScopeData",
+        "globalRoute": "CollectorRouteScopeGlobal",
+        "public": "CollectorRouteScopePublic",
+    }
+    for key, spec in routes.items():
+        ident = "Route" + _go_camel(key)
+        lines.append(
+            f'\t{ident} = CollectorRoute{{Method: "{spec["method"]}", Path: "{spec["path"]}", Scope: {scope_const[spec["scope"]]}}}'
+        )
+    lines.append(')')
+    lines.append('')
+    lines.append('var CollectorRoutes = map[string]CollectorRoute{')
+    for key in routes:
+        ident = "Route" + _go_camel(key)
+        lines.append(f'\t"{key}": {ident},')
+    lines.append('}')
+    return "\n".join(lines)
+
+
 def render_go_contract(contract: dict[str, Any]) -> str:
     enums = contract["enums"]
     top_level_fields = contract["allowed_top_level_fields"]
     collector_statuses = contract["collector_statuses"]
     collector_statuses_text = ", ".join(collector_statuses)
+    collector_routes = contract["collector_routes"]
+    collector_routes_block = _render_go_collector_routes(collector_routes)
     return f'''package contract
 
 import (
@@ -27,13 +73,15 @@ const (
 \tLOZASpecVersion      = "{contract["spec_version"]}"
 \tLOZAEventVersion     = "{contract["event_version"]}"
 \tLOZAIngestAPIVersion = "{contract["api_version"]}"
-\tMaxEventBytes        = {contract["limits"]["max_event_size_bytes"]}
-\tMaxBatchEvents       = {contract["limits"]["max_batch_events"]}
-\tMaxBatchBytes        = {contract["limits"]["max_batch_size_bytes"]}
-\tMaxAttrsDepth        = {contract["limits"]["max_attrs_depth"]}
-\tMaxAttrKeyLength     = {contract["limits"]["max_attr_key_length"]}
-\tMaxAttrValueLength   = {contract["limits"]["max_attr_value_length"]}
-\tMaxErrorStackLength  = {contract["limits"]["max_error_stack_length"]}
+\tMaxEventBytes             = {contract["limits"]["max_event_size_bytes"]}
+\tMaxBatchEvents            = {contract["limits"]["max_batch_events"]}
+\tMaxBatchBytes             = {contract["limits"]["max_batch_size_bytes"]}
+\tMaxCollectorResponseBytes = {contract["limits"]["max_collector_response_bytes"]}
+\tMaxAttrsDepth             = {contract["limits"]["max_attrs_depth"]}
+\tMaxAttrKeyLength          = {contract["limits"]["max_attr_key_length"]}
+\tMaxAttrValueLength        = {contract["limits"]["max_attr_value_length"]}
+\tMaxErrorStackLength       = {contract["limits"]["max_error_stack_length"]}
+\tCollectorScopePrefix      = "{collector_routes["scope_prefix"]}"
 
 \tDefaultContentType     = "{contract["transport"]["default_content_type"]}"
 \tDefaultEncoding        = "{contract["transport"]["default_encoding"]}"
@@ -47,6 +95,8 @@ const (
 \tDefaultMaxDelayMS      = {contract["transport"]["default_max_delay_ms"]}
 \tDefaultTimeoutMS       = {contract["transport"]["default_timeout_ms"]}
 )
+
+{collector_routes_block}
 
 var rfc3339Pattern = regexp.MustCompile(`^(\\d{{4}}-\\d{{2}}-\\d{{2}}T\\d{{2}}:\\d{{2}}:\\d{{2}}(?:\\.\\d+)?(?:Z|[+-]\\d{{2}}:\\d{{2}}))$`)
 

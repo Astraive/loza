@@ -287,6 +287,7 @@
     "max_event_size_bytes": 65536,
     "max_batch_events": 1000,
     "max_batch_size_bytes": 1048576,
+    "max_collector_response_bytes": 10485760,
     "max_attrs_depth": 8,
     "max_attr_key_length": 128,
     "max_attr_value_length": 4096,

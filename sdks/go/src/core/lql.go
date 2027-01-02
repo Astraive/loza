@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+
+	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
 // QueryResult holds the result of a query against the collector.
@@ -82,7 +84,7 @@ func (c *CollectorClient) QueryLQL(ctx context.Context, lql string, options ...L
 	if err != nil {
 		return nil, fmt.Errorf("lql: marshal: %w", err)
 	}
-	raw, status, err := c.doWithStatus(ctx, "POST", c.collectorPath("/lql/query"), body)
+	raw, status, err := c.doWithStatus(ctx, speccontract.RouteQueryLQL.Method, c.routePath(speccontract.RouteQueryLQL, speccontract.RouteQueryLQL.Path), body)
 	if err != nil {
 		var response struct {
 			Error       string          `json:"error,omitempty"`
@@ -115,7 +117,7 @@ func (c *CollectorClient) QuerySQL(ctx context.Context, engine, sql string) (*Qu
 	if err != nil {
 		return nil, fmt.Errorf("query: marshal: %w", err)
 	}
-	raw, err := c.do(ctx, "POST", "/query", body)
+	raw, err := c.do(ctx, speccontract.RouteQuery.Method, c.routePath(speccontract.RouteQuery, speccontract.RouteQuery.Path), body)
 	if err != nil {
 		return nil, err
 	}
