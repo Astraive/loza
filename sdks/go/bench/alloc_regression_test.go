@@ -31,8 +31,9 @@ func TestAllocationCeilings(t *testing.T) {
 			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		})
-		// Baseline before optimization was 29 allocs/op; optimized is 17 allocs/op (~19 under -race).
-		const maxAllocs = 22
+		// Baseline before optimization was 29 allocs/op (17 before pooled attr arena);
+		// optimized is 11 allocs/op (~13 under -race).
+		const maxAllocs = 16
 		if allocs > maxAllocs {
 			t.Fatalf("Encoder allocs/op = %.1f, want <= %d (baseline was 29)", allocs, maxAllocs)
 		}
@@ -68,8 +69,9 @@ func TestAllocationCeilings(t *testing.T) {
 			_ = loza.Finish(ctx, "success")
 			_ = loza.Emit(ctx)
 		})
-		// Baseline before optimization was 43 allocs/op; optimized is 24 allocs/op (~26 under -race).
-		const maxAllocs = 30
+		// Baseline before optimization was 43 allocs/op (24 before pooled attr arena);
+		// optimized is 16 allocs/op (~18 under -race).
+		const maxAllocs = 22
 		if allocs > maxAllocs {
 			t.Fatalf("EmitWithAuthAndAttrs allocs/op = %.1f, want <= %d (baseline was 43)", allocs, maxAllocs)
 		}

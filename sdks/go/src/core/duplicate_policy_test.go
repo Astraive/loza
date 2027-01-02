@@ -220,3 +220,91 @@ func TestDeprecatedDuplicateFieldPolicyCompatibility(t *testing.T) {
 		}
 	})
 }
+
+func TestApplyDuplicateFieldPolicyInPlaceCompactionAndNonMutation(t *testing.T) {
+	t.Run("ErrorOnDuplicateDoesNotMutateAttrs", func(t *testing.T) {
+		backing := []Attr{
+			String("custom.a", "1"),
+			String("service", "dup"),
+			String("custom.b", "2"),
+		}
+		ev := &Event{Attrs: backing}
+		err := applyDuplicateFieldPolicy(ev, ErrorOnDuplicate)
+		if err == nil {
+			t.Fatal("expected DuplicateFieldError, got nil")
+		}
+		if len(ev.Attrs) != 3 || ev.Attrs[0].Key != "custom.a" || ev.Attrs[1].Key != "service" || ev.Attrs[2].Key != "custom.b" {
+			t.Fatalf("ev.Attrs was mutated on ErrorOnDuplicate: %#v", ev.Attrs)
+		}
+	})
+
+	t.Run("CanonicalWinsCompactsInPlaceAndClearsTail", func(t *testing.T) {
+		backing := make([]Attr, 4)
+		backing[0] = String("custom.a", "1")
+		backing[1] = String("service", "dup1")
+		backing[2] = String("custom.b", "2")
+		backing[3] = String("method", "dup2")
+		ev := &Event{Attrs: backing}
+
+		if err := applyDuplicateFieldPolicy(ev, CanonicalWins); err != nil {
+			t.Fatalf("applyDuplicateFieldPolicy: %v", err)
+		}
+		if len(ev.Attrs) != 2 || ev.Attrs[0].Key != "custom.a" || ev.Attrs[1].Key != "custom.b" {
+			t.Fatalf("Attrs = %#v, want [custom.a custom.b]", ev.Attrs)
+		}
+		// Backing array tail slots must be zeroed so dropped strings/values are not retained.
+		for i := 2; i < len(backing); i++ {
+			if backing[i] != (Attr{}) {
+				t.Fatalf("backing[%d] = %#v, want zero Attr", i, backing[i])
+			}
+		}
+	})
+
+	t.Run("UserWinsCompactsInPlaceAndClearsTail", func(t *testing.T) {
+		backing := make([]Attr, 3)
+		backing[0] = String("custom.a", "1")
+		backing[1] = String("service", "override-svc")
+		backing[2] = String("custom.b", "2")
+		ev := &Event{Service: "orig", Attrs: backing}
+
+		if err := applyDuplicateFieldPolicy(ev, UserWins); err != nil {
+			t.Fatalf("applyDuplicateFieldPolicy: %v", err)
+		}
+		if ev.Service != "override-svc" {
+			t.Fatalf("Service = %q, want override-svc", ev.Service)
+		}
+		if len(ev.Attrs) != 2 || ev.Attrs[0].Key != "custom.a" || ev.Attrs[1].Key != "custom.b" {
+			t.Fatalf("Attrs = %#v, want [custom.a custom.b]", ev.Attrs)
+		}
+		if backing[2] != (Attr{}) {
+			t.Fatalf("backing[2] = %#v, want zero Attr", backing[2])
+		}
+	})
+
+	t.Run("ZeroAllocsWhenNoCanonicalKeyOrKeepBoth", func(t *testing.T) {
+		ev := &Event{
+			Attrs: []Attr{
+				String("user.id", "u-1"),
+				String("payment.provider", "stripe"),
+			},
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			if err := applyDuplicateFieldPolicy(ev, CanonicalWins); err != nil {
+				t.Fatalf("CanonicalWins: %v", err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("CanonicalWins without canonical keys allocs = %.1f, want 0", allocs)
+		}
+
+		evWithCanonical := &Event{
+			Attrs: []Attr{String("service", "svc"), String("user.id", "u-1")},
+		}
+		if allocs := testing.AllocsPerRun(50, func() {
+			if err := applyDuplicateFieldPolicy(evWithCanonical, KeepBoth); err != nil {
+				t.Fatalf("KeepBoth: %v", err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("KeepBoth allocs = %.1f, want 0", allocs)
+		}
+	})
+}

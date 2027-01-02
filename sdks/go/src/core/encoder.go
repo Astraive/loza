@@ -37,11 +37,11 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 	ev.MuLock()
 	defer ev.MuUnlock()
 
-	var w *jsonenc.Writer
+	var w jsonenc.Writer
 	if e.Pretty {
-		w = jsonenc.New(pool.Get())
+		w = jsonenc.NewWriter(pool.Get())
 	} else {
-		w = jsonenc.New(dst)
+		w = jsonenc.NewWriter(dst)
 	}
 	w.BeginObject()
 
@@ -154,28 +154,66 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 		w.AppendInt64Field("status_code", int64(ev.StatusCode))
 	}
 
-	attrs := attrsToMap(ev.Attrs, e.ExpandDotKeys)
-	if attrs != nil {
-		httpGroup, userGroup, tenantGroup, resourceGroup, extraAttrs := partitionStructuredAttrs(attrs)
-		if httpPayload := mergeHTTPPayload(httpGroup, ev.Method, ev.Path, ev.Route, ev.StatusCode); len(httpPayload) > 0 {
-			e.appendMapField(w, "http", httpPayload)
+	// 14. structured groups (http, user, tenant, resource) and remaining attrs
+	var arena *attrArena
+	hasCanonicalHTTP := ev.Method != "" || ev.Path != "" || ev.Route != "" || ev.StatusCode != 0
+	if len(ev.Attrs) > 0 {
+		arena = getAttrArena()
+		root := arena.initRoot()
+		arena.insertAttrs(root, ev.Attrs, e.ExpandDotKeys, 0)
+
+		httpIdx, userIdx, tenantIdx, resourceIdx := int32(-1), int32(-1), int32(-1), int32(-1)
+		hasExtra := false
+		for idx := arena.nodes[root].firstChild; idx >= 0; idx = arena.nodes[idx].nextSib {
+			switch arena.nodes[idx].key {
+			case "http":
+				httpIdx = idx
+			case "user":
+				userIdx = idx
+			case "tenant":
+				tenantIdx = idx
+			case "resource":
+				resourceIdx = idx
+			default:
+				hasExtra = true
+			}
 		}
-		if isNonEmptyMap(userGroup) {
-			e.appendMapField(w, "user", userGroup)
+
+		hasHTTPAttrs := arena.nodeIsNonEmptyObject(httpIdx)
+		if hasCanonicalHTTP || hasHTTPAttrs {
+			w.AppendKey("http")
+			w.BeginObject()
+			if hasHTTPAttrs {
+				e.appendArenaHTTPChildren(&w, arena, httpIdx, ev.Method, ev.Path, ev.Route, ev.StatusCode)
+			}
+			appendCanonicalHTTPFields(&w, ev.Method, ev.Path, ev.Route, ev.StatusCode)
+			w.EndObject()
 		}
-		if isNonEmptyMap(tenantGroup) {
-			e.appendMapField(w, "tenant", tenantGroup)
+		if arena.nodeIsNonEmptyObject(userIdx) {
+			e.appendArenaObjectField(&w, "user", arena, userIdx)
 		}
-		if isNonEmptyMap(resourceGroup) {
-			e.appendMapField(w, "resource", resourceGroup)
+		if arena.nodeIsNonEmptyObject(tenantIdx) {
+			e.appendArenaObjectField(&w, "tenant", arena, tenantIdx)
 		}
-		if isNonEmptyMap(extraAttrs) {
-			e.appendMapField(w, "attrs", extraAttrs)
+		if arena.nodeIsNonEmptyObject(resourceIdx) {
+			e.appendArenaObjectField(&w, "resource", arena, resourceIdx)
 		}
-	} else if ev.Method != "" || ev.Path != "" || ev.Route != "" || ev.StatusCode != 0 {
-		if httpPayload := mergeHTTPPayload(nil, ev.Method, ev.Path, ev.Route, ev.StatusCode); len(httpPayload) > 0 {
-			e.appendMapField(w, "http", httpPayload)
+		if hasExtra {
+			w.AppendKey("attrs")
+			w.BeginObject()
+			for idx := arena.nodes[root].firstChild; idx >= 0; idx = arena.nodes[idx].nextSib {
+				if idx == httpIdx || idx == userIdx || idx == tenantIdx || idx == resourceIdx {
+					continue
+				}
+				e.appendArenaNode(&w, arena, idx)
+			}
+			w.EndObject()
 		}
+	} else if hasCanonicalHTTP {
+		w.AppendKey("http")
+		w.BeginObject()
+		appendCanonicalHTTPFields(&w, ev.Method, ev.Path, ev.Route, ev.StatusCode)
+		w.EndObject()
 	}
 
 	// 15. error
@@ -209,7 +247,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			w.BeginObject()
 			w.AppendStringField("name", cp.Name)
 			w.AppendInt64Field("at_ms", cp.AtMS)
-			e.appendMapEntries(w, attrsToMap(cp.Attrs, e.ExpandDotKeys))
+			arena = e.appendItemAttrs(&w, arena, cp.Attrs)
 			w.EndObject()
 		}
 		w.EndArray()
@@ -231,7 +269,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			w.AppendInt64Field("started_at_ms", p.StartedAtMS)
 			w.AppendInt64Field("ended_at_ms", p.EndedAtMS)
 			w.AppendInt64Field("duration_ms", p.DurationMS)
-			e.appendMapEntries(w, attrsToMap(p.Attrs, e.ExpandDotKeys))
+			arena = e.appendItemAttrs(&w, arena, p.Attrs)
 			w.EndObject()
 		}
 		w.EndArray()
@@ -252,7 +290,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			w.AppendInt64Field("started_at_ms", g.StartedAtMS)
 			w.AppendInt64Field("ended_at_ms", g.EndedAtMS)
 			w.AppendInt64Field("duration_ms", g.DurationMS)
-			e.appendMapEntries(w, attrsToMap(g.Attrs, e.ExpandDotKeys))
+			arena = e.appendItemAttrs(&w, arena, g.Attrs)
 			w.EndObject()
 		}
 		w.EndArray()
@@ -271,10 +309,14 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			if t.StatusCode != 0 {
 				w.AppendInt64Field("status_code", int64(t.StatusCode))
 			}
-			e.appendMapEntries(w, attrsToMap(t.Attrs, e.ExpandDotKeys))
+			arena = e.appendItemAttrs(&w, arena, t.Attrs)
 			w.EndObject()
 		}
 		w.EndArray()
+	}
+
+	if arena != nil {
+		putAttrArena(arena)
 	}
 
 	w.EndObject()
@@ -288,6 +330,104 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 	}
 	w.Newline()
 	return w.Bytes(), nil
+}
+
+func appendCanonicalHTTPFields(w *jsonenc.Writer, method, path, route string, statusCode int) {
+	if method != "" {
+		w.AppendStringField("method", method)
+	}
+	if path != "" {
+		w.AppendStringField("path", path)
+	}
+	if route != "" {
+		w.AppendStringField("route", route)
+	}
+	if statusCode != 0 {
+		w.AppendInt64Field("status_code", int64(statusCode))
+	}
+}
+
+func isCanonicalHTTPFieldOverridden(key, method, path, route string, statusCode int) bool {
+	switch key {
+	case "method":
+		return method != ""
+	case "path":
+		return path != ""
+	case "route":
+		return route != ""
+	case "status_code":
+		return statusCode != 0
+	default:
+		return false
+	}
+}
+
+func (e *JSONEventEncoder) appendArenaHTTPChildren(w *jsonenc.Writer, a *attrArena, idx int32, method, path, route string, statusCode int) {
+	n := &a.nodes[idx]
+	if n.isObject {
+		for child := n.firstChild; child >= 0; child = a.nodes[child].nextSib {
+			if isCanonicalHTTPFieldOverridden(a.nodes[child].key, method, path, route, statusCode) {
+				continue
+			}
+			e.appendArenaNode(w, a, child)
+		}
+		return
+	}
+	if m, ok := n.val.(map[string]any); ok {
+		for k, v := range m {
+			if isCanonicalHTTPFieldOverridden(k, method, path, route, statusCode) {
+				continue
+			}
+			e.appendValueField(w, k, v)
+		}
+	}
+}
+
+func (e *JSONEventEncoder) appendArenaObjectField(w *jsonenc.Writer, key string, a *attrArena, idx int32) {
+	n := &a.nodes[idx]
+	if n.isObject {
+		w.AppendKey(key)
+		w.BeginObject()
+		for child := n.firstChild; child >= 0; child = a.nodes[child].nextSib {
+			e.appendArenaNode(w, a, child)
+		}
+		w.EndObject()
+		return
+	}
+	if m, ok := n.val.(map[string]any); ok {
+		e.appendMapField(w, key, m)
+	}
+}
+
+func (e *JSONEventEncoder) appendArenaNode(w *jsonenc.Writer, a *attrArena, idx int32) {
+	n := &a.nodes[idx]
+	if n.isObject {
+		w.AppendKey(n.key)
+		w.BeginObject()
+		for child := n.firstChild; child >= 0; child = a.nodes[child].nextSib {
+			e.appendArenaNode(w, a, child)
+		}
+		w.EndObject()
+		return
+	}
+	e.appendValueField(w, n.key, n.val)
+}
+
+func (e *JSONEventEncoder) appendItemAttrs(w *jsonenc.Writer, arena *attrArena, attrs []Attr) *attrArena {
+	if len(attrs) == 0 {
+		return arena
+	}
+	if arena == nil {
+		arena = getAttrArena()
+	} else {
+		arena.reset()
+	}
+	root := arena.initRoot()
+	arena.insertAttrs(root, attrs, e.ExpandDotKeys, 0)
+	for child := arena.nodes[root].firstChild; child >= 0; child = arena.nodes[child].nextSib {
+		e.appendArenaNode(w, arena, child)
+	}
+	return arena
 }
 
 // appendMapField preserves empty maps because they may be intentional attribute
@@ -311,6 +451,8 @@ func (e *JSONEventEncoder) appendValueField(w *jsonenc.Writer, key string, val a
 		w.AppendInt64Field(key, int64(v))
 	case int64:
 		w.AppendInt64Field(key, v)
+	case uint64:
+		w.AppendUint64Field(key, v)
 	case float64:
 		w.AppendFloat64Field(key, v)
 	case bool:
@@ -332,12 +474,6 @@ func (e *JSONEventEncoder) appendValueField(w *jsonenc.Writer, key string, val a
 		}
 		w.AppendKey(key)
 		w.AppendRaw(raw)
-	}
-}
-
-func (e *JSONEventEncoder) appendMapEntries(w *jsonenc.Writer, value map[string]any) {
-	for key, field := range value {
-		e.appendValueField(w, key, field)
 	}
 }
 

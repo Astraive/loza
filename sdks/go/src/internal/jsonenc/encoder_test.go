@@ -72,8 +72,8 @@ func TestCompositeArrayElementsUseSep(t *testing.T) {
 	if got := string(w.Bytes()); got != want {
 		t.Fatalf("JSON = %s, want %s", got, want)
 	}
-	if len(w.first) != 0 {
-		t.Fatalf("first stack not balanced: %v", w.first)
+	if w.depth != 0 {
+		t.Fatalf("first stack not balanced: depth=%d", w.depth)
 	}
 
 	// Sep must also behave for a bare array of composites with no mixed values.
@@ -88,6 +88,45 @@ func TestCompositeArrayElementsUseSep(t *testing.T) {
 	w.EndArray()
 	if got, want := string(w.Bytes()), `[{"n":"a"},{"n":"b"},{"n":"c"}]`; got != want {
 		t.Fatalf("composite array = %s, want %s", got, want)
+	}
+}
+
+func TestNewWriterAndDeepNestingOverflow(t *testing.T) {
+	w := NewWriter(make([]byte, 0, 256))
+	const levels = 12
+	for i := 0; i < levels; i++ {
+		if i > 0 {
+			w.AppendKey("child")
+		}
+		w.BeginObject()
+		w.AppendInt64Field("level", int64(i))
+	}
+	for i := 0; i < levels; i++ {
+		w.EndObject()
+	}
+	if w.depth != 0 {
+		t.Fatalf("depth = %d, want 0", w.depth)
+	}
+
+	// Re-enter deep nesting after unwinding to ensure overflow slice reuse resets first flags.
+	w.Reset()
+	for i := 0; i < levels; i++ {
+		if i > 0 {
+			w.AppendKey("n")
+		}
+		w.BeginObject()
+		w.AppendStringField("k", "v")
+	}
+	for i := 0; i < levels; i++ {
+		w.EndObject()
+	}
+	if w.depth != 0 {
+		t.Fatalf("depth after reset = %d, want 0", w.depth)
+	}
+	got := string(w.Bytes())
+	want := `{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v","n":{"k":"v"}}}}}}}}}}}}`
+	if got != want {
+		t.Fatalf("deep nested JSON = %s, want %s", got, want)
 	}
 }
 

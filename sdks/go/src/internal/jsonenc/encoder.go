@@ -6,15 +6,19 @@ import "time"
 // It tracks object/array nesting to insert commas automatically.
 type Writer struct {
 	buf      []byte
-	first    []bool // stack: true = first field in current object/array
 	firstBuf [8]bool
+	overflow []bool // overflow stack for nesting depth > len(firstBuf)
+	depth    int    // current nesting depth
 }
 
 // New returns a Writer that appends to buf.
 func New(buf []byte) *Writer {
-	w := &Writer{buf: buf}
-	w.first = w.firstBuf[:0]
-	return w
+	return &Writer{buf: buf}
+}
+
+// NewWriter returns a stack-allocatable Writer value that appends to buf.
+func NewWriter(buf []byte) Writer {
+	return Writer{buf: buf}
 }
 
 // Bytes returns the accumulated buffer.
@@ -23,47 +27,73 @@ func (w *Writer) Bytes() []byte { return w.buf }
 // Reset resets the writer to an empty state, reusing the underlying buffer.
 func (w *Writer) Reset() {
 	w.buf = w.buf[:0]
-	w.first = w.first[:0]
+	w.depth = 0
+	w.overflow = w.overflow[:0]
 }
 
 // ── Object / array delimiters ─────────────────────────────────────────────────
 
+func (w *Writer) pushFirst() {
+	if w.depth < len(w.firstBuf) {
+		w.firstBuf[w.depth] = true
+	} else {
+		idx := w.depth - len(w.firstBuf)
+		if idx < len(w.overflow) {
+			w.overflow[idx] = true
+		} else {
+			w.overflow = append(w.overflow, true)
+		}
+	}
+	w.depth++
+}
+
+func (w *Writer) popFirst() {
+	if w.depth > 0 {
+		w.depth--
+	}
+}
+
 // BeginObject writes '{'.
 func (w *Writer) BeginObject() {
 	w.buf = append(w.buf, '{')
-	w.first = append(w.first, true)
+	w.pushFirst()
 }
 
 // EndObject writes '}'.
 func (w *Writer) EndObject() {
 	w.buf = append(w.buf, '}')
-	if n := len(w.first); n > 0 {
-		w.first = w.first[:n-1]
-	}
+	w.popFirst()
 }
 
 // BeginArray writes '['.
 func (w *Writer) BeginArray() {
 	w.buf = append(w.buf, '[')
-	w.first = append(w.first, true)
+	w.pushFirst()
 }
 
 // EndArray writes ']'.
 func (w *Writer) EndArray() {
 	w.buf = append(w.buf, ']')
-	if n := len(w.first); n > 0 {
-		w.first = w.first[:n-1]
-	}
+	w.popFirst()
 }
 
 // sep inserts a ',' separator between elements.
 func (w *Writer) sep() {
-	n := len(w.first)
-	if n == 0 {
+	if w.depth == 0 {
 		return
 	}
-	if w.first[n-1] {
-		w.first[n-1] = false
+	top := w.depth - 1
+	if top < len(w.firstBuf) {
+		if w.firstBuf[top] {
+			w.firstBuf[top] = false
+		} else {
+			w.buf = append(w.buf, ',')
+		}
+		return
+	}
+	idx := top - len(w.firstBuf)
+	if w.overflow[idx] {
+		w.overflow[idx] = false
 	} else {
 		w.buf = append(w.buf, ',')
 	}

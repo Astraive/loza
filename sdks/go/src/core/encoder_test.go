@@ -3,6 +3,8 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -254,5 +256,319 @@ func TestEncodeEventTimeFormats(t *testing.T) {
 				t.Fatalf("timestamp = %#v, want %#v", doc["timestamp"], tc.want)
 			}
 		})
+	}
+}
+
+func TestEncodeEventArenaParityWithDefaultSchema(t *testing.T) {
+	ts := time.Date(2026, 6, 15, 12, 34, 56, 0, time.UTC)
+
+	cases := []struct {
+		name string
+		ev   *Event
+	}{
+		{
+			name: "multi_level_dot_keys_and_duplicates",
+			ev: &Event{
+				Timestamp: ts,
+				Event:     "dot.keys",
+				Level:     LevelInfo,
+				Attrs: []Attr{
+					String("a.b.c.d", "first"),
+					String("a.b.c.d", "second"),
+					String("a.b.other", "kept"),
+					String("scalar_to_obj", "scalar"),
+					String("scalar_to_obj.nested", "now_obj"),
+					String("obj_to_scalar.nested", "was_obj"),
+					String("obj_to_scalar", "now_scalar"),
+					Int("counts.int", 42),
+					Int64("counts.int64", 99),
+					Uint64("counts.uint64", 123),
+					Float64("counts.float", 3.5),
+					Bool("flags.ok", true),
+					Null("flags.none"),
+					Err(errors.New("boom")),
+					{Key: "", Kind: KindString, Value: "ignored"},
+				},
+			},
+		},
+		{
+			name: "kind_group_recursive_merges_and_empty_maps",
+			ev: &Event{
+				Timestamp: ts,
+				Event:     "groups.merge",
+				Level:     LevelInfo,
+				Attrs: []Attr{
+					Group("feature",
+						String("a", "1"),
+						Group("nested", String("x", "1"), String("dot.k", "v1")),
+					),
+					Group("feature",
+						String("b", "2"),
+						Group("nested", String("y", "2"), String("x", "override")),
+					),
+					Group("feature"), // empty group must not wipe existing keys
+					Group("empty_group"),
+					Map("empty_map", map[string]any{}),
+					Map("nil_map", nil),
+					Map("map_then_dot", map[string]any{"existing": "yes"}),
+					String("map_then_dot.added", "also_yes"),
+					Group("map_merge", String("sub.x", "1")),
+					Group("map_merge", Map("sub", map[string]any{"y": "2"})),
+				},
+			},
+		},
+		{
+			name: "canonical_http_override_and_structured_groups",
+			ev: &Event{
+				Timestamp:  ts,
+				Event:      "http.override",
+				Level:      LevelInfo,
+				Method:     "POST",
+				Path:       "/canonical/path",
+				Route:      "/canonical/:id",
+				StatusCode: 201,
+				Attrs: []Attr{
+					String("http.method", "GET"),
+					String("http.path", "/attr/path"),
+					String("http.route", "/attr/:id"),
+					Int("http.status_code", 500),
+					String("http.host", "api.example.com"),
+					Int("http.status", 201),
+					Group("user", String("id", "u-1"), String("tier", "pro")),
+					Group("user", String("role", "owner")),
+					Map("tenant", map[string]any{"id": "t-1"}),
+					String("tenant.plan", "enterprise"),
+					Group("resource"), // empty top-level structured group omitted
+					String("custom.key", "val"),
+				},
+			},
+		},
+		{
+			name: "canonical_http_without_attrs",
+			ev: &Event{
+				Timestamp:  ts,
+				Event:      "http.only",
+				Level:      LevelInfo,
+				Method:     "GET",
+				Path:       "/health",
+				StatusCode: 200,
+			},
+		},
+		{
+			name: "non_object_structured_group_keys_dropped",
+			ev: &Event{
+				Timestamp: ts,
+				Event:     "structured.scalar",
+				Level:     LevelInfo,
+				Attrs: []Attr{
+					String("http", "not-an-object"),
+					String("user", "not-an-object"),
+					Map("tenant", nil),
+					Int("resource", 123),
+					String("extra", "ok"),
+				},
+			},
+		},
+		{
+			name: "nested_checkpoints_processes_groups_timers",
+			ev: &Event{
+				Timestamp: ts,
+				Event:     "nested.items",
+				Level:     LevelInfo,
+				Attrs:     []Attr{String("user.id", "u-7")},
+				Checkpoints: []EventCheckpoint{
+					{
+						Name: "cp1",
+						AtMS: 10,
+						Attrs: []Attr{
+							String("db.host", "pg-1"),
+							Group("meta", String("a", "1")),
+							Group("meta", String("b", "2")),
+						},
+					},
+					{
+						Name:  "cp2",
+						AtMS:  20,
+						Attrs: []Attr{Map("empty", map[string]any{})},
+					},
+				},
+				Processes: []EventProcess{
+					{
+						Step:        1,
+						Name:        "charge",
+						StatusCode:  200,
+						StartedAtMS: 1,
+						EndedAtMS:   5,
+						DurationMS:  4,
+						Attrs: []Attr{
+							String("payment.provider", "stripe"),
+							String("payment.provider", "adyen"),
+						},
+					},
+				},
+				Groups: []EventGroup{
+					{
+						Name:        "checkout",
+						StartedAtMS: 0,
+						EndedAtMS:   25,
+						DurationMS:  25,
+						Attrs: []Attr{
+							Group("details", String("k.sub", "v")),
+						},
+					},
+				},
+				Timers: []EventTimer{
+					{
+						Name:       "redis",
+						DurationMS: 3,
+						StatusCode: 200,
+						Attrs: []Attr{
+							String("cache.hit", "true"),
+							Int("cache.keys", 5),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			encBytes, err := JSONEncoder().EncodeEvent(nil, tc.ev)
+			if err != nil {
+				t.Fatalf("JSONEncoder.EncodeEvent: %v", err)
+			}
+			schemaBytes, err := DefaultSchema().Encode(newEventView(tc.ev))
+			if err != nil {
+				t.Fatalf("DefaultSchema.Encode: %v", err)
+			}
+
+			var encDoc, schemaDoc map[string]any
+			if err := json.Unmarshal(encBytes, &encDoc); err != nil {
+				t.Fatalf("unmarshal encoder output: %v\n%s", err, encBytes)
+			}
+			if err := json.Unmarshal(schemaBytes, &schemaDoc); err != nil {
+				t.Fatalf("unmarshal schema output: %v\n%s", err, schemaBytes)
+			}
+
+			for _, key := range []string{"http", "user", "tenant", "resource", "attrs", "checkpoints", "processes", "groups", "timers"} {
+				if !reflect.DeepEqual(encDoc[key], schemaDoc[key]) {
+					t.Errorf("field %q mismatch:\n  encoder: %#v\n  schema:  %#v", key, encDoc[key], schemaDoc[key])
+				}
+			}
+		})
+	}
+}
+
+func TestEncodeEventExpandDotKeysFalseParity(t *testing.T) {
+	ts := time.Date(2026, 6, 15, 12, 34, 56, 0, time.UTC)
+	ev := &Event{
+		Timestamp: ts,
+		Event:     "no.expand",
+		Level:     LevelInfo,
+		Method:    "POST",
+		Attrs: []Attr{
+			String("user.id", "u-1"),
+			String("payment.amount", "10"),
+			String("payment.amount", "20"),
+			Group("http", String("host", "example.com"), String("method", "GET")),
+			Group("nested", String("a.b", "expanded-inside-group")),
+			Map("empty", map[string]any{}),
+		},
+		Checkpoints: []EventCheckpoint{
+			{
+				Name:  "cp",
+				AtMS:  5,
+				Attrs: []Attr{String("db.table", "orders")},
+			},
+		},
+	}
+
+	enc := &JSONEventEncoder{ExpandDotKeys: false, TimeFormat: TimeFormatRFC3339Milli}
+	out, err := enc.EncodeEvent(nil, ev)
+	if err != nil {
+		t.Fatalf("EncodeEvent: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+
+	// Build expected using attrsToMap(..., false) + partitionStructuredAttrs + mergeHTTPPayload.
+	rawAttrs := attrsToMap(ev.Attrs, false)
+	httpGroup, userGroup, tenantGroup, resourceGroup, extraAttrs := partitionStructuredAttrs(rawAttrs)
+	wantHTTP := mergeHTTPPayload(httpGroup, ev.Method, ev.Path, ev.Route, ev.StatusCode)
+
+	assertJSONEqual := func(field string, got, want any) {
+		t.Helper()
+		wantBytes, err := json.Marshal(want)
+		if err != nil {
+			t.Fatalf("marshal want %s: %v", field, err)
+		}
+		var wantNorm any
+		if err := json.Unmarshal(wantBytes, &wantNorm); err != nil {
+			t.Fatalf("unmarshal want %s: %v", field, err)
+		}
+		if !reflect.DeepEqual(got, wantNorm) {
+			t.Errorf("field %q mismatch:\n  got:  %#v\n  want: %#v", field, got, wantNorm)
+		}
+	}
+
+	assertJSONEqual("http", doc["http"], wantHTTP)
+	if isNonEmptyMap(userGroup) {
+		assertJSONEqual("user", doc["user"], userGroup)
+	} else if _, ok := doc["user"]; ok {
+		t.Errorf("unexpected user group: %#v", doc["user"])
+	}
+	if isNonEmptyMap(tenantGroup) {
+		assertJSONEqual("tenant", doc["tenant"], tenantGroup)
+	}
+	if isNonEmptyMap(resourceGroup) {
+		assertJSONEqual("resource", doc["resource"], resourceGroup)
+	}
+	assertJSONEqual("attrs", doc["attrs"], extraAttrs)
+
+	cps := doc["checkpoints"].([]any)
+	cp0 := cps[0].(map[string]any)
+	if cp0["db.table"] != "orders" {
+		t.Fatalf("checkpoint db.table = %#v, want %q", cp0["db.table"], "orders")
+	}
+}
+
+func TestAttrArenaOversizedDropAndClear(t *testing.T) {
+	ev := &Event{
+		Timestamp: time.Date(2026, 6, 15, 12, 34, 56, 0, time.UTC),
+		Event:     "oversized.attrs",
+		Level:     LevelInfo,
+		Attrs:     make([]Attr, 0, attrArenaMaxCap+50),
+	}
+	for i := 0; i < attrArenaMaxCap+50; i++ {
+		ev.Attrs = append(ev.Attrs, Int(fmt.Sprintf("k%d", i), i))
+	}
+
+	out, err := JSONEncoder().EncodeEvent(nil, ev)
+	if err != nil {
+		t.Fatalf("EncodeEvent: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	attrs, ok := doc["attrs"].(map[string]any)
+	if !ok || len(attrs) != attrArenaMaxCap+50 {
+		t.Fatalf("len(attrs) = %d, want %d", len(attrs), attrArenaMaxCap+50)
+	}
+
+	// Verify putAttrArena clears all nodes even when dropping an oversized arena.
+	arena := &attrArena{nodes: make([]attrNode, 0, attrArenaMaxCap+10)}
+	root := arena.initRoot()
+	arena.setLeaf(root, "secret", "sensitive-value", 0)
+	backing := arena.nodes[:cap(arena.nodes)]
+	putAttrArena(arena)
+	for i := 0; i < 2; i++ {
+		if backing[i].key != "" || backing[i].val != nil {
+			t.Fatalf("backing[%d] not cleared: %#v", i, backing[i])
+		}
 	}
 }
