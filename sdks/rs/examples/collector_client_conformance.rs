@@ -68,7 +68,11 @@ fn main() {
     assert_ok("ingest", client.ingest(&encoded));
     assert_ok("validate", client.validate(&encoded));
     assert_ok("query", client.query("select 1"));
-    if let Err(err) = client.query_lql("service = 'conformance'", std::collections::HashMap::new(), 10) {
+    if let Err(err) = client.query_lql(
+        "service = 'conformance'",
+        std::collections::HashMap::new(),
+        10,
+    ) {
         eprintln!("rust conformance failed at query_lql: {err}");
         process::exit(1);
     }
@@ -107,7 +111,10 @@ fn main() {
 
     // Verify 5xx error is surfaced (not silently treated as 200)
     let raw_http = HTTPClient::with_timeout_ms(5000);
-    let fail_req = HTTPRequest::new("POST", format!("{}/__conformance/fail-next?status=500", url));
+    let fail_req = HTTPRequest::new(
+        "POST",
+        format!("{}/__conformance/fail-next?status=500", url),
+    );
     raw_http
         .send(&fail_req)
         .expect("trigger fail-next on conformance router");

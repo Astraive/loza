@@ -49,8 +49,14 @@ def _render_rust_collector_routes(collector_routes: dict[str, Any]) -> str:
     ]
     for key, spec in routes.items():
         const_name = "ROUTE_" + key.upper()
-        lines.append(
-            f'pub const {const_name}: CollectorRoute = CollectorRoute {{ method: {json.dumps(spec["method"])}, path: {json.dumps(spec["path"])}, scope: {scope_variant[spec["scope"]]} }};'
+        lines.extend(
+            [
+                f"pub const {const_name}: CollectorRoute = CollectorRoute {{",
+                f'    method: {json.dumps(spec["method"])},',
+                f'    path: {json.dumps(spec["path"])},',
+                f'    scope: {scope_variant[spec["scope"]]},',
+                "};",
+            ]
         )
     lines.append("")
     return "\n".join(lines)

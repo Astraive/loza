@@ -772,57 +772,261 @@ pub struct CollectorRoute {
     pub scope: CollectorRouteScope,
 }
 
-pub const ROUTE_INGEST: CollectorRoute = CollectorRoute { method: "POST", path: "/events", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_INGEST_LEGACY: CollectorRoute = CollectorRoute { method: "POST", path: "/ingest", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_INGEST_BATCH: CollectorRoute = CollectorRoute { method: "POST", path: "/events/batch", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_INGEST_NDJSON: CollectorRoute = CollectorRoute { method: "POST", path: "/events/ndjson", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_VALIDATE: CollectorRoute = CollectorRoute { method: "POST", path: "/validate", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_OTLP_LOGS: CollectorRoute = CollectorRoute { method: "POST", path: "/otlp/logs", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_V1_LOGS: CollectorRoute = CollectorRoute { method: "POST", path: "/v1/logs", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_V1_TRACES: CollectorRoute = CollectorRoute { method: "POST", path: "/v1/traces", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_V1_METRICS: CollectorRoute = CollectorRoute { method: "POST", path: "/v1/metrics", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_HEALTH: CollectorRoute = CollectorRoute { method: "GET", path: "/health", scope: CollectorRouteScope::Public };
-pub const ROUTE_HEALTHZ: CollectorRoute = CollectorRoute { method: "GET", path: "/healthz", scope: CollectorRouteScope::Public };
-pub const ROUTE_READY: CollectorRoute = CollectorRoute { method: "GET", path: "/ready", scope: CollectorRouteScope::Public };
-pub const ROUTE_READYZ: CollectorRoute = CollectorRoute { method: "GET", path: "/readyz", scope: CollectorRouteScope::Public };
-pub const ROUTE_VERSION: CollectorRoute = CollectorRoute { method: "GET", path: "/version", scope: CollectorRouteScope::Public };
-pub const ROUTE_STATUS: CollectorRoute = CollectorRoute { method: "GET", path: "/status", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SINKS_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/sinks", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SINK_GET: CollectorRoute = CollectorRoute { method: "GET", path: "/sinks/{name}", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SINKS_TEST: CollectorRoute = CollectorRoute { method: "POST", path: "/sinks/{name}/test", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_SCHEMA_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/schema", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SCHEMA_FIELDS: CollectorRoute = CollectorRoute { method: "GET", path: "/schema/fields", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SCHEMA_CHECK: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/check", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SCHEMA_DIFF: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/diff", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SCHEMA_PUBLISH: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/publish", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_SCHEMA_BLUEPRINT_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/schema/blueprint", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_SCHEMA_BLUEPRINT_PUBLISH: CollectorRoute = CollectorRoute { method: "POST", path: "/schema/blueprint", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_QUERY: CollectorRoute = CollectorRoute { method: "POST", path: "/query", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_QUERY_LQL: CollectorRoute = CollectorRoute { method: "POST", path: "/lql/query", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DATABASE_CONNECTIONS: CollectorRoute = CollectorRoute { method: "GET", path: "/database/connections", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DATABASE_CONNECTION_TEST: CollectorRoute = CollectorRoute { method: "POST", path: "/database/connections/{name}/test", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DATABASE_QUERY: CollectorRoute = CollectorRoute { method: "POST", path: "/database/query", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_ERROR_GROUPS_TRIAGE_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/error-groups/triage", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_ERROR_GROUP_TRIAGE_UPSERT: CollectorRoute = CollectorRoute { method: "PUT", path: "/error-groups/{fingerprint}/triage", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_TAIL: CollectorRoute = CollectorRoute { method: "GET", path: "/tail", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_REPLAY: CollectorRoute = CollectorRoute { method: "POST", path: "/replay", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_AUDIT_PII: CollectorRoute = CollectorRoute { method: "POST", path: "/audit/pii", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_POLICY_VALIDATE: CollectorRoute = CollectorRoute { method: "POST", path: "/policy/validate", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_RETENTION_APPLY: CollectorRoute = CollectorRoute { method: "POST", path: "/retention/apply", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_KEYS_CREATE: CollectorRoute = CollectorRoute { method: "POST", path: "/keys", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_KEYS_REVOKE: CollectorRoute = CollectorRoute { method: "DELETE", path: "/keys/{id}", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_KEYS_REVOKE_POST: CollectorRoute = CollectorRoute { method: "POST", path: "/keys/{id}/revoke", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_KEYS_ROTATE: CollectorRoute = CollectorRoute { method: "POST", path: "/keys/{id}/rotate", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DELETE_EVENT: CollectorRoute = CollectorRoute { method: "DELETE", path: "/events/{event_id}", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DELETE_BY_TENANT: CollectorRoute = CollectorRoute { method: "DELETE", path: "/events/by-tenant/{tenant_id}", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DELETE_BY_USER: CollectorRoute = CollectorRoute { method: "DELETE", path: "/events/by-user/{user_id}", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_DLQ_LIST: CollectorRoute = CollectorRoute { method: "GET", path: "/dlq", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_DLQ_REPLAY_ALL: CollectorRoute = CollectorRoute { method: "POST", path: "/dlq/replay", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_DLQ_READ: CollectorRoute = CollectorRoute { method: "GET", path: "/dlq/{id}", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_DLQ_REPLAY: CollectorRoute = CollectorRoute { method: "POST", path: "/dlq/{id}/replay", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_DLQ_DELETE: CollectorRoute = CollectorRoute { method: "DELETE", path: "/dlq/{id}", scope: CollectorRouteScope::GlobalRoute };
-pub const ROUTE_WS_TICKET: CollectorRoute = CollectorRoute { method: "POST", path: "/ws/ticket", scope: CollectorRouteScope::DataRoute };
-pub const ROUTE_WS_TAIL: CollectorRoute = CollectorRoute { method: "GET", path: "/ws/tail", scope: CollectorRouteScope::DataRoute };
+pub const ROUTE_INGEST: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/events",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_INGEST_LEGACY: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/ingest",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_INGEST_BATCH: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/events/batch",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_INGEST_NDJSON: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/events/ndjson",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_VALIDATE: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/validate",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_OTLP_LOGS: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/otlp/logs",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_V1_LOGS: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/v1/logs",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_V1_TRACES: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/v1/traces",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_V1_METRICS: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/v1/metrics",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_HEALTH: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/health",
+    scope: CollectorRouteScope::Public,
+};
+pub const ROUTE_HEALTHZ: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/healthz",
+    scope: CollectorRouteScope::Public,
+};
+pub const ROUTE_READY: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/ready",
+    scope: CollectorRouteScope::Public,
+};
+pub const ROUTE_READYZ: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/readyz",
+    scope: CollectorRouteScope::Public,
+};
+pub const ROUTE_VERSION: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/version",
+    scope: CollectorRouteScope::Public,
+};
+pub const ROUTE_STATUS: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/status",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SINKS_LIST: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/sinks",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SINK_GET: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/sinks/{name}",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SINKS_TEST: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/sinks/{name}/test",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_SCHEMA_LIST: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/schema",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SCHEMA_FIELDS: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/schema/fields",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SCHEMA_CHECK: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/schema/check",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SCHEMA_DIFF: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/schema/diff",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SCHEMA_PUBLISH: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/schema/publish",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_SCHEMA_BLUEPRINT_LIST: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/schema/blueprint",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_SCHEMA_BLUEPRINT_PUBLISH: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/schema/blueprint",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_QUERY: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/query",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_QUERY_LQL: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/lql/query",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DATABASE_CONNECTIONS: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/database/connections",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DATABASE_CONNECTION_TEST: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/database/connections/{name}/test",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DATABASE_QUERY: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/database/query",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_ERROR_GROUPS_TRIAGE_LIST: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/error-groups/triage",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_ERROR_GROUP_TRIAGE_UPSERT: CollectorRoute = CollectorRoute {
+    method: "PUT",
+    path: "/error-groups/{fingerprint}/triage",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_TAIL: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/tail",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_REPLAY: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/replay",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_AUDIT_PII: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/audit/pii",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_POLICY_VALIDATE: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/policy/validate",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_RETENTION_APPLY: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/retention/apply",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_KEYS_CREATE: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/keys",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_KEYS_REVOKE: CollectorRoute = CollectorRoute {
+    method: "DELETE",
+    path: "/keys/{id}",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_KEYS_REVOKE_POST: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/keys/{id}/revoke",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_KEYS_ROTATE: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/keys/{id}/rotate",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DELETE_EVENT: CollectorRoute = CollectorRoute {
+    method: "DELETE",
+    path: "/events/{event_id}",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DELETE_BY_TENANT: CollectorRoute = CollectorRoute {
+    method: "DELETE",
+    path: "/events/by-tenant/{tenant_id}",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DELETE_BY_USER: CollectorRoute = CollectorRoute {
+    method: "DELETE",
+    path: "/events/by-user/{user_id}",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_DLQ_LIST: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/dlq",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_DLQ_REPLAY_ALL: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/dlq/replay",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_DLQ_READ: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/dlq/{id}",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_DLQ_REPLAY: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/dlq/{id}/replay",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_DLQ_DELETE: CollectorRoute = CollectorRoute {
+    method: "DELETE",
+    path: "/dlq/{id}",
+    scope: CollectorRouteScope::GlobalRoute,
+};
+pub const ROUTE_WS_TICKET: CollectorRoute = CollectorRoute {
+    method: "POST",
+    path: "/ws/ticket",
+    scope: CollectorRouteScope::DataRoute,
+};
+pub const ROUTE_WS_TAIL: CollectorRoute = CollectorRoute {
+    method: "GET",
+    path: "/ws/tail",
+    scope: CollectorRouteScope::DataRoute,
+};
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ValidationError { pub field: String, pub code: String, pub message: String, #[serde(default)] pub event_id: String, #[serde(default)] pub retryable: bool }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
