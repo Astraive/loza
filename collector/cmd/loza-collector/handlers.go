@@ -682,7 +682,10 @@ func (s *collectorState) handleTail(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 
 	ch := make(chan []byte, 128)
-	s.addTailSubscriber(ch)
+	if !s.addTailSubscriber(ch) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "collector_shutting_down"})
+		return
+	}
 	defer s.removeTailSubscriber(ch)
 
 	w.Header().Set("Content-Type", "application/x-ndjson")
@@ -1021,13 +1024,28 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 	return resp, nil
 }
 
-func (s *collectorState) addTailSubscriber(ch chan []byte) {
+func (s *collectorState) addTailSubscriber(ch chan []byte) bool {
 	s.tailMu.Lock()
 	defer s.tailMu.Unlock()
+	if s.tailClosed {
+		close(ch)
+		return false
+	}
 	if s.tailSubscribers == nil {
 		s.tailSubscribers = make(map[chan []byte]struct{})
 	}
 	s.tailSubscribers[ch] = struct{}{}
+	return true
+}
+
+func (s *collectorState) closeTailSubscribers() {
+	s.tailMu.Lock()
+	defer s.tailMu.Unlock()
+	s.tailClosed = true
+	for ch := range s.tailSubscribers {
+		close(ch)
+	}
+	s.tailSubscribers = nil
 }
 
 func (s *collectorState) removeTailSubscriber(ch chan []byte) {

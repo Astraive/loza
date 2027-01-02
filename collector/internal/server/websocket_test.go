@@ -169,3 +169,219 @@ func TestTailWebSocketHandlerAuthKeysMiddleware(t *testing.T) {
 		assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 }
+
+type blockingHistoryTailState struct {
+	historyStarted chan struct{}
+	releaseHistory chan struct{}
+	history        [][]byte
+	subscriber     chan chan []byte
+	removed        chan struct{}
+}
+
+func (s *blockingHistoryTailState) TailHistory(_ context.Context, _ TailFilters) ([][]byte, error) {
+	close(s.historyStarted)
+	<-s.releaseHistory
+	return s.history, nil
+}
+
+func (*blockingHistoryTailState) TailMatches(_ context.Context, raw []byte, filters TailFilters) bool {
+	return RawMatchesTailFilters(raw, filters)
+}
+
+func (s *blockingHistoryTailState) AddTailSubscriber(ch chan []byte) {
+	s.subscriber <- ch
+}
+
+func (s *blockingHistoryTailState) RemoveTailSubscriber(_ chan []byte) {
+	close(s.removed)
+}
+
+func TestTailWebSocketSubscribesBeforeHistoryAndDeduplicatesOverlap(t *testing.T) {
+	histOnly := []byte(`{"event_id":"evt-hist-1","service":"checkout"}`)
+	overlap := []byte(`{"event_id":"evt-overlap","service":"checkout"}`)
+	duringReplay := []byte(`{"event_id":"evt-during-replay","service":"checkout"}`)
+	afterReplay := []byte(`{"event_id":"evt-after","service":"checkout"}`)
+
+	state := &blockingHistoryTailState{
+		historyStarted: make(chan struct{}),
+		releaseHistory: make(chan struct{}),
+		history:        [][]byte{histOnly, overlap},
+		subscriber:     make(chan chan []byte, 1),
+		removed:        make(chan struct{}),
+	}
+
+	handler := NewTailWebSocketHandler(HTTPConfig{DevAllowLocalhostOrigins: true}, state)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	conn, _, err := (&websocket.Dialer{Subprotocols: []string{auth.WebSocketTailProtocol}}).
+		Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"?service=checkout", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// Subscriber must be registered before TailHistory starts.
+	var subCh chan []byte
+	select {
+	case subCh = <-state.subscriber:
+	case <-time.After(time.Second):
+		t.Fatal("AddTailSubscriber was not called before TailHistory completed")
+	}
+
+	select {
+	case <-state.historyStarted:
+	case <-time.After(time.Second):
+		t.Fatal("TailHistory did not start")
+	}
+
+	// Simulate two events ingested while TailHistory is executing:
+	// 1. overlap (also returned in history) -> must be deduplicated
+	// 2. duringReplay (not in history) -> must be delivered once without being dropped
+	subCh <- overlap
+	subCh <- duringReplay
+	close(state.releaseHistory)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	readFrame := func() string {
+		t.Helper()
+		_, msg, err := conn.ReadMessage()
+		require.NoError(t, err)
+		return string(msg)
+	}
+
+	assert.Equal(t, string(histOnly), readFrame())
+	assert.Equal(t, string(overlap), readFrame())
+	assert.Equal(t, string(duringReplay), readFrame())
+
+	subCh <- afterReplay
+	assert.Equal(t, string(afterReplay), readFrame())
+}
+
+func TestTailWebSocketReapsStalledClientOnPongTimeout(t *testing.T) {
+	state := &websocketTailState{
+		filters:    make(chan TailFilters, 1),
+		subscriber: make(chan chan []byte, 1),
+		removed:    make(chan struct{}),
+	}
+
+	handlerDone := make(chan struct{})
+	inner := newTailWebSocketHandlerWithTimings(
+		HTTPConfig{DevAllowLocalhostOrigins: true},
+		state,
+		80*time.Millisecond,
+		30*time.Millisecond,
+		90*time.Millisecond,
+	)
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		inner.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(wrapped)
+	defer srv.Close()
+
+	// Dial and never read from the connection so server pings receive no pongs.
+	conn, _, err := (&websocket.Dialer{Subprotocols: []string{auth.WebSocketTailProtocol}}).
+		Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	select {
+	case <-state.removed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled WebSocket subscriber was not reaped after pong timeout")
+	}
+
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled WebSocket handler and NextReader goroutines did not exit")
+	}
+}
+
+func TestTailWebSocketReapsStalledClientOnWriteTimeout(t *testing.T) {
+	state := &websocketTailState{
+		filters:    make(chan TailFilters, 1),
+		subscriber: make(chan chan []byte, 1),
+		removed:    make(chan struct{}),
+	}
+
+	handlerDone := make(chan struct{})
+	inner := newTailWebSocketHandlerWithTimings(
+		HTTPConfig{DevAllowLocalhostOrigins: true},
+		state,
+		50*time.Millisecond,
+		2*time.Second,
+		4*time.Second,
+	)
+	wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		inner.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(wrapped)
+	defer srv.Close()
+
+	// Dial and never read TCP frames so the kernel send buffer fills and hits writeTimeout.
+	conn, _, err := (&websocket.Dialer{Subprotocols: []string{auth.WebSocketTailProtocol}}).
+		Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	subCh := <-state.subscriber
+	payload := []byte(`{"event_id":"evt-big","pad":"` + strings.Repeat("x", 64*1024) + `"}`)
+
+	stopPumping := make(chan struct{})
+	defer close(stopPumping)
+	go func() {
+		for {
+			select {
+			case <-stopPumping:
+				return
+			case <-state.removed:
+				return
+			case subCh <- payload:
+			}
+		}
+	}()
+
+	select {
+	case <-state.removed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled WebSocket subscriber was not reaped after write timeout")
+	}
+
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled WebSocket handler and NextReader goroutines did not exit")
+	}
+}
+
+func TestTailWebSocketSendsCloseFrameOnSubscriberClose(t *testing.T) {
+	state := &websocketTailState{
+		filters:    make(chan TailFilters, 1),
+		subscriber: make(chan chan []byte, 1),
+		removed:    make(chan struct{}),
+	}
+	handler := NewTailWebSocketHandler(HTTPConfig{DevAllowLocalhostOrigins: true}, state)
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+
+	conn, _, err := (&websocket.Dialer{Subprotocols: []string{auth.WebSocketTailProtocol}}).
+		Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	subCh := <-state.subscriber
+	<-state.filters
+	close(subCh)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	_, _, readErr := conn.ReadMessage()
+	require.Error(t, readErr)
+	assert.True(t, websocket.IsCloseError(readErr, websocket.CloseGoingAway), "expected CloseGoingAway, got %v", readErr)
+
+	select {
+	case <-state.removed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tail subscriber was not removed after shutdown close")
+	}
+}

@@ -125,7 +125,51 @@ func ParseTailFilters(r *http.Request) (TailFilters, error) {
 	return filters, nil
 }
 
+const (
+	defaultWSWriteTimeout = 10 * time.Second
+	defaultWSPingInterval = 25 * time.Second
+	defaultWSPongWait     = 60 * time.Second
+)
+
+type tailEventIDEnvelope struct {
+	EventID string `json:"event_id"`
+	ID      string `json:"id"`
+}
+
+func tailEventDedupeKey(raw []byte) string {
+	var env tailEventIDEnvelope
+	if err := json.Unmarshal(raw, &env); err == nil {
+		if env.EventID != "" {
+			return "id:" + env.EventID
+		}
+		if env.ID != "" {
+			return "id:" + env.ID
+		}
+	}
+	return "raw:" + string(raw)
+}
+
 func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
+	return newTailWebSocketHandlerWithTimings(cfg, state, defaultWSWriteTimeout, defaultWSPingInterval, defaultWSPongWait)
+}
+
+func newTailWebSocketHandlerWithTimings(
+	cfg HTTPConfig,
+	state TailState,
+	writeTimeout time.Duration,
+	pingInterval time.Duration,
+	pongWait time.Duration,
+) http.Handler {
+	if writeTimeout <= 0 {
+		writeTimeout = defaultWSWriteTimeout
+	}
+	if pongWait <= 0 {
+		pongWait = defaultWSPongWait
+	}
+	if pingInterval <= 0 || pingInterval >= pongWait {
+		pingInterval = max(pongWait/2, time.Millisecond)
+	}
+	closeWriteTimeout := min(writeTimeout, time.Second)
 	upgrader := NewWebSocketUpgrader(cfg.AllowedOrigins, cfg.DevAllowLocalhostOrigins)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth.PrepareWebSocketRequest(r)
@@ -153,10 +197,13 @@ func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
-		_ = conn.SetReadDeadline(time.Time{})
-		_ = conn.SetWriteDeadline(time.Time{})
+
 		conn.SetReadLimit(1 * 1024 * 1024) // 1MB max frame
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(pongWait))
+		})
+
 		clientClosed := make(chan struct{})
 		go func() {
 			defer close(clientClosed)
@@ -166,38 +213,87 @@ func NewTailWebSocketHandler(cfg HTTPConfig, state TailState) http.Handler {
 				}
 			}
 		}()
+		defer func() {
+			_ = conn.Close()
+			<-clientClosed
+		}()
+
+		writeMessage := func(messageType int, data []byte) error {
+			if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+				return err
+			}
+			return conn.WriteMessage(messageType, data)
+		}
+		writeClose := func(code int, text string) {
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(code, text),
+				time.Now().Add(closeWriteTimeout),
+			)
+		}
+
+		// Subscribe before reading history so events ingested during replay are
+		// buffered in ch instead of dropped, then deduplicate any overlap.
+		ch := make(chan []byte, 128)
+		state.AddTailSubscriber(ch)
+		defer state.RemoveTailSubscriber(ch)
 
 		history, err := state.TailHistory(r.Context(), filters)
 		if err != nil {
-			_ = conn.WriteJSON(map[string]any{"error": err.Error()})
+			if r.Context().Err() != nil {
+				writeClose(websocket.CloseGoingAway, "server shutting down")
+				return
+			}
+			if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err == nil {
+				_ = conn.WriteJSON(map[string]any{"error": err.Error()})
+			}
 			return
+		}
+
+		var seenHistory map[string]struct{}
+		if len(history) > 0 {
+			seenHistory = make(map[string]struct{}, len(history))
 		}
 		for _, raw := range history {
 			if !state.TailMatches(r.Context(), raw, filters) {
 				continue
 			}
-			if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+			seenHistory[tailEventDedupeKey(raw)] = struct{}{}
+			if err := writeMessage(websocket.TextMessage, raw); err != nil {
 				return
 			}
 		}
 
-		ch := make(chan []byte, 128)
-		state.AddTailSubscriber(ch)
-		defer state.RemoveTailSubscriber(ch)
+		pingTicker := time.NewTicker(pingInterval)
+		defer pingTicker.Stop()
+
 		for {
 			select {
 			case <-r.Context().Done():
+				writeClose(websocket.CloseGoingAway, "server shutting down")
 				return
 			case <-clientClosed:
 				return
+			case <-pingTicker.C:
+				if err := writeMessage(websocket.PingMessage, nil); err != nil {
+					return
+				}
 			case raw, ok := <-ch:
 				if !ok {
+					writeClose(websocket.CloseGoingAway, "server shutting down")
 					return
+				}
+				if len(seenHistory) > 0 {
+					key := tailEventDedupeKey(raw)
+					if _, dup := seenHistory[key]; dup {
+						delete(seenHistory, key)
+						continue
+					}
 				}
 				if !state.TailMatches(r.Context(), raw, filters) {
 					continue
 				}
-				if err := conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+				if err := writeMessage(websocket.TextMessage, raw); err != nil {
 					return
 				}
 			}

@@ -285,9 +285,13 @@ func runCollector(cfg collectorConfig) error {
 	muxWithCORS := withCORS(cfg.serverConfig.HTTP, muxWithCompression)
 	muxWithSecurity := withSecurityHeaders(muxWithCORS)
 
+	serverBaseCtx := state.initServerBaseContext()
+	defer state.cancelServerBaseContext()
+
 	server := &http.Server{
 		Addr:              cfg.addr,
 		Handler:           muxWithSecurity,
+		BaseContext:       func(net.Listener) context.Context { return serverBaseCtx },
 		ReadHeaderTimeout: cfg.readHeaderTimeout,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -389,31 +393,85 @@ func parseTrustedCIDRs(cidrs []string) ([]*net.IPNet, error) {
 	return parsed, nil
 }
 
+func (s *collectorState) initServerBaseContext() context.Context {
+	s.serverBaseMu.Lock()
+	defer s.serverBaseMu.Unlock()
+	if s.serverBaseCtx == nil {
+		s.serverBaseCtx, s.serverBaseCancel = context.WithCancel(context.Background())
+	}
+	return s.serverBaseCtx
+}
+
+func (s *collectorState) cancelServerBaseContext() {
+	s.serverBaseMu.Lock()
+	cancel := s.serverBaseCancel
+	s.serverBaseMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+type shutdownBudgets struct {
+	httpDrain  time.Duration
+	auxServers time.Duration
+	sinks      time.Duration
+	finalize   time.Duration
+}
+
+func computeShutdownBudgets(total time.Duration) shutdownBudgets {
+	if total <= 0 {
+		total = 15 * time.Second
+	}
+	httpDrain := total * 30 / 100
+	auxServers := total * 10 / 100
+	sinks := total * 40 / 100
+	finalize := total - httpDrain - auxServers - sinks
+	return shutdownBudgets{
+		httpDrain:  max(httpDrain, time.Millisecond),
+		auxServers: max(auxServers, time.Millisecond),
+		sinks:      max(sinks, time.Millisecond),
+		finalize:   max(finalize, time.Millisecond),
+	}
+}
+
 func shutdownCollector(server *http.Server, auxServers []serverruntime.Server, state *collectorState, db *sql.DB, cfg collectorConfig, schedulersStop chan struct{}, schedWG *sync.WaitGroup) {
 	logJSON("info", "collector_shutdown_begin", nil)
 	state.ready.Store(false)
 	state.cancelIngest()
+	state.closeTailSubscribers()
+	state.cancelServerBaseContext()
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.shutdownTimeout)
-	defer cancel()
+	budgets := computeShutdownBudgets(cfg.shutdownTimeout)
 
-	if err := server.Shutdown(ctx); err != nil {
+	httpCtx, httpCancel := context.WithTimeout(context.Background(), budgets.httpDrain)
+	if err := server.Shutdown(httpCtx); err != nil {
 		logJSON("error", "collector_http_shutdown_failed", map[string]any{"error": err.Error()})
 	}
-	for _, srv := range auxServers {
-		if err := srv.Stop(ctx); err != nil {
-			logJSON("error", "collector_aux_shutdown_failed", map[string]any{"server": srv.Name(), "error": err.Error()})
+	httpCancel()
+
+	if len(auxServers) > 0 {
+		auxCtx, auxCancel := context.WithTimeout(context.Background(), budgets.auxServers)
+		for _, srv := range auxServers {
+			if err := srv.Stop(auxCtx); err != nil {
+				logJSON("error", "collector_aux_shutdown_failed", map[string]any{"server": srv.Name(), "error": err.Error()})
+			}
 		}
+		auxCancel()
 	}
+
 	state.closeReliability()
+
+	sinkCtx, sinkCancel := context.WithTimeout(context.Background(), budgets.sinks)
 	for _, sink := range state.sinksForShutdown() {
-		if err := sink.Sink.Flush(ctx); err != nil {
+		if err := sink.Sink.Flush(sinkCtx); err != nil {
 			logJSON("error", "collector_sink_flush_failed", map[string]any{"sink": sink.Name, "error": err.Error()})
 		}
-		if err := sink.Sink.Close(ctx); err != nil {
+		if err := sink.Sink.Close(sinkCtx); err != nil {
 			logJSON("error", "collector_sink_close_failed", map[string]any{"sink": sink.Name, "error": err.Error()})
 		}
 	}
+	sinkCancel()
+
 	if state.dedupeStore != nil {
 		if err := state.dedupeStore.Close(); err != nil {
 			logJSON("error", "collector_dedupe_store_close_failed", map[string]any{"error": err.Error()})
@@ -430,15 +488,29 @@ func shutdownCollector(server *http.Server, auxServers []serverruntime.Server, s
 			logJSON("error", "collector_cortex_bridge_close_failed", map[string]any{"error": err.Error()})
 		}
 	}
-	if state.lqlCompiler != nil {
-		if err := state.lqlCompiler.Close(ctx); err != nil {
+
+	needLQL := state.lqlCompiler != nil
+	needCheckpoint := db != nil && cfg.duckDBCheckpointOnStop
+	lqlBudget := budgets.finalize
+	checkpointBudget := budgets.finalize
+	if needLQL && needCheckpoint {
+		lqlBudget = max(budgets.finalize/2, time.Millisecond)
+		checkpointBudget = max(budgets.finalize-lqlBudget, time.Millisecond)
+	}
+
+	if needLQL {
+		lqlCtx, lqlCancel := context.WithTimeout(context.Background(), lqlBudget)
+		if err := state.lqlCompiler.Close(lqlCtx); err != nil {
 			logJSON("error", "collector_lql_compiler_close_failed", map[string]any{"error": err.Error()})
 		}
+		lqlCancel()
 	}
-	if db != nil && cfg.duckDBCheckpointOnStop {
-		if _, err := db.ExecContext(ctx, "CHECKPOINT"); err != nil {
+	if needCheckpoint {
+		checkpointCtx, checkpointCancel := context.WithTimeout(context.Background(), checkpointBudget)
+		if _, err := db.ExecContext(checkpointCtx, "CHECKPOINT"); err != nil {
 			logJSON("error", "collector_duckdb_checkpoint_failed", map[string]any{"error": err.Error()})
 		}
+		checkpointCancel()
 	}
 	if schedulersStop != nil {
 		close(schedulersStop)

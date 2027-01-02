@@ -262,3 +262,134 @@ func TestQueryTailHistorySkipsUndecryptableRows(t *testing.T) {
 		t.Fatalf("encrypted tail history = %q, want [%q %q]", rows, first, second)
 	}
 }
+
+func TestBuildEncryptedTailHistoryQueryPushdown(t *testing.T) {
+	since := time.Date(2026, 8, 24, 4, 0, 5, 0, time.UTC)
+
+	t.Run("pushes down timestamp, collector, and environment when projected", func(t *testing.T) {
+		cfg := collectorConfig{
+			duckDBSchema: map[string]string{
+				"timestamp":   "timestamp",
+				"collector":   "collector",
+				"environment": "environment",
+			},
+		}
+		query, err := buildEncryptedTailHistoryQuery(cfg, serverruntime.TailFilters{
+			Since:       since,
+			Collector:   "orders",
+			Environment: "production",
+			Limit:       10,
+		}, `"raw"`, `"events"`, `"timestamp"`)
+		if err != nil {
+			t.Fatalf("build query: %v", err)
+		}
+		for _, want := range []string{
+			`WHERE `,
+			`"timestamp" >= TIMESTAMP '2026-08-24T04:00:05Z'`,
+			`"collector" = 'orders'`,
+			`"environment" = 'production'`,
+			`ORDER BY "timestamp" ASC`,
+		} {
+			if !strings.Contains(query, want) {
+				t.Fatalf("query %q missing %q", query, want)
+			}
+		}
+	})
+
+	t.Run("omits ownership predicates when schema lacks collector and environment", func(t *testing.T) {
+		cfg := collectorConfig{
+			duckDBSchema: map[string]string{
+				"timestamp": "timestamp",
+			},
+		}
+		query, err := buildEncryptedTailHistoryQuery(cfg, serverruntime.TailFilters{
+			Since:       since,
+			Collector:   "orders",
+			Environment: "production",
+			Limit:       10,
+		}, `"raw"`, `"events"`, `"timestamp"`)
+		if err != nil {
+			t.Fatalf("build query: %v", err)
+		}
+		if !strings.Contains(query, `"timestamp" >= TIMESTAMP '2026-08-24T04:00:05Z'`) {
+			t.Fatalf("query %q missing timestamp predicate", query)
+		}
+		if strings.Contains(query, `"collector"`) || strings.Contains(query, `"environment"`) {
+			t.Fatalf("query %q unexpectedly included unprojected ownership predicates", query)
+		}
+	})
+}
+
+func TestQueryEncryptedTailHistoryPushesDownPredicatesAndRespectsCancel(t *testing.T) {
+	db, err := sql.Open("duckdb", filepath.Join(t.TempDir(), "tail-pushdown.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (raw VARCHAR, timestamp TIMESTAMP, collector VARCHAR, environment VARCHAR)`); err != nil {
+		t.Fatal(err)
+	}
+
+	key := "tail-pushdown-encryption-key"
+	schema := map[string]string{
+		"timestamp":   "timestamp",
+		"collector":   "collector",
+		"environment": "environment",
+	}
+	sink, err := duckdbsink.New(duckdbsink.Config{
+		DB:         db,
+		Table:      "events",
+		Schema:     schema,
+		StoreRaw:   true,
+		RawColumn:  "raw",
+		EncryptRaw: true,
+		EncryptKey: key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close(context.Background())
+
+	matching := []byte(`{"event_id":"evt-match","timestamp":"2026-08-24T04:00:10Z","collector":"orders","environment":"production","service":"checkout"}`)
+	wrongCollector := []byte(`{"event_id":"evt-other-col","timestamp":"2026-08-24T04:00:11Z","collector":"payments","environment":"production","service":"checkout"}`)
+	wrongEnv := []byte(`{"event_id":"evt-other-env","timestamp":"2026-08-24T04:00:12Z","collector":"orders","environment":"staging","service":"checkout"}`)
+	tooOld := []byte(`{"event_id":"evt-old","timestamp":"2026-08-24T04:00:01Z","collector":"orders","environment":"production","service":"checkout"}`)
+	for _, raw := range [][]byte{tooOld, matching, wrongCollector, wrongEnv} {
+		if err := sink.WriteEvent(context.Background(), raw, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	state := &collectorState{
+		cfg: collectorConfig{
+			duckDBTable:          "events",
+			duckDBRawColumn:      "raw",
+			duckDBSchema:         schema,
+			storageEncryptionKey: key,
+		},
+		queryDB: db,
+	}
+
+	rows, err := state.queryTailHistory(context.Background(), serverruntime.TailFilters{
+		Since:       time.Date(2026, 8, 24, 4, 0, 5, 0, time.UTC),
+		Collector:   "orders",
+		Environment: "production",
+		Limit:       10,
+	})
+	if err != nil {
+		t.Fatalf("query encrypted tail history: %v", err)
+	}
+	if len(rows) != 1 || string(rows[0]) != string(matching) {
+		t.Fatalf("encrypted tail history = %q, want [%q]", rows, matching)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := state.queryTailHistory(canceledCtx, serverruntime.TailFilters{
+		Collector:   "orders",
+		Environment: "production",
+		Limit:       10,
+	}); err == nil {
+		t.Fatal("expected canceled context to fail queryEncryptedTailHistory")
+	}
+}
