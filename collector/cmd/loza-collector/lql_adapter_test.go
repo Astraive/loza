@@ -2001,6 +2001,286 @@ func TestResolveLQLBinaryReturnsActionableErrorWhenAbsent(t *testing.T) {
 	}
 }
 
+func TestNoRemovedLQLAdapterStringRewriteHelpers(t *testing.T) {
+	removed := map[string]bool{
+		"normalizeDuckDBLQLPlan":     true,
+		"isPostStageScopeDiagnostic": true,
+		"injectInitialStageScope":    true,
+	}
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, entry.Name(), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", entry.Name(), err)
+		}
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && removed[fn.Name.Name] {
+				t.Fatalf("%s reintroduces removed adapter string-rewrite helper %s", entry.Name(), fn.Name.Name)
+			}
+		}
+	}
+}
+
+func TestLQLStdioCompilerDuckDBContractEndToEnd(t *testing.T) {
+	cfg := testLQLConfig(t, testLQLBinary(t))
+	cfg.lqlMaxConcurrent = 1
+	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer compiler.Close(context.Background())
+
+	schemaDoc := buildCollectorLQLSchema(cfg, false)
+	if schemaDoc == nil {
+		t.Fatal("buildCollectorLQLSchema returned nil")
+	}
+
+	db, err := sql.Open("duckdb", ":memory:")
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if err := ensureSchema(db, cfg); err != nil {
+		t.Fatalf("ensureSchema: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	seedRows := []struct {
+		eventID     string
+		ts          time.Time
+		collector   string
+		environment string
+		level       string
+		statusCode  int
+		durationMS  float64
+		errorType   string
+		errorStack  string
+	}{
+		{"evt-1", now.Add(-15 * time.Minute), "acme", "prod", "error", 502, 100.0, "PaymentGatewayTimeout", "stack-a"},
+		{"evt-2", now.Add(-10 * time.Minute), "acme", "prod", "error", 502, 200.0, "PaymentGatewayTimeout", "stack-a"},
+		{"evt-3", now.Add(-5 * time.Minute), "acme", "prod", "error", 500, 400.0, "DatabaseUnavailable", "stack-b"},
+		{"evt-4", now.Add(-4 * time.Minute), "acme", "prod", "info", 200, 50.0, "", ""},
+		{"evt-5", now.Add(-3 * time.Minute), "acme", "staging", "error", 503, 999.0, "StagingOnlyError", "stack-staging"},
+		{"evt-6", now.Add(-2 * time.Minute), "other", "prod", "error", 504, 888.0, "OtherTenantError", "stack-other"},
+	}
+	for _, row := range seedRows {
+		if _, err := db.Exec(
+			`INSERT INTO events (event_id, timestamp, collector, environment, level, status_code, duration_ms, error_type, error_stack, raw)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			row.eventID, row.ts, row.collector, row.environment, row.level, row.statusCode, row.durationMS, row.errorType, row.errorStack, "{}",
+		); err != nil {
+			t.Fatalf("insert seed row %s: %v", row.eventID, err)
+		}
+	}
+
+	scope := LQLScope{Collector: "acme", Environment: "prod"}
+	compileAndQuery := func(t *testing.T, query string) ([][]any, []string) {
+		t.Helper()
+		plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: query,
+			Target: "duckdb",
+			Limit:  100,
+			Schema: schemaDoc,
+			Scope:  scope,
+		})
+		if err != nil {
+			t.Fatalf("Compile(%q): %v", query, err)
+		}
+		rows, err := db.Query(plan.SQL, plan.Args...)
+		if err != nil {
+			t.Fatalf("DuckDB query failed for %q: %v\nSQL: %s\nArgs: %#v", query, err, plan.SQL, plan.Args)
+		}
+		defer rows.Close()
+		cols, err := rows.Columns()
+		if err != nil {
+			t.Fatalf("rows.Columns: %v", err)
+		}
+		var result [][]any
+		for rows.Next() {
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				t.Fatalf("rows.Scan: %v", err)
+			}
+			result = append(result, vals)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		return result, cols
+	}
+
+	t.Run("timeseries", func(t *testing.T) {
+		rows, cols := compileAndQuery(t, `from events | where timestamp >= ago(1h) | timeseries 5m`)
+		if len(rows) == 0 {
+			t.Fatalf("expected non-empty timeseries rows, cols=%v", cols)
+		}
+	})
+
+	t.Run("aliased bin and multi-column bin", func(t *testing.T) {
+		rows, cols := compileAndQuery(t, `from events | where timestamp >= ago(1h) | summarize event_count = count() by bin(timestamp, 5m) | sort bin asc`)
+		if len(rows) == 0 {
+			t.Fatalf("expected non-empty bin rows, cols=%v", cols)
+		}
+		aliasedRows, aliasedCols := compileAndQuery(t, `from events | where timestamp >= ago(1h) | extend bucket = bin(timestamp, 5m) | summarize event_count = count() by bucket | sort bucket asc`)
+		if len(aliasedRows) == 0 {
+			t.Fatalf("expected non-empty aliased extend bin rows, cols=%v", aliasedCols)
+		}
+		projBinRows, projBinCols := compileAndQuery(t, `from events | project bucket = bin(timestamp, 5m) | sort bucket asc`)
+		if len(projBinRows) != 4 {
+			t.Fatalf("expected 4 scoped projected bin rows, got %d (cols=%v)", len(projBinRows), projBinCols)
+		}
+		multiRows, multiCols := compileAndQuery(t, `from events | summarize event_count = count() by status_code, bin(timestamp, 5m) | sort bin asc`)
+		if len(multiRows) == 0 {
+			t.Fatalf("expected non-empty multi-column bin rows, cols=%v", multiCols)
+		}
+	})
+
+	t.Run("error.type and error.stack projections and outer subqueries", func(t *testing.T) {
+		rows, cols := compileAndQuery(t, `from events | where level = "error" | summarize event_count = count() by error.type, error.stack | sort event_count desc`)
+		if len(rows) != 2 {
+			t.Fatalf("expected 2 scoped error groups (acme/prod only), got %d (cols=%v, rows=%v)", len(rows), cols, rows)
+		}
+		if rows[0][0] != "PaymentGatewayTimeout" || rows[0][1] != "stack-a" {
+			t.Fatalf("unexpected top error group: %#v", rows[0])
+		}
+		projRows, _ := compileAndQuery(t, `from events | where level = "error" | project error.type, error.stack | sort error.type asc`)
+		if len(projRows) != 3 {
+			t.Fatalf("expected 3 scoped error rows, got %d (%#v)", len(projRows), projRows)
+		}
+	})
+
+	t.Run("ago and now relative time windows", func(t *testing.T) {
+		rows, _ := compileAndQuery(t, `from events | where timestamp >= ago(2h) and timestamp <= now() | sort timestamp desc`)
+		if len(rows) != 4 {
+			t.Fatalf("expected 4 scoped rows within [ago(2h), now()], got %d", len(rows))
+		}
+	})
+
+	t.Run("single and batched percentiles", func(t *testing.T) {
+		singleRows, _ := compileAndQuery(t, `from events | summarize latency_p95 = p95(duration_ms)`)
+		if len(singleRows) != 1 {
+			t.Fatalf("expected 1 row for single p95, got %d", len(singleRows))
+		}
+		batchedRows, cols := compileAndQuery(t, `from events | summarize latency_p50 = p50(duration_ms), latency_p95 = p95(duration_ms), latency_p99 = p99(duration_ms)`)
+		if len(batchedRows) != 1 || len(cols) != 3 {
+			t.Fatalf("expected 1 row x 3 cols for batched percentiles, got %d rows, cols=%v", len(batchedRows), cols)
+		}
+	})
+
+	t.Run("scoped query with leading hash comments and extra whitespace compiles in one RPC call", func(t *testing.T) {
+		worker := compiler.workers[0]
+		worker.mu.Lock()
+		beforeID := worker.nextID
+		worker.mu.Unlock()
+
+		query := "# Count scoped errors by error.type\n  # with extra whitespace after from\nfrom    events\n| where level = \"error\"\n| summarize event_count = count() by error.type\n| sort event_count desc"
+		plan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source: query,
+			Target: "duckdb",
+			Limit:  100,
+			Schema: schemaDoc,
+			Scope:  scope,
+		})
+		if err != nil {
+			t.Fatalf("Compile commented scoped query: %v", err)
+		}
+
+		worker.mu.Lock()
+		afterID := worker.nextID
+		worker.mu.Unlock()
+		if gotRPCs := afterID - beforeID; gotRPCs != 1 {
+			t.Fatalf("expected scoped commented query to compile in 1 RPC call, made %d", gotRPCs)
+		}
+
+		rows, err := db.Query(plan.SQL, plan.Args...)
+		if err != nil {
+			t.Fatalf("DuckDB query failed: %v\nSQL: %s\nArgs: %#v", err, plan.SQL, plan.Args)
+		}
+		defer rows.Close()
+		var gotTypes []string
+		for rows.Next() {
+			var errType string
+			var cnt int64
+			if err := rows.Scan(&errType, &cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			gotTypes = append(gotTypes, errType)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows.Err: %v", err)
+		}
+		if len(gotTypes) != 2 || gotTypes[0] != "PaymentGatewayTimeout" || gotTypes[1] != "DatabaseUnavailable" {
+			t.Fatalf("expected isolated acme/prod error types [PaymentGatewayTimeout DatabaseUnavailable], got %v", gotTypes)
+		}
+	})
+}
+
+func TestLQLStdioCompilerDoesNotRetryLQL102ScopeDiagnostics(t *testing.T) {
+	for _, field := range []string{"collector", "environment"} {
+		t.Run(field, func(t *testing.T) {
+			diagMsg := fmt.Sprintf("unknown field '%s'", field)
+			reply := fmt.Sprintf(
+				`{"id":1,"error":{"code":"compile_failed","message":"LQL compilation failed","diagnostics":[{"code":"LQL102","severity":"error","message":%q}]}}`,
+				diagMsg,
+			)
+			compiler, written := newFramedTestCompiler(t, []string{reply}, 0)
+
+			source := fmt.Sprintf(`from events | summarize count() by level | where %s = "acme"`, field)
+			_, err := compiler.Compile(context.Background(), LQLCompileRequest{
+				Source: source,
+				Target: "duckdb",
+				Limit:  10,
+				Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+			})
+			var compileErr *LQLCompileError
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("expected *LQLCompileError, got %T (%v)", err, err)
+			}
+			if compileErr.Unavailable {
+				t.Fatalf("expected Unavailable=false, got true")
+			}
+			if len(compileErr.Diagnostics) != 1 || compileErr.Diagnostics[0].Code != "LQL102" || compileErr.Diagnostics[0].Message != diagMsg {
+				t.Fatalf("unexpected diagnostics: %+v", compileErr.Diagnostics)
+			}
+
+			lines := strings.Split(strings.TrimSpace(written.String()), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("expected exactly 1 compile RPC call without retry, got %d requests:\n%s", len(lines), written.String())
+			}
+			var sent struct {
+				Method string `json:"method"`
+				Params struct {
+					Query string   `json:"query"`
+					Scope LQLScope `json:"scope"`
+				} `json:"params"`
+			}
+			if err := json.Unmarshal([]byte(lines[0]), &sent); err != nil {
+				t.Fatalf("unmarshal sent RPC: %v", err)
+			}
+			if sent.Method != "compile" {
+				t.Fatalf("method = %q, want compile", sent.Method)
+			}
+			if sent.Params.Query != source {
+				t.Fatalf("query was mutated: got %q, want %q", sent.Params.Query, source)
+			}
+			if sent.Params.Scope.Collector != "acme" || sent.Params.Scope.Environment != "prod" {
+				t.Fatalf("scope was stripped or altered: got %+v", sent.Params.Scope)
+			}
+		})
+	}
+}
+
 func BenchmarkLQLStdioCompilerParallel(b *testing.B) {
 	for _, maxConcurrent := range []int{1, 4} {
 		b.Run(fmt.Sprintf("workers=%d", maxConcurrent), func(b *testing.B) {
