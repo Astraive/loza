@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astraive/loza/cortex/internal/graph"
 	"github.com/astraive/loza/cortex/internal/models"
 	"github.com/astraive/loza/cortex/internal/storage"
 )
@@ -648,4 +649,403 @@ func TestAnalyzerDuckDBSkipsUnmaterializedNodesAndCorrelatesOnceMaterialized(t *
 	if len(dadjEdges) != 2 {
 		t.Fatalf("expected 2 deployment_adjacent edges once all nodes exist, got %+v", dadjEdges)
 	}
+}
+
+type batchCapturingGraphStore struct {
+	capturingGraphStore
+	batchCalls    int
+	batchNodes    [][]*models.Node
+	batchEdges    [][]*models.Edge
+	saveEdgeCalls int
+	failCount     int
+	err           error
+	onSaveBatch   func(attempt int)
+}
+
+func (s *batchCapturingGraphStore) SaveEdge(ctx context.Context, e *models.Edge) error {
+	s.saveEdgeCalls++
+	return s.capturingGraphStore.SaveEdge(ctx, e)
+}
+
+func (s *batchCapturingGraphStore) SaveBatch(_ context.Context, nodes []*models.Node, edges []*models.Edge) error {
+	s.batchCalls++
+	if s.onSaveBatch != nil {
+		s.onSaveBatch(s.batchCalls)
+	}
+	if s.err != nil && (s.failCount == 0 || s.batchCalls <= s.failCount) {
+		return s.err
+	}
+	s.batchNodes = append(s.batchNodes, nodes)
+	copied := append([]*models.Edge(nil), edges...)
+	s.batchEdges = append(s.batchEdges, copied)
+	s.edges = append(s.edges, copied...)
+	return nil
+}
+
+// nonBatchGraphStore wraps a GraphStore without implementing BatchGraphWriteStore,
+// forcing Analyzer.saveEdges down the per-edge saveEdge fallback path.
+type nonBatchGraphStore struct {
+	inner storage.GraphStore
+}
+
+func (s nonBatchGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
+	return s.inner.SaveNode(ctx, node)
+}
+func (s nonBatchGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	return s.inner.EnsureNode(ctx, node)
+}
+func (s nonBatchGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
+	return s.inner.GetNode(ctx, id)
+}
+func (s nonBatchGraphStore) ListNodes(ctx context.Context, nodeType string, limit int) ([]*models.Node, error) {
+	return s.inner.ListNodes(ctx, nodeType, limit)
+}
+func (s nonBatchGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
+	return s.inner.NodesExist(ctx, ids)
+}
+func (s nonBatchGraphStore) SaveEdge(ctx context.Context, edge *models.Edge) error {
+	return s.inner.SaveEdge(ctx, edge)
+}
+func (s nonBatchGraphStore) GetEdges(ctx context.Context, nodeID string, edgeType string) ([]*models.Edge, error) {
+	return s.inner.GetEdges(ctx, nodeID, edgeType)
+}
+func (s nonBatchGraphStore) Traverse(ctx context.Context, startNodeID string, opts models.TraversalOptions) (*models.GraphView, error) {
+	return s.inner.Traverse(ctx, startNodeID, opts)
+}
+
+func TestSaveEdgesBatchesOneCallPerNonEmptyPass(t *testing.T) {
+	now := time.Now()
+	events := []*models.Event{
+		{ID: "deploy-1", Service: "api", Kind: models.EventKindDeploy, Timestamp: now.Add(-2 * time.Minute)},
+		{ID: "anom-a", Service: "payments", Kind: models.EventKindIncidentSignal, Timestamp: now.Add(-time.Minute)},
+		{ID: "anom-b", Service: "inventory", Kind: models.EventKindIncidentSignal, Timestamp: now.Add(-50 * time.Second)},
+		{ID: "anom-c", Service: "billing", Kind: models.EventKindIncidentSignal, Timestamp: now.Add(-40 * time.Second)},
+	}
+
+	graphStore := &batchCapturingGraphStore{}
+	cfg := DefaultConfig()
+	cfg.MinCoOccurrenceCount = 1
+	analyzer := NewAnalyzer(cfg, &stubEventStore{events: events}, graphStore)
+
+	if err := analyzer.analyze(context.Background()); err != nil {
+		t.Fatalf("analyze returned error: %v", err)
+	}
+	if graphStore.saveEdgeCalls != 0 {
+		t.Fatalf("expected 0 SaveEdge calls when BatchGraphWriteStore is supported, got %d", graphStore.saveEdgeCalls)
+	}
+	if graphStore.batchCalls != 2 {
+		t.Fatalf("expected 2 SaveBatch calls (one per synthesis pass), got %d", graphStore.batchCalls)
+	}
+	for i, nodes := range graphStore.batchNodes {
+		if len(nodes) != 0 {
+			t.Fatalf("batch %d: expected nil/empty nodes slice, got %d nodes", i, len(nodes))
+		}
+	}
+	if len(graphStore.batchEdges[0]) != 3 {
+		t.Fatalf("expected 3 co_occurred edges in first batch, got %d", len(graphStore.batchEdges[0]))
+	}
+	for _, edge := range graphStore.batchEdges[0] {
+		if edge.Type != models.EdgeTypeCoOccurred {
+			t.Fatalf("expected co_occurred edge in first batch, got %s", edge.Type)
+		}
+	}
+	if len(graphStore.batchEdges[1]) != 3 {
+		t.Fatalf("expected 3 deployment_adjacent edges in second batch, got %d", len(graphStore.batchEdges[1]))
+	}
+	for _, edge := range graphStore.batchEdges[1] {
+		if edge.Type != models.EdgeTypeDeploymentAdjacent {
+			t.Fatalf("expected deployment_adjacent edge in second batch, got %s", edge.Type)
+		}
+	}
+}
+
+func TestSaveEdgesSkipsEmptyPass(t *testing.T) {
+	now := time.Now()
+	events := []*models.Event{
+		// Same-service anomalies produce no co_occurred edges; deploy after anomalies produces no deployment_adjacent edges.
+		{ID: "anom-1", Service: "api", Kind: models.EventKindIncidentSignal, Timestamp: now.Add(-2 * time.Minute)},
+		{ID: "anom-2", Service: "api", Kind: models.EventKindIncidentSignal, Timestamp: now.Add(-time.Minute)},
+		{ID: "deploy-1", Service: "db", Kind: models.EventKindDeploy, Timestamp: now},
+	}
+
+	graphStore := &batchCapturingGraphStore{}
+	cfg := DefaultConfig()
+	cfg.MinCoOccurrenceCount = 1
+	analyzer := NewAnalyzer(cfg, &stubEventStore{events: events}, graphStore)
+
+	if err := analyzer.analyze(context.Background()); err != nil {
+		t.Fatalf("analyze returned error: %v", err)
+	}
+	if graphStore.batchCalls != 0 {
+		t.Fatalf("expected 0 SaveBatch calls for empty passes, got %d", graphStore.batchCalls)
+	}
+	if graphStore.saveEdgeCalls != 0 {
+		t.Fatalf("expected 0 SaveEdge calls for empty passes, got %d", graphStore.saveEdgeCalls)
+	}
+}
+
+func TestSaveEdgesBatchRetriesTransientFailures(t *testing.T) {
+	transientErr := errors.New("temporary write conflict")
+	graphStore := &batchCapturingGraphStore{
+		err:       transientErr,
+		failCount: 2,
+	}
+	analyzer := NewAnalyzer(DefaultConfig(), nil, graphStore)
+	edges := []*models.Edge{
+		{ID: "e1", FromNodeID: "a", ToNodeID: "b", Type: models.EdgeTypeCoOccurred},
+		{ID: "e2", FromNodeID: "a", ToNodeID: "c", Type: models.EdgeTypeCoOccurred},
+	}
+
+	if err := analyzer.saveEdges(context.Background(), edges); err != nil {
+		t.Fatalf("expected saveEdges to succeed on 3rd attempt, got %v", err)
+	}
+	if graphStore.batchCalls != 3 {
+		t.Fatalf("expected 3 SaveBatch attempts, got %d", graphStore.batchCalls)
+	}
+	if len(graphStore.edges) != 2 {
+		t.Fatalf("expected 2 saved edges, got %d", len(graphStore.edges))
+	}
+}
+
+func TestSaveEdgesBatchReturnsErrorAfterThreeAttempts(t *testing.T) {
+	persistErr := errors.New("disk full")
+	graphStore := &batchCapturingGraphStore{
+		err: persistErr,
+	}
+	analyzer := NewAnalyzer(DefaultConfig(), nil, graphStore)
+	edges := []*models.Edge{
+		{ID: "e1", FromNodeID: "a", ToNodeID: "b", Type: models.EdgeTypeCoOccurred},
+	}
+
+	err := analyzer.saveEdges(context.Background(), edges)
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("expected wrapped persistence error, got %v", err)
+	}
+	if graphStore.batchCalls != 3 {
+		t.Fatalf("expected 3 SaveBatch attempts, got %d", graphStore.batchCalls)
+	}
+}
+
+func TestSaveEdgesBatchStopsOnContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	persistErr := errors.New("transient failure")
+	graphStore := &batchCapturingGraphStore{
+		err: persistErr,
+		onSaveBatch: func(attempt int) {
+			if attempt == 1 {
+				cancel()
+			}
+		},
+	}
+	analyzer := NewAnalyzer(DefaultConfig(), nil, graphStore)
+	edges := []*models.Edge{
+		{ID: "e1", FromNodeID: "a", ToNodeID: "b", Type: models.EdgeTypeCoOccurred},
+	}
+
+	err := analyzer.saveEdges(ctx, edges)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled in error, got %v", err)
+	}
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("expected persistence error in joined error, got %v", err)
+	}
+	if graphStore.batchCalls != 1 {
+		t.Fatalf("expected retries to stop after cancellation on attempt 1, got %d attempts", graphStore.batchCalls)
+	}
+}
+
+func TestSaveEdgesFallbackToSaveEdgeAndContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	persistErr := errors.New("edge write failed")
+	inner := &failingGraphStore{err: persistErr}
+	analyzer := NewAnalyzer(DefaultConfig(), nil, nonBatchGraphStore{inner: inner})
+	edges := []*models.Edge{
+		{ID: "e1", FromNodeID: "a", ToNodeID: "b", Type: models.EdgeTypeCoOccurred},
+		{ID: "e2", FromNodeID: "a", ToNodeID: "c", Type: models.EdgeTypeCoOccurred},
+	}
+
+	// Cancel immediately so the first edge fails during backoff and the loop exits early.
+	cancel()
+	err := analyzer.saveEdges(ctx, edges)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled in fallback error, got %v", err)
+	}
+	if !errors.Is(err, persistErr) {
+		t.Fatalf("expected persistence error in fallback error, got %v", err)
+	}
+	if inner.attempts != 1 {
+		t.Fatalf("expected fallback to stop after 1 attempt on canceled context, got %d", inner.attempts)
+	}
+}
+
+func TestAnalyzerDuckDBVersionedGraphStoreIncrementsVersionOncePerPass(t *testing.T) {
+	ctx := context.Background()
+	stor, err := storage.NewDuckDBStorage(filepath.Join(t.TempDir(), "correlation-versioned.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	versioned := graph.NewVersionedGraphStore(stor.Graph())
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	events := []*models.Event{
+		{ID: "deploy-1", Timestamp: now.Add(-2 * time.Minute), Kind: models.EventKindDeploy, Service: "api", Provenance: "collector"},
+		{ID: "anom-a", Timestamp: now.Add(-time.Minute), Kind: models.EventKindIncidentSignal, Service: "payments", Provenance: "collector"},
+		{ID: "anom-b", Timestamp: now.Add(-50 * time.Second), Kind: models.EventKindIncidentSignal, Service: "inventory", Provenance: "collector"},
+		{ID: "anom-c", Timestamp: now.Add(-40 * time.Second), Kind: models.EventKindIncidentSignal, Service: "billing", Provenance: "collector"},
+	}
+	for _, ev := range events {
+		nodeType := models.NodeTypeIncident
+		if ev.Kind == models.EventKindDeploy {
+			nodeType = models.NodeTypeDeployment
+		}
+		if err := versioned.SaveNode(ctx, &models.Node{
+			ID:        ev.ID,
+			Type:      nodeType,
+			Label:     ev.Service,
+			CreatedAt: ev.Timestamp,
+		}); err != nil {
+			t.Fatalf("SaveNode(%s): %v", ev.ID, err)
+		}
+	}
+
+	cfg := DefaultConfig()
+	cfg.MinCoOccurrenceCount = 1
+	analyzer := NewAnalyzer(cfg, &stubEventStore{events: events}, versioned)
+
+	v0 := versioned.Version()
+	if err := analyzer.synthesizeCoOccurrence(ctx, events); err != nil {
+		t.Fatalf("synthesizeCoOccurrence: %v", err)
+	}
+	if got := versioned.Version(); got != v0+1 {
+		t.Fatalf("version after co-occurrence pass = %d, want %d (single batch bump)", got, v0+1)
+	}
+
+	if err := analyzer.synthesizeDeploymentAdjacency(ctx, events); err != nil {
+		t.Fatalf("synthesizeDeploymentAdjacency: %v", err)
+	}
+	if got := versioned.Version(); got != v0+2 {
+		t.Fatalf("version after deployment-adjacency pass = %d, want %d (single batch bump)", got, v0+2)
+	}
+
+	// Empty passes must not bump the graph revision.
+	if err := analyzer.synthesizeCoOccurrence(ctx, events[:1]); err != nil {
+		t.Fatalf("empty synthesizeCoOccurrence: %v", err)
+	}
+	if err := analyzer.synthesizeDeploymentAdjacency(ctx, events[1:]); err != nil {
+		t.Fatalf("empty synthesizeDeploymentAdjacency: %v", err)
+	}
+	if got := versioned.Version(); got != v0+2 {
+		t.Fatalf("version after empty passes = %d, want unchanged %d", got, v0+2)
+	}
+
+	coEdges, err := versioned.GetEdges(ctx, "anom-a", string(models.EdgeTypeCoOccurred))
+	if err != nil {
+		t.Fatalf("GetEdges(co_occurred): %v", err)
+	}
+	if len(coEdges) != 2 {
+		t.Fatalf("expected 2 co_occurred edges touching anom-a, got %d", len(coEdges))
+	}
+
+	dadjEdges, err := versioned.GetEdges(ctx, "deploy-1", string(models.EdgeTypeDeploymentAdjacent))
+	if err != nil {
+		t.Fatalf("GetEdges(deployment_adjacent): %v", err)
+	}
+	if len(dadjEdges) != 3 {
+		t.Fatalf("expected 3 deployment_adjacent edges from deploy-1, got %d", len(dadjEdges))
+	}
+}
+
+func buildCorrelationBenchmarkWorkload(now time.Time) ([]*models.Event, []*models.Node) {
+	services := []string{"svc-a", "svc-b", "svc-c", "svc-d"}
+	const anomaliesPerService = 50
+	events := make([]*models.Event, 0, len(services)*(anomaliesPerService+1))
+	nodes := make([]*models.Node, 0, len(services)*(anomaliesPerService+1))
+
+	for sIdx, svc := range services {
+		deployTS := now.Add(-10 * time.Minute).Add(time.Duration(sIdx) * time.Second)
+		deployID := fmt.Sprintf("bench-deploy-%s", svc)
+		events = append(events, &models.Event{
+			ID:         deployID,
+			Timestamp:  deployTS,
+			Kind:       models.EventKindDeploy,
+			Service:    svc,
+			Provenance: "collector",
+		})
+		nodes = append(nodes, &models.Node{
+			ID:        deployID,
+			Type:      models.NodeTypeDeployment,
+			Label:     svc,
+			CreatedAt: deployTS,
+		})
+
+		for i := 0; i < anomaliesPerService; i++ {
+			anomTS := now.Add(-2 * time.Minute).Add(time.Duration(i) * 100 * time.Millisecond)
+			anomID := fmt.Sprintf("bench-anom-%s-%03d", svc, i)
+			events = append(events, &models.Event{
+				ID:         anomID,
+				Timestamp:  anomTS,
+				Kind:       models.EventKindIncidentSignal,
+				Service:    svc,
+				Provenance: "collector",
+			})
+			nodes = append(nodes, &models.Node{
+				ID:        anomID,
+				Type:      models.NodeTypeIncident,
+				Label:     svc,
+				CreatedAt: anomTS,
+			})
+		}
+	}
+	return events, nodes
+}
+
+func BenchmarkAnalyzerDuckDBCorrelationEdgeWrites(b *testing.B) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	events, nodes := buildCorrelationBenchmarkWorkload(now)
+
+	runBench := func(b *testing.B, useBatch bool) {
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			stor, err := storage.NewDuckDBStorage(filepath.Join(b.TempDir(), fmt.Sprintf("bench-%d.duckdb", i)))
+			if err != nil {
+				b.Fatalf("open duckdb: %v", err)
+			}
+			if err := stor.Init(ctx); err != nil {
+				_ = stor.Close()
+				b.Fatalf("init duckdb: %v", err)
+			}
+			versioned := graph.NewVersionedGraphStore(stor.Graph())
+			if err := versioned.SaveBatch(ctx, nodes, nil); err != nil {
+				_ = stor.Close()
+				b.Fatalf("seed nodes: %v", err)
+			}
+			var gs storage.GraphStore = versioned
+			if !useBatch {
+				gs = nonBatchGraphStore{inner: versioned}
+			}
+			cfg := DefaultConfig()
+			cfg.MinCoOccurrenceCount = 1
+			analyzer := NewAnalyzer(cfg, &stubEventStore{events: events}, gs)
+
+			b.StartTimer()
+			err = analyzer.analyze(ctx)
+			b.StopTimer()
+			_ = stor.Close()
+			if err != nil {
+				b.Fatalf("analyze: %v", err)
+			}
+		}
+	}
+
+	b.Run("Batched", func(b *testing.B) {
+		runBench(b, true)
+	})
+	b.Run("FallbackSaveEdge", func(b *testing.B) {
+		runBench(b, false)
+	})
 }

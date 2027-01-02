@@ -228,7 +228,7 @@ func (a *Analyzer) listRecentEvents(ctx context.Context) ([]*models.Event, error
 func (a *Analyzer) synthesizeCoOccurrence(ctx context.Context, events []*models.Event) error {
 	window := a.cfg.CoOccurrenceWindow
 	windowSeconds := window.Seconds()
-	var persistenceErrors []error
+	now := time.Now()
 
 	// Collect all anomalous events. A co-occurrence is decided by the actual
 	// timestamps of the pair, not by a fixed 1-minute bucket: two signals that
@@ -292,6 +292,7 @@ func (a *Analyzer) synthesizeCoOccurrence(ctx context.Context, events []*models.
 	// Persist qualifying anomalous event pairs only when their service pair has
 	// enough in-window evidence in this synthesis pass.
 	seen := make(map[string]bool)
+	var edges []*models.Edge
 	for i, e1 := range anomalies {
 		for _, e2 := range anomalies[i+1:] {
 			if e1.Service == e2.Service {
@@ -327,7 +328,7 @@ func (a *Analyzer) synthesizeCoOccurrence(ctx context.Context, events []*models.
 
 			weight := 1.0 / (1.0 + timeDelta/windowSeconds)
 
-			if err := a.saveEdge(ctx, &models.Edge{
+			edges = append(edges, &models.Edge{
 				ID:         edgeID,
 				FromNodeID: from.ID,
 				ToNodeID:   to.ID,
@@ -337,23 +338,17 @@ func (a *Analyzer) synthesizeCoOccurrence(ctx context.Context, events []*models.
 					"time_delta_seconds": timeDelta,
 					"window_seconds":     windowSeconds,
 				},
-				CreatedAt: time.Now(),
-			}); err != nil {
-				persistenceErrors = append(persistenceErrors, err)
-				if ctx.Err() != nil {
-					return errors.Join(persistenceErrors...)
-				}
-			}
+				CreatedAt: now,
+			})
 		}
 	}
-	return errors.Join(persistenceErrors...)
+	return a.saveEdges(ctx, edges)
 }
 
 // synthesizeDeploymentAdjacency creates deployment_adjacent edges when a deployment
 // on service A is followed by anomalous events on service B within 30 minutes.
 func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*models.Event) error {
 	window := a.cfg.DeploymentAdjacencyWindow
-	var persistenceErrors []error
 	now := time.Now()
 
 	// Find deployment events and anomalous candidate events
@@ -378,6 +373,7 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 
 	// For each deploy, find anomalous events on other services within the window
 	seen := make(map[string]bool)
+	var edges []*models.Edge
 	for _, deploy := range deploys {
 		if !existing[deploy.ID] {
 			continue
@@ -411,7 +407,7 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 			decay := 1.0 - float64(timeSinceDeploy)/float64(window)
 			weight := math.Max(0.1, decay)
 
-			if err := a.saveEdge(ctx, &models.Edge{
+			edges = append(edges, &models.Edge{
 				ID:         edgeID,
 				FromNodeID: deploy.ID,
 				ToNodeID:   event.ID,
@@ -423,15 +419,10 @@ func (a *Analyzer) synthesizeDeploymentAdjacency(ctx context.Context, events []*
 					"seconds_after":    int(timeSinceDeploy.Seconds()),
 				},
 				CreatedAt: now,
-			}); err != nil {
-				persistenceErrors = append(persistenceErrors, err)
-				if ctx.Err() != nil {
-					return errors.Join(persistenceErrors...)
-				}
-			}
+			})
 		}
 	}
-	return errors.Join(persistenceErrors...)
+	return a.saveEdges(ctx, edges)
 }
 
 func (a *Analyzer) existingNodeIDs(ctx context.Context, events []*models.Event) (map[string]bool, error) {
@@ -449,6 +440,42 @@ func (a *Analyzer) existingNodeIDs(ctx context.Context, events []*models.Event) 
 		return nil, fmt.Errorf("check existing graph nodes for correlation: %w", err)
 	}
 	return existing, nil
+}
+
+func (a *Analyzer) saveEdges(ctx context.Context, edges []*models.Edge) error {
+	if len(edges) == 0 {
+		return nil
+	}
+	if batchStore, ok := a.graphStore.(storage.BatchGraphWriteStore); ok {
+		var err error
+		for attempt := 1; attempt <= 3; attempt++ {
+			if err = batchStore.SaveBatch(ctx, nil, edges); err == nil {
+				return nil
+			}
+			if attempt == 3 {
+				break
+			}
+			timer := time.NewTimer(time.Duration(attempt) * 10 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return errors.Join(ctx.Err(), err)
+			case <-timer.C:
+			}
+		}
+		return fmt.Errorf("save %d correlation edges after 3 attempts: %w", len(edges), err)
+	}
+
+	var persistenceErrors []error
+	for _, edge := range edges {
+		if err := a.saveEdge(ctx, edge); err != nil {
+			persistenceErrors = append(persistenceErrors, err)
+			if ctx.Err() != nil {
+				return errors.Join(persistenceErrors...)
+			}
+		}
+	}
+	return errors.Join(persistenceErrors...)
 }
 
 func (a *Analyzer) saveEdge(ctx context.Context, edge *models.Edge) error {
