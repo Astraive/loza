@@ -25,8 +25,10 @@ on:
       - "**/Chart.yaml"
       - "cortex/README.md"
       - "cortex/docs/**"
+      - "cortex/configs/**"
       - "cortex/loza-cortex.yaml"
       - "cortex/internal/models/**"
+      - "cortex/internal/api/server.go"
       - "cortex/internal/api/websocket.go"
       - "spec/transport/contracts/**"
       - "examples/README.md"
@@ -40,6 +42,8 @@ on:
       - "scripts/tests/test_check_docs_versions.py"
       - "scripts/check_cli_docs.py"
       - "scripts/tests/test_check_cli_docs.py"
+      - "scripts/check_cortex_docs.py"
+      - "scripts/tests/test_check_cortex_docs.py"
       - "scripts/lint-docs.sh"
       - "tools/check-doc-links.sh"
       - "tools/check-kebab-case.sh"
@@ -70,8 +74,10 @@ on:
       - "**/Chart.yaml"
       - "cortex/README.md"
       - "cortex/docs/**"
+      - "cortex/configs/**"
       - "cortex/loza-cortex.yaml"
       - "cortex/internal/models/**"
+      - "cortex/internal/api/server.go"
       - "cortex/internal/api/websocket.go"
       - "spec/transport/contracts/**"
       - "examples/README.md"
@@ -85,6 +91,8 @@ on:
       - "scripts/tests/test_check_docs_versions.py"
       - "scripts/check_cli_docs.py"
       - "scripts/tests/test_check_cli_docs.py"
+      - "scripts/check_cortex_docs.py"
+      - "scripts/tests/test_check_cortex_docs.py"
       - "scripts/lint-docs.sh"
       - "tools/check-doc-links.sh"
       - "tools/check-kebab-case.sh"
@@ -149,6 +157,21 @@ jobs:
         run: python -m pip install --quiet pytest
       - name: Test the CLI docs drift check
         run: python -m pytest -q scripts/tests/test_check_cli_docs.py
+
+  cortex-docs-drift:
+    name: Check Cortex docs drift against Go source and Compose config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Check Cortex documentation against Go source and Compose config
+        run: python scripts/check_cortex_docs.py
+      - name: Install test dependencies
+        run: python -m pip install --quiet pytest
+      - name: Test the Cortex docs drift check
+        run: python -m pytest -q scripts/tests/test_check_cortex_docs.py
 
   collector-docs-validation:
     name: Validate collector docs against runtime schema

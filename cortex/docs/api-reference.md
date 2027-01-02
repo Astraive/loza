@@ -44,23 +44,39 @@ A caller's role is checked with the same `reader < writer < admin` hierarchy as 
 
 ## Endpoints
 
-| Endpoint | Method | Description |
-|---|---|---|
-| `/healthz` | GET | Liveness probe |
-| `/readyz` | GET | Readiness probe |
-| `/metrics` | GET | Prometheus metrics |
-| `/events` | POST | Ingest a single event |
-| `/events/batch` | POST | Ingest a batch of events |
-| `/events/jsonl` | POST | Ingest NDJSON stream |
-| `/incidents` | GET | List recent incidents |
-| `/reconstruct` | POST | Reconstruct incident context |
-| `/incidents/{incident_id}/reconstruct` | POST | Reconstruct by incident ID |
-| `/graph/service/{service}` | GET | Get service graph neighborhood |
-| `/graph/incident/{incident_id}` | GET | Get incident graph |
-| `/feedback/remediation` | POST | Record a remediation action |
-| `/feedback/incident` | POST | Record incident remediation feedback |
-| `/graphql` | POST | GraphQL query endpoint |
-| `/ws` | GET | WebSocket action-based RPC endpoint (shared HTTP port 9312) |
+| Endpoint | Method | Role | Description |
+|---|---|---|---|
+| `/healthz` | GET | Public | Liveness probe |
+| `/readyz` | GET | Public | Readiness probe |
+| `/version` | GET | Public | Server version |
+| `/metrics` | GET | Public | Prometheus metrics |
+| `/events` | POST | `writer` | Ingest a single event (requires `collector.source_of_truth: false`) |
+| `/events/batch` | POST | `writer` | Ingest a batch of events (requires `collector.source_of_truth: false`) |
+| `/events/jsonl` | POST | `writer` | Ingest NDJSON stream (requires `collector.source_of_truth: false`) |
+| `/incidents` | GET | `reader` | List recent incidents |
+| `/reconstruct` | POST | `reader` | Reconstruct incident context |
+| `/incidents/{incident_id}/reconstruct` | POST | `reader` | Reconstruct by incident ID |
+| `/graph/service/{service}` | GET | `reader` | Get service graph neighborhood |
+| `/graph/incident/{incident_id}` | GET | `reader` | Get incident graph |
+| `/feedback/remediation` | POST | `writer` | Record a remediation action |
+| `/feedback/incident` | POST | `writer` | Record incident remediation feedback |
+| `/alerts/monitors` | GET | `reader` | List alert monitors |
+| `/alerts/monitors` | POST | `writer` | Create an alert monitor |
+| `/alerts/monitors/{monitor_id}` | GET | `reader` | Get an alert monitor |
+| `/alerts/monitors/{monitor_id}` | PUT | `writer` | Update an alert monitor |
+| `/alerts/monitors/{monitor_id}` | DELETE | `writer` | Delete an alert monitor |
+| `/alerts/monitors/{monitor_id}/test` | POST | `writer` | Evaluate an alert monitor on demand |
+| `/alerts/monitors/{monitor_id}/silence` | POST | `writer` | Silence an alert monitor |
+| `/alerts/monitors/{monitor_id}/silence` | DELETE | `writer` | Unsilence an alert monitor |
+| `/alerts/monitors/{monitor_id}/history` | GET | `reader` | Get evaluation, delivery, and silence history for a monitor |
+| `/alerts/history` | GET | `reader` | List global alert evaluation history |
+| `/alerts/channels` | GET | `reader` | List notification channels (secrets redacted) |
+| `/alerts/channels` | POST | `writer` | Create a notification channel |
+| `/alerts/channels/{channel_id}` | PUT | `writer` | Update a notification channel |
+| `/alerts/channels/{channel_id}` | DELETE | `writer` | Delete a notification channel |
+| `/alerts/channels/{channel_id}/test` | POST | `writer` | Send a test notification to a channel |
+| `/graphql` | POST | `reader` | GraphQL query endpoint |
+| `/ws` | GET | `reader` | WebSocket action-based RPC endpoint (shared HTTP port 9312) |
 
 Runnable HTTP and WebSocket examples are available under [examples/](examples/README.md).
 
@@ -113,6 +129,20 @@ When not ready, it returns HTTP 503. The `checks` object reports the checks that
 
 ---
 
+### GET /version
+
+Returns the Cortex server version. Does not require authentication.
+
+**Response**
+
+```json
+{
+  "version": "0.4.1"
+}
+```
+
+---
+
 ### GET /metrics
 
 Prometheus metrics endpoint. Returns metrics in Prometheus exposition format.
@@ -128,7 +158,9 @@ Content-Type: text/plain; version=0.0.4; charset=utf-8
 
 ### POST /events
 
-Ingest a single event.
+Ingest a single event. Requires the `writer` role when authentication is enabled.
+
+> **Collector source-of-truth mode:** By default, `collector.source_of_truth` is `true` in `configs/loza-cortex.defaults.yaml`. In this mode, the Collector owns the canonical event stream and Cortex's event store is read-only — direct writes to `POST /events`, `POST /events/batch`, `POST /events/jsonl`, and WebSocket `ingest_event` fail with HTTP `500` (`collector-backed event store is read-only`). For standalone ingestion without a Collector (including local examples), set `collector.source_of_truth: false` or `CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false`.
 
 **Request Body**
 
@@ -166,7 +198,7 @@ Ingest a single event.
 
 ### POST /events/batch
 
-Ingest a batch of events.
+Ingest a batch of events. Requires the `writer` role when authentication is enabled and `collector.source_of_truth: false` (`CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false`).
 
 **Request Body**
 
@@ -208,7 +240,7 @@ Ingest a batch of events.
 
 ### POST /events/jsonl
 
-Ingest events in NDJSON format (one JSON object per line).
+Ingest events in NDJSON format (one JSON object per line). Requires the `writer` role when authentication is enabled and `collector.source_of_truth: false` (`CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false`).
 
 **Request Body**
 
@@ -539,6 +571,248 @@ When `accurate` is provided, `remediation_id` is not required; `true` maps to ou
   "success": true
 }
 ```
+
+---
+
+## Alerting
+
+Cortex supports scheduled LQL alert monitors, silences, evaluation history, and outbound notification channels (`slack`, `pagerduty`, `email`, `webhook`). Alert evaluation is controlled by the `alerts` section in `configs/loza-cortex.defaults.yaml`:
+
+| Config Key | Default | Description |
+|---|---|---|
+| `alerts.enabled` | `true` | Enable the background alert scheduler |
+| `alerts.tick_interval` | `5s` | Scheduler polling interval for due monitors |
+| `alerts.query_timeout` | `10s` | Per-monitor evaluation query timeout |
+| `alerts.max_concurrency` | `4` | Maximum concurrent monitor evaluations |
+| `alerts.allow_private_webhooks` | `false` | Permit webhook delivery to loopback/private IP ranges |
+| `alerts.max_retries` | `3` | Maximum notification delivery retry attempts |
+
+Read endpoints require the `reader` role; create, update, delete, test, and silence endpoints require the `writer` role. When alert storage is not configured, alerting routes return `503 Service Unavailable`.
+
+### GET /alerts/monitors
+
+List all configured alert monitors. Expired `silenced_until` timestamps are cleared in the response. Requires the `reader` role.
+
+**Response** (`200 OK`)
+
+```json
+{
+  "monitors": [
+    {
+      "id": "mon-a1b2c3d4e5f6",
+      "name": "High 5xx rate",
+      "description": "Alert when payment-service 5xx count exceeds threshold",
+      "query": "FROM events | WHERE service == 'payment-service' | COUNT",
+      "operator": ">",
+      "threshold": 10,
+      "window": "5m",
+      "interval_seconds": 60,
+      "severity": "critical",
+      "enabled": true,
+      "icon": "bell",
+      "channel_ids": ["ch-112233445566"],
+      "state": "ok"
+    }
+  ],
+  "total": 1
+}
+```
+
+---
+
+### POST /alerts/monitors
+
+Create a new alert monitor. Requires the `writer` role. If `id` is omitted, Cortex generates a `mon-<hex>` identifier and initializes `state` to `"pending"`.
+
+Valid `operator` values: `>`, `>=`, `<`, `<=`, `=`, `!=` (default `>`). Valid `window` values: `1m`, `5m`, `10m`, `15m`, `1h`, `24h`, `none` (default `5m`). `interval_seconds` must be between `10` and `86400` (default `60`). Valid `severity` values: `critical`, `warning`, `info` (default `warning`).
+
+**Response**: `201 Created` with the saved `AlertMonitor` object, or `400 Bad Request` on validation failure.
+
+---
+
+### GET /alerts/monitors/{monitor_id}
+
+Retrieve a single alert monitor by ID. Requires the `reader` role.
+
+**Response**: `200 OK` with the `AlertMonitor` object, or `404 Not Found`.
+
+---
+
+### PUT /alerts/monitors/{monitor_id}
+
+Update an existing alert monitor's configuration while preserving runtime evaluation state (`state`, `last_value`, `last_evaluated_at`, `last_transition_at`, `last_error`, `incident_id`, `silenced_until`). Requires the `writer` role.
+
+**Response**: `200 OK` with the updated `AlertMonitor` object, `400 Bad Request`, or `404 Not Found`.
+
+---
+
+### DELETE /alerts/monitors/{monitor_id}
+
+Delete an alert monitor and any associated silences. Requires the `writer` role.
+
+**Response** (`200 OK`, or `404 Not Found`)
+
+```json
+{
+  "deleted": true,
+  "id": "mon-a1b2c3d4e5f6"
+}
+```
+
+---
+
+### POST /alerts/monitors/{monitor_id}/test
+
+Evaluate an alert monitor immediately on demand. Requires the `writer` role. Runs as a dry run by default; pass `?record=true` to persist the evaluation and trigger notifications.
+
+**Response** (`200 OK`, `404 Not Found`, or `503 Service Unavailable`)
+
+```json
+{
+  "monitor": {},
+  "evaluation": {},
+  "deliveries": []
+}
+```
+
+---
+
+### POST /alerts/monitors/{monitor_id}/silence
+
+Silence outbound notifications for a monitor until a future timestamp. Requires the `writer` role. Supply either `ends_at` (RFC3339 timestamp in the future) or `duration_minutes` (defaults to `30` when omitted or `<= 0`).
+
+**Request Body**
+
+```json
+{
+  "duration_minutes": 60,
+  "reason": "Planned maintenance window"
+}
+```
+
+**Response**: `201 Created` with `{"silence": ..., "monitor": ...}`, `400 Bad Request`, or `404 Not Found`.
+
+---
+
+### DELETE /alerts/monitors/{monitor_id}/silence
+
+Remove all active silences for a monitor and clear `silenced_until`. Requires the `writer` role.
+
+**Response**: `200 OK` with `{"monitor": ...}`, or `404 Not Found`.
+
+---
+
+### GET /alerts/monitors/{monitor_id}/history
+
+List evaluations, notification deliveries, and silences for a specific monitor. Requires the `reader` role.
+
+**Query Parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | int | `50` | Maximum records to return (max `200`) |
+| `offset` | int | `0` | Pagination offset (max `10000`) |
+| `transitions` | bool | `false` | When `true`, return only state-transition evaluations |
+
+**Response** (`200 OK`)
+
+```json
+{
+  "evaluations": [],
+  "deliveries": [],
+  "silences": []
+}
+```
+
+---
+
+### GET /alerts/history
+
+List alert evaluations across all monitors. Requires the `reader` role.
+
+**Query Parameters**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `limit` | int | `100` | Maximum records to return (max `500`) |
+| `offset` | int | `0` | Pagination offset (max `10000`) |
+| `transitions` | bool | `true` | Returns only state transitions unless `transitions=false` |
+
+**Response** (`200 OK`)
+
+```json
+{
+  "evaluations": [],
+  "total": 0
+}
+```
+
+---
+
+### GET /alerts/channels
+
+List all configured notification channels. Secret config fields (`webhook_url`, `routing_key`, `token`, `secret`, `auth_token`, `password`, `smtp_password`, `api_key`, `signing_key`) are redacted in API responses and replaced with `has_secret` and `secret_keys`. Requires the `reader` role.
+
+**Response** (`200 OK`)
+
+```json
+{
+  "channels": [],
+  "total": 0
+}
+```
+
+---
+
+### POST /alerts/channels
+
+Create a notification channel (`type` must be `slack`, `pagerduty`, `email`, or `webhook`). Destination URLs are validated against private/loopback SSRF rules unless `alerts.allow_private_webhooks` is `true`. Requires the `writer` role.
+
+**Request Body**
+
+```json
+{
+  "name": "Ops Webhook",
+  "type": "webhook",
+  "enabled": true,
+  "config": {
+    "webhook_url": "https://hooks.example.com/alerts"
+  }
+}
+```
+
+**Response**: `201 Created` with the sanitized `NotificationChannel`, or `400 Bad Request`.
+
+---
+
+### PUT /alerts/channels/{channel_id}
+
+Update a notification channel. Omitting a secret key or sending the masked placeholder preserves the previously stored secret. Requires the `writer` role.
+
+**Response**: `200 OK` with the sanitized `NotificationChannel`, `400 Bad Request`, or `404 Not Found`.
+
+---
+
+### DELETE /alerts/channels/{channel_id}
+
+Delete a notification channel. Requires the `writer` role.
+
+**Response** (`200 OK`, or `404 Not Found`)
+
+```json
+{
+  "deleted": true,
+  "id": "ch-112233445566"
+}
+```
+
+---
+
+### POST /alerts/channels/{channel_id}/test
+
+Send a test notification to a configured channel. Requires the `writer` role.
+
+**Response**: `200 OK` with `{"delivery": ...}` when `delivery.status == "delivered"`, `502 Bad Gateway` with `{"delivery": ...}` when delivery fails, `404 Not Found`, or `503 Service Unavailable`.
 
 ---
 

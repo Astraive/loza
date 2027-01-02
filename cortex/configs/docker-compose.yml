@@ -15,7 +15,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD environment variable}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./configs/sql:/docker-entrypoint-initdb.d
+      - ./sql:/docker-entrypoint-initdb.d
     # ports:
     #   - "5432:5432"  # SECURITY: Do not expose database port in production
     healthcheck:

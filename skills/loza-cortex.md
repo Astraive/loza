@@ -44,6 +44,7 @@ Start with the installed defaults and override secrets through the release's env
 | `learner` | learning rate and feature weight bounds | Feedback-driven ranking updates |
 | `salience` | learning rate/default score | Event/signature salience |
 | `eventbus` | subscriber buffer size | Internal event delivery |
+| `alerts` | `enabled`, `tick_interval`, `query_timeout`, `max_concurrency`, `allow_private_webhooks`, `max_retries` | Scheduled LQL alert evaluation and notification delivery |
 
 The checked-in default storage backend is PostgreSQL with TLS mode `require`; a DuckDB path exists in configuration for deployments that select it. Do not use a blank database password or disable certificate verification across a trust boundary. Set `tls.min_version` to at least 1.2 and use mutual TLS only with a managed client CA when required.
 
@@ -57,7 +58,7 @@ When `authentication.enabled` is true, protected routes use the configured API k
 Authorization: Bearer <cortex-api-key>
 ```
 
-The implemented HTTP server leaves `/healthz`, `/readyz`, `/version`, and `/metrics` public. Ingest and feedback require the writer role; reconstruction, graph, GraphQL, and WebSocket require the reader role. Rate limiting can apply per API key and per source IP. Configure trusted proxies correctly before trusting forwarded client IPs.
+The implemented HTTP server leaves `/healthz`, `/readyz`, `/version`, and `/metrics` public. Ingest, feedback, and alert write/mutation routes require the writer role; incident listing, reconstruction, graph, alert read routes, GraphQL, and WebSocket require the reader role. Rate limiting can apply per API key and per source IP. Configure trusted proxies correctly before trusting forwarded client IPs.
 
 Do not log bearer tokens, database passwords, Collector API keys, raw event bodies, or incident attributes containing secrets. Put credentials in a secret manager, not YAML, shell history, source control, or image layers.
 
@@ -77,6 +78,15 @@ curl http://127.0.0.1:9312/metrics
 
 All paths below are implemented by the checked-in Cortex HTTP router. Protected routes require the reader/writer role described above. Body size is bounded by `server.max_body_bytes` (10 MiB by default in the checked-in config).
 
+### Health and diagnostics
+
+```text
+GET /healthz                 public
+GET /readyz                  public
+GET /version                 public
+GET /metrics                 public
+```
+
 ### Ingest
 
 ```text
@@ -85,7 +95,7 @@ POST /events/batch           writer
 POST /events/jsonl           writer
 ```
 
-`/events` accepts one `models.Event`; `/events/batch` accepts `{ "events": [...] }`; `/events/jsonl` accepts newline-delimited JSON. Successful ingestion returns `202` with `{"status":"accepted"}`. Invalid event/body returns `400`; processing failures return `500`. Events require an ID, timestamp, service, and valid kind; timestamps too far in the future and invalid provenance are rejected by the model validator.
+By default, `collector.source_of_truth` is `true`, so the Collector owns the canonical event stream and Cortex's event store is read-only (direct writes return `500` with `collector-backed event store is read-only`). Set `collector.source_of_truth: false` or `CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false` only when running standalone without a Collector. `/events` accepts one `models.Event`; `/events/batch` accepts `{ "events": [...] }`; `/events/jsonl` accepts newline-delimited JSON. Successful ingestion returns `202` with `{"status":"accepted"}`. Invalid event/body returns `400`; processing failures return `500`. Events require an ID, timestamp, service, and valid kind; timestamps too far in the future and invalid provenance are rejected by the model validator.
 
 A minimal event:
 
@@ -105,14 +115,15 @@ A minimal event:
 
 The model also supports `event_id`, environment/release/schema versions, level/duration, span/request/trace flags, HTTP/user/tenant contexts, structured attributes, error data, lifecycle checkpoints/processes/groups/timers/links, SDK metadata, raw payload, provenance, and incident ID. Use the fields accepted by the installed release's model/schema.
 
-### Reconstruction
+### Incidents and reconstruction
 
 ```text
-POST /reconstruct
-POST /incidents/{incident_id}/reconstruct
+GET  /incidents                              reader
+POST /reconstruct                            reader
+POST /incidents/{incident_id}/reconstruct    reader
 ```
 
-The body form is `{ "incident_id": "inc-001", "mode": "fast" }`; the path form takes `?mode=fast|deep`. Any mode other than the exact `deep` value follows the fast path in the checked-in handler, so pass `fast` or `deep` explicitly. A successful response is an `IncidentContext` containing incident ID/timestamp, causal chain, symptoms, similar incidents, suggested actions/remediations, confidence, and explanation fields where populated. Missing incidents return `404`.
+`GET /incidents` lists recent stored incidents ordered by timestamp descending (`?limit=20&offset=0`, `limit` clamped to `1..100`). The reconstruction body form is `{ "incident_id": "inc-001", "mode": "fast" }`; the path form takes `?mode=fast|deep`. Any mode other than the exact `deep` value follows the fast path in the checked-in handler, so pass `fast` or `deep` explicitly. A successful response is an `IncidentContext` containing incident ID/timestamp, causal chain, symptoms, similar incidents, suggested actions/remediations, confidence, and explanation fields where populated. Missing incidents return `404`.
 
 Fast/deep limits and confidence weights are configured under `reconstructor`. Treat confidence as evidence ranking, not authorization to execute a remediation.
 
@@ -138,6 +149,28 @@ The API accepts the installed model fields. The checked-in models use:
 - `RemediationFeedback`: feedback/remediation/incident IDs, `outcome_code` (HTTP-style 100–599 and required by validation), derived `outcome_category`, `time_to_resolve_seconds`, timestamp, and optional notes.
 
 The checked-in model is not the same as a generic `{outcome:"resolved", confidence:0.9}` example. Confirm payload fields and validation from the installed release before posting feedback. A successful write returns `{"status":"recorded"}`. Record only truthful outcomes after the operator confirms the incident/action relationship; false feedback changes future ranking.
+
+### Alerting
+
+```text
+GET    /alerts/monitors                          reader
+POST   /alerts/monitors                          writer
+GET    /alerts/monitors/{monitor_id}             reader
+PUT    /alerts/monitors/{monitor_id}             writer
+DELETE /alerts/monitors/{monitor_id}             writer
+POST   /alerts/monitors/{monitor_id}/test        writer
+POST   /alerts/monitors/{monitor_id}/silence     writer
+DELETE /alerts/monitors/{monitor_id}/silence     writer
+GET    /alerts/monitors/{monitor_id}/history     reader
+GET    /alerts/history                           reader
+GET    /alerts/channels                          reader
+POST   /alerts/channels                          writer
+PUT    /alerts/channels/{channel_id}             writer
+DELETE /alerts/channels/{channel_id}             writer
+POST   /alerts/channels/{channel_id}/test        writer
+```
+
+Alert monitors evaluate scheduled LQL queries (`interval_seconds` 10..86400) and route notifications to sanitized channels (`slack`, `pagerduty`, `email`, `webhook`). Channel secrets are write-only and redacted in API responses. Destination URLs reject private/loopback addresses unless `alerts.allow_private_webhooks: true`.
 
 ### GraphQL and WebSocket
 

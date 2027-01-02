@@ -4,7 +4,11 @@ These runnable examples demonstrate valid HTTP and WebSocket RPC requests agains
 
 ## Prerequisites
 
-- A running Cortex server (default HTTP and WebSocket listener: `http://localhost:9312`). To test direct event ingestion (`POST /events` and WebSocket `ingest_event`) locally without a Collector, set `collector.source_of_truth: false` in your Cortex config.
+- A running Cortex server (default HTTP and WebSocket listener: `http://localhost:9312`). By default, `collector.source_of_truth` is `true`, making Cortex's event store read-only so direct writes (`POST /events` and WebSocket `ingest_event`) return an error. To run these examples standalone without a Collector, start Cortex with `CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false`:
+
+  ```bash
+  CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false ./cortex --dev
+  ```
 - `curl` for `http_examples.sh`.
 - Python 3 (standard library only, no third-party packages required) for `ws_examples.py`.
 
@@ -37,7 +41,7 @@ With authentication enabled:
 CORTEX_URL=http://localhost:9312 CORTEX_API_KEY="sk_writer_key" ./cortex/docs/examples/http_examples.sh
 ```
 
-> **Note:** `POST /reconstruct` returns `200 OK` with an `IncidentContext` JSON payload when `INCIDENT_ID` exists in Cortex's incident store, or `404 Not Found` if no incident with that ID has been recorded yet. Pass `REQUIRE_INCIDENT=1` to fail if `POST /reconstruct` does not return `200`.
+> **Note:** Incident-scoped endpoints (`POST /feedback/remediation`, `POST /feedback/incident`, and `POST /reconstruct`) return `200 OK` when `INCIDENT_ID` exists in Cortex's incident store; on a fresh `--dev` database without a seeded incident record, `http_examples.sh` logs the status and continues unless `REQUIRE_INCIDENT=1` is set.
 
 ## WebSocket RPC Examples (`ws_examples.py`)
 

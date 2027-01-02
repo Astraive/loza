@@ -55,7 +55,7 @@ flowchart LR
     style Suggest fill:#e94560,stroke:#fff,color:#fff
 ```
 
-1. **Ingest** -- pulls events from the collector by default (`collector.mode: "pull"`) or receives events via HTTP (`/events`, `/events/batch`, `/events/jsonl`), WebSocket RPC (`ingest_event`), or optional gRPC (`grpc.enabled: false` by default)
+1. **Ingest** -- pulls events from the collector by default (`collector.mode: "pull"`, `collector.source_of_truth: true`) or receives events directly via HTTP (`/events`, `/events/batch`, `/events/jsonl`), WebSocket RPC (`ingest_event`), or optional gRPC (`grpc.enabled: false` by default). When `collector.source_of_truth` is `true` (the default), Cortex's event store is read-only and direct writes fail; set `CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false` (or `collector.source_of_truth: false`) for standalone direct ingestion.
 2. **Store** -- persists events, topology aliases, and graph edges in PostgreSQL by default (`storage.backend: "postgres"`, with optional DuckDB support)
 3. **Reconstruct** -- builds causal chains from events linked by trace ID, service, and time window
 4. **Correlate** -- matches incident signatures against historical patterns using symptom vectors and behavioral hashes
@@ -109,11 +109,13 @@ Omitting `-config` also loads `configs/loza-cortex.defaults.yaml` (plus any runt
 ./cortex.exe
 ```
 
-Or with Docker:
+Or with Docker Compose (`POSTGRES_PASSWORD` and `CORTEX_API_KEYS` are required by `cortex/configs/docker-compose.yml`):
 
 ```bash
 cd cortex/configs
-docker compose up
+POSTGRES_PASSWORD="dev-postgres-password" \
+  CORTEX_API_KEYS="ops:your-secret-key:admin" \
+  docker compose up
 ```
 
 ### Query
@@ -142,22 +144,41 @@ curl -X POST http://localhost:9312/feedback/remediation \
 
 ## API Endpoints
 
-| Endpoint | Method | Description |
-|---|---|---|
-| `/healthz` | GET | Liveness probe |
-| `/readyz` | GET | Readiness probe |
-| `/metrics` | GET | Prometheus metrics |
-| `/events` | POST | Ingest a single event |
-| `/events/batch` | POST | Ingest a batch of events |
-| `/events/jsonl` | POST | Ingest NDJSON stream |
-| `/reconstruct` | POST | Reconstruct an incident context |
-| `/incidents/{id}/reconstruct` | POST | Reconstruct by incident ID |
-| `/graph/service/{service}` | GET | Get service graph neighborhood |
-| `/graph/incident/{id}` | GET | Get incident graph |
-| `/feedback/remediation` | POST | Record a remediation action |
-| `/feedback/incident` | POST | Record incident feedback |
-| `/graphql` | POST | GraphQL query endpoint |
-| `/ws` | GET | WebSocket action-based RPC endpoint (shared HTTP port 9312) |
+| Endpoint | Method | Role | Description |
+|---|---|---|---|
+| `/healthz` | GET | Public | Liveness probe |
+| `/readyz` | GET | Public | Readiness probe |
+| `/version` | GET | Public | Server version |
+| `/metrics` | GET | Public | Prometheus metrics |
+| `/events` | POST | `writer` | Ingest a single event (requires `collector.source_of_truth: false`) |
+| `/events/batch` | POST | `writer` | Ingest a batch of events (requires `collector.source_of_truth: false`) |
+| `/events/jsonl` | POST | `writer` | Ingest NDJSON stream (requires `collector.source_of_truth: false`) |
+| `/incidents` | GET | `reader` | List recent incidents |
+| `/reconstruct` | POST | `reader` | Reconstruct an incident context |
+| `/incidents/{incident_id}/reconstruct` | POST | `reader` | Reconstruct by incident ID |
+| `/graph/service/{service}` | GET | `reader` | Get service graph neighborhood |
+| `/graph/incident/{incident_id}` | GET | `reader` | Get incident graph |
+| `/feedback/remediation` | POST | `writer` | Record a remediation action |
+| `/feedback/incident` | POST | `writer` | Record incident feedback |
+| `/alerts/monitors` | GET | `reader` | List alert monitors |
+| `/alerts/monitors` | POST | `writer` | Create an alert monitor |
+| `/alerts/monitors/{monitor_id}` | GET | `reader` | Get an alert monitor |
+| `/alerts/monitors/{monitor_id}` | PUT | `writer` | Update an alert monitor |
+| `/alerts/monitors/{monitor_id}` | DELETE | `writer` | Delete an alert monitor |
+| `/alerts/monitors/{monitor_id}/test` | POST | `writer` | Evaluate an alert monitor on demand |
+| `/alerts/monitors/{monitor_id}/silence` | POST | `writer` | Silence an alert monitor |
+| `/alerts/monitors/{monitor_id}/silence` | DELETE | `writer` | Unsilence an alert monitor |
+| `/alerts/monitors/{monitor_id}/history` | GET | `reader` | Get evaluation, delivery, and silence history for a monitor |
+| `/alerts/history` | GET | `reader` | List global alert evaluation history |
+| `/alerts/channels` | GET | `reader` | List notification channels (secrets redacted) |
+| `/alerts/channels` | POST | `writer` | Create a notification channel |
+| `/alerts/channels/{channel_id}` | PUT | `writer` | Update a notification channel |
+| `/alerts/channels/{channel_id}` | DELETE | `writer` | Delete a notification channel |
+| `/alerts/channels/{channel_id}/test` | POST | `writer` | Send a test notification to a channel |
+| `/graphql` | POST | `reader` | GraphQL query endpoint |
+| `/ws` | GET | `reader` | WebSocket action-based RPC endpoint (shared HTTP port 9312) |
+
+Alert evaluation and notification delivery are configured under the `alerts` section of `configs/loza-cortex.defaults.yaml` (`enabled`, `tick_interval`, `query_timeout`, `max_concurrency`, `allow_private_webhooks`, `max_retries`).
 
 ## Documentation
 

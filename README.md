@@ -388,13 +388,18 @@ The Cortex image is:
 astraive/loza-cortex
 ```
 
-Run it locally:
+Run it locally (development mode with embedded DuckDB; `--dev` disables auth and `-e CORTEX_STORAGE_BACKEND=duckdb` overrides the image's default `postgres` backend):
 
 ```bash
 docker run --rm \
   -p 9312:9312 \
-  astraive/loza-cortex:latest
+  -e CORTEX_STORAGE_BACKEND=duckdb \
+  -e CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false \
+  astraive/loza-cortex:latest \
+  --dev
 ```
+
+For authenticated PostgreSQL deployments, omit `--dev` and supply `CORTEX_API_KEYS` (and database connection env vars) instead.
 
 ### Docker Compose
 
