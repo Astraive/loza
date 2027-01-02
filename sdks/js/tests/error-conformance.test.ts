@@ -1,13 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ConfigBuilder,
   DeliveryError,
   EventAlreadyFinishedError,
   EventClosedError,
   MAX_ERROR_STACK_LENGTH,
   MemorySink,
   Retryable,
+  WithErrorExtractor,
+  WithIncludeErrorStack,
+  defaultConfig,
+  extractError,
 } from '../src/index.ts';
+import { truncateErrorStack } from '../src/core/errors.ts';
 import { Logger, configure, reset, run } from '../src/core/logger.ts';
 
 describe('Error conformance', () => {
@@ -209,5 +215,49 @@ describe('Error conformance', () => {
     assert.equal('retryable' in payloadCustom.error, false);
     const customBytes = Buffer.byteLength(payloadCustom.error.stack, 'utf8');
     assert.ok(customBytes > 0 && customBytes <= MAX_ERROR_STACK_LENGTH);
+  });
+
+  it('covers 2-byte UTF-8 truncation, retryable alias, and WithIncludeErrorStack/WithErrorExtractor options', () => {
+    assert.equal(truncateErrorStack(undefined), undefined);
+
+    // 2-byte UTF-8 code points (U+00E9 'é')
+    const twoByteStack = 'é'.repeat(10000);
+    const truncated = truncateErrorStack(twoByteStack)!;
+    assert.equal(Buffer.byteLength(truncated, 'utf8'), MAX_ERROR_STACK_LENGTH);
+
+    // Non-overflowing string that bypasses the fast-path length*3 check
+    const exactAscii = 'a'.repeat(8000);
+    assert.equal(truncateErrorStack(exactAscii), exactAscii);
+
+    // DeliveryError without cause options
+    const bareDeliveryErr = new DeliveryError('plain delivery failure');
+    assert.equal(bareDeliveryErr.cause, undefined);
+
+    // Error with legacy `retryable` boolean alias and non-Error cause
+    const retryableErr = Object.assign(new Error('transient'), {
+      retryable: true,
+      cause: 'upstream string cause',
+    });
+    const extracted = extractError(retryableErr);
+    assert.equal(extracted.retriable, true);
+    assert.equal(extracted.cause, 'upstream string cause');
+
+    // Config option helpers and ConfigBuilder fluent methods
+    const extractor = (e: unknown) => ({ type: 'Opt', message: String(e), cause: 'custom cause', stack: 'custom stack' });
+    const cfg = WithErrorExtractor(extractor)(WithIncludeErrorStack(false)(defaultConfig('svc')));
+    assert.equal(cfg.includeErrorStack, false);
+    assert.equal(cfg.errorExtractor, extractor);
+
+    const builderCfg = new ConfigBuilder('svc').withIncludeErrorStack(false).withErrorExtractor(extractor);
+    assert.equal(builderCfg.includeErrorStack, false);
+    assert.equal(builderCfg.errorExtractor, extractor);
+
+    // Custom extractor with includeErrorStack=false strips stack while preserving cause
+    const sink = new MemorySink();
+    const logger = new Logger({ service: 'svc', sink, includeErrorStack: false, errorExtractor: extractor });
+    const ctx = logger.startEvent({ event: 'opt.error' });
+    logger.finishError(ctx, new Error('boom'));
+    assert.equal(ctx.error?.cause, 'custom cause');
+    assert.equal(ctx.error?.stack, undefined);
   });
 });

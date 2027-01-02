@@ -125,7 +125,7 @@ export {
   WithService, WithAlias, WithVersion, WithEnvironment, WithSink, WithSampler,
   WithRedactor, WithSchema, WithEventSchema, WithAsync,
   WithCollectorEndpoint, WithDuplicatePolicy, WithStatsHandler,
-  WithDeploymentID, WithIncludeHost, WithPanicRecovery,
+  WithDeploymentID, WithIncludeHost, WithIncludeErrorStack, WithErrorExtractor, WithPanicRecovery,
   WithApiKey, WithBasicAuth,
   WithRelease, WithNamespace, WithOtelBridge, WithRetry, WithTimeout, WithQueueSize, WithOverflowPolicy, WithLogger,
 } from './config/config.ts';
