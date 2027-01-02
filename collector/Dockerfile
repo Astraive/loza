@@ -1,4 +1,4 @@
-FROM golang:1.26.11-bookworm AS builder
+FROM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS builder
 ARG LQL_VERSION=0.5.1
 ARG TARGETARCH
 
@@ -19,8 +19,8 @@ RUN case "$TARGETARCH" in \
     printf '%s  %s\n' "$lql_sha256" /usr/local/bin/lql | sha256sum --check --status && \
     chmod 0755 /usr/local/bin/lql
 
-RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36 && \
-    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.5
+RUN go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11 && \
+    go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.2
 
 # Copy module files and download dependencies
 COPY gen/go/go.mod gen/go/go.sum ./gen/go/
@@ -36,7 +36,7 @@ RUN make proto
 # Build the collector binary
 RUN cd collector && CGO_ENABLED=1 GOOS=linux go build -o /out/loza-collector ./cmd/loza-collector
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata wget && rm -rf /var/lib/apt/lists/*
 

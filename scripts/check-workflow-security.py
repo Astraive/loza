@@ -18,9 +18,10 @@ GitHub Actions:
      with ``inputs.dry_run != true``.
    - Verification jobs (e.g. ``verify``, ``validate``, ``test``, ``dry-run-*``)
      must not request write permissions.
-   - Write-privileged jobs must not mix dependency install or test commands
+   - Write-privileged jobs must not mix dependency install, test commands
      (such as ``pip install``, ``bun install``, ``npm install``, ``go test``,
-     ``pytest``, ``cargo test``, or ``make proto``) with write permissions.
+     ``pytest``, ``cargo test``, or ``make proto``), or container image builds
+     (``docker/build-push-action``) with write permissions.
 5. Any ``docker/login-action`` step must be guarded by ``inputs.dry_run != true``
    at the job or step level.
 6. Any ``run:`` block that downloads an archive with ``curl`` or ``wget`` and
@@ -448,6 +449,12 @@ def check_file(text: str, name: str = "<workflow>") -> list[str]:
                     "request write permissions"
                 )
             for step in job.steps:
+                if step.uses and step.uses.split("@", 1)[0] == "docker/build-push-action":
+                    findings.append(
+                        f"{name}:{step.lineno}: write-privileged job '{job.job_id}' "
+                        "runs 'docker/build-push-action'; build container images in a "
+                        "read-only verify job and push the verified archive in publish"
+                    )
                 for run_lineno, run_line in step.run_lines:
                     if run_line.lstrip().startswith("#"):
                         continue

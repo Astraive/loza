@@ -192,7 +192,7 @@ python -m pytest -q scripts/
 
 ## Workflow Security Guardrail
 
-Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs, declare read-only top-level permissions, and verify downloaded archives with `sha256sum -c` or `shasum -a 256 -c` before extracting them (matches `.github/workflows/workflow-security.yml`):
+Verify that all GitHub Actions workflows pin external actions to 40-character commit SHAs, declare read-only top-level permissions, isolate write-privileged jobs (including rejecting `docker/build-push-action`, dependency installs, and test commands in write-privileged jobs), and verify downloaded archives with `sha256sum -c` or `shasum -a 256 -c` before extracting them (matches `.github/workflows/workflow-security.yml`):
 
 ```bash
 python3 scripts/test_check_workflow_security.py -v
