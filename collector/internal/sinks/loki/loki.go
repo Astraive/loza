@@ -46,6 +46,8 @@ type sink struct {
 	coord *bufferedsink.Coordinator[lokiEntry]
 }
 
+var _ collectorevent.BatchSink = (*sink)(nil)
+
 type lokiEntry struct {
 	Timestamp string
 	Line      string
@@ -100,13 +102,14 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		cfg: cfg,
 	}
 	coord, err := bufferedsink.New(bufferedsink.Config[lokiEntry]{
-		Name:          "loki",
-		BatchSize:     cfg.BatchSize,
-		FlushInterval: cfg.FlushInterval,
-		FlushTimeout:  3*cfg.Timeout + time.Second,
-		CloseMode:     bufferedsink.CloseModeOnceDrop,
-		Upload:        s.pushBatch,
-		OnFlushError:  s.reportFlushError,
+		Name:              "loki",
+		BatchSize:         cfg.BatchSize,
+		FlushInterval:     cfg.FlushInterval,
+		FlushTimeout:      3*cfg.Timeout + time.Second,
+		CloseMode:         bufferedsink.CloseModeOnceDrop,
+		ConcurrentUploads: true,
+		Upload:            s.pushBatch,
+		OnFlushError:      s.reportFlushError,
 	})
 	if err != nil {
 		return nil, err
@@ -133,6 +136,24 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, ev *collectoreven
 	}
 
 	return s.coord.Add(ctx, entry)
+}
+
+func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
+	if len(events) == 0 {
+		return nil
+	}
+	entries := make([]lokiEntry, len(events))
+	for i, encoded := range events {
+		line := strings.TrimSpace(string(encoded))
+		if line == "" {
+			return fmt.Errorf("loki: empty encoded event")
+		}
+		entries[i] = lokiEntry{
+			Timestamp: fmt.Sprintf("%d", time.Now().UTC().UnixNano()),
+			Line:      line,
+		}
+	}
+	return s.coord.AddBatch(ctx, entries)
 }
 
 func (s *sink) Flush(ctx context.Context) error { return s.coord.Flush(ctx) }
