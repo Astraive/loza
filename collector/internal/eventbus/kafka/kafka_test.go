@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -292,6 +293,7 @@ type fakeKafkaConsumer struct {
 	pollIdx      int
 	pollDone     chan struct{}
 	commitErr    func(rec *kgo.Record) error
+	commitCalls  int
 	committed    []*kgo.Record
 	setOffsets   []map[string]map[int32]kgo.EpochOffset
 	closed       atomic.Bool
@@ -327,6 +329,7 @@ func (f *fakeKafkaConsumer) PollFetches(ctx context.Context) kgo.Fetches {
 func (f *fakeKafkaConsumer) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.commitCalls++
 	for _, r := range rs {
 		if f.commitErr != nil {
 			if err := f.commitErr(r); err != nil {
@@ -565,8 +568,11 @@ func TestConsumeRoutesUnmarshalFailureToDLQAndContinues(t *testing.T) {
 	if len(handled) != 1 || handled[0] != "good-2" {
 		t.Fatalf("handled = %v, want [good-2]", handled)
 	}
-	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{10, 11}) {
-		t.Fatalf("committed offsets = %v, want [10 11]", got)
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{11}) {
+		t.Fatalf("committed offsets = %v, want [11] (highest contiguous watermark)", got)
+	}
+	if fc.commitCalls != 1 {
+		t.Fatalf("CommitRecords calls = %d, want 1", fc.commitCalls)
 	}
 	if got := fc.recordedSetOffsets(); len(got) != 0 {
 		t.Fatalf("SetOffsets calls = %d, want 0", len(got))
@@ -776,8 +782,11 @@ func TestConsumeNackRoutesToDLQAndCommitsOnSuccess(t *testing.T) {
 	}
 	dlqMu.Unlock()
 
-	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{40, 41}) {
-		t.Fatalf("committed offsets = %v, want [40 41]", got)
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{41}) {
+		t.Fatalf("committed offsets = %v, want [41] (highest contiguous watermark)", got)
+	}
+	if fc.commitCalls != 1 {
+		t.Fatalf("CommitRecords calls = %d, want 1", fc.commitCalls)
 	}
 }
 
@@ -848,7 +857,7 @@ func TestConsumeCommitFailureHaltsAndRewinds(t *testing.T) {
 				},
 				pollDone: pollDone,
 				commitErr: func(rec *kgo.Record) error {
-					if rec.Offset == 60 {
+					if rec.Offset == 61 {
 						return errors.New("broker commit failed")
 					}
 					return nil
@@ -892,8 +901,8 @@ func TestConsumeCommitFailureHaltsAndRewinds(t *testing.T) {
 				t.Fatalf("Close: %v", err)
 			}
 
-			if !reflect.DeepEqual(handled, []string{"m1"}) {
-				t.Fatalf("handled = %v, want [m1]", handled)
+			if !reflect.DeepEqual(handled, []string{"m1", "m2"}) {
+				t.Fatalf("handled = %v, want [m1 m2]", handled)
 			}
 			if got := dlqCalls.Load(); got != 0 {
 				t.Fatalf("dlqCalls = %d, want 0 (commit error must not DLQ)", got)
@@ -903,7 +912,7 @@ func TestConsumeCommitFailureHaltsAndRewinds(t *testing.T) {
 			}
 			rewinds := fc.recordedSetOffsets()
 			if len(rewinds) != 1 || rewinds[0][topic][0] != kgo.NewOffset().At(60).EpochOffset() {
-				t.Fatalf("rewinds = %+v, want single rewind to offset 60", rewinds)
+				t.Fatalf("rewinds = %+v, want single rewind to first uncommitted offset 60", rewinds)
 			}
 			if len(sleeps) != 1 || sleeps[0] != consumeErrorInitialBackoff {
 				t.Fatalf("sleeps = %v, want [%v]", sleeps, consumeErrorInitialBackoff)
@@ -1134,5 +1143,150 @@ func TestSubscribeCloseConcurrencyNoLeaks(t *testing.T) {
 		if !fc.closed.Load() {
 			t.Errorf("consumer %d was leaked (Close never called)", i)
 		}
+	}
+}
+
+type fakeKafkaAdmin struct {
+	gotPartitions        int32
+	gotReplicationFactor int16
+	gotTopics            []string
+	resps                kadm.CreateTopicResponses
+	err                  error
+}
+
+func (a *fakeKafkaAdmin) CreateTopics(_ context.Context, partitions int32, replicationFactor int16, _ map[string]*string, topics ...string) (kadm.CreateTopicResponses, error) {
+	a.gotPartitions = partitions
+	a.gotReplicationFactor = replicationFactor
+	a.gotTopics = append([]string(nil), topics...)
+	return a.resps, a.err
+}
+
+func TestEnsureTopicsUsesConfiguredPartitionsAndReplication(t *testing.T) {
+	adm := &fakeKafkaAdmin{}
+	kc := eventbus.KafkaConfig{
+		Topic:             "loza.events.raw",
+		Partitions:        6,
+		ReplicationFactor: 3,
+	}
+	if err := ensureTopics(context.Background(), adm, kc, "loza.events.raw", "loza.events.dlq"); err != nil {
+		t.Fatalf("ensureTopics: %v", err)
+	}
+	if adm.gotPartitions != 6 {
+		t.Fatalf("partitions = %d, want 6", adm.gotPartitions)
+	}
+	if adm.gotReplicationFactor != 3 {
+		t.Fatalf("replicationFactor = %d, want 3", adm.gotReplicationFactor)
+	}
+	if !reflect.DeepEqual(adm.gotTopics, []string{"loza.events.raw", "loza.events.dlq"}) {
+		t.Fatalf("topics = %v, want [loza.events.raw loza.events.dlq]", adm.gotTopics)
+	}
+
+	// Default values when unset.
+	admDefault := &fakeKafkaAdmin{}
+	if err := ensureTopics(context.Background(), admDefault, eventbus.KafkaConfig{}, "loza.events.raw"); err != nil {
+		t.Fatalf("ensureTopics default: %v", err)
+	}
+	if admDefault.gotPartitions != 1 || admDefault.gotReplicationFactor != 1 {
+		t.Fatalf("defaults = (%d, %d), want (1, 1)", admDefault.gotPartitions, admDefault.gotReplicationFactor)
+	}
+}
+
+func TestConsumePartialFailureCommitsContiguousWatermarkAndRewinds(t *testing.T) {
+	const topic = "loza.events.raw"
+	p0r10 := makeEnvelopeRecord(t, topic, 0, 10, "p0-10")
+	p0r11 := makeEnvelopeRecord(t, topic, 0, 11, "p0-11")
+	p0r12 := makeEnvelopeRecord(t, topic, 0, 12, "p0-12")
+	p1r5 := makeEnvelopeRecord(t, topic, 1, 5, "p1-5")
+	p1r6 := makeEnvelopeRecord(t, topic, 1, 6, "p1-6")
+
+	pollDone := make(chan struct{})
+	fc := &fakeKafkaConsumer{
+		polls: []kgo.Fetches{
+			makeFetches(
+				topic,
+				kgo.FetchPartition{Partition: 0, Records: []*kgo.Record{p0r10, p0r11, p0r12}},
+				kgo.FetchPartition{Partition: 1, Records: []*kgo.Record{p1r5, p1r6}},
+			),
+		},
+		pollDone: pollDone,
+	}
+
+	var mu sync.Mutex
+	var handled []string
+	bus := &kafkaBus{
+		cfg:    eventbus.KafkaConfig{Topic: topic, ConsumerGroup: "g1"},
+		dlqCfg: "loza.events.dlq",
+		newConsumer: func(_, _ string, onAssigned func()) (kafkaConsumer, error) {
+			fc.onAssigned = onAssigned
+			return fc, nil
+		},
+		publishFn: func(_ context.Context, _ string, _ []eventbus.Envelope) error {
+			return errors.New("dlq unavailable")
+		},
+		sleepFn: func(_ context.Context, _ time.Duration) bool { return true },
+	}
+
+	if err := bus.Subscribe(context.Background(), topic, "g1", func(_ context.Context, msg eventbus.Message) error {
+		mu.Lock()
+		handled = append(handled, msg.ID())
+		mu.Unlock()
+		if msg.ID() == "p0-11" {
+			return errors.New("transient failure")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+
+	<-pollDone
+	if err := bus.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	mu.Lock()
+	gotHandled := append([]string(nil), handled...)
+	mu.Unlock()
+	if !reflect.DeepEqual(gotHandled, []string{"p0-10", "p0-11", "p1-5", "p1-6"}) {
+		t.Fatalf("handled = %v, want [p0-10 p0-11 p1-5 p1-6] (p0-12 must not run)", gotHandled)
+	}
+
+	// Exactly one CommitRecords call with highest contiguous offset per partition: p0@10 and p1@6.
+	if fc.commitCalls != 1 {
+		t.Fatalf("CommitRecords calls = %d, want 1", fc.commitCalls)
+	}
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{10, 6}) {
+		t.Fatalf("committed offsets = %v, want [10 6]", got)
+	}
+
+	rewinds := fc.recordedSetOffsets()
+	if len(rewinds) != 1 {
+		t.Fatalf("SetOffsets calls = %d, want 1", len(rewinds))
+	}
+	if got := rewinds[0][topic][0]; got != kgo.NewOffset().At(11).EpochOffset() {
+		t.Fatalf("p0 rewind = %+v, want offset 11", got)
+	}
+	if _, exists := rewinds[0][topic][1]; exists {
+		t.Fatalf("p1 should not be rewound: %+v", rewinds[0][topic])
+	}
+}
+
+func TestKafkaAckBatchCoalescesWatermarks(t *testing.T) {
+	fc := &fakeKafkaConsumer{}
+	bus := &kafkaBus{}
+	msgs := []eventbus.Message{
+		&message{consumer: fc, rec: &kgo.Record{Topic: "events", Partition: 0, Offset: 1}},
+		&message{consumer: fc, rec: &kgo.Record{Topic: "events", Partition: 0, Offset: 2}},
+		&message{consumer: fc, rec: &kgo.Record{Topic: "events", Partition: 0, Offset: 3}},
+		&message{consumer: fc, rec: &kgo.Record{Topic: "events", Partition: 1, Offset: 7}},
+		&message{consumer: fc, rec: &kgo.Record{Topic: "events", Partition: 1, Offset: 8}},
+	}
+	if err := bus.AckBatch(context.Background(), msgs); err != nil {
+		t.Fatalf("AckBatch: %v", err)
+	}
+	if fc.commitCalls != 1 {
+		t.Fatalf("CommitRecords calls = %d, want 1", fc.commitCalls)
+	}
+	if got := fc.committedOffsets(); !reflect.DeepEqual(got, []int64{3, 8}) {
+		t.Fatalf("committed offsets = %v, want [3 8]", got)
 	}
 }

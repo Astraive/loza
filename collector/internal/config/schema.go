@@ -313,8 +313,10 @@ type KafkaConfig struct {
 }
 
 type WorkerConfig struct {
-	ConsumerGroup string        `yaml:"consumer_group"`
-	PollTimeout   time.Duration `yaml:"poll_timeout"`
+	ConsumerGroup       string        `yaml:"consumer_group"`
+	PollTimeout         time.Duration `yaml:"poll_timeout"`
+	CommitBatchSize     int           `yaml:"commit_batch_size"`
+	CommitFlushInterval time.Duration `yaml:"commit_flush_interval"`
 }
 
 type LoggingConfig struct {
@@ -558,21 +560,24 @@ type EBMemoryConfig struct {
 }
 
 type EBRedisConfig struct {
-	Addr     string `yaml:"addr"`
-	Password string `yaml:"password"`
-	DB       int    `yaml:"db"`
-	Stream   string `yaml:"stream"`
-	Group    string `yaml:"group"`
-	MaxLen   int64  `yaml:"max_len"`
+	Addr              string `yaml:"addr"`
+	Password          string `yaml:"password"`
+	DB                int    `yaml:"db"`
+	Stream            string `yaml:"stream"`
+	Group             string `yaml:"group"`
+	MaxLen            int64  `yaml:"max_len"`
+	FetchCount        int64  `yaml:"fetch_count"`
+	PendingClaimCount int64  `yaml:"pending_claim_count"`
 }
 
 type EBNATSConfig struct {
-	URL      string `yaml:"url"`
-	Stream   string `yaml:"stream"`
-	Subject  string `yaml:"subject"`
-	Durable  string `yaml:"durable"`
-	Username string `yaml:"username"`
-	Password string `yaml:"password"`
+	URL             string `yaml:"url"`
+	Stream          string `yaml:"stream"`
+	Subject         string `yaml:"subject"`
+	Durable         string `yaml:"durable"`
+	Username        string `yaml:"username"`
+	Password        string `yaml:"password"`
+	PullMaxMessages int    `yaml:"pull_max_messages"`
 }
 
 type EBKafkaConfig struct {
@@ -583,6 +588,8 @@ type EBKafkaConfig struct {
 	EnableIdempotence bool     `yaml:"enable_idempotence"`
 	MaxRetries        int      `yaml:"max_retries"`
 	Compression       string   `yaml:"compression"`
+	Partitions        int      `yaml:"partitions"`
+	ReplicationFactor int      `yaml:"replication_factor"`
 }
 
 const (

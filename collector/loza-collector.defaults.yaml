@@ -167,11 +167,14 @@ eventbus:
     stream: loza.events.raw
     group: loza-worker
     max_len: 1000000
+    fetch_count: 64
+    pending_claim_count: 64
   nats:
     url: nats://127.0.0.1:4222
     stream: LOZA
     subject: loza.events.raw
     durable: loza-worker
+    pull_max_messages: 100
   kafka:
     brokers:
       - 127.0.0.1:9092
@@ -181,10 +184,14 @@ eventbus:
     enable_idempotence: true
     max_retries: 3
     compression: zstd
+    partitions: 1
+    replication_factor: 1
 
 worker:
   consumer_group: loza-worker
   poll_timeout: 2s
+  commit_batch_size: 128
+  commit_flush_interval: 100ms
 
 logging:
   level: info
