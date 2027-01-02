@@ -1,9 +1,13 @@
 package models
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,7 +20,11 @@ const (
 	AlertStateError    = "error"
 )
 
-const MaskedSecretPlaceholder = "••••••••"
+const (
+	MaskedSecretPlaceholder   = "••••••••"
+	defaultPagerDutyEventsURL = "https://events.pagerduty.com/v2/enqueue"
+	defaultSMTPPort           = "587"
+)
 
 var (
 	validAlertOperators = map[string]bool{
@@ -172,6 +180,179 @@ func (c *NotificationChannel) ExtractSecrets() {
 		}
 		delete(c.Config, k)
 	}
+}
+
+// HasMaskedSecretPlaceholder reports whether any secret key in Config or
+// Secrets contains the masked placeholder value. Callers should check this
+// before Validate/ExtractSecrets, which strips masked keys from Config.
+func (c *NotificationChannel) HasMaskedSecretPlaceholder() bool {
+	if c == nil {
+		return false
+	}
+	for _, v := range c.Secrets {
+		if strings.TrimSpace(v) == MaskedSecretPlaceholder {
+			return true
+		}
+	}
+	for k, v := range c.Config {
+		if !IsSecretConfigKey(k) {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == MaskedSecretPlaceholder {
+			return true
+		}
+	}
+	return false
+}
+
+// DestinationChanged reports whether this channel update changes the channel
+// type or outbound destination endpoint compared to existing.
+func (c *NotificationChannel) DestinationChanged(existing *NotificationChannel) bool {
+	if c == nil || existing == nil {
+		return false
+	}
+	newType := strings.ToLower(strings.TrimSpace(c.Type))
+	oldType := strings.ToLower(strings.TrimSpace(existing.Type))
+	if newType != oldType {
+		return true
+	}
+
+	switch newType {
+	case "webhook", "slack":
+		newURL := normalizeDestinationURL(c.destinationURLValue("url"))
+		oldURL := normalizeDestinationURL(existing.destinationURLValue("url"))
+		if newURL != oldURL {
+			return true
+		}
+		newWebhookURL := normalizeDestinationURL(c.destinationURLValue("webhook_url"))
+		oldWebhookURL := normalizeDestinationURL(existing.destinationURLValue("webhook_url"))
+		if newWebhookURL != "" && newWebhookURL != oldWebhookURL {
+			return true
+		}
+		return false
+	case "pagerduty":
+		newEventsURL := c.destinationURLValue("events_url")
+		if newEventsURL == "" {
+			newEventsURL = defaultPagerDutyEventsURL
+		}
+		oldEventsURL := existing.destinationURLValue("events_url")
+		if oldEventsURL == "" {
+			oldEventsURL = defaultPagerDutyEventsURL
+		}
+		return normalizeDestinationURL(newEventsURL) != normalizeDestinationURL(oldEventsURL)
+	case "email":
+		newHost := strings.ToLower(strings.TrimSpace(c.configStringValue("smtp_host")))
+		oldHost := strings.ToLower(strings.TrimSpace(existing.configStringValue("smtp_host")))
+		if newHost != oldHost {
+			return true
+		}
+		if c.normalizedSMTPPort() != existing.normalizedSMTPPort() {
+			return true
+		}
+		newUser := strings.TrimSpace(c.configStringValue("smtp_user"))
+		oldUser := strings.TrimSpace(existing.configStringValue("smtp_user"))
+		return newUser != oldUser
+	default:
+		return true
+	}
+}
+
+func (c *NotificationChannel) configStringValue(key string) string {
+	if c == nil || c.Config == nil {
+		return ""
+	}
+	if s, ok := c.Config[key].(string); ok {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+func (c *NotificationChannel) destinationURLValue(key string) string {
+	if c == nil {
+		return ""
+	}
+	if c.Secrets != nil {
+		if v := strings.TrimSpace(c.Secrets[key]); v != "" && v != MaskedSecretPlaceholder {
+			return v
+		}
+	}
+	if v := c.configStringValue(key); v != "" && v != MaskedSecretPlaceholder {
+		return v
+	}
+	return ""
+}
+
+func (c *NotificationChannel) normalizedSMTPPort() string {
+	if c == nil || c.Config == nil {
+		return defaultSMTPPort
+	}
+	raw, ok := c.Config["smtp_port"]
+	if !ok || raw == nil {
+		return defaultSMTPPort
+	}
+	switch v := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || trimmed == "0" {
+			return defaultSMTPPort
+		}
+		return trimmed
+	case float64:
+		if v == 0 {
+			return defaultSMTPPort
+		}
+		if math.Trunc(v) == v {
+			return strconv.FormatInt(int64(v), 10)
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		if v == 0 {
+			return defaultSMTPPort
+		}
+		return strconv.Itoa(v)
+	case int64:
+		if v == 0 {
+			return defaultSMTPPort
+		}
+		return strconv.FormatInt(v, 10)
+	case json.Number:
+		trimmed := strings.TrimSpace(v.String())
+		if trimmed == "" || trimmed == "0" {
+			return defaultSMTPPort
+		}
+		return trimmed
+	default:
+		trimmed := strings.TrimSpace(fmt.Sprint(v))
+		if trimmed == "" || trimmed == "0" {
+			return defaultSMTPPort
+		}
+		return trimmed
+	}
+}
+
+func normalizeDestinationURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if (parsed.Scheme == "http" && port == "80") || (parsed.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		parsed.Host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		parsed.Host = "[" + host + "]"
+	} else {
+		parsed.Host = host
+	}
+	return parsed.String()
 }
 
 // MergePreservedSecrets copies existing secret values when an update omits

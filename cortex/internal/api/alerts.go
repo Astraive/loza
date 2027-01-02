@@ -410,11 +410,19 @@ func (s *Server) UpdateAlertChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	ch.ID = existing.ID
 	ch.CreatedAt = existing.CreatedAt
+	hasMaskedSecrets := ch.HasMaskedSecretPlaceholder()
 	if err := ch.Validate(); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	ch.MergePreservedSecrets(existing)
+	if ch.DestinationChanged(existing) {
+		if hasMaskedSecrets {
+			http.Error(w, "secrets must be re-entered when changing channel type or destination", http.StatusBadRequest)
+			return
+		}
+	} else {
+		ch.MergePreservedSecrets(existing)
+	}
 	if err := alerts.ValidateChannelDestinations(&ch, s.config.Alerts.AllowPrivateWebhooks); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
