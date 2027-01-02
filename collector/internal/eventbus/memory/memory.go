@@ -44,21 +44,26 @@ type topic struct {
 }
 
 type handlerEntry struct {
-	group   string
-	handler eventbus.Handler
+	group       string
+	handler     eventbus.Handler
+	explicitAck bool
 }
 
 // Message implements eventbus.Message for the memory adapter. It records the
 // handler's acknowledgment decision so consumeLoop can act on it.
 type Message struct {
-	id       string
-	topic    string
-	envelope eventbus.Envelope
+	id          string
+	topic       string
+	envelope    eventbus.Envelope
+	bus         *Bus
+	topicRef    *topic
+	explicitAck bool
 
 	mu      sync.Mutex
 	acked   bool
 	nacked  bool
 	nackErr error
+	settled bool
 }
 
 func (m *Message) ID() string                  { return m.id }
@@ -70,6 +75,7 @@ func (m *Message) Envelope() eventbus.Envelope { return m.envelope }
 func (m *Message) Ack(_ context.Context) error {
 	m.mu.Lock()
 	m.acked = true
+	m.settled = true
 	m.mu.Unlock()
 	return nil
 }
@@ -78,9 +84,26 @@ func (m *Message) Ack(_ context.Context) error {
 // retry or dead-letter it. A nack takes precedence over a prior ack.
 func (m *Message) Nack(_ context.Context, err error) error {
 	m.mu.Lock()
+	if m.explicitAck && m.settled {
+		m.mu.Unlock()
+		return nil
+	}
 	m.nacked = true
 	m.nackErr = err
+	m.settled = true
+	explicit := m.explicitAck
+	bus := m.bus
+	t := m.topicRef
+	env := m.envelope
 	m.mu.Unlock()
+
+	if explicit && bus != nil && t != nil {
+		cause := err
+		if cause == nil {
+			cause = errNack
+		}
+		bus.handleFailure(t, cloneEnvelope(env), cause)
+	}
 	return nil
 }
 
@@ -178,7 +201,18 @@ func (b *Bus) Publish(ctx context.Context, topicName string, events []eventbus.E
 }
 
 // Subscribe registers a handler for the given topic and consumer group.
-func (b *Bus) Subscribe(_ context.Context, topicName string, group string, handler eventbus.Handler) error {
+func (b *Bus) Subscribe(ctx context.Context, topicName string, group string, handler eventbus.Handler) error {
+	return b.subscribe(ctx, topicName, group, handler, false)
+}
+
+// SubscribeExplicitAck implements eventbus.ExplicitAckSubscriber, allowing
+// callers to return nil after buffering a message and settle it later via
+// Message.Ack or Message.Nack.
+func (b *Bus) SubscribeExplicitAck(ctx context.Context, topicName string, group string, handler eventbus.Handler) error {
+	return b.subscribe(ctx, topicName, group, handler, true)
+}
+
+func (b *Bus) subscribe(_ context.Context, topicName string, group string, handler eventbus.Handler, explicitAck bool) error {
 	b.mu.RLock()
 	if b.closed {
 		b.mu.RUnlock()
@@ -200,7 +234,7 @@ func (b *Bus) Subscribe(_ context.Context, topicName string, group string, handl
 	// without allocating a copy on every delivered message.
 	next := make([]handlerEntry, len(t.handlers)+1)
 	copy(next, t.handlers)
-	next[len(t.handlers)] = handlerEntry{group: group, handler: handler}
+	next[len(t.handlers)] = handlerEntry{group: group, handler: handler, explicitAck: explicitAck}
 	t.handlers = next
 
 	// Start consumer goroutine if not already started
@@ -228,12 +262,16 @@ func (b *Bus) consumeLoop(t *topic) {
 		// redundant clone on the hot path; clone only if failure handling needs
 		// an isolated copy for retry/DLQ mutations.
 		if len(handlers) == 1 {
+			h := handlers[0]
 			msg := &Message{
-				id:       env.ID,
-				topic:    t.name,
-				envelope: env,
+				id:          env.ID,
+				topic:       t.name,
+				envelope:    env,
+				bus:         b,
+				topicRef:    t,
+				explicitAck: h.explicitAck,
 			}
-			if failure := invokeHandler(handlers[0].handler, msg); failure != nil {
+			if failure := invokeHandler(h.handler, msg); failure != nil && !h.explicitAck {
 				b.handleFailure(t, cloneEnvelope(msg.envelope), failure)
 			}
 			continue
@@ -247,11 +285,14 @@ func (b *Bus) consumeLoop(t *topic) {
 				handlerEnv = cloneEnvelope(env)
 			}
 			msg := &Message{
-				id:       env.ID,
-				topic:    t.name,
-				envelope: handlerEnv,
+				id:          env.ID,
+				topic:       t.name,
+				envelope:    handlerEnv,
+				bus:         b,
+				topicRef:    t,
+				explicitAck: h.explicitAck,
 			}
-			if failure := invokeHandler(h.handler, msg); failure != nil {
+			if failure := invokeHandler(h.handler, msg); failure != nil && !h.explicitAck {
 				// Clone before passing to handleFailure so retries and DLQ
 				// mutations cannot race with any reference retained by h.
 				failEnv := env
@@ -367,6 +408,7 @@ func (b *Bus) DLQMessages() []eventbus.Envelope {
 
 var _ eventbus.Bus = (*Bus)(nil)
 var _ eventbus.DeadLetterPublisher = (*Bus)(nil)
+var _ eventbus.ExplicitAckSubscriber = (*Bus)(nil)
 
 // MarshalEnvelope serializes an Envelope to JSON bytes.
 func MarshalEnvelope(env eventbus.Envelope) ([]byte, error) {

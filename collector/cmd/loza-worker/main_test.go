@@ -351,6 +351,8 @@ func (r *closeCountingReader) Poll(context.Context, time.Duration) ([]queueRecor
 	return nil, nil
 }
 
+func (r *closeCountingReader) CommitBatch(context.Context, []queueRecord) error { return nil }
+
 func (r *closeCountingReader) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -403,8 +405,9 @@ func TestCloseOnceReaderPropagatesFirstErrorWithoutReclosing(t *testing.T) {
 }
 
 type stubQueueReader struct {
-	calls int
-	poll  func(call int) ([]queueRecord, error)
+	calls       int
+	poll        func(call int) ([]queueRecord, error)
+	commitBatch func(ctx context.Context, records []queueRecord) error
 }
 
 func (r *stubQueueReader) Poll(context.Context, time.Duration) ([]queueRecord, error) {
@@ -413,6 +416,20 @@ func (r *stubQueueReader) Poll(context.Context, time.Duration) ([]queueRecord, e
 		return nil, nil
 	}
 	return r.poll(r.calls)
+}
+
+func (r *stubQueueReader) CommitBatch(ctx context.Context, records []queueRecord) error {
+	if r.commitBatch != nil {
+		return r.commitBatch(ctx, records)
+	}
+	for _, rec := range records {
+		if rec.commit != nil {
+			if err := rec.commit(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (r *stubQueueReader) Close() error { return nil }
@@ -682,11 +699,12 @@ func TestRunAbortsBatchImmediatelyOnMidBatchCancel(t *testing.T) {
 }
 
 type fakeKafkaClient struct {
-	mu        sync.Mutex
-	pollFns   []func() kgo.Fetches
-	pollCalls int
-	committed []*kgo.Record
-	rewinds   []map[string]map[int32]kgo.EpochOffset
+	mu          sync.Mutex
+	pollFns     []func() kgo.Fetches
+	pollCalls   int
+	commitCalls int
+	committed   []*kgo.Record
+	rewinds     []map[string]map[int32]kgo.EpochOffset
 }
 
 func (f *fakeKafkaClient) PollFetches(ctx context.Context) kgo.Fetches {
@@ -708,6 +726,7 @@ func (f *fakeKafkaClient) PollFetches(ctx context.Context) kgo.Fetches {
 func (f *fakeKafkaClient) CommitRecords(_ context.Context, rs ...*kgo.Record) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.commitCalls++
 	f.committed = append(f.committed, rs...)
 	return nil
 }
@@ -825,13 +844,18 @@ func TestKafkaQueueReaderAbortsBatchRewindsOffsetsAndBacksOffOnFailure(t *testin
 		}
 	}
 
-	// Verify committed offsets are strictly ordered with no higher offset on p0 committed before 11.
+	// Verify committed offsets are strictly ordered and coalesced per batch:
+	// first batch commits p0@10 before aborting on p0@11; third batch succeeds
+	// and commits only the highest contiguous watermark per partition (p0@12, p1@5)
+	// in a single CommitRecords call.
+	if client.commitCalls != 2 {
+		t.Fatalf("commit calls = %d, want 2", client.commitCalls)
+	}
 	wantCommitted := []struct {
 		partition int32
 		offset    int64
 	}{
 		{0, 10},
-		{0, 11},
 		{0, 12},
 		{1, 5},
 	}
@@ -904,5 +928,127 @@ func TestRunDeliversPolledBatchViaWriteBatchBeforeCommit(t *testing.T) {
 	}
 	if commits != 5 {
 		t.Fatalf("commits = %d, want 5", commits)
+	}
+}
+
+func TestRunCoalescesCommitsByBatchSizeAndFlushesOnShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sink := &batchTestSink{}
+	processor, err := processing.New(processing.Config{
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	mkRecords := func(n int) []queueRecord {
+		recs := make([]queueRecord, n)
+		for i := range recs {
+			recs[i] = queueRecord{value: []byte(`{"event":"batch-commit"}`)}
+		}
+		return recs
+	}
+
+	var commitBatchSizes []int
+	reader := &stubQueueReader{
+		poll: func(call int) ([]queueRecord, error) {
+			switch call {
+			case 1:
+				return mkRecords(3), nil
+			case 2:
+				return mkRecords(3), nil
+			case 3:
+				return mkRecords(2), nil
+			default:
+				cancel()
+				return nil, context.Canceled
+			}
+		},
+		commitBatch: func(commitCtx context.Context, records []queueRecord) error {
+			if commitCtx.Err() != nil {
+				return commitCtx.Err()
+			}
+			commitBatchSizes = append(commitBatchSizes, len(records))
+			return nil
+		},
+	}
+
+	// commitBatchSize=5 with a long flush interval:
+	// poll 1 (3 records) accumulates pending=3 (<5);
+	// poll 2 (3 records) reaches 6 (>=5) -> flushes 6 in one CommitBatch;
+	// poll 3 (2 records) accumulates pending=2 (<5);
+	// poll 4 cancels ctx -> shutdown flushes remaining 2 with a fresh shutdown context.
+	state := &workerState{
+		cfg: workerConfig{
+			workerCommitBatchSize:     5,
+			workerCommitFlushInterval: time.Hour,
+			shutdownTimeout:           time.Second,
+		},
+		processor: processor,
+	}
+	if err := state.run(ctx, reader); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run error = %v, want context.Canceled", err)
+	}
+
+	wantSizes := []int{6, 2}
+	if len(commitBatchSizes) != len(wantSizes) {
+		t.Fatalf("commitBatchSizes = %v, want %v", commitBatchSizes, wantSizes)
+	}
+	for i := range wantSizes {
+		if commitBatchSizes[i] != wantSizes[i] {
+			t.Fatalf("commitBatchSizes = %v, want %v", commitBatchSizes, wantSizes)
+		}
+	}
+}
+
+func TestRunFlushesPendingCommitsAfterFlushInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sink := &batchTestSink{}
+	processor, err := processing.New(processing.Config{
+		ValidateJSONObjects: true,
+	}, sink, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = processor.Close() }()
+
+	var commitBatchSizes []int
+	reader := &stubQueueReader{
+		poll: func(call int) ([]queueRecord, error) {
+			switch call {
+			case 1:
+				return []queueRecord{{value: []byte(`{"event":"flush-timer"}`)}}, nil
+			case 2:
+				time.Sleep(20 * time.Millisecond)
+				return nil, nil
+			default:
+				cancel()
+				return nil, context.Canceled
+			}
+		},
+		commitBatch: func(_ context.Context, records []queueRecord) error {
+			commitBatchSizes = append(commitBatchSizes, len(records))
+			return nil
+		},
+	}
+
+	state := &workerState{
+		cfg: workerConfig{
+			workerCommitBatchSize:     100,
+			workerCommitFlushInterval: 10 * time.Millisecond,
+			shutdownTimeout:           time.Second,
+		},
+		processor: processor,
+	}
+	if err := state.run(ctx, reader); !errors.Is(err, context.Canceled) {
+		t.Fatalf("run error = %v, want context.Canceled", err)
+	}
+	if len(commitBatchSizes) != 1 || commitBatchSizes[0] != 1 {
+		t.Fatalf("commitBatchSizes = %v, want [1]", commitBatchSizes)
 	}
 }

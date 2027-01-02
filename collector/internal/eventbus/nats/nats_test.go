@@ -601,3 +601,134 @@ func TestSubscribeCallerContextCancelsHandler(t *testing.T) {
 		t.Fatalf("caller cancellation left %d subscriptions registered", len(b.subs))
 	}
 }
+
+type fakePubAckFuture struct {
+	jetstream.PubAckFuture
+	okCh  chan *jetstream.PubAck
+	errCh chan error
+}
+
+func newFakePubAckFuture() *fakePubAckFuture {
+	return &fakePubAckFuture{
+		okCh:  make(chan *jetstream.PubAck, 1),
+		errCh: make(chan error, 1),
+	}
+}
+
+func (f *fakePubAckFuture) Ok() <-chan *jetstream.PubAck { return f.okCh }
+func (f *fakePubAckFuture) Err() <-chan error            { return f.errCh }
+
+type asyncPublishJetStream struct {
+	jetstream.JetStream
+	mu          sync.Mutex
+	subjects    []string
+	payloads    [][]byte
+	futures     []*fakePubAckFuture
+	onSubmit    func(count int, futures []*fakePubAckFuture)
+	submitErrAt int
+	submitErr   error
+}
+
+func (j *asyncPublishJetStream) PublishAsync(subject string, payload []byte, _ ...jetstream.PublishOpt) (jetstream.PubAckFuture, error) {
+	j.mu.Lock()
+	idx := len(j.futures)
+	if j.submitErr != nil && idx == j.submitErrAt {
+		j.mu.Unlock()
+		return nil, j.submitErr
+	}
+	f := newFakePubAckFuture()
+	j.subjects = append(j.subjects, subject)
+	j.payloads = append(j.payloads, append([]byte(nil), payload...))
+	j.futures = append(j.futures, f)
+	count := len(j.futures)
+	futuresCopy := append([]*fakePubAckFuture(nil), j.futures...)
+	cb := j.onSubmit
+	j.mu.Unlock()
+
+	if cb != nil {
+		cb(count, futuresCopy)
+	}
+	return f, nil
+}
+
+func TestNATSPublishPipelinesWithPublishAsync(t *testing.T) {
+	const batchSize = 5
+	js := &asyncPublishJetStream{
+		onSubmit: func(count int, futures []*fakePubAckFuture) {
+			// Only resolve all futures once the entire batch has been submitted.
+			// If Publish awaited each future synchronously, this would deadlock.
+			if count == batchSize {
+				for _, f := range futures {
+					f.okCh <- &jetstream.PubAck{}
+				}
+			}
+		},
+	}
+	bus := &natsBus{
+		js:  js,
+		cfg: eventbus.NATSConfig{Subject: "loza.events.raw"},
+	}
+
+	events := make([]eventbus.Envelope, batchSize)
+	for i := range events {
+		events[i] = eventbus.Envelope{ID: "evt", Body: []byte(`{"ok":true}`)}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := bus.Publish(ctx, "loza.test.batch", events); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	js.mu.Lock()
+	defer js.mu.Unlock()
+	if len(js.futures) != batchSize {
+		t.Fatalf("PublishAsync calls = %d, want %d", len(js.futures), batchSize)
+	}
+	for i, subj := range js.subjects {
+		if subj != "loza.test.batch" {
+			t.Fatalf("subject[%d] = %q, want loza.test.batch", i, subj)
+		}
+	}
+}
+
+func TestNATSPublishReturnsErrorWhenAnyPubAckFutureFails(t *testing.T) {
+	const batchSize = 4
+	wantErr := errors.New("stream storage full")
+	js := &asyncPublishJetStream{
+		onSubmit: func(count int, futures []*fakePubAckFuture) {
+			if count == batchSize {
+				futures[0].okCh <- &jetstream.PubAck{}
+				futures[1].errCh <- wantErr
+				futures[2].okCh <- &jetstream.PubAck{}
+				futures[3].okCh <- &jetstream.PubAck{}
+			}
+		},
+	}
+	bus := &natsBus{
+		js:  js,
+		cfg: eventbus.NATSConfig{Subject: "loza.events.raw"},
+	}
+
+	events := make([]eventbus.Envelope, batchSize)
+	for i := range events {
+		events[i] = eventbus.Envelope{ID: "evt", Body: []byte(`{"ok":true}`)}
+	}
+
+	err := bus.Publish(context.Background(), "", events)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Publish error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestNATSPullMaxMessagesConfig(t *testing.T) {
+	defaultBus := &natsBus{}
+	if got := defaultBus.pullMaxMessages(); got != defaultNATSPullMaxMessages {
+		t.Fatalf("default pullMaxMessages = %d, want %d", got, defaultNATSPullMaxMessages)
+	}
+
+	configuredBus := &natsBus{cfg: eventbus.NATSConfig{PullMaxMessages: 250}}
+	if got := configuredBus.pullMaxMessages(); got != 250 {
+		t.Fatalf("configured pullMaxMessages = %d, want 250", got)
+	}
+}

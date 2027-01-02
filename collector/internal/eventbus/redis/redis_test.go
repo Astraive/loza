@@ -629,3 +629,210 @@ func TestRedisClosingGuardsPublishAndFailMessage(t *testing.T) {
 		t.Fatalf("pending count = %d, want 1 (no XAck while closing)", pending.Count)
 	}
 }
+
+type redisCommandRecorder struct {
+	mu             sync.Mutex
+	singleCmds     [][]any
+	pipelineCmds   [][]string
+	xclaimArgCount []int
+	xackArgCount   []int
+}
+
+func (r *redisCommandRecorder) DialHook(next goredis.DialHook) goredis.DialHook { return next }
+
+func (r *redisCommandRecorder) ProcessHook(next goredis.ProcessHook) goredis.ProcessHook {
+	return func(ctx context.Context, cmd goredis.Cmder) error {
+		args := cmd.Args()
+		r.mu.Lock()
+		copied := append([]any(nil), args...)
+		r.singleCmds = append(r.singleCmds, copied)
+		if name := cmd.Name(); name == "xclaim" {
+			r.xclaimArgCount = append(r.xclaimArgCount, len(args))
+		} else if name == "xack" {
+			r.xackArgCount = append(r.xackArgCount, len(args))
+		}
+		r.mu.Unlock()
+		return next(ctx, cmd)
+	}
+}
+
+func (r *redisCommandRecorder) ProcessPipelineHook(next goredis.ProcessPipelineHook) goredis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []goredis.Cmder) error {
+		names := make([]string, len(cmds))
+		for i, c := range cmds {
+			names[i] = c.Name()
+		}
+		r.mu.Lock()
+		r.pipelineCmds = append(r.pipelineCmds, names)
+		r.mu.Unlock()
+		return next(ctx, cmds)
+	}
+}
+
+func TestRedisPublishPipelinesInBoundedChunks(t *testing.T) {
+	const (
+		stream = "loza.test.pipeline"
+		group  = "loza-test-pipeline-group"
+	)
+	bus, cancel := newTestBus(t, stream, group, "")
+	defer cancel()
+	defer bus.Close(context.Background())
+
+	rec := &redisCommandRecorder{}
+	bus.client.AddHook(rec)
+
+	const total = redisPublishPipelineChunkSize + 44
+	events := make([]eventbus.Envelope, total)
+	for i := range events {
+		events[i] = eventbus.Envelope{
+			ID:        fmt.Sprintf("pipe-%d", i),
+			Event:     "test.pipeline",
+			Timestamp: time.Now().UTC(),
+			Body:      []byte(`{"ok":true}`),
+		}
+	}
+
+	if err := bus.Publish(context.Background(), stream, events); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	rec.mu.Lock()
+	pipelines := len(rec.pipelineCmds)
+	var chunkSizes []int
+	for _, p := range rec.pipelineCmds {
+		chunkSizes = append(chunkSizes, len(p))
+	}
+	singleXAdd := 0
+	for _, args := range rec.singleCmds {
+		if len(args) > 0 && fmt.Sprint(args[0]) == "xadd" {
+			singleXAdd++
+		}
+	}
+	rec.mu.Unlock()
+
+	if singleXAdd != 0 {
+		t.Fatalf("individual XAdd calls = %d, want 0 (must pipeline)", singleXAdd)
+	}
+	if pipelines != 2 {
+		t.Fatalf("pipeline Exec calls = %d (chunk sizes %v), want 2", pipelines, chunkSizes)
+	}
+	if chunkSizes[0] != redisPublishPipelineChunkSize || chunkSizes[1] != 44 {
+		t.Fatalf("chunk sizes = %v, want [%d 44]", chunkSizes, redisPublishPipelineChunkSize)
+	}
+
+	length, err := bus.client.XLen(context.Background(), stream).Result()
+	if err != nil {
+		t.Fatalf("XLen: %v", err)
+	}
+	if length != total {
+		t.Fatalf("stream length = %d, want %d", length, total)
+	}
+}
+
+func TestRedisConsumeFetchCountSharedHeartbeatAndBatchAck(t *testing.T) {
+	const (
+		stream = "loza.test.batch-consume"
+		group  = "loza-test-batch-consume-group"
+	)
+	mr := miniredis.RunT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rawBus, err := New(ctx, eventbus.Config{
+		Type:          "redis",
+		Topic:         stream,
+		ConsumerGroup: group,
+		Redis: eventbus.RedisConfig{
+			Addr:              mr.Addr(),
+			Stream:            stream,
+			Group:             group,
+			FetchCount:        10,
+			PendingClaimCount: 10,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	bus := rawBus.(*redisBus)
+	bus.claimHeartbeatInterval = 15 * time.Millisecond
+	defer bus.Close(context.Background())
+
+	rec := &redisCommandRecorder{}
+	bus.client.AddHook(rec)
+
+	const batchCount = 5
+	envelopes := make([]eventbus.Envelope, batchCount)
+	for i := range envelopes {
+		envelopes[i] = eventbus.Envelope{
+			ID:        fmt.Sprintf("batch-%d", i),
+			Event:     "test.batch",
+			Timestamp: time.Now().UTC(),
+			Body:      []byte(`{"ok":true}`),
+		}
+	}
+	if err := bus.Publish(ctx, stream, envelopes); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+
+	received := make(chan eventbus.Message, batchCount)
+	if err := bus.SubscribeExplicitAck(ctx, stream, group, func(_ context.Context, msg eventbus.Message) error {
+		received <- msg
+		return nil
+	}); err != nil {
+		t.Fatalf("SubscribeExplicitAck: %v", err)
+	}
+
+	msgs := make([]eventbus.Message, 0, batchCount)
+	for len(msgs) < batchCount {
+		select {
+		case msg := <-received:
+			msgs = append(msgs, msg)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %d messages, got %d", batchCount, len(msgs))
+		}
+	}
+
+	// Wait for at least one shared heartbeat tick to renew all active messages together.
+	deadline := time.Now().Add(time.Second)
+	batchedRenewalSeen := false
+	for time.Now().Before(deadline) {
+		rec.mu.Lock()
+		for _, argc := range rec.xclaimArgCount {
+			// XCLAIM stream group consumer min-idle-time id1 id2 id3 id4 id5 JUSTID
+			// has 5 fixed tokens + 5 IDs + JUSTID = 11 args (or >= 5+batchCount).
+			if argc >= 5+batchCount {
+				batchedRenewalSeen = true
+				break
+			}
+		}
+		rec.mu.Unlock()
+		if batchedRenewalSeen {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !batchedRenewalSeen {
+		t.Fatal("expected shared lease-renewal loop to issue one batched XClaimJustID for all active messages")
+	}
+
+	// Settle all 5 messages in one variadic XAck via AckBatch.
+	if err := bus.AckBatch(ctx, msgs); err != nil {
+		t.Fatalf("AckBatch: %v", err)
+	}
+
+	rec.mu.Lock()
+	xackCounts := append([]int(nil), rec.xackArgCount...)
+	rec.mu.Unlock()
+	// XACK stream group id1 id2 id3 id4 id5 => 3 + batchCount = 8 args in 1 call.
+	if len(xackCounts) != 1 || xackCounts[0] != 3+batchCount {
+		t.Fatalf("XAck calls arg counts = %v, want single variadic call with %d args", xackCounts, 3+batchCount)
+	}
+
+	pending, err := bus.client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("XPending: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Fatalf("pending count after AckBatch = %d, want 0", pending.Count)
+	}
+}

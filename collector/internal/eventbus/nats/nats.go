@@ -24,6 +24,10 @@ const (
 	// iterator error. It grows exponentially up to iterErrorMaxBackoff.
 	iterErrorInitialBackoff = 50 * time.Millisecond
 	iterErrorMaxBackoff     = 2 * time.Second
+
+	// defaultNATSPullMaxMessages is the default JetStream pull batch size when
+	// NATSConfig.PullMaxMessages is unset.
+	defaultNATSPullMaxMessages = 100
 )
 
 // messageIterator is the subset of jetstream.MessagesContext used by the
@@ -160,23 +164,62 @@ func (b *natsBus) Publish(ctx context.Context, topic string, events []eventbus.E
 	if b.closed.Load() {
 		return eventbus.ErrBusClosed
 	}
+	if len(events) == 0 {
+		return nil
+	}
 
 	subject := topic
 	if subject == "" {
 		subject = b.cfg.Subject
 	}
 
-	for _, env := range events {
+	payloads := make([][]byte, len(events))
+	for i, env := range events {
 		data, err := json.Marshal(env)
 		if err != nil {
 			return fmt.Errorf("eventbus/nats: marshal envelope: %w", err)
 		}
-		_, err = b.js.Publish(ctx, subject, data)
+		payloads[i] = data
+	}
+
+	futures := make([]jetstream.PubAckFuture, 0, len(payloads))
+	for _, data := range payloads {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("eventbus/nats: publish: %w", err)
+		}
+		future, err := b.js.PublishAsync(subject, data)
 		if err != nil {
 			return fmt.Errorf("eventbus/nats: publish: %w", err)
 		}
+		futures = append(futures, future)
 	}
-	return nil
+
+	var firstErr error
+	for _, future := range futures {
+		select {
+		case <-future.Ok():
+		case err := <-future.Err():
+			if firstErr == nil {
+				firstErr = fmt.Errorf("eventbus/nats: publish: %w", err)
+			}
+		case <-ctx.Done():
+			return fmt.Errorf("eventbus/nats: publish: %w", ctx.Err())
+		}
+	}
+	return firstErr
+}
+
+func (b *natsBus) pullMaxMessages() int {
+	if b.cfg.PullMaxMessages > 0 {
+		return b.cfg.PullMaxMessages
+	}
+	return defaultNATSPullMaxMessages
+}
+
+// SubscribeExplicitAck implements eventbus.ExplicitAckSubscriber. The NATS
+// adapter already leaves acknowledgment exclusively to Message.Ack/Nack.
+func (b *natsBus) SubscribeExplicitAck(ctx context.Context, topic string, group string, handler eventbus.Handler) error {
+	return b.Subscribe(ctx, topic, group, handler)
 }
 
 func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, handler eventbus.Handler) error {
@@ -209,7 +252,7 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 		return fmt.Errorf("eventbus/nats: create consumer: %w", err)
 	}
 
-	iter, err := consumer.Messages(jetstream.PullMaxMessages(10))
+	iter, err := consumer.Messages(jetstream.PullMaxMessages(b.pullMaxMessages()))
 	if err != nil {
 		cancel()
 		return fmt.Errorf("eventbus/nats: messages: %w", err)
@@ -414,3 +457,7 @@ func (m *natsMessage) Topic() string                         { return m.topic }
 func (m *natsMessage) Envelope() eventbus.Envelope           { return m.env }
 func (m *natsMessage) Ack(_ context.Context) error           { return m.msg.Ack() }
 func (m *natsMessage) Nack(_ context.Context, _ error) error { return m.msg.Nak() }
+
+var _ eventbus.Bus = (*natsBus)(nil)
+var _ eventbus.DeadLetterPublisher = (*natsBus)(nil)
+var _ eventbus.ExplicitAckSubscriber = (*natsBus)(nil)

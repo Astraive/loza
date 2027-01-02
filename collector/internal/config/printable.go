@@ -114,6 +114,7 @@ var printableAllowlist = map[string]struct{}{
 	"KafkaConfig.RequestTimeout": {}, "KafkaConfig.EnableIdempotence": {},
 	"KafkaConfig.MaxRetries": {}, "KafkaConfig.RetryBackoff": {},
 	"WorkerConfig.ConsumerGroup": {}, "WorkerConfig.PollTimeout": {},
+	"WorkerConfig.CommitBatchSize": {}, "WorkerConfig.CommitFlushInterval": {},
 	"LoggingConfig.Level": {}, "LoggingConfig.Format": {},
 	"MetricsConfig.Prometheus": {},
 
@@ -205,12 +206,14 @@ var printableAllowlist = map[string]struct{}{
 	"EBMemoryConfig.BufferSize": {},
 	"EBRedisConfig.Addr":        {}, "EBRedisConfig.DB": {}, "EBRedisConfig.Stream": {},
 	"EBRedisConfig.Group": {}, "EBRedisConfig.MaxLen": {},
+	"EBRedisConfig.FetchCount": {}, "EBRedisConfig.PendingClaimCount": {},
 	"EBNATSConfig.URL": {}, "EBNATSConfig.Stream": {}, "EBNATSConfig.Subject": {},
-	"EBNATSConfig.Durable": {}, "EBNATSConfig.Username": {},
+	"EBNATSConfig.Durable": {}, "EBNATSConfig.Username": {}, "EBNATSConfig.PullMaxMessages": {},
 	"EBKafkaConfig.Brokers": {}, "EBKafkaConfig.Topic": {},
 	"EBKafkaConfig.ConsumerGroup": {}, "EBKafkaConfig.Acks": {},
 	"EBKafkaConfig.EnableIdempotence": {}, "EBKafkaConfig.MaxRetries": {},
-	"EBKafkaConfig.Compression": {},
+	"EBKafkaConfig.Compression": {}, "EBKafkaConfig.Partitions": {},
+	"EBKafkaConfig.ReplicationFactor": {},
 }
 
 var (

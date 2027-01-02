@@ -23,76 +23,83 @@ var (
 type workerFileConfig = collectorconfig.Config
 
 type workerConfig struct {
-	shutdownTimeout         time.Duration
-	storageEncryptionKey    string
-	duckDBPath              string
-	duckDBDriver            string
-	duckDBTable             string
-	duckDBRawColumn         string
-	duckDBStoreRaw          bool
-	duckDBMaxOpenConns      int
-	duckDBMaxIdleConns      int
-	duckDBBatchSize         int
-	duckDBFlushInterval     time.Duration
-	duckDBWriterLoop        bool
-	duckDBWriterQueueSize   int
-	duckDBUseAppender       bool
-	duckDBWriteTimeout      time.Duration
-	duckDBRetryAttempts     int
-	duckDBRetryBackoff      time.Duration
-	duckDBSchema            map[string]string
-	duckDBColumnTypes       map[string]string
-	kafkaBrokers            []string
-	kafkaTopic              string
-	workerConsumerGroup     string
-	workerPollTimeout       time.Duration
-	retryEnabled            bool
-	retryMaxAttempts        int
-	retryInitialBackoff     time.Duration
-	retryMaxBackoff         time.Duration
-	retryJitter             bool
-	dlqEnabled              bool
-	dlqPath                 string
-	fanoutOutputs           []fanout.Output
-	deliveryPolicy          string
-	fallbackEnabled         bool
-	fallbackOnPrimaryFail   bool
-	fallbackOnSecondaryFail bool
-	fallbackOnPolicyFail    bool
-	dlqOnPrimaryFail        bool
-	dlqOnSecondaryFail      bool
-	dlqOnFallbackFail       bool
-	dlqOnPolicyFail         bool
-	dedupeEnabled           bool
-	dedupeKey               string
-	dedupeWindow            time.Duration
-	dedupeBackend           string
-	dedupeRedisAddr         string
-	dedupeRedisPassword     string
-	dedupeRedisDB           int
-	dedupeRedisPrefix       string
-	eventBusType            string
-	eventBusTopic           string
-	eventBusDLQTopic        string
-	eventBusConsumerGroup   string
-	eventBusMemoryBuffer    int
-	eventBusRedisAddr       string
-	eventBusRedisPassword   string
-	eventBusRedisDB         int
-	eventBusRedisStream     string
-	eventBusRedisGroup      string
-	eventBusRedisMaxLen     int64
-	eventBusNATSURL         string
-	eventBusNATSStream      string
-	eventBusNATSSubject     string
-	eventBusNATSDurable     string
-	eventBusKafkaBrokers    []string
-	eventBusKafkaTopic      string
-	eventBusKafkaGroup      string
-	eventBusKafkaAcks       string
-	eventBusKafkaIdempotent bool
-	eventBusKafkaMaxRetries int
-	eventBusKafkaCompress   string
+	shutdownTimeout                time.Duration
+	storageEncryptionKey           string
+	duckDBPath                     string
+	duckDBDriver                   string
+	duckDBTable                    string
+	duckDBRawColumn                string
+	duckDBStoreRaw                 bool
+	duckDBMaxOpenConns             int
+	duckDBMaxIdleConns             int
+	duckDBBatchSize                int
+	duckDBFlushInterval            time.Duration
+	duckDBWriterLoop               bool
+	duckDBWriterQueueSize          int
+	duckDBUseAppender              bool
+	duckDBWriteTimeout             time.Duration
+	duckDBRetryAttempts            int
+	duckDBRetryBackoff             time.Duration
+	duckDBSchema                   map[string]string
+	duckDBColumnTypes              map[string]string
+	kafkaBrokers                   []string
+	kafkaTopic                     string
+	workerConsumerGroup            string
+	workerPollTimeout              time.Duration
+	workerCommitBatchSize          int
+	workerCommitFlushInterval      time.Duration
+	retryEnabled                   bool
+	retryMaxAttempts               int
+	retryInitialBackoff            time.Duration
+	retryMaxBackoff                time.Duration
+	retryJitter                    bool
+	dlqEnabled                     bool
+	dlqPath                        string
+	fanoutOutputs                  []fanout.Output
+	deliveryPolicy                 string
+	fallbackEnabled                bool
+	fallbackOnPrimaryFail          bool
+	fallbackOnSecondaryFail        bool
+	fallbackOnPolicyFail           bool
+	dlqOnPrimaryFail               bool
+	dlqOnSecondaryFail             bool
+	dlqOnFallbackFail              bool
+	dlqOnPolicyFail                bool
+	dedupeEnabled                  bool
+	dedupeKey                      string
+	dedupeWindow                   time.Duration
+	dedupeBackend                  string
+	dedupeRedisAddr                string
+	dedupeRedisPassword            string
+	dedupeRedisDB                  int
+	dedupeRedisPrefix              string
+	eventBusType                   string
+	eventBusTopic                  string
+	eventBusDLQTopic               string
+	eventBusConsumerGroup          string
+	eventBusMemoryBuffer           int
+	eventBusRedisAddr              string
+	eventBusRedisPassword          string
+	eventBusRedisDB                int
+	eventBusRedisStream            string
+	eventBusRedisGroup             string
+	eventBusRedisMaxLen            int64
+	eventBusRedisFetchCount        int64
+	eventBusRedisPendingClaimCount int64
+	eventBusNATSURL                string
+	eventBusNATSStream             string
+	eventBusNATSSubject            string
+	eventBusNATSDurable            string
+	eventBusNATSPullMaxMessages    int
+	eventBusKafkaBrokers           []string
+	eventBusKafkaTopic             string
+	eventBusKafkaGroup             string
+	eventBusKafkaAcks              string
+	eventBusKafkaIdempotent        bool
+	eventBusKafkaMaxRetries        int
+	eventBusKafkaCompress          string
+	eventBusKafkaPartitions        int
+	eventBusKafkaReplicationFactor int
 }
 
 func (c *workerConfig) buildEventBusConfig() eventbus.Config {
@@ -105,18 +112,21 @@ func (c *workerConfig) buildEventBusConfig() eventbus.Config {
 			BufferSize: c.eventBusMemoryBuffer,
 		},
 		Redis: eventbus.RedisConfig{
-			Addr:     c.eventBusRedisAddr,
-			Password: c.eventBusRedisPassword,
-			DB:       c.eventBusRedisDB,
-			Stream:   c.eventBusRedisStream,
-			Group:    c.eventBusRedisGroup,
-			MaxLen:   c.eventBusRedisMaxLen,
+			Addr:              c.eventBusRedisAddr,
+			Password:          c.eventBusRedisPassword,
+			DB:                c.eventBusRedisDB,
+			Stream:            c.eventBusRedisStream,
+			Group:             c.eventBusRedisGroup,
+			MaxLen:            c.eventBusRedisMaxLen,
+			FetchCount:        c.eventBusRedisFetchCount,
+			PendingClaimCount: c.eventBusRedisPendingClaimCount,
 		},
 		NATS: eventbus.NATSConfig{
-			URL:     c.eventBusNATSURL,
-			Stream:  c.eventBusNATSStream,
-			Subject: c.eventBusNATSSubject,
-			Durable: c.eventBusNATSDurable,
+			URL:             c.eventBusNATSURL,
+			Stream:          c.eventBusNATSStream,
+			Subject:         c.eventBusNATSSubject,
+			Durable:         c.eventBusNATSDurable,
+			PullMaxMessages: c.eventBusNATSPullMaxMessages,
 		},
 		Kafka: eventbus.KafkaConfig{
 			Brokers:           c.eventBusKafkaBrokers,
@@ -126,6 +136,8 @@ func (c *workerConfig) buildEventBusConfig() eventbus.Config {
 			EnableIdempotence: c.eventBusKafkaIdempotent,
 			MaxRetries:        c.eventBusKafkaMaxRetries,
 			Compression:       c.eventBusKafkaCompress,
+			Partitions:        c.eventBusKafkaPartitions,
+			ReplicationFactor: c.eventBusKafkaReplicationFactor,
 		},
 	}
 	if cfg.Topic == "" {
@@ -324,6 +336,12 @@ func applyWorkerEnvOverrides(fc *workerFileConfig) error {
 	if err := setDuration("LOZA_WORKER_POLL_TIMEOUT", &fc.Worker.PollTimeout); err != nil {
 		return err
 	}
+	if err := setInt("LOZA_WORKER_COMMIT_BATCH_SIZE", &fc.Worker.CommitBatchSize); err != nil {
+		return err
+	}
+	if err := setDuration("LOZA_WORKER_COMMIT_FLUSH_INTERVAL", &fc.Worker.CommitFlushInterval); err != nil {
+		return err
+	}
 	// Eventbus env overrides
 	setStringLower("LOZA_EVENTBUS", &fc.EventBus.Type)
 	setString("LOZA_EVENTBUS_TOPIC", &fc.EventBus.Topic)
@@ -342,10 +360,19 @@ func applyWorkerEnvOverrides(fc *workerFileConfig) error {
 	if err := setInt64("LOZA_EVENTBUS_REDIS_MAX_LEN", &fc.EventBus.Redis.MaxLen); err != nil {
 		return err
 	}
+	if err := setInt64("LOZA_EVENTBUS_REDIS_FETCH_COUNT", &fc.EventBus.Redis.FetchCount); err != nil {
+		return err
+	}
+	if err := setInt64("LOZA_EVENTBUS_REDIS_PENDING_CLAIM_COUNT", &fc.EventBus.Redis.PendingClaimCount); err != nil {
+		return err
+	}
 	setString("LOZA_EVENTBUS_NATS_URL", &fc.EventBus.NATS.URL)
 	setString("LOZA_EVENTBUS_NATS_STREAM", &fc.EventBus.NATS.Stream)
 	setString("LOZA_EVENTBUS_NATS_SUBJECT", &fc.EventBus.NATS.Subject)
 	setString("LOZA_EVENTBUS_NATS_DURABLE", &fc.EventBus.NATS.Durable)
+	if err := setInt("LOZA_EVENTBUS_NATS_PULL_MAX_MESSAGES", &fc.EventBus.NATS.PullMaxMessages); err != nil {
+		return err
+	}
 	// LOZA_EVENTBUS_KAFKA_* is the canonical name; LOZA_KAFKA_* is a deprecated
 	// alias kept for backward compatibility (see resolveEnvWithAlias).
 	if v, ok := resolveEnvWithAlias("LOZA_EVENTBUS_KAFKA_BROKERS", "LOZA_KAFKA_BROKERS", "eventbus.kafka.brokers"); ok {
@@ -356,6 +383,12 @@ func applyWorkerEnvOverrides(fc *workerFileConfig) error {
 	}
 	if v, ok := resolveEnvWithAlias("LOZA_EVENTBUS_KAFKA_GROUP", "LOZA_KAFKA_GROUP", "eventbus.kafka.consumer_group"); ok {
 		fc.EventBus.Kafka.ConsumerGroup = v
+	}
+	if err := setInt("LOZA_EVENTBUS_KAFKA_PARTITIONS", &fc.EventBus.Kafka.Partitions); err != nil {
+		return err
+	}
+	if err := setInt("LOZA_EVENTBUS_KAFKA_REPLICATION_FACTOR", &fc.EventBus.Kafka.ReplicationFactor); err != nil {
+		return err
 	}
 	return nil
 }
@@ -381,6 +414,27 @@ func validateWorkerConfig(fc workerFileConfig) error {
 	}
 	if fc.Worker.PollTimeout <= 0 {
 		return errors.New("worker.poll_timeout must be > 0")
+	}
+	if fc.Worker.CommitBatchSize < 0 {
+		return errors.New("worker.commit_batch_size must be >= 0")
+	}
+	if fc.Worker.CommitFlushInterval < 0 {
+		return errors.New("worker.commit_flush_interval must be >= 0")
+	}
+	if fc.EventBus.Redis.FetchCount < 0 {
+		return errors.New("eventbus.redis.fetch_count must be >= 0")
+	}
+	if fc.EventBus.Redis.PendingClaimCount < 0 {
+		return errors.New("eventbus.redis.pending_claim_count must be >= 0")
+	}
+	if fc.EventBus.NATS.PullMaxMessages < 0 {
+		return errors.New("eventbus.nats.pull_max_messages must be >= 0")
+	}
+	if fc.EventBus.Kafka.Partitions < 0 {
+		return errors.New("eventbus.kafka.partitions must be >= 0")
+	}
+	if fc.EventBus.Kafka.ReplicationFactor < 0 {
+		return errors.New("eventbus.kafka.replication_factor must be >= 0")
 	}
 	if strings.TrimSpace(fc.DuckDB.Path) == "" {
 		return errors.New("duckdb.path must not be empty")
@@ -464,76 +518,83 @@ func validateWorkerDatabaseConnections(fc workerFileConfig) error {
 
 func workerRuntimeConfig(fc workerFileConfig) workerConfig {
 	return workerConfig{
-		shutdownTimeout:         fc.Collector.ShutdownTimeout,
-		storageEncryptionKey:    fc.Storage.EncryptionKey,
-		duckDBPath:              fc.DuckDB.Path,
-		duckDBDriver:            fc.DuckDB.Driver,
-		duckDBTable:             fc.DuckDB.Table,
-		duckDBRawColumn:         fc.DuckDB.RawColumn,
-		duckDBStoreRaw:          fc.DuckDB.StoreRaw,
-		duckDBMaxOpenConns:      fc.DuckDB.MaxOpenConns,
-		duckDBMaxIdleConns:      fc.DuckDB.MaxIdleConns,
-		duckDBBatchSize:         fc.DuckDB.BatchSize,
-		duckDBFlushInterval:     fc.DuckDB.FlushInterval,
-		duckDBWriterLoop:        fc.DuckDB.WriterLoop,
-		duckDBWriterQueueSize:   fc.DuckDB.WriterQueueSize,
-		duckDBUseAppender:       fc.DuckDB.UseAppender,
-		duckDBWriteTimeout:      fc.DuckDB.WriteTimeout,
-		duckDBRetryAttempts:     fc.DuckDB.RetryAttempts,
-		duckDBRetryBackoff:      fc.DuckDB.RetryBackoff,
-		duckDBSchema:            fc.DuckDB.Schema,
-		duckDBColumnTypes:       fc.DuckDB.ColumnTypes,
-		kafkaBrokers:            append([]string(nil), fc.Kafka.Brokers...),
-		kafkaTopic:              strings.TrimSpace(fc.Kafka.Topic),
-		workerConsumerGroup:     strings.TrimSpace(fc.Worker.ConsumerGroup),
-		workerPollTimeout:       fc.Worker.PollTimeout,
-		retryEnabled:            fc.Retry.Enabled,
-		retryMaxAttempts:        fc.Retry.MaxAttempts,
-		retryInitialBackoff:     fc.Retry.InitialBackoff,
-		retryMaxBackoff:         fc.Retry.MaxBackoff,
-		retryJitter:             fc.Retry.Jitter,
-		dlqEnabled:              fc.DeadLetter.Enabled,
-		dlqPath:                 fc.DeadLetter.Path,
-		fanoutOutputs:           fanoutOutputsFromFileWithConnections(fc.Fanout.Outputs, fc.Database.Connections),
-		deliveryPolicy:          strings.ToLower(fc.Fanout.Delivery.Policy),
-		fallbackEnabled:         fc.Fanout.Delivery.Fallback.Enabled,
-		fallbackOnPrimaryFail:   fc.Fanout.Delivery.Fallback.OnPrimaryFailure,
-		fallbackOnSecondaryFail: fc.Fanout.Delivery.Fallback.OnSecondaryFailure,
-		fallbackOnPolicyFail:    fc.Fanout.Delivery.Fallback.OnPolicyFailure,
-		dlqOnPrimaryFail:        fc.Fanout.Delivery.DLQ.OnPrimaryFailure,
-		dlqOnSecondaryFail:      fc.Fanout.Delivery.DLQ.OnSecondaryFailure,
-		dlqOnFallbackFail:       fc.Fanout.Delivery.DLQ.OnFallbackFailure,
-		dlqOnPolicyFail:         fc.Fanout.Delivery.DLQ.OnPolicyFailure,
-		dedupeEnabled:           fc.Dedupe.Enabled,
-		dedupeKey:               fc.Dedupe.Key,
-		dedupeWindow:            fc.Dedupe.Window,
-		dedupeBackend:           strings.ToLower(fc.Dedupe.Backend),
-		dedupeRedisAddr:         strings.TrimSpace(fc.Dedupe.RedisAddr),
-		dedupeRedisPassword:     fc.Dedupe.RedisPassword,
-		dedupeRedisDB:           fc.Dedupe.RedisDB,
-		dedupeRedisPrefix:       strings.TrimSpace(fc.Dedupe.RedisPrefix),
-		eventBusType:            strings.ToLower(strings.TrimSpace(fc.EventBus.Type)),
-		eventBusTopic:           strings.TrimSpace(fc.EventBus.Topic),
-		eventBusDLQTopic:        strings.TrimSpace(fc.EventBus.DLQTopic),
-		eventBusConsumerGroup:   strings.TrimSpace(fc.EventBus.ConsumerGroup),
-		eventBusMemoryBuffer:    fc.EventBus.Memory.BufferSize,
-		eventBusRedisAddr:       strings.TrimSpace(fc.EventBus.Redis.Addr),
-		eventBusRedisPassword:   fc.EventBus.Redis.Password,
-		eventBusRedisDB:         fc.EventBus.Redis.DB,
-		eventBusRedisStream:     strings.TrimSpace(fc.EventBus.Redis.Stream),
-		eventBusRedisGroup:      strings.TrimSpace(fc.EventBus.Redis.Group),
-		eventBusRedisMaxLen:     fc.EventBus.Redis.MaxLen,
-		eventBusNATSURL:         strings.TrimSpace(fc.EventBus.NATS.URL),
-		eventBusNATSStream:      strings.TrimSpace(fc.EventBus.NATS.Stream),
-		eventBusNATSSubject:     strings.TrimSpace(fc.EventBus.NATS.Subject),
-		eventBusNATSDurable:     strings.TrimSpace(fc.EventBus.NATS.Durable),
-		eventBusKafkaBrokers:    append([]string(nil), fc.EventBus.Kafka.Brokers...),
-		eventBusKafkaTopic:      strings.TrimSpace(fc.EventBus.Kafka.Topic),
-		eventBusKafkaGroup:      strings.TrimSpace(fc.EventBus.Kafka.ConsumerGroup),
-		eventBusKafkaAcks:       strings.ToLower(strings.TrimSpace(fc.EventBus.Kafka.Acks)),
-		eventBusKafkaIdempotent: fc.EventBus.Kafka.EnableIdempotence,
-		eventBusKafkaMaxRetries: fc.EventBus.Kafka.MaxRetries,
-		eventBusKafkaCompress:   strings.ToLower(strings.TrimSpace(fc.EventBus.Kafka.Compression)),
+		shutdownTimeout:                fc.Collector.ShutdownTimeout,
+		storageEncryptionKey:           fc.Storage.EncryptionKey,
+		duckDBPath:                     fc.DuckDB.Path,
+		duckDBDriver:                   fc.DuckDB.Driver,
+		duckDBTable:                    fc.DuckDB.Table,
+		duckDBRawColumn:                fc.DuckDB.RawColumn,
+		duckDBStoreRaw:                 fc.DuckDB.StoreRaw,
+		duckDBMaxOpenConns:             fc.DuckDB.MaxOpenConns,
+		duckDBMaxIdleConns:             fc.DuckDB.MaxIdleConns,
+		duckDBBatchSize:                fc.DuckDB.BatchSize,
+		duckDBFlushInterval:            fc.DuckDB.FlushInterval,
+		duckDBWriterLoop:               fc.DuckDB.WriterLoop,
+		duckDBWriterQueueSize:          fc.DuckDB.WriterQueueSize,
+		duckDBUseAppender:              fc.DuckDB.UseAppender,
+		duckDBWriteTimeout:             fc.DuckDB.WriteTimeout,
+		duckDBRetryAttempts:            fc.DuckDB.RetryAttempts,
+		duckDBRetryBackoff:             fc.DuckDB.RetryBackoff,
+		duckDBSchema:                   fc.DuckDB.Schema,
+		duckDBColumnTypes:              fc.DuckDB.ColumnTypes,
+		kafkaBrokers:                   append([]string(nil), fc.Kafka.Brokers...),
+		kafkaTopic:                     strings.TrimSpace(fc.Kafka.Topic),
+		workerConsumerGroup:            strings.TrimSpace(fc.Worker.ConsumerGroup),
+		workerPollTimeout:              fc.Worker.PollTimeout,
+		workerCommitBatchSize:          fc.Worker.CommitBatchSize,
+		workerCommitFlushInterval:      fc.Worker.CommitFlushInterval,
+		retryEnabled:                   fc.Retry.Enabled,
+		retryMaxAttempts:               fc.Retry.MaxAttempts,
+		retryInitialBackoff:            fc.Retry.InitialBackoff,
+		retryMaxBackoff:                fc.Retry.MaxBackoff,
+		retryJitter:                    fc.Retry.Jitter,
+		dlqEnabled:                     fc.DeadLetter.Enabled,
+		dlqPath:                        fc.DeadLetter.Path,
+		fanoutOutputs:                  fanoutOutputsFromFileWithConnections(fc.Fanout.Outputs, fc.Database.Connections),
+		deliveryPolicy:                 strings.ToLower(fc.Fanout.Delivery.Policy),
+		fallbackEnabled:                fc.Fanout.Delivery.Fallback.Enabled,
+		fallbackOnPrimaryFail:          fc.Fanout.Delivery.Fallback.OnPrimaryFailure,
+		fallbackOnSecondaryFail:        fc.Fanout.Delivery.Fallback.OnSecondaryFailure,
+		fallbackOnPolicyFail:           fc.Fanout.Delivery.Fallback.OnPolicyFailure,
+		dlqOnPrimaryFail:               fc.Fanout.Delivery.DLQ.OnPrimaryFailure,
+		dlqOnSecondaryFail:             fc.Fanout.Delivery.DLQ.OnSecondaryFailure,
+		dlqOnFallbackFail:              fc.Fanout.Delivery.DLQ.OnFallbackFailure,
+		dlqOnPolicyFail:                fc.Fanout.Delivery.DLQ.OnPolicyFailure,
+		dedupeEnabled:                  fc.Dedupe.Enabled,
+		dedupeKey:                      fc.Dedupe.Key,
+		dedupeWindow:                   fc.Dedupe.Window,
+		dedupeBackend:                  strings.ToLower(fc.Dedupe.Backend),
+		dedupeRedisAddr:                strings.TrimSpace(fc.Dedupe.RedisAddr),
+		dedupeRedisPassword:            fc.Dedupe.RedisPassword,
+		dedupeRedisDB:                  fc.Dedupe.RedisDB,
+		dedupeRedisPrefix:              strings.TrimSpace(fc.Dedupe.RedisPrefix),
+		eventBusType:                   strings.ToLower(strings.TrimSpace(fc.EventBus.Type)),
+		eventBusTopic:                  strings.TrimSpace(fc.EventBus.Topic),
+		eventBusDLQTopic:               strings.TrimSpace(fc.EventBus.DLQTopic),
+		eventBusConsumerGroup:          strings.TrimSpace(fc.EventBus.ConsumerGroup),
+		eventBusMemoryBuffer:           fc.EventBus.Memory.BufferSize,
+		eventBusRedisAddr:              strings.TrimSpace(fc.EventBus.Redis.Addr),
+		eventBusRedisPassword:          fc.EventBus.Redis.Password,
+		eventBusRedisDB:                fc.EventBus.Redis.DB,
+		eventBusRedisStream:            strings.TrimSpace(fc.EventBus.Redis.Stream),
+		eventBusRedisGroup:             strings.TrimSpace(fc.EventBus.Redis.Group),
+		eventBusRedisMaxLen:            fc.EventBus.Redis.MaxLen,
+		eventBusRedisFetchCount:        fc.EventBus.Redis.FetchCount,
+		eventBusRedisPendingClaimCount: fc.EventBus.Redis.PendingClaimCount,
+		eventBusNATSURL:                strings.TrimSpace(fc.EventBus.NATS.URL),
+		eventBusNATSStream:             strings.TrimSpace(fc.EventBus.NATS.Stream),
+		eventBusNATSSubject:            strings.TrimSpace(fc.EventBus.NATS.Subject),
+		eventBusNATSDurable:            strings.TrimSpace(fc.EventBus.NATS.Durable),
+		eventBusNATSPullMaxMessages:    fc.EventBus.NATS.PullMaxMessages,
+		eventBusKafkaBrokers:           append([]string(nil), fc.EventBus.Kafka.Brokers...),
+		eventBusKafkaTopic:             strings.TrimSpace(fc.EventBus.Kafka.Topic),
+		eventBusKafkaGroup:             strings.TrimSpace(fc.EventBus.Kafka.ConsumerGroup),
+		eventBusKafkaAcks:              strings.ToLower(strings.TrimSpace(fc.EventBus.Kafka.Acks)),
+		eventBusKafkaIdempotent:        fc.EventBus.Kafka.EnableIdempotence,
+		eventBusKafkaMaxRetries:        fc.EventBus.Kafka.MaxRetries,
+		eventBusKafkaCompress:          strings.ToLower(strings.TrimSpace(fc.EventBus.Kafka.Compression)),
+		eventBusKafkaPartitions:        fc.EventBus.Kafka.Partitions,
+		eventBusKafkaReplicationFactor: fc.EventBus.Kafka.ReplicationFactor,
 	}
 }
 

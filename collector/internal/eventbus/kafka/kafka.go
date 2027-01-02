@@ -123,6 +123,40 @@ func clientOpts(kc eventbus.KafkaConfig) []kgo.Opt {
 	return opts
 }
 
+// kafkaAdmin is the narrow subset of *kadm.Client used for topic creation.
+type kafkaAdmin interface {
+	CreateTopics(ctx context.Context, partitions int32, replicationFactor int16, configs map[string]*string, topics ...string) (kadm.CreateTopicResponses, error)
+}
+
+func topicCreationParams(kc eventbus.KafkaConfig) (partitions int32, replicationFactor int16) {
+	partitions = int32(kc.Partitions)
+	if partitions <= 0 {
+		partitions = 1
+	}
+	replicationFactor = int16(kc.ReplicationFactor)
+	if replicationFactor <= 0 {
+		replicationFactor = 1
+	}
+	return partitions, replicationFactor
+}
+
+func ensureTopics(ctx context.Context, adm kafkaAdmin, kc eventbus.KafkaConfig, topicNames ...string) error {
+	partitions, replicationFactor := topicCreationParams(kc)
+	resps, createErr := adm.CreateTopics(ctx, partitions, replicationFactor, nil, topicNames...)
+	if createErr != nil {
+		return fmt.Errorf("eventbus/kafka: create topics: %w", createErr)
+	}
+	for _, resp := range resps.Sorted() {
+		if resp.Err != nil && !isTopicAlreadyExists(resp.Err) {
+			// kadm.CreateTopics returns per-topic errors; a TOPIC_ALREADY_EXISTS
+			// (code 36) response is benign and expected on restart. Any other
+			// error is fatal.
+			return fmt.Errorf("eventbus/kafka: create topic %q: %w", resp.Topic, resp.Err)
+		}
+	}
+	return nil
+}
+
 // New creates a new Kafka event bus.
 // Auto-creates topics via the admin API (idempotent).
 func New(_ context.Context, cfg eventbus.Config) (eventbus.Bus, error) {
@@ -158,19 +192,9 @@ func New(_ context.Context, cfg eventbus.Config) (eventbus.Bus, error) {
 	if cfg.DLQTopic != "" {
 		topicNames = append(topicNames, cfg.DLQTopic)
 	}
-	resps, createErr := adm.CreateTopics(ctx, 1, 1, nil, topicNames...)
-	if createErr != nil {
+	if err := ensureTopics(ctx, adm, kc, topicNames...); err != nil {
 		client.Close()
-		return nil, fmt.Errorf("eventbus/kafka: create topics: %w", createErr)
-	}
-	for _, resp := range resps.Sorted() {
-		if resp.Err != nil && !isTopicAlreadyExists(resp.Err) {
-			// kadm.CreateTopics returns per-topic errors; a TOPIC_ALREADY_EXISTS
-			// (code 36) response is benign and expected on restart. Any other
-			// error is fatal.
-			client.Close()
-			return nil, fmt.Errorf("eventbus/kafka: create topic %q: %w", resp.Topic, resp.Err)
-		}
+		return nil, err
 	}
 
 	return &kafkaBus{
@@ -296,6 +320,17 @@ func (b *kafkaBus) sleep(ctx context.Context, d time.Duration) bool {
 }
 
 func (b *kafkaBus) Subscribe(ctx context.Context, topic string, group string, handler eventbus.Handler) error {
+	return b.subscribe(ctx, topic, group, handler, false)
+}
+
+// SubscribeExplicitAck implements eventbus.ExplicitAckSubscriber, delivering
+// fetched records to handler without auto-committing on nil return so callers
+// can batch-process and settle via AckBatch / Ack / Nack.
+func (b *kafkaBus) SubscribeExplicitAck(ctx context.Context, topic string, group string, handler eventbus.Handler) error {
+	return b.subscribe(ctx, topic, group, handler, true)
+}
+
+func (b *kafkaBus) subscribe(ctx context.Context, topic string, group string, handler eventbus.Handler, explicitAck bool) error {
 	if b.closed.Load() || b.closing.Load() {
 		return eventbus.ErrBusClosed
 	}
@@ -335,7 +370,11 @@ func (b *kafkaBus) Subscribe(ctx context.Context, topic string, group string, ha
 	go func() {
 		defer b.subsWg.Done()
 		defer consumer.Close()
-		b.consume(subCtx, consumer, handler)
+		if explicitAck {
+			b.consumeExplicitAck(subCtx, consumer, handler)
+		} else {
+			b.consume(subCtx, consumer, handler)
+		}
 	}()
 
 	// Wait for the consumer group to join and partitions to be assigned.
@@ -384,18 +423,25 @@ func (b *kafkaBus) consume(subCtx context.Context, consumer kafkaConsumer, handl
 				Msg("kafka fetch error")
 		}
 
+		type partitionCommit struct {
+			watermark   *kgo.Record
+			firstOffset int64
+		}
+		var commits []partitionCommit
 		rewindOffsets := make(map[string]map[int32]kgo.EpochOffset)
+
 		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
-			if subCtx.Err() != nil || p.Err != nil {
+			if subCtx.Err() != nil || p.Err != nil || len(p.Records) == 0 {
 				return
 			}
+			var highestContiguous *kgo.Record
 			for _, rec := range p.Records {
 				if subCtx.Err() != nil {
-					return
+					break
 				}
 				if !b.processRecord(subCtx, consumer, rec, handler) {
 					if subCtx.Err() != nil {
-						return
+						break
 					}
 					if rewindOffsets[p.Topic] == nil {
 						rewindOffsets[p.Topic] = make(map[int32]kgo.EpochOffset)
@@ -404,11 +450,220 @@ func (b *kafkaBus) consume(subCtx context.Context, consumer kafkaConsumer, handl
 					hasErr = true
 					break
 				}
+				highestContiguous = rec
+			}
+			if highestContiguous != nil {
+				commits = append(commits, partitionCommit{
+					watermark:   highestContiguous,
+					firstOffset: p.Records[0].Offset,
+				})
 			}
 		})
 
 		if subCtx.Err() != nil {
 			return
+		}
+
+		if len(commits) > 0 {
+			watermarks := make([]*kgo.Record, len(commits))
+			for i, c := range commits {
+				watermarks[i] = c.watermark
+			}
+			commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(subCtx), dlqPublishTimeout)
+			commitErr := consumer.CommitRecords(commitCtx, watermarks...)
+			cancelCommit()
+			if commitErr != nil {
+				hasErr = true
+				log.Error().Err(commitErr).Int("partitions", len(watermarks)).
+					Msg("failed to commit kafka batch watermarks, rewinding partitions")
+				for _, c := range commits {
+					if rewindOffsets[c.watermark.Topic] == nil {
+						rewindOffsets[c.watermark.Topic] = make(map[int32]kgo.EpochOffset)
+					}
+					rewindOffsets[c.watermark.Topic][c.watermark.Partition] = kgo.NewOffset().At(c.firstOffset).EpochOffset()
+				}
+			}
+		}
+
+		if len(rewindOffsets) > 0 {
+			consumer.SetOffsets(rewindOffsets)
+		}
+
+		if hasErr {
+			if !b.sleep(subCtx, backoff) {
+				return
+			}
+			backoff *= 2
+			if backoff > consumeErrorMaxBackoff {
+				backoff = consumeErrorMaxBackoff
+			}
+		} else {
+			backoff = consumeErrorInitialBackoff
+		}
+	}
+}
+
+type explicitBatchTracker struct {
+	remaining atomic.Int64
+	done      chan struct{}
+	doneOnce  sync.Once
+	mu        sync.Mutex
+	rewinds   map[string]map[int32]kgo.EpochOffset
+}
+
+func newExplicitBatchTracker(count int64) *explicitBatchTracker {
+	t := &explicitBatchTracker{
+		done: make(chan struct{}),
+	}
+	t.remaining.Store(count)
+	if count == 0 {
+		t.doneOnce.Do(func() { close(t.done) })
+	}
+	return t
+}
+
+func (t *explicitBatchTracker) markSettled() {
+	if t.remaining.Add(-1) <= 0 {
+		t.doneOnce.Do(func() { close(t.done) })
+	}
+}
+
+func (t *explicitBatchTracker) recordRewind(rec *kgo.Record) {
+	t.mu.Lock()
+	if t.rewinds == nil {
+		t.rewinds = make(map[string]map[int32]kgo.EpochOffset)
+	}
+	parts := t.rewinds[rec.Topic]
+	if parts == nil {
+		parts = make(map[int32]kgo.EpochOffset)
+		t.rewinds[rec.Topic] = parts
+	}
+	if cur, exists := parts[rec.Partition]; !exists || rec.Offset < cur.Offset {
+		parts[rec.Partition] = kgo.NewOffset().At(rec.Offset).EpochOffset()
+	}
+	t.mu.Unlock()
+}
+
+func (t *explicitBatchTracker) takeRewinds() map[string]map[int32]kgo.EpochOffset {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rewinds
+}
+
+func (b *kafkaBus) consumeExplicitAck(subCtx context.Context, consumer kafkaConsumer, handler eventbus.Handler) {
+	backoff := consumeErrorInitialBackoff
+	for {
+		if subCtx.Err() != nil {
+			return
+		}
+		fetches := consumer.PollFetches(subCtx)
+		if subCtx.Err() != nil {
+			return
+		}
+		if fetches.IsClientClosed() {
+			return
+		}
+
+		hasErr := false
+		for _, fe := range fetches.Errors() {
+			if errors.Is(fe.Err, context.Canceled) && subCtx.Err() != nil {
+				return
+			}
+			hasErr = true
+			log.Error().
+				Err(fe.Err).
+				Str("topic", fe.Topic).
+				Int32("partition", fe.Partition).
+				Msg("kafka fetch error")
+		}
+
+		var validMsgs []*message
+		var dlqCommits []*kgo.Record
+		rewindOffsets := make(map[string]map[int32]kgo.EpochOffset)
+
+		fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+			if subCtx.Err() != nil || p.Err != nil {
+				return
+			}
+			for _, rec := range p.Records {
+				if subCtx.Err() != nil {
+					break
+				}
+				var env eventbus.Envelope
+				if err := json.Unmarshal(rec.Value, &env); err != nil {
+					ts := rec.Timestamp
+					if ts.IsZero() {
+						ts = time.Now().UTC()
+					}
+					rawEnv := eventbus.Envelope{
+						ID:        string(rec.Key),
+						Timestamp: ts,
+						Body:      append([]byte(nil), rec.Value...),
+						Headers:   map[string]string{"original_topic": rec.Topic},
+					}
+					if !b.deadLetterOnly(subCtx, rec, rawEnv, fmt.Errorf("eventbus/kafka: unmarshal record: %w", err)) {
+						if rewindOffsets[p.Topic] == nil {
+							rewindOffsets[p.Topic] = make(map[int32]kgo.EpochOffset)
+						}
+						rewindOffsets[p.Topic][p.Partition] = kgo.NewOffset().At(rec.Offset).EpochOffset()
+						hasErr = true
+						break
+					}
+					dlqCommits = append(dlqCommits, rec)
+					continue
+				}
+				validMsgs = append(validMsgs, &message{
+					id:          env.ID,
+					topic:       rec.Topic,
+					envelope:    env,
+					consumer:    consumer,
+					rec:         rec,
+					bus:         b,
+					explicitAck: true,
+				})
+			}
+		})
+
+		if subCtx.Err() != nil {
+			return
+		}
+
+		if len(dlqCommits) > 0 {
+			commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(subCtx), dlqPublishTimeout)
+			_ = consumer.CommitRecords(commitCtx, coalesceKafkaWatermarks(dlqCommits)...)
+			cancelCommit()
+		}
+
+		if len(validMsgs) > 0 {
+			tracker := newExplicitBatchTracker(int64(len(validMsgs)))
+			for _, msg := range validMsgs {
+				msg.batch = tracker
+			}
+			for i, msg := range validMsgs {
+				if err := handler(subCtx, msg); err != nil {
+					for j := i; j < len(validMsgs); j++ {
+						tracker.recordRewind(validMsgs[j].rec)
+						tracker.markSettled()
+					}
+					break
+				}
+			}
+			select {
+			case <-tracker.done:
+			case <-subCtx.Done():
+				return
+			}
+			for topic, parts := range tracker.takeRewinds() {
+				if rewindOffsets[topic] == nil {
+					rewindOffsets[topic] = make(map[int32]kgo.EpochOffset)
+				}
+				for part, eo := range parts {
+					if cur, exists := rewindOffsets[topic][part]; !exists || eo.Offset < cur.Offset {
+						rewindOffsets[topic][part] = eo
+					}
+				}
+				hasErr = true
+			}
 		}
 
 		if len(rewindOffsets) > 0 {
@@ -430,8 +685,9 @@ func (b *kafkaBus) consume(subCtx context.Context, consumer kafkaConsumer, handl
 }
 
 // processRecord processes a single fetched record in strict partition order.
-// It returns true if the record was committed (directly or after DLQ publish)
-// and false if the partition must halt and rewind to rec.Offset.
+// It returns true if the record succeeded (or was routed to DLQ) and is eligible
+// for the partition's contiguous batch commit watermark, and false if the
+// partition must halt and rewind to rec.Offset.
 func (b *kafkaBus) processRecord(
 	ctx context.Context,
 	consumer kafkaConsumer,
@@ -450,15 +706,16 @@ func (b *kafkaBus) processRecord(
 			Body:      append([]byte(nil), rec.Value...),
 			Headers:   map[string]string{"original_topic": rec.Topic},
 		}
-		return b.deadLetterAndCommit(ctx, consumer, rec, rawEnv, fmt.Errorf("eventbus/kafka: unmarshal record: %w", err))
+		return b.deadLetterOnly(ctx, rec, rawEnv, fmt.Errorf("eventbus/kafka: unmarshal record: %w", err))
 	}
 
 	msg := &message{
-		id:       env.ID,
-		topic:    rec.Topic,
-		envelope: env,
-		consumer: consumer,
-		rec:      rec,
+		id:          env.ID,
+		topic:       rec.Topic,
+		envelope:    env,
+		consumer:    consumer,
+		rec:         rec,
+		batchCommit: true,
 	}
 
 	handlerErr := handler(ctx, msg)
@@ -466,7 +723,6 @@ func (b *kafkaBus) processRecord(
 
 	switch {
 	case acked:
-		// Already committed once inside msg.Ack; do not commit a second time.
 		return true
 	case ackErr != nil:
 		log.Error().
@@ -484,30 +740,20 @@ func (b *kafkaBus) processRecord(
 		if cause == nil {
 			cause = errNackWithoutCause
 		}
-		return b.deadLetterAndCommit(ctx, consumer, rec, env, cause)
+		return b.deadLetterOnly(ctx, rec, env, cause)
 	case handlerErr != nil:
 		if ctx.Err() != nil && (errors.Is(handlerErr, context.Canceled) || errors.Is(handlerErr, context.DeadlineExceeded)) {
 			// Consumer is shutting down; leave uncommitted for redelivery.
 			return false
 		}
-		return b.deadLetterAndCommit(ctx, consumer, rec, env, handlerErr)
+		return b.deadLetterOnly(ctx, rec, env, handlerErr)
 	default:
-		if err := consumer.CommitRecords(ctx, rec); err != nil {
-			log.Error().
-				Err(err).
-				Str("topic", rec.Topic).
-				Int32("partition", rec.Partition).
-				Int64("offset", rec.Offset).
-				Msg("failed to commit record, halting partition")
-			return false
-		}
 		return true
 	}
 }
 
-func (b *kafkaBus) deadLetterAndCommit(
+func (b *kafkaBus) deadLetterOnly(
 	ctx context.Context,
-	consumer kafkaConsumer,
 	rec *kgo.Record,
 	env eventbus.Envelope,
 	cause error,
@@ -524,17 +770,99 @@ func (b *kafkaBus) deadLetterAndCommit(
 			Msg("failed to publish to DLQ, halting partition for redelivery")
 		return false
 	}
-
-	if commitErr := consumer.CommitRecords(dlqCtx, rec); commitErr != nil {
-		log.Error().
-			Err(commitErr).
-			Str("topic", rec.Topic).
-			Int32("partition", rec.Partition).
-			Int64("offset", rec.Offset).
-			Msg("failed to commit record after DLQ publish, halting partition")
-		return false
-	}
 	return true
+}
+
+func coalesceKafkaWatermarks(records []*kgo.Record) []*kgo.Record {
+	type tpKey struct {
+		topic     string
+		partition int32
+	}
+	highest := make(map[tpKey]*kgo.Record)
+	order := make([]tpKey, 0)
+	for _, rec := range records {
+		if rec == nil {
+			continue
+		}
+		key := tpKey{topic: rec.Topic, partition: rec.Partition}
+		if cur, ok := highest[key]; !ok {
+			highest[key] = rec
+			order = append(order, key)
+		} else if rec.Offset > cur.Offset {
+			highest[key] = rec
+		}
+	}
+	out := make([]*kgo.Record, 0, len(order))
+	for _, key := range order {
+		out = append(out, highest[key])
+	}
+	return out
+}
+
+// AckBatch implements eventbus.BatchAcker by committing only the highest
+// offset per (topic, partition) in a single CommitRecords call per consumer.
+func (b *kafkaBus) AckBatch(ctx context.Context, msgs []eventbus.Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	type consumerGroup struct {
+		consumer kafkaConsumer
+		records  []*kgo.Record
+		messages []*message
+	}
+	groups := make(map[kafkaConsumer]*consumerGroup)
+	var order []kafkaConsumer
+	var firstErr error
+
+	for _, msg := range msgs {
+		km, ok := msg.(*message)
+		if !ok {
+			if err := msg.Ack(ctx); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		km.mu.Lock()
+		if km.acked || km.nacked {
+			km.mu.Unlock()
+			continue
+		}
+		km.acked = true
+		km.mu.Unlock()
+
+		cg, exists := groups[km.consumer]
+		if !exists {
+			cg = &consumerGroup{consumer: km.consumer}
+			groups[km.consumer] = cg
+			order = append(order, km.consumer)
+		}
+		cg.records = append(cg.records, km.rec)
+		cg.messages = append(cg.messages, km)
+	}
+
+	for _, consumer := range order {
+		cg := groups[consumer]
+		watermarks := coalesceKafkaWatermarks(cg.records)
+		err := consumer.CommitRecords(ctx, watermarks...)
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+		for _, km := range cg.messages {
+			if err != nil {
+				km.mu.Lock()
+				km.acked = false
+				km.ackErr = err
+				km.mu.Unlock()
+				if km.batch != nil {
+					km.batch.recordRewind(km.rec)
+				}
+			}
+			if km.batch != nil {
+				km.batch.markSettled()
+			}
+		}
+	}
+	return firstErr
 }
 
 func (b *kafkaBus) Close(ctx context.Context) error {
@@ -608,11 +936,15 @@ func (b *kafkaBus) publishDLQ(ctx context.Context, original eventbus.Envelope, r
 }
 
 type message struct {
-	id       string
-	topic    string
-	envelope eventbus.Envelope
-	consumer kafkaConsumer
-	rec      *kgo.Record
+	id          string
+	topic       string
+	envelope    eventbus.Envelope
+	consumer    kafkaConsumer
+	rec         *kgo.Record
+	bus         *kafkaBus
+	batchCommit bool
+	explicitAck bool
+	batch       *explicitBatchTracker
 
 	mu      sync.Mutex
 	acked   bool
@@ -627,27 +959,66 @@ func (m *message) Envelope() eventbus.Envelope { return m.envelope }
 
 func (m *message) Ack(ctx context.Context) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.acked || m.nacked {
+		m.mu.Unlock()
 		return nil
 	}
-	if err := m.consumer.CommitRecords(ctx, m.rec); err != nil {
-		m.ackErr = err
-		return err
+	if m.batchCommit {
+		m.acked = true
+		m.ackErr = nil
+		m.mu.Unlock()
+		return nil
 	}
 	m.acked = true
-	m.ackErr = nil
+	m.mu.Unlock()
+
+	if err := m.consumer.CommitRecords(ctx, m.rec); err != nil {
+		m.mu.Lock()
+		m.acked = false
+		m.ackErr = err
+		m.mu.Unlock()
+		if m.batch != nil {
+			m.batch.recordRewind(m.rec)
+			m.batch.markSettled()
+		}
+		return err
+	}
+	if m.batch != nil {
+		m.batch.markSettled()
+	}
 	return nil
 }
 
-func (m *message) Nack(_ context.Context, err error) error {
+func (m *message) Nack(ctx context.Context, err error) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.acked || m.nacked {
+		m.mu.Unlock()
 		return nil
 	}
 	m.nacked = true
 	m.nackErr = err
+	explicit := m.explicitAck
+	m.mu.Unlock()
+
+	if explicit && m.bus != nil {
+		cause := err
+		if cause == nil {
+			cause = errNackWithoutCause
+		}
+		if m.bus.deadLetterOnly(ctx, m.rec, m.envelope, cause) {
+			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dlqPublishTimeout)
+			commitErr := m.consumer.CommitRecords(commitCtx, m.rec)
+			cancel()
+			if commitErr != nil && m.batch != nil {
+				m.batch.recordRewind(m.rec)
+			}
+		} else if m.batch != nil {
+			m.batch.recordRewind(m.rec)
+		}
+		if m.batch != nil {
+			m.batch.markSettled()
+		}
+	}
 	return nil
 }
 
@@ -659,3 +1030,5 @@ func (m *message) state() (acked bool, ackErr error, nacked bool, nackErr error)
 
 var _ eventbus.Bus = (*kafkaBus)(nil)
 var _ eventbus.DeadLetterPublisher = (*kafkaBus)(nil)
+var _ eventbus.ExplicitAckSubscriber = (*kafkaBus)(nil)
+var _ eventbus.BatchAcker = (*kafkaBus)(nil)

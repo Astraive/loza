@@ -1,7 +1,8 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Logger } from '../src/core/logger.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
@@ -53,7 +54,8 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const currentDir = dirname(fileURLToPath(import.meta.url));
+    const src = readFileSync(join(currentDir, '../src/middleware/fastify.ts'), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
@@ -137,5 +139,40 @@ describe('async context propagation conformance (JavaScript)', () => {
       seen.add(payload.user.id);
     }
     assert.equal(seen.size, 50);
+  });
+
+  it('Fastify hook handles 5xx responses, rejected replies, and missing url or done callback', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger(testConfig('fastify-errors').withSink(sink));
+    const hook = lozaFastifyPlugin({ service: 'fastify-errors', logger });
+
+    // 500 response -> error outcome
+    await simulateFastifyRequest(
+      hook,
+      { method: 'POST', url: '/fail?secret=1', headers: {}, socket: { remoteAddress: '10.0.0.1' } },
+      async () => 500,
+    );
+
+    // Rejected reply -> finishError
+    await simulateFastifyRequest(
+      hook,
+      { method: 'GET', headers: {} },
+      async () => {
+        throw new Error('boom');
+      },
+    );
+
+    // Missing done callback and non-thenable reply
+    hook({ method: 'HEAD', url: '/ping', headers: {} }, {});
+
+    assert.equal(sink.getLength(), 2);
+    const ev500 = JSON.parse(sink.getEvents()[0]);
+    assert.equal(ev500.outcome, 'error');
+    assert.equal(ev500.attrs.status_code, 500);
+    assert.equal(ev500.http.path, '/fail');
+
+    const evErr = JSON.parse(sink.getEvents()[1]);
+    assert.equal(evErr.outcome, 'error');
+    assert.equal(evErr.error.message, 'boom');
   });
 });

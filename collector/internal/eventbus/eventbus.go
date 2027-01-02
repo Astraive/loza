@@ -57,6 +57,22 @@ type DeadLetterPublisher interface {
 	PublishDLQ(ctx context.Context, original Envelope, reason error) error
 }
 
+// ExplicitAckSubscriber is an optional interface for adapters that support
+// consumer-driven deferred acknowledgment where returning nil from handler
+// does not auto-acknowledge the message. This lets callers buffer multiple
+// in-flight messages and settle them later via Message.Ack, BatchAcker, or
+// Message.Nack.
+type ExplicitAckSubscriber interface {
+	SubscribeExplicitAck(ctx context.Context, topic string, group string, handler Handler) error
+}
+
+// BatchAcker is an optional interface for adapters that can acknowledge
+// multiple consumed messages in a single broker round-trip (for example,
+// variadic Redis XAck or coalesced Kafka CommitRecords).
+type BatchAcker interface {
+	AckBatch(ctx context.Context, msgs []Message) error
+}
+
 // SinkAdapter wraps a Bus as an event.Sink for use with the collector's processor.
 // This allows the processor to write events through the eventbus.
 type SinkAdapter struct {

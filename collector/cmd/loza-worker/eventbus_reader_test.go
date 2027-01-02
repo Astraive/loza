@@ -905,3 +905,159 @@ func TestEventbusReaderConcurrentPollAndClose(t *testing.T) {
 		}
 	}
 }
+
+func TestEventbusReaderPollDrainsMultiRecordBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	bus, err := memory.New(ctx, eventbus.Config{})
+	if err != nil {
+		t.Fatalf("new memory bus: %v", err)
+	}
+	reader := newEventbusQueueReader(bus, "events", "worker")
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+
+	if records, err := reader.Poll(ctx, 20*time.Millisecond); err != nil {
+		t.Fatalf("initial poll: %v", err)
+	} else if len(records) != 0 {
+		t.Fatalf("initial records = %d, want 0", len(records))
+	}
+
+	const count = 16
+	envs := make([]eventbus.Envelope, count)
+	for i := range envs {
+		envs[i] = eventbus.Envelope{
+			ID:        "evt-" + string(rune('a'+i)),
+			Event:     "checkout",
+			Timestamp: time.Now().UTC(),
+			Body:      []byte(`{"event":"checkout"}`),
+		}
+	}
+	if err := bus.Publish(ctx, "events", envs); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	// Wait briefly for the subscription goroutine to enqueue all messages into r.ch
+	// without blocking on per-record settlement.
+	deadline := time.Now().Add(time.Second)
+	for len(reader.ch) < count && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(reader.ch); got < 2 {
+		t.Fatalf("buffered records in reader.ch = %d, want >= 2 (non-blocking explicit-ack buffering)", got)
+	}
+
+	var total int
+	var maxBatch int
+	for total < count {
+		records, err := reader.Poll(ctx, time.Second)
+		if err != nil {
+			t.Fatalf("poll: %v", err)
+		}
+		if len(records) > maxBatch {
+			maxBatch = len(records)
+		}
+		if err := reader.CommitBatch(ctx, records); err != nil {
+			t.Fatalf("commit batch: %v", err)
+		}
+		total += len(records)
+	}
+	if maxBatch < 2 {
+		t.Fatalf("max polled batch size = %d, want >= 2", maxBatch)
+	}
+}
+
+func TestRedisEventbusReaderBatchPollAndCommitBatch(t *testing.T) {
+	const (
+		stream = "loza.worker.batch.ack"
+		group  = "loza-worker-batch-ack-test"
+	)
+	mr := miniredis.RunT(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	bus, err := redisadapter.New(ctx, eventbus.Config{
+		Type:          "redis",
+		Topic:         stream,
+		ConsumerGroup: group,
+		Redis: eventbus.RedisConfig{
+			Addr:              mr.Addr(),
+			Stream:            stream,
+			Group:             group,
+			FetchCount:        8,
+			PendingClaimCount: 8,
+		},
+	})
+	if err != nil {
+		t.Fatalf("new Redis bus: %v", err)
+	}
+	reader := newEventbusQueueReader(bus, stream, group)
+	defer func() {
+		if err := reader.Close(); err != nil {
+			t.Errorf("close reader: %v", err)
+		}
+	}()
+	client := goredis.NewClient(&goredis.Options{Addr: mr.Addr()})
+	defer func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("close Redis client: %v", err)
+		}
+	}()
+
+	if records, err := reader.Poll(ctx, 50*time.Millisecond); err != nil {
+		t.Fatalf("initial poll: %v", err)
+	} else if len(records) != 0 {
+		t.Fatalf("initial records = %d, want 0", len(records))
+	}
+
+	const count = 6
+	envs := make([]eventbus.Envelope, count)
+	for i := range envs {
+		envs[i] = eventbus.Envelope{
+			ID:        "redis-batch-" + string(rune('a'+i)),
+			Event:     "checkout",
+			Timestamp: time.Now().UTC(),
+			Body:      []byte(`{"event":"checkout"}`),
+		}
+	}
+	if err := bus.Publish(ctx, stream, envs); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	var received []queueRecord
+	deadline := time.Now().Add(2 * time.Second)
+	for len(received) < count && time.Now().Before(deadline) {
+		batch, err := reader.Poll(ctx, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("poll: %v", err)
+		}
+		received = append(received, batch...)
+	}
+	if len(received) != count {
+		t.Fatalf("received = %d, want %d", len(received), count)
+	}
+
+	pending, err := client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending before CommitBatch: %v", err)
+	}
+	if pending.Count != count {
+		t.Fatalf("pending before CommitBatch = %d, want %d", pending.Count, count)
+	}
+
+	if err := reader.CommitBatch(ctx, received); err != nil {
+		t.Fatalf("CommitBatch: %v", err)
+	}
+
+	pending, err = client.XPending(ctx, stream, group).Result()
+	if err != nil {
+		t.Fatalf("pending after CommitBatch: %v", err)
+	}
+	if pending.Count != 0 {
+		t.Fatalf("pending after CommitBatch = %d, want 0", pending.Count)
+	}
+}
