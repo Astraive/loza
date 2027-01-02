@@ -293,7 +293,8 @@
           "type": "string"
         },
         "stack": {
-          "type": "string"
+          "type": "string",
+          "description": "Error stack trace, truncated to at most 16384 UTF-8 bytes on a valid character boundary."
         }
       },
       "additionalProperties": true
@@ -319,7 +320,8 @@
             "type": "string"
           },
           "stack": {
-            "type": "string"
+            "type": "string",
+            "description": "Error stack trace, truncated to at most 16384 UTF-8 bytes on a valid character boundary."
           }
         },
         "additionalProperties": true

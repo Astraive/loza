@@ -2,7 +2,7 @@
   "schema_version": "v1",
   "name": "error_handling_canonical_fields",
   "domain": "error_handling",
-  "description": "Finishing an event with a structured error sets level=error, emits canonical error fields with retriable (never retryable), truncates stack to 16384, and rejects closed-event mutation.",
+  "description": "Finishing an event with a structured error sets level=error, emits canonical error fields with retriable (never retryable), truncates multi-byte stack to 16384 UTF-8 bytes on a valid character boundary, and rejects closed-event mutation.",
   "params": {
     "service": "checkout",
     "event": "payment.charge",
@@ -18,6 +18,7 @@
     "error_code": "PAYMENT_TIMEOUT",
     "error_retriable": true,
     "error_cause": "tcp dial timeout",
+    "error_stack_unit": "フレーム🚀\n",
     "error_stack_repeat": 4000
   },
   "expected": {
@@ -49,6 +50,7 @@
       "error.retryable"
     ],
     "max_stack_length": 16384,
+    "max_stack_bytes": 16384,
     "error_message_contains": "payment gateway timeout"
   }
 }

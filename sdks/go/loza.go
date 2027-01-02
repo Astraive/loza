@@ -76,6 +76,8 @@ type (
 	SchemaFunc = core.SchemaFunc
 	// ContextEnricher derives attrs from context during Emit(ctx).
 	ContextEnricher = core.ContextEnricher
+	// ErrorExtractor converts an error into structured ErrorInfo.
+	ErrorExtractor = core.ErrorExtractor
 	// StatsHandler receives logger telemetry callbacks.
 	StatsHandler = core.StatsHandler
 	// DeliveryFailureHandler receives explicit delivery-failure callbacks.
@@ -1268,6 +1270,8 @@ func WithCollectorEndpoint(endpoint string) ConfigOption { return core.WithColle
 func WithStatsHandler(handler StatsHandler) ConfigOption { return core.WithStatsHandler(handler) }
 func WithDeploymentID(deploymentID string) ConfigOption  { return core.WithDeploymentID(deploymentID) }
 func WithIncludeHost(includeHost bool) ConfigOption      { return core.WithIncludeHost(includeHost) }
+func WithIncludeErrorStack(include bool) ConfigOption    { return core.WithIncludeErrorStack(include) }
+func WithErrorExtractor(ext ErrorExtractor) ConfigOption { return core.WithErrorExtractor(ext) }
 func WithPanicRecovery(panicRecovery bool) ConfigOption  { return core.WithPanicRecovery(panicRecovery) }
 func WithCollectorURL(url string) ConfigOption           { return core.WithCollectorURL(url) }
 func WithTenantID(tenantID string) ConfigOption          { return core.WithTenantID(tenantID) }

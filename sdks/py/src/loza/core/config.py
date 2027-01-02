@@ -93,6 +93,7 @@ class _Unset:
 
 
 _UNSET_FALSE = _Unset(False)
+_UNSET_TRUE = _Unset(True)
 _UNSET_CANONICAL = _Unset(CanonicalWins)
 
 
@@ -170,6 +171,8 @@ class Config:
     checkpoint_emit_immediately: bool = _UNSET_FALSE  # type: ignore[assignment]
     deployment_id: str = ""
     include_host: bool = False
+    include_error_stack: bool = _UNSET_TRUE  # type: ignore[assignment]
+    error_extractor: Callable[[BaseException], Any] | None = None
     max_checkpoints: int = 32
     panic_recovery: bool = False
     exit_on_fatal: bool = False
@@ -266,6 +269,12 @@ class Config:
 
     def with_logger(self, value: Any) -> "Config":
         return replace(self, logger=value)
+
+    def with_include_error_stack(self, enabled: bool) -> "Config":
+        return replace(self, include_error_stack=enabled)
+
+    def with_error_extractor(self, extractor: Callable[[BaseException], Any] | None) -> "Config":
+        return replace(self, error_extractor=extractor)
 
     @classmethod
     def disabled(cls) -> "Config":
@@ -597,6 +606,10 @@ def _merge_code_config(base: Config, code: Config) -> Config:
         base.deployment_id = code.deployment_id
     if code.include_host:
         base.include_host = code.include_host
+    if code.include_error_stack is not _UNSET_TRUE:
+        base.include_error_stack = bool(code.include_error_stack)
+    if code.error_extractor is not None:
+        base.error_extractor = code.error_extractor
     if code.max_checkpoints != 32:
         base.max_checkpoints = code.max_checkpoints
     if code.panic_recovery:

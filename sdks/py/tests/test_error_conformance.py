@@ -159,3 +159,71 @@ def test_panic_recovery_intercepts_internal_errors_but_propagates_delivery_and_v
     fail_logger.finish(ok_ctx, "success")
     with pytest.raises(loza.DeliveryError, match="sink broken"):
         fail_logger.emit(ok_ctx)
+
+
+def test_multibyte_stack_truncation_respects_utf8_byte_limit() -> None:
+    sink = loza.MemorySink()
+    logger = loza.New(loza.Test("checkout").with_sink(sink))
+    ctx = logger.start_event(loza.Params(event="payment.charge", kind="event"))
+
+    multibyte_stack = "フレーム🚀\n" * 4000
+    err = _RichError("multibyte failure", stack=multibyte_stack)
+    logger.finish_error(ctx, err)
+
+    payload = json.loads(logger.emit(ctx))
+    stack = payload["error"]["stack"]
+    encoded = stack.encode("utf-8")
+    assert 0 < len(encoded) <= loza.MAX_ERROR_STACK_LENGTH
+    assert encoded.decode("utf-8") == stack
+
+
+def test_include_error_stack_toggle_and_custom_error_extractor() -> None:
+    # Opt-out omits stack even when exception has stack and traceback.
+    sink_off = loza.MemorySink()
+    logger_off = loza.New(loza.Test("checkout").with_sink(sink_off).with_include_error_stack(False))
+    ctx_off = logger_off.start_event(loza.Params(event="payment.charge"))
+    try:
+        raise _RichError("no stack", stack="frame\n" * 100)
+    except _RichError as exc:
+        logger_off.finish_error(ctx_off, exc)
+    payload_off = json.loads(logger_off.emit(ctx_off))
+    assert "stack" not in payload_off["error"]
+
+    # Custom error_extractor still passes through retryable->retriable normalization and UTF-8 stack truncation.
+    sink_custom = loza.MemorySink()
+    cfg_custom = (
+        loza.Test("checkout")
+        .with_sink(sink_custom)
+        .with_error_extractor(
+            lambda err: {
+                "type": "CustomExtracted",
+                "message": str(err),
+                "code": "CUSTOM_CODE",
+                "retryable": True,
+                "stack": "フレーム🚀\n" * 4000,
+            }
+        )
+    )
+    logger_custom = loza.New(cfg_custom)
+    ctx_custom = logger_custom.start_event(loza.Params(event="payment.charge"))
+    logger_custom.finish_error(ctx_custom, RuntimeError("custom boom"))
+    payload_custom = json.loads(logger_custom.emit(ctx_custom))
+    err_obj = payload_custom["error"]
+    assert err_obj["type"] == "CustomExtracted"
+    assert err_obj["code"] == "CUSTOM_CODE"
+    assert err_obj["retriable"] is True
+    assert "retryable" not in err_obj
+    assert 0 < len(err_obj["stack"].encode("utf-8")) <= loza.MAX_ERROR_STACK_LENGTH
+
+
+def test_duplicate_finish_error_with_attrs_raises_event_already_finished_error() -> None:
+    sink = loza.MemorySink()
+    logger = loza.New(loza.Test("checkout").with_sink(sink))
+    ctx = logger.start_event(loza.Params(event="payment.charge"))
+    logger.finish_error(ctx, RuntimeError("first error"))
+
+    with pytest.raises(loza.EventAlreadyFinishedError):
+        logger.finish_error(ctx, RuntimeError("second error"), key="val")
+
+    assert ctx.error is not None and ctx.error["message"] == "first error"
+    assert "key" not in ctx.attrs

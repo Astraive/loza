@@ -38,14 +38,40 @@ export class EventValidationError extends LozaError {
   }
 }
 
-/** Canonical maximum length of error.stack per loza-contract.json. */
+/** Canonical maximum length of error.stack in UTF-8 bytes per loza-contract.json. */
 export const MAX_ERROR_STACK_LENGTH = 16384;
 
-/** Truncate an error stack string to MAX_ERROR_STACK_LENGTH characters. */
+/**
+ * Truncate an error stack string to at most MAX_ERROR_STACK_LENGTH UTF-8 bytes
+ * on a valid Unicode code point boundary without splitting UTF-16 surrogate pairs.
+ */
 export function truncateErrorStack(stack?: string): string | undefined {
   if (stack === undefined) return undefined;
-  if (stack.length <= MAX_ERROR_STACK_LENGTH) return stack;
-  return stack.slice(0, MAX_ERROR_STACK_LENGTH);
+  // Each UTF-16 code unit encodes to at most 3 UTF-8 bytes (surrogate pairs are 2 units -> 4 bytes).
+  if (stack.length * 3 <= MAX_ERROR_STACK_LENGTH) return stack;
+  let bytes = 0;
+  let cutIndex = 0;
+  for (let i = 0; i < stack.length; ) {
+    const cp = stack.codePointAt(i)!;
+    const unitLen = cp > 0xffff ? 2 : 1;
+    let charBytes: number;
+    if (cp <= 0x7f) {
+      charBytes = 1;
+    } else if (cp <= 0x7ff) {
+      charBytes = 2;
+    } else if (cp <= 0xffff) {
+      charBytes = 3;
+    } else {
+      charBytes = 4;
+    }
+    if (bytes + charBytes > MAX_ERROR_STACK_LENGTH) {
+      return stack.slice(0, cutIndex);
+    }
+    bytes += charBytes;
+    i += unitLen;
+    cutIndex = i;
+  }
+  return stack;
 }
 
 /** Thrown when synchronous sink delivery fails. */
@@ -71,8 +97,11 @@ export interface ErrorInfo {
   stack?: string;
 }
 
+/** Custom error extractor hook converting a thrown value into ErrorInfo. */
+export type ErrorExtractor = (err: unknown) => ErrorInfo;
+
 /** Normalize an ErrorInfo object before serialization (canonical retriable + bounded stack). */
-export function normalizeErrorInfo(info: ErrorInfo): ErrorInfo {
+export function normalizeErrorInfo(info: ErrorInfo, includeStack: boolean = true): ErrorInfo {
   const raw = info as ErrorInfo & { retryable?: boolean };
   const out: ErrorInfo = {
     type: info.type,
@@ -88,14 +117,14 @@ export function normalizeErrorInfo(info: ErrorInfo): ErrorInfo {
   if (info.cause !== undefined && info.cause !== '') {
     out.cause = info.cause;
   }
-  if (info.stack !== undefined) {
+  if (includeStack && info.stack !== undefined && info.stack !== '') {
     out.stack = truncateErrorStack(info.stack);
   }
   return out;
 }
 
 /** Extract error info from a thrown value. */
-export function extractError(err: unknown): ErrorInfo {
+export function extractError(err: unknown, includeStack: boolean = true): ErrorInfo {
   if (err instanceof Error) {
     const raw = err as Error & {
       code?: unknown;
@@ -118,7 +147,7 @@ export function extractError(err: unknown): ErrorInfo {
     if (raw.cause !== undefined && raw.cause !== null) {
       info.cause = raw.cause instanceof Error ? raw.cause.message : String(raw.cause);
     }
-    if (typeof err.stack === 'string') {
+    if (includeStack && typeof err.stack === 'string' && err.stack !== '') {
       info.stack = truncateErrorStack(err.stack);
     }
     return info;

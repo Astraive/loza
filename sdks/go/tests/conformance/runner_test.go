@@ -1142,6 +1142,7 @@ func TestConformanceFixtures(t *testing.T) {
 					ErrorCode        string `json:"error_code"`
 					ErrorRetriable   bool   `json:"error_retriable"`
 					ErrorCause       string `json:"error_cause"`
+					ErrorStackUnit   string `json:"error_stack_unit"`
 					ErrorStackRepeat int    `json:"error_stack_repeat"`
 				} `json:"finish"`
 				Expected struct {
@@ -1149,6 +1150,7 @@ func TestConformanceFixtures(t *testing.T) {
 					Absent               []string       `json:"absent"`
 					Equals               map[string]any `json:"equals"`
 					MaxStackLength       int            `json:"max_stack_length"`
+					MaxStackBytes        int            `json:"max_stack_bytes"`
 					ErrorMessageContains string         `json:"error_message_contains"`
 				} `json:"expected"`
 			}
@@ -1158,7 +1160,7 @@ func TestConformanceFixtures(t *testing.T) {
 			sink, store := loza.MemorySink()
 			cfg := loza.Test().WithService(fx.Params.Service).WithSink(sink).WithAsync(false)
 			if fx.Finish.ErrorStackRepeat > 0 {
-				cfg.IncludeSource = true
+				cfg = cfg.WithIncludeErrorStack(true)
 			}
 			logger, err := loza.New(cfg)
 			if err != nil {
@@ -1178,7 +1180,11 @@ func TestConformanceFixtures(t *testing.T) {
 				}
 				var stack string
 				if fx.Finish.ErrorStackRepeat > 0 {
-					stack = strings.Repeat("frame\n", fx.Finish.ErrorStackRepeat)
+					unit := fx.Finish.ErrorStackUnit
+					if unit == "" {
+						unit = "frame\n"
+					}
+					stack = strings.Repeat(unit, fx.Finish.ErrorStackRepeat)
 				}
 				finishErr = &conformanceRichError{
 					msg:       fx.Finish.ErrorMessage,
@@ -1215,14 +1221,18 @@ func TestConformanceFixtures(t *testing.T) {
 					t.Fatalf("expected %q=%v, got %v (present=%t)", key, want, got, ok)
 				}
 			}
-			if fx.Expected.MaxStackLength > 0 {
+			maxStackLimit := fx.Expected.MaxStackBytes
+			if maxStackLimit == 0 {
+				maxStackLimit = fx.Expected.MaxStackLength
+			}
+			if maxStackLimit > 0 {
 				rawStack, ok := lookupDotPath(payload, "error.stack")
 				if !ok {
 					t.Fatalf("expected error.stack to be present in %s", encoded)
 				}
 				stackStr, ok := rawStack.(string)
-				if !ok || len(stackStr) == 0 || len(stackStr) > fx.Expected.MaxStackLength {
-					t.Fatalf("expected error.stack length in (0, %d], got %d", fx.Expected.MaxStackLength, len(stackStr))
+				if !ok || len(stackStr) == 0 || len(stackStr) > maxStackLimit {
+					t.Fatalf("expected error.stack UTF-8 byte length in (0, %d], got %d", maxStackLimit, len(stackStr))
 				}
 			}
 			if !strings.Contains(encoded, fx.Expected.ErrorMessageContains) {

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type conformanceRichError struct {
@@ -248,4 +249,132 @@ func TestErrorConformance_PipelineWorkerRecoversFromPanic(t *testing.T) {
 	if !found {
 		t.Fatalf("expected StatsHandler.OnError to receive worker panic error, got %v", stats.errors)
 	}
+}
+
+func TestErrorConformance_MultiByteStackTruncationAndStackToggle(t *testing.T) {
+	multiByteStack := strings.Repeat("フレーム🚀\n", 4000)
+
+	t.Run("IncludeErrorStack captures and truncates multi-byte stack on UTF-8 boundary", func(t *testing.T) {
+		sink, store := MemorySink()
+		cfg := Test().WithService("checkout").WithSink(sink).WithAsync(false).WithIncludeErrorStack(true)
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := logger.StartEvent(context.Background(), Params{Event: "payment.charge"})
+		if err := logger.FinishError(ctx, &conformanceRichError{
+			msg:   "multibyte failure",
+			stack: multiByteStack,
+		}); err != nil {
+			t.Fatalf("FinishError: %v", err)
+		}
+		if err := logger.Emit(ctx); err != nil {
+			t.Fatalf("Emit: %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(store.Raw()[0], &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		errObj := payload["error"].(map[string]any)
+		stack, _ := errObj["stack"].(string)
+		if len(stack) == 0 || len(stack) > MaxErrorStackLength {
+			t.Fatalf("expected stack byte length in (0, %d], got %d", MaxErrorStackLength, len(stack))
+		}
+		if !utf8.ValidString(stack) {
+			t.Fatalf("truncated stack is not valid UTF-8")
+		}
+	})
+
+	t.Run("IncludeErrorStack false omits stack even when IncludeSource is true", func(t *testing.T) {
+		sink, store := MemorySink()
+		cfg := Test().WithService("checkout").WithSink(sink).WithAsync(false)
+		cfg.IncludeSource = true
+		cfg = cfg.WithIncludeErrorStack(false)
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := logger.StartEvent(context.Background(), Params{Event: "payment.charge"})
+		if err := logger.FinishError(ctx, &conformanceRichError{
+			msg:   "no stack please",
+			stack: multiByteStack,
+		}); err != nil {
+			t.Fatalf("FinishError: %v", err)
+		}
+		if err := logger.Emit(ctx); err != nil {
+			t.Fatalf("Emit: %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(store.Raw()[0], &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		errObj := payload["error"].(map[string]any)
+		if _, hasStack := errObj["stack"]; hasStack {
+			t.Fatalf("expected error.stack to be omitted when IncludeErrorStack is false, got %v", errObj["stack"])
+		}
+	})
+
+	t.Run("IncludeSource fallback still captures stack when IncludeErrorStack is unset", func(t *testing.T) {
+		sink, store := MemorySink()
+		cfg := Test().WithService("checkout").WithSink(sink).WithAsync(false)
+		cfg.IncludeSource = true
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := logger.StartEvent(context.Background(), Params{Event: "payment.charge"})
+		if err := logger.FinishError(ctx, &conformanceRichError{
+			msg:   "fallback stack",
+			stack: "line1\nline2",
+		}); err != nil {
+			t.Fatalf("FinishError: %v", err)
+		}
+		if err := logger.Emit(ctx); err != nil {
+			t.Fatalf("Emit: %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(store.Raw()[0], &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		errObj := payload["error"].(map[string]any)
+		if errObj["stack"] != "line1\nline2" {
+			t.Fatalf("expected fallback stack preserved, got %v", errObj["stack"])
+		}
+	})
+
+	t.Run("custom ErrorExtractor still truncates oversized multi-byte stacks", func(t *testing.T) {
+		sink, store := MemorySink()
+		cfg := Test().WithService("checkout").WithSink(sink).WithAsync(false).WithErrorExtractor(func(err error) *ErrorInfo {
+			return &ErrorInfo{
+				Type:      "CustomExtracted",
+				Message:   err.Error(),
+				Code:      "CUSTOM_CODE",
+				Retriable: true,
+				Stack:     multiByteStack,
+			}
+		})
+		logger, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx := logger.StartEvent(context.Background(), Params{Event: "payment.charge"})
+		if err := logger.FinishError(ctx, errors.New("custom boom")); err != nil {
+			t.Fatalf("FinishError: %v", err)
+		}
+		if err := logger.Emit(ctx); err != nil {
+			t.Fatalf("Emit: %v", err)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(store.Raw()[0], &payload); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		errObj := payload["error"].(map[string]any)
+		if errObj["type"] != "CustomExtracted" || errObj["code"] != "CUSTOM_CODE" || errObj["retriable"] != true {
+			t.Fatalf("unexpected custom extracted error: %v", errObj)
+		}
+		stack, _ := errObj["stack"].(string)
+		if len(stack) == 0 || len(stack) > MaxErrorStackLength || !utf8.ValidString(stack) {
+			t.Fatalf("expected valid UTF-8 truncated stack <= %d bytes, got len=%d valid=%v", MaxErrorStackLength, len(stack), utf8.ValidString(stack))
+		}
+	})
 }

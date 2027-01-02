@@ -2,26 +2,60 @@ from __future__ import annotations
 
 import traceback
 from dataclasses import dataclass
+from typing import Any
 
-MAX_ERROR_STACK_LENGTH = 16384
+MAX_ERROR_STACK_LENGTH = 16384  # UTF-8 bytes
 
 
 def truncate_error_stack(stack: str) -> str:
-    if len(stack) <= MAX_ERROR_STACK_LENGTH:
+    encoded = stack.encode("utf-8", errors="replace")
+    if len(encoded) <= MAX_ERROR_STACK_LENGTH:
         return stack
-    return stack[:MAX_ERROR_STACK_LENGTH]
+    cut = MAX_ERROR_STACK_LENGTH
+    while cut > 0 and (encoded[cut] & 0xC0) == 0x80:
+        cut -= 1
+    return encoded[:cut].decode("utf-8")
 
 
-def normalize_error_dict(error: dict[str, object]) -> dict[str, object]:
+def normalize_error_dict(error: dict[str, object], *, include_stack: bool = True) -> dict[str, object]:
     out = dict(error)
     if "retryable" in out and "retriable" not in out:
         out["retriable"] = out.pop("retryable")
     else:
         out.pop("retryable", None)
-    stack = out.get("stack")
-    if isinstance(stack, str):
-        out["stack"] = truncate_error_stack(stack)
+    if not include_stack:
+        out.pop("stack", None)
+    else:
+        stack = out.get("stack")
+        if isinstance(stack, str):
+            if stack:
+                out["stack"] = truncate_error_stack(stack)
+            else:
+                out.pop("stack", None)
     return out
+
+
+def normalize_error_info(raw: Any, *, include_stack: bool = True) -> dict[str, object]:
+    if isinstance(raw, ErrorInfo):
+        data: dict[str, object] = {
+            "type": raw.type,
+            "message": raw.message,
+        }
+        if raw.code:
+            data["code"] = raw.code
+        if raw.retriable:
+            data["retriable"] = raw.retriable
+        if raw.cause:
+            data["cause"] = raw.cause
+        if raw.stack:
+            data["stack"] = raw.stack
+        return normalize_error_dict(data, include_stack=include_stack)
+    if isinstance(raw, dict):
+        return normalize_error_dict(raw, include_stack=include_stack)
+    return normalize_error_dict(
+        {"type": type(raw).__name__, "message": str(raw)},
+        include_stack=include_stack,
+    )
 
 
 @dataclass(slots=True)
@@ -34,7 +68,7 @@ class ErrorInfo:
     stack: str = ""
 
 
-def extract_error(error: BaseException) -> dict[str, object]:
+def extract_error(error: BaseException, *, include_stack: bool = True) -> dict[str, object]:
     info: dict[str, object] = {
         "type": error.__class__.__name__,
         "message": str(error),
@@ -60,13 +94,14 @@ def extract_error(error: BaseException) -> dict[str, object]:
         if explicit_cause is not None and str(explicit_cause):
             info["cause"] = str(explicit_cause)
 
-    explicit_stack = getattr(error, "stack", None)
-    if isinstance(explicit_stack, str) and explicit_stack:
-        info["stack"] = truncate_error_stack(explicit_stack)
-    elif error.__traceback__ is not None:
-        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        if formatted:
-            info["stack"] = truncate_error_stack(formatted)
+    if include_stack:
+        explicit_stack = getattr(error, "stack", None)
+        if isinstance(explicit_stack, str) and explicit_stack:
+            info["stack"] = truncate_error_stack(explicit_stack)
+        elif error.__traceback__ is not None:
+            formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            if formatted:
+                info["stack"] = truncate_error_stack(formatted)
 
     return info
 
