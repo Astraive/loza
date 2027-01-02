@@ -381,6 +381,10 @@ type collectorState struct {
 	dlqMu                    sync.Mutex
 	tailMu                   sync.RWMutex
 	tailSubscribers          map[chan []byte]struct{}
+	tailClosed               bool
+	serverBaseMu             sync.Mutex
+	serverBaseCtx            context.Context
+	serverBaseCancel         context.CancelFunc
 	processorMu              sync.RWMutex
 	processor                *processing.Processor
 	processorClosed          bool

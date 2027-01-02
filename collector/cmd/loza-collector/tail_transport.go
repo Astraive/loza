@@ -97,6 +97,59 @@ func (s *collectorState) queryTailHistory(ctx context.Context, filters serverrun
 	return out, rows.Err()
 }
 
+func tailSchemaColumn(schema map[string]string, targetPath string) (string, bool) {
+	var candidates []string
+	for col, path := range schema {
+		if path == targetPath {
+			candidates = append(candidates, col)
+		}
+	}
+	if len(candidates) == 0 {
+		return "", false
+	}
+	sort.Strings(candidates)
+	return candidates[0], true
+}
+
+func buildEncryptedTailHistoryQuery(
+	cfg collectorConfig,
+	filters serverruntime.TailFilters,
+	rawIdent string,
+	tableIdent string,
+	tsIdent string,
+) (string, error) {
+	conds := make([]string, 0, 3)
+	if !filters.Since.IsZero() {
+		since := quoteSQLString(filters.Since.UTC().Format(time.RFC3339Nano))
+		conds = append(conds, fmt.Sprintf("%s >= TIMESTAMP %s", tsIdent, since))
+	}
+	if filters.Collector != "" {
+		if col, ok := tailSchemaColumn(cfg.duckDBSchema, collectorOwnershipColumn); ok {
+			colIdent, err := quoteSQLIdent(col)
+			if err != nil {
+				return "", err
+			}
+			conds = append(conds, fmt.Sprintf("%s = %s", colIdent, quoteSQLString(filters.Collector)))
+		}
+	}
+	if filters.Environment != "" {
+		if col, ok := tailSchemaColumn(cfg.duckDBSchema, environmentOwnershipColumn); ok {
+			colIdent, err := quoteSQLIdent(col)
+			if err != nil {
+				return "", err
+			}
+			conds = append(conds, fmt.Sprintf("%s = %s", colIdent, quoteSQLString(filters.Environment)))
+		}
+	}
+
+	query := fmt.Sprintf("SELECT %s FROM %s", rawIdent, tableIdent)
+	if len(conds) > 0 {
+		query += " WHERE " + strings.Join(conds, " AND ")
+	}
+	query += fmt.Sprintf(" ORDER BY %s ASC", tsIdent)
+	return query, nil
+}
+
 func (s *collectorState) queryEncryptedTailHistory(
 	ctx context.Context,
 	filters serverruntime.TailFilters,
@@ -104,7 +157,11 @@ func (s *collectorState) queryEncryptedTailHistory(
 	tableIdent string,
 	tsIdent string,
 ) ([][]byte, error) {
-	query := fmt.Sprintf("SELECT %s FROM %s ORDER BY %s ASC", rawIdent, tableIdent, tsIdent)
+	cfg := s.config()
+	query, err := buildEncryptedTailHistoryQuery(cfg, filters, rawIdent, tableIdent, tsIdent)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.queryDB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
@@ -113,11 +170,14 @@ func (s *collectorState) queryEncryptedTailHistory(
 
 	out := make([][]byte, 0, filters.Limit)
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		encrypted, err := scanRawRow(rows)
 		if err != nil {
 			return nil, err
 		}
-		raw, err := duckdbsink.DecryptRaw(encrypted, s.config().storageEncryptionKey)
+		raw, err := duckdbsink.DecryptRaw(encrypted, cfg.storageEncryptionKey)
 		if err != nil {
 			// One corrupt row or a row encrypted with a stale key must not make
 			// the whole tail history unavailable. Log and skip it.
@@ -133,6 +193,9 @@ func (s *collectorState) queryEncryptedTailHistory(
 		if len(out) == filters.Limit {
 			break
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return out, rows.Err()
 }

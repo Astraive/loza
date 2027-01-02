@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +19,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/astraive/loza/collector/internal/auth"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
+	"github.com/gorilla/websocket"
 	"golang.org/x/time/rate"
 )
 
@@ -1366,5 +1373,290 @@ func TestSpoolBackpressureRespectsRequestContextCancel(t *testing.T) {
 	}
 	if got := sink.deliveredCount(); got != 2 {
 		t.Fatalf("delivered = %d, want 2", got)
+	}
+}
+
+type shutdownContextRecorderSink struct {
+	mu          sync.Mutex
+	flushCalled bool
+	closeCalled bool
+	flushErr    error
+	closeErr    error
+}
+
+func (s *shutdownContextRecorderSink) Name() string { return "shutdown-context-recorder" }
+func (s *shutdownContextRecorderSink) WriteEvent(_ context.Context, _ []byte, _ *collectorevent.Event) error {
+	return nil
+}
+func (s *shutdownContextRecorderSink) Flush(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushCalled = true
+	s.flushErr = ctx.Err()
+	return s.flushErr
+}
+func (s *shutdownContextRecorderSink) Close(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeCalled = true
+	s.closeErr = ctx.Err()
+	return s.closeErr
+}
+
+func TestShutdownCollectorClosesActiveTailStreamsAndFlushesSinks(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "tail-shutdown.db")
+	db, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	cfg := testCollectorConfig()
+	cfg.shutdownTimeout = 3 * time.Second
+	cfg.duckDBTable = "events"
+	cfg.duckDBRawColumn = "raw"
+	cfg.duckDBStoreRaw = true
+	cfg.duckDBCheckpointOnStop = true
+	cfg.duckDBSchema = map[string]string{"timestamp": "timestamp"}
+	cfg.duckDBColumnTypes = map[string]string{"timestamp": "TIMESTAMP"}
+	cfg.serverConfig.HTTP.AuthEnabled = false
+	cfg.serverConfig.HTTP.DevAllowLocalhostOrigins = true
+	if err := ensureSchema(db, cfg); err != nil {
+		t.Fatalf("ensure schema: %v", err)
+	}
+
+	dSink, err := duckdbsink.New(duckdbsink.Config{
+		DB:            db,
+		Table:         cfg.duckDBTable,
+		Schema:        withOwnershipProjections(cfg).duckDBSchema,
+		StoreRaw:      true,
+		RawColumn:     cfg.duckDBRawColumn,
+		BatchSize:     100,
+		FlushInterval: time.Hour, // keep buffered until shutdown Flush
+		WriterLoop:    true,
+	})
+	if err != nil {
+		t.Fatalf("new duckdb sink: %v", err)
+	}
+
+	recorderSink := &shutdownContextRecorderSink{}
+	state := &collectorState{
+		cfg:            cfg,
+		ingestSink:     dSink,
+		secondarySinks: []namedSink{{Name: "recorder", Sink: recorderSink}},
+		queryDB:        db,
+		rateLimiter:    rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+
+	// Buffer an event in the DuckDB sink that will only hit disk if shutdown Flush runs cleanly.
+	bufferedRaw := []byte(`{"event_id":"evt-shutdown-1","timestamp":"2026-08-24T04:00:00Z","collector":"default","environment":"production","service":"checkout"}`)
+	if err := dSink.WriteEvent(context.Background(), bufferedRaw, nil); err != nil {
+		t.Fatalf("write buffered event: %v", err)
+	}
+
+	serverBaseCtx := state.initServerBaseContext()
+	defer state.cancelServerBaseContext()
+	srv := &http.Server{
+		Handler:     buildMux(state),
+		BaseContext: func(net.Listener) context.Context { return serverBaseCtx },
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(ln)
+	}()
+
+	baseURL := "http://" + ln.Addr().String()
+
+	// 1. Open active HTTP /tail stream.
+	httpClient := &http.Client{}
+	httpResp, err := httpClient.Get(baseURL + "/tail")
+	if err != nil {
+		t.Fatalf("connect HTTP /tail: %v", err)
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP /tail status = %d, want 200", httpResp.StatusCode)
+	}
+	httpTailClosed := make(chan error, 1)
+	go func() {
+		_, readErr := io.Copy(io.Discard, httpResp.Body)
+		httpTailClosed <- readErr
+	}()
+
+	// 2. Open active WebSocket /ws/tail stream.
+	wsURL := "ws://" + ln.Addr().String() + "/ws/tail"
+	wsConn, _, err := (&websocket.Dialer{Subprotocols: []string{auth.WebSocketTailProtocol}}).Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws/tail: %v", err)
+	}
+	defer wsConn.Close()
+	wsClosed := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, err := wsConn.ReadMessage(); err != nil {
+				wsClosed <- err
+				return
+			}
+		}
+	}()
+
+	// Wait until both tail subscribers are registered.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		state.tailMu.RLock()
+		n := len(state.tailSubscribers)
+		state.tailMu.RUnlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state.tailMu.RLock()
+	registered := len(state.tailSubscribers)
+	state.tailMu.RUnlock()
+	if registered != 2 {
+		t.Fatalf("registered tail subscribers = %d, want 2", registered)
+	}
+
+	shutdownStart := time.Now()
+	shutdownCollector(srv, nil, state, db, cfg, nil, &sync.WaitGroup{})
+	elapsed := time.Since(shutdownStart)
+
+	if elapsed >= cfg.shutdownTimeout/2 {
+		t.Fatalf("shutdownCollector took %v, expected well below shutdownTimeout %v", elapsed, cfg.shutdownTimeout)
+	}
+
+	select {
+	case readErr := <-httpTailClosed:
+		if readErr != nil {
+			t.Fatalf("HTTP /tail stream returned unexpected read error: %v", readErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("HTTP /tail stream did not close on shutdown")
+	}
+	select {
+	case wsErr := <-wsClosed:
+		if wsErr == nil {
+			t.Fatal("expected WebSocket read error on shutdown")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WebSocket /ws/tail stream did not close on shutdown")
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP server Serve loop did not exit")
+	}
+
+	recorderSink.mu.Lock()
+	flushCalled, closeCalled := recorderSink.flushCalled, recorderSink.closeCalled
+	flushErr, closeErr := recorderSink.flushErr, recorderSink.closeErr
+	recorderSink.mu.Unlock()
+	if !flushCalled || !closeCalled {
+		t.Fatalf("recorder sink flush=%v close=%v, want both true", flushCalled, closeCalled)
+	}
+	if flushErr != nil || closeErr != nil {
+		t.Fatalf("recorder sink received expired context: flushErr=%v closeErr=%v", flushErr, closeErr)
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&count); err != nil {
+		t.Fatalf("query flushed duckdb rows: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("duckdb flushed row count = %d, want 1", count)
+	}
+
+	// Post-shutdown subscriber registration must be rejected cleanly and not panic on remove.
+	lateCh := make(chan []byte, 1)
+	if state.addTailSubscriber(lateCh) {
+		t.Fatal("expected addTailSubscriber to reject registration after shutdown")
+	}
+	select {
+	case _, ok := <-lateCh:
+		if ok {
+			t.Fatal("expected late subscriber channel to be closed immediately")
+		}
+	default:
+		t.Fatal("expected late subscriber channel to be closed")
+	}
+	state.removeTailSubscriber(lateCh)
+}
+
+func TestShutdownCollectorPhaseBudgetsDoNotStarveSinksOrCheckpoint(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "phase-budgets.db")
+	db, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE events (raw VARCHAR)`); err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+
+	cfg := testCollectorConfig()
+	cfg.shutdownTimeout = 400 * time.Millisecond
+	cfg.duckDBCheckpointOnStop = true
+
+	recorderSink := &shutdownContextRecorderSink{}
+	state := &collectorState{
+		cfg:        cfg,
+		ingestSink: recorderSink,
+		queryDB:    db,
+	}
+
+	// Simulate an unrelated HTTP handler that ignores r.Context().Done() so
+	// server.Shutdown exhausts its HTTP drain phase budget.
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/stuck", func(w http.ResponseWriter, _ *http.Request) {
+		close(handlerStarted)
+		<-releaseHandler
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer srv.Close()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	go func() {
+		resp, reqErr := http.Get("http://" + ln.Addr().String() + "/stuck")
+		if reqErr == nil && resp != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	select {
+	case <-handlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("stuck handler did not start")
+	}
+
+	shutdownCollector(srv, nil, state, db, cfg, nil, &sync.WaitGroup{})
+
+	recorderSink.mu.Lock()
+	flushCalled, closeCalled := recorderSink.flushCalled, recorderSink.closeCalled
+	flushErr, closeErr := recorderSink.flushErr, recorderSink.closeErr
+	recorderSink.mu.Unlock()
+	if !flushCalled || !closeCalled {
+		t.Fatalf("sink flush=%v close=%v, want both true", flushCalled, closeCalled)
+	}
+	if errors.Is(flushErr, context.DeadlineExceeded) || errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("sink phase starved by HTTP drain timeout: flushErr=%v closeErr=%v", flushErr, closeErr)
+	}
+	if flushErr != nil || closeErr != nil {
+		t.Fatalf("unexpected sink shutdown error: flushErr=%v closeErr=%v", flushErr, closeErr)
 	}
 }
