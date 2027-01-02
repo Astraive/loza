@@ -868,7 +868,19 @@ func ensureSchema(db *sql.DB, cfg collectorConfig) error {
 	return ensureSchemaContext(context.Background(), db, cfg)
 }
 
-var baselineEventIndexColumns = []string{"timestamp", "service", "event_id", "user_id"}
+type duckdbEventIndexSpec struct {
+	suffix  string
+	columns []string
+}
+
+var baselineEventIndexSpecs = []duckdbEventIndexSpec{
+	{suffix: "collector_environment_timestamp", columns: []string{"collector", "environment", "timestamp"}},
+	{suffix: "timestamp", columns: []string{"timestamp"}},
+	{suffix: "service", columns: []string{"service"}},
+	{suffix: "event_id", columns: []string{"event_id"}},
+	{suffix: "trace_id", columns: []string{"trace_id"}},
+	{suffix: "user_id", columns: []string{"user_id"}},
+}
 
 // ensureSchemaContext initializes the DuckDB schema while honoring ctx. All
 // database calls use the context-aware database/sql methods so a slow or
@@ -911,19 +923,28 @@ func ensureSchemaContext(ctx context.Context, db *sql.DB, cfg collectorConfig) e
 	}
 
 	tablePrefix := strings.ReplaceAll(strings.TrimSpace(cfg.duckDBTable), ".", "_")
-	for _, col := range baselineEventIndexColumns {
-		if _, ok := cfg.duckDBSchema[col]; !ok {
+	for _, spec := range baselineEventIndexSpecs {
+		allExist := true
+		quotedCols := make([]string, 0, len(spec.columns))
+		for _, col := range spec.columns {
+			if _, ok := cfg.duckDBSchema[col]; !ok {
+				allExist = false
+				break
+			}
+			colIdent, err := quoteSQLIdent(col)
+			if err != nil {
+				return err
+			}
+			quotedCols = append(quotedCols, colIdent)
+		}
+		if !allExist {
 			continue
 		}
-		idxIdent, err := quoteSQLIdent("idx_" + tablePrefix + "_" + col)
+		idxIdent, err := quoteSQLIdent("idx_" + tablePrefix + "_" + spec.suffix)
 		if err != nil {
 			return err
 		}
-		colIdent, err := quoteSQLIdent(col)
-		if err != nil {
-			return err
-		}
-		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, colIdent)
+		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, strings.Join(quotedCols, ", "))
 		if _, err := db.ExecContext(ctx, idxQuery); err != nil {
 			return err
 		}

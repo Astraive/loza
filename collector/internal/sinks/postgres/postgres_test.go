@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
@@ -336,5 +337,76 @@ func TestWriteBatchReturnsExecErrorAndClosesBatch(t *testing.T) {
 	}
 	if !pool.results.closed {
 		t.Fatalf("expected BatchResults.Close() to be called on error")
+	}
+}
+
+func TestDefaultCoreProjectionSchemaAndEncryptRawSafety(t *testing.T) {
+	schema := DefaultCoreProjectionSchema()
+	wantSchema := map[string]string{
+		"collector":   "collector",
+		"environment": "environment",
+		"ts":          "timestamp",
+		"service":     "service",
+		"level":       "level",
+		"trace_id":    "trace_id",
+		"event_id":    "event_id",
+	}
+	if !reflect.DeepEqual(schema, wantSchema) {
+		t.Fatalf("DefaultCoreProjectionSchema() = %#v, want %#v", schema, wantSchema)
+	}
+	// Mutating returned map must not affect subsequent calls.
+	schema["extra"] = "extra"
+	if _, exists := DefaultCoreProjectionSchema()["extra"]; exists {
+		t.Fatal("DefaultCoreProjectionSchema() returned shared map reference")
+	}
+
+	proj, err := projection.NewProjector(DefaultCoreProjectionSchema())
+	if err != nil {
+		t.Fatalf("NewProjector: %v", err)
+	}
+	cols := proj.Columns()
+	pool := &fakePgxPool{}
+	s := &sink{
+		pool:        pool,
+		schema:      DefaultCoreProjectionSchema(),
+		columns:     cols,
+		projector:   proj,
+		schemaQuery: buildSchemaInsertQuery(`"loza_events"`, cols, true, `"raw"`),
+		storeRaw:    true,
+		encryptRaw:  true,
+		encryptKey:  "test-storage-encryption-key",
+	}
+
+	events := [][]byte{
+		[]byte(`{"collector":"acme","environment":"prod","timestamp":"2026-05-01T12:34:56.789Z","service":"api","level":"error","trace_id":"tr-1","event_id":"evt-1"}`),
+		[]byte(`{"collector":"acme","environment":"prod","service":"worker","event_id":"evt-2"}`),
+	}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	if pool.lastBatch.Len() != 2 {
+		t.Fatalf("expected 2 queued queries, got %d", pool.lastBatch.Len())
+	}
+
+	// Columns are sorted: collector, environment, event_id, level, service, trace_id, ts, raw.
+	q0 := pool.lastBatch.QueuedQueries[0]
+	if q0.Arguments[0] != "acme" || q0.Arguments[1] != "prod" || q0.Arguments[2] != "evt-1" ||
+		q0.Arguments[3] != "error" || q0.Arguments[4] != "api" || q0.Arguments[5] != "tr-1" {
+		t.Fatalf("row[0] projected core fields = %#v", q0.Arguments[:6])
+	}
+	ts0, ok := q0.Arguments[6].(time.Time)
+	if !ok || ts0.UTC().Format(time.RFC3339Nano) != "2026-05-01T12:34:56.789Z" {
+		t.Fatalf("row[0] ts = %#v, want parsed UTC time.Time", q0.Arguments[6])
+	}
+	raw0, ok := q0.Arguments[7].(string)
+	if !ok || !strings.HasPrefix(raw0, "enc:") {
+		t.Fatalf("row[0] raw = %#v, want encrypted payload", q0.Arguments[7])
+	}
+
+	// Missing timestamp must default to non-zero time.Time so NOT NULL ts succeeds.
+	q1 := pool.lastBatch.QueuedQueries[1]
+	ts1, ok := q1.Arguments[6].(time.Time)
+	if !ok || ts1.IsZero() {
+		t.Fatalf("row[1] missing timestamp = %#v, want non-zero time.Time", q1.Arguments[6])
 	}
 }

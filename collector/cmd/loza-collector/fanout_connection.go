@@ -28,19 +28,20 @@ func applyFanoutConnection(output *fanout.Output, cfg collectorConfig) error {
 			return fmt.Errorf("fanout output %q connection %q backend %q does not match output type %q", output.Name, name, backend, outputType)
 		}
 		fanout.ApplyConnectionFields(output, fanout.DatabaseConnection{
-			Backend:   backend,
-			Path:      connection.path,
-			Host:      connection.host,
-			Port:      connection.port,
-			Hosts:     connection.hosts,
-			Database:  connection.database,
-			Username:  connection.username,
-			Password:  connection.password,
-			SSLMode:   connection.sslMode,
-			Table:     connection.table,
-			RawColumn: connection.rawColumn,
-			StoreRaw:  connection.storeRaw,
-			Schema:    connection.schema,
+			Backend:       backend,
+			Path:          connection.path,
+			Host:          connection.host,
+			Port:          connection.port,
+			Hosts:         connection.hosts,
+			Database:      connection.database,
+			Username:      connection.username,
+			Password:      connection.password,
+			SSLMode:       connection.sslMode,
+			Table:         connection.table,
+			RawColumn:     connection.rawColumn,
+			StoreRaw:      connection.storeRaw,
+			LegacyRawOnly: connection.legacyRawOnly,
+			Schema:        connection.schema,
 		})
 		return nil
 	}

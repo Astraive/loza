@@ -98,6 +98,7 @@ type databaseConnectionConfig struct {
 	table             string
 	rawColumn         string
 	storeRaw          bool
+	legacyRawOnly     bool
 	schema            map[string]string
 	columnTypes       map[string]string
 	connectionTimeout time.Duration

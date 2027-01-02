@@ -10,19 +10,20 @@ import (
 // DatabaseConnection holds resolved database connection fields that can be
 // mapped onto a fanout Output.
 type DatabaseConnection struct {
-	Backend   string
-	Path      string
-	Host      string
-	Port      int
-	Hosts     []string
-	Database  string
-	Username  string
-	Password  string
-	SSLMode   string
-	Table     string
-	RawColumn string
-	StoreRaw  bool
-	Schema    map[string]string
+	Backend       string
+	Path          string
+	Host          string
+	Port          int
+	Hosts         []string
+	Database      string
+	Username      string
+	Password      string
+	SSLMode       string
+	Table         string
+	RawColumn     string
+	StoreRaw      bool
+	LegacyRawOnly bool
+	Schema        map[string]string
 }
 
 // NormalizeBackend lowercases and trims a backend identifier and normalizes
@@ -72,6 +73,7 @@ func ApplyConnectionFields(output *Output, conn DatabaseConnection) {
 		output.PostgresTable = strings.TrimSpace(conn.Table)
 		output.PostgresRawColumn = strings.TrimSpace(conn.RawColumn)
 		output.PostgresStoreRaw = conn.StoreRaw
+		output.PostgresLegacyRawOnly = conn.LegacyRawOnly
 		output.PostgresSchema = conn.Schema
 	case SinkClickHouse:
 		output.ClickHouseAddrs = append([]string(nil), conn.Hosts...)
@@ -81,6 +83,7 @@ func ApplyConnectionFields(output *Output, conn DatabaseConnection) {
 		output.ClickHouseTable = strings.TrimSpace(conn.Table)
 		output.ClickHouseRawCol = strings.TrimSpace(conn.RawColumn)
 		output.ClickHouseStoreRaw = conn.StoreRaw
+		output.ClickHouseLegacyRawOnly = conn.LegacyRawOnly
 		output.ClickHouseSchema = conn.Schema
 	}
 }

@@ -39,54 +39,56 @@ const (
 
 // Output holds the normalized configuration for a single fanout sink output.
 type Output struct {
-	Name               string
-	Role               string
-	SinkType           string
-	Connection         string
-	Enabled            bool
-	DuckDBPath         string
-	DuckDBTable        string
-	DuckDBRawColumn    string
-	DuckDBStoreRaw     *bool
-	LokiURL            string
-	LokiTenantID       string
-	LokiLabels         map[string]string
-	LokiBatchSize      int
-	LokiFlushInterval  time.Duration
-	LokiTimeout        time.Duration
-	OTLPEndpoint       string
-	OTLPInsecure       bool
-	OTLPProtocol       string
-	OTLPTimeout        time.Duration
-	OTLPLogger         string
-	ClickHouseAddrs    []string
-	ClickHouseDatabase string
-	ClickHouseUsername string
-	ClickHousePassword string
-	ClickHouseTable    string
-	ClickHouseSchema   map[string]string
-	ClickHouseStoreRaw bool
-	ClickHouseRawCol   string
-	PostgresDSN        string
-	PostgresTable      string
-	PostgresSchema     map[string]string
-	PostgresStoreRaw   bool
-	PostgresRawColumn  string
-	S3Bucket           string
-	S3Prefix           string
-	S3Region           string
-	S3Endpoint         string
-	S3AccessKey        string
-	S3SecretKey        string
-	S3Schema           map[string]string
-	S3BatchSize        int
-	S3FlushInterval    time.Duration
-	GCSBucket          string
-	GCSPrefix          string
-	GCSCredentialsFile string
-	GCSSchema          map[string]string
-	GCSBatchSize       int
-	GCSFlushInterval   time.Duration
+	Name                    string
+	Role                    string
+	SinkType                string
+	Connection              string
+	Enabled                 bool
+	DuckDBPath              string
+	DuckDBTable             string
+	DuckDBRawColumn         string
+	DuckDBStoreRaw          *bool
+	LokiURL                 string
+	LokiTenantID            string
+	LokiLabels              map[string]string
+	LokiBatchSize           int
+	LokiFlushInterval       time.Duration
+	LokiTimeout             time.Duration
+	OTLPEndpoint            string
+	OTLPInsecure            bool
+	OTLPProtocol            string
+	OTLPTimeout             time.Duration
+	OTLPLogger              string
+	ClickHouseAddrs         []string
+	ClickHouseDatabase      string
+	ClickHouseUsername      string
+	ClickHousePassword      string
+	ClickHouseTable         string
+	ClickHouseSchema        map[string]string
+	ClickHouseStoreRaw      bool
+	ClickHouseLegacyRawOnly bool
+	ClickHouseRawCol        string
+	PostgresDSN             string
+	PostgresTable           string
+	PostgresSchema          map[string]string
+	PostgresStoreRaw        bool
+	PostgresLegacyRawOnly   bool
+	PostgresRawColumn       string
+	S3Bucket                string
+	S3Prefix                string
+	S3Region                string
+	S3Endpoint              string
+	S3AccessKey             string
+	S3SecretKey             string
+	S3Schema                map[string]string
+	S3BatchSize             int
+	S3FlushInterval         time.Duration
+	GCSBucket               string
+	GCSPrefix               string
+	GCSCredentialsFile      string
+	GCSSchema               map[string]string
+	GCSBatchSize            int
+	GCSFlushInterval        time.Duration
 }
 
 // RuntimeConfig carries the runtime defaults and binary-specific hooks needed
@@ -171,54 +173,56 @@ func OutputsFromFile(outputs []collectorconfig.FanoutOutputConfig) []Output {
 	mapped := make([]Output, 0, len(outputs))
 	for _, output := range outputs {
 		mapped = append(mapped, Output{
-			Name:               strings.TrimSpace(output.Name),
-			Role:               strings.ToLower(strings.TrimSpace(output.Role)),
-			SinkType:           strings.ToLower(strings.TrimSpace(output.Type)),
-			Connection:         strings.TrimSpace(output.Connection),
-			Enabled:            output.Enabled,
-			DuckDBPath:         strings.TrimSpace(output.DuckDB.Path),
-			DuckDBTable:        strings.TrimSpace(output.DuckDB.Table),
-			DuckDBRawColumn:    strings.TrimSpace(output.DuckDB.RawColumn),
-			DuckDBStoreRaw:     output.DuckDB.StoreRaw,
-			LokiURL:            strings.TrimSpace(output.Loki.URL),
-			LokiTenantID:       strings.TrimSpace(output.Loki.TenantID),
-			LokiLabels:         output.Loki.Labels,
-			LokiBatchSize:      output.Loki.BatchSize,
-			LokiFlushInterval:  output.Loki.FlushInterval,
-			LokiTimeout:        output.Loki.Timeout,
-			OTLPEndpoint:       strings.TrimSpace(output.OTLP.Endpoint),
-			OTLPInsecure:       output.OTLP.Insecure,
-			OTLPProtocol:       strings.ToLower(strings.TrimSpace(output.OTLP.Protocol)),
-			OTLPTimeout:        output.OTLP.Timeout,
-			OTLPLogger:         strings.TrimSpace(output.OTLP.Logger),
-			ClickHouseAddrs:    output.ClickHouse.Addrs,
-			ClickHouseDatabase: strings.TrimSpace(output.ClickHouse.Database),
-			ClickHouseUsername: strings.TrimSpace(output.ClickHouse.Username),
-			ClickHousePassword: output.ClickHouse.Password,
-			ClickHouseTable:    strings.TrimSpace(output.ClickHouse.Table),
-			ClickHouseSchema:   output.ClickHouse.Schema,
-			ClickHouseStoreRaw: output.ClickHouse.StoreRaw,
-			ClickHouseRawCol:   strings.TrimSpace(output.ClickHouse.RawColumn),
-			PostgresDSN:        strings.TrimSpace(output.Postgres.DSN),
-			PostgresTable:      strings.TrimSpace(output.Postgres.Table),
-			PostgresSchema:     output.Postgres.Schema,
-			PostgresStoreRaw:   output.Postgres.StoreRaw,
-			PostgresRawColumn:  strings.TrimSpace(output.Postgres.RawColumn),
-			S3Bucket:           strings.TrimSpace(output.S3.Bucket),
-			S3Prefix:           strings.TrimSpace(output.S3.Prefix),
-			S3Region:           strings.TrimSpace(output.S3.Region),
-			S3Endpoint:         strings.TrimSpace(output.S3.Endpoint),
-			S3AccessKey:        strings.TrimSpace(output.S3.AccessKey),
-			S3SecretKey:        output.S3.SecretKey,
-			S3Schema:           output.S3.Schema,
-			S3BatchSize:        output.S3.BatchSize,
-			S3FlushInterval:    output.S3.FlushInterval,
-			GCSBucket:          strings.TrimSpace(output.GCS.Bucket),
-			GCSPrefix:          strings.TrimSpace(output.GCS.Prefix),
-			GCSCredentialsFile: strings.TrimSpace(output.GCS.CredentialsFile),
-			GCSSchema:          output.GCS.Schema,
-			GCSBatchSize:       output.GCS.BatchSize,
-			GCSFlushInterval:   output.GCS.FlushInterval,
+			Name:                    strings.TrimSpace(output.Name),
+			Role:                    strings.ToLower(strings.TrimSpace(output.Role)),
+			SinkType:                strings.ToLower(strings.TrimSpace(output.Type)),
+			Connection:              strings.TrimSpace(output.Connection),
+			Enabled:                 output.Enabled,
+			DuckDBPath:              strings.TrimSpace(output.DuckDB.Path),
+			DuckDBTable:             strings.TrimSpace(output.DuckDB.Table),
+			DuckDBRawColumn:         strings.TrimSpace(output.DuckDB.RawColumn),
+			DuckDBStoreRaw:          output.DuckDB.StoreRaw,
+			LokiURL:                 strings.TrimSpace(output.Loki.URL),
+			LokiTenantID:            strings.TrimSpace(output.Loki.TenantID),
+			LokiLabels:              output.Loki.Labels,
+			LokiBatchSize:           output.Loki.BatchSize,
+			LokiFlushInterval:       output.Loki.FlushInterval,
+			LokiTimeout:             output.Loki.Timeout,
+			OTLPEndpoint:            strings.TrimSpace(output.OTLP.Endpoint),
+			OTLPInsecure:            output.OTLP.Insecure,
+			OTLPProtocol:            strings.ToLower(strings.TrimSpace(output.OTLP.Protocol)),
+			OTLPTimeout:             output.OTLP.Timeout,
+			OTLPLogger:              strings.TrimSpace(output.OTLP.Logger),
+			ClickHouseAddrs:         output.ClickHouse.Addrs,
+			ClickHouseDatabase:      strings.TrimSpace(output.ClickHouse.Database),
+			ClickHouseUsername:      strings.TrimSpace(output.ClickHouse.Username),
+			ClickHousePassword:      output.ClickHouse.Password,
+			ClickHouseTable:         strings.TrimSpace(output.ClickHouse.Table),
+			ClickHouseSchema:        output.ClickHouse.Schema,
+			ClickHouseStoreRaw:      output.ClickHouse.StoreRaw,
+			ClickHouseLegacyRawOnly: output.ClickHouse.LegacyRawOnly,
+			ClickHouseRawCol:        strings.TrimSpace(output.ClickHouse.RawColumn),
+			PostgresDSN:             strings.TrimSpace(output.Postgres.DSN),
+			PostgresTable:           strings.TrimSpace(output.Postgres.Table),
+			PostgresSchema:          output.Postgres.Schema,
+			PostgresStoreRaw:        output.Postgres.StoreRaw,
+			PostgresLegacyRawOnly:   output.Postgres.LegacyRawOnly,
+			PostgresRawColumn:       strings.TrimSpace(output.Postgres.RawColumn),
+			S3Bucket:                strings.TrimSpace(output.S3.Bucket),
+			S3Prefix:                strings.TrimSpace(output.S3.Prefix),
+			S3Region:                strings.TrimSpace(output.S3.Region),
+			S3Endpoint:              strings.TrimSpace(output.S3.Endpoint),
+			S3AccessKey:             strings.TrimSpace(output.S3.AccessKey),
+			S3SecretKey:             output.S3.SecretKey,
+			S3Schema:                output.S3.Schema,
+			S3BatchSize:             output.S3.BatchSize,
+			S3FlushInterval:         output.S3.FlushInterval,
+			GCSBucket:               strings.TrimSpace(output.GCS.Bucket),
+			GCSPrefix:               strings.TrimSpace(output.GCS.Prefix),
+			GCSCredentialsFile:      strings.TrimSpace(output.GCS.CredentialsFile),
+			GCSSchema:               output.GCS.Schema,
+			GCSBatchSize:            output.GCS.BatchSize,
+			GCSFlushInterval:        output.GCS.FlushInterval,
 		})
 	}
 	return mapped
@@ -427,9 +431,17 @@ func NewOTLPSink(output Output) (collectorevent.Sink, error) {
 }
 
 // NewClickHouseSink constructs a ClickHouse fanout sink.
+// When no custom schema is configured and ClickHouseLegacyRawOnly is false, it
+// defaults to projecting the standardized core columns with StoreRaw enabled.
 func NewClickHouseSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, error) {
 	if len(output.ClickHouseAddrs) == 0 {
 		return nil, fmt.Errorf("fanout output %q: clickhouse.addrs must not be empty", output.Name)
+	}
+	schema := output.ClickHouseSchema
+	storeRaw := output.ClickHouseStoreRaw
+	if len(schema) == 0 && !output.ClickHouseLegacyRawOnly {
+		schema = clickhouse.DefaultCoreProjectionSchema()
+		storeRaw = true
 	}
 	return clickhouse.New(clickhouse.Config{
 		Addrs:      output.ClickHouseAddrs,
@@ -437,8 +449,8 @@ func NewClickHouseSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, e
 		Username:   output.ClickHouseUsername,
 		Password:   output.ClickHousePassword,
 		Table:      output.ClickHouseTable,
-		Schema:     output.ClickHouseSchema,
-		StoreRaw:   output.ClickHouseStoreRaw,
+		Schema:     schema,
+		StoreRaw:   storeRaw,
 		RawColumn:  output.ClickHouseRawCol,
 		EncryptRaw: strings.TrimSpace(cfg.StorageEncryptionKey) != "",
 		EncryptKey: cfg.StorageEncryptionKey,
@@ -446,15 +458,23 @@ func NewClickHouseSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, e
 }
 
 // NewPostgresSink constructs a Postgres fanout sink.
+// When no custom schema is configured and PostgresLegacyRawOnly is false, it
+// defaults to projecting the standardized core columns with StoreRaw enabled.
 func NewPostgresSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, error) {
 	if strings.TrimSpace(output.PostgresDSN) == "" {
 		return nil, fmt.Errorf("fanout output %q: postgres.dsn must not be empty", output.Name)
 	}
+	schema := output.PostgresSchema
+	storeRaw := output.PostgresStoreRaw
+	if len(schema) == 0 && !output.PostgresLegacyRawOnly {
+		schema = postgres.DefaultCoreProjectionSchema()
+		storeRaw = true
+	}
 	return postgres.New(context.Background(), postgres.Config{
 		DSN:        output.PostgresDSN,
 		Table:      output.PostgresTable,
-		Schema:     output.PostgresSchema,
-		StoreRaw:   output.PostgresStoreRaw,
+		Schema:     schema,
+		StoreRaw:   storeRaw,
 		RawColumn:  output.PostgresRawColumn,
 		EncryptRaw: strings.TrimSpace(cfg.StorageEncryptionKey) != "",
 		EncryptKey: cfg.StorageEncryptionKey,

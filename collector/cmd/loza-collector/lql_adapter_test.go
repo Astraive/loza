@@ -1895,29 +1895,97 @@ func TestLQLStdioCompilerBindsClickHouseNamedParametersAndForwardsSchema(t *test
 }
 
 func TestBuildLQLSchemaDocumentDefaultsAndOverrides(t *testing.T) {
+	wantCoreCols := map[string]string{
+		"collector":   "collector",
+		"environment": "environment",
+		"timestamp":   "ts",
+		"service":     "service",
+		"level":       "level",
+		"trace_id":    "trace_id",
+		"event_id":    "event_id",
+	}
+
 	for _, backend := range []string{"clickhouse", "postgres"} {
-		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
-			Backend:  backend,
-			StoreRaw: true,
-		})
-		if err != nil {
-			t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
-		}
-		events := doc.Sources["events"]
-		if events.Physical != "loza_events" {
-			t.Fatalf("%s default physical table = %v, want loza_events", backend, events.Physical)
-		}
-		for _, field := range events.Fields {
-			if field.Name == "timestamp" {
-				if field.Physical.Column != "ts" || field.Physical.Storage != "projection" {
-					t.Fatalf("%s timestamp mapping = %#v, want ts/projection", backend, field.Physical)
-				}
-			} else {
-				if field.Physical.Column != "raw" || field.Physical.Storage != "raw" {
-					t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field.Name, field.Physical)
+		t.Run(backend+"_projected_default", func(t *testing.T) {
+			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:  backend,
+				StoreRaw: true,
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s): %v", backend, err)
+			}
+			events := doc.Sources["events"]
+			if events.Physical != "loza_events" {
+				t.Fatalf("%s default physical table = %v, want loza_events", backend, events.Physical)
+			}
+			seenCore := 0
+			for _, field := range events.Fields {
+				if wantCol, isCore := wantCoreCols[field.Name]; isCore {
+					seenCore++
+					if field.Physical.Column != wantCol || field.Physical.Storage != "projection" {
+						t.Fatalf("%s core field %q mapping = %#v, want %s/projection", backend, field.Name, field.Physical, wantCol)
+					}
+					if field.Name == "collector" && (field.FieldType != "string" || field.Structured) {
+						t.Fatalf("%s projected collector field = (type=%q, structured=%v), want (string, false)", backend, field.FieldType, field.Structured)
+					}
+				} else {
+					if field.Physical.Column != "raw" || field.Physical.Storage != "raw" {
+						t.Fatalf("%s field %v mapping = %#v, want raw/raw", backend, field.Name, field.Physical)
+					}
 				}
 			}
-		}
+			if seenCore != len(wantCoreCols) {
+				t.Fatalf("%s saw %d core projected fields, want %d", backend, seenCore, len(wantCoreCols))
+			}
+		})
+
+		t.Run(backend+"_legacy_raw_only", func(t *testing.T) {
+			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:       backend,
+				StoreRaw:      true,
+				LegacyRawOnly: true,
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s legacy): %v", backend, err)
+			}
+			events := doc.Sources["events"]
+			for _, field := range events.Fields {
+				if field.Name == "timestamp" {
+					if field.Physical.Column != "ts" || field.Physical.Storage != "projection" {
+						t.Fatalf("%s legacy timestamp mapping = %#v, want ts/projection", backend, field.Physical)
+					}
+				} else {
+					if field.Physical.Column != "raw" || field.Physical.Storage != "raw" {
+						t.Fatalf("%s legacy field %v mapping = %#v, want raw/raw", backend, field.Name, field.Physical)
+					}
+				}
+			}
+		})
+
+		t.Run(backend+"_encrypted_raw_exposes_core_projections", func(t *testing.T) {
+			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:    backend,
+				StoreRaw:   true,
+				EncryptRaw: true,
+			})
+			if err != nil {
+				t.Fatalf("buildLQLSchemaDocument(%s encrypted): %v", backend, err)
+			}
+			events := doc.Sources["events"]
+			got := make(map[string]LQLSchemaField, len(events.Fields))
+			for _, field := range events.Fields {
+				if field.Physical.Storage != "projection" {
+					t.Fatalf("%s encrypted field %q has storage %q, want projection", backend, field.Name, field.Physical.Storage)
+				}
+				got[field.Name] = field
+			}
+			for logical, wantCol := range wantCoreCols {
+				field, ok := got[logical]
+				if !ok || field.Physical.Column != wantCol {
+					t.Fatalf("%s encrypted missing core field %q -> %q, got %#v", backend, logical, wantCol, field)
+				}
+			}
+		})
 	}
 
 	custom, err := buildLQLSchemaDocument(lqlSchemaInput{
