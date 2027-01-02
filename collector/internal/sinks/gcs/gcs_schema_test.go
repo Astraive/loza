@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/storage"
+	collectorevent "github.com/astraive/loza/collector/internal/event"
 )
 
 func TestWriteEventAppliesSchemaProjection(t *testing.T) {
@@ -67,9 +68,25 @@ func TestNewDefaultObjectKeyUsesArchiveConvention(t *testing.T) {
 	s := gotSink.(*sink)
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	key := s.cfg.ObjectKeyFn()
+	key := s.base.ObjectKey()
 	re := regexp.MustCompile(`^archive/raw/dataset=events/date=\d{4}-\d{2}-\d{2}/hour=\d{2}/part-\d+\.ndjson$`)
 	if !re.MatchString(key) {
 		t.Fatalf("unexpected key format: %s", key)
+	}
+}
+
+func TestSinkDoesNotImplementBatchSink(t *testing.T) {
+	gotSink, err := New(Config{
+		Client:        &storage.Client{},
+		Bucket:        "bucket",
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new sink failed: %v", err)
+	}
+	t.Cleanup(func() { _ = gotSink.Close(context.Background()) })
+
+	if _, ok := gotSink.(collectorevent.BatchSink); ok {
+		t.Fatal("gcs sink must not implement collectorevent.BatchSink")
 	}
 }
