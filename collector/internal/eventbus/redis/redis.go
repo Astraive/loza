@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -380,7 +381,7 @@ func (b *redisBus) keepClaimAlive(
 				return
 			case <-ticker.C:
 				renewCtx, renewCancel := context.WithTimeout(heartbeatCtx, redisNackTimeout)
-				_, err := b.client.XClaimJustID(renewCtx, &redis.XClaimArgs{
+				claimed, err := b.client.XClaimJustID(renewCtx, &redis.XClaimArgs{
 					Stream:   stream,
 					Group:    group,
 					Consumer: consumer,
@@ -388,10 +389,20 @@ func (b *redisBus) keepClaimAlive(
 					Messages: []string{messageID},
 				}).Result()
 				renewCancel()
-				if err != nil && heartbeatCtx.Err() == nil {
+				if heartbeatCtx.Err() != nil {
+					return
+				}
+				if err != nil {
 					log.Error().Err(err).Str("stream", stream).Str("group", group).
 						Str("consumer", consumer).Str("message_id", messageID).
 						Msg("failed to refresh active Redis message claim; canceling handler")
+					cancelHandler()
+					return
+				}
+				if !slices.Contains(claimed, messageID) {
+					log.Warn().Str("stream", stream).Str("group", group).
+						Str("consumer", consumer).Str("message_id", messageID).
+						Msg("lost active Redis message claim; canceling handler")
 					cancelHandler()
 					return
 				}

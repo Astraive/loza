@@ -629,3 +629,104 @@ func TestRedisClosingGuardsPublishAndFailMessage(t *testing.T) {
 		t.Fatalf("pending count = %d, want 1 (no XAck while closing)", pending.Count)
 	}
 }
+
+func TestRedisSilentLeaseLossCancelsHandlerAndSkipsAckNack(t *testing.T) {
+	const (
+		stream = "loza.test.silent-lease-loss"
+		group  = "loza-test-silent-lease-loss-group"
+		dlq    = "loza.test.silent-lease-loss.dlq"
+	)
+	bus, cancel := newTestBus(t, stream, group, dlq)
+	defer cancel()
+	defer bus.Close(context.Background())
+
+	bus.claimHeartbeatInterval = 15 * time.Millisecond
+
+	ctx, timeout := context.WithTimeout(context.Background(), 5*time.Second)
+	defer timeout()
+
+	handlerStarted := make(chan string, 1)
+	handlerCanceled := make(chan struct{}, 1)
+	secondHandled := make(chan struct{}, 1)
+
+	handler := func(handlerCtx context.Context, msg eventbus.Message) error {
+		switch msg.Envelope().ID {
+		case "silent-lease-loss-1":
+			handlerStarted <- msg.(*redisMessage).streamID
+			<-handlerCtx.Done()
+			handlerCanceled <- struct{}{}
+			return errors.New("handler aborted after lease loss")
+		case "silent-lease-loss-2":
+			secondHandled <- struct{}{}
+			return nil
+		default:
+			return nil
+		}
+	}
+
+	if err := bus.Subscribe(ctx, stream, group, handler); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+
+	env := eventbus.Envelope{
+		ID:        "silent-lease-loss-1",
+		Event:     "test.silent-lease-loss",
+		Timestamp: time.Now().UTC(),
+		Body:      []byte(`{"x":1}`),
+	}
+	if err := bus.Publish(ctx, stream, []eventbus.Envelope{env}); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+
+	var streamID string
+	select {
+	case streamID = <-handlerStarted:
+	case <-ctx.Done():
+		t.Fatal("handler did not start")
+	}
+
+	// Externally acknowledge the pending entry so it disappears from the PEL.
+	// Subsequent XClaimJustID renewals return an empty ID slice with nil error.
+	if err := bus.client.XAck(ctx, stream, group, streamID).Err(); err != nil {
+		t.Fatalf("external XAck: %v", err)
+	}
+
+	select {
+	case <-handlerCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keepClaimAlive did not cancel handlerCtx after silent lease loss")
+	}
+
+	// Publish a second message and wait for the consumer to handle it. Once
+	// delivered, the first message's handleMessage call has definitely exited
+	// while the bus was still open, proving leaseLost skipped Nack/Ack.
+	second := eventbus.Envelope{
+		ID:        "silent-lease-loss-2",
+		Event:     "test.silent-lease-loss",
+		Timestamp: time.Now().UTC(),
+		Body:      []byte(`{"x":2}`),
+	}
+	if err := bus.Publish(ctx, stream, []eventbus.Envelope{second}); err != nil {
+		t.Fatalf("publish second message: %v", err)
+	}
+	select {
+	case <-secondHandled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second message was not handled after lease loss")
+	}
+
+	streamLen, err := bus.client.XLen(ctx, stream).Result()
+	if err != nil {
+		t.Fatalf("stream length: %v", err)
+	}
+	if streamLen != 2 {
+		t.Fatalf("stream length = %d, want 2 (lease loss must skip Nack/requeue)", streamLen)
+	}
+	dlqLen, err := bus.client.XLen(ctx, dlq).Result()
+	if err != nil {
+		t.Fatalf("dlq length: %v", err)
+	}
+	if dlqLen != 0 {
+		t.Fatalf("dlq length = %d, want 0 (lease loss must skip DLQ)", dlqLen)
+	}
+}

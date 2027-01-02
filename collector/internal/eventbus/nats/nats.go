@@ -73,9 +73,11 @@ type natsBus struct {
 	mu     sync.Mutex
 	// ctx is the bus lifecycle context. It cancels each subscription while
 	// subscriptions still derive their values and deadlines from their callers.
-	ctx    context.Context
-	subs   []subscription
-	cancel context.CancelFunc
+	ctx         context.Context
+	subs        []subscription
+	subsWg      sync.WaitGroup
+	cancel      context.CancelFunc
+	closeConnFn func()
 }
 
 // subscription holds the shutdown hooks for one Subscribe call. cancel stops
@@ -245,6 +247,7 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 	}
 	sub := subscription{cancel: cancel, stop: stoppingIter.Stop, done: done, cleanup: cleanup}
 	b.subs = append(b.subs, sub)
+	b.subsWg.Add(1)
 	watchesMu.Lock()
 	stopCaller = context.AfterFunc(ctx, cleanup)
 	stopBus = context.AfterFunc(b.ctx, cleanup)
@@ -253,6 +256,7 @@ func (b *natsBus) Subscribe(ctx context.Context, topic string, group string, han
 	b.mu.Unlock()
 
 	go func() {
+		defer b.subsWg.Done()
 		defer close(done)
 		defer b.removeSubscription(done)
 		defer cleanup()
@@ -344,14 +348,16 @@ func (b *natsBus) consume(ctx context.Context, iter stoppableIterator, subject s
 		iterErrorInitialBackoff, iterErrorMaxBackoff)
 }
 
-func (b *natsBus) Close(_ context.Context) error {
+func (b *natsBus) Close(ctx context.Context) error {
+	b.mu.Lock()
 	if !b.closed.CompareAndSwap(false, true) {
+		b.mu.Unlock()
 		return nil
 	}
-	b.mu.Lock()
 	subs := b.subs
 	b.subs = nil
 	b.mu.Unlock()
+
 	for _, sub := range subs {
 		if sub.cleanup != nil {
 			sub.cleanup()
@@ -370,10 +376,36 @@ func (b *natsBus) Close(_ context.Context) error {
 	if b.cancel != nil {
 		b.cancel()
 	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		b.subsWg.Wait()
+		for _, sub := range subs {
+			if sub.done != nil {
+				<-sub.done
+			}
+		}
+		close(waitDone)
+	}()
+
+	var waitErr error
+	if ctx == nil {
+		<-waitDone
+	} else {
+		select {
+		case <-waitDone:
+		case <-ctx.Done():
+			waitErr = ctx.Err()
+		}
+	}
+
+	if b.closeConnFn != nil {
+		b.closeConnFn()
+	}
 	if b.conn != nil {
 		b.conn.Close()
 	}
-	return nil
+	return waitErr
 }
 
 func (b *natsBus) Health(_ context.Context) eventbus.Health {
@@ -391,14 +423,13 @@ func (b *natsBus) PublishDLQ(ctx context.Context, original eventbus.Envelope, re
 	if dlqTopic == "" {
 		dlqTopic = "loza.events.dlq"
 	}
-	if original.Headers == nil {
-		original.Headers = make(map[string]string)
+	headers := make(map[string]string, len(original.Headers)+2)
+	for k, v := range original.Headers {
+		headers[k] = v
 	}
-	original.Headers["dlq_reason"] = eventbus.DLQReasonString(reason)
-	if reason != nil {
-		original.Headers["dlq_reason"] = reason.Error()
-	}
-	original.Headers["dlq_time"] = time.Now().UTC().Format(time.RFC3339Nano)
+	headers["dlq_reason"] = eventbus.DLQReasonString(reason)
+	headers["dlq_time"] = time.Now().UTC().Format(time.RFC3339Nano)
+	original.Headers = headers
 	return b.Publish(ctx, dlqTopic, []eventbus.Envelope{original})
 }
 
