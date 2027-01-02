@@ -7,7 +7,7 @@
 | Port | Service | Protocol | Config Key | Env Var |
 |------|---------|----------|------------|---------|
 | 9308 | Collector HTTP (including `/metrics`) | HTTP | `collector.addr` / `collector.server.http.addr` | `COLLECTOR_ADDR` |
-| 9309 | Collector gRPC | gRPC | `collector.server.grpc.port` | — (YAML only) |
+| 9309 | Collector gRPC (OTLP + native) | gRPC | `collector.server.grpc.port` | `COLLECTOR_GRPC_PORT` |
 | 9310 | Collector GraphQL | HTTP | `collector.server.graphql.port` | — (YAML only) |
 | 9312 | Cortex HTTP & WebSocket (`/ws`) | HTTP / WS | `server.port` | `CORTEX_SERVER_PORT` |
 | 9313 | Cortex gRPC (disabled by default, `grpc.enabled: false`) | gRPC | `grpc.port` | — (YAML only) |

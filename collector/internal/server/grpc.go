@@ -319,13 +319,20 @@ func authorizeGRPCIngest(ctx context.Context, defaultCollector string) (context.
 	collector := firstGRPCMetadataValue(md, "x-loza-collector")
 	explicitCollector := collector != ""
 	if collector == "" {
+		if inferred, ok := ac.SingleCollectorGrant(); ok {
+			collector = inferred
+		}
+	}
+	if collector == "" {
 		collector = strings.TrimSpace(defaultCollector)
 	}
 	environment := firstGRPCMetadataValue(md, "x-loza-env")
 
 	if len(ac.CollectorGrants) > 0 || explicitCollector {
 		if !ac.AuthorizesCollector(collector, environment, auth.PermEventsWrite) &&
-			!ac.AuthorizesCollector(collector, environment, auth.PermLogsWrite) {
+			!ac.AuthorizesCollector(collector, environment, auth.PermLogsWrite) &&
+			!ac.AuthorizesCollector(collector, environment, auth.PermTracesWrite) &&
+			!ac.AuthorizesCollector(collector, environment, auth.PermMetricsWrite) {
 			return ctx, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
 		}
 		ctx = auth.WithAuthorizedCollector(ctx, collector, environment)

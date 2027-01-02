@@ -222,3 +222,160 @@ func TestGRPCServer_UnifiedOTLPExportAndRBAC(t *testing.T) {
 	require.Equal(t, "1112131415161718", logEvt["span_id"])
 	require.Equal(t, logEvt["span_id"], spanEvt["span_id"])
 }
+
+func TestGRPCServer_OTLPSingleGrantInferenceAndPermissions(t *testing.T) {
+	serverSecret := []byte("grpc-otlp-single-grant-secret")
+	store := &staticKeyStore{
+		keys: map[string]*auth.KeyRecord{
+			"ksingle": {
+				ID:         "id_single",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "ksingle",
+				SecretHash: auth.HashSecret("secret", serverSecret),
+				Kind:       auth.KeyKindSecret,
+				CollectorGrants: []auth.CollectorGrant{{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions: map[auth.Permission]bool{
+						auth.PermLogsWrite:    true,
+						auth.PermTracesWrite:  true,
+						auth.PermMetricsWrite: true,
+					},
+				}},
+			},
+			"ktraceonly": {
+				ID:         "id_traceonly",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "ktraceonly",
+				SecretHash: auth.HashSecret("secret", serverSecret),
+				Kind:       auth.KeyKindSecret,
+				CollectorGrants: []auth.CollectorGrant{{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions: map[auth.Permission]bool{
+						auth.PermTracesWrite: true,
+					},
+				}},
+			},
+			"kmetriconly": {
+				ID:         "id_metriconly",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "kmetriconly",
+				SecretHash: auth.HashSecret("secret", serverSecret),
+				Kind:       auth.KeyKindSecret,
+				CollectorGrants: []auth.CollectorGrant{{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions: map[auth.Permission]bool{
+						auth.PermMetricsWrite: true,
+					},
+				}},
+			},
+			"kmulti": {
+				ID:         "id_multi",
+				OrgID:      "org_1",
+				ProjectID:  "proj_1",
+				KeyID:      "kmulti",
+				SecretHash: auth.HashSecret("secret", serverSecret),
+				Kind:       auth.KeyKindSecret,
+				CollectorGrants: []auth.CollectorGrant{
+					{
+						Collector:    "payments",
+						Environments: []string{"prod"},
+						Permissions:  map[auth.Permission]bool{auth.PermLogsWrite: true, auth.PermTracesWrite: true, auth.PermMetricsWrite: true},
+					},
+					{
+						Collector:    "orders",
+						Environments: []string{"prod"},
+						Permissions:  map[auth.Permission]bool{auth.PermLogsWrite: true, auth.PermTracesWrite: true, auth.PermMetricsWrite: true},
+					},
+				},
+			},
+		},
+	}
+
+	state := &recordingState{ready: true, healthy: true}
+	srv := NewGRPCServer(GRPCConfig{
+		Enabled:              true,
+		Port:                 "127.0.0.1:0",
+		MaxConcurrentStreams: 100,
+		MaxRecvMsgSize:       4 * 1024 * 1024,
+		MaxSendMsgSize:       4 * 1024 * 1024,
+	}, state).
+		WithAuth(store, nil, serverSecret).
+		WithCollectors([]string{"payments", "orders"})
+	// Intentionally leave defaultCollector empty to verify single-grant inference.
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Start(ctx) }()
+	require.Eventually(t, func() bool { return srv.IsReady() && srv.lis != nil }, 3*time.Second, 20*time.Millisecond)
+	defer func() { _ = srv.Stop(context.Background()) }()
+
+	conn, err := grpc.NewClient(srv.lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	logsClient := collectorlogsv1.NewLogsServiceClient(conn)
+	traceClient := collectortracev1.NewTraceServiceClient(conn)
+	metricsClient := collectormetricsv1.NewMetricsServiceClient(conn)
+
+	singleCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer lz_sec_live_ksingle_secret",
+		"x-loza-env", "prod",
+	))
+	// Single-grant key succeeds on Logs, Traces, and Metrics without x-loza-collector metadata.
+	_, err = logsClient.Export(singleCtx, &collectorlogsv1.ExportLogsServiceRequest{})
+	require.NoError(t, err)
+	_, err = traceClient.Export(singleCtx, &collectortracev1.ExportTraceServiceRequest{})
+	require.NoError(t, err)
+	_, err = metricsClient.Export(singleCtx, &collectormetricsv1.ExportMetricsServiceRequest{})
+	require.NoError(t, err)
+
+	// Single-grant key cannot write to another collector via x-loza-collector.
+	crossCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer lz_sec_live_ksingle_secret",
+		"x-loza-collector", "orders",
+		"x-loza-env", "prod",
+	))
+	_, err = logsClient.Export(crossCtx, &collectorlogsv1.ExportLogsServiceRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	// Traces-only and metrics-only scoped keys honor PermTracesWrite and PermMetricsWrite.
+	traceOnlyCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer lz_sec_live_ktraceonly_secret",
+		"x-loza-env", "prod",
+	))
+	_, err = traceClient.Export(traceOnlyCtx, &collectortracev1.ExportTraceServiceRequest{})
+	require.NoError(t, err)
+	_, err = metricsClient.Export(traceOnlyCtx, &collectormetricsv1.ExportMetricsServiceRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	metricOnlyCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer lz_sec_live_kmetriconly_secret",
+		"x-loza-env", "prod",
+	))
+	_, err = metricsClient.Export(metricOnlyCtx, &collectormetricsv1.ExportMetricsServiceRequest{})
+	require.NoError(t, err)
+	_, err = traceClient.Export(metricOnlyCtx, &collectortracev1.ExportTraceServiceRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	// Multi-grant key without x-loza-collector is rejected as ambiguous; with x-loza-collector succeeds.
+	multiAmbiguousCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer lz_sec_live_kmulti_secret",
+		"x-loza-env", "prod",
+	))
+	_, err = traceClient.Export(multiAmbiguousCtx, &collectortracev1.ExportTraceServiceRequest{})
+	require.Equal(t, codes.PermissionDenied, status.Code(err))
+
+	multiExplicitCtx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "Bearer lz_sec_live_kmulti_secret",
+		"x-loza-collector", "orders",
+		"x-loza-env", "prod",
+	))
+	_, err = traceClient.Export(multiExplicitCtx, &collectortracev1.ExportTraceServiceRequest{})
+	require.NoError(t, err)
+}

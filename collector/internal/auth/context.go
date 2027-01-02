@@ -1,6 +1,9 @@
 package auth
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 type authContextKey struct{}
 
@@ -139,22 +142,49 @@ func (ac *AuthContext) AuthorizesCollector(collector, environment string, permis
 	return false
 }
 
-// HasIngestWritePermission reports whether ac holds event or log write
-// permission. Role-bound credentials must satisfy their expanded role
-// permissions; roleless collector-scoped grants may satisfy write access
+// SingleCollectorGrant returns the unique collector name when CollectorGrants
+// references exactly one non-empty collector, or ("", false) otherwise.
+func (ac *AuthContext) SingleCollectorGrant() (string, bool) {
+	if ac == nil || len(ac.CollectorGrants) == 0 {
+		return "", false
+	}
+	var unique string
+	for _, grant := range ac.CollectorGrants {
+		name := strings.TrimSpace(grant.Collector)
+		if name == "" {
+			continue
+		}
+		if unique == "" {
+			unique = name
+		} else if unique != name {
+			return "", false
+		}
+	}
+	if unique == "" {
+		return "", false
+	}
+	return unique, true
+}
+
+// HasIngestWritePermission reports whether ac holds event, log, trace, or
+// metric write permission. Role-bound credentials must satisfy their expanded
+// role permissions; roleless collector-scoped grants may satisfy write access
 // through their explicit collector grant permissions.
 func HasIngestWritePermission(ac *AuthContext) bool {
 	if ac == nil {
 		return false
 	}
-	if ac.HasAnyPermission(PermEventsWrite, PermLogsWrite) {
+	if ac.HasAnyPermission(PermEventsWrite, PermLogsWrite, PermTracesWrite, PermMetricsWrite) {
 		return true
 	}
 	if len(ac.Roles) > 0 {
 		return false
 	}
 	for _, grant := range ac.CollectorGrants {
-		if grant.Permissions[PermEventsWrite] || grant.Permissions[PermLogsWrite] {
+		if grant.Permissions[PermEventsWrite] ||
+			grant.Permissions[PermLogsWrite] ||
+			grant.Permissions[PermTracesWrite] ||
+			grant.Permissions[PermMetricsWrite] {
 			return true
 		}
 	}

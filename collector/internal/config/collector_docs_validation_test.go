@@ -79,6 +79,8 @@ func TestCollectorDocsYAMLBlocksLoadStrictly(t *testing.T) {
 		"docs/configuration.md",
 		"docs/collector-operations.md",
 		"docs/deployment.md",
+		"docs/migration-guide.md",
+		"docs/otlp-ingestion.md",
 		"skills/loza-collector.md",
 		"collector/docs/sink-reference.md",
 	}
@@ -230,7 +232,6 @@ func TestCollectorDocsEnvVarsMatchRuntime(t *testing.T) {
 		"LOZA_LOGGING_LEVEL",
 		"LOZA_RELIABILITY_MODE",
 		"COLLECTOR_SERVER_PORT",
-		"COLLECTOR_GRPC_PORT",
 		"COLLECTOR_GRAPHQL_PORT",
 		"COLLECTOR_METRICS_PORT",
 		"LOZA_COLLECTOR_CONFIG",
@@ -369,6 +370,46 @@ func TestCollectorDocsNoStaleRoutesPortsOrKeys(t *testing.T) {
 					t.Errorf("%s:%d: contains stale reference %q", relPath, i+1, bad)
 				}
 			}
+		}
+	}
+}
+
+func TestCollectorDocsMigrationGuideNoInvalidReferences(t *testing.T) {
+	repoRoot := collectorDocsRepoRoot(t)
+	relPath := "docs/migration-guide.md"
+	raw, err := os.ReadFile(filepath.Join(repoRoot, relPath))
+	if err != nil {
+		t.Fatalf("read %s: %v", relPath, err)
+	}
+	content := string(raw)
+
+	forbidden := []struct {
+		label string
+		re    *regexp.Regexp
+	}{
+		{label: "loza import", re: regexp.MustCompile(`(?i)\bloza\s+import\b`)},
+		{label: "event_type", re: regexp.MustCompile(`\bevent_type\b`)},
+		{label: "service_name", re: regexp.MustCompile(`\bservice_name\b`)},
+		{label: "delivery_policy", re: regexp.MustCompile(`\bdelivery_policy\b`)},
+		{label: "datadog", re: regexp.MustCompile(`(?i)\bdatadog\b`)},
+	}
+	for i, line := range strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n") {
+		for _, bad := range forbidden {
+			if bad.re.MatchString(line) {
+				t.Errorf("%s:%d: contains forbidden migration-guide reference %q", relPath, i+1, bad.label)
+			}
+		}
+	}
+
+	blocks := extractMarkdownYAMLBlocks(t, relPath, content)
+	if len(blocks) == 0 {
+		t.Fatalf("%s: expected at least one YAML block", relPath)
+	}
+	for _, block := range blocks {
+		var cfg Config
+		if err := Load([]byte(block.Content), &cfg); err != nil {
+			t.Errorf("%s:%d: migration guide YAML block failed strict config.Load: %v\n---\n%s",
+				relPath, block.StartLine, err, block.Content)
 		}
 	}
 }

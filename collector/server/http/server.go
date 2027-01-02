@@ -74,6 +74,7 @@ type CollectorRouteMode uint8
 const (
 	CanonicalCollectorRoute CollectorRouteMode = iota
 	LegacyCollectorRoute
+	OTLPRootCollectorRoute
 )
 
 // CollectorRouteProtector authorizes a route after resolving its collector.
@@ -201,6 +202,33 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute := func(method, pattern string, h http.Handler, routePerm, collectorPerm string) {
 		registerDataRoute(method, pattern, h, h, routePerm, collectorPerm)
 	}
+	resolveOTLPRootCollector := func(r *http.Request) (string, bool) {
+		if collector := strings.TrimSpace(r.Header.Get("X-Loza-Collector")); collector != "" {
+			return collector, true
+		}
+		if ac := auth.GetAuthContext(r.Context()); ac != nil {
+			if collector, ok := ac.SingleCollectorGrant(); ok {
+				return collector, true
+			}
+		}
+		if defaultCollector != "" {
+			return defaultCollector, true
+		}
+		return "", false
+	}
+	otlpDataRoute := func(method, pattern string, h http.Handler, collectorPerm string) {
+		wrap := func(resolve CollectorResolver, mode CollectorRouteMode) http.Handler {
+			if collectorProtect != nil {
+				return collectorProtect(h, collectorPerm, resolve, mode)
+			}
+			return h
+		}
+		register(method+" /collectors/{collector}"+pattern, wrap(func(r *http.Request) (string, bool) {
+			collector := strings.TrimSpace(r.PathValue("collector"))
+			return collector, collector != ""
+		}, CanonicalCollectorRoute))
+		register(method+" "+pattern, wrap(resolveOTLPRootCollector, OTLPRootCollectorRoute))
+	}
 	globalRoute := func(method, pattern string, legacy http.Handler, routePerm, collectorPerm string) {
 		registerDataRoute(method, pattern, http.HandlerFunc(scopedOperationUnsupported), rejectScopedPrincipal(legacy), routePerm, collectorPerm)
 	}
@@ -214,10 +242,10 @@ func BuildMux(ingestPath, healthPath, readyPath, metricsPath string, metricsEnab
 	dataRoute("POST", "/events/batch", http.HandlerFunc(handlers.HandleIngest), "events:write", "events:write")
 	dataRoute("POST", "/events/ndjson", http.HandlerFunc(handlers.HandleIngest), "events:write", "events:write")
 	dataRoute("POST", "/validate", http.HandlerFunc(handlers.HandleValidate), "schema:read", "events:read")
-	dataRoute("POST", "/otlp/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
-	dataRoute("POST", "/v1/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write", "logs:write")
-	dataRoute("POST", "/v1/traces", http.HandlerFunc(handlers.HandleOTLPTraces), "traces:write", "traces:write")
-	dataRoute("POST", "/v1/metrics", http.HandlerFunc(handlers.HandleOTLPMetrics), "metrics:write", "metrics:write")
+	otlpDataRoute("POST", "/otlp/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write")
+	otlpDataRoute("POST", "/v1/logs", http.HandlerFunc(handlers.HandleOTLPLogs), "logs:write")
+	otlpDataRoute("POST", "/v1/traces", http.HandlerFunc(handlers.HandleOTLPTraces), "traces:write")
+	otlpDataRoute("POST", "/v1/metrics", http.HandlerFunc(handlers.HandleOTLPMetrics), "metrics:write")
 
 	// ── Public (no auth) ─────────────────────────────────────────────────
 	// Custom health/ready paths are registered at the end of BuildMux so

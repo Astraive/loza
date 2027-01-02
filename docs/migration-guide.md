@@ -36,436 +36,353 @@ All four LOZA SDKs (Go, Python, Rust, and JavaScript) now follow the unified con
 
 ---
 
-## LOZA v0.0.1 Migration Guide
+## Upgrading LOZA Collector Configuration
 
-## For Existing LOZA Users
+LOZA Collector uses strict YAML decoding (`KnownFields(true)`): unknown or mistyped YAML keys fail fast at startup so security settings are never silently ignored.
 
-### Upgrade from Pre-Release (v0.x) to v0.0.1
+### Baseline Production Collector Configuration
 
-If you've been using LOZA pre-release versions, follow these steps to upgrade safely.
+Use `collector.addr`, `collector.server.http`, `collector.server.grpc`, `storage.primary`, `duckdb.path`, `retention`, `privacy`, and `auth` with environment-backed secrets:
 
-#### 1. Backup Your Data
-
-```bash
-# DuckDB backup
-cp ~/.loza/events.db ~/.loza/events.db.backup-v0
-
-# PostgreSQL backup
-pg_dump -h localhost -U loza loza_events | gzip > loza_backup_v0.sql.gz
-
-# Stop running collector
-systemctl stop loza-collector
-```
-
-#### 2. Configuration Updates
-
-**Before (v0.x)**:
 ```yaml
 collector:
-  port: 9308
-storage:
-  backend: "duckdb"
-  path: "/data/events.db"
-```
+  addr: ":9308"
+  server:
+    http:
+      enabled: true
+      addr: ":9308"
+    grpc:
+      enabled: true
+      port: ":9309"
 
-**After (v0.0.1)**:
-```yaml
-collector:
-  http_listen: "0.0.0.0:9308"
 storage:
-  type: "duckdb"
-  path: "/data/events.db"
+  primary: duckdb
+  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
 
-# NEW: Retention policy
+duckdb:
+  path: /data/loza.db
+  table: events
+  store_raw: true
+
 retention:
   enabled: true
   days: 30
-  max_size_gb: 0  # Disabled by default
+  max_size: 0
 
-# NEW: Privacy settings
 privacy:
-  enabled: true
-  mode: "warn"
+  mode: warn
+  collector_redaction: true
 
-# NEW: Auth settings (see docs/authentication.md)
 auth:
   enabled: true
-  api_key: "${LOZA_API_KEY}"
+  server_secret: "${COLLECTOR_AUTH_SERVER_SECRET}"
+  cache_ttl: 5m
+  negative_cache_ttl: 30s
+  keys:
+    - name: collector-ingest
+      key_id: kingest
+      secret_env: COLLECTOR_INGEST_KEY_SECRET
+      kind: sec
+      mode: private
+      roles:
+        - collector_ingest_server
+    - name: collector-admin
+      key_id: kadmin
+      secret_env: COLLECTOR_ADMIN_KEY_SECRET
+      kind: sec
+      mode: private
+      roles:
+        - project_admin
 ```
 
-#### 3. Update SDKs
+### Validate Configuration and Event Flow
+
+Before restarting production services, validate your YAML configuration and verify end-to-end ingestion:
 
 ```bash
-# Go
-go get github.com/astraive/loza/sdks/go@v0.0.1
+# Validate collector YAML strictly before starting
+loza-collector config validate -c /etc/loza/loza.yaml
 
-# Python
-pip install --upgrade loza==0.2.0
+# Check collector health and status
+curl http://127.0.0.1:9308/health
+loza status
 
-# Rust
-cargo update loza --allow-prerelease
+# Emit a test event and query stored events using real schema columns
+loza emit --event upgrade.test --service checkout
+loza query --sql "SELECT event_name, service, timestamp FROM events WHERE event_name = 'upgrade.test' LIMIT 10"
 ```
 
-#### 4. Data Migration
-
-**No automatic data migration required** - v0.0.1 is compatible with v0.x event schemas.
-
-However, if you're upgrading storage backends:
+### Backing Up Storage
 
 ```bash
-# Export from DuckDB (v0.x)
-loza query --sql "SELECT * FROM events" --format json > events_backup.jsonl
+# DuckDB backup (stop the collector first for a clean snapshot)
+cp /data/loza.db /data/loza.db.backup
 
-# Import to new backend
-loza import --file events_backup.jsonl --target postgres://localhost/loza_events_v1
+# PostgreSQL backup (when using Postgres storage/fanout)
+pg_dump -h localhost -U loza loza_events | gzip > loza_backup.sql.gz
 ```
-
-#### 5. Restart Services
-
-```bash
-# Upgrade binary
-go install github.com/astraive/loza/collector/cmd/loza-collector@v0.0.1
-go install github.com/astraive/loza/cli/cmd/loza@v0.0.1
-
-# Update config
-vi ~/.loza/loza.yaml  # Apply changes from step 2
-
-# Start collector
-systemctl start loza-collector
-
-# Verify upgrade
-loza doctor
-curl http://localhost:9308/status
-```
-
-#### 6. Verify Event Flow
-
-```bash
-# Emit test event
-loza emit --event upgrade.test --key version --value 0.2.0
-
-# Query events
-loza query --sql "SELECT * FROM events WHERE event_type = 'upgrade.test'"
-
-# Check metrics
-curl http://localhost:9308/metrics | grep collector_events_total
-```
-
-### Breaking Changes
-
-**None in v0.0.1** - All v0.x APIs are compatible.
-
-### Deprecations
-
-**None in v0.0.1** - This is the first stable release.
-
-### New in v0.0.1
-
-- ✨ **Retention Policies**: Age-based and size-based automatic deletion
-- ✨ **Privacy Enforcement**: Field-level redaction with configurable modes
-- ✨ **API Key Auth**: Authentication on all control endpoints
-- ✨ **Multi-Sink Fanout**: Deliver events to multiple backends simultaneously
-- ✨ **DLQ with Replay**: Dead Letter Queue for undeliverable events
-- ✨ **Real-Time Tailing**: Stream events in real-time with `loza tail`
-- ✨ **Distributed Collector**: Clustering support with coordinator
-- ✨ **Cardinality Budgets**: Protection against high-cardinality fields
-- ✨ **Query API**: SQL interface for querying stored events
 
 ---
 
-## For Users from Alternative Systems
+## Migrating from OpenTelemetry Pipelines
 
-### Migrating from OpenTelemetry Collector
+LOZA Collector natively ingests OpenTelemetry logs, traces, and metrics over both OTLP/HTTP (`:9308`) and OTLP/gRPC (`:9309`, enabled by default). You can point existing OpenTelemetry SDKs or an OpenTelemetry Collector directly at LOZA without rewriting instrumentation. See [OTLP Ingestion](otlp-ingestion.md) for full protocol details.
 
-LOZA complements OpenTelemetry by providing event-centric (vs. signal-centric) observability.
+### Coexisting with an OpenTelemetry Collector
 
-#### Architecture Comparison
+Keep LOZA on its canonical ports (`:9308` HTTP, `:9309` gRPC) alongside a local OpenTelemetry Collector (`:4317` / `:4318`), or override LOZA's gRPC port with `COLLECTOR_GRPC_PORT=:4317` when replacing the OTel Collector directly.
 
-| Aspect | OpenTelemetry | LOZA |
-|--------|------|------|
-| Focus | Signals (traces, metrics, logs) | Business events (operation-centric) |
-| Schema | Flexible (any attributes) | Structured (canonical schema) |
-| Delivery | Push/Pull | HTTP/Kafka (push) |
-| Processing | Extensive (filtering, sampling, etc.) | Privacy, validation, enrichment |
-| Retention | Via storage backend | Built-in policies |
-
-#### Coexistence
-
-LOZA and OpenTelemetry can run in parallel:
+To store events in DuckDB and simultaneously forward them to an upstream OTLP endpoint using `fanout.outputs`:
 
 ```yaml
-# Collector config with both
-otlp:
-  enabled: true
-  grpc_port: 4317
-  http_port: 4318
-
 collector:
-  http_listen: "0.0.0.0:9308"
-  
-sinks:
-  - name: "otel"
-    type: "otlp"
-    otlp:
-      endpoint: "otel-collector:4317"
-  
-  - name: "loza"
-    type: "duckdb"
-    duckdb:
-      path: "/data/loza-events.db"
+  addr: ":9308"
+  server:
+    http:
+      enabled: true
+      addr: ":9308"
+    grpc:
+      enabled: true
+      port: ":9309"
+
+storage:
+  primary: duckdb
+  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
+
+duckdb:
+  path: /data/loza.db
+  table: events
+  store_raw: true
+
+fanout:
+  outputs:
+    - name: primary-duckdb
+      role: primary
+      type: duckdb
+      enabled: true
+      duckdb:
+        path: /data/loza.db
+    - name: upstream-otlp
+      role: secondary
+      type: otlp
+      enabled: true
+      otlp:
+        endpoint: otel-collector:4317
+        protocol: grpc
+        insecure: true
+        timeout: 5s
+  delivery:
+    policy: require_primary
 ```
 
-#### SDK Migration Path
+### Pointing OpenTelemetry SDKs at LOZA
 
-**From OpenTelemetry Python SDK**:
-```python
-# Before (OpenTelemetry)
-from opentelemetry import trace
-tracer = trace.get_tracer(__name__)
-with tracer.start_as_current_span("operation"):
-    pass
+```bash
+# OTLP/gRPC (default port :9309, or :4317 with COLLECTOR_GRPC_PORT=:4317)
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9309
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer ${LOZA_API_KEY},x-loza-env=prod"
 
-# After (LOZA)
-from loza import start_event
-with start_event("operation.complete") as event:
-    event.enrich("duration_ms", 1234)
-    event.enrich("status", "success")
+# OTLP/HTTP (uses standard /v1/logs, /v1/traces, /v1/metrics routes)
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9308
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${LOZA_API_KEY},X-Loza-Env=prod"
 ```
 
-### Migrating from Datadog
+---
 
-Move event ingestion and querying to LOZA, while keeping Datadog for other signals.
+## Migrating from Honeycomb
 
-#### Dual Ingestion (Gradual Migration)
+Teams running OpenTelemetry SDKs against Honeycomb can switch to LOZA by updating only the OTLP endpoint and headers—no application URL prefix changes are required.
+
+### Header Mapping
+
+| Honeycomb Header | LOZA Equivalent | Notes |
+|------------------|-----------------|-------|
+| `x-honeycomb-team` | `Authorization: Bearer <LOZA_API_KEY>` | Collector API key or opaque Bearer token |
+| `x-honeycomb-dataset` | `X-Loza-Collector: <slug>` (optional for single-grant keys) | Omitted automatically when the key has a single collector grant |
+| — | `X-Loza-Env: <env>` | Required for collector-scoped keys with `allowed_envs` |
+
+### Multi-Collector Configuration for Honeycomb Datasets
+
+Map each Honeycomb dataset to a LOZA collector slug and issue collector-scoped API keys:
 
 ```yaml
-# Day 1: Ingest to both
-sinks:
-  - name: "datadog"
-    type: "datadog"
-    datadog:
-      api_key: "${DATADOG_API_KEY}"
-      site: "datadoghq.com"
-  
-  - name: "loza"
-    type: "duckdb"
-    duckdb:
-      path: "/data/loza-events.db"
+collector:
+  addr: ":9308"
+  server:
+    http:
+      enabled: true
+      addr: ":9308"
+    grpc:
+      enabled: true
+      port: ":9309"
 
-delivery_policy:
-  require_all: true  # Success only if both succeed
+storage:
+  primary: duckdb
+  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
+
+duckdb:
+  path: /data/loza.db
+  table: events
+  store_raw: true
+
+auth:
+  enabled: true
+  server_secret: "${COLLECTOR_AUTH_SERVER_SECRET}"
+  cache_ttl: 5m
+  negative_cache_ttl: 30s
+  collectors:
+    - slug: payments
+    - slug: checkout
+  keys:
+    - name: payments-otlp
+      key_id: kpayotlp
+      secret_env: PAYMENTS_OTLP_KEY_SECRET
+      kind: sec
+      mode: private
+      collector: payments
+      permissions:
+        - logs:write
+        - traces:write
+        - metrics:write
+      allowed_envs:
+        - prod
 ```
 
-#### Query Translation
+With this configuration, requests sent to `/v1/logs`, `/v1/traces`, `/v1/metrics`, or OTLP gRPC (`:9309`) using the `payments-otlp` key automatically resolve to the `payments` collector without setting `X-Loza-Collector`. Keys with grants to multiple collectors must include `X-Loza-Collector` (or `x-loza-collector` gRPC metadata).
 
-**Datadog Query**:
-```
-@service.name:my-app @status:error
-| stats count by @event_type
-```
+### Query Translation (Honeycomb to LOZA SQL)
 
-**LOZA Query** (equivalent):
-```sql
-SELECT 
-  event_type,
-  COUNT(*) as count
-FROM events
-WHERE service_name = 'my-app' 
-  AND status = 'error'
-GROUP BY event_type
-```
+Default DuckDB schema columns are defined in `collector/loza-collector.defaults.yaml` (`event_id`, `timestamp`, `event_name`, `level`, `status_code`, `outcome`, `service`, `user_id`, `trace_id`, `span_id`, `request_id`, `duration_ms`, `http_method`, `http_path`, `http_status`, `error_type`, `error_stack`).
 
-### Migrating from Elastic
+**Honeycomb Query:**
 
-LOZA provides structured event storage; Elastic provides full-text search.
-
-#### Architecture
-
-```
-Applications
-    ↓
-[LOZA Collector] ← Canonical events
-    ↓
-  ┌─┴─┐
-  ↓   ↓
-DuckDB  Elasticsearch
- (Query) (Full-text search)
-```
-
-#### Setup
-
-```yaml
-sinks:
-  - name: "duckdb"
-    type: "duckdb"
-    duckdb:
-      path: "/data/loza-events.db"
-  
-  - name: "elasticsearch"
-    type: "elasticsearch"
-    elasticsearch:
-      endpoints: ["http://localhost:9200"]
-      index: "loza-events"
-```
-
-#### Query Examples
-
-**LOZA (Structured Query)**:
-```sql
-SELECT * FROM events 
-WHERE error_code = 'ECONNREFUSED' 
-  AND timestamp > now() - INTERVAL 1 HOUR
-```
-
-**Elasticsearch (Full-text search)**:
-```json
-{
-  "query": {
-    "bool": {
-      "must": [
-        {"match": {"error_message": "connection refused"}},
-        {"range": {"timestamp": {"gte": "now-1h"}}}
-      ]
-    }
-  }
-}
-```
-
-### Migrating from Honeycomb
-
-Honeycomb is an event-centric observability platform. LOZA is a lightweight alternative for on-premise deployments.
-
-#### Event Model Comparison
-
-| Aspect | Honeycomb | LOZA |
-|--------|-----------|------|
-| Events | Flexible (any JSON) | Structured (v1 schema) |
-| Cardinality | Unlimited | Budgeted (configurable) |
-| Retention | Cloud-managed | Configurable policies |
-| Query | Honeycomb syntax | SQL |
-| Cost | Per-GB ingested | Flat infrastructure |
-
-#### SDK Migration
-
-**From Honeycomb SDK**:
-```python
-# Before
-import beeline
-beeline.init(dataset='my-dataset', write_key='xxx')
-beeline.tracer.add_trace_field('user_id', 123)
-
-# After
-from loza import start_event
-event = start_event('user.action')
-event.enrich('user_id', 123)
-event.finish()
-event.emit()
-```
-
-#### Query Translation
-
-**Honeycomb Query**:
-```
+```text
 QUERY user.action
-  WHERE status = 'error'
-  | COUNT by error_code
+  WHERE outcome = 'error'
+  | COUNT by error_type
   | TOPK(10)
 ```
 
-**LOZA Query** (equivalent):
+**LOZA SQL Equivalent:**
+
 ```sql
-SELECT 
-  error_code, 
-  COUNT(*) as count
+SELECT
+  error_type,
+  COUNT(*) AS count
 FROM events
-WHERE event_type = 'user.action'
-  AND status = 'error'
-GROUP BY error_code
+WHERE event_name = 'user.action'
+  AND outcome = 'error'
+GROUP BY error_type
 ORDER BY count DESC
-LIMIT 10
+LIMIT 10;
+```
+
+**Service Breakdown Query:**
+
+```sql
+SELECT
+  event_name,
+  COUNT(*) AS count
+FROM events
+WHERE service = 'checkout'
+  AND outcome = 'error'
+GROUP BY event_name
+ORDER BY count DESC;
 ```
 
 ---
 
-## General Migration Checklist
+## Migrating from Elastic / Loki
 
-- [ ] Back up all existing event data
-- [ ] Update collector configuration file
-- [ ] Update all SDK versions across applications
-- [ ] Test event emission in development environment
-- [ ] Verify query functionality against migrated data
-- [ ] Update any alerting/dashboards for new metric names
-- [ ] Run full system integration tests
-- [ ] Perform canary deployment (1-2% traffic)
-- [ ] Monitor metrics and error rates during rollout
-- [ ] Complete gradual rollout (100% traffic)
-- [ ] Archive old configuration/data for compliance
+LOZA stores structured events in DuckDB (or Postgres/ClickHouse) and can fan out logs to Loki for parallel full-text log search:
 
-## Common Issues During Migration
+```yaml
+storage:
+  primary: duckdb
+  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
 
-### Issue: Auth Failures After Upgrade
+duckdb:
+  path: /data/loza.db
+  table: events
+  store_raw: true
 
-**Symptom**: `401 Unauthorized` on collector endpoints
-
-**Solution**:
-```bash
-# Check if auth is enabled
-curl http://localhost:9308/status
-
-# If auth is required, set API key
-export LOZA_API_KEY="sk_prod_xxx"
-loza query --sql "SELECT 1"
+fanout:
+  outputs:
+    - name: primary-duckdb
+      role: primary
+      type: duckdb
+      enabled: true
+      duckdb:
+        path: /data/loza.db
+    - name: loki-secondary
+      role: secondary
+      type: loki
+      enabled: true
+      loki:
+        url: http://localhost:3100/loki/api/v1/push
+        timeout: 5s
+  delivery:
+    policy: require_primary
 ```
 
-### Issue: Retention Policy Deletes Too Much Data
+---
 
-**Symptom**: Events older than expected are being deleted
+## Migration Checklist
 
-**Solution**:
+- [ ] Back up existing event databases before upgrading
+- [ ] Validate collector YAML with `loza-collector config validate -c <path>`
+- [ ] Verify OTLP HTTP (`:9308`) and OTLP gRPC (`:9309`) endpoints with a staging service
+- [ ] Confirm collector-scoped API keys and `X-Loza-Env` headers match `auth.collectors`
+- [ ] Verify SQL/LQL queries use canonical columns (`event_name`, `service`, `outcome`, `error_type`, `timestamp`)
+- [ ] Roll out gradually (canary -> 100% traffic) while monitoring `/metrics`
+
+## Troubleshooting
+
+### `401 Unauthorized` on Ingest or Query
+
+Verify that `Authorization: Bearer <token>` is set and that the key's `allowed_envs` matches `X-Loza-Env`:
+
+```bash
+curl http://127.0.0.1:9308/health
+export LOZA_API_KEY="lz_sec_live_kingest_${COLLECTOR_INGEST_KEY_SECRET}"
+loza query --sql "SELECT COUNT(*) FROM events"
+```
+
+### `403 Forbidden` on Root `/v1/logs`, `/v1/traces`, or `/v1/metrics`
+
+In multi-collector mode (`auth.collectors` configured with `auth.default_collector` empty), root OTLP endpoints require an unambiguous, authorized collector:
+
+1. If the API key has grants for more than one collector, pass `X-Loza-Collector: <slug>` (or `x-loza-collector` gRPC metadata).
+2. Ensure the key's `permissions` include the matching signal permission (`logs:write`, `traces:write`, or `metrics:write`).
+3. Ensure `X-Loza-Env` matches one of the key's `allowed_envs`.
+
+### Retention Deletes Data Too Early
+
+Adjust `retention.days` and `retention.max_size` (bytes, `0` disables size-based deletion):
+
 ```yaml
-# Increase retention window
 retention:
   enabled: true
-  days: 60       # Increase from 30
-  max_size_gb: 0 # Disable size-based deletion
+  days: 60
+  max_size: 0
 ```
 
-### Issue: High Memory Usage
+### Slow Queries on Large DuckDB Tables
 
-**Symptom**: Collector process consuming 5GB+ RAM
+Filter by `timestamp` and indexed/projected columns (`event_name`, `service`, `trace_id`) and inspect the query plan:
 
-**Solution**:
 ```bash
-# Reduce buffer/batch sizes
-export LOZA_BATCH_SIZE=500
-export LOZA_BUFFER_SIZE=10000
-systemctl restart loza-collector
-
-# Monitor memory usage
-curl http://localhost:9308/metrics | grep memory
-```
-
-### Issue: Slow Queries After Migration
-
-**Symptom**: `SELECT * FROM events` takes >10 seconds
-
-**Solution**:
-```bash
-# Add indexes to storage backend
-loza query --sql "CREATE INDEX idx_timestamp ON events(timestamp)"
-loza query --sql "CREATE INDEX idx_event_type ON events(event_type)"
-
-# Analyze query plan
-loza query --sql "EXPLAIN SELECT * FROM events LIMIT 1000"
+loza query --sql "EXPLAIN SELECT event_name, service, duration_ms FROM events WHERE service = 'checkout' LIMIT 100"
 ```
 
 ---
 
-## Support
+## Related Documentation
 
-- **Documentation**: https://docs.loza.dev
-- **GitHub Issues**: https://github.com/astraive/loza/issues
-- **Discussion**: https://github.com/astraive/loza/discussions
-- **Community Slack**: [Join](https://loza-community.slack.com)
-
-**Need Help?** Create an issue on GitHub with migration details and we'll assist you.
+- [OTLP Ingestion](otlp-ingestion.md)
+- [Configuration Reference](configuration.md)
+- [Authentication](authentication.md)
+- [Authorization](authorization.md)
+- [Port Map](ports.md)

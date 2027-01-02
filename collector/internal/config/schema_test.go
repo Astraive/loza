@@ -27,7 +27,7 @@ func TestServerConfigDefaults(t *testing.T) {
 	assert.Equal(t, 5*time.Second, cfg.Collector.Server.HTTP.ReadHeaderTimeout)
 	assert.Equal(t, int64(10*1024*1024), cfg.Collector.Server.HTTP.MaxBodyBytes)
 
-	assert.False(t, cfg.Collector.Server.GRPC.Enabled)
+	assert.True(t, cfg.Collector.Server.GRPC.Enabled)
 	assert.Equal(t, ":9309", cfg.Collector.Server.GRPC.Port)
 	assert.Equal(t, 1000, cfg.Collector.Server.GRPC.MaxConnections)
 	assert.Equal(t, 100, cfg.Collector.Server.GRPC.MaxConcurrentStreams)

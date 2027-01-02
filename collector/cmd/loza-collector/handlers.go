@@ -748,12 +748,20 @@ func (s *collectorState) handleIngestBatch(ctx context.Context, rawEvents [][]by
 				}
 			}
 			if scope.Name == "" {
+				if inferred, ok := ac.SingleCollectorGrant(); ok {
+					scope.Name = inferred
+				}
+			}
+			if scope.Name == "" {
 				scope.Name = strings.TrimSpace(cfg.authDefaultCollector)
 			}
 		}
-		if scoped || len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "") {
+		requireCollectorGrant := len(ac.CollectorGrants) > 0 || explicitCollector || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "")
+		if requireCollectorGrant {
 			if !ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermEventsWrite) &&
-				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) {
+				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermLogsWrite) &&
+				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermTracesWrite) &&
+				!ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermMetricsWrite) {
 				return resp, status.Error(codes.PermissionDenied, "collector scope not permitted for this key")
 			}
 			scoped = true

@@ -111,6 +111,10 @@ func loadCollectorConfigFromArgs(args []string) (collectorConfig, error) {
 		fc.Collector.Addr = "127.0.0.1:9308"
 		fc.Collector.Server.HTTP.Addr = "127.0.0.1:9308"
 		fc.Collector.Server.HTTP.DevAllowLocalhostOrigins = true
+		fc.Collector.Server.GRPC.Enabled = true
+		if strings.TrimSpace(os.Getenv("COLLECTOR_GRPC_PORT")) == "" && !set["c"] {
+			fc.Collector.Server.GRPC.Port = "127.0.0.1:9309"
+		}
 		fc.Auth.Enabled = false
 		fc.Auth.ServerSecret = ""
 		fc.Auth.Value = ""
@@ -345,6 +349,7 @@ func applyEnvOverrides(fc *fileConfig) error {
 	}
 
 	setString("COLLECTOR_ADDR", &fc.Collector.Addr)
+	setString("COLLECTOR_GRPC_PORT", &fc.Collector.Server.GRPC.Port)
 	if err := setDuration("COLLECTOR_READ_HEADER_TIMEOUT", &fc.Collector.ReadHeaderTimeout); err != nil {
 		return err
 	}
@@ -932,6 +937,7 @@ func resolveCollectorPermissions(raw []string, field string) ([]auth.Permission,
 		switch permission {
 		case auth.PermEventsRead, auth.PermEventsWrite, auth.PermEventsDelete,
 			auth.PermLogsRead, auth.PermLogsWrite, auth.PermLogsEdit, auth.PermLogsDelete,
+			auth.PermTracesWrite, auth.PermMetricsWrite,
 			auth.PermProjectAdmin:
 		default:
 			return nil, fmt.Errorf("%s[%d] is not a collector grant permission", field, permissionIndex)

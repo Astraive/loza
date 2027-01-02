@@ -850,3 +850,189 @@ func TestHandleOTLPBodySizeLimitAndInvalidGzip(t *testing.T) {
 		t.Fatalf("empty OTLP request status = %d, want 200", rec.Code)
 	}
 }
+
+func TestRootOTLPEndpointsMultiCollectorRoutingAndAuth(t *testing.T) {
+	serverSecret := []byte("root-otlp-multi-collector-secret")
+	singleGrantKey := "lz_sec_live_ksingle_secret1"
+	multiGrantKey := "lz_sec_live_kmulti_secret2"
+	tracesOnlyKey := "lz_sec_live_ktraces_secret3"
+
+	store := &memoryKeyStore{keys: make(map[string]*auth.KeyRecord)}
+	for _, rec := range []*auth.KeyRecord{
+		{
+			ID:         "id_single",
+			OrgID:      "org_1",
+			ProjectID:  "proj_1",
+			KeyID:      "ksingle",
+			SecretHash: auth.HashSecret("secret1", serverSecret),
+			Kind:       auth.KeyKindSecret,
+			// Roleless collector-scoped key (canonical multi-collector key model).
+			CollectorGrants: []auth.CollectorGrant{{
+				Collector:    "payments",
+				Environments: []string{"prod"},
+				Permissions: map[auth.Permission]bool{
+					auth.PermLogsWrite:    true,
+					auth.PermTracesWrite:  true,
+					auth.PermMetricsWrite: true,
+				},
+			}},
+		},
+		{
+			ID:         "id_multi",
+			OrgID:      "org_1",
+			ProjectID:  "proj_1",
+			KeyID:      "kmulti",
+			SecretHash: auth.HashSecret("secret2", serverSecret),
+			Kind:       auth.KeyKindSecret,
+			CollectorGrants: []auth.CollectorGrant{
+				{
+					Collector:    "payments",
+					Environments: []string{"prod"},
+					Permissions: map[auth.Permission]bool{
+						auth.PermLogsWrite:    true,
+						auth.PermTracesWrite:  true,
+						auth.PermMetricsWrite: true,
+					},
+				},
+				{
+					Collector:    "orders",
+					Environments: []string{"prod"},
+					Permissions: map[auth.Permission]bool{
+						auth.PermLogsWrite:    true,
+						auth.PermTracesWrite:  true,
+						auth.PermMetricsWrite: true,
+					},
+				},
+			},
+		},
+		{
+			ID:         "id_traces",
+			OrgID:      "org_1",
+			ProjectID:  "proj_1",
+			KeyID:      "ktraces",
+			SecretHash: auth.HashSecret("secret3", serverSecret),
+			Kind:       auth.KeyKindSecret,
+			CollectorGrants: []auth.CollectorGrant{{
+				Collector:    "payments",
+				Environments: []string{"prod"},
+				Permissions: map[auth.Permission]bool{
+					auth.PermTracesWrite: true,
+				},
+			}},
+		},
+	} {
+		if err := store.CreateKey(rec); err != nil {
+			t.Fatalf("create key %s: %v", rec.KeyID, err)
+		}
+	}
+
+	cfg := testCollectorConfig()
+	cfg.authEnabled = true
+	cfg.authDefaultCollector = ""
+	cfg.authCollectors = []string{"payments", "orders"}
+	cfg.schemaMode = "enforce"
+	cfg.schemaSchemaVersion = "v1"
+	cfg.schemaEventVersion = "v1"
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:          cfg,
+		ingestSink:   sink,
+		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
+		keyStore:     store,
+		keyCache:     auth.NewMemoryKeyCache(time.Minute, time.Minute),
+		serverSecret: serverSecret,
+	}
+	defer state.keyCache.Close()
+	state.ready.Store(true)
+	mux := buildMux(state)
+
+	logsPayload := `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"pay"}}]},"scopeLogs":[{"logRecords":[{"severityText":"INFO","body":{"stringValue":"pay.ok"}}]}]}]}`
+	tracesPayload := `{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"pay"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","name":"pay.charge","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000010000000"}]}]}]}`
+	metricsPayload := `{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"pay"}}]},"scopeMetrics":[{"metrics":[{"name":"pay.count","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asInt":"1"}]}}]}]}]}`
+
+	endpoints := []struct {
+		path string
+		body string
+	}{
+		{path: "/v1/logs", body: logsPayload},
+		{path: "/otlp/logs", body: logsPayload},
+		{path: "/v1/traces", body: tracesPayload},
+		{path: "/v1/metrics", body: metricsPayload},
+	}
+
+	doOTLP := func(path, body, key, collectorHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("X-Loza-Env", "prod")
+		req.Header.Set("Content-Type", "application/json")
+		if collectorHeader != "" {
+			req.Header.Set("X-Loza-Collector", collectorHeader)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, ep := range endpoints {
+		t.Run("single_grant_inferred_"+ep.path, func(t *testing.T) {
+			before := len(sink.events)
+			rec := doOTLP(ep.path, ep.body, singleGrantKey, "")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s single-grant inferred status = %d, want 200 body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+			if len(sink.events) != before+1 {
+				t.Fatalf("%s stored %d events, want 1", ep.path, len(sink.events)-before)
+			}
+			var stored map[string]any
+			if err := json.Unmarshal(sink.events[len(sink.events)-1], &stored); err != nil {
+				t.Fatalf("unmarshal stored event: %v", err)
+			}
+			if stored[collectorOwnershipColumn] != "payments" || stored[environmentOwnershipColumn] != "prod" {
+				t.Fatalf("%s stamped ownership = (%v, %v), want (payments, prod)", ep.path, stored[collectorOwnershipColumn], stored[environmentOwnershipColumn])
+			}
+		})
+
+		t.Run("single_grant_cross_collector_header_403_"+ep.path, func(t *testing.T) {
+			rec := doOTLP(ep.path, ep.body, singleGrantKey, "orders")
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s cross-collector header status = %d, want 403 body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("multi_grant_without_header_ambiguous_403_"+ep.path, func(t *testing.T) {
+			rec := doOTLP(ep.path, ep.body, multiGrantKey, "")
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s multi-grant ambiguous status = %d, want 403 body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("multi_grant_with_header_200_"+ep.path, func(t *testing.T) {
+			before := len(sink.events)
+			rec := doOTLP(ep.path, ep.body, multiGrantKey, "orders")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s multi-grant with header status = %d, want 200 body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+			if len(sink.events) != before+1 {
+				t.Fatalf("%s stored %d events, want 1", ep.path, len(sink.events)-before)
+			}
+			var stored map[string]any
+			if err := json.Unmarshal(sink.events[len(sink.events)-1], &stored); err != nil {
+				t.Fatalf("unmarshal stored event: %v", err)
+			}
+			if stored[collectorOwnershipColumn] != "orders" || stored[environmentOwnershipColumn] != "prod" {
+				t.Fatalf("%s stamped ownership = (%v, %v), want (orders, prod)", ep.path, stored[collectorOwnershipColumn], stored[environmentOwnershipColumn])
+			}
+		})
+	}
+
+	// Traces-only scoped key succeeds on /v1/traces and is denied on /v1/logs and /v1/metrics.
+	if rec := doOTLP("/v1/traces", tracesPayload, tracesOnlyKey, ""); rec.Code != http.StatusOK {
+		t.Fatalf("traces-only key on /v1/traces status = %d, want 200 body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doOTLP("/v1/logs", logsPayload, tracesOnlyKey, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("traces-only key on /v1/logs status = %d, want 403", rec.Code)
+	}
+	if rec := doOTLP("/v1/metrics", metricsPayload, tracesOnlyKey, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("traces-only key on /v1/metrics status = %d, want 403", rec.Code)
+	}
+}
