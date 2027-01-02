@@ -55,6 +55,7 @@ class Params:
     status_code: int = 0
     service: str = ""
     version: str = ""
+    release: str = ""
     environment: str = ""
     region: str = ""
     deployment_id: str = ""
@@ -77,6 +78,7 @@ class Params:
 class EventContext:
     service: str
     params: Params
+    release: str = ""
     schema_version: str = LOZA_SPEC_VERSION
     event_version: str = LOZA_EVENT_VERSION
     event_id: str = field(default_factory=lambda: uuidv7_like("evt"))
@@ -225,12 +227,16 @@ class EventContext:
             payload["trace_id"] = self.params.trace_id or self.trace_id
         if self.params.span_id or self.span_id:
             payload["span_id"] = self.params.span_id or self.span_id
+        if self.params.parent_id or self.parent_id:
+            payload["parent_span_id"] = self.params.parent_id or self.parent_id
         if self.trace_flags or self.params.trace_flags:
             payload["trace_flags"] = self.trace_flags or self.params.trace_flags
         if self.params.incident_id or self.incident_id:
             payload["incident_id"] = self.params.incident_id or self.incident_id
         if self.params.version:
             payload["version"] = self.params.version
+        if self.params.release or self.release:
+            payload["release"] = self.params.release or self.release
         if self.params.environment:
             payload["environment"] = self.params.environment
         if self.params.region:
@@ -544,7 +550,17 @@ def sanitize_event(
             ctx._sensitive_keys,
             _RESERVED_CHECKPOINT_KEYS,
         )
-    for entries in (safe.processes, safe.groups, safe.timers):
+    for entry in safe.processes:
+        proc_attrs = entry.get("attrs")
+        if isinstance(proc_attrs, dict):
+            _sanitize_attr_fields(
+                proc_attrs,
+                ctx._drop_keys,
+                ctx._hash_keys,
+                ctx._sensitive_keys,
+                frozenset(),
+            )
+    for entries in (safe.groups, safe.timers):
         for entry in entries:
             _sanitize_attr_fields(
                 entry,

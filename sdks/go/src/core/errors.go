@@ -28,9 +28,21 @@ type ErrorInfo struct {
 	Type      string `json:"type"`
 	Code      string `json:"code,omitempty"`
 	Message   string `json:"message"`
-	Retriable bool   `json:"retriable,omitempty"`
+	Retriable *bool  `json:"retriable,omitempty"`
 	Stack     string `json:"stack,omitempty"`
 	Cause     string `json:"cause,omitempty"`
+}
+
+func cloneErrorInfo(src *ErrorInfo) *ErrorInfo {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Retriable != nil {
+		v := *src.Retriable
+		cp.Retriable = &v
+	}
+	return &cp
 }
 
 // ── Optional error interfaces ─────────────────────────────────────────────────
@@ -164,7 +176,8 @@ func defaultErrorExtractor(err error, includeStack bool) *ErrorInfo {
 	// Retriable
 	var retriable RetriableError
 	if errors.As(err, &retriable) {
-		info.Retriable = retriable.Retriable()
+		v := retriable.Retriable()
+		info.Retriable = &v
 	}
 
 	// Stack trace

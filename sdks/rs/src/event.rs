@@ -63,6 +63,7 @@ pub struct Params {
     pub status_code: Option<u16>,
     pub service: Option<String>,
     pub version: Option<String>,
+    pub release: Option<String>,
     pub environment: Option<String>,
     pub region: Option<String>,
     pub deployment_id: Option<String>,
@@ -109,6 +110,7 @@ impl Params {
             status_code: None,
             service: None,
             version: None,
+            release: None,
             environment: None,
             region: None,
             deployment_id: None,
@@ -160,6 +162,11 @@ impl Params {
 
     pub fn with_parent_id(mut self, parent_id: impl Into<String>) -> Self {
         self.parent_id = Some(parent_id.into());
+        self
+    }
+
+    pub fn with_release(mut self, release: impl Into<String>) -> Self {
+        self.release = Some(release.into());
         self
     }
 
@@ -466,7 +473,11 @@ pub struct EventContext {
     pub span_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub trace_flags: Option<String>,
-    #[serde(skip, default)]
+    #[serde(
+        rename = "parent_span_id",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
     pub parent_id: Option<String>,
     #[serde(skip, default)]
     pub tracestate: Option<String>,
@@ -479,6 +490,8 @@ pub struct EventContext {
     pub service: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub release: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub environment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -597,6 +610,7 @@ impl EventContext {
             incident_id: params.incident_id,
             service: params.service.clone().unwrap_or_else(|| service.into()),
             version: params.version,
+            release: params.release,
             environment: params.environment,
             region: params.region,
             deployment_id: params.deployment_id,
@@ -1242,6 +1256,22 @@ pub struct ProcessHandle {
 impl ProcessHandle {
     /// Finish the process with optional attrs.
     pub fn finish(self, event: &mut EventContext, attrs: &[Attr]) {
+        self.record(event, None, None, attrs);
+    }
+
+    /// Finish the process with an error.
+    pub fn finish_error(self, event: &mut EventContext, message: &str, attrs: &[Attr]) {
+        let err = crate::core::error::ErrorInfo::new("error", message).to_map();
+        self.record(event, Some("error"), Some(err), attrs);
+    }
+
+    fn record(
+        self,
+        event: &mut EventContext,
+        outcome: Option<&str>,
+        error: Option<Map<String, Value>>,
+        attrs: &[Attr],
+    ) {
         if event.ensure_mutable().is_err() {
             return;
         }
@@ -1258,21 +1288,24 @@ impl ProcessHandle {
             "duration_ms".to_string(),
             Value::Number(ended_ms.saturating_sub(self.started_at_ms).into()),
         );
+        if let Some(outcome) = outcome {
+            entry.insert("outcome".to_string(), Value::String(outcome.to_string()));
+        }
+        if let Some(error) = error {
+            entry.insert("error".to_string(), Value::Object(error));
+        }
+        let mut custom_attrs = Map::new();
         for attr in attrs {
             if attr.key == "status_code" {
                 entry.insert("status_code".to_string(), attr.value.clone());
             } else {
-                entry.insert(attr.key.clone(), attr.value.clone());
+                custom_attrs.insert(attr.key.clone(), attr.value.clone());
             }
         }
+        if !custom_attrs.is_empty() {
+            entry.insert("attrs".to_string(), Value::Object(custom_attrs));
+        }
         event.processes.push(entry);
-    }
-
-    /// Finish the process with an error.
-    pub fn finish_error(self, event: &mut EventContext, message: &str, attrs: &[Attr]) {
-        let mut all_attrs = attrs.to_vec();
-        all_attrs.push(Attr::new("error_message", message));
-        self.finish(event, &all_attrs);
     }
 
     /// Get elapsed duration since the process started.

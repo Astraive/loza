@@ -63,6 +63,7 @@ export class EventView {
   readonly message: string;
   readonly outcome: string;
   readonly version: string;
+  readonly release: string;
   readonly environment: string;
   readonly deploymentId: string;
   readonly region: string;
@@ -103,6 +104,7 @@ export class EventView {
     this.message = event.message;
     this.outcome = event.outcome;
     this.version = event.version;
+    this.release = event.release;
     this.environment = event.environment;
     this.deploymentId = event.deploymentId;
     this.region = event.region;

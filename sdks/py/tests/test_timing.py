@@ -30,7 +30,8 @@ def test_attrs_cannot_override_reserved_process_fields():
     assert d["ended_at_ms"] == 20
     assert d["duration_ms"] == 10
     assert d["status_code"] == 200
-    assert d["gateway"] == "stripe"
+    assert d["attrs"] == {"gateway": "stripe"}
+    assert "gateway" not in d
 
 
 def test_attrs_cannot_override_reserved_group_fields():
@@ -81,7 +82,8 @@ def test_handle_attrs_cannot_override_measured_values():
     assert p["step"] == 1
     assert p["duration_ms"] >= 0
     assert p["duration_ms"] != 9999
-    assert p["gateway"] == "stripe"
+    assert p["attrs"] == {"gateway": "stripe"}
+    assert "gateway" not in p
 
     t = ev.timers[0]
     assert t["name"] == "real_timer"
@@ -105,7 +107,8 @@ def test_process_basic():
     assert p["step"] == 1
     assert p["name"] == "redirect_to_gateway"
     assert p["status_code"] == 302
-    assert p["gateway"] == "stripe"
+    assert p["attrs"] == {"gateway": "stripe"}
+    assert "gateway" not in p
     assert p["duration_ms"] >= 1
     assert p["started_at_ms"] >= 0
     assert p["ended_at_ms"] > p["started_at_ms"]
@@ -120,7 +123,10 @@ def test_process_finish_error():
     assert len(ev.processes) == 1
     p = ev.processes[0]
     assert p["status_code"] == 504
-    assert p["error_message"] == "gateway timeout"
+    assert p["outcome"] == "error"
+    assert p["error"]["type"] == "ValueError"
+    assert p["error"]["message"] == "gateway timeout"
+    assert "error_message" not in p
 
 
 def test_step_counter():
@@ -184,3 +190,24 @@ def test_timing_in_to_dict():
     assert len(d["processes"]) == 1
     assert len(d["groups"]) == 1
     assert len(d["timers"]) == 1
+
+
+def test_event_emits_parent_span_id_and_release():
+    cfg = loza.Dev("checkout").with_release("2027.01.02")
+    sink = loza.MemorySink()
+    cfg.sinks = [sink]
+    logger = loza.Logger(cfg)
+    ctx = logger.start_event(
+        loza.Params(
+            event="order.placed",
+            trace_id="4bf92f3577b34da6a3ce929d0e0e4736",
+            span_id="00f067aa0ba902b7",
+            parent_id="b7ad6b7169203331",
+        )
+    )
+    ctx.finish("success")
+    logger.emit(ctx)
+    d = ctx.to_dict()
+    assert d["parent_span_id"] == "b7ad6b7169203331"
+    assert "parent_id" not in d
+    assert d["release"] == "2027.01.02"

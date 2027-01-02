@@ -402,6 +402,7 @@ export interface Params {
   level?: Level | string;
   service?: string;
   version?: string;
+  release?: string;
   environment?: string;
   region?: string;
   deploymentId?: string;
@@ -505,6 +506,7 @@ export class Event {
   outcome = '';
 
   version = '';
+  release = '';
   environment = '';
   deploymentId = '';
   region = '';
@@ -556,6 +558,7 @@ export class Event {
     this.message = params.message || '';
 
     this.version = params.version || '';
+    this.release = params.release || '';
     this.environment = params.environment || environment;
     this.deploymentId = params.deploymentId || '';
     this.region = params.region || '';

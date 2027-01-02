@@ -141,6 +141,7 @@ type Config struct {
 	Service      string
 	Alias        string
 	Version      string
+	Release      string
 	Environment  string
 	DeploymentID string
 	Region       string
@@ -245,6 +246,12 @@ func (c Config) WithAlias(alias string) Config {
 // WithVersion returns a copy of cfg with Version set.
 func (c Config) WithVersion(version string) Config {
 	c.Version = version
+	return c
+}
+
+// WithRelease returns a copy of cfg with Release set.
+func (c Config) WithRelease(release string) Config {
+	c.Release = release
 	return c
 }
 
@@ -970,6 +977,9 @@ func LoadFromEnvE(base Config) (Config, error) {
 	if version := os.Getenv("LOZA_SERVICE_VERSION"); version != "" {
 		cfg.Version = version
 	}
+	if release := os.Getenv("LOZA_RELEASE"); release != "" {
+		cfg.Release = release
+	}
 	if env := os.Getenv("LOZA_ENVIRONMENT"); env != "" {
 		cfg.Environment = env
 	}
@@ -1311,6 +1321,9 @@ func mergeCodeConfig(base, code Config) Config {
 	}
 	if code.Version != "" {
 		base.Version = code.Version
+	}
+	if code.Release != "" {
+		base.Release = code.Release
 	}
 	if code.Environment != "" {
 		base.Environment = code.Environment

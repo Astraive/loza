@@ -44,6 +44,7 @@ export class DefaultSchema implements Schema {
     if (view.message) out.message = view.message;
     if (view.outcome) out.outcome = view.outcome;
     if (view.version) out.version = view.version;
+    if (view.release) out.release = view.release;
     if (view.environment) out.environment = view.environment;
     if (view.deploymentId) out.deployment_id = view.deploymentId;
     if (view.region) out.region = view.region;
@@ -54,7 +55,7 @@ export class DefaultSchema implements Schema {
     if (view.spanId) out.span_id = view.spanId;
     if (view.traceFlags) out.trace_flags = view.traceFlags;
     if (view.incidentId) out.incident_id = view.incidentId;
-    if (view.parentId) out.parent_id = view.parentId;
+    if (view.parentId) out.parent_span_id = view.parentId;
     if (view.finishedAt) out.finished_at = new Date(view.finishedAt).toISOString();
 
     // Route attrs by prefix into groups

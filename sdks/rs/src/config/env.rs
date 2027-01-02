@@ -23,6 +23,7 @@ pub(crate) fn try_load_env_config() -> Result<FileConfig, crate::errors::LozaErr
     Ok(FileConfig {
         service: env_string("LOZA_SERVICE_NAME").or(dsn_service),
         version: env_string("LOZA_SERVICE_VERSION"),
+        release: env_string("LOZA_RELEASE"),
         environment: env_string("LOZA_ENVIRONMENT").or(dsn_environment),
         region: env_string("LOZA_REGION"),
         level: env_string("LOZA_LOG_LEVEL"),

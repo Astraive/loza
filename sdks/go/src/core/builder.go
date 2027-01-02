@@ -16,6 +16,7 @@ type BuildInput struct {
 	Outcome     string
 	Service     string
 	Version     string
+	Release     string
 	Environment string
 	Method      string
 	Path        string
@@ -36,11 +37,12 @@ func NewEventMap(in BuildInput) map[string]any {
 
 	putIfNonEmpty(m, "trace_id", in.TraceID)
 	putIfNonEmpty(m, "span_id", in.SpanID)
-	putIfNonEmpty(m, "parent_id", in.ParentID)
+	putIfNonEmpty(m, "parent_span_id", in.ParentID)
 	putIfNonEmpty(m, "message", in.Message)
 	putIfNonEmpty(m, "outcome", in.Outcome)
 	putIfNonEmpty(m, "service", in.Service)
 	putIfNonEmpty(m, "version", in.Version)
+	putIfNonEmpty(m, "release", in.Release)
 	putIfNonEmpty(m, "environment", in.Environment)
 	putIfNonEmpty(m, "method", in.Method)
 	putIfNonEmpty(m, "path", in.Path)

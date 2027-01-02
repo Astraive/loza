@@ -106,6 +106,7 @@ export class Logger {
     const ev = new Event(params, this.cfg.service, this.cfg.environment);
     if (!ev.service && this.cfg.service) ev.service = this.cfg.service;
     if (!ev.version && this.cfg.version) ev.version = this.cfg.version;
+    if (!ev.release && this.cfg.release) ev.release = this.cfg.release;
     if (!ev.environment && this.cfg.environment) ev.environment = this.cfg.environment;
     if (this.cfg.alias) ev.set('loza.alias', this.cfg.alias);
 

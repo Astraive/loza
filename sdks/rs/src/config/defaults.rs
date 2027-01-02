@@ -57,6 +57,7 @@ impl Config {
             service: String::new(),
             alias: String::new(),
             version: String::new(),
+            release: String::new(),
             environment: "development".to_string(),
             region: String::new(),
             level: "info".to_string(),
@@ -89,6 +90,9 @@ fn apply_runtime_env(cfg: &mut Config) {
     let env_cfg = super::env::load_env_config();
     if let Some(version) = env_cfg.version {
         cfg.version = version;
+    }
+    if let Some(release) = env_cfg.release {
+        cfg.release = release;
     }
     if let Some(region) = env_cfg.region {
         cfg.region = region;

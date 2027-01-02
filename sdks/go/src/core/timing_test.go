@@ -341,7 +341,12 @@ func TestWithHelpers_ForwardAttrs(t *testing.T) {
 			t.Fatalf("expected 1 process, got %d", len(ev.Processes))
 		}
 		checkAttr(t, ev.Processes[0].Attrs, "p", "1")
-		checkAttr(t, ev.Processes[0].Attrs, "error_message", "boom")
+		if ev.Processes[0].Outcome != "error" {
+			t.Errorf("process outcome = %q, want %q", ev.Processes[0].Outcome, "error")
+		}
+		if ev.Processes[0].Error == nil || ev.Processes[0].Error.Message != "boom" {
+			t.Errorf("process error = %+v, want message %q", ev.Processes[0].Error, "boom")
+		}
 
 		if err := WithGroup(ctx, "grp", func() error { return wantErr }, String("g", "2")); !errors.Is(err, wantErr) {
 			t.Fatalf("WithGroup error = %v, want %v", err, wantErr)

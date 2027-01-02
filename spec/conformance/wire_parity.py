@@ -112,9 +112,12 @@ def _run_python_driver() -> dict[str, Any]:
 
     def_cfg = Dev("parity-svc")
 
-    # 1. HTTP + timing fixture
+    # 1. HTTP + timing + canonical fields fixture
     http_sink = MemorySink()
-    http_logger = Logger(_py_cfg(http_sink))
+    http_cfg = _py_cfg(http_sink)
+    http_cfg.version = "2.1.0"
+    http_cfg.release = "rel-2026-04-12"
+    http_logger = Logger(http_cfg)
     ev = http_logger.start_event(
         Params(
             event="http.request",
@@ -123,11 +126,16 @@ def _run_python_driver() -> dict[str, Any]:
             path="/v1/orders",
             route="/v1/orders/:id",
             status_code=201,
+            trace_id="0123456789abcdef0123456789abcdef",
+            span_id="abcdef0123456789",
+            parent_id="1122334455667788",
         )
     )
     ev.checkpoint("validated", step_tag="ok")
     proc = ev.start_process("db_query")
     proc.finish(status_code=200, table="orders")
+    proc_err = ev.start_process("payment_charge")
+    proc_err.finish_error(RuntimeError("card declined"), provider="stripe")
     tmr = ev.start_timer("serialize")
     tmr.stop(format="json")
     grp = ev.start_group("checkout")
@@ -135,6 +143,39 @@ def _run_python_driver() -> dict[str, Any]:
     ev.finish("success")
     http_logger.emit(ev)
     http_raw = http_sink.events[0] if http_sink.events else ""
+
+    # 1b. Notice level
+    notice_sink = MemorySink()
+    notice_logger = Logger(_py_cfg(notice_sink))
+    notice_ev = notice_logger.start_event(Params(event="notice.check", level="notice"))
+    notice_ev.finish("success")
+    notice_logger.emit(notice_ev)
+    notice_raw = notice_sink.events[0] if notice_sink.events else ""
+
+    # 1c. Tri-state error.retriable
+    retriable_sink = MemorySink()
+    retriable_logger = Logger(_py_cfg(retriable_sink))
+
+    e_unset = retriable_logger.start_event(Params(event="err.unset"))
+    e_unset.finish_error(RuntimeError("unset"))
+    retriable_logger.emit(e_unset)
+
+    class _RetriableError(RuntimeError):
+        def __init__(self, msg: str, retriable: bool) -> None:
+            super().__init__(msg)
+            self.retriable = retriable
+
+    e_true = retriable_logger.start_event(Params(event="err.true"))
+    e_true.finish_error(_RetriableError("retry", True))
+    retriable_logger.emit(e_true)
+
+    e_false = retriable_logger.start_event(Params(event="err.false"))
+    e_false.finish_error(_RetriableError("noretry", False))
+    retriable_logger.emit(e_false)
+
+    err_unset_raw = retriable_sink.events[0] if len(retriable_sink.events) > 0 else ""
+    err_true_raw = retriable_sink.events[1] if len(retriable_sink.events) > 1 else ""
+    err_false_raw = retriable_sink.events[2] if len(retriable_sink.events) > 2 else ""
 
     # 2. Field truncation (> 4096 bytes)
     trunc_sink = MemorySink()
@@ -205,6 +246,12 @@ def _run_python_driver() -> dict[str, Any]:
             "drop_oversized_events": def_cfg.security.drop_oversized_events,
         },
         "http_timing_raw": http_raw,
+        "notice_raw": notice_raw,
+        "retriable_raw": {
+            "unset": err_unset_raw,
+            "true": err_true_raw,
+            "false": err_false_raw,
+        },
         "field_truncation_raw": trunc_raw,
         "depth_cap_raw": depth_raw,
         "oversized_drop": {
@@ -255,7 +302,12 @@ def _run_subprocess_driver(sdk: str) -> dict[str, Any]:
 def _normalize_http_timing_shape(payload: dict[str, Any]) -> dict[str, Any]:
     """Extract the wire-parity contract projection for cross-SDK comparison."""
     cp = (payload.get("checkpoints") or [{}])[0]
-    proc = (payload.get("processes") or [{}])[0]
+    procs = payload.get("processes") or []
+    proc = procs[0] if len(procs) > 0 else {}
+    proc_err = procs[1] if len(procs) > 1 else {}
+    proc_attrs = proc.get("attrs") if isinstance(proc.get("attrs"), dict) else {}
+    proc_err_attrs = proc_err.get("attrs") if isinstance(proc_err.get("attrs"), dict) else {}
+    proc_err_obj = proc_err.get("error") if isinstance(proc_err.get("error"), dict) else {}
     tmr = (payload.get("timers") or [{}])[0]
     grp = (payload.get("groups") or [{}])[0]
     http_obj = payload.get("http") or {}
@@ -263,6 +315,10 @@ def _normalize_http_timing_shape(payload: dict[str, Any]) -> dict[str, Any]:
         "schema_version": payload.get("schema_version"),
         "event_version": payload.get("event_version"),
         "service": payload.get("service"),
+        "version": payload.get("version"),
+        "release": payload.get("release"),
+        "parent_span_id": payload.get("parent_span_id"),
+        "has_legacy_parent_id": "parent_id" in payload,
         "event": payload.get("event"),
         "kind": payload.get("kind"),
         "outcome": payload.get("outcome"),
@@ -283,8 +339,18 @@ def _normalize_http_timing_shape(payload: dict[str, Any]) -> dict[str, Any]:
         },
         "process": {
             "name": proc.get("name"),
-            "table": proc.get("table"),
+            "status_code": proc.get("status_code"),
+            "table_in_attrs": proc_attrs.get("table"),
+            "has_flat_table": "table" in proc,
             "has_nested_attrs": "attrs" in proc,
+        },
+        "process_error": {
+            "name": proc_err.get("name"),
+            "outcome": proc_err.get("outcome"),
+            "error_message_in_obj": proc_err_obj.get("message"),
+            "has_flat_error_message": "error_message" in proc_err,
+            "provider_in_attrs": proc_err_attrs.get("provider"),
+            "has_nested_attrs": "attrs" in proc_err,
         },
         "timer": {
             "name": tmr.get("name"),
@@ -351,6 +417,10 @@ def verify_sdk(sdk: str) -> tuple[list[str], dict[str, Any] | None]:
                 "schema_version": "v1",
                 "event_version": "v1",
                 "service": "parity-svc",
+                "version": "2.1.0",
+                "release": "rel-2026-04-12",
+                "parent_span_id": "1122334455667788",
+                "has_legacy_parent_id": False,
                 "event": "http.request",
                 "kind": "http",
                 "outcome": "success",
@@ -371,8 +441,18 @@ def verify_sdk(sdk: str) -> tuple[list[str], dict[str, Any] | None]:
                 },
                 "process": {
                     "name": "db_query",
-                    "table": "orders",
-                    "has_nested_attrs": False,
+                    "status_code": 200,
+                    "table_in_attrs": "orders",
+                    "has_flat_table": False,
+                    "has_nested_attrs": True,
+                },
+                "process_error": {
+                    "name": "payment_charge",
+                    "outcome": "error",
+                    "error_message_in_obj": "card declined",
+                    "has_flat_error_message": False,
+                    "provider_in_attrs": "stripe",
+                    "has_nested_attrs": True,
                 },
                 "timer": {
                     "name": "serialize",
@@ -390,6 +470,40 @@ def verify_sdk(sdk: str) -> tuple[list[str], dict[str, Any] | None]:
                     f"[{sdk}] HTTP+timing wire shape mismatch:\n"
                     f"  got:      {json.dumps(normalized, sort_keys=True)}\n"
                     f"  expected: {json.dumps(expected_shape, sort_keys=True)}"
+                )
+
+    # 2b. Notice level across all SDKs
+    notice_raw = results.get("notice_raw") or ""
+    if not notice_raw:
+        failures.append(f"[{sdk}] notice_raw was empty")
+    else:
+        notice_payload = _strict_json_loads(notice_raw)
+        if notice_payload.get("level") != "notice":
+            failures.append(
+                f"[{sdk}] notice level mismatch: got {notice_payload.get('level')!r}, expected 'notice'"
+            )
+
+    # 2c. Tri-state error.retriable across all SDKs
+    retriable_raw = results.get("retriable_raw") or {}
+    for case_key, expected_present, expected_val in [
+        ("unset", False, None),
+        ("true", True, True),
+        ("false", True, False),
+    ]:
+        raw_ev = retriable_raw.get(case_key) or ""
+        if not raw_ev:
+            failures.append(f"[{sdk}] retriable_raw.{case_key} was empty")
+            continue
+        err_obj = (_strict_json_loads(raw_ev)).get("error") or {}
+        if expected_present:
+            if "retriable" not in err_obj or err_obj["retriable"] is not expected_val:
+                failures.append(
+                    f"[{sdk}] retriable_raw.{case_key}: expected error.retriable={expected_val!r}, got {err_obj!r}"
+                )
+        else:
+            if "retriable" in err_obj:
+                failures.append(
+                    f"[{sdk}] retriable_raw.{case_key}: expected error.retriable omitted, got {err_obj!r}"
                 )
 
     # 3. Field truncation (<= 4096 bytes)
@@ -448,6 +562,34 @@ def verify_sdk(sdk: str) -> tuple[list[str], dict[str, Any] | None]:
                     failures.append(f"[python] nested non-finite float not scrubbed: {nested}")
             except Exception as exc:
                 failures.append(f"[python] non_finite_raw failed strict RFC 8259 JSON parse: {exc}")
+
+    if sdk == "go":
+        for label, field in [
+            ("JSONEventEncoder", "go_non_finite_json_raw"),
+            ("DefaultSchema", "go_non_finite_schema_raw"),
+        ]:
+            raw = results.get(field) or ""
+            if not raw:
+                failures.append(f"[go] {field} was empty")
+                continue
+            try:
+                p = _strict_json_loads(raw)
+                attrs = p.get("attrs") or {}
+                if attrs.get("nan_val") is not None or attrs.get("inf_val") is not None or attrs.get("ninf_val") is not None:
+                    failures.append(f"[go] {label} top-level non-finite floats not null: {attrs}")
+                nmap = attrs.get("nested_map") or {}
+                if nmap.get("bad") is not None or nmap.get("ok") != 1.5:
+                    failures.append(f"[go] {label} nested_map non-finite float not null: {nmap}")
+                nslice = attrs.get("nested_slice") or []
+                if nslice != [None, 2.5, None]:
+                    failures.append(f"[go] {label} nested_slice non-finite floats not null: {nslice}")
+                nstruct = attrs.get("nested_struct") or {}
+                if nstruct.get("bad") is not None or nstruct.get("ok") != 3.5:
+                    failures.append(f"[go] {label} nested_struct non-finite float not null: {nstruct}")
+            except Exception as exc:
+                failures.append(f"[go] {label} failed strict RFC 8259 JSON parse: {exc}")
+        if results.get("go_strict_validation_ok") is not True:
+            failures.append("[go] strict ValidateEventBytes failed to reject invalid schema payloads")
 
     if sdk == "rust":
         if results.get("rust_strict_enum_ok") is not True:

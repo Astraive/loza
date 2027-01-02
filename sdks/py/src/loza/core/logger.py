@@ -203,6 +203,8 @@ class Logger:
             params.service = self._config.service
         if not params.version and self._config.version:
             params.version = self._config.version
+        if not params.release and self._config.release:
+            params.release = self._config.release
         if not params.environment and self._config.environment:
             params.environment = self._config.environment
         if self._config.alias:
@@ -218,6 +220,7 @@ class Logger:
         ctx = EventContext(
             service=params.service or self._config.service,
             params=params,
+            release=params.release,
             trace_id=params.trace_id,
             span_id=params.span_id,
             parent_id=params.parent_id,
