@@ -24,7 +24,7 @@ jobs:
         run: |
           cd collector
           go test -run='^$' -bench=. -benchmem -count=5 -benchtime=100ms \
-            ./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection \
+            ./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection ./internal/otlpconv \
             | tee ../bench-results.txt
       - name: Summarize with benchstat
         run: |

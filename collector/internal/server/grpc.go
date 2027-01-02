@@ -171,9 +171,21 @@ func (s *GRPCServer) Start(ctx context.Context) error {
 	lozav1.RegisterLogIngestServer(s.srv, &logIngestSvcServer{state: s.state, defaultCollector: s.defaultCollector})
 	lozav1.RegisterLozaIngestServer(s.srv, &lozaIngestSvcServer{state: s.state, defaultCollector: s.defaultCollector})
 	lozav1.RegisterCollectorIngestServer(s.srv, &collectorIngestServer{state: s.state, defaultCollector: s.defaultCollector})
-	collectorlogsv1.RegisterLogsServiceServer(s.srv, &otlpLogsServiceServer{state: s.state, defaultCollector: s.defaultCollector})
-	collectortracev1.RegisterTraceServiceServer(s.srv, &otlpTraceServiceServer{state: s.state, defaultCollector: s.defaultCollector})
-	collectormetricsv1.RegisterMetricsServiceServer(s.srv, &otlpMetricsServiceServer{state: s.state, defaultCollector: s.defaultCollector})
+	collectorlogsv1.RegisterLogsServiceServer(s.srv, &otlpLogsServiceServer{
+		state:               s.state,
+		defaultCollector:    s.defaultCollector,
+		maxEventsPerRequest: s.cfg.MaxEventsPerRequest,
+	})
+	collectortracev1.RegisterTraceServiceServer(s.srv, &otlpTraceServiceServer{
+		state:               s.state,
+		defaultCollector:    s.defaultCollector,
+		maxEventsPerRequest: s.cfg.MaxEventsPerRequest,
+	})
+	collectormetricsv1.RegisterMetricsServiceServer(s.srv, &otlpMetricsServiceServer{
+		state:               s.state,
+		defaultCollector:    s.defaultCollector,
+		maxEventsPerRequest: s.cfg.MaxEventsPerRequest,
+	})
 
 	var err error
 	s.lis, err = net.Listen("tcp", s.cfg.Port)
@@ -292,8 +304,9 @@ type lozaIngestSvcServer struct {
 
 type otlpLogsServiceServer struct {
 	collectorlogsv1.UnimplementedLogsServiceServer
-	state            State
-	defaultCollector string
+	state               State
+	defaultCollector    string
+	maxEventsPerRequest int
 }
 
 func firstGRPCMetadataValue(md metadata.MD, key string) string {
@@ -335,14 +348,16 @@ func authorizeGRPCIngest(ctx context.Context, defaultCollector string) (context.
 
 type otlpTraceServiceServer struct {
 	collectortracev1.UnimplementedTraceServiceServer
-	state            State
-	defaultCollector string
+	state               State
+	defaultCollector    string
+	maxEventsPerRequest int
 }
 
 type otlpMetricsServiceServer struct {
 	collectormetricsv1.UnimplementedMetricsServiceServer
-	state            State
-	defaultCollector string
+	state               State
+	defaultCollector    string
+	maxEventsPerRequest int
 }
 
 func (s *logIngestSvcServer) Push(ctx context.Context, batch *lozav1.RawEventBatch) (*lozav1.PushResponse, error) {
@@ -479,6 +494,13 @@ func (s *otlpLogsServiceServer) Export(ctx context.Context, req *collectorlogsv1
 	if err != nil {
 		return nil, err
 	}
+	count := otlpconv.CountExportLogsRequest(req)
+	if s.maxEventsPerRequest > 0 && count > s.maxEventsPerRequest {
+		return nil, status.Error(codes.ResourceExhausted, "max events per request exceeded")
+	}
+	if count == 0 {
+		return &collectorlogsv1.ExportLogsServiceResponse{}, nil
+	}
 	events, err := otlpconv.ConvertExportLogsRequest(req, otlpGRPCConfig())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "otlp conversion failed")
@@ -502,6 +524,13 @@ func (s *otlpTraceServiceServer) Export(ctx context.Context, req *collectortrace
 	if err != nil {
 		return nil, err
 	}
+	count := otlpconv.CountExportTraceRequest(req)
+	if s.maxEventsPerRequest > 0 && count > s.maxEventsPerRequest {
+		return nil, status.Error(codes.ResourceExhausted, "max events per request exceeded")
+	}
+	if count == 0 {
+		return &collectortracev1.ExportTraceServiceResponse{}, nil
+	}
 	events, err := otlpconv.ConvertExportTraceRequest(req, otlpGRPCConfig())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "otlp conversion failed")
@@ -524,6 +553,13 @@ func (s *otlpMetricsServiceServer) Export(ctx context.Context, req *collectormet
 	ctx, err := authorizeGRPCIngest(ctx, s.defaultCollector)
 	if err != nil {
 		return nil, err
+	}
+	count := otlpconv.CountExportMetricsRequest(req)
+	if s.maxEventsPerRequest > 0 && count > s.maxEventsPerRequest {
+		return nil, status.Error(codes.ResourceExhausted, "max events per request exceeded")
+	}
+	if count == 0 {
+		return &collectormetricsv1.ExportMetricsServiceResponse{}, nil
 	}
 	events, err := otlpconv.ConvertExportMetricsRequest(req, otlpGRPCConfig())
 	if err != nil {

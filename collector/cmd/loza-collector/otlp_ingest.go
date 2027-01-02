@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/astraive/loza/collector/internal/ingest"
 	"github.com/astraive/loza/collector/internal/otlpconv"
@@ -24,6 +25,8 @@ import (
 
 const defaultOTLPMaxBodyBytes int64 = 10 * 1024 * 1024
 
+var otlpGzipReaderPool sync.Pool
+
 // handleOTLPLogs converts an OTLP/HTTP logs request into collector events.
 // Detailed errors are logged server-side; clients only receive stable error
 // codes and messages so internal implementation and infrastructure details
@@ -32,6 +35,9 @@ func (s *collectorState) handleOTLPLogs(w http.ResponseWriter, r *http.Request) 
 	req := &collectorlogsv1.ExportLogsServiceRequest{}
 	s.handleOTLPRequest(
 		w, r, req,
+		func() int {
+			return otlpconv.CountExportLogsRequest(req)
+		},
 		func(cfg otlpconv.Config) ([][]byte, error) {
 			return otlpconv.ConvertExportLogsRequest(req, cfg)
 		},
@@ -53,6 +59,9 @@ func (s *collectorState) handleOTLPTraces(w http.ResponseWriter, r *http.Request
 	req := &collectortracev1.ExportTraceServiceRequest{}
 	s.handleOTLPRequest(
 		w, r, req,
+		func() int {
+			return otlpconv.CountExportTraceRequest(req)
+		},
 		func(cfg otlpconv.Config) ([][]byte, error) {
 			return otlpconv.ConvertExportTraceRequest(req, cfg)
 		},
@@ -74,6 +83,9 @@ func (s *collectorState) handleOTLPMetrics(w http.ResponseWriter, r *http.Reques
 	req := &collectormetricsv1.ExportMetricsServiceRequest{}
 	s.handleOTLPRequest(
 		w, r, req,
+		func() int {
+			return otlpconv.CountExportMetricsRequest(req)
+		},
 		func(cfg otlpconv.Config) ([][]byte, error) {
 			return otlpconv.ConvertExportMetricsRequest(req, cfg)
 		},
@@ -94,6 +106,7 @@ func (s *collectorState) handleOTLPRequest(
 	w http.ResponseWriter,
 	r *http.Request,
 	req proto.Message,
+	count func() int,
 	convert func(otlpconv.Config) ([][]byte, error),
 	buildResponse func(rejected int64) proto.Message,
 ) {
@@ -156,6 +169,17 @@ func (s *collectorState) handleOTLPRequest(
 		}
 	}
 
+	eventCount := count()
+	if cfg.maxEventsPerRequest > 0 && eventCount > cfg.maxEventsPerRequest {
+		s.metrics.eventsRejected.Add(int64(eventCount))
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "max_events_exceeded", "message": "max events per request exceeded"})
+		return
+	}
+	if eventCount == 0 {
+		writeOTLPResponse(w, isProtobuf, buildResponse(0))
+		return
+	}
+
 	events, err := convert(otlpconv.Config{
 		SchemaVersion:  cfg.schemaSchemaVersion,
 		EventVersion:   cfg.schemaEventVersion,
@@ -164,11 +188,6 @@ func (s *collectorState) handleOTLPRequest(
 	if err != nil {
 		logJSON("error", "collector_otlp_conversion_failed", map[string]any{"error": err.Error()})
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "otlp_conversion_failed", "message": "failed to convert OTLP payload"})
-		return
-	}
-	if cfg.maxEventsPerRequest > 0 && len(events) > cfg.maxEventsPerRequest {
-		s.metrics.eventsRejected.Add(int64(len(events)))
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "max_events_exceeded", "message": "max events per request exceeded"})
 		return
 	}
 
@@ -231,18 +250,47 @@ func readOTLPBody(r *http.Request, maxBodyBytes int64) ([]byte, int, string, str
 	switch encoding {
 	case "", "identity":
 	case "gzip":
-		gz, err := gzip.NewReader(r.Body)
-		if err != nil {
-			logJSON("warn", "collector_otlp_gzip_init_failed", map[string]any{"error": err.Error()})
-			return nil, http.StatusBadRequest, "invalid_otlp_request", "invalid gzip OTLP request body"
+		var gz *gzip.Reader
+		if pooled := otlpGzipReaderPool.Get(); pooled != nil {
+			gz = pooled.(*gzip.Reader)
+			if err := gz.Reset(r.Body); err != nil {
+				logJSON("warn", "collector_otlp_gzip_init_failed", map[string]any{"error": err.Error()})
+				return nil, http.StatusBadRequest, "invalid_otlp_request", "invalid gzip OTLP request body"
+			}
+		} else {
+			var err error
+			gz, err = gzip.NewReader(r.Body)
+			if err != nil {
+				logJSON("warn", "collector_otlp_gzip_init_failed", map[string]any{"error": err.Error()})
+				return nil, http.StatusBadRequest, "invalid_otlp_request", "invalid gzip OTLP request body"
+			}
 		}
-		defer gz.Close()
+		defer func() {
+			_ = gz.Close()
+			otlpGzipReaderPool.Put(gz)
+		}()
 		reader = gz
 	default:
 		return nil, http.StatusUnsupportedMediaType, "unsupported_content_encoding", "unsupported Content-Encoding"
 	}
 
-	body, err := io.ReadAll(io.LimitReader(reader, maxBodyBytes+1))
+	limitReader := io.LimitReader(reader, maxBodyBytes+1)
+	var (
+		body []byte
+		err  error
+	)
+	if r.ContentLength > 0 && r.ContentLength <= maxBodyBytes {
+		initCap := int(r.ContentLength)
+		if encoding == "gzip" && initCap <= int(maxBodyBytes)/2 {
+			initCap *= 2
+		}
+		// Reserve +1 byte so a full maxBodyBytes body does not grow on the final EOF probe.
+		buf := bytes.NewBuffer(make([]byte, 0, initCap+1))
+		_, err = buf.ReadFrom(limitReader)
+		body = buf.Bytes()
+	} else {
+		body, err = io.ReadAll(limitReader)
+	}
 	if err != nil {
 		logJSON("warn", "collector_otlp_body_read_failed", map[string]any{"error": err.Error()})
 		return nil, http.StatusBadRequest, "invalid_otlp_request", "failed to read OTLP request body"
@@ -277,61 +325,337 @@ func writeOTLPResponse(w http.ResponseWriter, isProtobuf bool, resp proto.Messag
 	_, _ = w.Write(raw)
 }
 
+const maxOTLPJSONScanDepth = 10000
+
 // normalizeOTLPJSONHexIDs converts OTLP/JSON hex-encoded traceId (32 hex chars)
 // and spanId/parentSpanId (16 hex chars) into standard base64 strings so
 // protojson.Unmarshal decodes the exact underlying 16-byte and 8-byte IDs.
-// Existing base64 values and invalid JSON payloads are returned unchanged.
+// Existing base64 values and invalid JSON payloads are returned unchanged with
+// zero heap allocations.
 func normalizeOTLPJSONHexIDs(data []byte) []byte {
-	var root any
-	if err := json.Unmarshal(data, &root); err != nil {
+	sc := otlpHexIDScanner{data: data}
+	end, ok := sc.scanValue(0, 0)
+	if !ok {
 		return data
 	}
-	if !rewriteOTLPHexIDs(root) {
+	end = skipJSONWS(data, end)
+	if end != len(data) {
 		return data
 	}
-	encoded, err := json.Marshal(root)
-	if err != nil {
+	if sc.out == nil {
 		return data
 	}
-	return encoded
+	sc.out = append(sc.out, data[sc.lastCopied:]...)
+	return sc.out
 }
 
-func rewriteOTLPHexIDs(node any) bool {
-	changed := false
-	switch typed := node.(type) {
-	case map[string]any:
-		for k, v := range typed {
-			if str, ok := v.(string); ok {
-				switch k {
-				case "traceId", "trace_id":
-					if len(str) == 32 {
-						if raw, err := hex.DecodeString(str); err == nil {
-							typed[k] = base64.StdEncoding.EncodeToString(raw)
-							changed = true
-						}
-					}
-				case "spanId", "span_id", "parentSpanId", "parent_span_id":
-					if len(str) == 16 {
-						if raw, err := hex.DecodeString(str); err == nil {
-							typed[k] = base64.StdEncoding.EncodeToString(raw)
-							changed = true
-						}
-					}
-				}
-				continue
+type otlpHexIDScanner struct {
+	data       []byte
+	out        []byte
+	lastCopied int
+}
+
+func (s *otlpHexIDScanner) scanValue(i, depth int) (int, bool) {
+	if depth > maxOTLPJSONScanDepth {
+		return 0, false
+	}
+	i = skipJSONWS(s.data, i)
+	if i >= len(s.data) {
+		return 0, false
+	}
+	switch s.data[i] {
+	case '{':
+		return s.scanObject(i, depth+1)
+	case '[':
+		return s.scanArray(i, depth+1)
+	case '"':
+		end, _, ok := scanJSONString(s.data, i)
+		return end, ok
+	case 't':
+		if i+4 <= len(s.data) && s.data[i+1] == 'r' && s.data[i+2] == 'u' && s.data[i+3] == 'e' {
+			return i + 4, true
+		}
+		return 0, false
+	case 'f':
+		if i+5 <= len(s.data) && s.data[i+1] == 'a' && s.data[i+2] == 'l' && s.data[i+3] == 's' && s.data[i+4] == 'e' {
+			return i + 5, true
+		}
+		return 0, false
+	case 'n':
+		if i+4 <= len(s.data) && s.data[i+1] == 'u' && s.data[i+2] == 'l' && s.data[i+3] == 'l' {
+			return i + 4, true
+		}
+		return 0, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return scanJSONNumber(s.data, i)
+	default:
+		return 0, false
+	}
+}
+
+func (s *otlpHexIDScanner) scanObject(i, depth int) (int, bool) {
+	i = skipJSONWS(s.data, i+1)
+	if i >= len(s.data) {
+		return 0, false
+	}
+	if s.data[i] == '}' {
+		return i + 1, true
+	}
+	for {
+		if i >= len(s.data) || s.data[i] != '"' {
+			return 0, false
+		}
+		keyStart := i
+		keyEnd, keyEsc, ok := scanJSONString(s.data, i)
+		if !ok {
+			return 0, false
+		}
+		wantHexLen := matchOTLPHexIDKey(s.data[keyStart:keyEnd], keyEsc)
+
+		i = skipJSONWS(s.data, keyEnd)
+		if i >= len(s.data) || s.data[i] != ':' {
+			return 0, false
+		}
+		i = skipJSONWS(s.data, i+1)
+		if i >= len(s.data) {
+			return 0, false
+		}
+
+		if wantHexLen > 0 && s.data[i] == '"' {
+			valStart := i
+			valEnd, valEsc, ok := scanJSONString(s.data, i)
+			if !ok {
+				return 0, false
 			}
-			if rewriteOTLPHexIDs(v) {
-				changed = true
+			s.maybeRewriteHexString(valStart, valEnd, valEsc, wantHexLen)
+			i = valEnd
+		} else {
+			var ok bool
+			i, ok = s.scanValue(i, depth)
+			if !ok {
+				return 0, false
 			}
 		}
-	case []any:
-		for _, item := range typed {
-			if rewriteOTLPHexIDs(item) {
-				changed = true
-			}
+
+		i = skipJSONWS(s.data, i)
+		if i >= len(s.data) {
+			return 0, false
+		}
+		if s.data[i] == '}' {
+			return i + 1, true
+		}
+		if s.data[i] != ',' {
+			return 0, false
+		}
+		i = skipJSONWS(s.data, i+1)
+	}
+}
+
+func (s *otlpHexIDScanner) scanArray(i, depth int) (int, bool) {
+	i = skipJSONWS(s.data, i+1)
+	if i >= len(s.data) {
+		return 0, false
+	}
+	if s.data[i] == ']' {
+		return i + 1, true
+	}
+	for {
+		var ok bool
+		i, ok = s.scanValue(i, depth)
+		if !ok {
+			return 0, false
+		}
+		i = skipJSONWS(s.data, i)
+		if i >= len(s.data) {
+			return 0, false
+		}
+		if s.data[i] == ']' {
+			return i + 1, true
+		}
+		if s.data[i] != ',' {
+			return 0, false
+		}
+		i = skipJSONWS(s.data, i+1)
+	}
+}
+
+func (s *otlpHexIDScanner) maybeRewriteHexString(valStart, valEnd int, hasEscape bool, wantHexLen int) {
+	var rawBuf [16]byte
+	rawDst := rawBuf[:wantHexLen/2]
+	if !hasEscape {
+		inner := s.data[valStart+1 : valEnd-1]
+		if len(inner) != wantHexLen {
+			return
+		}
+		if _, err := hex.Decode(rawDst, inner); err != nil {
+			return
+		}
+	} else {
+		var unescaped string
+		if err := json.Unmarshal(s.data[valStart:valEnd], &unescaped); err != nil || len(unescaped) != wantHexLen {
+			return
+		}
+		if _, err := hex.Decode(rawDst, []byte(unescaped)); err != nil {
+			return
 		}
 	}
-	return changed
+
+	var b64Buf [24]byte
+	b64Len := base64.StdEncoding.EncodedLen(len(rawDst))
+	base64.StdEncoding.Encode(b64Buf[:b64Len], rawDst)
+
+	if s.out == nil {
+		s.out = make([]byte, 0, len(s.data))
+	}
+	// Copy up through the opening quote, write base64, and resume at the closing quote.
+	s.out = append(s.out, s.data[s.lastCopied:valStart+1]...)
+	s.out = append(s.out, b64Buf[:b64Len]...)
+	s.lastCopied = valEnd - 1
+}
+
+func matchOTLPHexIDKey(quoted []byte, hasEscape bool) int {
+	if !hasEscape {
+		inner := quoted[1 : len(quoted)-1]
+		switch len(inner) {
+		case 6:
+			if string(inner) == "spanId" {
+				return 16
+			}
+		case 7:
+			if string(inner) == "traceId" || string(inner) == "span_id" {
+				return matchExactHexIDKey(string(inner))
+			}
+		case 8:
+			if string(inner) == "trace_id" {
+				return 32
+			}
+		case 12:
+			if string(inner) == "parentSpanId" {
+				return 16
+			}
+		case 14:
+			if string(inner) == "parent_span_id" {
+				return 16
+			}
+		}
+		return 0
+	}
+	var key string
+	if err := json.Unmarshal(quoted, &key); err != nil {
+		return 0
+	}
+	return matchExactHexIDKey(key)
+}
+
+func matchExactHexIDKey(key string) int {
+	switch key {
+	case "traceId", "trace_id":
+		return 32
+	case "spanId", "span_id", "parentSpanId", "parent_span_id":
+		return 16
+	default:
+		return 0
+	}
+}
+
+func skipJSONWS(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONString(data []byte, i int) (int, bool, bool) {
+	if i >= len(data) || data[i] != '"' {
+		return 0, false, false
+	}
+	i++
+	hasEscape := false
+	for i < len(data) {
+		c := data[i]
+		if c == '"' {
+			return i + 1, hasEscape, true
+		}
+		if c == '\\' {
+			hasEscape = true
+			i++
+			if i >= len(data) {
+				return 0, false, false
+			}
+			switch data[i] {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				i++
+			case 'u':
+				if i+4 >= len(data) {
+					return 0, false, false
+				}
+				for k := 1; k <= 4; k++ {
+					if !isJSONHexDigit(data[i+k]) {
+						return 0, false, false
+					}
+				}
+				i += 5
+			default:
+				return 0, false, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, false, false
+		}
+		i++
+	}
+	return 0, false, false
+}
+
+func isJSONHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func scanJSONNumber(data []byte, i int) (int, bool) {
+	if i < len(data) && data[i] == '-' {
+		i++
+	}
+	if i >= len(data) {
+		return 0, false
+	}
+	if data[i] == '0' {
+		i++
+	} else if data[i] >= '1' && data[i] <= '9' {
+		i++
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < len(data) && data[i] == '.' {
+		i++
+		if i >= len(data) || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
+		i++
+		if i < len(data) && (data[i] == '+' || data[i] == '-') {
+			i++
+		}
+		if i >= len(data) || data[i] < '0' || data[i] > '9' {
+			return 0, false
+		}
+		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
 }
 
 // rejectUnknownEnumNames preserves known-field validation when protojson's

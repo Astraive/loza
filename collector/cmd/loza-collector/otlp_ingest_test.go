@@ -19,6 +19,7 @@ import (
 
 	"github.com/astraive/loza/collector/internal/auth"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/otlpconv"
 	serverruntime "github.com/astraive/loza/collector/internal/server"
 	_ "github.com/marcboeker/go-duckdb"
 	collectorlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
@@ -848,5 +849,191 @@ func TestHandleOTLPBodySizeLimitAndInvalidGzip(t *testing.T) {
 	state.handleOTLPLogs(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("empty OTLP request status = %d, want 200", rec.Code)
+	}
+}
+
+func TestHandleOTLPMaxEventsPerRequestRejectedBeforeConversion(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.maxEventsPerRequest = 2
+	sink := &fakeSink{}
+	state := &collectorState{
+		cfg:         cfg,
+		ingestSink:  sink,
+		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
+	}
+	state.ready.Store(true)
+
+	// 1. Direct check on handleOTLPRequest proving convert() is never called when count > limit.
+	convertCalled := false
+	reqMsg := &collectorlogsv1.ExportLogsServiceRequest{}
+	body := `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1"},{"timeUnixNano":"2"},{"timeUnixNano":"3"}]}]}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	state.handleOTLPRequest(
+		rec, req, reqMsg,
+		func() int { return 3 },
+		func(_ otlpconv.Config) ([][]byte, error) {
+			convertCalled = true
+			return nil, nil
+		},
+		func(_ int64) proto.Message { return &collectorlogsv1.ExportLogsServiceResponse{} },
+	)
+	if convertCalled {
+		t.Fatal("convert callback was invoked despite count exceeding maxEventsPerRequest")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 body=%s", rec.Code, rec.Body.String())
+	}
+	resp := otlpErrorResponse(t, rec)
+	if got, _ := resp["error"].(string); got != "max_events_exceeded" {
+		t.Fatalf("error = %q, want max_events_exceeded", got)
+	}
+	if got := state.metrics.eventsRejected.Load(); got != 3 {
+		t.Fatalf("eventsRejected = %d, want 3", got)
+	}
+
+	// 2. End-to-end across /v1/logs, /v1/traces, and /v1/metrics.
+	mux := buildMux(state)
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "logs",
+			path: "/v1/logs",
+			body: `{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"timeUnixNano":"1"},{"timeUnixNano":"2"},{"timeUnixNano":"3"}]}]}]}`,
+		},
+		{
+			name: "traces",
+			path: "/v1/traces",
+			body: `{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"a"},{"name":"b"},{"name":"c"}]}]}]}`,
+		},
+		{
+			name: "metrics",
+			path: "/v1/metrics",
+			body: `{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"m","gauge":{"dataPoints":[{"timeUnixNano":"1","asInt":"1"},{"timeUnixNano":"2","asInt":"2"},{"timeUnixNano":"3","asInt":"3"}]}}]}]}]}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if w.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s status = %d, want 413 body=%s", tc.path, w.Code, w.Body.String())
+			}
+			errResp := otlpErrorResponse(t, w)
+			if got, _ := errResp["error"].(string); got != "max_events_exceeded" {
+				t.Fatalf("%s error = %q, want max_events_exceeded", tc.path, got)
+			}
+		})
+	}
+	if len(sink.events) != 0 {
+		t.Fatalf("expected 0 ingested events, got %d", len(sink.events))
+	}
+}
+
+func TestNormalizeOTLPJSONHexIDsSinglePass(t *testing.T) {
+	t.Run("rewrites hex traceId, spanId, parentSpanId, and nested span links", func(t *testing.T) {
+		input := []byte(`{"unknownField":123,"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","parentSpanId":"2122232425262728","name":"op","links":[{"trace_id":"AABBCCDDEEFF00112233445566778899","span_id":"0102030405060708"}]}]}]}]}`)
+		normalized := normalizeOTLPJSONHexIDs(input)
+		var req collectortracev1.ExportTraceServiceRequest
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(normalized, &req); err != nil {
+			t.Fatalf("protojson.Unmarshal: %v (normalized=%s)", err, string(normalized))
+		}
+		span := req.ResourceSpans[0].ScopeSpans[0].Spans[0]
+		if got := strings.ToLower(string(normalized)); !strings.Contains(got, `"unknownfield":123`) {
+			t.Fatalf("unknown field was not preserved: %s", string(normalized))
+		}
+		if len(span.TraceId) != 16 || span.TraceId[0] != 0x01 || span.TraceId[15] != 0x10 {
+			t.Fatalf("unexpected decoded traceId: %x", span.TraceId)
+		}
+		if len(span.SpanId) != 8 || span.SpanId[0] != 0x11 || span.SpanId[7] != 0x18 {
+			t.Fatalf("unexpected decoded spanId: %x", span.SpanId)
+		}
+		if len(span.ParentSpanId) != 8 || span.ParentSpanId[0] != 0x21 || span.ParentSpanId[7] != 0x28 {
+			t.Fatalf("unexpected decoded parentSpanId: %x", span.ParentSpanId)
+		}
+		if len(span.Links) != 1 || len(span.Links[0].TraceId) != 16 || span.Links[0].TraceId[0] != 0xaa {
+			t.Fatalf("unexpected decoded link traceId: %x", span.Links[0].TraceId)
+		}
+		if len(span.Links[0].SpanId) != 8 || span.Links[0].SpanId[0] != 0x01 {
+			t.Fatalf("unexpected decoded link spanId: %x", span.Links[0].SpanId)
+		}
+	})
+
+	t.Run("preserves existing base64 IDs and non-key strings with zero allocations", func(t *testing.T) {
+		// Base64-encoded 16-byte traceId (24 chars) and 8-byte spanId (12 chars)
+		input := []byte(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"traceId":"AQIDBAUGBwgJCgsMDQ4PEA==","spanId":"ERITFBUWFxg=","body":{"stringValue":"traceId"}}]}]}]}`)
+		out := normalizeOTLPJSONHexIDs(input)
+		if !bytes.Equal(out, input) {
+			t.Fatalf("expected unchanged base64 payload:\ngot:  %s\nwant: %s", string(out), string(input))
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = normalizeOTLPJSONHexIDs(input)
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs when no hex IDs need rewriting, got %v", allocs)
+		}
+	})
+
+	t.Run("returns malformed JSON unchanged with zero allocations", func(t *testing.T) {
+		malformed := []byte(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"traceId":"0102030405060708090a0b0c0d0e0f10"`)
+		out := normalizeOTLPJSONHexIDs(malformed)
+		if !bytes.Equal(out, malformed) {
+			t.Fatalf("malformed JSON was modified: %s", string(out))
+		}
+		// Malformed payload without any hex IDs before error -> 0 allocs
+		malformedNoHex := []byte(`{"resourceLogs":[`)
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = normalizeOTLPJSONHexIDs(malformedNoHex)
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs for malformed JSON without hex IDs, got %v", allocs)
+		}
+	})
+
+	t.Run("preserves invalid enum names for rejectUnknownEnumNames", func(t *testing.T) {
+		input := []byte(`{"unknownField":"x","resourceLogs":[{"scopeLogs":[{"logRecords":[{"traceId":"0102030405060708090a0b0c0d0e0f10","severityNumber":"NOT_A_VALID_ENUM"}]}]}]}`)
+		normalized := normalizeOTLPJSONHexIDs(input)
+		req := &collectorlogsv1.ExportLogsServiceRequest{}
+		if err := rejectUnknownEnumNames(normalized, req.ProtoReflect().Descriptor()); err == nil {
+			t.Fatalf("expected rejectUnknownEnumNames to fail on invalid enum after normalization")
+		}
+	})
+}
+
+func TestReadOTLPBodyGzipPoolReuse(t *testing.T) {
+	payload := []byte(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"stringValue":"pooled"}}]}]}]}`)
+	gzData := gzipBytes(t, payload)
+
+	for i := range 5 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(gzData))
+		req.Header.Set("Content-Encoding", "gzip")
+		req.ContentLength = int64(len(gzData))
+		body, status, errCode, errMsg := readOTLPBody(req, defaultOTLPMaxBodyBytes)
+		if errCode != "" || status != 0 {
+			t.Fatalf("iteration %d: unexpected error status=%d code=%q msg=%q", i, status, errCode, errMsg)
+		}
+		if !bytes.Equal(body, payload) {
+			t.Fatalf("iteration %d: body mismatch: got %q, want %q", i, string(body), string(payload))
+		}
+	}
+
+	// Interleave an invalid gzip body and ensure subsequent valid gzip still succeeds.
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/logs", strings.NewReader("not-valid-gzip"))
+	badReq.Header.Set("Content-Encoding", "gzip")
+	if _, status, errCode, _ := readOTLPBody(badReq, defaultOTLPMaxBodyBytes); status != http.StatusBadRequest || errCode != "invalid_otlp_request" {
+		t.Fatalf("expected 400 invalid_otlp_request for bad gzip, got status=%d code=%q", status, errCode)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(gzData))
+	req.Header.Set("Content-Encoding", "gzip")
+	body, status, errCode, _ := readOTLPBody(req, defaultOTLPMaxBodyBytes)
+	if errCode != "" || status != 0 || !bytes.Equal(body, payload) {
+		t.Fatalf("post-error gzip request failed: status=%d code=%q body=%q", status, errCode, string(body))
 	}
 }

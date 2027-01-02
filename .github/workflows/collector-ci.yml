@@ -365,7 +365,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection"
+          BENCH_PKGS="./bench ./internal/ingest ./internal/processing ./internal/eventbus ./internal/sinks/internal/projection ./internal/otlpconv"
           BIN_DIR="/tmp/bench-bins"
           rm -rf "$BIN_DIR" /tmp/bench-head.txt /tmp/bench-base.txt
           mkdir -p "$BIN_DIR/head" "$BIN_DIR/base"
