@@ -31,7 +31,7 @@ LOZA's Rust SDK provides a **wide-event structured instrumentation** layer that 
 
 Traditional logging produces narrow, fragmented log lines. A LOZA wide event captures the **entire operational context** of a business operation in a single structured document:
 
-```
+```text
 | Traditional Log                     | LOZA Wide Event                          |
 |-------------------------------------|------------------------------------------|
 | "Order 123 placed by user 456"      | Full event with order.id, user.id,       |
@@ -82,7 +82,7 @@ flowchart LR
 
 This example demonstrates the complete lifecycle of a checkout business operation.
 
-```rust
+```rust,no_run
 use loza::{
     Config, Params, Enrich, Append, Checkpoint,
     Finish, FinishError, Emit, Flush, Shutdown,
@@ -103,7 +103,7 @@ fn main() {
         .expect("failed to configure loza");
 
     // 2. Start a checkout event
-    let mut evt = loza::start_event(Params::new("checkout.completed").with_kind("event"));
+    let mut evt = loza::start_event(None, Params::new("checkout.completed").with_kind("event"));
 
     // 3. Attach identity context
     Append(&mut evt, UserID("u_8f3a"));
@@ -224,42 +224,51 @@ stateDiagram-v2
 | `StartCronEvent(cron)`         | `start_cron_event(cron)`     | Cron / scheduled task             |
 
 ```rust
+# use loza::{Params, StartHTTPEvent};
 // Generic event
-let mut evt = loza::start_event(Params::new("order.created").with_kind("event"));
+let mut evt = loza::start_event(None, Params::new("order.created").with_kind("event"));
 
 // HTTP event -- method and path are pre-populated
 let mut evt = loza::start_event(
-    StartHTTPEvent("POST", "/api/orders")
+    None,
+    StartHTTPEvent("POST", "/api/orders"),
 );
 
 // Background job
-let mut evt = loza::start_event(Params::new("send_welcome_email").with_kind("job"));
+let mut evt = loza::start_event(None, Params::new("send_welcome_email").with_kind("job"));
 
 // Queue consumer
-let mut evt = loza::start_event(Params::new("order_notifications").with_kind("queue"));
+let mut evt = loza::start_event(None, Params::new("order_notifications").with_kind("queue"));
 
 // CLI command
-let mut evt = loza::start_event(Params::new("migrate_db").with_kind("cli"));
+let mut evt = loza::start_event(None, Params::new("migrate_db").with_kind("cli"));
 
 // Cron task
-let mut evt = loza::start_event(Params::new("cleanup_expired_sessions").with_kind("cron"));
+let mut evt = loza::start_event(None, Params::new("cleanup_expired_sessions").with_kind("cron"));
 ```
 
 **Params builder methods:**
 
 ```rust
+# use loza::Params;
+# let _ =
 Params::new("event_name")
     .with_kind("event")           // event | http | job | queue | cli | cron | log
     .with_message("optional msg") // human-readable message
     .with_method("POST")          // HTTP method
     .with_path("/api/orders")     // HTTP path
     .with_route("/api/orders")    // matched route pattern
-    .with_status_code(200)        // HTTP status
+    .with_status_code(200);       // HTTP status
 ```
 
 ### 3.2 Enriching Events
 
 ```rust
+# use loza::{
+#     Append, Delete, Enrich, Get, GetGroup, GetGroupMap, Merge, OrderID, Params, Set,
+#     String as AttrStr, TenantID, UserID,
+# };
+# let mut evt = loza::start_event(None, Params::new("order.created"));
 // Append a single attribute
 Append(&mut evt, UserID("u_123"));
 Append(&mut evt, AttrStr("region", "us-east-1"));
@@ -283,11 +292,10 @@ Merge(&mut evt, map);
 Delete(&mut evt, "temporary_field");
 
 // Read an attribute back
-if let Some(val) = Get(&mut evt, "order.id") {
+// Dotted paths traverse nested objects (for example, `order.id`); they do not index arrays.
+if let Some(val) = Get(&evt, "order.id") {
     println!("order: {}", val);
 }
-
-Dotted paths traverse nested objects (for example, `order.id`); they do not index arrays.
 
 // Read an attrs group using the original Value-returning accessor
 if let Some(val) = GetGroup(&evt, "order") {
@@ -305,6 +313,8 @@ if let Some(user) = GetGroupMap(&evt, "user") {
 Checkpoints record **named milestones** with automatic timing (milliseconds since event start). They are lightweight markers that do not block or alter control flow.
 
 ```rust
+# use loza::{Checkpoint, CheckpointWithAttrs, Int, Params, String as AttrStr};
+# let mut evt = loza::start_event(None, Params::new("order.created"));
 // Simple checkpoint
 Checkpoint(&mut evt, "validation_passed");
 
@@ -318,20 +328,26 @@ CheckpointWithAttrs(&mut evt, "payment_processed", &[
 ### 3.4 Finishing Events
 
 ```rust
+# use loza::{Finish, FinishError, Params};
+# let mut evt = loza::start_event(None, Params::new("order.created"));
 // Success
 Finish(&mut evt);
 
 // Error with message
 FinishError(&mut evt, "payment gateway timeout");
 
-// Via module-level functions (return Result)
-loza::finish(&mut evt, "success")?;
-loza::finish_error(&mut evt, "connection refused")?;
+// Via snake_case module-level functions
+loza::finish(&mut evt);
+loza::finish_error(&mut evt, "connection refused");
 ```
 
 ### 3.5 Emitting and Flushing
 
-```rust
+```rust,no_run
+# fn main() -> Result<(), loza::LozaError> {
+# use loza::{Emit, Finish, Flush, Params, Shutdown};
+# let mut evt = loza::start_event(None, Params::new("order.created"));
+# Finish(&mut evt);
 // Emit sends the event through the configured sink pipeline
 Emit(&mut evt)?;  // returns Result<(), LozaError>
 
@@ -340,6 +356,8 @@ Flush();
 
 // Shutdown flushes and closes all sinks
 Shutdown();
+# Ok(())
+# }
 ```
 
 ### 3.6 Context Inheritance
@@ -347,6 +365,8 @@ Shutdown();
 Events can inherit trace context from a parent event or an HTTP carrier:
 
 ```rust
+# use loza::{ContextCarrier, Params, StartEvent};
+# let parent_evt = loza::start_event(None, Params::new("parent_operation"));
 // Child event inherits trace_id, span_id, request_id from parent
 let child = StartEvent(Some(&parent_evt), Params::new("sub_operation"));
 
@@ -361,7 +381,8 @@ let evt = StartEvent(Some(&carrier), Params::new("incoming_request"));
 
 For quick log lines that bypass the full lifecycle:
 
-```rust
+```rust,no_run
+# use loza::{Debug, Error, Fatal, Info, Warn};
 Debug("cache miss for key user:123");
 Info("server started on port 8080");
 Warn("rate limit approaching threshold");
@@ -391,6 +412,9 @@ The SDK provides four timing primitives, each suited to different instrumentatio
 Processes are **auto-numbered** and track `started_at_ms`, `ended_at_ms`, and `duration_ms`. Ideal for sequential pipeline stages.
 
 ```rust
+# use loza::{Int, Params, Retryable, String as AttrStr};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
+# let payment_result: Result<(), &'static str> = Ok(());
 let step1 = evt.start_process("validate_input");
 // ... validation ...
 step1.finish(&mut evt, &[AttrStr("fields_checked", "email,password")]);
@@ -422,6 +446,8 @@ match payment_result {
 Groups are **named** (not auto-numbered) and record `started_at_ms`, `ended_at_ms`, `duration_ms`. Ideal for non-sequential or overlapping phases.
 
 ```rust
+# use loza::{Int, Params, String as AttrStr};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 let auth_phase = evt.start_group("authentication");
 // ... auth logic ...
 auth_phase.finish(&mut evt, &[AttrStr("method", "jwt")]);
@@ -436,6 +462,8 @@ data_phase.finish(&mut evt, &[Int("records_enriched", 42)]);
 Timers measure a single duration and push to `event.timers[]`. Simpler than processes for one-off measurements.
 
 ```rust
+# use loza::{Params, String as AttrStr};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 let timer = evt.start_timer("external_api_call");
 // ... call external API ...
 timer.stop(&mut evt, &[AttrStr("api", "payment_gateway")]);
@@ -446,6 +474,8 @@ timer.stop(&mut evt, &[AttrStr("api", "payment_gateway")]);
 Stopwatch does **not** require an event reference. Use it when timing spans across multiple events or outside event context.
 
 ```rust
+# use loza::{Append, Duration, Params, StopwatchHandle};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 let sw = StopwatchHandle::new();
 // ... do work across multiple operations ...
 let elapsed = sw.elapsed();
@@ -473,6 +503,10 @@ Append(&mut evt, Duration("total_processing", elapsed));
 | `Group(name, attrs)`| `group(name, attrs)`| `(impl Into<String>, Vec<Attr>)`      | `object`   |
 
 ```rust
+# use loza::{Any, Append, Bool, Duration, Float64, Int, Null, Params, String, Time};
+# use time::OffsetDateTime;
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
+# let start = std::time::Instant::now();
 // Examples
 Append(&mut evt, String("region", "us-east-1"));
 Append(&mut evt, Int("retry_count", 3));
@@ -487,6 +521,8 @@ Append(&mut evt, Null("deprecated_field"));
 ### 5.2 Nested Groups
 
 ```rust
+# use loza::{Append, Bool, Float64, Group, Params, String};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, Group("billing", vec![
     String("plan", "enterprise"),
     Float64("monthly_spend", 2450.00),
@@ -497,6 +533,8 @@ Append(&mut evt, Group("billing", vec![
 ### 5.3 Sensitive & Hashed Attributes
 
 ```rust
+# use loza::{Append, HashString, MarkSensitive, Params, SensitiveString, String};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 // Mark a value as sensitive -- will be redacted to "[REDACTED]" in output
 Append(&mut evt, SensitiveString("user.ssn", "123-45-6789"));
 
@@ -526,6 +564,8 @@ Canonical helpers set **reserved field names** that map to the LOZA spec's stand
 | `SessionID(id)`    | `session_id(id)`   | `session.id`       | `attrs`    |
 
 ```rust
+# use loza::{Append, OrganizationID, Params, SessionID, TenantID, UserID, WorkspaceID};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, UserID("u_8f3a"));
 Append(&mut evt, TenantID("t_acme"));
 Append(&mut evt, WorkspaceID("ws_prod"));
@@ -542,6 +582,8 @@ Append(&mut evt, SessionID("sess_abc"));
 | `SpanID(id)`                   | `span_id(id)`                  | `span_id`       |
 
 ```rust
+# use loza::{Append, Params, RequestID, SpanID, TraceID};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, RequestID("req_abc123"));
 Append(&mut evt, TraceID("4bf92f3577b34da6a3ce929d0e0e4736"));
 Append(&mut evt, SpanID("00f067aa0ba902b7"));
@@ -556,6 +598,8 @@ Append(&mut evt, SpanID("00f067aa0ba902b7"));
 | `Experiment(name, variant)`          | `experiment(name, variant)`         | `experiment.{name}`    |
 
 ```rust
+# use loza::{Append, Experiment, FeatureFlag, FeatureFlagBool, Params};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, FeatureFlag("new_checkout", serde_json::json!(true)));
 Append(&mut evt, FeatureFlagBool("dark_mode", true));
 Append(&mut evt, Experiment("pricing_v2", "variant_b"));
@@ -577,6 +621,8 @@ Business helpers set **domain-specific attribute keys** for common e-commerce, S
 | `CustomerID(id)`   | `customer_id(id)`  | `customer.id`        | string |
 
 ```rust
+# use loza::{Append, CartID, CustomerID, OrderID, Params, ProductID};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, OrderID("ord_9x7k"));
 Append(&mut evt, CartID("cart_m3w1"));
 Append(&mut evt, ProductID("prod_widget_42"));
@@ -592,6 +638,8 @@ Append(&mut evt, CustomerID("cust_2024"));
 | `Amount(value)`      | `amount(value)`      | `payment.amount`     | number |
 
 ```rust
+# use loza::{Amount, Append, Currency, Params, Plan};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, Plan("enterprise"));
 Append(&mut evt, Currency("USD"));
 Append(&mut evt, Amount(2499.99));
@@ -607,6 +655,8 @@ Append(&mut evt, Amount(2499.99));
 | `AppVersion(v)`      | `app_version(v)`     | `app.version`        | string |
 
 ```rust
+# use loza::{AppVersion, Append, Country, Device, Params, Platform};
+# let mut evt = loza::start_event(None, Params::new("checkout.completed"));
 Append(&mut evt, Country("US"));
 Append(&mut evt, Device("iPhone15,2"));
 Append(&mut evt, Platform("ios"));
@@ -623,6 +673,8 @@ Append(&mut evt, AppVersion("3.12.0"));
 | `Route(r)`           | `route(r)`           | `route`         | string     |
 
 ```rust
+# use loza::{Append, Method, Params, Path, Route, StatusCode};
+# let mut evt = loza::start_event(None, Params::new("http.request"));
 Append(&mut evt, StatusCode(200));
 Append(&mut evt, Method("POST"));
 Append(&mut evt, Path("/api/orders"));
@@ -637,8 +689,15 @@ Append(&mut evt, Route("/api/orders"));
 
 `FinishError` sets `outcome = "error"`, `level = "error"`, and populates the `error` object in the event JSON.
 
-```rust
-let mut evt = loza::start_event(Params::new("payment.charge").with_kind("event"));
+```rust,no_run
+# use loza::{Append, Emit, Finish, FinishError, Params, String as AttrStr};
+# struct Order;
+# struct Charge { id: std::string::String }
+# async fn charge_payment(_order: &Order) -> Result<Charge, &'static str> {
+#     Ok(Charge { id: "ch_123".into() })
+# }
+# async fn run(order: Order) -> Result<(), loza::LozaError> {
+let mut evt = loza::start_event(None, Params::new("payment.charge").with_kind("event"));
 
 match charge_payment(&order).await {
     Ok(charge) => {
@@ -651,6 +710,8 @@ match charge_payment(&order).await {
 }
 
 Emit(&mut evt)?;
+# Ok(())
+# }
 ```
 
 ### 8.2 Rich Error Attributes
@@ -661,6 +722,8 @@ For detailed error context, combine the error helpers:
 use loza::{
     ErrorType, ErrorCode, ErrorMessage, ErrorStack, Retryable,
 };
+# use loza::{Enrich, FinishError, Params};
+# let mut evt = loza::start_event(None, Params::new("payment.charge"));
 
 // Inside an error branch
 FinishError(&mut evt, "payment gateway timeout");
@@ -677,7 +740,11 @@ Enrich(&mut evt, vec![
 
 Individual process steps can fail without failing the entire event:
 
-```rust
+```rust,no_run
+# use loza::{ErrorType, Params, Retryable};
+# async fn try_fallback_provider() -> Result<(), &'static str> { Ok(()) }
+# async fn run() {
+# let mut evt = loza::start_event(None, Params::new("payment.charge"));
 let step = evt.start_process("fallback_payment");
 match try_fallback_provider().await {
     Ok(_) => step.finish(&mut evt, &[]),
@@ -687,6 +754,7 @@ match try_fallback_provider().await {
     ]),
 }
 // Event can still Finish(success) if another path succeeds
+# }
 ```
 
 ### 8.4 Error Attribute Reference
@@ -710,13 +778,16 @@ The SDK provides first-class middleware for **Actix Web**, **Axum**, and **Tower
 ```toml
 # Cargo.toml
 [dependencies]
-loza = { version = "1.0", features = ["actix"] }
+loza = { version = "0.4.1", features = ["actix"] }
 ```
 
-```rust
+```rust,no_run
+# #[cfg(feature = "actix")]
+# mod example {
 use actix_web::{web, App, HttpServer, HttpResponse};
 use loza::{Config, HttpBatchSink};
 use loza::middleware::actix::LozaMiddleware;
+# async fn create_order() -> HttpResponse { HttpResponse::Ok().finish() }
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -732,20 +803,24 @@ async fn main() -> std::io::Result<()> {
     .run()
     .await
 }
+# }
 ```
 
 ### 9.2 Axum (feature = "axum")
 
 ```toml
 [dependencies]
-loza = { version = "1.0", features = ["axum"] }
+loza = { version = "0.4.1", features = ["axum"] }
 ```
 
-```rust
+```rust,no_run
+# #[cfg(feature = "axum")]
+# mod example {
 use axum::{Router, routing::post, middleware};
 use loza::{Config, HttpBatchSink};
 use loza::middleware::axum::{LozaLayer, loza_middleware};
 use std::sync::Arc;
+# async fn create_order() {}
 
 #[tokio::main]
 async fn main() {
@@ -762,22 +837,27 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
+# }
 ```
 
 ### 9.3 Tower Layer
 
 ```toml
 [dependencies]
-loza = { version = "1.0", features = ["tower"] }
+loza = { version = "0.4.1", features = ["tower"] }
 ```
 
 ```rust
+# fn main() -> Result<(), loza::LozaError> {
 use loza::middleware::tower::{LozaLayer, MiddlewareConfig, capture_request};
+# let logger = loza::Test("api-server");
 
 // Manual capture for custom Tower services
 let result = capture_request(&logger, "GET", "/health", 200)?;
 println!("event_id: {}", result.event_id);
 println!("payload: {}", result.encoded);
+# Ok(())
+# }
 ```
 
 ### 9.4 MiddlewareConfig
@@ -810,6 +890,7 @@ pub struct MiddlewareConfig {
 ### 10.1 Config Presets
 
 ```rust
+# use loza::Config;
 // Production -- strict validation, async enabled
 loza::configure(Config::production("my-service")).unwrap();
 
@@ -823,6 +904,7 @@ loza::configure(Config::test("my-service")).unwrap();
 ### 10.2 Config Builder
 
 ```rust
+# use loza::{CanonicalWins, Config, DefaultRedactor, HttpBatchSink, SampleAll, SchemaConfig};
 let config = Config::production("my-service")
     .with_version("1.2.3")
     .with_environment("staging")
@@ -869,6 +951,7 @@ let logger = loza::create_loza(
 | `CollectorSinkWithEndpoint(endpoint)`   | --                                      | Custom Collector endpoint          |
 
 ```rust
+# use loza::{Config, FileSink, HttpBatchSink, StdoutSink};
 // Single sink
 let config = Config::production("svc").with_sink(StdoutSink());
 
@@ -920,6 +1003,7 @@ Sampling controls which events are emitted. Events that are not sampled are sile
 | `NotSampler(sampler)`             | `not_sampler(sampler)`            | Invert a sampler                           |
 
 ```rust
+# use loza::{AnySampler, Config, SampleErrors, SampleRandom, SampleSlowRequests, SampleStatusCodes, SampleUsers};
 // Production: sample 10% of traffic, always keep errors
 let sampler = AnySampler(&[
     SampleErrors(),
@@ -952,6 +1036,7 @@ Redaction runs **after** schema encoding and **before** delivery to sinks. It op
 | `ComposeRedactors(&[redactors])`   | `compose_redactors(&[redactors])`   | Chain multiple redactors                 |
 
 ```rust
+# use loza::{ComposeRedactors, Config, DefaultRedactor, DropKeys, HashKeys, RedactKeys};
 // Default -- redacts 14 known PII keys (password, ssn, credit_card, etc.)
 let config = Config::production("svc").with_redactor(DefaultRedactor());
 
@@ -982,6 +1067,7 @@ let config = Config::production("svc")
 
 ```rust
 use loza::testkit::{test_logger, capture, assert_contains, assert_event, assert_redacted, assert_has_checkpoint};
+# use loza::{Amount, Append, Finish, OrderID, Params};
 
 #[test]
 fn test_order_creation() {
@@ -1003,6 +1089,8 @@ fn test_order_creation() {
 `capture` runs a closure with a temporary memory sink and returns all emitted event JSON strings.
 
 ```rust
+# use loza::testkit::{assert_contains, capture};
+# use loza::{Append, Finish, Params, String};
 #[test]
 fn test_capture_events() {
     let events = capture(|logger| {
@@ -1027,6 +1115,8 @@ fn test_capture_events() {
 | `assert_has_checkpoint(json, name)`   | Assert a checkpoint with the given name exists     |
 
 ```rust
+# use loza::testkit::{assert_event, assert_has_checkpoint, assert_redacted, capture};
+# use loza::{Append, Checkpoint, Finish, Params, SensitiveString, UserID};
 #[test]
 fn test_redaction() {
     let events = capture(|logger| {
@@ -1062,6 +1152,8 @@ For advanced test scenarios, use `MemorySinkStore` directly:
 
 ```rust
 use loza::{Config, SinkConfig, MemorySinkStore};
+# use loza::testkit::assert_contains;
+# use loza::{Append, Finish, Int, Params};
 
 #[test]
 fn test_advanced_capture() {
@@ -1096,11 +1188,30 @@ fn test_advanced_capture() {
 
 ### 13.1 Checkout Flow
 
-```rust
-use loza::*;
+```rust,no_run
+use loza::{
+    Amount, Bool, CartID, Checkpoint, Country, Currency, CustomerID, Emit, Enrich, ErrorCode,
+    ErrorType, Finish, FinishError, Float64, Int, OrderID, Params, Retryable, SessionID,
+    String as AttrStr, TenantID, UserID,
+};
+# struct User { id: String, tenant_id: String, customer_id: String, session_id: String, country: String, plan: String, payment_method: String }
+# struct Cart { id: String, items: Vec<String>, subtotal: f64, total: f64, currency: String }
+# struct Order { id: String, warehouse: String }
+# struct Validation { in_stock: bool, item_count: i64 }
+# struct DiscountResult { total: f64, codes: Vec<String> }
+# struct Charge { id: String }
+# struct PaymentErr { code: String, retryable: bool }
+# impl std::fmt::Display for PaymentErr { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.code) } }
+# struct AppError;
+# impl From<loza::LozaError> for AppError { fn from(_: loza::LozaError) -> Self { Self } }
+# impl From<PaymentErr> for AppError { fn from(_: PaymentErr) -> Self { Self } }
+# fn validate_cart(_cart: &Cart) -> Result<Validation, AppError> { Ok(Validation { in_stock: true, item_count: 1 }) }
+# fn apply_discounts(_cart: &Cart, _plan: &str) -> Result<DiscountResult, AppError> { Ok(DiscountResult { total: 0.0, codes: vec![] }) }
+# async fn charge_payment(_cart: &Cart, _pm: &str) -> Result<Charge, PaymentErr> { Ok(Charge { id: "ch_1".into() }) }
+# fn create_order(_cart: &Cart, _user: &User, _d: &DiscountResult) -> Result<Order, AppError> { Ok(Order { id: "ord_1".into(), warehouse: "us-east-1".into() }) }
 
-fn process_checkout(logger: &Logger, user: &User, cart: &Cart) -> Result<Order, AppError> {
-    let mut evt = logger.start_event(Params::new("checkout.completed").with_kind("event"));
+async fn process_checkout(user: &User, cart: &Cart) -> Result<Order, AppError> {
+    let mut evt = loza::start_event(None, Params::new("checkout.completed").with_kind("event"));
 
     // Identity
     Enrich(&mut evt, vec![
@@ -1178,9 +1289,21 @@ fn process_checkout(logger: &Logger, user: &User, cart: &Cart) -> Result<Order, 
 
 ### 13.2 Payment Processing
 
-```rust
-fn process_payment(logger: &Logger, payment_req: &PaymentRequest) -> Result<Charge, PaymentError> {
-    let mut evt = logger.start_event(Params::new("payment.charge").with_kind("event"));
+```rust,no_run
+# use loza::{
+#     Amount, Checkpoint, Currency, CustomerID, Emit, Enrich, ErrorCode, ErrorType, Finish,
+#     FinishError, OrderID, Params, Retryable, String as AttrStr,
+# };
+# struct PaymentRequest { order_id: String, customer_id: String, amount: f64, currency: String, method_type: String, provider: String }
+# struct Charge { id: String, status: String, card_last4: String }
+# struct PaymentError { code: String, retryable: bool }
+# impl std::fmt::Display for PaymentError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}", self.code) } }
+# impl From<loza::LozaError> for PaymentError { fn from(e: loza::LozaError) -> Self { Self { code: e.to_string(), retryable: false } } }
+# async fn call_payment_gateway(_req: &PaymentRequest) -> Result<Charge, PaymentError> {
+#     Ok(Charge { id: "ch_1".into(), status: "succeeded".into(), card_last4: "4242".into() })
+# }
+async fn process_payment(payment_req: &PaymentRequest) -> Result<Charge, PaymentError> {
+    let mut evt = loza::start_event(None, Params::new("payment.charge").with_kind("event"));
 
     Enrich(&mut evt, vec![
         OrderID(&payment_req.order_id),
@@ -1225,9 +1348,26 @@ fn process_payment(logger: &Logger, payment_req: &PaymentRequest) -> Result<Char
 
 ### 13.3 Authentication Flow
 
-```rust
-fn authenticate_user(logger: &Logger, req: &LoginRequest) -> Result<AuthToken, AuthError> {
-    let mut evt = logger.start_event(Params::new("auth.login").with_kind("event"));
+```rust,no_run
+# use loza::{
+#     AppVersion, Append, Bool, Checkpoint, Country, Emit, Enrich, Finish, Int, Params, Platform,
+#     String as AttrStr, TenantID, UserID,
+# };
+# struct LoginRequest { method: String, provider: String, platform: String, app_version: String, country: String, email: String, password: String, mfa_code: String }
+# struct User { id: String, tenant_id: String, status: String, mfa_enabled: bool }
+# struct MfaResult { method: String, verified: bool }
+# struct AuthToken;
+# struct AuthError;
+# impl From<loza::LozaError> for AuthError { fn from(_: loza::LozaError) -> Self { Self } }
+# fn validate_credentials(_email: &str, _password: &str) -> Result<User, AuthError> {
+#     Ok(User { id: "u_1".into(), tenant_id: "t_1".into(), status: "active".into(), mfa_enabled: false })
+# }
+# fn verify_mfa(_user: &User, _code: &str) -> Result<MfaResult, AuthError> {
+#     Ok(MfaResult { method: "totp".into(), verified: true })
+# }
+# fn generate_token(_user: &User) -> Result<AuthToken, AuthError> { Ok(AuthToken) }
+fn authenticate_user(req: &LoginRequest) -> Result<AuthToken, AuthError> {
+    let mut evt = loza::start_event(None, Params::new("auth.login").with_kind("event"));
 
     Enrich(&mut evt, vec![
         AttrStr("auth.method", &req.method),
@@ -1278,10 +1418,21 @@ fn authenticate_user(logger: &Logger, req: &LoginRequest) -> Result<AuthToken, A
 
 ### 13.4 Background Job
 
-```rust
-async fn send_welcome_email(logger: &Logger, user_id: &str) -> Result<(), JobError> {
-    let mut evt = logger.start_event(
-        Params::new("job.send_welcome_email").with_kind("job")
+```rust,no_run
+# use loza::{
+#     Append, Checkpoint, Emit, Finish, FinishError, Int, Params, Retryable, String as AttrStr,
+#     UserID,
+# };
+# struct User { email: String, plan: String }
+# struct JobError;
+# impl From<loza::LozaError> for JobError { fn from(_: loza::LozaError) -> Self { Self } }
+# async fn load_user(_id: &str) -> Result<User, JobError> { Ok(User { email: "a@b.com".into(), plan: "pro".into() }) }
+# async fn render_template(_name: &str, _user: &User) -> Result<String, JobError> { Ok("<p>Hi</p>".into()) }
+# async fn send_email(_to: &str, _subject: &str, _html: &str) -> Result<String, &'static str> { Ok("msg_1".into()) }
+async fn send_welcome_email(user_id: &str) -> Result<(), JobError> {
+    let mut evt = loza::start_event(
+        None,
+        Params::new("job.send_welcome_email").with_kind("job"),
     );
 
     Append(&mut evt, UserID(user_id));
@@ -1322,10 +1473,24 @@ async fn send_welcome_email(logger: &Logger, user_id: &str) -> Result<(), JobErr
 
 ### 13.5 Queue Consumer
 
-```rust
-async fn process_order_queue(logger: &Logger, message: QueueMessage) -> Result<(), QueueError> {
-    let mut evt = logger.start_event(
-        Params::new("queue.order_processing").with_kind("queue")
+```rust,no_run
+# use loza::{
+#     Append, Checkpoint, CustomerID, Duration, Emit, Enrich, Finish, FinishError, Int, OrderID,
+#     Params, Retryable, StopwatchHandle, String as AttrStr,
+# };
+# struct QueueMessage { id: String, attempt: u32, body: String }
+# #[derive(serde::Deserialize)]
+# struct Order { id: String, customer_id: String }
+# struct ProcessErr { retryable: bool }
+# impl std::fmt::Display for ProcessErr { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "process error") } }
+# struct QueueError;
+# impl From<loza::LozaError> for QueueError { fn from(_: loza::LozaError) -> Self { Self } }
+# impl From<serde_json::Error> for QueueError { fn from(_: serde_json::Error) -> Self { Self } }
+# async fn process_order(_order: &Order) -> Result<(), ProcessErr> { Ok(()) }
+async fn process_order_queue(message: QueueMessage) -> Result<(), QueueError> {
+    let mut evt = loza::start_event(
+        None,
+        Params::new("queue.order_processing").with_kind("queue"),
     );
 
     Enrich(&mut evt, vec![
@@ -1366,10 +1531,16 @@ async fn process_order_queue(logger: &Logger, message: QueueMessage) -> Result<(
 
 ### 13.6 Cron Task
 
-```rust
-async fn cleanup_expired_sessions(logger: &Logger) -> Result<(), CronError> {
-    let mut evt = logger.start_event(
-        Params::new("cron.cleanup_sessions").with_kind("cron")
+```rust,no_run
+# use loza::{Append, Checkpoint, Emit, Enrich, Finish, Int, Params, String as AttrStr};
+# struct CronError;
+# impl From<loza::LozaError> for CronError { fn from(_: loza::LozaError) -> Self { Self } }
+# async fn load_expired_sessions() -> Result<Vec<String>, CronError> { Ok(vec![]) }
+# async fn delete_sessions(_expired: &[String]) -> Result<usize, CronError> { Ok(0) }
+async fn cleanup_expired_sessions() -> Result<(), CronError> {
+    let mut evt = loza::start_event(
+        None,
+        Params::new("cron.cleanup_sessions").with_kind("cron"),
     );
 
     Append(&mut evt, AttrStr("cron.schedule", "0 */6 * * *"));

@@ -6,4 +6,3 @@ pub fn capture_http_once() -> String {
         .map(|result| result.encoded)
         .unwrap_or_default()
 }
-

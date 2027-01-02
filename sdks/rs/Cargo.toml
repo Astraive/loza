@@ -40,3 +40,23 @@ tokio = ["dep:tokio"]
 actix = ["dep:actix-web", "dep:futures-util"]
 axum = ["dep:axum", "dep:tower", "dep:hyper", "dep:tracing"]
 tower = ["dep:tower", "dep:http", "dep:futures-util"]
+
+[[bench]]
+name = "emit_bench"
+harness = false
+
+[[bench]]
+name = "encoder_bench"
+harness = false
+
+[[bench]]
+name = "sampler_bench"
+harness = false
+
+[[bench]]
+name = "middleware_bench"
+harness = false
+
+[[bench]]
+name = "auth_emit_bench"
+harness = false

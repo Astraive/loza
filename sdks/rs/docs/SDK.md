@@ -3,7 +3,7 @@
 The Rust crate currently exposes:
 
 - `Config`
-- `Logger`
+- `configure` / `create_loza` / `alias`
 - `Params`
 - `EventContext`
 - `SinkConfig::HttpBatch`

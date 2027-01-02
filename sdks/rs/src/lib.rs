@@ -3054,3 +3054,18 @@ pub fn block_fields(keys: &[&str]) -> RedactorConfig {
 #[cfg(test)]
 #[path = "lib_coverage_tests.rs"]
 mod lib_coverage_tests;
+
+#[cfg(doctest)]
+mod doctests {
+    #[doc = include_str!("../README.md")]
+    mod readme {}
+
+    #[doc = include_str!("../docs/getting-started.md")]
+    mod getting_started {}
+
+    #[doc = include_str!("../docs/instrumentation.md")]
+    mod instrumentation {}
+
+    #[doc = include_str!("../docs/benchmarking.md")]
+    mod benchmarking {}
+}

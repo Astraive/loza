@@ -5,11 +5,13 @@ on:
     branches: [main]
     paths:
       - "sdks/rs/**"
+      - "examples/quickstart/rs/**"
       - "spec/**"
       - ".github/workflows/sdks-rs.yml"
   pull_request:
     paths:
       - "sdks/rs/**"
+      - "examples/quickstart/rs/**"
       - "spec/**"
       - ".github/workflows/sdks-rs.yml"
   workflow_dispatch:
@@ -62,6 +64,16 @@ jobs:
 
       - name: Tests
         run: cargo test --all-features --all-targets
+
+      - name: Doc tests
+        run: cargo test --doc --all-features
+
+      - name: Compile benchmarks
+        run: cargo bench --no-run --all-features
+
+      - name: Check Rust quickstart example
+        working-directory: examples/quickstart/rs
+        run: cargo check --all-targets
 
       - name: Cache cargo-llvm-cov
         id: cache-cargo-llvm-cov

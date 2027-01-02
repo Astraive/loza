@@ -30,7 +30,7 @@ cargo bench --bench emit_bench
 
 Located in `sdks/rs/bench/`:
 
-```
+```text
 bench/
   emit_bench.rs      -- Emit cycle benchmark
   encoder_bench.rs   -- JSON encoding benchmark
@@ -56,12 +56,12 @@ Rust benchmarks are significantly faster than Go/Python/JS due to zero-cost abst
 Create a new file `sdks/rs/bench/<name>_bench.rs`:
 
 ```rust
-use loza::{Config, Logger, Params};
+use loza::{Config, Params};
 
 pub fn my_benchmark_iteration() -> usize {
-    let logger = Logger::new(Config::test("bench"));
+    let logger = loza::create_loza(Config::test("bench"));
     let mut ctx = logger.start_event(Params::new("bench.test"));
-    logger.finish(&mut ctx, "success");
+    let _ = logger.finish(&mut ctx, "success");
     logger.emit(&ctx).unwrap_or_default().len()
 }
 ```
