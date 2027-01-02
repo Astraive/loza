@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/database"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 )
 
@@ -74,7 +75,7 @@ var canonicalLozaV1Fields = []schemaFieldEntry{
 	{Name: "event_id", Type: "string", Source: "canonical"},
 	{Name: "event_state", Type: "string", Source: "canonical"},
 	{Name: "event_version", Type: "string", Source: "canonical"},
-	{Name: "finished_at", Type: "string", Source: "canonical"},
+	{Name: "finished_at", Type: "timestamp", Source: "canonical"},
 	{Name: "groups", Type: "array", Source: "canonical"},
 	{Name: "http", Type: "object", Source: "canonical"},
 	{Name: "http.client_ip", Type: "string", Source: "canonical"},
@@ -94,6 +95,7 @@ var canonicalLozaV1Fields = []schemaFieldEntry{
 	{Name: "organization", Type: "object", Source: "canonical"},
 	{Name: "organization.id", Type: "string", Source: "canonical"},
 	{Name: "outcome", Type: "string", Source: "canonical"},
+	{Name: "parent_span_id", Type: "string", Source: "canonical"},
 	{Name: "partial", Type: "boolean", Source: "canonical"},
 	{Name: "partial_reason", Type: "string", Source: "canonical"},
 	{Name: "path", Type: "string", Source: "canonical"},
@@ -114,16 +116,20 @@ var canonicalLozaV1Fields = []schemaFieldEntry{
 	{Name: "sdk.name", Type: "string", Source: "canonical"},
 	{Name: "sdk.version", Type: "string", Source: "canonical"},
 	{Name: "service", Source: "canonical"},
+	{Name: "service.name", Type: "string", Source: "canonical"},
+	{Name: "service.version", Type: "string", Source: "canonical"},
 	{Name: "source", Type: "object", Source: "canonical"},
 	{Name: "source.instance_id", Type: "string", Source: "canonical"},
 	{Name: "source.sdk", Source: "canonical"},
+	{Name: "source.sdk.name", Type: "string", Source: "canonical"},
+	{Name: "source.sdk.version", Type: "string", Source: "canonical"},
 	{Name: "span_id", Type: "string", Source: "canonical"},
-	{Name: "started_at", Type: "string", Source: "canonical"},
+	{Name: "started_at", Type: "timestamp", Source: "canonical"},
 	{Name: "status_code", Type: "number", Source: "canonical"},
 	{Name: "tenant", Type: "object", Source: "canonical"},
 	{Name: "tenant.id", Type: "string", Source: "canonical"},
 	{Name: "timers", Type: "array", Source: "canonical"},
-	{Name: "timestamp", Type: "string", Source: "canonical"},
+	{Name: "timestamp", Type: "timestamp", Source: "canonical"},
 	{Name: "trace_flags", Type: "string", Source: "canonical"},
 	{Name: "trace_id", Type: "string", Source: "canonical"},
 	{Name: "user", Type: "object", Source: "canonical"},
@@ -294,11 +300,6 @@ func (r sqlDBSchemaRunner) queryWithLimit(ctx context.Context, limit int, query 
 }
 
 func (s *collectorState) discoverSchemaFields(ctx context.Context, scope publichttp.AuthorizedCollector, conn database.Connection) schemaFieldsResponse {
-	fieldsByName := make(map[string]schemaFieldEntry, len(canonicalLozaV1Fields)+16)
-	for _, field := range canonicalLozaV1Fields {
-		fieldsByName[field.Name] = field
-	}
-
 	cfg := s.config()
 	defaultTable := strings.TrimSpace(cfg.duckDBTable)
 	if defaultTable == "" {
@@ -334,18 +335,10 @@ func (s *collectorState) discoverSchemaFields(ctx context.Context, scope publich
 	customAttrs := []string{}
 	if runner != nil {
 		physicalCols := queryPhysicalColumns(ctx, runner)
-		for _, col := range physicalCols {
-			if _, exists := fieldsByName[col.Name]; !exists {
-				fieldsByName[col.Name] = col
-			}
-		}
-		customAttrs = queryScopedCustomAttributes(ctx, runner, scope, physicalCols, rawCol)
+		customAttrs = queryScopedCustomAttributes(ctx, runner, scope, physicalCols, rawCol, cfg.storageEncryptionKey)
 	}
 
-	fields := make([]schemaFieldEntry, 0, len(fieldsByName))
-	for _, field := range fieldsByName {
-		fields = append(fields, field)
-	}
+	fields := slices.Clone(canonicalLozaV1Fields)
 	slices.SortFunc(fields, func(a, b schemaFieldEntry) int {
 		return strings.Compare(a.Name, b.Name)
 	})
@@ -442,6 +435,7 @@ func queryScopedCustomAttributes(
 	scope publichttp.AuthorizedCollector,
 	physicalCols []schemaFieldEntry,
 	rawCol string,
+	storageEncryptionKey string,
 ) []string {
 	colSet := make(map[string]struct{}, len(physicalCols))
 	for _, col := range physicalCols {
@@ -511,13 +505,39 @@ func queryScopedCustomAttributes(
 		}
 		var attrsObj map[string]any
 		switch typed := row[0].(type) {
-		case string:
-			trimmed := strings.TrimSpace(typed)
-			if trimmed == "" {
-				continue
+		case string, []byte:
+			var rawBytes []byte
+			switch v := typed.(type) {
+			case string:
+				trimmed := strings.TrimSpace(v)
+				if trimmed == "" {
+					continue
+				}
+				rawBytes = []byte(trimmed)
+			case []byte:
+				trimmed := strings.TrimSpace(string(v))
+				if trimmed == "" {
+					continue
+				}
+				rawBytes = []byte(trimmed)
+			}
+			if readRawPayload && encryptionEnabled(storageEncryptionKey) {
+				decrypted, err := duckdbsink.DecryptRaw(rawBytes, storageEncryptionKey)
+				if err != nil {
+					// One corrupt row or a row encrypted with a stale key must not
+					// empty custom_attributes discovery. Log and skip it.
+					logJSON("warn", "schema_fields_decrypt_failed", map[string]any{
+						"error": err.Error(),
+					})
+					continue
+				}
+				rawBytes = decrypted
 			}
 			var decoded map[string]any
-			if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+			if err := json.Unmarshal(rawBytes, &decoded); err != nil {
+				logJSON("warn", "schema_fields_decode_failed", map[string]any{
+					"error": err.Error(),
+				})
 				continue
 			}
 			if readRawPayload {
