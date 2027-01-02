@@ -85,7 +85,6 @@ func newDirectIngestBenchState(delay time.Duration) (*collectorState, *latencySi
 	state := &collectorState{
 		cfg:        cfg,
 		ingestSink: sink,
-		rng:        randSourceForTests(),
 	}
 	return state, sink
 }
@@ -306,7 +305,6 @@ func TestIngestConcurrentWithReloadAndSchemaPublish(t *testing.T) {
 		cfg:         cfg,
 		ingestSink:  sink,
 		rateLimiter: rate.NewLimiter(rate.Inf, 0),
-		rng:         randSourceForTests(),
 	}
 	defer state.closeReliability()
 
@@ -573,7 +571,6 @@ func TestProcessorConcurrentReloadSchemaPublishAndShutdown(t *testing.T) {
 		cfg:         cfg,
 		ingestSink:  &syncTestSink{},
 		rateLimiter: rate.NewLimiter(rate.Inf, 0),
-		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -798,7 +795,6 @@ func TestEnsureProcessorPreservesRedisDedupeConfig(t *testing.T) {
 	state := &collectorState{
 		cfg:        cfg,
 		ingestSink: &fakeSink{},
-		rng:        randSourceForTests(),
 	}
 	t.Cleanup(state.closeReliability)
 

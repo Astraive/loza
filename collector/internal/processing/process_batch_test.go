@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -112,7 +112,7 @@ func TestProcessBatchUsesWriteBatchAndParallelFanoutRegression(t *testing.T) {
 	}, primary, []NamedSink{
 		{Name: "sec-1", Sink: sec1},
 		{Name: "sec-2", Sink: sec2},
-	}, nil, rand.New(rand.NewSource(1)))
+	}, nil, rand.New(rand.NewPCG(1, 0)))
 	if err != nil {
 		t.Fatalf("new processor: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestProcessBatchMixedOutcomesMatchProcess(t *testing.T) {
 				Mode:      "enforce",
 				Blocklist: []string{"email"},
 			},
-		}, sink, nil, nil, rand.New(rand.NewSource(7)))
+		}, sink, nil, nil, rand.New(rand.NewPCG(7, 0)))
 		if err != nil {
 			t.Fatalf("new processor: %v", err)
 		}
@@ -255,7 +255,7 @@ func TestProcessBatchSecondaryFailuresDeterministicOrder(t *testing.T) {
 		{Name: "sec-0", Sink: sec0},
 		{Name: "sec-1", Sink: sec1},
 		{Name: "sec-2", Sink: sec2},
-	}, nil, rand.New(rand.NewSource(1)))
+	}, nil, rand.New(rand.NewPCG(1, 0)))
 	if err != nil {
 		t.Fatalf("new processor: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestProcessBatchRetryFallbackDLQAndOnDiskFull(t *testing.T) {
 		OnDiskFull: func() {
 			diskFullCalls++
 		},
-	}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, rand.New(rand.NewSource(42)))
+	}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, rand.New(rand.NewPCG(42, 0)))
 	if err != nil {
 		t.Fatalf("new processor: %v", err)
 	}

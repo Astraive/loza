@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -300,50 +300,69 @@ func (s *alwaysFailSink) Flush(context.Context) error { return nil }
 func (s *alwaysFailSink) Close(context.Context) error { return nil }
 
 // TestProcessorConcurrentRetryJitter exercises retry jitter from many
-// goroutines against a single Processor sharing one *rand.Rand. Under
-// `go test -race` this detects the data race on math/rand.Rand's internal
-// state that occurs when Process is called concurrently by request handlers.
+// goroutines against a single Processor both with an injected *rand.Rand and
+// with the default nil RNG (which uses the concurrency-safe top-level
+// math/rand/v2 PRNG). Under `go test -race` this detects any data race on
+// RNG state when Process is called concurrently by request handlers.
 func TestProcessorConcurrentRetryJitter(t *testing.T) {
-	primary := &alwaysFailSink{err: errors.New("primary failed")}
-	p, err := New(Config{
-		DeliveryPolicy:      "require_primary",
-		RetryEnabled:        true,
-		RetryMaxAttempts:    3,
-		RetryInitialBackoff: time.Microsecond,
-		RetryMaxBackoff:     time.Millisecond,
-		RetryJitter:         true,
-		ValidateJSONObjects: true,
-	}, primary, nil, nil, rand.New(rand.NewSource(1)))
-	if err != nil {
-		t.Fatalf("new processor: %v", err)
+	cases := []struct {
+		name string
+		rng  func() *rand.Rand
+	}{
+		{
+			name: "injected_rng",
+			rng:  func() *rand.Rand { return rand.New(rand.NewPCG(1, 0)) },
+		},
+		{
+			name: "default_nil_rng",
+			rng:  func() *rand.Rand { return nil },
+		},
 	}
-	defer func() { _ = p.Close() }()
 
-	const (
-		goroutines = 64
-		iterations = 32
-	)
-	raw := []byte(`{"event_id":"evt-jitter","event":"a"}`)
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, goroutines)
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				res := p.Process(context.Background(), raw)
-				if res.Err == nil {
-					errCh <- errors.New("expected processing error from always-failing sink")
-					return
-				}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &alwaysFailSink{err: errors.New("primary failed")}
+			p, err := New(Config{
+				DeliveryPolicy:      "require_primary",
+				RetryEnabled:        true,
+				RetryMaxAttempts:    3,
+				RetryInitialBackoff: time.Microsecond,
+				RetryMaxBackoff:     time.Millisecond,
+				RetryJitter:         true,
+				ValidateJSONObjects: true,
+			}, primary, nil, nil, tc.rng())
+			if err != nil {
+				t.Fatalf("new processor: %v", err)
 			}
-		}()
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Error(err)
+			defer func() { _ = p.Close() }()
+
+			const (
+				goroutines = 64
+				iterations = 32
+			)
+			raw := []byte(`{"event_id":"evt-jitter","event":"a"}`)
+
+			var wg sync.WaitGroup
+			errCh := make(chan error, goroutines)
+			for i := 0; i < goroutines; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for j := 0; j < iterations; j++ {
+						res := p.Process(context.Background(), raw)
+						if res.Err == nil {
+							errCh <- errors.New("expected processing error from always-failing sink")
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Error(err)
+			}
+		})
 	}
 }
 

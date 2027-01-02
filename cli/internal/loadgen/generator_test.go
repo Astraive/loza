@@ -2,12 +2,12 @@ package loadgen
 
 import (
 	"encoding/json"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 )
 
 func TestRandomStringNegativeSizeDoesNotPanic(t *testing.T) {
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewPCG(1, 0))
 	got := randomString(rng, -1)
 	if got != "" {
 		t.Fatalf("randomString(-1) = %q, want empty string", got)
@@ -15,7 +15,7 @@ func TestRandomStringNegativeSizeDoesNotPanic(t *testing.T) {
 }
 
 func TestRandomStringPositiveSize(t *testing.T) {
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewPCG(1, 0))
 	got := randomString(rng, 8)
 	if len(got) != 8 {
 		t.Fatalf("randomString(8) length = %d, want 8", len(got))
@@ -23,7 +23,7 @@ func TestRandomStringPositiveSize(t *testing.T) {
 }
 
 func TestGenerateEventNegativeBodySizeDoesNotPanic(t *testing.T) {
-	rng := rand.New(rand.NewSource(1))
+	rng := rand.New(rand.NewPCG(1, 0))
 	data, err := GenerateEvent(rng, -1)
 	if err != nil {
 		t.Fatalf("GenerateEvent with negative body size: %v", err)

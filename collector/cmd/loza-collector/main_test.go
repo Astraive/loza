@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -780,7 +779,6 @@ func TestHybridModeWritesQueueAndSpool(t *testing.T) {
 		ingestSink:      primarySink,
 		hybridQueueSink: queueSink,
 		rateLimiter:     rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:             randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -1151,7 +1149,6 @@ func TestHandleIngestSpoolModeAcceptsAndAsyncFailsToSink(t *testing.T) {
 		cfg:         cfg,
 		ingestSink:  errSink{err: context.DeadlineExceeded},
 		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -1257,10 +1254,6 @@ func TestHandleIngestQueueModeSinkFailure(t *testing.T) {
 	if state.effectiveSinkHealthy() {
 		t.Fatalf("expected sink health to flip false")
 	}
-}
-
-func randSourceForTests() *rand.Rand {
-	return rand.New(rand.NewSource(1))
 }
 
 func TestExecuteCollectorCLIRunCommandParsesConfig(t *testing.T) {

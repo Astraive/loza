@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"strings"
 	"sync"
@@ -81,7 +81,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (Report, error) {
 		}
 		go func(id int, count int) {
 			defer wg.Done()
-			rng := rand.New(rand.NewSource(int64(id) + time.Now().UnixNano()))
+			rng := rand.New(rand.NewPCG(uint64(id), uint64(time.Now().UnixNano())))
 			batch := make([][]byte, 0, cfg.BatchSize)
 			for i := 0; i < count && ctx.Err() == nil; i++ {
 				event, err := GenerateEvent(rng, cfg.BodySize)

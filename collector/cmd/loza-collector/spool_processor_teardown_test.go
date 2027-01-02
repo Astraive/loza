@@ -22,7 +22,6 @@ func TestMaybeWriteDLQAfterTeardownDoesNotResurrectProcessor(t *testing.T) {
 	state := &collectorState{
 		cfg:        cfg,
 		ingestSink: &fakeSink{},
-		rng:        randSourceForTests(),
 	}
 	if err := state.ensureProcessor(); err != nil {
 		t.Fatalf("initialize processor: %v", err)
@@ -68,7 +67,6 @@ func TestMaybeWriteDLQConcurrentWithTeardown(t *testing.T) {
 		cfg:         cfg,
 		ingestSink:  &fakeSink{},
 		rateLimiter: rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:         randSourceForTests(),
 	}
 	if err := state.ensureProcessor(); err != nil {
 		t.Fatalf("initialize processor: %v", err)

@@ -149,7 +149,6 @@ func TestFanoutDeliveryPoliciesInDirectMode(t *testing.T) {
 				ingestSink:     primary,
 				secondarySinks: []namedSink{{Name: "secondary", Sink: secondary}},
 				rateLimiter:    rate.NewLimiter(rate.Limit(1000), 1000),
-				rng:            randSourceForTests(),
 			}
 			state.ready.Store(true)
 			state.sinkHealthy.Store(true)
@@ -182,7 +181,6 @@ func TestFanoutFallbackTriggeredOnPolicyFailure(t *testing.T) {
 		ingestSink:   primary,
 		fallbackSink: &namedSink{Name: "fallback", Sink: fallback},
 		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -220,7 +218,6 @@ func TestFanoutDLQOnSecondaryFailureInSpoolMode(t *testing.T) {
 		ingestSink:     primary,
 		secondarySinks: []namedSink{{Name: "secondary", Sink: secondary}},
 		rateLimiter:    rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:            randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)
@@ -267,7 +264,6 @@ func TestFanoutDLQOnFallbackFailure(t *testing.T) {
 		ingestSink:   primary,
 		fallbackSink: &namedSink{Name: "fallback", Sink: fallback},
 		rateLimiter:  rate.NewLimiter(rate.Limit(1000), 1000),
-		rng:          randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

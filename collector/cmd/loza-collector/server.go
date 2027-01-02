@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -227,7 +226,6 @@ func runCollector(cfg collectorConfig) error {
 		secondarySinks:      secondarySinks,
 		fallbackSink:        fallbackSink,
 		rateLimiter:         rateLimiter,
-		rng:                 rand.New(rand.NewSource(time.Now().UnixNano())),
 		dedupeCache:         processing.NewMemoryDedupeCache(processing.DefaultMaxDedupeEntries),
 		dedupeStore:         dedupeStore,
 		queryDB:             db,

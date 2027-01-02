@@ -5,7 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -54,7 +54,7 @@ func retryBackoffFn(base time.Duration) func(int) time.Duration {
 		// Equal jitter: uniform in [d/2, d]. This preserves the exponential
 		// growth while desynchronizing concurrent collector instances.
 		half := d / 2
-		return half + time.Duration(rand.Int63n(int64(d-half)+1))
+		return half + time.Duration(rand.Int64N(int64(d-half)+1))
 	}
 }
 

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -339,7 +338,6 @@ type collectorState struct {
 	rateLimiter              *rate.Limiter
 	metrics                  collectorMetrics
 	inflightMu               sync.Mutex
-	rng                      *rand.Rand
 	spoolFile                *os.File
 	spoolPosFile             string
 	spoolBadFile             string
