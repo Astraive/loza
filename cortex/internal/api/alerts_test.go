@@ -182,6 +182,85 @@ func TestAlertsAPI_ChannelSecretMaskingAndSSRF(t *testing.T) {
 	}
 }
 
+func TestAlertsAPI_EmailAndWebhookCanonicalAndLegacyContracts(t *testing.T) {
+	srv, stor := newTestAlertsServer(t, false)
+	router := srv.Router()
+
+	// 1. Canonical Email channel -> 201, smtp_password masked, preserved on update
+	canonicalEmail := `{"name":"Canonical Email","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":"2525","smtp_user":"alerts@example.com","from":"alerts@example.com","recipients":["oncall@example.com","sre@example.com"]},"secrets":{"smtp_password":"smtp-secret-canonical"}}`
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels", strings.NewReader(canonicalEmail)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for canonical email channel, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "smtp-secret-canonical") {
+		t.Fatalf("response leaked plaintext smtp_password: %s", rr.Body.String())
+	}
+	var createdCanonical models.NotificationChannel
+	_ = json.NewDecoder(rr.Body).Decode(&createdCanonical)
+	if !createdCanonical.HasSecret || createdCanonical.Config["smtp_password"] != models.MaskedSecretPlaceholder {
+		t.Fatalf("expected masked smtp_password, got %+v", createdCanonical)
+	}
+
+	// Update canonical email without re-entering secrets -> preserves smtp_password
+	updCanonical := `{"name":"Canonical Email Updated","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":"2525","smtp_user":"alerts@example.com","recipients":["oncall@example.com"]}}`
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPut, "/alerts/channels/"+createdCanonical.ID, strings.NewReader(updCanonical)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating canonical email, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	storedEmail, err := stor.Alerts().GetChannel(context.Background(), createdCanonical.ID)
+	if err != nil || storedEmail.Secrets["smtp_password"] != "smtp-secret-canonical" {
+		t.Fatalf("expected smtp_password preserved, got %+v err=%v", storedEmail, err)
+	}
+
+	// 2. Legacy Email payload (array config.to, numeric smtp_port, config.username, secrets.password) -> 201
+	legacyEmail := `{"name":"Legacy Email","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":2525,"username":"legacy-user","to":["oncall@example.com","sre@example.com"]},"secrets":{"password":"smtp-secret-legacy"}}`
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels", strings.NewReader(legacyEmail)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for legacy email channel, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "smtp-secret-legacy") {
+		t.Fatalf("response leaked plaintext legacy password: %s", rr.Body.String())
+	}
+
+	// 3. Invalid smtp_port -> 400
+	badPortEmail := `{"name":"Bad Port Email","type":"email","enabled":true,"config":{"smtp_host":"smtp.example.com","smtp_port":"99999","recipients":["oncall@example.com"]}}`
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels", strings.NewReader(badPortEmail)))
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for out-of-range smtp_port, got %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// 4. Legacy Webhook with bearer_token (in secrets and in config) -> 201, masked, never leaked, preserved on update
+	legacyWebhook := `{"name":"Legacy Webhook","type":"webhook","enabled":true,"config":{"bearer_token":"wh-legacy-bearer-secret"},"secrets":{"url":"https://api.example.com/webhooks/alerts"}}`
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/alerts/channels", strings.NewReader(legacyWebhook)))
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("expected 201 for legacy webhook channel, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "wh-legacy-bearer-secret") {
+		t.Fatalf("response leaked plaintext bearer_token: %s", rr.Body.String())
+	}
+	var createdWebhook models.NotificationChannel
+	_ = json.NewDecoder(rr.Body).Decode(&createdWebhook)
+	if !createdWebhook.HasSecret || createdWebhook.Config["bearer_token"] != models.MaskedSecretPlaceholder {
+		t.Fatalf("expected masked bearer_token indicator, got %+v", createdWebhook)
+	}
+
+	updWebhook := `{"name":"Legacy Webhook Updated","type":"webhook","enabled":true,"config":{}}`
+	rr = httptest.NewRecorder()
+	router.ServeHTTP(rr, httptest.NewRequest(http.MethodPut, "/alerts/channels/"+createdWebhook.ID, strings.NewReader(updWebhook)))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 updating legacy webhook, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	storedWebhook, err := stor.Alerts().GetChannel(context.Background(), createdWebhook.ID)
+	if err != nil || storedWebhook.Secrets["bearer_token"] != "wh-legacy-bearer-secret" {
+		t.Fatalf("expected bearer_token preserved, got %+v err=%v", storedWebhook, err)
+	}
+}
+
 func TestWebSocket_AlertUpdateBroadcast(t *testing.T) {
 	srv, _ := newTestAlertsServer(t, false)
 	ts := httptest.NewServer(srv.Router())

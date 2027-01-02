@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/smtp"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -114,8 +116,11 @@ func ValidateChannelDestinations(ch *models.NotificationChannel, allowPrivate bo
 		}
 		return nil
 	case "email":
-		if strings.TrimSpace(channelStringConfig(ch, "to")) == "" && len(channelStringSliceConfig(ch, "recipients")) == 0 {
+		if len(channelEmailRecipients(ch)) == 0 {
 			return errors.New("email channel requires at least one recipient")
+		}
+		if _, err := channelSMTPPort(ch); err != nil {
+			return err
 		}
 		return nil
 	default:
@@ -151,7 +156,13 @@ func channelStringSliceConfig(ch *models.NotificationChannel, key string) []stri
 	}
 	switch v := ch.Config[key].(type) {
 	case []string:
-		return v
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if t := strings.TrimSpace(item); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
 	case []any:
 		out := make([]string, 0, len(v))
 		for _, item := range v {
@@ -174,6 +185,58 @@ func channelStringSliceConfig(ch *models.NotificationChannel, key string) []stri
 		return out
 	default:
 		return nil
+	}
+}
+
+func channelEmailRecipients(ch *models.NotificationChannel) []string {
+	if recipients := channelStringSliceConfig(ch, "recipients"); len(recipients) > 0 {
+		return recipients
+	}
+	return channelStringSliceConfig(ch, "to")
+}
+
+func channelSMTPPort(ch *models.NotificationChannel) (string, error) {
+	if ch == nil || ch.Config == nil {
+		return "587", nil
+	}
+	raw, exists := ch.Config["smtp_port"]
+	if !exists || raw == nil {
+		return "587", nil
+	}
+	switch v := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return "587", nil
+		}
+		port, err := strconv.Atoi(trimmed)
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("invalid smtp_port %q: must be an integer between 1 and 65535", v)
+		}
+		return strconv.Itoa(port), nil
+	case int:
+		if v < 1 || v > 65535 {
+			return "", fmt.Errorf("invalid smtp_port %d: must be between 1 and 65535", v)
+		}
+		return strconv.Itoa(v), nil
+	case int64:
+		if v < 1 || v > 65535 {
+			return "", fmt.Errorf("invalid smtp_port %d: must be between 1 and 65535", v)
+		}
+		return strconv.FormatInt(v, 10), nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v || v < 1 || v > 65535 {
+			return "", fmt.Errorf("invalid smtp_port %v: must be an integer between 1 and 65535", v)
+		}
+		return strconv.Itoa(int(v)), nil
+	case json.Number:
+		port, err := v.Int64()
+		if err != nil || port < 1 || port > 65535 {
+			return "", fmt.Errorf("invalid smtp_port %q: must be an integer between 1 and 65535", v.String())
+		}
+		return strconv.FormatInt(port, 10), nil
+	default:
+		return "", fmt.Errorf("invalid smtp_port: must be a numeric string or integer between 1 and 65535")
 	}
 }
 
@@ -461,11 +524,16 @@ func (n *Notifier) sendPagerDuty(ctx context.Context, ch *models.NotificationCha
 		action = "resolve"
 	}
 	pdSeverity := "warning"
-	switch strings.ToLower(event.Monitor.Severity) {
-	case "critical":
-		pdSeverity = "critical"
-	case "info":
-		pdSeverity = "info"
+	severitySource := ""
+	if event.Monitor != nil {
+		severitySource = strings.ToLower(strings.TrimSpace(event.Monitor.Severity))
+	}
+	if severitySource == "" {
+		severitySource = strings.ToLower(strings.TrimSpace(channelStringConfig(ch, "severity")))
+	}
+	switch severitySource {
+	case "critical", "error", "warning", "info":
+		pdSeverity = severitySource
 	}
 
 	payload := map[string]any{
@@ -515,7 +583,11 @@ func (n *Notifier) sendWebhook(ctx context.Context, ch *models.NotificationChann
 	}
 
 	headers := map[string]string{}
-	if token := channelStringSecretOrConfig(ch, "token"); token != "" {
+	token := channelStringSecretOrConfig(ch, "token")
+	if token == "" {
+		token = channelStringSecretOrConfig(ch, "bearer_token")
+	}
+	if token != "" {
 		headers["Authorization"] = "Bearer " + token
 	}
 	if secret := channelStringSecretOrConfig(ch, "secret"); secret != "" {
@@ -533,27 +605,29 @@ func (n *Notifier) sendEmail(ch *models.NotificationChannel, event NotificationE
 	if host == "" {
 		return errors.New("email channel requires smtp_host")
 	}
-	port := channelStringConfig(ch, "smtp_port")
-	if port == "" {
-		port = "587"
+	port, err := channelSMTPPort(ch)
+	if err != nil {
+		return err
 	}
 	from := channelStringConfig(ch, "from")
 	if from == "" {
 		from = "alerts@loza.local"
 	}
-	recipients := channelStringSliceConfig(ch, "recipients")
-	if len(recipients) == 0 {
-		if single := channelStringConfig(ch, "to"); single != "" {
-			recipients = []string{single}
-		}
-	}
+	recipients := channelEmailRecipients(ch)
 	if len(recipients) == 0 {
 		return errors.New("email channel requires recipients")
 	}
 
 	var auth smtp.Auth
-	if user := channelStringConfig(ch, "smtp_user"); user != "" {
+	user := channelStringConfig(ch, "smtp_user")
+	if user == "" {
+		user = channelStringConfig(ch, "username")
+	}
+	if user != "" {
 		pass := channelStringSecretOrConfig(ch, "smtp_password")
+		if pass == "" {
+			pass = channelStringSecretOrConfig(ch, "password")
+		}
 		auth = smtp.PlainAuth("", user, pass, host)
 	}
 

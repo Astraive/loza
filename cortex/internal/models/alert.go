@@ -35,6 +35,7 @@ var (
 		"webhook_url":   true,
 		"routing_key":   true,
 		"token":         true,
+		"bearer_token":  true,
 		"secret":        true,
 		"auth_token":    true,
 		"password":      true,

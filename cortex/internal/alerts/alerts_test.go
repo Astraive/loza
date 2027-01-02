@@ -1,11 +1,17 @@
 package alerts
 
 import (
+	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -321,5 +327,386 @@ func TestNotifier_SSRFBlockedOnSend(t *testing.T) {
 	}
 	if !errors.Is(ValidateDestinationURL("http://127.0.0.1:9999/steal", false), ErrBlockedDestination) {
 		t.Fatal("expected ErrBlockedDestination")
+	}
+}
+
+func TestValidateChannelDestinations_EmailCanonicalAndLegacy(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  map[string]any
+		wantErr bool
+	}{
+		{
+			name: "canonical recipients array and string smtp_port",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"smtp_port":  "2525",
+				"recipients": []any{"oncall@example.com", "sre@example.com"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "legacy to array and float64 smtp_port",
+			config: map[string]any{
+				"smtp_host": "smtp.example.com",
+				"smtp_port": float64(2525),
+				"to":        []any{"oncall@example.com", "sre@example.com"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "legacy comma-separated to string and omitted smtp_port",
+			config: map[string]any{
+				"smtp_host": "smtp.example.com",
+				"to":        "oncall@example.com, sre@example.com",
+			},
+			wantErr: false,
+		},
+		{
+			name: "empty smtp_port string falls back to default",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"smtp_port":  "  ",
+				"recipients": []string{"oncall@example.com"},
+			},
+			wantErr: false,
+		},
+		{
+			name: "blank recipients array rejected",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"recipients": []string{"  ", ""},
+			},
+			wantErr: true,
+		},
+		{
+			name: "non-numeric smtp_port rejected",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"smtp_port":  "not-a-port",
+				"recipients": []string{"oncall@example.com"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "out-of-range smtp_port string rejected",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"smtp_port":  "70000",
+				"recipients": []string{"oncall@example.com"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "zero numeric smtp_port rejected",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"smtp_port":  float64(0),
+				"recipients": []string{"oncall@example.com"},
+			},
+			wantErr: true,
+		},
+		{
+			name: "fractional numeric smtp_port rejected",
+			config: map[string]any{
+				"smtp_host":  "smtp.example.com",
+				"smtp_port":  587.5,
+				"recipients": []string{"oncall@example.com"},
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := &models.NotificationChannel{
+				ID:      "ch-email",
+				Name:    "Ops Email",
+				Type:    "email",
+				Enabled: true,
+				Config:  tc.config,
+			}
+			err := ValidateChannelDestinations(ch, false)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected validation error for config %+v, got nil", tc.config)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("expected valid config %+v, got error: %v", tc.config, err)
+			}
+		})
+	}
+}
+
+type capturedSMTPMessage struct {
+	AuthUser   string
+	AuthPass   string
+	MailFrom   string
+	Recipients []string
+}
+
+func startTestSMTPServer(t *testing.T) (string, int, func() []capturedSMTPMessage) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen smtp: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var mu sync.Mutex
+	var messages []capturedSMTPMessage
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				r := bufio.NewReader(c)
+				w := bufio.NewWriter(c)
+				writeLine := func(line string) {
+					_, _ = w.WriteString(line + "\r\n")
+					_ = w.Flush()
+				}
+				writeLine("220 localhost ESMTP test")
+				var msg capturedSMTPMessage
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					trimmed := strings.TrimRight(line, "\r\n")
+					upper := strings.ToUpper(trimmed)
+					switch {
+					case strings.HasPrefix(upper, "EHLO"):
+						writeLine("250-localhost")
+						writeLine("250 AUTH PLAIN")
+					case strings.HasPrefix(upper, "HELO"):
+						writeLine("250 localhost")
+					case strings.HasPrefix(upper, "AUTH PLAIN "):
+						encoded := strings.TrimSpace(trimmed[len("AUTH PLAIN "):])
+						decoded, err := base64.StdEncoding.DecodeString(encoded)
+						if err == nil {
+							parts := strings.Split(string(decoded), "\x00")
+							if len(parts) == 3 {
+								msg.AuthUser = parts[1]
+								msg.AuthPass = parts[2]
+							}
+						}
+						writeLine("235 2.7.0 Authentication successful")
+					case strings.HasPrefix(upper, "MAIL FROM:"):
+						msg.MailFrom = strings.Trim(strings.TrimSpace(trimmed[len("MAIL FROM:"):]), "<>")
+						writeLine("250 OK")
+					case strings.HasPrefix(upper, "RCPT TO:"):
+						rcpt := strings.Trim(strings.TrimSpace(trimmed[len("RCPT TO:"):]), "<>")
+						msg.Recipients = append(msg.Recipients, rcpt)
+						writeLine("250 OK")
+					case upper == "DATA":
+						writeLine("354 End data with <CR><LF>.<CR><LF>")
+						for {
+							dataLine, err := r.ReadString('\n')
+							if err != nil {
+								return
+							}
+							if strings.TrimRight(dataLine, "\r\n") == "." {
+								break
+							}
+						}
+						mu.Lock()
+						messages = append(messages, msg)
+						mu.Unlock()
+						writeLine("250 OK")
+					case upper == "QUIT":
+						writeLine("221 Bye")
+						return
+					default:
+						writeLine("250 OK")
+					}
+				}
+			}(conn)
+		}
+	}()
+
+	host, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("split smtp addr: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse smtp port: %v", err)
+	}
+	return host, port, func() []capturedSMTPMessage {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]capturedSMTPMessage, len(messages))
+		copy(out, messages)
+		return out
+	}
+}
+
+func TestNotifier_EmailDeliveryCanonicalAndLegacy(t *testing.T) {
+	host, port, getMessages := startTestSMTPServer(t)
+	n := NewNotifier(config.AlertsConfig{AllowPrivateWebhooks: true, MaxRetries: 1}, nil)
+
+	canonical := &models.NotificationChannel{
+		ID:      "ch-email-canonical",
+		Name:    "Canonical Email",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host":  host,
+			"smtp_port":  strconv.Itoa(port),
+			"smtp_user":  "canonical-user",
+			"from":       "alerts@example.com",
+			"recipients": []any{"oncall@example.com", "sre@example.com"},
+		},
+		Secrets: map[string]string{
+			"smtp_password": "canonical-password",
+		},
+	}
+	if d := n.TestChannel(context.Background(), canonical); d.Status != "delivered" {
+		t.Fatalf("expected canonical email delivery to succeed, got %+v", d)
+	}
+
+	legacy := &models.NotificationChannel{
+		ID:      "ch-email-legacy",
+		Name:    "Legacy Email",
+		Type:    "email",
+		Enabled: true,
+		Config: map[string]any{
+			"smtp_host": host,
+			"smtp_port": float64(port),
+			"username":  "legacy-user",
+			"from":      "legacy@example.com",
+			"to":        []any{"legacy1@example.com", "legacy2@example.com"},
+		},
+		Secrets: map[string]string{
+			"password": "legacy-password",
+		},
+	}
+	if d := n.TestChannel(context.Background(), legacy); d.Status != "delivered" {
+		t.Fatalf("expected legacy email delivery to succeed, got %+v", d)
+	}
+
+	msgs := getMessages()
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 captured SMTP messages, got %d", len(msgs))
+	}
+	if msgs[0].AuthUser != "canonical-user" || msgs[0].AuthPass != "canonical-password" {
+		t.Fatalf("unexpected canonical SMTP auth: %+v", msgs[0])
+	}
+	if len(msgs[0].Recipients) != 2 || msgs[0].Recipients[0] != "oncall@example.com" || msgs[0].Recipients[1] != "sre@example.com" {
+		t.Fatalf("unexpected canonical SMTP recipients: %+v", msgs[0].Recipients)
+	}
+	if msgs[1].AuthUser != "legacy-user" || msgs[1].AuthPass != "legacy-password" {
+		t.Fatalf("unexpected legacy SMTP auth: %+v", msgs[1])
+	}
+	if len(msgs[1].Recipients) != 2 || msgs[1].Recipients[0] != "legacy1@example.com" || msgs[1].Recipients[1] != "legacy2@example.com" {
+		t.Fatalf("unexpected legacy SMTP recipients: %+v", msgs[1].Recipients)
+	}
+}
+
+func TestNotifier_WebhookBearerTokenCanonicalAndLegacy(t *testing.T) {
+	var authHeaders []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	n := NewNotifier(config.AlertsConfig{AllowPrivateWebhooks: true, MaxRetries: 1}, nil)
+
+	canonical := &models.NotificationChannel{
+		ID:      "ch-wh-canonical",
+		Name:    "Canonical Webhook",
+		Type:    "webhook",
+		Enabled: true,
+		Secrets: map[string]string{
+			"url":   srv.URL,
+			"token": "canonical-token",
+		},
+	}
+	if d := n.TestChannel(context.Background(), canonical); d.Status != "delivered" {
+		t.Fatalf("expected canonical webhook delivery to succeed, got %+v", d)
+	}
+
+	legacy := &models.NotificationChannel{
+		ID:      "ch-wh-legacy",
+		Name:    "Legacy Webhook",
+		Type:    "webhook",
+		Enabled: true,
+		Secrets: map[string]string{
+			"url":          srv.URL,
+			"bearer_token": "legacy-bearer-token",
+		},
+	}
+	if d := n.TestChannel(context.Background(), legacy); d.Status != "delivered" {
+		t.Fatalf("expected legacy webhook delivery to succeed, got %+v", d)
+	}
+
+	if len(authHeaders) != 2 {
+		t.Fatalf("expected 2 webhook requests, got %d", len(authHeaders))
+	}
+	if authHeaders[0] != "Bearer canonical-token" {
+		t.Fatalf("expected canonical Authorization header, got %q", authHeaders[0])
+	}
+	if authHeaders[1] != "Bearer legacy-bearer-token" {
+		t.Fatalf("expected legacy Authorization header, got %q", authHeaders[1])
+	}
+}
+
+func TestNotifier_PagerDutySeverityFallback(t *testing.T) {
+	var severities []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Payload struct {
+				Severity string `json:"severity"`
+			} `json:"payload"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		severities = append(severities, body.Payload.Severity)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	n := NewNotifier(config.AlertsConfig{AllowPrivateWebhooks: true, MaxRetries: 1}, nil)
+	ch := &models.NotificationChannel{
+		ID:      "ch-pd",
+		Name:    "PagerDuty",
+		Type:    "pagerduty",
+		Enabled: true,
+		Config: map[string]any{
+			"events_url": srv.URL,
+			"severity":   "error",
+		},
+		Secrets: map[string]string{
+			"routing_key": "pd-key",
+		},
+	}
+
+	// Monitor severity unset -> falls back to channel config.severity ("error")
+	d1 := n.DeliverToChannel(context.Background(), ch, NotificationEvent{
+		EventType: "firing",
+		Monitor:   &models.AlertMonitor{ID: "mon-1", Name: "M1", Severity: ""},
+		Summary:   "test",
+	})
+	if d1.Status != "delivered" {
+		t.Fatalf("expected delivery 1 to succeed, got %+v", d1)
+	}
+
+	// Monitor severity set -> monitor severity ("critical") takes precedence over config.severity ("error")
+	d2 := n.DeliverToChannel(context.Background(), ch, NotificationEvent{
+		EventType: "firing",
+		Monitor:   &models.AlertMonitor{ID: "mon-2", Name: "M2", Severity: "critical"},
+		Summary:   "test",
+	})
+	if d2.Status != "delivered" {
+		t.Fatalf("expected delivery 2 to succeed, got %+v", d2)
+	}
+
+	if len(severities) != 2 || severities[0] != "error" || severities[1] != "critical" {
+		t.Fatalf("expected severities [error critical], got %+v", severities)
 	}
 }
