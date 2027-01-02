@@ -16,7 +16,7 @@ collector:
       # on the tail WebSocket. Keep false in production.
       dev_allow_localhost_origins: false
     grpc:
-      enabled: false
+      enabled: true
       port: ":9309"
       max_connections: 1000
       max_concurrent_streams: 100

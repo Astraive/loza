@@ -575,28 +575,56 @@ func buildMux(state *collectorState) *http.ServeMux {
 			auth.PrepareWebSocketRequest(r)
 			collector, ok := resolve(r)
 			if !ok {
+				if mode == publichttp.OTLPRootCollectorRoute {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
+				}
 				http.NotFound(w, r)
 				return
 			}
 			environment := strings.TrimSpace(r.Header.Get("X-Loza-Env"))
+			cfg := state.config()
 			// authEnabled is immutable for the lifetime of the mux: hot reload rejects
 			// changes to the startup auth policy, so this stays in sync with authMW.
-			if state.config().authEnabled {
+			if cfg.authEnabled {
 				ac := auth.GetAuthContext(r.Context())
-				if mode == publichttp.CanonicalCollectorRoute {
+				switch mode {
+				case publichttp.CanonicalCollectorRoute:
 					if ac == nil || !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
 						http.Error(w, "Forbidden", http.StatusForbidden)
 						return
 					}
-				} else if ac != nil && len(ac.CollectorGrants) > 0 && !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
-					http.Error(w, "Forbidden", http.StatusForbidden)
-					return
+				case publichttp.OTLPRootCollectorRoute:
+					if ac == nil {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+					explicitCollector := strings.TrimSpace(r.Header.Get("X-Loza-Collector"))
+					requireCollectorGrant := len(ac.CollectorGrants) > 0 || explicitCollector != "" || (len(cfg.authCollectors) > 0 && strings.TrimSpace(cfg.authDefaultCollector) == "")
+					if requireCollectorGrant {
+						if len(cfg.authCollectors) > 0 && !containsCollector(cfg.authCollectors, collector) {
+							http.Error(w, "Forbidden", http.StatusForbidden)
+							return
+						}
+						if !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
+							http.Error(w, "Forbidden", http.StatusForbidden)
+							return
+						}
+					} else if !ac.HasPermission(auth.Permission(permission)) {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
+				default:
+					if ac != nil && len(ac.CollectorGrants) > 0 && !ac.AuthorizesCollector(collector, environment, auth.Permission(permission)) {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
 				}
 			}
 			ctx := publichttp.WithAuthorizedCollector(r.Context(), collector, environment)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
-		if state.config().authEnabled && mode == publichttp.CanonicalCollectorRoute {
+		if state.config().authEnabled && (mode == publichttp.CanonicalCollectorRoute || mode == publichttp.OTLPRootCollectorRoute) {
 			protected := authMW(guard)
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				auth.PrepareWebSocketRequest(r)
@@ -638,6 +666,15 @@ func buildMux(state *collectorState) *http.ServeMux {
 		collectorProtector,
 		state.config().authDefaultCollector,
 	)
+}
+
+func containsCollector(collectors []string, target string) bool {
+	for _, candidate := range collectors {
+		if strings.TrimSpace(candidate) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func initializeAuthState(state *collectorState) error {

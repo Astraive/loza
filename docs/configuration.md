@@ -36,7 +36,7 @@ collector:
       idle_timeout: 90s
     
     grpc:
-      enabled: false
+      enabled: true
       port: ":9309"
       max_connections: 1000
       max_concurrent_streams: 100
@@ -570,7 +570,8 @@ Common collector settings can be overridden via environment variables (see `coll
 
 ```bash
 # Collector
-export COLLECTOR_ADDR=":9309"
+export COLLECTOR_ADDR=":9308"
+export COLLECTOR_GRPC_PORT=":9309"
 export COLLECTOR_API_KEY="secret123"
 export DUCKDB_PATH="/data/loza.db"
 

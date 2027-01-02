@@ -158,6 +158,11 @@ func grpcAuthorize(ctx context.Context, authCtx *AuthContext, fullMethod string,
 	env := strings.TrimSpace(getMetadataValue(md, "x-loza-env"))
 
 	collector := explicitCollector
+	if collector == "" {
+		if inferred, ok := authCtx.SingleCollectorGrant(); ok {
+			collector = inferred
+		}
+	}
 	if collector == "" && cfg != nil {
 		collector = cfg.defaultCollector
 	}

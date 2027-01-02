@@ -359,6 +359,28 @@ cd cli
 go run ./cmd/loza query -q 'FROM events | LIMIT 10'
 ```
 
+## OTLP Ingestion
+
+LOZA Collector accepts OpenTelemetry logs, traces, and metrics out of the box over both **OTLP/HTTP** (`:9308`) and **OTLP/gRPC** (`:9309`, enabled by default; set `COLLECTOR_GRPC_PORT=:4317` to override):
+
+- **OTLP/HTTP endpoints:** `POST /v1/logs`, `POST /v1/traces`, `POST /v1/metrics` (and `/collectors/{collector}/v1/{logs,traces,metrics}`)
+- **OTLP/gRPC services:** `LogsService/Export`, `TraceService/Export`, `MetricsService/Export`
+- **Collector routing:** Resolves `X-Loza-Collector` (`x-loza-collector` gRPC metadata), then infers the collector when the API key has a single collector grant, then falls back to `auth.default_collector` (returning `403 Forbidden` / `PermissionDenied` when unauthorized or ambiguous).
+
+```bash
+# Point any OpenTelemetry SDK at a local LOZA Collector (`loza-collector run --dev`)
+export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9309
+
+# Or OTLP/HTTP with a collector-scoped API key (Honeycomb header mapping:
+# x-honeycomb-team -> Authorization: Bearer, x-honeycomb-dataset -> X-Loza-Collector)
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9308
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${LOZA_API_KEY},X-Loza-Env=prod"
+```
+
+See [`docs/otlp-ingestion.md`](docs/otlp-ingestion.md) and [`docs/migration-guide.md`](docs/migration-guide.md) for multi-collector routing and Honeycomb migration details.
+
 ## Docker
 
 ### Collector
@@ -521,6 +543,8 @@ cd collector && go test ./...
 | --------------------------- | -------------------------------------------------------------------------------- |
 | Architecture                | [`docs/architecture.md`](docs/architecture.md)                                   |
 | Configuration               | [`docs/configuration.md`](docs/configuration.md)                                 |
+| OTLP Ingestion              | [`docs/otlp-ingestion.md`](docs/otlp-ingestion.md)                               |
+| Migration Guide             | [`docs/migration-guide.md`](docs/migration-guide.md)                             |
 | Deployment                  | [`docs/deployment.md`](docs/deployment.md)                                       |
 | Collector                   | [`collector/README.md`](collector/README.md)                                     |
 | Go SDK                      | [`sdks/go/README.md`](sdks/go/README.md)                                         |

@@ -37,6 +37,12 @@ func TestLocalExampleConfigLoadsWithoutCredentials(t *testing.T) {
 	if !cfg.lqlOptional {
 		t.Fatal("local example config should treat LQL compiler as optional")
 	}
+	if !cfg.serverConfig.GRPC.Enabled {
+		t.Fatal("local example config must enable OTLP gRPC by default")
+	}
+	if cfg.serverConfig.GRPC.Port != ":9309" {
+		t.Fatalf("local example config gRPC port = %q, want :9309", cfg.serverConfig.GRPC.Port)
+	}
 	for name, got := range map[string]string{
 		"ingest":  cfg.ingestPath,
 		"health":  cfg.healthPath,
@@ -79,6 +85,12 @@ func TestDevModeConfigLoadsWithEmptyEnvironment(t *testing.T) {
 	}
 	if cfg.serverConfig.HTTP.Addr != "127.0.0.1:9308" {
 		t.Fatalf("dev mode HTTP addr = %q, want 127.0.0.1:9308", cfg.serverConfig.HTTP.Addr)
+	}
+	if !cfg.serverConfig.GRPC.Enabled {
+		t.Fatal("dev mode must enable OTLP gRPC by default")
+	}
+	if cfg.serverConfig.GRPC.Port != "127.0.0.1:9309" {
+		t.Fatalf("dev mode gRPC port = %q, want 127.0.0.1:9309", cfg.serverConfig.GRPC.Port)
 	}
 	if cfg.authEnabled {
 		t.Fatal("dev mode must disable auth")
@@ -228,5 +240,38 @@ func TestDevModeDiscoversLQLBinaryFromPath(t *testing.T) {
 	}
 	if _, statErr := os.Stat("/usr/local/bin/lql"); statErr != nil && cfg.lqlBinary != fakeLQL {
 		t.Fatalf("lqlBinary = %q, want %q", cfg.lqlBinary, fakeLQL)
+	}
+}
+
+func TestCollectorGRPCPortEnvOverride(t *testing.T) {
+	for _, key := range []string{
+		"COLLECTOR_AUTH_SERVER_SECRET",
+		"COLLECTOR_INGEST_KEY_SECRET",
+		"COLLECTOR_ADMIN_KEY_SECRET",
+		"COLLECTOR_API_KEY",
+		"LOZA_STORAGE_ENCRYPTION_KEY",
+	} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("COLLECTOR_GRPC_PORT", ":4317")
+
+	cfg, err := loadCollectorConfigFromArgs([]string{"--dev"})
+	if err != nil {
+		t.Fatalf("loadCollectorConfigFromArgs(--dev): %v", err)
+	}
+	if !cfg.serverConfig.GRPC.Enabled {
+		t.Fatal("expected gRPC enabled in --dev mode")
+	}
+	if cfg.serverConfig.GRPC.Port != ":4317" {
+		t.Fatalf("dev mode gRPC port with COLLECTOR_GRPC_PORT = %q, want :4317", cfg.serverConfig.GRPC.Port)
+	}
+
+	path := filepath.Join("..", "..", "configs", "loza.local.yaml")
+	localCfg, err := loadCollectorConfigFromArgs([]string{"-c", path})
+	if err != nil {
+		t.Fatalf("load %s: %v", path, err)
+	}
+	if localCfg.serverConfig.GRPC.Port != ":4317" {
+		t.Fatalf("local config gRPC port with COLLECTOR_GRPC_PORT = %q, want :4317", localCfg.serverConfig.GRPC.Port)
 	}
 }

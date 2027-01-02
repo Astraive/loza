@@ -249,16 +249,15 @@ func TestBuildMuxUnifiedOTLPRoutesAndPermissions(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			handlers := &routeTestHandlers{}
-			var gotRoutePerm, gotCollectorPerm string
-			protect := func(next http.Handler, perm string) http.Handler {
-				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					gotRoutePerm = perm
-					next.ServeHTTP(w, r)
-				})
+			var gotCollectorPerm string
+			var gotMode CollectorRouteMode
+			protect := func(next http.Handler, _ string) http.Handler {
+				return next
 			}
-			collectorProtect := func(next http.Handler, perm string, resolve CollectorResolver, _ CollectorRouteMode) http.Handler {
+			collectorProtect := func(next http.Handler, perm string, resolve CollectorResolver, mode CollectorRouteMode) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					gotCollectorPerm = perm
+					gotMode = mode
 					collector, ok := resolve(r)
 					if !ok {
 						http.Error(w, "Forbidden", http.StatusForbidden)
@@ -277,11 +276,95 @@ func TestBuildMuxUnifiedOTLPRoutesAndPermissions(t *testing.T) {
 			if gotCollectorPerm != tc.wantPermission {
 				t.Fatalf("%s collector permission = %q, want %q", tc.path, gotCollectorPerm, tc.wantPermission)
 			}
-			if tc.wantCollector == "default" && gotRoutePerm != tc.wantPermission {
-				t.Fatalf("%s route permission = %q, want %q", tc.path, gotRoutePerm, tc.wantPermission)
+			wantMode := CanonicalCollectorRoute
+			if tc.wantCollector == "default" {
+				wantMode = OTLPRootCollectorRoute
+			}
+			if gotMode != wantMode {
+				t.Fatalf("%s route mode = %v, want %v", tc.path, gotMode, wantMode)
 			}
 			if !handlers.seen || handlers.scope.Name != tc.wantCollector {
 				t.Fatalf("%s resolved collector = %q (seen=%t), want %q", tc.path, handlers.scope.Name, handlers.seen, tc.wantCollector)
+			}
+		})
+	}
+}
+
+func TestBuildMuxRootOTLPRoutesRegisteredWithoutDefaultCollector(t *testing.T) {
+	handlers := &routeTestHandlers{}
+	collectorProtect := func(next http.Handler, _ string, resolve CollectorResolver, mode CollectorRouteMode) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if mode != OTLPRootCollectorRoute && mode != CanonicalCollectorRoute {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			collector, ok := resolve(r)
+			if !ok {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(WithAuthorizedCollector(r.Context(), collector, "prod")))
+		})
+	}
+	mux := BuildMux("", "/health", "/ready", "/metrics", false, nil, nil, handlers, nil, collectorProtect, "")
+
+	// Non-OTLP legacy root route remains unregistered (404) when defaultCollector is empty.
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/events", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /events without defaultCollector status = %d, want 404", rec.Code)
+	}
+
+	otlpPaths := []string{"/v1/logs", "/v1/traces", "/v1/metrics", "/otlp/logs"}
+	for _, path := range otlpPaths {
+		t.Run("header_routed_"+path, func(t *testing.T) {
+			handlers.seen = false
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			req.Header.Set("X-Loza-Collector", "payments")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s with X-Loza-Collector status = %d, want 200", path, rec.Code)
+			}
+			if !handlers.seen || handlers.scope.Name != "payments" {
+				t.Fatalf("%s resolved collector = %q (seen=%t), want payments", path, handlers.scope.Name, handlers.seen)
+			}
+		})
+
+		t.Run("single_grant_inferred_"+path, func(t *testing.T) {
+			handlers.seen = false
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			ac := &auth.AuthContext{
+				CollectorGrants: []auth.CollectorGrant{{
+					Collector:    "orders",
+					Environments: []string{"prod"},
+				}},
+			}
+			req = req.WithContext(auth.WithAuthContext(req.Context(), ac))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s with single grant status = %d, want 200", path, rec.Code)
+			}
+			if !handlers.seen || handlers.scope.Name != "orders" {
+				t.Fatalf("%s resolved collector = %q (seen=%t), want orders", path, handlers.scope.Name, handlers.seen)
+			}
+		})
+
+		t.Run("ambiguous_or_missing_collector_403_"+path, func(t *testing.T) {
+			handlers.seen = false
+			req := httptest.NewRequest(http.MethodPost, path, nil)
+			ac := &auth.AuthContext{
+				CollectorGrants: []auth.CollectorGrant{
+					{Collector: "orders", Environments: []string{"prod"}},
+					{Collector: "payments", Environments: []string{"prod"}},
+				},
+			}
+			req = req.WithContext(auth.WithAuthContext(req.Context(), ac))
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s with ambiguous grants status = %d, want 403", path, rec.Code)
 			}
 		})
 	}
