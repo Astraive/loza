@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 )
 
@@ -351,4 +352,60 @@ func BenchmarkProcessBatchVsProcess(b *testing.B) {
 		totalRT := primary.roundTrips.Load() + sec1.roundTrips.Load() + sec2.roundTrips.Load()
 		b.ReportMetric(float64(totalRT)/float64(b.N), "roundtrips/batch")
 	})
+}
+
+// BenchmarkProcessBatchRedisDedupe measures 100-event batch deduplication
+// against miniredis and verifies that ProcessBatch executes in a single
+// pipelined Redis round-trip per batch.
+func BenchmarkProcessBatchRedisDedupe(b *testing.B) {
+	const batchSize = 100
+	mr := miniredis.RunT(b)
+
+	p, err := New(Config{
+		ValidateJSONObjects: true,
+		DedupeEnabled:       true,
+		DedupeKey:           "event_id",
+		DedupeWindow:        time.Minute,
+		DedupeBackend:       "redis",
+		DedupeRedisAddr:     mr.Addr(),
+		DedupeRedisPrefix:   "bench:",
+	}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewSource(1)))
+	if err != nil {
+		b.Fatalf("new processor: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	hook := &redisRoundTripHook{}
+	p.redisClient.AddHook(hook)
+
+	batch := make([][]byte, batchSize)
+	for i := range batch {
+		batch[i] = []byte(fmt.Sprintf(`{"event_id":"evt_redis_batch_%d","event":"checkout.completed","service":"checkout-api"}`, i))
+	}
+
+	ctx := context.Background()
+	hook.reset()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 {
+			b.StopTimer()
+			mr.FlushAll()
+			b.StartTimer()
+		}
+		results := p.ProcessBatch(ctx, batch)
+		if len(results) != batchSize {
+			b.Fatalf("unexpected results len: %d", len(results))
+		}
+		for _, res := range results {
+			if !res.Accepted || res.Deduped || res.Err != nil {
+				b.Fatalf("unexpected result: %+v", res)
+			}
+		}
+	}
+	b.StopTimer()
+	if got := hook.singleCmds.Load(); got != 0 {
+		b.Fatalf("expected 0 single Redis commands, got %d", got)
+	}
+	b.ReportMetric(float64(hook.pipelineRoundTrips.Load())/float64(b.N), "redis_roundtrips/batch")
 }
