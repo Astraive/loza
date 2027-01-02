@@ -212,14 +212,14 @@ All LOZA SDKs expose the same conceptual API. Here is how the JS patterns map to
 
 | Operation | JS | Python | Go | Rust |
 |-----------|-----|--------|----|------|
-| Configure default | `configure(production('svc'))` | `loza.configure(loza.production('svc'))` | `loza.Configure(loza.Production("svc"))` | `loza::configure(loza::production("svc"))` |
-| Start event | `loza.startEvent({...})` | `loza.start_event({...})` | `loza.StartEvent(ctx, {...})` | `loza::start_event({...})` |
-| Enrich | `loza.enrich(ctx, ...)` | `loza.enrich(ctx, ...)` | `loza.Enrich(ctx, ...)` | `loza::enrich(&ctx, ...)` |
-| Checkpoint | `loza.checkpoint(ctx, name)` | `loza.checkpoint(ctx, name)` | `loza.Checkpoint(ctx, name)` | `loza::checkpoint(&ctx, name)` |
-| Finish | `loza.finish(ctx, 'success')` | `loza.finish(ctx, 'success')` | `loza.Finish(ctx, "success")` | `loza::finish(&ctx, "success")` |
-| Emit | `await loza.emit(ctx)` | `loza.emit(ctx)` | `loza.Emit(ctx)` | `loza::emit(&ctx)` |
-| Info log | `await loza.info('msg')` | `loza.info('msg')` | `loza.Info(ctx, "msg")` | `loza::info("msg")` |
-| Custom instance | `createLoza({service:'x'})` | `loza.create_loza(service='x')` | `loza.New(loza.WithService("x"))` | `loza::create_loza(config)` |
+| Configure default | `configure(production('svc'))` | `loza.configure(loza.production('svc'))` | `loza.Configure(loza.Production().WithService("svc"))` | `loza::configure(loza::Config::production("svc"))` |
+| Start event | `loza.startEvent({...})` | `loza.start_event({...})` | `loza.StartEvent(ctx, params)` | `loza::start_event(None, params)` |
+| Enrich | `loza.enrich(ctx, ...)` | `loza.enrich(ctx, ...)` | `loza.Enrich(ctx, ...)` | `loza::enrich(&mut ctx, [...])` |
+| Checkpoint | `loza.checkpoint(ctx, name)` | `loza.checkpoint(ctx, name)` | `loza.Checkpoint(ctx, name)` | `loza::checkpoint(&mut ctx, name)` |
+| Finish | `loza.finish(ctx, 'success')` | `loza.finish(ctx, 'success')` | `loza.Finish(ctx, "success")` | `loza::finish(&mut ctx)` |
+| Emit | `await loza.emit(ctx)` | `loza.emit(ctx)` | `loza.Emit(ctx)` | `loza::emit(&mut ctx)` |
+| Info log | `await loza.info('msg')` | `loza.info('msg')` | `loza.Info("msg")` | `loza::info("msg")` |
+| Custom instance | `createLoza({service:'x'})` | `loza.create_loza(service='x')` | `loza.New(loza.Production().WithService("x"))` | `loza::create_loza(config)` |
 | Alias | `loza.alias('audit')` | `loza.alias('audit')` | `loza.Alias("audit")` | `loza::alias("audit")` |
 
 ## Next Steps

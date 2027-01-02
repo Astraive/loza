@@ -2,10 +2,12 @@
  * loza-js default facade — the `loza` default Logger instance + module-level functions.
  *
  * Usage:
- *   import { loza, createLoza } from "@astraive/loza";
- *   loza.configure(loza.production("checkout").withSink(loza.httpBatchSink({...})));
+ *   import {
+ *     loza, createLoza, configure, production, httpBatchSink, userId,
+ *   } from "@astraive/loza";
+ *   configure(production("checkout").withSink(httpBatchSink({ endpoint: "http://localhost:9308/events" })));
  *   const ctx = loza.startEvent({ event: "checkout.request" });
- *   loza.append(ctx, loza.userId("u_123"));
+ *   loza.append(ctx, userId("u_123"));
  *   loza.finish(ctx, "success");
  *   await loza.emit(ctx);
  *

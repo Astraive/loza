@@ -67,22 +67,71 @@ Every event flows through this pipeline. You can add attributes at any point bef
 This example instruments a complete e-commerce checkout flow:
 
 ```typescript
-import { loza } from "@astraive/loza";
+import {
+  configure,
+  production,
+  httpBatchSink,
+  defaultRedactor,
+  startEvent,
+  append,
+  checkpoint,
+  process as startStep,
+  finish,
+  emit,
+  userId,
+  tenantId,
+  sessionId,
+  orderId,
+  cartId,
+  currency,
+  amount,
+  country,
+  platform,
+  int,
+  float64,
+  string,
+} from "@astraive/loza";
+
+interface CheckoutRequest {
+  userId: string;
+  tenantId: string;
+  sessionId: string;
+  orderId: string;
+  cartId: string;
+  currency: string;
+  totalAmount: number;
+  country: string;
+  platform: string;
+  paymentMethod: string;
+  shippingAddress: string;
+}
+
+interface CheckoutResult {
+  orderId: string;
+  status: string;
+}
 
 // --- One-time setup ---
-loza.configure(
-  loza.production("checkout-service")
+configure(
+  production("checkout-service")
     .withVersion("1.2.0")
-    .withSink(loza.httpBatchSink({
-      endpoint: "https://collector.example.com/ingest",
+    .withSink(httpBatchSink({
+      endpoint: "https://collector.example.com/events",
       apiKey: process.env.LOZA_API_KEY,
     }))
-    .withRedactor(loza.defaultRedactor())
+    .withRedactor(defaultRedactor())
 );
 
 // --- Instrument a checkout ---
-async function handleCheckout(req: CheckoutRequest): Promise<CheckoutResult> {
-  const ctx = loza.startEvent({
+async function handleCheckout(
+  req: CheckoutRequest,
+  deps: {
+    validateCart: (cartId: string) => Promise<{ items: unknown[] }>;
+    chargePayment: (cart: { items: unknown[] }, method: string) => Promise<{ provider: string }>;
+    fulfillOrder: (cart: { items: unknown[] }, address: string) => Promise<void>;
+  },
+): Promise<CheckoutResult> {
+  const ctx = startEvent({
     event: "checkout.request",
     kind: "http",
     method: "POST",
@@ -91,48 +140,48 @@ async function handleCheckout(req: CheckoutRequest): Promise<CheckoutResult> {
   });
 
   // Attach identity
-  loza.append(ctx,
-    loza.userId(req.userId),
-    loza.tenantId(req.tenantId),
-    loza.sessionId(req.sessionId),
+  append(ctx,
+    userId(req.userId),
+    tenantId(req.tenantId),
+    sessionId(req.sessionId),
   );
 
   // Attach business context
-  loza.append(ctx,
-    loza.orderId(req.orderId),
-    loza.cartId(req.cartId),
-    loza.currency(req.currency),
-    loza.amount(req.totalAmount),
-    loza.country(req.country),
-    loza.platform(req.platform),
+  append(ctx,
+    orderId(req.orderId),
+    cartId(req.cartId),
+    currency(req.currency),
+    amount(req.totalAmount),
+    country(req.country),
+    platform(req.platform),
   );
 
   // Step 1: Validate cart
-  loza.checkpoint(ctx, "cart.validated");
-  const cart = await validateCart(req.cartId);
-  loza.append(ctx, loza.int("cart.item_count", cart.items.length));
+  checkpoint(ctx, "cart.validated");
+  const cart = await deps.validateCart(req.cartId);
+  append(ctx, int("cart.item_count", cart.items.length));
 
   // Step 2: Process payment (timed)
-  const payment = loza.process(ctx, "payment.charge");
+  const payment = startStep(ctx, "payment.charge");
   try {
-    const result = await chargePayment(cart, req.paymentMethod);
-    payment.finish(loza.int("payment.status_code", 200));
-    loza.append(ctx, loza.string("payment.provider", result.provider));
+    const result = await deps.chargePayment(cart, req.paymentMethod);
+    payment.finish(int("payment.status_code", 200));
+    append(ctx, string("payment.provider", result.provider));
   } catch (err) {
     payment.finishError(err);
     throw err;
   }
 
   // Step 3: Fulfill order
-  loza.checkpoint(ctx, "order.fulfilling");
-  await fulfillOrder(cart, req.shippingAddress);
+  checkpoint(ctx, "order.fulfilling");
+  await deps.fulfillOrder(cart, req.shippingAddress);
 
   // Done
-  loza.finish(ctx, "success",
-    loza.int("order.item_count", cart.items.length),
-    loza.float64("order.total", req.totalAmount),
+  finish(ctx, "success",
+    int("order.item_count", cart.items.length),
+    float64("order.total", req.totalAmount),
   );
-  await loza.emit(ctx);
+  await emit(ctx);
 
   return { orderId: req.orderId, status: "confirmed" };
 }
@@ -192,11 +241,20 @@ Every event begins with a `start*` call. Each returns an `Event` context you pas
 | `startCronEvent(params)` | `"cron"` | Scheduled/cron tasks |
 
 ```typescript
+import {
+  startEvent,
+  startHttpEvent,
+  startJobEvent,
+  startQueueEvent,
+  startCliEvent,
+  startCronEvent,
+} from "@astraive/loza";
+
 // Generic event
-const ctx = loza.startEvent({ event: "user.signup" });
+const ctx = startEvent({ event: "user.signup" });
 
 // HTTP event — automatically sets kind="http"
-const ctx = loza.startHttpEvent({
+const httpCtx = startHttpEvent({
   event: "GET /api/users",
   method: "GET",
   path: "/api/users",
@@ -205,16 +263,16 @@ const ctx = loza.startHttpEvent({
 });
 
 // Job event
-const ctx = loza.startJobEvent({ event: "email.send_welcome", name: "send-welcome-email" });
+const jobCtx = startJobEvent({ event: "email.send_welcome", name: "send-welcome-email" });
 
 // Queue event
-const ctx = loza.startQueueEvent({ event: "order.process", name: "order-queue" });
+const queueCtx = startQueueEvent({ event: "order.process", name: "order-queue" });
 
 // CLI event
-const ctx = loza.startCliEvent({ event: "db.migrate", name: "migrate" });
+const cliCtx = startCliEvent({ event: "db.migrate", name: "migrate" });
 
 // Cron event
-const ctx = loza.startCronEvent({ event: "report.daily", name: "daily-report" });
+const cronCtx = startCronEvent({ event: "report.daily", name: "daily-report" });
 ```
 
 **Params object fields:**
@@ -240,27 +298,42 @@ const ctx = loza.startCronEvent({ event: "report.daily", name: "daily-report" })
 Add attributes to an event at any point before `finish`:
 
 ```typescript
+import {
+  startEvent,
+  append,
+  enrich,
+  set,
+  merge,
+  del,
+  get,
+  getGroup,
+  string,
+  int,
+} from "@astraive/loza";
+
+const ctx = startEvent({ event: "checkout.request" });
+
 // append / enrich — add typed attributes (identical behavior)
-loza.append(ctx, loza.string("payment.method", "card"));
-loza.enrich(ctx, loza.int("cart.item_count", 5));
+append(ctx, string("payment.method", "card"));
+enrich(ctx, int("cart.item_count", 5));
 
 // set — set a single key (raw value, no type wrapper)
-loza.set(ctx, "custom.note", "rush delivery");
+set(ctx, "custom.note", "rush delivery");
 
 // merge — bulk-set from a plain object
-loza.merge(ctx, {
+merge(ctx, {
   "shipping.carrier": "fedex",
   "shipping.tracking": "1Z999...",
 });
 
 // del — remove a key
-loza.del(ctx, "temp.scratch");
+del(ctx, "temp.scratch");
 
 // get — read a value back
-const amount = loza.get(ctx, "payment.amount");
+const amount = get(ctx, "payment.amount");
 
 // getGroup — read all attrs with a prefix, prefix stripped
-const userInfo = loza.getGroup(ctx, "user");
+const userInfo = getGroup(ctx, "user");
 // { id: "u_123", plan: "pro", ... }
 ```
 
@@ -271,9 +344,13 @@ const userInfo = loza.getGroup(ctx, "user");
 Checkpoints are lightweight breadcrumbs that record "this point was reached" with a timestamp offset:
 
 ```typescript
-loza.checkpoint(ctx, "validation.passed");
-loza.checkpoint(ctx, "payment.charged", { provider: "stripe" });
-loza.checkpoint(ctx, "email.sent", { template: "order_confirmation" });
+import { startEvent, checkpoint } from "@astraive/loza";
+
+const ctx = startEvent({ event: "order.process" });
+
+checkpoint(ctx, "validation.passed");
+checkpoint(ctx, "payment.charged", { provider: "stripe" });
+checkpoint(ctx, "email.sent", { template: "order_confirmation" });
 ```
 
 Checkpoints appear in the emitted event as:
@@ -289,27 +366,37 @@ Checkpoints appear in the emitted event as:
 ### 3.4 Finishing Events
 
 ```typescript
+import { startEvent, finish, finishError, int } from "@astraive/loza";
+
 // Success
-loza.finish(ctx, "success");
+const ctx = startEvent({ event: "order.process" });
+finish(ctx, "success");
 
 // Custom outcome
-loza.finish(ctx, "partial", loza.int("items.shipped", 3));
+const partialCtx = startEvent({ event: "order.ship" });
+finish(partialCtx, "partial", int("items.shipped", 3));
 
 // Error (see Section 8 for details)
-loza.finishError(ctx, new Error("payment declined"));
+const errorCtx = startEvent({ event: "payment.charge" });
+finishError(errorCtx, new Error("payment declined"));
 ```
 
 ### 3.5 Emitting & Flushing
 
 ```typescript
+import { startEvent, finish, emit, flush, shutdown } from "@astraive/loza";
+
+const ctx = startEvent({ event: "order.process" });
+finish(ctx, "success");
+
 // Emit — encodes, applies redactor, delivers to sink
-const json = await loza.emit(ctx);
+const json = await emit(ctx);
 
 // Flush — force-deliver any buffered events in the sink
-await loza.flush();
+await flush();
 
 // Shutdown — flush + close sink
-await loza.shutdown();
+await shutdown();
 ```
 
 ### 3.6 runEvent — One-Shot Pattern
@@ -317,14 +404,20 @@ await loza.shutdown();
 For simple events that don't need fine-grained control:
 
 ```typescript
-await loza.runEvent(
+import { runEvent, append, string } from "@astraive/loza";
+
+async function warmCache() {
+  // populate cache entries
+}
+
+await runEvent(
   { event: "cache.warm" },
   async (ctx) => {
-    loza.append(ctx, loza.string("cache.region", "us-east-1"));
+    append(ctx, string("cache.region", "us-east-1"));
     await warmCache();
     // finish is called automatically with "success"
   },
-  [loza.string("cache.strategy", "lru")], // optional finish attrs
+  [string("cache.strategy", "lru")], // optional finish attrs
 );
 ```
 
@@ -333,11 +426,13 @@ await loza.runEvent(
 For fire-and-forget log lines (no lifecycle, auto-finished):
 
 ```typescript
-await loza.info("Server started", loza.int("port", 3000));
-await loza.warn("High memory usage", loza.float64("memory.mb", 1024));
-await loza.error("Database connection failed", loza.string("db.host", "primary"));
+import { loza, int, float64, string } from "@astraive/loza";
+
+await loza.info("Server started", int("port", 3000));
+await loza.warn("High memory usage", float64("memory.mb", 1024));
+await loza.error("Database connection failed", string("db.host", "primary"));
 await loza.fatal("Out of memory");
-await loza.debug("Cache miss", loza.string("key", "user:123"));
+await loza.debug("Cache miss", string("key", "user:123"));
 ```
 
 ### 3.8 Event State Machine
@@ -374,21 +469,34 @@ loza provides four timing primitives, each suited to a different pattern.
 Processes are **ordered steps** in a pipeline. Each gets an auto-incremented step number.
 
 ```typescript
-const step1 = loza.process(ctx, "validate_input");
-await validateInput(data);
-step1.finish();
+import { startEvent, process as startStep, int } from "@astraive/loza";
 
-const step2 = loza.process(ctx, "transform_data");
-const transformed = await transform(data);
-step2.finish(loza.int("records.processed", transformed.length));
+const ctx = startEvent({ event: "pipeline.run" });
 
-const step3 = loza.process(ctx, "persist_to_db");
-try {
-  await db.insert(transformed);
-  step3.finish();
-} catch (err) {
-  step3.finishError(err);
-  throw err;
+async function runPipeline(
+  data: unknown[],
+  deps: {
+    validateInput: (input: unknown[]) => Promise<void>;
+    transform: (input: unknown[]) => Promise<unknown[]>;
+    db: { insert: (rows: unknown[]) => Promise<void> };
+  },
+) {
+  const step1 = startStep(ctx, "validate_input");
+  await deps.validateInput(data);
+  step1.finish();
+
+  const step2 = startStep(ctx, "transform_data");
+  const transformed = await deps.transform(data);
+  step2.finish(int("records.processed", transformed.length));
+
+  const step3 = startStep(ctx, "persist_to_db");
+  try {
+    await deps.db.insert(transformed);
+    step3.finish();
+  } catch (err) {
+    step3.finishError(err);
+    throw err;
+  }
 }
 ```
 
@@ -415,9 +523,12 @@ try {
 Timers measure a **single duration** without step ordering.
 
 ```typescript
-const timer = loza.startTimer(ctx, "db.query");
-const result = await db.query("SELECT * FROM orders WHERE ...");
-timer.stop(loza.int("db.rows_returned", result.length));
+import { startEvent, startTimer, int } from "@astraive/loza";
+
+const ctx = startEvent({ event: "orders.list" });
+const timer = startTimer(ctx, "db.query");
+const result = [{ id: "ord_1" }, { id: "ord_2" }];
+timer.stop(int("db.rows_returned", result.length));
 ```
 
 **TimerHandle API:**
@@ -432,12 +543,14 @@ timer.stop(loza.int("db.rows_returned", result.length));
 Groups are **logical phases** that contain a start and end timestamp.
 
 ```typescript
-const auth = loza.startGroup(ctx, "authentication");
-const user = await verifyToken(token);
-auth.finish(loza.string("auth.method", "jwt"));
+import { startEvent, startGroup, string } from "@astraive/loza";
 
-const authz = loza.startGroup(ctx, "authorization");
-await checkPermissions(user, resource);
+const ctx = startEvent({ event: "auth.check" });
+
+const auth = startGroup(ctx, "authentication");
+auth.finish(string("auth.method", "jwt"));
+
+const authz = startGroup(ctx, "authorization");
 authz.finish();
 ```
 
@@ -453,12 +566,14 @@ authz.finish();
 Stopwatches are **standalone** — they have no event reference and emit nothing. Use them for ad-hoc timing.
 
 ```typescript
-const sw = loza.stopwatch();
+import { stopwatch } from "@astraive/loza";
 
-await doSomething();
+const sw = stopwatch();
+
+await Promise.resolve();
 console.log(`Step 1 took ${sw.elapsed()}ms`);
 
-await doSomethingElse();
+await Promise.resolve();
 console.log(`Total: ${sw.elapsed()}ms`);
 ```
 
@@ -494,11 +609,15 @@ Attributes are typed key-value pairs attached to events. Each constructor return
 Groups create nested attribute structures:
 
 ```typescript
-loza.append(ctx,
-  loza.group("request", [
-    loza.string("method", "POST"),
-    loza.string("path", "/api/orders"),
-    loza.int("status_code", 201),
+import { startEvent, append, group, string, int } from "@astraive/loza";
+
+const ctx = startEvent({ event: "http.request" });
+
+append(ctx,
+  group("request", [
+    string("method", "POST"),
+    string("path", "/api/orders"),
+    int("status_code", 201),
   ])
 );
 ```
@@ -506,16 +625,20 @@ loza.append(ctx,
 ### 5.3 Sensitive & Hashed Attributes
 
 ```typescript
+import { startEvent, append, sensitiveString, hashString, markSensitive, string } from "@astraive/loza";
+
+const ctx = startEvent({ event: "user.update" });
+
 // Mark a value as sensitive (redacted by redactor)
-loza.append(ctx, loza.sensitiveString("ssn", "123-45-6789"));
+append(ctx, sensitiveString("ssn", "123-45-6789"));
 // Output: { "ssn": "[REDACTED]" }
 
 // Hash a value (SHA-256, reversible for correlation only)
-loza.append(ctx, loza.hashString("email", "user@example.com"));
+append(ctx, hashString("email", "user@example.com"));
 // Output: { "email": "sha256:a1b2c3..." }
 
 // Mark any attr as sensitive after creation
-loza.append(ctx, loza.markSensitive(loza.string("secret", "top-secret")));
+append(ctx, markSensitive(string("secret", "top-secret")));
 ```
 
 ---
@@ -539,17 +662,34 @@ Canonical helpers map to **well-known attribute keys** used across the LOZA plat
 | `Experiment(name, variant)` | `experiment(name, variant)` | `experiment.{name}` | A/B test variant |
 
 ```typescript
-loza.append(ctx,
-  loza.userId("u_abc123"),
-  loza.tenantId("t_enterprise"),
-  loza.workspaceId("ws_main"),
-  loza.organizationId("org_acme"),
-  loza.sessionId("sess_xyz789"),
-  loza.requestId("req_001"),
-  loza.traceId("trace_abc"),
-  loza.spanId("span_def"),
-  loza.featureFlag("new_checkout", true),
-  loza.experiment("pricing_v2", "variant_b"),
+import {
+  startEvent,
+  append,
+  userId,
+  tenantId,
+  workspaceId,
+  organizationId,
+  sessionId,
+  requestId,
+  traceId,
+  spanId,
+  featureFlagBool,
+  experiment,
+} from "@astraive/loza";
+
+const ctx = startEvent({ event: "checkout.request" });
+
+append(ctx,
+  userId("u_abc123"),
+  tenantId("t_enterprise"),
+  workspaceId("ws_main"),
+  organizationId("org_acme"),
+  sessionId("sess_xyz789"),
+  requestId("req_001"),
+  traceId("trace_abc"),
+  spanId("span_def"),
+  featureFlagBool("new_checkout", true),
+  experiment("pricing_v2", "variant_b"),
 );
 ```
 
@@ -574,14 +714,28 @@ Business helpers provide **domain-specific attribute constructors** for e-commer
 | `Amount(val)` | `amount(val)` | `payment.amount` | `float64` |
 
 ```typescript
-loza.append(ctx,
-  loza.orderId("ord_2024_001"),
-  loza.cartId("cart_abc"),
-  loza.productId("prod_widget_v2"),
-  lozaCustomerId("cust_xyz"),
-  loza.plan("enterprise"),
-  loza.currency("USD"),
-  loza.amount(299.99),
+import {
+  startEvent,
+  append,
+  orderId,
+  cartId,
+  productId,
+  customerId,
+  plan,
+  currency,
+  amount,
+} from "@astraive/loza";
+
+const ctx = startEvent({ event: "order.create" });
+
+append(ctx,
+  orderId("ord_2024_001"),
+  cartId("cart_abc"),
+  productId("prod_widget_v2"),
+  customerId("cust_xyz"),
+  plan("enterprise"),
+  currency("USD"),
+  amount(299.99),
 );
 ```
 
@@ -595,11 +749,15 @@ loza.append(ctx,
 | `AppVersion(ver)` | `appVersion(ver)` | `app.version` | `string` |
 
 ```typescript
-loza.append(ctx,
-  loza.country("US"),
-  loza.device("iPhone 15"),
-  loza.platform("ios"),
-  loza.appVersion("3.1.0"),
+import { startEvent, append, country, device, platform, appVersion } from "@astraive/loza";
+
+const ctx = startEvent({ event: "app.launch" });
+
+append(ctx,
+  country("US"),
+  device("iPhone 15"),
+  platform("ios"),
+  appVersion("3.1.0"),
 );
 ```
 
@@ -612,18 +770,22 @@ loza.append(ctx,
 `finishError` extracts structured error information and sets `outcome: "error"`:
 
 ```typescript
+import { startEvent, finish, finishError, emit } from "@astraive/loza";
+
+const ctx = startEvent({ event: "payment.charge" });
+
 try {
-  await processPayment(order);
-  loza.finish(ctx, "success");
+  // process payment
+  finish(ctx, "success");
 } catch (err) {
-  loza.finishError(ctx, err);
+  finishError(ctx, err);
   // Automatically sets:
   //   outcome = "error"
   //   error.type = "Error" (constructor name)
   //   error.message = "Card declined"
   //   error.stack = "Error: Card declined\n    at ..."
 }
-await loza.emit(ctx);
+await emit(ctx);
 ```
 
 ### 8.2 Error Attribute Helpers
@@ -631,12 +793,25 @@ await loza.emit(ctx);
 For fine-grained error context, use the error attribute helpers:
 
 ```typescript
-loza.finishError(ctx, err,
-  loza.errorType("PaymentDeclined"),
-  loza.errorCode("CARD_DECLINED"),
-  loza.errorMessage("Your card was declined"),
-  loza.errorStack(stackTrace),
-  loza.retryable(true),
+import {
+  startEvent,
+  finishError,
+  errorType,
+  errorCode,
+  errorMessage,
+  errorStack,
+  retryable,
+} from "@astraive/loza";
+
+const ctx = startEvent({ event: "payment.charge" });
+const err = new Error("Your card was declined");
+
+finishError(ctx, err,
+  errorType("PaymentDeclined"),
+  errorCode("CARD_DECLINED"),
+  errorMessage("Your card was declined"),
+  errorStack(err.stack ?? ""),
+  retryable(true),
 );
 ```
 
@@ -651,18 +826,30 @@ loza.finishError(ctx, err,
 ### 8.3 Error with Process Steps
 
 ```typescript
-const step = loza.process(ctx, "external_api_call");
+import {
+  startEvent,
+  process as startStep,
+  finishError,
+  emit,
+  int,
+  string,
+  retryable,
+  errorCode,
+} from "@astraive/loza";
+
+const ctx = startEvent({ event: "external.fetch" });
+const step = startStep(ctx, "external_api_call");
 try {
   const res = await fetch("https://api.example.com/data");
-  step.finish(loza.int("http.status", res.status));
+  step.finish(int("http.status", res.status));
 } catch (err) {
   step.finishError(err,
-    loza.string("api.endpoint", "/data"),
-    loza.retryable(true),
+    string("api.endpoint", "/data"),
+    retryable(true),
   );
-  loza.finishError(ctx, err, loza.errorCode("API_UNAVAILABLE"));
+  finishError(ctx, err, errorCode("API_UNAVAILABLE"));
 }
-await loza.emit(ctx);
+await emit(ctx);
 ```
 
 ### 8.4 Try-Catch with runEvent
@@ -670,10 +857,20 @@ await loza.emit(ctx);
 The `runEvent` helper auto-catches and finishes with error:
 
 ```typescript
-await loza.runEvent(
+import { runEvent, append, string } from "@astraive/loza";
+
+async function fetchReportData() {
+  return { rows: 42 };
+}
+
+async function renderReport(_data: { rows: number }) {
+  // render output
+}
+
+await runEvent(
   { event: "report.generate" },
   async (ctx) => {
-    loza.append(ctx, loza.string("report.type", "monthly"));
+    append(ctx, string("report.type", "monthly"));
     const data = await fetchReportData();
     await renderReport(data);
     // Auto-finishes with "success"
@@ -690,7 +887,7 @@ await loza.runEvent(
 
 loza includes a drop-in Express middleware that instruments every request:
 
-```typescript
+```typescript no-run
 import express from "express";
 import { lozaMiddleware } from "@astraive/loza/middleware/express";
 
@@ -702,8 +899,7 @@ app.use(lozaMiddleware({
 }));
 
 app.get("/api/users/:id", async (req, res) => {
-  const user = await getUser(req.params.id);
-  res.json(user);
+  res.json({ id: req.params.id });
   // Middleware auto-emits: "GET /api/users/:id" with status, duration, user-agent
 });
 ```
@@ -728,32 +924,46 @@ app.get("/api/users/:id", async (req, res) => {
 For frameworks without middleware support (Fastify, Koa, Hono):
 
 ```typescript
-async function handleRequest(req: Request): Promise<Response> {
-  const ctx = loza.startHttpEvent({
+import {
+  startHttpEvent,
+  append,
+  startTimer,
+  finish,
+  finishError,
+  emit,
+  string,
+  int,
+} from "@astraive/loza";
+
+async function handleRequest(
+  req: Request,
+  routeHandler: (request: Request) => Promise<Response>,
+): Promise<Response> {
+  const ctx = startHttpEvent({
     event: `${req.method} ${new URL(req.url).pathname}`,
     method: req.method,
     path: new URL(req.url).pathname,
   });
 
-  loza.append(ctx,
-    loza.string("http.user_agent", req.headers.get("user-agent") || ""),
+  append(ctx,
+    string("http.user_agent", req.headers.get("user-agent") || ""),
   );
 
-  const timer = loza.startTimer(ctx, "handler.duration");
+  const timer = startTimer(ctx, "handler.duration");
 
   try {
     const response = await routeHandler(req);
     timer.stop();
-    loza.finish(ctx, response.status >= 500 ? "error" : "success",
-      loza.int("status_code", response.status),
+    finish(ctx, response.status >= 500 ? "error" : "success",
+      int("status_code", response.status),
     );
     return response;
   } catch (err) {
     timer.stop();
-    loza.finishError(ctx, err);
+    finishError(ctx, err);
     throw err;
   } finally {
-    await loza.emit(ctx);
+    await emit(ctx);
   }
 }
 ```
@@ -771,26 +981,36 @@ async function handleRequest(req: Request): Promise<Response> {
 | `test(service?)` | No | No | `"test"` | Unit/integration tests |
 
 ```typescript
+import {
+  configure,
+  production,
+  dev,
+  test,
+  httpBatchSink,
+  stdoutSink,
+  memorySink,
+} from "@astraive/loza";
+
 // Production — async delivery, strict validation
-loza.configure(
-  loza.production("order-service")
+configure(
+  production("order-service")
     .withVersion("2.1.0")
-    .withSink(loza.httpBatchSink({
-      endpoint: "https://collector.example.com/ingest",
+    .withSink(httpBatchSink({
+      endpoint: "https://collector.example.com/events",
       apiKey: process.env.LOZA_API_KEY,
     }))
 );
 
 // Development — stdout, no batching
-loza.configure(
-  loza.dev("order-service")
-    .withSink(loza.stdoutSink())
+configure(
+  dev("order-service")
+    .withSink(stdoutSink())
 );
 
 // Test — memory capture
-loza.configure(
-  loza.test("order-service")
-    .withSink(loza.memorySink())
+configure(
+  test("order-service")
+    .withSink(memorySink())
 );
 ```
 
@@ -830,8 +1050,10 @@ loza.configure(
 ### 10.4 HTTPBatchSink Options
 
 ```typescript
-const sink = loza.httpBatchSink({
-  endpoint: "https://collector.example.com/ingest",
+import { httpBatchSink } from "@astraive/loza";
+
+const sink = httpBatchSink({
+  endpoint: "https://collector.example.com/events",
   apiKey: process.env.LOZA_API_KEY,
   authHeader: "Authorization",       // default: "Authorization" → "Bearer {key}"
   service: "order-service",
@@ -845,7 +1067,7 @@ const sink = loza.httpBatchSink({
   ndjson: false,                     // true = NDJSON, false = JSON envelope
   statsHandler: {
     onCollectorAck({ acks, errors, requestId }) {
-      console.log(`Batch ${requestId}: ${acks.length} accepted, ${errors.length} rejected`);
+      console.log(`Batch ${requestId}: ${acks.length} accepted, ${errors?.length ?? 0} rejected`);
     },
   },
 });
@@ -856,10 +1078,12 @@ const sink = loza.httpBatchSink({
 If you set `collectorUrl` in config, the SDK auto-creates an `HTTPBatchSink`:
 
 ```typescript
-loza.configure(
-  loza.production("my-service")
-    .withCollectorUrl("https://collector.example.com/ingest")
-    .withApiKey(process.env.LOZA_API_KEY)
+import { configure, production } from "@astraive/loza";
+
+configure(
+  production("my-service")
+    .withCollectorUrl("https://collector.example.com")
+    .withApiKey(process.env.LOZA_API_KEY!)
 );
 // No explicit .withSink() needed — HTTPBatchSink is auto-wired
 ```
@@ -898,26 +1122,38 @@ Sampling controls **which events are emitted**. Dropped events are silently disc
 | `notSampler(sampler)` | Logical NOT — invert a sampler |
 
 ```typescript
+import {
+  configure,
+  production,
+  dev,
+  anySampler,
+  sampleErrors,
+  sampleSlowRequests,
+  sampleRandom,
+  sampleUsers,
+  sampleRateLimited,
+} from "@astraive/loza";
+
 // Production: keep errors + slow requests + 10% of everything else
-loza.configure(
-  loza.production("api-service")
-    .withSampler(loza.anySampler(
-      loza.sampleErrors(),
-      loza.sampleSlowRequests(2000),
-      loza.sampleRandom(0.1),
+configure(
+  production("api-service")
+    .withSampler(anySampler(
+      sampleErrors(),
+      sampleSlowRequests(2000),
+      sampleRandom(0.1),
     ))
 );
 
 // Debug specific user
-loza.configure(
-  loza.dev("api-service")
-    .withSampler(loza.sampleUsers("u_debug_123"))
+configure(
+  dev("api-service")
+    .withSampler(sampleUsers("u_debug_123"))
 );
 
 // Rate limit to 1000 events/sec
-loza.configure(
-  loza.production("high-volume-service")
-    .withSampler(loza.sampleRateLimited(1000, 1000))
+configure(
+  production("high-volume-service")
+    .withSampler(sampleRateLimited(1000, 1000))
 );
 ```
 
@@ -937,20 +1173,30 @@ Redaction transforms **event payloads** before encoding. It runs after schema en
 `maskKeys` coerces non-string values to strings before masking (e.g. `1234` → `****`), so numeric, boolean, array, and object values never escape unmasked.
 
 ```typescript
+import {
+  configure,
+  production,
+  defaultRedactor,
+  composeRedactors,
+  redactKeys,
+  hashKeys,
+  maskKeys,
+} from "@astraive/loza";
+
 // Default redaction (passwords, tokens, secrets)
-loza.configure(
-  loza.production("auth-service")
-    .withRedactor(loza.defaultRedactor())
+configure(
+  production("auth-service")
+    .withRedactor(defaultRedactor())
 );
 
 // Custom redaction
-loza.configure(
-  loza.production("payment-service")
-    .withRedactor(loza.composeRedactors(
-      loza.defaultRedactor(),
-      loza.redactKeys("card_number", "cvv", "ssn"),
-      loza.hashKeys("email", "phone"),
-      loza.maskKeys("account_number"),
+configure(
+  production("payment-service")
+    .withRedactor(composeRedactors(
+      defaultRedactor(),
+      redactKeys("card_number", "cvv", "ssn"),
+      hashKeys("email", "phone"),
+      maskKeys("account_number"),
     ))
 );
 ```
@@ -960,11 +1206,22 @@ loza.configure(
 Mark individual attributes as sensitive at construction time:
 
 ```typescript
+import {
+  startEvent,
+  append,
+  sensitiveString,
+  hashString,
+  markSensitive,
+  string,
+} from "@astraive/loza";
+
+const ctx = startEvent({ event: "auth.login" });
+
 // These are redacted by the redactor before emission
-loza.append(ctx,
-  loza.sensitiveString("password", "hunter2"),        // → [REDACTED]
-  loza.hashString("email", "user@example.com"),       // → sha256:...
-  loza.markSensitive(loza.string("secret", "value")), // → [REDACTED]
+append(ctx,
+  sensitiveString("password", "hunter2"),        // → [REDACTED]
+  hashString("email", "user@example.com"),       // → sha256:...
+  markSensitive(string("secret", "value")),      // → [REDACTED]
 );
 ```
 
@@ -976,8 +1233,9 @@ loza.append(ctx,
 
 Creates a logger with a `MemorySink` for capturing events in tests:
 
-```typescript
-import { testLogger, assertEvent, assertHasCheckpoint, assertRedacted } from "@astraive/loza";
+```typescript no-run
+import { describe, it, expect } from "vitest";
+import { testLogger, userId, orderId, amount } from "@astraive/loza";
 
 describe("checkout flow", () => {
   it("should emit checkout event with correct attrs", async () => {
@@ -985,9 +1243,9 @@ describe("checkout flow", () => {
 
     const ctx = logger.startEvent({ event: "checkout.request" });
     logger.append(ctx,
-      loza.userId("u_test"),
-      loza.orderId("ord_test"),
-      loza.amount(99.99),
+      userId("u_test"),
+      orderId("ord_test"),
+      amount(99.99),
     );
     logger.checkpoint(ctx, "validated");
     logger.finish(ctx, "success");
@@ -1008,8 +1266,9 @@ describe("checkout flow", () => {
 
 One-shot capture helper for quick assertions:
 
-```typescript
-import { capture, assertEvent, assertAttr } from "@astraive/loza";
+```typescript no-run
+import { it, expect } from "vitest";
+import { capture, assertEvent } from "@astraive/loza";
 
 it("should track error outcome", async () => {
   const events = await capture(async (logger) => {
@@ -1034,13 +1293,14 @@ it("should track error outcome", async () => {
 | `assertRedacted(json, key)` | Assert a key's value is `[REDACTED]` |
 | `assertHasCheckpoint(json, name)` | Assert a checkpoint with the given name exists |
 
-```typescript
-import { capture, assertEvent, assertRedacted, assertHasCheckpoint } from "@astraive/loza";
+```typescript no-run
+import { it } from "vitest";
+import { capture, assertRedacted, assertHasCheckpoint, sensitiveString } from "@astraive/loza";
 
 it("should redact sensitive fields", async () => {
   const events = await capture(async (logger) => {
     const ctx = logger.startEvent({ event: "auth.login" });
-    logger.append(ctx, loza.sensitiveString("password", "secret123"));
+    logger.append(ctx, sensitiveString("password", "secret123"));
     logger.finish(ctx, "success");
     await logger.emit(ctx);
   });
@@ -1066,7 +1326,8 @@ it("should record checkpoints", async () => {
 
 **With Jest/Vitest:**
 
-```typescript
+```typescript no-run
+import { it, afterEach } from "vitest";
 import { testLogger, assertEvent } from "@astraive/loza";
 
 // In beforeEach or test setup
@@ -1089,16 +1350,19 @@ it("should instrument order creation", async () => {
 
 **With process timing:**
 
-```typescript
+```typescript no-run
+import { it, expect } from "vitest";
+import { capture, process as startStep } from "@astraive/loza";
+
 it("should track process steps", async () => {
   const events = await capture(async (logger) => {
     const ctx = logger.startEvent({ event: "pipeline.run" });
 
-    const s1 = logger.process(ctx, "extract");
+    const s1 = startStep(ctx, "extract");
     s1.finish();
-    const s2 = logger.process(ctx, "transform");
+    const s2 = startStep(ctx, "transform");
     s2.finish();
-    const s3 = logger.process(ctx, "load");
+    const s3 = startStep(ctx, "load");
     s3.finish();
 
     logger.finish(ctx, "success");
@@ -1120,112 +1384,192 @@ it("should track process steps", async () => {
 ### 13.1 E-Commerce Checkout Flow
 
 ```typescript
-import { loza } from "@astraive/loza";
+import {
+  startEvent,
+  append,
+  checkpoint,
+  process as startStep,
+  finish,
+  finishError,
+  emit,
+  userId,
+  tenantId,
+  orderId,
+  cartId,
+  currency,
+  amount,
+  country,
+  platform,
+  featureFlagBool,
+  int,
+  float64,
+  string,
+  errorCode,
+} from "@astraive/loza";
 
-async function handleCheckout(req: CheckoutRequest) {
-  const ctx = loza.startEvent({
+interface CheckoutRequest {
+  userId: string;
+  tenantId: string;
+  orderId: string;
+  cartId: string;
+  currency: string;
+  total: number;
+  country: string;
+  platform: string;
+  isExpress: boolean;
+  paymentMethod: string;
+  shippingAddress: string;
+}
+
+async function handleCheckout(
+  req: CheckoutRequest,
+  deps: {
+    validateCart: (cartId: string) => Promise<{ items: unknown[] }>;
+    reserveInventory: (items: unknown[]) => Promise<void>;
+    releaseInventory: (items: unknown[]) => Promise<void>;
+    chargePayment: (cart: { items: unknown[] }, method: string) => Promise<{ id: string; provider: string }>;
+    createShipment: (cart: { items: unknown[] }, address: string) => Promise<void>;
+  },
+) {
+  const ctx = startEvent({
     event: "checkout.complete",
     kind: "http",
     method: "POST",
     path: "/checkout",
   });
 
-  loza.append(ctx,
-    loza.userId(req.userId),
-    loza.tenantId(req.tenantId),
-    loza.orderId(req.orderId),
-    loza.cartId(req.cartId),
-    loza.currency(req.currency),
-    loza.amount(req.total),
-    loza.country(req.country),
-    loza.platform(req.platform),
-    loza.featureFlag("express_checkout", req.isExpress),
+  append(ctx,
+    userId(req.userId),
+    tenantId(req.tenantId),
+    orderId(req.orderId),
+    cartId(req.cartId),
+    currency(req.currency),
+    amount(req.total),
+    country(req.country),
+    platform(req.platform),
+    featureFlagBool("express_checkout", req.isExpress),
   );
 
   // Validate
-  loza.checkpoint(ctx, "cart.validated");
-  const cart = await validateCart(req.cartId);
+  checkpoint(ctx, "cart.validated");
+  const cart = await deps.validateCart(req.cartId);
 
   // Reserve inventory
-  const reserve = loza.process(ctx, "inventory.reserve");
-  await reserveInventory(cart.items);
-  reserve.finish(loza.int("items.reserved", cart.items.length));
+  const reserve = startStep(ctx, "inventory.reserve");
+  await deps.reserveInventory(cart.items);
+  reserve.finish(int("items.reserved", cart.items.length));
 
   // Charge payment
-  const pay = loza.process(ctx, "payment.charge");
+  const pay = startStep(ctx, "payment.charge");
   try {
-    const charge = await chargePayment(cart, req.paymentMethod);
-    pay.finish(loza.string("payment.provider", charge.provider));
-    loza.append(ctx, loza.string("payment.id", charge.id));
+    const charge = await deps.chargePayment(cart, req.paymentMethod);
+    pay.finish(string("payment.provider", charge.provider));
+    append(ctx, string("payment.id", charge.id));
   } catch (err) {
     pay.finishError(err);
-    await releaseInventory(cart.items);
-    loza.finishError(ctx, err, loza.errorCode("PAYMENT_FAILED"));
-    await loza.emit(ctx);
+    await deps.releaseInventory(cart.items);
+    finishError(ctx, err, errorCode("PAYMENT_FAILED"));
+    await emit(ctx);
     throw err;
   }
 
   // Fulfill
-  loza.checkpoint(ctx, "order.fulfilling");
-  await createShipment(cart, req.shippingAddress);
+  checkpoint(ctx, "order.fulfilling");
+  await deps.createShipment(cart, req.shippingAddress);
 
-  loza.finish(ctx, "success",
-    loza.int("order.item_count", cart.items.length),
-    loza.float64("order.total", req.total),
+  finish(ctx, "success",
+    int("order.item_count", cart.items.length),
+    float64("order.total", req.total),
   );
-  await loza.emit(ctx);
+  await emit(ctx);
 }
 ```
 
 ### 13.2 Payment Processing with Retry
 
 ```typescript
-async function processPaymentWithRetry(order: Order, maxRetries = 3) {
-  const ctx = loza.startEvent({
+import {
+  loza,
+  startEvent,
+  append,
+  checkpoint,
+  startTimer,
+  finish,
+  finishError,
+  emit,
+  orderId,
+  customerId,
+  currency,
+  amount,
+  int,
+  string,
+  errorType,
+  errorMessage,
+  errorCode,
+  retryable,
+} from "@astraive/loza";
+
+interface Order {
+  id: string;
+  customerId: string;
+  currency: string;
+  total: number;
+}
+
+async function processPaymentWithRetry(
+  order: Order,
+  deps: {
+    chargeCard: (o: Order) => Promise<{ provider: string }>;
+    isRetryable: (err: unknown) => boolean;
+  },
+  maxRetries = 3,
+) {
+  const ctx = startEvent({
     event: "payment.process",
     kind: "job",
   });
 
-  loza.append(ctx,
-    loza.orderId(order.id),
-    loza.customerId(order.customerId),
-    loza.currency(order.currency),
-    loza.amount(order.total),
-    loza.int("payment.max_retries", maxRetries),
+  append(ctx,
+    orderId(order.id),
+    customerId(order.customerId),
+    currency(order.currency),
+    amount(order.total),
+    int("payment.max_retries", maxRetries),
   );
 
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    loza.checkpoint(ctx, `attempt.${attempt}`);
+    checkpoint(ctx, `attempt.${attempt}`);
 
-    const timer = loza.startTimer(ctx, `payment.attempt_${attempt}`);
+    const timer = startTimer(ctx, `payment.attempt_${attempt}`);
     try {
-      const result = await chargeCard(order);
-      timer.stop(loza.int("payment.status_code", 200));
+      const result = await deps.chargeCard(order);
+      timer.stop(int("payment.status_code", 200));
 
-      loza.finish(ctx, "success",
-        loza.int("payment.attempts", attempt),
-        loza.string("payment.provider", result.provider),
+      finish(ctx, "success",
+        int("payment.attempts", attempt),
+        string("payment.provider", result.provider),
       );
-      await loza.emit(ctx);
+      await emit(ctx);
       return result;
     } catch (err) {
       timer.stop();
-      loza.append(ctx,
-        loza.errorType(err.constructor.name),
-        loza.errorMessage(err.message),
-        loza.retryable(isRetryable(err)),
+      const e = err instanceof Error ? err : new Error(String(err));
+      append(ctx,
+        errorType(e.constructor.name),
+        errorMessage(e.message),
+        retryable(deps.isRetryable(err)),
       );
 
-      if (!isRetryable(err) || attempt === maxRetries) {
-        loza.finishError(ctx, err,
-          loza.int("payment.attempts", attempt),
-          loza.errorCode("PAYMENT_EXHAUSTED"),
+      if (!deps.isRetryable(err) || attempt === maxRetries) {
+        finishError(ctx, err,
+          int("payment.attempts", attempt),
+          errorCode("PAYMENT_EXHAUSTED"),
         );
-        await loza.emit(ctx);
+        await emit(ctx);
         throw err;
       }
 
-      loza.warn(`Payment attempt ${attempt} failed, retrying`, loza.int("attempt", attempt));
+      await loza.warn(`Payment attempt ${attempt} failed, retrying`, int("attempt", attempt));
     }
   }
 }
@@ -1234,52 +1578,85 @@ async function processPaymentWithRetry(order: Order, maxRetries = 3) {
 ### 13.3 Authentication Flow
 
 ```typescript
-async function authenticateUser(req: AuthRequest) {
-  const ctx = loza.startHttpEvent({
+import {
+  startHttpEvent,
+  append,
+  process as startStep,
+  startTimer,
+  finish,
+  finishError,
+  emit,
+  string,
+  bool,
+  sessionId,
+  userId,
+  errorCode,
+} from "@astraive/loza";
+
+interface AuthRequest {
+  method: string;
+  provider: string;
+  sessionId: string;
+  ip: string;
+  userAgent: string;
+  email: string;
+  password: string;
+}
+
+async function authenticateUser(
+  req: AuthRequest,
+  deps: {
+    checkRateLimit: (ip: string) => Promise<boolean>;
+    verifyCredentials: (email: string, password: string) => Promise<{ id: string; role: string }>;
+    generateToken: (user: { id: string; role: string }) => Promise<string>;
+  },
+) {
+  const ctx = startHttpEvent({
     event: "auth.login",
     method: "POST",
     path: "/auth/login",
   });
 
-  loza.append(ctx,
-    loza.string("auth.method", req.method),
-    loza.string("auth.provider", req.provider),
-    loza.sessionId(req.sessionId),
-    loza.string("http.remote_ip", req.ip),
-    loza.string("http.user_agent", req.userAgent),
+  append(ctx,
+    string("auth.method", req.method),
+    string("auth.provider", req.provider),
+    sessionId(req.sessionId),
+    string("http.remote_ip", req.ip),
+    string("http.user_agent", req.userAgent),
   );
 
   // Rate limit check
-  const rateLimit = loza.process(ctx, "rate_limit.check");
-  const allowed = await checkRateLimit(req.ip);
-  rateLimit.finish(loza.bool("rate_limit.allowed", allowed));
+  const rateLimit = startStep(ctx, "rate_limit.check");
+  const allowed = await deps.checkRateLimit(req.ip);
+  rateLimit.finish(bool("rate_limit.allowed", allowed));
 
   if (!allowed) {
-    loza.finish(ctx, "rejected", loza.errorCode("RATE_LIMITED"));
-    await loza.emit(ctx);
+    finish(ctx, "rejected", errorCode("RATE_LIMITED"));
+    await emit(ctx);
     return { status: 429 };
   }
 
   // Credential verification
-  const verify = loza.process(ctx, "credentials.verify");
+  const verify = startStep(ctx, "credentials.verify");
+  let user: { id: string; role: string };
   try {
-    const user = await verifyCredentials(req.email, req.password);
-    verify.finish(loza.string("user.role", user.role));
-    loza.append(ctx, loza.userId(user.id), loza.string("user.role", user.role));
+    user = await deps.verifyCredentials(req.email, req.password);
+    verify.finish(string("user.role", user.role));
+    append(ctx, userId(user.id), string("user.role", user.role));
   } catch (err) {
     verify.finishError(err);
-    loza.finishError(ctx, err, loza.errorCode("INVALID_CREDENTIALS"));
-    await loza.emit(ctx);
+    finishError(ctx, err, errorCode("INVALID_CREDENTIALS"));
+    await emit(ctx);
     return { status: 401 };
   }
 
   // Token generation
-  const tokenTimer = loza.startTimer(ctx, "token.generate");
-  const token = await generateToken(user);
-  token.stop();
+  const tokenTimer = startTimer(ctx, "token.generate");
+  const token = await deps.generateToken(user);
+  tokenTimer.stop();
 
-  loza.finish(ctx, "success");
-  await loza.emit(ctx);
+  finish(ctx, "success");
+  await emit(ctx);
   return { status: 200, token };
 }
 ```
@@ -1287,145 +1664,242 @@ async function authenticateUser(req: AuthRequest) {
 ### 13.4 Background Job Processing
 
 ```typescript
-async function processEmailJob(job: EmailJob) {
-  const ctx = loza.startJobEvent({
+import {
+  startJobEvent,
+  append,
+  checkpoint,
+  process as startStep,
+  finish,
+  emit,
+  string,
+  int,
+  userId,
+  tenantId,
+} from "@astraive/loza";
+
+interface EmailJob {
+  to: string;
+  template: string;
+  data: Record<string, unknown>;
+  userId: string;
+  tenantId: string;
+}
+
+async function processEmailJob(
+  job: EmailJob,
+  deps: {
+    renderTemplate: (template: string, data: Record<string, unknown>) => Promise<string>;
+    sendEmail: (to: string, html: string) => Promise<{ messageId: string }>;
+  },
+) {
+  const ctx = startJobEvent({
     event: "email.send",
     name: "send-email",
   });
 
-  loza.append(ctx,
-    loza.string("email.to", job.to),
-    loza.string("email.template", job.template),
-    loza.string("email.provider", "sendgrid"),
-    loza.userId(job.userId),
-    loza.tenantId(job.tenantId),
+  append(ctx,
+    string("email.to", job.to),
+    string("email.template", job.template),
+    string("email.provider", "sendgrid"),
+    userId(job.userId),
+    tenantId(job.tenantId),
   );
 
   // Render template
-  const render = loza.process(ctx, "template.render");
-  const html = await renderTemplate(job.template, job.data);
-  render.finish(loza.int("email.body_bytes", html.length));
+  const render = startStep(ctx, "template.render");
+  const html = await deps.renderTemplate(job.template, job.data);
+  render.finish(int("email.body_bytes", html.length));
 
   // Send
-  const send = loza.process(ctx, "email.deliver");
+  const send = startStep(ctx, "email.deliver");
   try {
-    const result = await sendEmail(job.to, html);
-    send.finish(loza.string("email.message_id", result.messageId));
-    loza.checkpoint(ctx, "email.delivered");
+    const result = await deps.sendEmail(job.to, html);
+    send.finish(string("email.message_id", result.messageId));
+    checkpoint(ctx, "email.delivered");
   } catch (err) {
     send.finishError(err);
     throw err;
   }
 
-  loza.finish(ctx, "success");
-  await loza.emit(ctx);
+  finish(ctx, "success");
+  await emit(ctx);
 }
 ```
 
 ### 13.5 Queue Consumer
 
 ```typescript
-async function processOrderQueue(message: QueueMessage) {
-  const ctx = loza.startQueueEvent({
+import {
+  startQueueEvent,
+  append,
+  checkpoint,
+  startGroup,
+  process as startStep,
+  finish,
+  emit,
+  orderId,
+  string,
+  int,
+} from "@astraive/loza";
+
+interface QueueMessage {
+  id: string;
+  orderId: string;
+  attempt: number;
+  payload: { items: unknown[] };
+}
+
+async function processOrderQueue(
+  message: QueueMessage,
+  deps: {
+    validateOrder: (payload: { items: unknown[] }) => Promise<void>;
+    processItems: (items: unknown[]) => Promise<void>;
+    updateOrderStatus: (orderId: string, status: string) => Promise<void>;
+  },
+) {
+  const ctx = startQueueEvent({
     event: "order.process",
     name: "order-queue",
   });
 
-  loza.append(ctx,
-    loza.orderId(message.orderId),
-    loza.string("queue.name", "orders"),
-    loza.string("queue.message_id", message.id),
-    loza.int("queue.attempt", message.attempt),
+  append(ctx,
+    orderId(message.orderId),
+    string("queue.name", "orders"),
+    string("queue.message_id", message.id),
+    int("queue.attempt", message.attempt),
   );
 
-  const group = loza.startGroup(ctx, "order_processing");
+  const grp = startGroup(ctx, "order_processing");
 
   // Validate
-  loza.checkpoint(ctx, "order.validated");
-  await validateOrder(message.payload);
+  checkpoint(ctx, "order.validated");
+  await deps.validateOrder(message.payload);
 
   // Process items
-  const items = loza.process(ctx, "items.process");
-  await processItems(message.payload.items);
-  items.finish(loza.int("items.count", message.payload.items.length));
+  const items = startStep(ctx, "items.process");
+  await deps.processItems(message.payload.items);
+  items.finish(int("items.count", message.payload.items.length));
 
   // Update status
-  await updateOrderStatus(message.orderId, "completed");
-  group.finish();
+  await deps.updateOrderStatus(message.orderId, "completed");
+  grp.finish();
 
-  loza.finish(ctx, "success");
-  await loza.emit(ctx);
+  finish(ctx, "success");
+  await emit(ctx);
 }
 ```
 
 ### 13.6 Scheduled Cron Job
 
 ```typescript
-async function generateDailyReport() {
-  const ctx = loza.startCronEvent({
+import {
+  startCronEvent,
+  append,
+  process as startStep,
+  finish,
+  emit,
+  string,
+  int,
+} from "@astraive/loza";
+
+async function generateDailyReport(deps: {
+  fetchReportData: () => Promise<unknown[]>;
+  generatePDF: (data: unknown[]) => Promise<Uint8Array>;
+  sendReport: (pdf: Uint8Array, recipients: string[]) => Promise<void>;
+}) {
+  const ctx = startCronEvent({
     event: "report.daily",
     name: "daily-report",
   });
 
-  loza.append(ctx,
-    loza.string("report.type", "daily"),
-    loza.string("report.date", new Date().toISOString().split("T")[0]),
+  append(ctx,
+    string("report.type", "daily"),
+    string("report.date", new Date().toISOString().split("T")[0]),
   );
 
   // Fetch data
-  const fetch = loza.process(ctx, "data.fetch");
-  const data = await fetchReportData();
-  fetch.finish(loza.int("report.rows", data.length));
+  const fetchStep = startStep(ctx, "data.fetch");
+  const data = await deps.fetchReportData();
+  fetchStep.finish(int("report.rows", data.length));
 
   // Generate PDF
-  const generate = loza.process(ctx, "report.generate");
-  const pdf = await generatePDF(data);
-  generate.finish(loza.int("report.pdf_bytes", pdf.length));
+  const generate = startStep(ctx, "report.generate");
+  const pdf = await deps.generatePDF(data);
+  generate.finish(int("report.pdf_bytes", pdf.length));
 
   // Distribute
-  const distribute = loza.process(ctx, "report.distribute");
-  await sendReport(pdf, ["admin@example.com"]);
-  distribute.finish(loza.int("report.recipients", 1));
+  const distribute = startStep(ctx, "report.distribute");
+  await deps.sendReport(pdf, ["admin@example.com"]);
+  distribute.finish(int("report.recipients", 1));
 
-  loza.finish(ctx, "success",
-    loza.int("report.rows", data.length),
-    loza.int("report.pdf_bytes", pdf.length),
+  finish(ctx, "success",
+    int("report.rows", data.length),
+    int("report.pdf_bytes", pdf.length),
   );
-  await loza.emit(ctx);
+  await emit(ctx);
 }
 ```
 
 ### 13.7 Multi-Tenant SaaS with Feature Flags
 
 ```typescript
+import {
+  startHttpEvent,
+  append,
+  finish,
+  emit,
+  userId,
+  tenantId,
+  workspaceId,
+  organizationId,
+  plan,
+  featureFlag,
+  featureFlagBool,
+  experiment,
+  string,
+} from "@astraive/loza";
+
+interface TenantRequest {
+  method: string;
+  path: string;
+  route: string;
+  userId: string;
+  tenantId: string;
+  workspaceId: string;
+  orgId: string;
+  tenantPlan: string;
+  flags: { newDashboard: string; darkMode: boolean };
+  experiments: { onboarding: string };
+}
+
 async function handleTenantRequest(req: TenantRequest) {
-  const ctx = loza.startHttpEvent({
+  const ctx = startHttpEvent({
     event: "api.request",
     method: req.method,
     path: req.path,
     route: req.route,
   });
 
-  loza.append(ctx,
-    loza.userId(req.userId),
-    loza.tenantId(req.tenantId),
-    loza.workspaceId(req.workspaceId),
-    loza.organizationId(req.orgId),
-    loza.plan(req.tenantPlan),
-    loza.featureFlag("new_dashboard", req.flags.newDashboard),
-    loza.featureFlagBool("dark_mode", req.flags.darkMode),
-    loza.experiment("onboarding_v2", req.experiments.onboarding),
+  append(ctx,
+    userId(req.userId),
+    tenantId(req.tenantId),
+    workspaceId(req.workspaceId),
+    organizationId(req.orgId),
+    plan(req.tenantPlan),
+    featureFlag("new_dashboard", req.flags.newDashboard),
+    featureFlagBool("dark_mode", req.flags.darkMode),
+    experiment("onboarding_v2", req.experiments.onboarding),
   );
 
   // Tenant-aware sampling
   if (req.tenantPlan === "free") {
-    loza.append(ctx, loza.string("sampling.tier", "reduced"));
+    append(ctx, string("sampling.tier", "reduced"));
   }
 
   // ... handle request ...
 
-  loza.finish(ctx, "success");
-  await loza.emit(ctx);
+  finish(ctx, "success");
+  await emit(ctx);
 }
 ```
 
@@ -1443,22 +1917,31 @@ async function handleTenantRequest(req: TenantRequest) {
 | `CustomSchema(fn)` | Your projection function | Custom integrations |
 
 ```typescript
+import {
+  configure,
+  production,
+  httpBatchSink,
+  ECSchema,
+  DatadogSchema,
+  CustomSchema,
+} from "@astraive/loza";
+
 // Use ECSchema for Elasticsearch
-loza.configure(
-  loza.production("my-service")
-    .withSink(loza.httpBatchSink({ endpoint: "..." }))
-    .withSchema(new loza.ECSchema())
+configure(
+  production("my-service")
+    .withSink(httpBatchSink({ endpoint: "https://collector.example.com/events" }))
+    .withSchema(new ECSchema())
 );
 
 // Use DatadogSchema for Datadog
-loza.configure(
-  loza.production("my-service")
-    .withSink(loza.httpBatchSink({ endpoint: "..." }))
-    .withSchema(new loza.DatadogSchema())
+configure(
+  production("my-service")
+    .withSink(httpBatchSink({ endpoint: "https://collector.example.com/events" }))
+    .withSchema(new DatadogSchema())
 );
 
 // Custom schema
-const mySchema = loza.CustomSchema((view) => ({
+const mySchema = CustomSchema((view) => ({
   ts: view.timestamp,
   msg: view.event,
   lvl: view.level,
@@ -1473,18 +1956,22 @@ const mySchema = loza.CustomSchema((view) => ({
 For accessing the current event from deep call stacks without passing `ctx`:
 
 ```typescript
-import { getEvent, hasEvent, eventId, runWithEvent } from "@astraive/loza";
+import { startEvent, getEvent, hasEvent, eventId, runWithEvent } from "@astraive/loza";
 
-// Check if an event is in context
-if (hasEvent()) {
-  const ev = getEvent();
-  ev?.checkpoint("deep_function.reached");
+function deepFunction() {
+  // Check if an event is in context
+  if (hasEvent()) {
+    const ev = getEvent();
+    ev?.checkpoint("deep_function.reached");
+  }
+
+  // Get just the event ID
+  const id = eventId();
+  return id;
 }
 
-// Get just the event ID
-const id = eventId();
-
 // Run a function with a specific event in context
+const ctx = startEvent({ event: "request.handle" });
 runWithEvent(ctx, () => {
   // Any code here can call getEvent() to access ctx
   deepFunction();
