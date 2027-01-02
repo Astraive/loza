@@ -222,9 +222,15 @@ func (s *collectorState) handleKeyRotate(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "key_not_found", "id": oldKeyID})
 		return
 	}
-	if scope, scoped := keyManagementScope(r); scoped && !keyBelongsExclusivelyToScope(oldRecord, scope) {
-		writeJSON(w, http.StatusNotFound, map[string]any{"error": "key_not_found", "id": oldKeyID})
-		return
+	if scope, scoped := keyManagementScope(r); scoped {
+		if !keyBelongsExclusivelyToScope(oldRecord, scope) {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "key_not_found", "id": oldKeyID})
+			return
+		}
+		if !callerCanRotateScopedKey(auth.GetAuthContext(r.Context()), oldRecord, scope) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "insufficient_permissions", "id": oldKeyID})
+			return
+		}
 	}
 	if oldRecord.RevokedAt != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "key_revoked", "id": oldKeyID})
@@ -309,8 +315,15 @@ func keyManagementScope(r *http.Request) (publichttp.AuthorizedCollector, bool) 
 }
 
 func keyBelongsExclusivelyToScope(record *auth.KeyRecord, scope publichttp.AuthorizedCollector) bool {
-	if record == nil || scope.Name == "" || scope.Environment == "" || len(record.CollectorGrants) == 0 {
+	if record == nil || scope.Name == "" || scope.Environment == "" ||
+		len(record.Roles) > 0 || record.Kind == auth.KeyKindToken || record.Kind == auth.KeyKindLocal ||
+		len(record.CollectorGrants) == 0 {
 		return false
+	}
+	for _, env := range record.AllowedEnvs {
+		if env != scope.Environment {
+			return false
+		}
 	}
 	for _, grant := range record.CollectorGrants {
 		if grant.Collector != scope.Name || len(grant.Environments) == 0 {
@@ -320,6 +333,31 @@ func keyBelongsExclusivelyToScope(record *auth.KeyRecord, scope publichttp.Autho
 			if environment != scope.Environment {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+func callerCanRotateScopedKey(ac *auth.AuthContext, record *auth.KeyRecord, scope publichttp.AuthorizedCollector) bool {
+	if ac == nil || record == nil {
+		return false
+	}
+	canMintIngest := ac.AuthorizesCollector(scope.Name, scope.Environment, auth.PermProjectAdmin)
+	for _, grant := range record.CollectorGrants {
+		for perm, allowed := range grant.Permissions {
+			if !allowed {
+				continue
+			}
+			if ac.AuthorizesCollector(scope.Name, scope.Environment, perm) {
+				continue
+			}
+			// Scoped project:admin callers can already mint events:write keys
+			// in their scope via handleKeyCreate, so rotating an events:write
+			// permission does not escalate privileges.
+			if perm == auth.PermEventsWrite && canMintIngest {
+				continue
+			}
+			return false
 		}
 	}
 	return true
