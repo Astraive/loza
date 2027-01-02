@@ -277,3 +277,29 @@ func TestWriteBatchSchemaModeWithStoreRawEnabledAndDisabled(t *testing.T) {
 		}
 	})
 }
+
+func TestNewPrebuildsCipherWhenRawEncryptionEnabled(t *testing.T) {
+	s, err := New(Config{
+		Addrs:      []string{"127.0.0.1:9000"},
+		EncryptRaw: true,
+		EncryptKey: "test-storage-encryption-key",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	impl, ok := s.(*sink)
+	if !ok {
+		t.Fatalf("expected *sink, got %T", s)
+	}
+	if impl.cipher == nil {
+		t.Fatal("expected clickhouse.New to pre-build and retain *atrest.Cipher")
+	}
+	enc, err := impl.encryptRawPayload([]byte(`{"event_id":"evt-ch"}`))
+	if err != nil {
+		t.Fatalf("encryptRawPayload: %v", err)
+	}
+	if !strings.HasPrefix(enc, "enc:v2:") {
+		t.Fatalf("expected enc:v2: ciphertext, got %q", enc)
+	}
+}

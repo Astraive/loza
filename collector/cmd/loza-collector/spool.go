@@ -335,13 +335,12 @@ func (s *collectorState) closeReliability() {
 	})
 }
 
-func prepareSpoolRecord(raw []byte, encKey string) (spoolPreparedRecord, error) {
-	if encryptionEnabled(encKey) {
-		enc, err := encryptBlob(raw, encKey)
+func prepareSpoolRecord(raw []byte, cfg collectorConfig) (spoolPreparedRecord, error) {
+	if encryptionEnabled(cfg.storageEncryptionKey) {
+		stored, err := cfg.encryptSpoolLine(raw)
 		if err != nil {
 			return spoolPreparedRecord{}, err
 		}
-		stored := append(enc, '\n')
 		payload := make([]byte, len(raw))
 		copy(payload, raw)
 		return spoolPreparedRecord{
@@ -359,7 +358,7 @@ func prepareSpoolRecord(raw []byte, encKey string) (spoolPreparedRecord, error) 
 }
 
 func (s *collectorState) appendSpool(raw []byte) (spoolDelivery, error) {
-	rec, err := prepareSpoolRecord(raw, s.config().storageEncryptionKey)
+	rec, err := prepareSpoolRecord(raw, s.config())
 	if err != nil {
 		return spoolDelivery{}, err
 	}
@@ -381,7 +380,7 @@ func (s *collectorState) appendAndEnqueueSpoolBatch(ctx context.Context, raws []
 		return nil
 	}
 	errs := make([]error, len(raws))
-	encKey := s.config().storageEncryptionKey
+	cfg := s.config()
 	prepared := make([]spoolPreparedRecord, 0, len(raws))
 
 	// Validate, encrypt, and frame all records outside spoolMu.
@@ -390,7 +389,7 @@ func (s *collectorState) appendAndEnqueueSpoolBatch(ctx context.Context, raws []
 			errs[i] = err
 			continue
 		}
-		rec, err := prepareSpoolRecord(raw, encKey)
+		rec, err := prepareSpoolRecord(raw, cfg)
 		if err != nil {
 			errs[i] = err
 			continue
@@ -1289,8 +1288,8 @@ func (s *collectorState) replaySpool() (retErr error) {
 
 		decoded := append([]byte(nil), line...)
 		quarantineReason := ""
-		if encryptionEnabled(s.config().storageEncryptionKey) {
-			plain, err := decryptBlob(decoded, s.config().storageEncryptionKey)
+		if cfg := s.config(); encryptionEnabled(cfg.storageEncryptionKey) {
+			plain, err := cfg.decryptBlob(decoded)
 			if err != nil {
 				logJSON("warn", "spool_replay_decrypt_failed", map[string]any{
 					"error":        err.Error(),

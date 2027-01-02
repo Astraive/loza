@@ -12,7 +12,6 @@ import (
 	"time"
 
 	serverruntime "github.com/astraive/loza/collector/internal/server"
-	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 )
 
@@ -111,13 +110,14 @@ func (s *collectorState) queryEncryptedTailHistory(
 	}
 	defer rows.Close()
 
+	cfg := s.config()
 	out := make([][]byte, 0, filters.Limit)
 	for rows.Next() {
 		encrypted, err := scanRawRow(rows)
 		if err != nil {
 			return nil, err
 		}
-		raw, err := duckdbsink.DecryptRaw(encrypted, s.config().storageEncryptionKey)
+		raw, err := cfg.decryptRaw(encrypted)
 		if err != nil {
 			// One corrupt row or a row encrypted with a stale key must not make
 			// the whole tail history unavailable. Log and skip it.

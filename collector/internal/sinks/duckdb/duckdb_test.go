@@ -2294,3 +2294,54 @@ func TestWriterLoopRetentionReportsDropsAndKeepsErrorStickyUntilRecovery(t *test
 		t.Fatalf("expected 5 total committed rows, got %d", len(drv.committedRows()))
 	}
 }
+
+func TestDuckDBPrebuiltCipherAndRawDecryptor(t *testing.T) {
+	if _, err := NewRawDecryptor(""); err == nil {
+		t.Fatal("expected NewRawDecryptor to reject empty key")
+	}
+	db := openDuckDB(t)
+	const key = "duckdb-prebuilt-cipher-test-key"
+	rawSink, err := New(Config{
+		DB:         db,
+		Table:      "events",
+		EncryptRaw: true,
+		EncryptKey: key,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { _ = rawSink.Close(context.Background()) })
+	impl, ok := rawSink.(*sink)
+	if !ok || impl.cipher == nil {
+		t.Fatalf("expected *sink with pre-built *atrest.Cipher")
+	}
+
+	plain := []byte(`{"event_id":"evt-duck-cipher","service":"api"}`)
+	args, err := impl.buildArgs(plain)
+	if err != nil {
+		t.Fatalf("buildArgs: %v", err)
+	}
+	enc, ok := args[0].(string)
+	if !ok || !strings.HasPrefix(enc, "enc:v2:") {
+		t.Fatalf("expected enc:v2: ciphertext, got %#v", args[0])
+	}
+
+	dec, err := NewRawDecryptor(key)
+	if err != nil {
+		t.Fatalf("NewRawDecryptor: %v", err)
+	}
+	got, err := dec.DecryptRaw([]byte(enc))
+	if err != nil {
+		t.Fatalf("RawDecryptor.DecryptRaw: %v", err)
+	}
+	if string(got) != string(plain) {
+		t.Fatalf("round trip mismatch: got %q, want %q", got, plain)
+	}
+	if _, err := dec.DecryptRaw(plain); err == nil {
+		t.Fatal("expected RawDecryptor to reject unprefixed plaintext")
+	}
+	var nilDec *RawDecryptor
+	if _, err := nilDec.DecryptRaw([]byte(enc)); err == nil {
+		t.Fatal("expected nil RawDecryptor to fail closed on encrypted payload")
+	}
+}

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 )
 
@@ -306,7 +305,7 @@ func (s *collectorState) deleteEventsByUser(ctx context.Context, userID string, 
 		default:
 			continue
 		}
-		plain, err := duckdbsink.DecryptRaw(rawBytes, cfg.storageEncryptionKey)
+		plain, err := cfg.decryptRaw(rawBytes)
 		if err != nil {
 			logJSON("warn", "deletion_raw_decrypt_failed", map[string]any{
 				"error": err.Error(),

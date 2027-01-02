@@ -7,7 +7,51 @@ import (
 	"time"
 
 	processing "github.com/astraive/loza/collector/internal/processing"
+	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 )
+
+func populateConfigCiphers(cfg *collectorConfig) {
+	if !encryptionEnabled(cfg.storageEncryptionKey) {
+		cfg.blobCipher = nil
+		cfg.rawDecryptor = nil
+		return
+	}
+	if bc, err := newBlobCipher(cfg.storageEncryptionKey); err == nil {
+		cfg.blobCipher = bc
+	} else {
+		cfg.blobCipher = nil
+	}
+	if rd, err := duckdbsink.NewRawDecryptor(cfg.storageEncryptionKey); err == nil {
+		cfg.rawDecryptor = rd
+	} else {
+		cfg.rawDecryptor = nil
+	}
+}
+
+func (cfg collectorConfig) encryptSpoolLine(plain []byte) ([]byte, error) {
+	if cfg.blobCipher != nil {
+		return cfg.blobCipher.encryptLine(plain)
+	}
+	enc, err := encryptBlob(plain, cfg.storageEncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+	return append(enc, '\n'), nil
+}
+
+func (cfg collectorConfig) decryptBlob(data []byte) ([]byte, error) {
+	if cfg.blobCipher != nil {
+		return cfg.blobCipher.decrypt(data)
+	}
+	return decryptBlob(data, cfg.storageEncryptionKey)
+}
+
+func (cfg collectorConfig) decryptRaw(data []byte) ([]byte, error) {
+	if cfg.rawDecryptor != nil {
+		return cfg.rawDecryptor.DecryptRaw(data)
+	}
+	return duckdbsink.DecryptRaw(data, cfg.storageEncryptionKey)
+}
 
 // config returns a consistent snapshot of the runtime configuration.
 // A SIGHUP reload swaps cfg concurrently with request handling, so callers
@@ -24,6 +68,7 @@ func (s *collectorState) setConfig(cfg collectorConfig) {
 	if cfg.privacyBlocklistSet == nil && len(cfg.privacyBlocklist) > 0 {
 		cfg.privacyBlocklistSet = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
 	}
+	populateConfigCiphers(&cfg)
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfgMu.Unlock()
@@ -181,36 +226,6 @@ func (s *collectorState) tryProcessWithProcessor(ctx context.Context, raw []byte
 		return processing.Result{}, false, nil
 	}
 	return s.processor.Process(ctx, raw), true, nil
-}
-
-// processParsedWithProcessor processes a pre-decoded event under a shared
-// processorMu read lock on the steady-state path, retrying initialization if
-// the processor was cleared by a concurrent reload or schema publish.
-func (s *collectorState) processParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, error) {
-	for {
-		result, ok, err := s.tryProcessParsedWithProcessor(ctx, ev)
-		if err != nil {
-			return processing.Result{}, err
-		}
-		if ok {
-			return result, nil
-		}
-		if err := s.ensureProcessor(); err != nil {
-			return processing.Result{}, err
-		}
-	}
-}
-
-func (s *collectorState) tryProcessParsedWithProcessor(ctx context.Context, ev *processing.ParsedEvent) (processing.Result, bool, error) {
-	s.processorMu.RLock()
-	defer s.processorMu.RUnlock()
-	if s.processorClosed {
-		return processing.Result{}, false, errProcessorClosed
-	}
-	if s.processor == nil {
-		return processing.Result{}, false, nil
-	}
-	return s.processor.ProcessParsed(ctx, ev), true, nil
 }
 
 // processBatchWithProcessor processes a batch of events under a shared

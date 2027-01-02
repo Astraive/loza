@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/astraive/loza/collector/internal/database"
-	duckdbsink "github.com/astraive/loza/collector/internal/sinks/duckdb"
 	publichttp "github.com/astraive/loza/collector/server/http"
 	"github.com/rs/zerolog/log"
 )
@@ -549,7 +548,7 @@ func (s *collectorState) queryEncryptedPrimaryDuckDB(
 				encrypted = v
 			}
 			if len(encrypted) > 0 {
-				decrypted, err := duckdbsink.DecryptRaw(encrypted, cfg.storageEncryptionKey)
+				decrypted, err := cfg.decryptRaw(encrypted)
 				if err != nil {
 					continue
 				}

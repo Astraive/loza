@@ -27,7 +27,7 @@ func TestNewRejectsBlankEncryptionKeyWhenRawEncryptionEnabled(t *testing.T) {
 }
 
 func TestNewAllowsRawEncryptionWithKey(t *testing.T) {
-	sink, err := New(context.Background(), Config{
+	s, err := New(context.Background(), Config{
 		DSN:        "postgres://user:pass@localhost:5432/test?sslmode=disable",
 		EncryptRaw: true,
 		EncryptKey: "a-valid-encryption-key",
@@ -35,10 +35,28 @@ func TestNewAllowsRawEncryptionWithKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error with a valid encryption key, got %v", err)
 	}
-	if sink == nil {
+	if s == nil {
 		t.Fatalf("expected a non-nil sink")
 	}
-	t.Cleanup(func() { _ = sink.Close(context.Background()) })
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	impl, ok := s.(*sink)
+	if !ok {
+		t.Fatalf("expected *sink, got %T", s)
+	}
+	if impl.cipher == nil {
+		t.Fatal("expected New to pre-build and retain *atrest.Cipher")
+	}
+	_, args, err := impl.prepareInsert([]byte(`{"event_id":"evt-enc"}`))
+	if err != nil {
+		t.Fatalf("prepareInsert: %v", err)
+	}
+	if len(args) != 1 {
+		t.Fatalf("expected 1 arg, got %d", len(args))
+	}
+	enc, ok := args[0].(string)
+	if !ok || !strings.HasPrefix(enc, "enc:v2:") {
+		t.Fatalf("expected enc:v2: ciphertext, got %#v", args[0])
+	}
 }
 
 func TestNewRejectsInvalidTableIdentifier(t *testing.T) {
