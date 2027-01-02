@@ -1036,3 +1036,25 @@ func TestLoadCollectorConfigJWTClaimsFromEnv(t *testing.T) {
 		t.Fatalf("unexpected jwt subject: %q", cfg.jwtSubject)
 	}
 }
+
+func TestValidateFileConfigSpoolReplayRecordLimit(t *testing.T) {
+	cfg := validFileConfig()
+	cfg.Reliability.Mode = "spool"
+	cfg.Storage.EncryptionKey = "config-validation-test-key"
+
+	// Default 256 KiB and 16 MiB encrypted events fit within the raised replay ceiling.
+	cfg.Limits.MaxEventBytes = 262144
+	if err := validateFileConfig(cfg); err != nil {
+		t.Fatalf("default encrypted max_event_bytes rejected: %v", err)
+	}
+	cfg.Limits.MaxEventBytes = maxSpoolReplayRecordBytes
+	if err := validateFileConfig(cfg); err != nil {
+		t.Fatalf("16 MiB encrypted max_event_bytes rejected: %v", err)
+	}
+
+	// An event whose encrypted stored line exceeds the 64 MiB hard replay ceiling must be rejected.
+	cfg.Limits.MaxEventBytes = maxSpoolReplayHardLimitBytes
+	if err := validateFileConfig(cfg); err == nil || !strings.Contains(err.Error(), "limits.max_event_bytes") {
+		t.Fatalf("expected spool replay ceiling validation error, got: %v", err)
+	}
+}

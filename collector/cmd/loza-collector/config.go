@@ -1199,6 +1199,14 @@ func validateFileConfig(fc fileConfig) error {
 	if fc.Limits.MaxEventBytes < 0 {
 		return errors.New("limits.max_event_bytes must be >= 0")
 	}
+	if (mode == "spool" || mode == "hybrid") && fc.Limits.MaxEventBytes > 0 {
+		storageEncrypted := encryptionEnabled(fc.Storage.EncryptionKey) || fc.Storage.AllowEphemeralKey
+		encodedMax := storedSpoolLineBytes(fc.Limits.MaxEventBytes, storageEncrypted)
+		replayLimit := spoolReplayRecordLimit(fc.Limits.MaxEventBytes, storageEncrypted)
+		if encodedMax > replayLimit {
+			return fmt.Errorf("limits.max_event_bytes (%d) stored spool line size (%d bytes) exceeds maximum spool replay record limit (%d bytes)", fc.Limits.MaxEventBytes, encodedMax, replayLimit)
+		}
+	}
 	if fc.Limits.MaxAttrCount < 0 {
 		return errors.New("limits.max_attr_count must be >= 0")
 	}

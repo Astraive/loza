@@ -16,9 +16,12 @@ import (
 )
 
 const (
-	maxSpoolReplayRecordBytes       = 16 * 1024 * 1024
-	defaultSpoolCheckpointBatchSize = 64
-	defaultSpoolCheckpointInterval  = 250 * time.Millisecond
+	maxSpoolReplayRecordBytes          = 16 * 1024 * 1024
+	maxSpoolReplayHardLimitBytes       = 64 * 1024 * 1024
+	maxOversizedQuarantinePreviewBytes = 256
+	spoolReplayReaderBufBytes          = 64 * 1024
+	defaultSpoolCheckpointBatchSize    = 64
+	defaultSpoolCheckpointInterval     = 250 * time.Millisecond
 )
 
 var (
@@ -109,6 +112,9 @@ func (s *collectorState) initReliability() error {
 
 	if err := s.replaySpool(); err != nil {
 		logJSON("error", "spool_replay_failed", map[string]any{"error": err.Error()})
+		s.spoolHealthy.Store(false)
+		s.closeReliability()
+		return fmt.Errorf("replay spool: %w", err)
 	}
 
 	return nil
@@ -1257,25 +1263,41 @@ func (s *collectorState) replaySpool() (retErr error) {
 	replayCount := int64(0)
 	skippedCount := int64(0)
 	section := io.NewSectionReader(spoolFile, replayStart, currentSize-replayStart)
-	sc := bufio.NewScanner(section)
-	maxRecordBytes := int(s.config().maxEventBytes)
-	if maxRecordBytes <= 0 || maxRecordBytes > maxSpoolReplayRecordBytes {
-		maxRecordBytes = maxSpoolReplayRecordBytes
-	}
-	buf := make([]byte, 0, min(maxRecordBytes, 1024*1024))
-	sc.Buffer(buf, maxRecordBytes)
+	reader := bufio.NewReaderSize(section, spoolReplayReaderBufBytes)
+	cfg := s.config()
+	encrypted := encryptionEnabled(cfg.storageEncryptionKey)
+	maxRecordBytes := spoolReplayRecordLimit(cfg.maxEventBytes, encrypted)
 
-	for sc.Scan() {
-		rawLine := sc.Bytes()
-		storedBytes := int64(len(rawLine) + 1)
-		if remaining := currentSize - nextOffset; storedBytes > remaining {
-			storedBytes = remaining
+	for {
+		rawLine, bytesRead, oversized, readErr := readBoundedSpoolLine(reader, maxRecordBytes)
+		if errors.Is(readErr, io.EOF) {
+			break
 		}
+		if readErr != nil {
+			return fmt.Errorf("read spool replay: %w", readErr)
+		}
+
 		item := spoolDelivery{
 			startOffset: nextOffset,
-			endOffset:   nextOffset + storedBytes,
+			endOffset:   nextOffset + bytesRead,
 		}
 		nextOffset = item.endOffset
+
+		if oversized {
+			logJSON("warn", "spool_replay_oversized_record", map[string]any{
+				"start_offset": item.startOffset,
+				"end_offset":   item.endOffset,
+				"bytes":        bytesRead,
+				"max_bytes":    maxRecordBytes,
+			})
+			s.quarantineOversizedSpoolLine(rawLine, item.startOffset, item.endOffset, bytesRead, maxRecordBytes)
+			item.skip = true
+			if err := s.enqueueDelivery(item); err != nil {
+				return fmt.Errorf("enqueue oversized spool record: %w", err)
+			}
+			skippedCount++
+			continue
+		}
 
 		line := bytes.TrimSpace(rawLine)
 		if len(line) == 0 {
@@ -1289,8 +1311,8 @@ func (s *collectorState) replaySpool() (retErr error) {
 
 		decoded := append([]byte(nil), line...)
 		quarantineReason := ""
-		if encryptionEnabled(s.config().storageEncryptionKey) {
-			plain, err := decryptBlob(decoded, s.config().storageEncryptionKey)
+		if encrypted {
+			plain, err := decryptBlob(decoded, cfg.storageEncryptionKey)
 			if err != nil {
 				logJSON("warn", "spool_replay_decrypt_failed", map[string]any{
 					"error":        err.Error(),
@@ -1321,9 +1343,6 @@ func (s *collectorState) replaySpool() (retErr error) {
 		}
 		replayCount++
 	}
-	if err := sc.Err(); err != nil {
-		return fmt.Errorf("scan spool replay: %w", err)
-	}
 
 	totalReplayCount := s.metrics.spoolReplayCount.Add(replayCount)
 	logJSON("info", "spool_replay_completed", map[string]any{
@@ -1336,15 +1355,91 @@ func (s *collectorState) replaySpool() (retErr error) {
 	return nil
 }
 
+func spoolReplayRecordLimit(maxEventBytes int64, encrypted bool) int64 {
+	limit := int64(maxSpoolReplayRecordBytes)
+	if maxEventBytes > 0 {
+		needed := storedSpoolLineBytes(maxEventBytes, encrypted)
+		if needed > limit {
+			limit = needed
+		}
+	}
+	if limit > maxSpoolReplayHardLimitBytes {
+		limit = maxSpoolReplayHardLimitBytes
+	}
+	return limit
+}
+
+// readBoundedSpoolLine reads a single NDJSON line from r while capping buffered
+// bytes at maxLineBytes (counting all bytes read from disk, including newline
+// delimiters). If a line exceeds maxLineBytes, it retains only a small bounded
+// prefix for quarantine diagnostics and drains remaining bytes until '\n' or
+// EOF without growing memory.
+func readBoundedSpoolLine(r *bufio.Reader, maxLineBytes int64) (line []byte, bytesRead int64, oversized bool, err error) {
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		bytesRead += int64(len(frag))
+
+		if !oversized {
+			if bytesRead > maxLineBytes {
+				oversized = true
+				preview := make([]byte, 0, maxOversizedQuarantinePreviewBytes)
+				if len(line) > 0 {
+					preview = append(preview, line[:min(len(line), maxOversizedQuarantinePreviewBytes)]...)
+				}
+				if len(preview) < maxOversizedQuarantinePreviewBytes && len(frag) > 0 {
+					rem := maxOversizedQuarantinePreviewBytes - len(preview)
+					preview = append(preview, frag[:min(len(frag), rem)]...)
+				}
+				line = preview
+			} else if len(frag) > 0 {
+				line = append(line, frag...)
+			}
+		}
+
+		if readErr == nil {
+			return line, bytesRead, oversized, nil
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			if bytesRead == 0 {
+				return nil, 0, false, io.EOF
+			}
+			return line, bytesRead, oversized, nil
+		}
+		return nil, bytesRead, oversized, readErr
+	}
+}
+
 func (s *collectorState) quarantineBadSpoolLine(raw []byte, reason string) {
 	if s.spoolBadFile == "" || len(bytes.TrimSpace(raw)) == 0 {
 		return
 	}
-	entry := map[string]any{
+	s.writeSpoolQuarantineEntry(map[string]any{
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
 		"reason":    reason,
 		"raw":       string(raw),
+	})
+}
+
+func (s *collectorState) quarantineOversizedSpoolLine(preview []byte, startOffset, endOffset, byteCount, maxBytes int64) {
+	if s.spoolBadFile == "" {
+		return
 	}
+	s.writeSpoolQuarantineEntry(map[string]any{
+		"timestamp":    time.Now().UTC().Format(time.RFC3339Nano),
+		"reason":       "oversized_spool_record",
+		"start_offset": startOffset,
+		"end_offset":   endOffset,
+		"bytes":        byteCount,
+		"max_bytes":    maxBytes,
+		"raw_preview":  string(bytes.TrimSpace(preview)),
+		"truncated":    true,
+	})
+}
+
+func (s *collectorState) writeSpoolQuarantineEntry(entry map[string]any) {
 	encoded, err := json.Marshal(entry)
 	if err != nil {
 		logJSON("error", "spool_quarantine_encode_failed", map[string]any{"error": err.Error()})

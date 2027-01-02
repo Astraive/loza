@@ -8,13 +8,43 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 )
 
-const encryptedBlobPrefix = "enc:"
+const (
+	encryptedBlobPrefix = "enc:"
+	aesGCMNonceSize     = 12
+	aesGCMTagSize       = 16
+)
 
 func encryptionEnabled(key string) bool {
 	return strings.TrimSpace(key) != ""
+}
+
+// storedSpoolLineBytes returns the exact byte length of a single NDJSON spool
+// record (including its trailing newline) for a plaintext payload of plainBytes.
+// When encrypted is true, this accounts for the AES-256-GCM nonce and tag,
+// standard base64 encoding, the "enc:" prefix, and the trailing '\n'.
+func storedSpoolLineBytes(plainBytes int64, encrypted bool) int64 {
+	if plainBytes < 0 {
+		plainBytes = 0
+	}
+	if !encrypted {
+		if plainBytes > math.MaxInt64-1 {
+			return math.MaxInt64
+		}
+		return plainBytes + 1
+	}
+	const overhead = int64(aesGCMNonceSize + aesGCMTagSize)
+	const prefixAndNewline = int64(len(encryptedBlobPrefix)) + 1
+	maxPlain := ((math.MaxInt64-prefixAndNewline)/4)*3 - overhead - 2
+	if plainBytes > maxPlain {
+		return math.MaxInt64
+	}
+	sealedBytes := plainBytes + overhead
+	encodedBytes := ((sealedBytes + 2) / 3) * 4
+	return prefixAndNewline + encodedBytes
 }
 
 func encryptBlob(plain []byte, key string) ([]byte, error) {

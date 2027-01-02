@@ -1,15 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -1366,5 +1369,451 @@ func TestSpoolBackpressureRespectsRequestContextCancel(t *testing.T) {
 	}
 	if got := sink.deliveredCount(); got != 2 {
 		t.Fatalf("delivered = %d, want 2", got)
+	}
+}
+
+func makeSizedEventJSON(t *testing.T, eventID string, exactBytes int) string {
+	t.Helper()
+	prefix := fmt.Sprintf(`{"event_id":%q,"event":"large","pad":"`, eventID)
+	suffix := `"}`
+	padLen := exactBytes - len(prefix) - len(suffix)
+	if padLen < 0 {
+		t.Fatalf("exactBytes %d too small for event %q (min %d)", exactBytes, eventID, len(prefix)+len(suffix))
+	}
+	payload := prefix + strings.Repeat("p", padLen) + suffix
+	if len(payload) != exactBytes {
+		t.Fatalf("constructed payload len = %d, want %d", len(payload), exactBytes)
+	}
+	return payload
+}
+
+func TestEncryptedSpoolReplayLargeEvents(t *testing.T) {
+	const maxEventBytes = 262144
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 16 * 1024 * 1024
+	cfg.maxQueueBytes = 16 * 1024 * 1024
+	cfg.maxEventBytes = maxEventBytes
+	cfg.maxStringLength = 0
+	cfg.spoolFsync = true
+	cfg.storageEncryptionKey = "large-encrypted-replay-key"
+
+	sizes := []struct {
+		id    string
+		bytes int
+	}{
+		{id: "enc-75pct", bytes: (maxEventBytes * 3) / 4},
+		{id: "enc-90pct", bytes: (maxEventBytes * 9) / 10},
+		{id: "enc-100pct", bytes: maxEventBytes},
+		{id: "enc-tail-1", bytes: 128},
+		{id: "enc-tail-2", bytes: 256},
+	}
+
+	// Phase 1: ingest large encrypted events while sink fails so they persist on disk.
+	var state1 collectorState
+	state1.setConfig(cfg)
+	state1.ingestSink = errSink{err: context.DeadlineExceeded}
+	state1.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state1.rng = randSourceForTests()
+	state1.ready.Store(true)
+	state1.sinkHealthy.Store(true)
+	state1.spoolHealthy.Store(true)
+	state1.diskHealthy.Store(true)
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability (phase 1): %v", err)
+	}
+	for _, tc := range sizes {
+		body := makeSizedEventJSON(t, tc.id, tc.bytes)
+		rec := httptest.NewRecorder()
+		state1.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body)))
+		if rec.Code != http.StatusAccepted {
+			state1.closeReliability()
+			t.Fatalf("ingest %s (%d bytes) status = %d, want 202 (body=%s)", tc.id, tc.bytes, rec.Code, rec.Body.String())
+		}
+	}
+	state1.closeReliability()
+
+	// Phase 2: restart with healthy sink and verify all events replay in order and compact.
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	sink := &capturedSink{}
+	var state2 collectorState
+	state2.setConfig(cfg)
+	state2.ingestSink = sink
+	state2.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state2.rng = randSourceForTests()
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability (phase 2): %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == len(sizes) && state2.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state2.closeReliability()
+
+	events := sink.Events()
+	if len(events) != len(sizes) {
+		t.Fatalf("delivered events = %d, want %d (spool_bytes=%d)", len(events), len(sizes), state2.metrics.spoolBytes.Load())
+	}
+	for i, tc := range sizes {
+		var payload struct {
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(events[i], &payload); err != nil {
+			t.Fatalf("decode event %d: %v", i, err)
+		}
+		if payload.EventID != tc.id {
+			t.Fatalf("event[%d].event_id = %q, want %q", i, payload.EventID, tc.id)
+		}
+	}
+
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap warning: %s", logs.String())
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat compacted spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("compacted spool size = %d, want 0", st.Size())
+	}
+
+	posData, err := os.ReadFile(spoolPath + ".pos")
+	if err != nil {
+		t.Fatalf("read spool pos file: %v", err)
+	}
+	var pos struct {
+		ProcessedPos int64 `json:"processed_pos"`
+	}
+	if err := json.Unmarshal(posData, &pos); err != nil {
+		t.Fatalf("decode spool pos file: %v", err)
+	}
+	if pos.ProcessedPos != 0 {
+		t.Fatalf("persisted processed_pos = %d, want 0", pos.ProcessedPos)
+	}
+}
+
+func TestUnencryptedSpoolReplayExactMaxEventBytes(t *testing.T) {
+	const maxEventBytes = 262144
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 16 * 1024 * 1024
+	cfg.maxQueueBytes = 16 * 1024 * 1024
+	cfg.maxEventBytes = maxEventBytes
+	cfg.maxStringLength = 0
+	cfg.spoolFsync = true
+	cfg.storageEncryptionKey = ""
+
+	body := makeSizedEventJSON(t, "plain-exact-max", maxEventBytes)
+
+	var state1 collectorState
+	state1.setConfig(cfg)
+	state1.ingestSink = errSink{err: context.DeadlineExceeded}
+	state1.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state1.rng = randSourceForTests()
+	state1.ready.Store(true)
+	state1.sinkHealthy.Store(true)
+	state1.spoolHealthy.Store(true)
+	state1.diskHealthy.Store(true)
+	if err := state1.initReliability(); err != nil {
+		t.Fatalf("init reliability (phase 1): %v", err)
+	}
+	rec := httptest.NewRecorder()
+	state1.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body)))
+	if rec.Code != http.StatusAccepted {
+		state1.closeReliability()
+		t.Fatalf("ingest status = %d, want 202 (body=%s)", rec.Code, rec.Body.String())
+	}
+	state1.closeReliability()
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	sink := &capturedSink{}
+	var state2 collectorState
+	state2.setConfig(cfg)
+	state2.ingestSink = sink
+	state2.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state2.rng = randSourceForTests()
+	state2.ready.Store(true)
+	state2.sinkHealthy.Store(true)
+	state2.spoolHealthy.Store(true)
+	state2.diskHealthy.Store(true)
+	if err := state2.initReliability(); err != nil {
+		t.Fatalf("init reliability (phase 2): %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 1 && state2.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state2.closeReliability()
+
+	if got := sink.Len(); got != 1 {
+		t.Fatalf("delivered events = %d, want 1", got)
+	}
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap warning: %s", logs.String())
+	}
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat compacted spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("compacted spool size = %d, want 0", st.Size())
+	}
+
+	// Verify readBoundedSpoolLine handles exact maxLineBytes (including '\n') without off-by-one.
+	t.Run("readBoundedSpoolLine_exact_boundary", func(t *testing.T) {
+		exact := strings.Repeat("a", 63) + "\n" // 64 bytes total
+		over := strings.Repeat("b", 64) + "\n"  // 65 bytes total
+		r := bufio.NewReaderSize(strings.NewReader(exact+over), 16)
+
+		line1, n1, oversized1, err := readBoundedSpoolLine(r, 64)
+		if err != nil {
+			t.Fatalf("line1 err = %v", err)
+		}
+		if oversized1 || n1 != 64 || string(line1) != exact {
+			t.Fatalf("line1 = (len=%d, n=%d, oversized=%v), want (64, 64, false)", len(line1), n1, oversized1)
+		}
+
+		_, n2, oversized2, err := readBoundedSpoolLine(r, 64)
+		if err != nil {
+			t.Fatalf("line2 err = %v", err)
+		}
+		if !oversized2 || n2 != 65 {
+			t.Fatalf("line2 = (n=%d, oversized=%v), want (65, true)", n2, oversized2)
+		}
+
+		_, n3, _, err := readBoundedSpoolLine(r, 64)
+		if err != io.EOF || n3 != 0 {
+			t.Fatalf("line3 = (n=%d, err=%v), want (0, io.EOF)", n3, err)
+		}
+	})
+}
+
+func TestSpoolReplayQuarantinesOversizedCorruptLine(t *testing.T) {
+	cfg := testCollectorConfig()
+	cfg.reliabilityMode = "spool"
+	cfg.spoolDir = t.TempDir()
+	cfg.maxSpoolBytes = 32 * 1024 * 1024
+	cfg.maxQueueBytes = 16 * 1024 * 1024
+	cfg.maxEventBytes = 262144
+	cfg.spoolFsync = false
+	cfg.storageEncryptionKey = "oversized-quarantine-key"
+
+	encFirst, err := encryptBlob([]byte(`{"event_id":"before-corrupt","event":"ok"}`), cfg.storageEncryptionKey)
+	if err != nil {
+		t.Fatalf("encrypt first: %v", err)
+	}
+	encSecond, err := encryptBlob([]byte(`{"event_id":"after-corrupt","event":"ok"}`), cfg.storageEncryptionKey)
+	if err != nil {
+		t.Fatalf("encrypt second: %v", err)
+	}
+
+	spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+	f, err := os.OpenFile(spoolPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatalf("create spool: %v", err)
+	}
+	if _, err := f.Write(append(append([]byte(nil), encFirst...), '\n')); err != nil {
+		_ = f.Close()
+		t.Fatalf("write first: %v", err)
+	}
+	// Write a corrupt line exceeding the 16 MiB hard replay ceiling.
+	oversizedTotal := maxSpoolReplayRecordBytes + 1024
+	chunk := bytes.Repeat([]byte("X"), 64*1024)
+	written := 0
+	for written < oversizedTotal {
+		n := min(len(chunk), oversizedTotal-written)
+		if _, err := f.Write(chunk[:n]); err != nil {
+			_ = f.Close()
+			t.Fatalf("write corrupt chunk: %v", err)
+		}
+		written += n
+	}
+	if _, err := f.Write([]byte{'\n'}); err != nil {
+		_ = f.Close()
+		t.Fatalf("write corrupt newline: %v", err)
+	}
+	if _, err := f.Write(append(append([]byte(nil), encSecond...), '\n')); err != nil {
+		_ = f.Close()
+		t.Fatalf("write second: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close spool: %v", err)
+	}
+
+	var logs bytes.Buffer
+	origLogOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(origLogOutput) })
+
+	sink := &capturedSink{}
+	var state collectorState
+	state.setConfig(cfg)
+	state.ingestSink = sink
+	state.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+	state.rng = randSourceForTests()
+	state.ready.Store(true)
+	state.sinkHealthy.Store(true)
+	state.spoolHealthy.Store(true)
+	state.diskHealthy.Store(true)
+	if err := state.initReliability(); err != nil {
+		t.Fatalf("init reliability: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sink.Len() == 2 && state.metrics.spoolBytes.Load() == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	state.closeReliability()
+
+	events := sink.Events()
+	if len(events) != 2 {
+		t.Fatalf("delivered events = %d, want 2 (spool_bytes=%d)", len(events), state.metrics.spoolBytes.Load())
+	}
+	wantIDs := []string{"before-corrupt", "after-corrupt"}
+	for i, wantID := range wantIDs {
+		var payload struct {
+			EventID string `json:"event_id"`
+		}
+		if err := json.Unmarshal(events[i], &payload); err != nil {
+			t.Fatalf("decode event %d: %v", i, err)
+		}
+		if payload.EventID != wantID {
+			t.Fatalf("event[%d].event_id = %q, want %q", i, payload.EventID, wantID)
+		}
+	}
+
+	if strings.Contains(logs.String(), "spool_checkpoint_gap") {
+		t.Fatalf("unexpected spool_checkpoint_gap warning: %s", logs.String())
+	}
+
+	badData, err := os.ReadFile(spoolPath + ".bad.ndjson")
+	if err != nil {
+		t.Fatalf("read quarantine file: %v", err)
+	}
+	if len(badData) > 4096 {
+		t.Fatalf("quarantine entry was not bounded: %d bytes", len(badData))
+	}
+	var entry struct {
+		Reason    string `json:"reason"`
+		Bytes     int64  `json:"bytes"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(badData), &entry); err != nil {
+		t.Fatalf("decode quarantine entry: %v", err)
+	}
+	if entry.Reason != "oversized_spool_record" {
+		t.Fatalf("quarantine reason = %q, want %q", entry.Reason, "oversized_spool_record")
+	}
+	if entry.Bytes != int64(oversizedTotal+1) {
+		t.Fatalf("quarantine bytes = %d, want %d", entry.Bytes, oversizedTotal+1)
+	}
+	if !entry.Truncated {
+		t.Fatal("expected quarantine entry truncated=true")
+	}
+
+	st, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat compacted spool: %v", err)
+	}
+	if st.Size() != 0 {
+		t.Fatalf("compacted spool size = %d, want 0", st.Size())
+	}
+}
+
+func TestInitReliabilityFailsClosedOnReplayError(t *testing.T) {
+	runFailedInit := func() {
+		cfg := testCollectorConfig()
+		cfg.reliabilityMode = "spool"
+		cfg.spoolDir = t.TempDir()
+		cfg.maxSpoolBytes = 1024 * 1024
+		cfg.spoolFsync = false
+
+		spoolPath := filepath.Join(cfg.spoolDir, cfg.spoolFile)
+		// Seed a non-empty spool whose .pos is already >= size so replaySpool
+		// attempts to truncate and persist the reset .pos file via .pos.tmp.
+		if err := os.WriteFile(spoolPath, []byte(`{"event_id":"done"}`+"\n"), 0o600); err != nil {
+			t.Fatalf("seed spool: %v", err)
+		}
+		if err := os.WriteFile(spoolPath+".pos", []byte(`{"processed_pos":100,"event_count":1}`), 0o600); err != nil {
+			t.Fatalf("seed pos: %v", err)
+		}
+		// Blocking .pos.tmp with a directory forces an unrecoverable replaySpool error.
+		if err := os.Mkdir(spoolPath+".pos.tmp", 0o700); err != nil {
+			t.Fatalf("create blocking pos.tmp dir: %v", err)
+		}
+
+		var state collectorState
+		state.setConfig(cfg)
+		state.ingestSink = &capturedSink{}
+		state.rateLimiter = rate.NewLimiter(rate.Limit(1000), 1000)
+		state.rng = randSourceForTests()
+		state.ready.Store(true)
+		state.sinkHealthy.Store(true)
+		state.spoolHealthy.Store(true)
+		state.diskHealthy.Store(true)
+
+		err := state.initReliability()
+		if err == nil {
+			state.closeReliability()
+			t.Fatal("expected initReliability to fail closed on replay error, got nil")
+		}
+		if state.spoolHealthy.Load() {
+			t.Fatal("expected spoolHealthy to be false after replay error")
+		}
+		state.spoolMu.Lock()
+		openFile := state.spoolFile
+		state.spoolMu.Unlock()
+		if openFile != nil {
+			t.Fatal("expected spoolFile to be closed and cleared after replay error")
+		}
+		if state.deliveryCtx == nil || state.deliveryCtx.Err() == nil {
+			t.Fatal("expected deliveryCtx to be canceled after failed initReliability")
+		}
+	}
+
+	// Warm up once, then verify repeated failed inits do not leak goroutines.
+	runFailedInit()
+	runtime.GC()
+	baseGoroutines := runtime.NumGoroutine()
+	for i := 0; i < 5; i++ {
+		runFailedInit()
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= baseGoroutines+1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > baseGoroutines+1 {
+		t.Fatalf("goroutine leak after failed initReliability: before=%d after=%d", baseGoroutines, after)
 	}
 }
