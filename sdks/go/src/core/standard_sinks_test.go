@@ -389,6 +389,7 @@ func TestHTTPBatchSinkRetainsFailedBatchAheadOfNewEvents(t *testing.T) {
 		FlushInterval:      time.Hour,
 		DisableCompression: true,
 		NDJSON:             true,
+		DisableRetries:     true,
 	})
 	if err != nil {
 		t.Fatalf("HTTPBatchSink: %v", err)

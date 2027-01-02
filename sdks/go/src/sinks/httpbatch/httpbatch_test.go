@@ -150,11 +150,13 @@ func TestBatchSinkFlushesBatchesAndHonorsHeaders(t *testing.T) {
 	defer server.Close()
 
 	got, err := New(Config{
-		URL:           server.URL,
-		Method:        http.MethodPut,
-		Headers:       map[string]string{"X-Test": "yes"},
-		BatchSize:     2,
-		FlushInterval: time.Hour,
+		URL:                server.URL,
+		Method:             http.MethodPut,
+		Headers:            map[string]string{"X-Test": "yes"},
+		BatchSize:          2,
+		FlushInterval:      time.Hour,
+		DisableCompression: true,
+		NDJSON:             true,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -264,7 +266,14 @@ func TestBatchSinkRetainsFailedBatchAheadOfNewEvents(t *testing.T) {
 	}))
 	defer server.Close()
 
-	got, err := New(Config{URL: server.URL, BatchSize: 1, FlushInterval: time.Hour})
+	got, err := New(Config{
+		URL:                server.URL,
+		BatchSize:          1,
+		FlushInterval:      time.Hour,
+		DisableCompression: true,
+		NDJSON:             true,
+		DisableRetries:     true,
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -312,7 +321,14 @@ func TestBatchSinkWriteBatchPreservesOrderAfterFailedFlush(t *testing.T) {
 
 	// Large BatchSize and FlushInterval keep the timer/batch-size paths out of
 	// the way so the only flush is the one we drive explicitly below.
-	got, err := New(Config{URL: server.URL, BatchSize: 100, FlushInterval: time.Hour})
+	got, err := New(Config{
+		URL:                server.URL,
+		BatchSize:          100,
+		FlushInterval:      time.Hour,
+		DisableCompression: true,
+		NDJSON:             true,
+		DisableRetries:     true,
+	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -375,11 +391,14 @@ func TestBatchSinkCapsBufferOnSustainedFailures(t *testing.T) {
 	const maxBuffer = 4
 	dropped := make(chan struct{}, events)
 	got, err := New(Config{
-		URL:           server.URL,
-		BatchSize:     2,
-		FlushInterval: time.Hour,
-		MaxBufferSize: maxBuffer,
-		OnDrop:        func(string) { dropped <- struct{}{} },
+		URL:                server.URL,
+		BatchSize:          2,
+		FlushInterval:      time.Hour,
+		MaxBufferSize:      maxBuffer,
+		DisableCompression: true,
+		NDJSON:             true,
+		DisableRetries:     true,
+		OnDrop:             func(string) { dropped <- struct{}{} },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -463,9 +482,10 @@ func TestBatchSinkReportsTimerFailures(t *testing.T) {
 	defer server.Close()
 
 	got, err := New(Config{
-		URL:           server.URL,
-		BatchSize:     100,
-		FlushInterval: time.Millisecond,
+		URL:            server.URL,
+		BatchSize:      100,
+		FlushInterval:  time.Millisecond,
+		DisableRetries: true,
 		OnError: func(err error) {
 			reported <- err
 		},

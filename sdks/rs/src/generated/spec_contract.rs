@@ -27,6 +27,10 @@ pub const DEFAULT_TOTAL_ATTEMPTS: u32 = 4;
 pub const DEFAULT_BASE_DELAY_MS: u64 = 100;
 pub const DEFAULT_MAX_DELAY_MS: u64 = 30000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
+pub const DEFAULT_MAX_QUEUE_SIZE: usize = 8192;
+pub const DEFAULT_BLOCK_TIMEOUT_MS: u64 = 1000;
+pub const OVERFLOW_POLICIES: &[&str] = &["drop-oldest", "drop-newest", "block", "error"];
+pub const BACKOFF_JITTER_RATIO: f64 = 0.25;
 pub const RETRYABLE_HTTP_STATUSES: &[u16] = &[429, 503];
 
 pub const ALLOWED_KINDS: &[&str] = &[

@@ -297,6 +297,15 @@ pub const CONTRACT_JSON: &str = r#"{
     "default_base_delay_ms": 100,
     "default_max_delay_ms": 30000,
     "default_timeout_ms": 5000,
+    "default_max_queue_size": 8192,
+    "default_block_timeout_ms": 1000,
+    "overflow_policies": [
+      "drop-oldest",
+      "drop-newest",
+      "block",
+      "error"
+    ],
+    "backoff_jitter_ratio": 0.25,
     "retryable_http_statuses": [
       429,
       503
@@ -493,6 +502,10 @@ pub const DEFAULT_TOTAL_ATTEMPTS: u32 = 4;
 pub const DEFAULT_BASE_DELAY_MS: u64 = 100;
 pub const DEFAULT_MAX_DELAY_MS: u64 = 30000;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5000;
+pub const DEFAULT_MAX_QUEUE_SIZE: usize = 8192;
+pub const DEFAULT_BLOCK_TIMEOUT_MS: u64 = 1000;
+pub const OVERFLOW_POLICIES: &[&str] = &["drop-oldest", "drop-newest", "block", "error"];
+pub const BACKOFF_JITTER_RATIO: f64 = 0.25;
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ValidationError { pub field: String, pub code: String, pub message: String, #[serde(default)] pub event_id: String, #[serde(default)] pub retryable: bool }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

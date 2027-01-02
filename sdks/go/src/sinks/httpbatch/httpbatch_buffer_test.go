@@ -17,10 +17,11 @@ func TestSinkBoundsRetainedFailedBatch(t *testing.T) {
 	defer server.Close()
 
 	got, err := New(Config{
-		URL:           server.URL,
-		BatchSize:     1,
-		FlushInterval: time.Hour,
-		MaxBufferSize: 2,
+		URL:            server.URL,
+		BatchSize:      1,
+		FlushInterval:  time.Hour,
+		MaxBufferSize:  2,
+		DisableRetries: true,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -61,12 +62,13 @@ func TestSinkFailedRestoreUsesConfiguredMaxBufferSize(t *testing.T) {
 	var drops atomic.Int64
 	var errors atomic.Int64
 	got, err := New(Config{
-		URL:           server.URL,
-		BatchSize:     100,
-		FlushInterval: time.Hour,
-		MaxBufferSize: 2,
-		OnDrop:        func(string) { drops.Add(1) },
-		OnError:       func(error) { errors.Add(1) },
+		URL:            server.URL,
+		BatchSize:      100,
+		FlushInterval:  time.Hour,
+		MaxBufferSize:  2,
+		DisableRetries: true,
+		OnDrop:         func(string) { drops.Add(1) },
+		OnError:        func(error) { errors.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)

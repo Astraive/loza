@@ -162,6 +162,7 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
         "base_delay_ms": int(round(default_sink.base_delay * 1000)),
         "max_delay_ms": int(round(default_sink.max_delay * 1000)),
         "max_retries": default_sink.retries,
+        "max_queue_size": default_sink.max_queue_size,
     }
 
     results["timeout_enforcement"] = run_scenario(
@@ -239,6 +240,130 @@ def _run_python_driver(base_url: str, dead_url: str) -> dict[str, Any]:
                 s.close(),
             )
         )(HTTPBatchSink(f"{base_url}/v1/events/empty-service", service=""))
+    )
+
+    results["default_retry_no_override"] = run_scenario(
+        lambda: (
+            lambda s: (s.write(_sample_event("default.retry")), s.close())
+        )(HTTPBatchSink(f"{base_url}/v1/events/default-retry", service="checkout"))
+    )
+
+    results["zero_retries_disabled"] = run_scenario(
+        lambda: HTTPBatchSink(
+            f"{base_url}/v1/events/zero-retries",
+            service="checkout",
+            batch_size=1,
+            retries=0,
+        ).write(_sample_event("zero.retries"))
+    )
+
+    results["non_json_429_retry"] = run_scenario(
+        lambda: HTTPBatchSink(
+            f"{base_url}/v1/events/non-json-429",
+            service="checkout",
+            batch_size=1,
+            retries=2,
+            base_delay=0.01,
+            max_delay=0.05,
+        ).write(_sample_event("nonjson.429"))
+    )
+
+    results["non_json_503_retry"] = run_scenario(
+        lambda: HTTPBatchSink(
+            f"{base_url}/v1/events/non-json-503",
+            service="checkout",
+            batch_size=1,
+            retries=2,
+            base_delay=0.01,
+            max_delay=0.05,
+        ).write(_sample_event("nonjson.503"))
+    )
+
+    def _post_close_one() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/post-close-1",
+            service="checkout",
+            batch_size=1,
+        )
+        sink.close()
+        sink.write(_sample_event("post.close.1"))
+
+    results["post_close_write_batch_one"] = run_scenario(_post_close_one)
+
+    def _post_close_batched() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/post-close-batched",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+        )
+        sink.close()
+        sink.write(_sample_event("post.close.batched"))
+
+    results["post_close_write_batched"] = run_scenario(_post_close_batched)
+
+    def _drop_newest_scenario() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/drop-newest",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+            max_queue_size=2,
+            overflow_policy="drop-newest",
+        )
+        for name in ("n1", "n2", "n3"):
+            sink.write(_sample_event(name))
+        sink.close()
+
+    results["overflow_drop_newest"] = run_scenario(_drop_newest_scenario)
+
+    def _overflow_error_scenario() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/overflow-error",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+            max_queue_size=2,
+            overflow_policy="error",
+        )
+        sink.write(_sample_event("e1"))
+        sink.write(_sample_event("e2"))
+        errored = False
+        try:
+            sink.write(_sample_event("e3"))
+        except Exception:
+            errored = True
+        if not errored:
+            raise RuntimeError("expected overflow_policy='error' to reject write when full")
+        sink.close()
+
+    results["overflow_error"] = run_scenario(_overflow_error_scenario)
+
+    def _overflow_block_scenario() -> None:
+        sink = HTTPBatchSink(
+            f"{base_url}/v1/events/overflow-block",
+            service="checkout",
+            batch_size=10,
+            flush_interval_ms=0,
+            max_queue_size=2,
+            overflow_policy="block",
+            block_timeout_ms=50,
+        )
+        for name in ("bk1", "bk2", "bk3"):
+            sink.write(_sample_event(name))
+        sink.close()
+
+    results["overflow_block"] = run_scenario(_overflow_block_scenario)
+
+    results["bounded_jitter"] = run_scenario(
+        lambda: HTTPBatchSink(
+            f"{base_url}/v1/events/jitter",
+            service="checkout",
+            batch_size=1,
+            retries=3,
+            base_delay=0.04,
+            max_delay=0.12,
+        ).write(_sample_event("jitter.test"))
     )
 
     return results
@@ -400,6 +525,7 @@ def verify_sdk(sdk: str) -> list[str]:
             "base_delay_ms": 100,
             "max_delay_ms": 30000,
             "max_retries": 3,
+            "max_queue_size": 8192,
         }
         if not r10.get("ok"):
             failures.append(f"canonical_defaults failed: {r10}")
@@ -473,6 +599,104 @@ def verify_sdk(sdk: str) -> list[str]:
                         failures.append(f"non_empty_source_service emitted empty source.service: {payload}")
             elif len(reqs15) != 0:
                 failures.append(f"non_empty_source_service failed after sending {len(reqs15)} requests")
+
+        # 16. Default retries without manual transport override
+        r16 = results.get("default_retry_no_override", {})
+        if not r16.get("ok"):
+            failures.append(f"default_retry_no_override failed: {r16}")
+        reqs16 = server.recorded("/v1/events/default-retry")
+        if len(reqs16) != 2:
+            failures.append(f"default_retry_no_override expected 2 attempts, got {len(reqs16)}")
+
+        # 17. Explicit zero retries disables retries
+        r17 = results.get("zero_retries_disabled", {})
+        if r17.get("ok"):
+            failures.append("zero_retries_disabled unexpectedly succeeded")
+        reqs17 = server.recorded("/v1/events/zero-retries")
+        if len(reqs17) != 1:
+            failures.append(f"zero_retries_disabled expected 1 attempt (no retries), got {len(reqs17)}")
+
+        # 18. Non-JSON 429 proxy error retries and succeeds
+        r18 = results.get("non_json_429_retry", {})
+        if not r18.get("ok"):
+            failures.append(f"non_json_429_retry failed: {r18}")
+        reqs18 = server.recorded("/v1/events/non-json-429")
+        if len(reqs18) != 2:
+            failures.append(f"non_json_429_retry expected 2 attempts, got {len(reqs18)}")
+
+        # 19. Non-JSON 503 proxy error retries and succeeds
+        r19 = results.get("non_json_503_retry", {})
+        if not r19.get("ok"):
+            failures.append(f"non_json_503_retry failed: {r19}")
+        reqs19 = server.recorded("/v1/events/non-json-503")
+        if len(reqs19) != 2:
+            failures.append(f"non_json_503_retry expected 2 attempts, got {len(reqs19)}")
+
+        # 20. Post-close write fails at batch_size = 1
+        r20 = results.get("post_close_write_batch_one", {})
+        if r20.get("ok"):
+            failures.append("post_close_write_batch_one unexpectedly succeeded")
+        reqs20 = server.recorded("/v1/events/post-close-1")
+        if len(reqs20) != 0:
+            failures.append(f"post_close_write_batch_one expected 0 requests, got {len(reqs20)}")
+
+        # 21. Post-close write fails at batch_size > 1
+        r21 = results.get("post_close_write_batched", {})
+        if r21.get("ok"):
+            failures.append("post_close_write_batched unexpectedly succeeded")
+        reqs21 = server.recorded("/v1/events/post-close-batched")
+        if len(reqs21) != 0:
+            failures.append(f"post_close_write_batched expected 0 requests, got {len(reqs21)}")
+
+        # 22. DropNewest overflow policy (capacity 2 with n1, n2, n3 delivers [n1, n2])
+        r22 = results.get("overflow_drop_newest", {})
+        if not r22.get("ok"):
+            failures.append(f"overflow_drop_newest failed: {r22}")
+        reqs22 = server.recorded("/v1/events/drop-newest")
+        delivered_drop_newest: list[str] = []
+        for req in reqs22:
+            payload = json.loads(req.decoded_body.decode("utf-8"))
+            delivered_drop_newest.extend(e.get("event", "") for e in payload.get("events", []))
+        if delivered_drop_newest != ["n1", "n2"]:
+            failures.append(f"overflow_drop_newest expected ['n1', 'n2'], got {delivered_drop_newest}")
+
+        # 23. Error overflow policy rejects 3rd write and delivers [e1, e2]
+        r23 = results.get("overflow_error", {})
+        if not r23.get("ok"):
+            failures.append(f"overflow_error failed: {r23}")
+        reqs23 = server.recorded("/v1/events/overflow-error")
+        delivered_overflow_error: list[str] = []
+        for req in reqs23:
+            payload = json.loads(req.decoded_body.decode("utf-8"))
+            delivered_overflow_error.extend(e.get("event", "") for e in payload.get("events", []))
+        if delivered_overflow_error != ["e1", "e2"]:
+            failures.append(f"overflow_error expected ['e1', 'e2'], got {delivered_overflow_error}")
+
+        # 24. Block overflow policy waits up to block_timeout_ms then sheds 3rd write
+        r24 = results.get("overflow_block", {})
+        if not r24.get("ok"):
+            failures.append(f"overflow_block failed: {r24}")
+        if r24.get("duration_ms", 0) < 30:
+            failures.append(f"overflow_block finished too quickly ({r24.get('duration_ms')}ms), expected >= 30ms wait")
+        reqs24 = server.recorded("/v1/events/overflow-block")
+        delivered_overflow_block: list[str] = []
+        for req in reqs24:
+            payload = json.loads(req.decoded_body.decode("utf-8"))
+            delivered_overflow_block.extend(e.get("event", "") for e in payload.get("events", []))
+        if delivered_overflow_block != ["bk1", "bk2"]:
+            failures.append(f"overflow_block expected ['bk1', 'bk2'], got {delivered_overflow_block}")
+
+        # 25. Bounded jitter backoff across 3 retries (base=40ms, max=120ms -> min 30+60+90=180ms)
+        r25 = results.get("bounded_jitter", {})
+        if not r25.get("ok"):
+            failures.append(f"bounded_jitter failed: {r25}")
+        reqs25 = server.recorded("/v1/events/jitter")
+        if len(reqs25) != 4:
+            failures.append(f"bounded_jitter expected 4 attempts, got {len(reqs25)}")
+        if r25.get("duration_ms", 0) < 150 or r25.get("duration_ms", 0) > 1500:
+            failures.append(
+                f"bounded_jitter duration {r25.get('duration_ms')}ms outside expected [150ms, 1500ms]"
+            )
     finally:
         server.close()
 
@@ -497,7 +721,7 @@ def main() -> int:
             for item in failures:
                 print(f"  - {item}")
         else:
-            print(f"PASS [{sdk}:transport_conformance] (15/15 scenarios)")
+            print(f"PASS [{sdk}:transport_conformance] (25/25 scenarios)")
     return 0 if overall_ok else 1
 
 

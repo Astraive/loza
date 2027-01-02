@@ -70,11 +70,12 @@ func TestHTTPBatchSinkFailedRestoreUsesConfiguredMaxBufferSize(t *testing.T) {
 
 	var drops atomic.Int64
 	sink, err := HTTPBatchSink(HTTPBatchSinkConfig{
-		Endpoint:      server.URL,
-		BatchSize:     100,
-		FlushInterval: time.Hour,
-		MaxBufferSize: 2,
-		OnDrop:        func(string) { drops.Add(1) },
+		Endpoint:       server.URL,
+		BatchSize:      100,
+		FlushInterval:  time.Hour,
+		MaxBufferSize:  2,
+		DisableRetries: true,
+		OnDrop:         func(string) { drops.Add(1) },
 	})
 	if err != nil {
 		t.Fatalf("HTTPBatchSink: %v", err)
@@ -219,10 +220,11 @@ func TestHTTPBatchSinkReleasesFlushLockBeforeDropCallback(t *testing.T) {
 	var impl *httpBatchSink
 	var callbackCanFlush atomic.Bool
 	sink, err := HTTPBatchSink(HTTPBatchSinkConfig{
-		Endpoint:      server.URL,
-		BatchSize:     100,
-		FlushInterval: time.Hour,
-		MaxBufferSize: 1,
+		Endpoint:       server.URL,
+		BatchSize:      100,
+		FlushInterval:  time.Hour,
+		MaxBufferSize:  1,
+		DisableRetries: true,
 		OnDrop: func(string) {
 			if impl.flushMu.TryLock() {
 				callbackCanFlush.Store(true)

@@ -172,8 +172,17 @@ mod tests {
 
         let policy = retry::RetryPolicy::default();
         assert_eq!(policy.delay(0), Duration::ZERO);
-        assert_eq!(policy.delay(1), Duration::from_millis(100));
-        assert_eq!(policy.delay(20), policy.max_delay);
+        let d1 = policy.delay(1);
+        assert!(
+            d1 >= Duration::from_millis(75) && d1 <= Duration::from_millis(125),
+            "expected attempt 1 delay in [75ms, 125ms], got {d1:?}"
+        );
+        let d20 = policy.delay(20);
+        assert!(
+            d20 >= Duration::from_millis((policy.max_delay.as_millis() as u64 * 3) / 4)
+                && d20 <= policy.max_delay,
+            "expected attempt 20 delay in [75% max_delay, max_delay], got {d20:?}"
+        );
 
         assert_eq!(safe::recover_to_error(|| 7).unwrap(), 7);
         assert_eq!(

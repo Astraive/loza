@@ -258,6 +258,10 @@ def build_contract(spec_root: Path) -> dict[str, Any]:
             "default_base_delay_ms": 100,
             "default_max_delay_ms": 30000,
             "default_timeout_ms": 5000,
+            "default_max_queue_size": 8192,
+            "default_block_timeout_ms": 1000,
+            "overflow_policies": ["drop-oldest", "drop-newest", "block", "error"],
+            "backoff_jitter_ratio": 0.25,
             "retryable_http_statuses": [429, 503],
             "retryable_network_errors": [
                 "timeout",

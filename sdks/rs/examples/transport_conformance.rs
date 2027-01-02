@@ -165,6 +165,7 @@ fn main() {
             "base_delay_ms": default_sink.base_delay_ms(),
             "max_delay_ms": default_sink.max_delay_ms(),
             "max_retries": default_sink.max_retries(),
+            "max_queue_size": default_sink.max_queue_size(),
         }),
     );
     let _ = default_sink.close();
@@ -238,6 +239,145 @@ fn main() {
         run_scenario(|| {
             let sink = HttpBatchSink::new(format!("{base_url}/v1/events/empty-service"));
             sink.write(&sample_event("empty.svc"))?;
+            sink.close()
+        }),
+    );
+
+    // 16. Default retries without manual override
+    results.insert(
+        "default_retry_no_override".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/default-retry"));
+            sink.write(&sample_event("default.retry"))?;
+            sink.close()
+        }),
+    );
+
+    // 17. Explicit zero retries disables retries
+    results.insert(
+        "zero_retries_disabled".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/zero-retries"))
+                .with_batch_size(1)
+                .with_max_retries(0);
+            sink.write(&sample_event("zero.retries"))
+        }),
+    );
+
+    // 18. Non-JSON 429 retry
+    results.insert(
+        "non_json_429_retry".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/non-json-429"))
+                .with_batch_size(1)
+                .with_max_retries(2)
+                .with_base_delay_ms(10)
+                .with_max_delay_ms(50);
+            sink.write(&sample_event("nonjson.429"))?;
+            sink.close()
+        }),
+    );
+
+    // 19. Non-JSON 503 retry
+    results.insert(
+        "non_json_503_retry".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/non-json-503"))
+                .with_batch_size(1)
+                .with_max_retries(2)
+                .with_base_delay_ms(10)
+                .with_max_delay_ms(50);
+            sink.write(&sample_event("nonjson.503"))?;
+            sink.close()
+        }),
+    );
+
+    // 20. Post-close write at batch_size = 1
+    results.insert(
+        "post_close_write_batch_one".to_string(),
+        run_scenario(|| {
+            let sink =
+                HttpBatchSink::new(format!("{base_url}/v1/events/post-close-1")).with_batch_size(1);
+            sink.close()?;
+            sink.write(&sample_event("post.close.1"))
+        }),
+    );
+
+    // 21. Post-close write at batch_size > 1
+    results.insert(
+        "post_close_write_batched".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/post-close-batched"))
+                .with_batch_size(10)
+                .with_flush_interval_ms(0);
+            sink.close()?;
+            sink.write(&sample_event("post.close.batched"))
+        }),
+    );
+
+    // 22. DropNewest overflow policy
+    results.insert(
+        "overflow_drop_newest".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/drop-newest"))
+                .with_batch_size(10)
+                .with_flush_interval_ms(0)
+                .with_max_queue_size(2)
+                .with_overflow_policy(BackpressurePolicy::DropNewest);
+            for name in ["n1", "n2", "n3"] {
+                sink.write(&sample_event(name))?;
+            }
+            sink.close()
+        }),
+    );
+
+    // 23. Error overflow policy
+    results.insert(
+        "overflow_error".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/overflow-error"))
+                .with_batch_size(10)
+                .with_flush_interval_ms(0)
+                .with_max_queue_size(2)
+                .with_overflow_policy(BackpressurePolicy::Error);
+            sink.write(&sample_event("e1"))?;
+            sink.write(&sample_event("e2"))?;
+            if sink.write(&sample_event("e3")).is_ok() {
+                return Err(std::io::Error::other(
+                    "expected overflow_policy=Error to reject write when full",
+                ));
+            }
+            sink.close()
+        }),
+    );
+
+    // 24. Block overflow policy
+    results.insert(
+        "overflow_block".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/overflow-block"))
+                .with_batch_size(10)
+                .with_flush_interval_ms(0)
+                .with_max_queue_size(2)
+                .with_overflow_policy(BackpressurePolicy::Block)
+                .with_block_timeout_ms(50);
+            for name in ["bk1", "bk2", "bk3"] {
+                sink.write(&sample_event(name))?;
+            }
+            sink.close()
+        }),
+    );
+
+    // 25. Bounded jitter backoff
+    results.insert(
+        "bounded_jitter".to_string(),
+        run_scenario(|| {
+            let sink = HttpBatchSink::new(format!("{base_url}/v1/events/jitter"))
+                .with_batch_size(1)
+                .with_max_retries(3)
+                .with_base_delay_ms(40)
+                .with_max_delay_ms(120);
+            sink.write(&sample_event("jitter.test"))?;
             sink.close()
         }),
     );

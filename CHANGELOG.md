@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/0.2.0/).
 ## [Unreleased]
 
 ### Breaking Changes
+- **Go SDK (`httpbatch.New`) Canonical Transport Defaults**: `httpbatch.New` now aligns with canonical Loza HTTP batch transport defaults: `5s` flush interval (was `1s`), gzip compression enabled by default (was disabled), canonical JSON ingest envelope by default (was NDJSON), `8192` default buffer capacity (was `10000`), and automatic retry transport enabled by default. Callers requiring the previous wire format or retry behavior can opt in explicitly via `NDJSON: true`, `DisableCompression: true`, or `DisableRetries: true`.
 - **Unified SDK Lifecycle Contract (Go, JavaScript/TypeScript, Python, Rust)**:
   - **Monotonic RFC 9562 UUIDv7 `event_id`s**: Python and Rust SDKs now generate standard 36-character monotonic RFC 9562 UUIDv7 strings for `event_id` instead of `evt_*`-prefixed IDs, matching Go and JavaScript/TypeScript. The `event.schema.json` and `event.strict.schema.json` schemas now enforce the UUIDv7 pattern on `event_id`. Custom test ID generator hooks remain supported.
   - **Post-`Finish` immutability**: Go, JavaScript/TypeScript, and Rust SDKs now reject mutations (attribute writes, checkpoints, timing handle starts/completions) after `Finish` with a typed closed-event error, matching Python. Double-`Finish` continues to return a typed already-finished error.

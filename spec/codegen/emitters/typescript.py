@@ -253,6 +253,10 @@ export const TRANSPORT_DEFAULTS = {{
   defaultBaseDelayMs: {transport["default_base_delay_ms"]},
   defaultMaxDelayMs: {transport["default_max_delay_ms"]},
   defaultTimeoutMs: {transport["default_timeout_ms"]},
+  defaultMaxQueueSize: {transport["default_max_queue_size"]},
+  defaultBlockTimeoutMs: {transport["default_block_timeout_ms"]},
+  overflowPolicies: [{_ts_string_array(transport["overflow_policies"])}],
+  backoffJitterRatio: {transport["backoff_jitter_ratio"]},
   retryableHttpStatuses: new Set<number>([{", ".join(str(s) for s in retryable_statuses)}]),
   quarantinedPartialPolicy: {json.dumps(transport["quarantined_partial_policy"])},
 }} as const;

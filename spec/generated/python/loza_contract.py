@@ -302,6 +302,15 @@ CONTRACT: dict[str, Any] = {
   "default_base_delay_ms": 100,
   "default_max_delay_ms": 30000,
   "default_timeout_ms": 5000,
+  "default_max_queue_size": 8192,
+  "default_block_timeout_ms": 1000,
+  "overflow_policies": [
+  "drop-oldest",
+  "drop-newest",
+  "block",
+  "error"
+],
+  "backoff_jitter_ratio": 0.25,
   "retryable_http_statuses": [
   429,
   503
@@ -499,6 +508,10 @@ DEFAULT_TOTAL_ATTEMPTS: int = TRANSPORT_DEFAULTS['default_total_attempts']
 DEFAULT_BASE_DELAY_MS: int = TRANSPORT_DEFAULTS['default_base_delay_ms']
 DEFAULT_MAX_DELAY_MS: int = TRANSPORT_DEFAULTS['default_max_delay_ms']
 DEFAULT_TIMEOUT_MS: int = TRANSPORT_DEFAULTS['default_timeout_ms']
+DEFAULT_MAX_QUEUE_SIZE: int = TRANSPORT_DEFAULTS['default_max_queue_size']
+DEFAULT_BLOCK_TIMEOUT_MS: int = TRANSPORT_DEFAULTS['default_block_timeout_ms']
+OVERFLOW_POLICIES: set[str] = set(TRANSPORT_DEFAULTS['overflow_policies'])
+BACKOFF_JITTER_RATIO: float = TRANSPORT_DEFAULTS['backoff_jitter_ratio']
 RETRYABLE_HTTP_STATUSES: set[int] = set(TRANSPORT_DEFAULTS['retryable_http_statuses'])
 ALLOWED_TOP_LEVEL_FIELDS = set(CONTRACT['allowed_top_level_fields'])
 CANONICAL_FIELDS = set(CONTRACT['canonical_fields'])

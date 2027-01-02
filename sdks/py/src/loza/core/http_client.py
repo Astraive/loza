@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import random
 import socket
 import time
 import urllib.request
@@ -15,6 +16,7 @@ from urllib.parse import quote, urlencode, urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from ..generated.spec_contract import (
+    BACKOFF_JITTER_RATIO,
     CollectorResponse,
     DEFAULT_MAX_RETRIES,
     LOZA_INGEST_API_VERSION,
@@ -142,7 +144,9 @@ def _extract_retry_after_seconds(headers_obj: Any, parsed: CollectorResponse) ->
 def _retry_delay(attempt: int, base_delay: float, max_delay: float, retry_after: float | None = None) -> float:
     if retry_after is not None:
         return clamp_retry_delay_ms(retry_after * 1000.0, max_delay * 1000.0) / 1000.0
-    return min(max_delay, base_delay * (2**attempt))
+    exp_delay = min(max_delay, base_delay * (2**attempt))
+    jitter = exp_delay * BACKOFF_JITTER_RATIO * (random.random() * 2.0 - 1.0)
+    return max(0.0, min(max_delay, exp_delay + jitter))
 
 
 class CollectorClient:

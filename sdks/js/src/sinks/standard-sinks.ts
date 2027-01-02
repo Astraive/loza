@@ -16,7 +16,7 @@ import { SDK_VERSION } from '../config/version.ts';
 const gzipAsync = promisify(zlibGzip);
 
 /** Policy applied when the batch buffer reaches its configured capacity. */
-export type OverflowPolicy = 'drop-oldest' | 'drop-newest' | 'block';
+export type OverflowPolicy = 'drop-oldest' | 'drop-newest' | 'block' | 'error';
 
 /** Observable counters describing batch-buffer overflow. */
 export interface SinkMetrics {
@@ -275,10 +275,16 @@ export class HTTPBatchSink implements Sink {
     this.maxDelay = opts.maxDelay ?? TRANSPORT_DEFAULTS.defaultMaxDelayMs;
     this.enableCompression = opts.enableCompression ?? TRANSPORT_DEFAULTS.defaultCompression;
     this.ndjson = opts.ndjson ?? TRANSPORT_DEFAULTS.defaultNdjson;
-    const capacity = opts.maxQueueSize ?? opts.queueSize ?? 8192;
-    this.maxQueueSize = Number.isFinite(capacity) && capacity > 0 ? Math.floor(capacity) : 8192;
-    this.overflowPolicy = opts.overflowPolicy ?? 'drop-oldest';
-    this.blockTimeoutMs = opts.blockTimeoutMs ?? 1000;
+    const capacity = opts.maxQueueSize ?? opts.queueSize ?? TRANSPORT_DEFAULTS.defaultMaxQueueSize;
+    this.maxQueueSize = Number.isFinite(capacity) && capacity > 0
+      ? Math.floor(capacity)
+      : TRANSPORT_DEFAULTS.defaultMaxQueueSize;
+    const policy = opts.overflowPolicy ?? 'drop-oldest';
+    if (!(TRANSPORT_DEFAULTS.overflowPolicies as readonly string[]).includes(policy)) {
+      throw new Error(`invalid overflowPolicy ${JSON.stringify(policy)}; expected one of ${TRANSPORT_DEFAULTS.overflowPolicies.join(', ')}`);
+    }
+    this.overflowPolicy = policy;
+    this.blockTimeoutMs = opts.blockTimeoutMs ?? TRANSPORT_DEFAULTS.defaultBlockTimeoutMs;
     this.batchSize = opts.batchSize || TRANSPORT_DEFAULTS.defaultBatchSize;
     this.flushIntervalMs = opts.flushIntervalMs || TRANSPORT_DEFAULTS.defaultFlushIntervalMs;
     this.statsHandler = opts.statsHandler || null;
@@ -302,7 +308,10 @@ export class HTTPBatchSink implements Sink {
         this.buffer.push(encoded);
       }
     } else if (this.buffer.length >= this.maxQueueSize) {
-      if (this.overflowPolicy === 'drop-newest') {
+      if (this.overflowPolicy === 'error') {
+        this.recordDrop(1, 'overflow');
+        throw new Error('httpbatch buffer is full');
+      } else if (this.overflowPolicy === 'drop-newest') {
         this.recordDrop(1, 'overflow');
       } else {
         // drop-oldest: evict the oldest buffered event to make room.
@@ -373,7 +382,7 @@ export class HTTPBatchSink implements Sink {
       return 0;
     }
     const dropped = combined.length - this.maxQueueSize;
-    if (this.overflowPolicy === 'drop-newest') {
+    if (this.overflowPolicy === 'drop-newest' || this.overflowPolicy === 'error') {
       // Keep the oldest events (the failed batch and events buffered before it).
       combined.length = this.maxQueueSize;
     } else {
@@ -443,7 +452,7 @@ export class HTTPBatchSink implements Sink {
           if (classification.outcome === 'retryable' && attempt < this.retries) {
             const delay = rawRetryAfterMs !== null
               ? clampRetryDelayMs(rawRetryAfterMs, this.maxDelay)
-              : Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
+              : this.computeJitteredBackoff(attempt);
             await sleep(delay);
             continue;
           }
@@ -455,7 +464,7 @@ export class HTTPBatchSink implements Sink {
           )) throw err;
           lastError = err instanceof Error ? err : new Error(String(err));
           if (attempt < this.retries) {
-            await sleep(Math.min(this.baseDelay * 2 ** attempt, this.maxDelay));
+            await sleep(this.computeJitteredBackoff(attempt));
             continue;
           }
           throw new Error(`collector send failed: ${lastError.message}`);
@@ -516,6 +525,12 @@ export class HTTPBatchSink implements Sink {
         } catch { /* stats callbacks cannot break delivery */ }
       });
     }, this.flushIntervalMs);
+  }
+
+  private computeJitteredBackoff(attempt: number): number {
+    const expDelay = Math.min(this.baseDelay * 2 ** attempt, this.maxDelay);
+    const jitter = expDelay * TRANSPORT_DEFAULTS.backoffJitterRatio * (Math.random() * 2 - 1);
+    return Math.max(0, Math.min(this.maxDelay, expDelay + jitter));
   }
 
   private classifyOutcome(statusCode: number, response: CollectorResponse): 'success' | 'retryable' | 'permanent' {
