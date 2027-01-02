@@ -341,3 +341,100 @@ func TestWriterLoopAppenderConcurrentQueriesCheckpointAndParquetExport(t *testin
 		t.Fatalf("expected non-empty parquet file")
 	}
 }
+
+func TestWriterLoopAppenderIsolatesPoisonRowsAndRecoversWithZeroFlushInterval(t *testing.T) {
+	db := openRealDuckDB(t, 4)
+	mustExec(t, db, `CREATE TABLE events (event_id TEXT UNIQUE NOT NULL, status_code INTEGER, raw TEXT)`)
+
+	var (
+		dropMu    sync.Mutex
+		dropTotal int
+	)
+	rawSink, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		StoreRaw:        true,
+		RawColumn:       "raw",
+		BatchSize:       4,
+		FlushInterval:   0,
+		WriterLoop:      true,
+		UseAppender:     true,
+		WriterQueueSize: 16,
+		RetryBackoff:    10 * time.Millisecond,
+		Schema: map[string]string{
+			"event_id":    "event_id",
+			"status_code": "status_code",
+		},
+		OnDrop: func(dropped int, _ error) {
+			dropMu.Lock()
+			dropTotal += dropped
+			dropMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("new appender sink: %v", err)
+	}
+	s := rawSink.(*sink)
+
+	ctx := context.Background()
+	// Write a valid row followed by a type-conversion poison row (count < batchSize
+	// with FlushInterval == 0). The bounded retry timer must isolate the poison row
+	// automatically and commit the valid row without wedging WriteEvent.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-1","status_code":200}`), nil); err != nil {
+		t.Fatalf("write evt-1: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-bad-type","status_code":"not-an-int"}`), nil); err != nil {
+		t.Fatalf("write bad-type: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if s.DroppedEvents() >= 1 && rowCount(t, db) >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for appender poison isolation: drops=%d rows=%d", s.DroppedEvents(), rowCount(t, db))
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Flush must still surface lastDropErr until a subsequent healthy batch commits.
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("expected Flush to surface poison drop error before healthy batch")
+	}
+
+	// New WriteEvent calls must not be blocked; exercise UNIQUE constraint poison
+	// row alongside valid rows as well.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-2","status_code":201}`), nil); err != nil {
+		t.Fatalf("WriteEvent should not be blocked after poison isolation: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-1","status_code":202}`), nil); err != nil {
+		t.Fatalf("write duplicate evt-1: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-3","status_code":203}`), nil); err != nil {
+		t.Fatalf("write evt-3: %v", err)
+	}
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("expected Flush to surface duplicate key poison drop error")
+	}
+	assertRowCount(t, db, 3)
+
+	dropMu.Lock()
+	gotDrops := dropTotal
+	dropMu.Unlock()
+	if gotDrops != 2 || s.DroppedEvents() != 2 {
+		t.Fatalf("expected 2 poison drops, got callback=%d metric=%d", gotDrops, s.DroppedEvents())
+	}
+
+	// A subsequent healthy batch commits (using reopened appender) and clears lastDropErr.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-4","status_code":204}`), nil); err != nil {
+		t.Fatalf("write evt-4: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("Flush after healthy batch should succeed, got: %v", err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close after healthy batch should succeed, got: %v", err)
+	}
+	assertRowCount(t, db, 4)
+}

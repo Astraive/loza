@@ -43,6 +43,70 @@ func retrySleep(base time.Duration) time.Duration {
 	return base + time.Duration(rand.Int63n(int64(base/2)))
 }
 
+const maxWriterRetryBackoff = 5 * time.Second
+
+type writerRetryScheduler struct {
+	base    time.Duration
+	max     time.Duration
+	current time.Duration
+	timer   *time.Timer
+	active  bool
+}
+
+func newWriterRetryScheduler(base time.Duration) *writerRetryScheduler {
+	if base <= 0 {
+		base = 50 * time.Millisecond
+	}
+	maxBackoff := maxWriterRetryBackoff
+	if base > maxBackoff {
+		maxBackoff = base
+	}
+	return &writerRetryScheduler{
+		base: base,
+		max:  maxBackoff,
+	}
+}
+
+func (r *writerRetryScheduler) schedule() {
+	if !r.active {
+		r.current = r.base
+		r.active = true
+	} else {
+		next := r.current * 2
+		if next <= 0 || next > r.max {
+			next = r.max
+		}
+		r.current = next
+	}
+	delay := retrySleep(r.current)
+	if r.timer == nil {
+		r.timer = time.NewTimer(delay)
+		return
+	}
+	r.timer.Reset(delay)
+}
+
+func (r *writerRetryScheduler) reset() {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.active = false
+	r.current = 0
+}
+
+func (r *writerRetryScheduler) C() <-chan time.Time {
+	if !r.active || r.timer == nil {
+		return nil
+	}
+	return r.timer.C
+}
+
+func (r *writerRetryScheduler) stop() {
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+}
+
 // Config controls DuckDB sink behavior.
 type Config struct {
 	// DB can be supplied by caller. If nil, New opens a DB using Driver and DSN.
@@ -117,17 +181,17 @@ type sink struct {
 	appenderColMap  []int
 
 	mu              sync.Mutex
-	writeMu         sync.RWMutex
+	inFlight        sync.WaitGroup
 	flushMu         chan struct{}
 	buffer          [][]any
 	maxRetained     int
 	closed          bool
-	closedFlag      atomic.Bool
 	lastErr         error
 	lastDropErr     error
 	hasErr          atomic.Bool
 	workerErr       error
 	droppedEvents   atomic.Int64
+	closingCh       chan struct{}
 	stopCh          chan struct{}
 	workerDone      chan struct{}
 	stopWG          sync.WaitGroup
@@ -235,6 +299,7 @@ func New(cfg Config) (collectorevent.Sink, error) {
 		batchSize:       cfg.BatchSize,
 		flushEvery:      cfg.FlushInterval,
 		flushMu:         make(chan struct{}, 1),
+		closingCh:       make(chan struct{}),
 		stopCh:          make(chan struct{}),
 		lifecycleCtx:    lifecycleCtx,
 		lifecycleCancel: lifecycleCancel,
@@ -312,10 +377,20 @@ func (s *sink) DroppedEvents() int64 {
 	return s.droppedEvents.Load()
 }
 
-func (s *sink) acquireFlush(ctx context.Context) error {
+func (s *sink) acquireFlush(ctx context.Context, closing bool) error {
+	if closing || s.closingCh == nil {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case s.flushMu <- struct{}{}:
+			return nil
+		}
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-s.closingCh:
+		return errors.New("duckdb sink closed")
 	case s.flushMu <- struct{}{}:
 		return nil
 	}
@@ -349,6 +424,29 @@ func (s *sink) setFlushErr(flushErr, dropErr error) {
 	}
 	s.hasErr.Store(true)
 	s.mu.Unlock()
+}
+
+func (s *sink) setPoisonDropErr(dropErr error) {
+	s.mu.Lock()
+	s.lastErr = nil
+	if dropErr != nil {
+		if s.lastDropErr != nil {
+			s.lastDropErr = errors.Join(s.lastDropErr, dropErr)
+		} else {
+			s.lastDropErr = dropErr
+		}
+	}
+	// Do not block new WriteEvent calls when no retained rows remain pending
+	// retry (unless the worker itself exited with an error).
+	s.hasErr.Store(s.workerErr != nil)
+	s.mu.Unlock()
+}
+
+func (s *sink) getLastDropErr() error {
+	s.mu.Lock()
+	err := s.lastDropErr
+	s.mu.Unlock()
+	return err
 }
 
 func (s *sink) clearFlushErr() {
@@ -434,12 +532,9 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		return err
 	}
 
-	s.writeMu.RLock()
-	defer s.writeMu.RUnlock()
-
 	if s.writerLoop {
-		if s.closedFlag.Load() {
-			s.mu.Lock()
+		s.mu.Lock()
+		if s.closed {
 			err := s.workerErr
 			s.mu.Unlock()
 			if err != nil {
@@ -447,22 +542,24 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			}
 			return errors.New("duckdb sink closed")
 		}
-		if s.hasErr.Load() {
-			s.mu.Lock()
-			if s.workerErr != nil {
-				err := s.workerErr
-				s.mu.Unlock()
-				return err
-			}
+		if s.workerErr != nil {
+			err := s.workerErr
+			s.mu.Unlock()
+			return err
+		}
+		if s.lastErr != nil {
 			pendingErr := s.stickyErrLocked()
 			s.mu.Unlock()
-			if pendingErr != nil {
-				return pendingErr
-			}
+			return pendingErr
 		}
+		s.inFlight.Add(1)
+		s.mu.Unlock()
+		defer s.inFlight.Done()
 
 		select {
 		case <-s.workerDone:
+			return s.getWorkerErr()
+		case <-s.closingCh:
 			return s.getWorkerErr()
 		default:
 		}
@@ -471,6 +568,8 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.workerDone:
+			return s.getWorkerErr()
+		case <-s.closingCh:
 			return s.getWorkerErr()
 		case <-s.stopCh:
 			return s.getWorkerErr()
@@ -485,7 +584,9 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 			s.mu.Unlock()
 			return errors.New("duckdb sink closed")
 		}
+		s.inFlight.Add(1)
 		s.mu.Unlock()
+		defer s.inFlight.Done()
 		return s.execDirect(ctx, args)
 	}
 
@@ -496,6 +597,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		s.mu.Unlock()
 		return errors.New("duckdb sink closed")
 	}
+	s.inFlight.Add(1)
 	pendingErr = s.stickyErrLocked()
 	s.buffer = append(s.buffer, args)
 	if len(s.buffer) >= s.batchSize {
@@ -503,6 +605,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 		s.buffer = nil
 	}
 	s.mu.Unlock()
+	defer s.inFlight.Done()
 
 	// Always persist a detached full batch, even when an earlier background
 	// error is pending. Returning before execBatch would silently drop those
@@ -510,7 +613,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	if len(batch) == 0 {
 		return pendingErr
 	}
-	if err := s.acquireFlush(ctx); err != nil {
+	if err := s.acquireFlush(ctx, true); err != nil {
 		// The batch was already detached from s.buffer. Restore it so the
 		// events are not silently lost when the flush lock cannot be acquired
 		// (for example, ctx canceled while waiting on flushMu). Keep the batch
@@ -534,9 +637,6 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 }
 
 func (s *sink) Flush(ctx context.Context) error {
-	s.writeMu.RLock()
-	defer s.writeMu.RUnlock()
-
 	if s.writerLoop {
 		s.mu.Lock()
 		if s.workerErr != nil {
@@ -549,10 +649,14 @@ func (s *sink) Flush(ctx context.Context) error {
 			s.mu.Unlock()
 			return pendingErr
 		}
+		s.inFlight.Add(1)
 		s.mu.Unlock()
+		defer s.inFlight.Done()
 
 		select {
 		case <-s.workerDone:
+			return s.getWorkerErr()
+		case <-s.closingCh:
 			return s.getWorkerErr()
 		default:
 		}
@@ -562,6 +666,8 @@ func (s *sink) Flush(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.workerDone:
+			return s.getWorkerErr()
+		case <-s.closingCh:
 			return s.getWorkerErr()
 		case <-s.stopCh:
 			return s.getWorkerErr()
@@ -578,6 +684,13 @@ func (s *sink) Flush(ctx context.Context) error {
 			return ctx.Err()
 		case err := <-ack:
 			return err
+		case <-s.closingCh:
+			select {
+			case err := <-ack:
+				return err
+			default:
+				return s.getWorkerErr()
+			}
 		case <-s.workerDone:
 			select {
 			case err := <-ack:
@@ -594,7 +707,9 @@ func (s *sink) Flush(ctx context.Context) error {
 		s.mu.Unlock()
 		return pendingErr
 	}
+	s.inFlight.Add(1)
 	s.mu.Unlock()
+	defer s.inFlight.Done()
 
 	return s.flushSync(ctx, false)
 }
@@ -605,7 +720,7 @@ func (s *sink) flushSync(ctx context.Context, closing bool) error {
 }
 
 func (s *sink) flushSyncInternal(ctx context.Context, closing bool) (pendingErr, writeErr error) {
-	if err := s.acquireFlush(ctx); err != nil {
+	if err := s.acquireFlush(ctx, closing); err != nil {
 		return nil, err
 	}
 	defer s.releaseFlush()
@@ -640,25 +755,24 @@ func (s *sink) Close(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	s.writeMu.Lock()
 	s.mu.Lock()
 	if s.closed {
 		workerErr := s.workerErr
 		s.mu.Unlock()
-		s.writeMu.Unlock()
 		return workerErr
 	}
 	s.closed = true
-	s.closedFlag.Store(true)
+	if s.closingCh != nil {
+		close(s.closingCh)
+	}
 	s.mu.Unlock()
 
-	close(s.stopCh)
-	s.writeMu.Unlock()
-
-	waitDone := make(chan struct{})
+	// Phase 1: Wait for in-flight WriteEvent/Flush callers to finish before
+	// closing stopCh so no acknowledged event can be orphaned in writerCh.
+	inFlightDone := make(chan struct{})
 	go func() {
-		s.stopWG.Wait()
-		close(waitDone)
+		s.inFlight.Wait()
+		close(inFlightDone)
 	}()
 
 	var (
@@ -666,16 +780,39 @@ func (s *sink) Close(ctx context.Context) error {
 		closeCtxErr error
 	)
 	select {
-	case <-waitDone:
-		s.lifecycleCancel()
+	case <-inFlightDone:
 	default:
 		select {
-		case <-waitDone:
-			s.lifecycleCancel()
+		case <-inFlightDone:
 		case <-ctx.Done():
 			timedOut = true
 			closeCtxErr = ctx.Err()
 			s.lifecycleCancel()
+		}
+	}
+
+	// Phase 2: Signal background workers to drain and exit.
+	close(s.stopCh)
+
+	waitDone := make(chan struct{})
+	go func() {
+		s.stopWG.Wait()
+		close(waitDone)
+	}()
+
+	if !timedOut {
+		select {
+		case <-waitDone:
+			s.lifecycleCancel()
+		default:
+			select {
+			case <-waitDone:
+				s.lifecycleCancel()
+			case <-ctx.Done():
+				timedOut = true
+				closeCtxErr = ctx.Err()
+				s.lifecycleCancel()
+			}
 		}
 	}
 
@@ -709,9 +846,10 @@ func (s *sink) Close(ctx context.Context) error {
 	}
 	if s.ownsDB && s.db != nil {
 		if timedOut {
-			// Do not close s.db while a timed-out background worker is still
-			// using it; defer closure until all workers have exited.
+			// Do not close s.db while timed-out in-flight callers or background
+			// workers are still using it; defer closure until both finish.
 			go func() {
+				<-inFlightDone
 				<-waitDone
 				_ = s.db.Close()
 			}()
@@ -765,22 +903,72 @@ func (s *sink) writerWorker() {
 		defer ticker.Stop()
 	}
 
+	retry := newWriterRetryScheduler(s.retryBackoff)
+	defer retry.stop()
+
 	batch := make([][]any, 0, s.batchSize)
 	flushBatch := func() error {
 		if len(batch) == 0 {
+			retry.reset()
 			return nil
 		}
 		ctx, cancel := context.WithTimeout(s.lifecycleCtx, s.writeTimeout)
 		err := s.execBatchPrepared(ctx, s.writerStmt, batch)
+		if err != nil && isPoisonRowError(err) {
+			var (
+				remaining    [][]any
+				poisonCount  int
+				poisonErr    error
+				nonPoisonErr error
+			)
+			if len(batch) == 1 {
+				poisonCount = 1
+				poisonErr = err
+			} else {
+				remaining, poisonCount, poisonErr, nonPoisonErr = s.isolatePoisonRows(
+					ctx,
+					batch,
+					func(rowCtx context.Context, row []any) error {
+						return s.execBatchPrepared(rowCtx, s.writerStmt, [][]any{row})
+					},
+				)
+			}
+			cancel()
+			poisonDropErr := s.recordDrop(poisonCount, poisonErr)
+			if nonPoisonErr == nil && len(remaining) == 0 {
+				batch = batch[:0]
+				retry.reset()
+				s.setPoisonDropErr(poisonDropErr)
+				return poisonDropErr
+			}
+			var retainDropped int
+			remaining, retainDropped = capRetained(remaining, s.maxRetained)
+			batch = remaining
+			retainDropErr := s.recordDrop(retainDropped, nonPoisonErr)
+			dropErr := errors.Join(poisonDropErr, retainDropErr)
+			s.setFlushErr(nonPoisonErr, dropErr)
+			if len(batch) > 0 {
+				retry.schedule()
+			} else {
+				retry.reset()
+			}
+			return errors.Join(nonPoisonErr, dropErr)
+		}
 		cancel()
 		if err != nil {
 			var dropped int
 			batch, dropped = capRetained(batch, s.maxRetained)
 			dropErr := s.recordDrop(dropped, err)
 			s.setFlushErr(err, dropErr)
+			if len(batch) > 0 {
+				retry.schedule()
+			} else {
+				retry.reset()
+			}
 			return errors.Join(err, dropErr)
 		}
 		batch = batch[:0]
+		retry.reset()
 		s.clearFlushErr()
 		return nil
 	}
@@ -801,7 +989,7 @@ func (s *sink) writerWorker() {
 				case args := <-s.writerCh:
 					batch = append(batch, args)
 					if len(batch) >= s.batchSize && !flushFailed {
-						if err := flushBatch(); err != nil {
+						if err := flushBatch(); err != nil && len(batch) > 0 {
 							flushFailed = true
 						}
 					}
@@ -829,8 +1017,10 @@ func (s *sink) writerWorker() {
 					if len(batch) >= s.batchSize && !flushFailed {
 						if err := flushBatch(); err != nil {
 							flushErr = errors.Join(flushErr, err)
-							flushFailed = true
-							break drainFlush
+							if len(batch) > 0 {
+								flushFailed = true
+								break drainFlush
+							}
 						}
 					}
 				default:
@@ -842,8 +1032,13 @@ func (s *sink) writerWorker() {
 					flushErr = errors.Join(flushErr, err)
 				}
 			}
+			if flushErr == nil {
+				flushErr = s.getLastDropErr()
+			}
 			ack <- flushErr
 		case <-tick:
+			_ = flushBatch()
+		case <-retry.C():
 			_ = flushBatch()
 		}
 	}
@@ -996,6 +1191,9 @@ func (s *sink) writerWorkerAppender() {
 		defer ticker.Stop()
 	}
 
+	retry := newWriterRetryScheduler(s.retryBackoff)
+	defer retry.stop()
+
 	dargs := make([]driver.Value, s.appenderNumCols)
 	pending := make([][]any, 0, s.batchSize)
 	count := 0
@@ -1037,12 +1235,27 @@ func (s *sink) writerWorkerAppender() {
 		}
 		mapAppenderArgs(dargs, args, s.appenderColMap)
 		if err := appender.AppendRow(dargs...); err != nil {
+			// Closing the appender flushes any previously accepted rows in
+			// pending[:len(pending)-1]. If Close succeeds, those prior rows are
+			// already committed, so retain only the rejected row to avoid
+			// re-inserting or falsely flagging already-committed rows.
+			var closeErr error
+			if appender != nil {
+				closeErr = appender.Close()
+				appender = nil
+			}
+			if closeErr == nil && len(pending) > 1 {
+				pending = pending[len(pending)-1:]
+			}
+			needsReplay = true
+			if app, openErr := openAppender(); openErr == nil {
+				appender = app
+			}
 			var dropped int
 			pending, dropped = capRetained(pending, s.maxRetained)
 			count = len(pending)
 			dropErr := s.recordDrop(dropped, err)
 			s.setFlushErr(err, dropErr)
-			_ = recreateAppender()
 			return errors.Join(err, dropErr)
 		}
 		return nil
@@ -1050,6 +1263,7 @@ func (s *sink) writerWorkerAppender() {
 
 	flushBatch := func() error {
 		if count == 0 {
+			retry.reset()
 			return nil
 		}
 		if !needsReplay && appender != nil {
@@ -1057,6 +1271,7 @@ func (s *sink) writerWorkerAppender() {
 			if err == nil {
 				pending = pending[:0]
 				count = 0
+				retry.reset()
 				s.clearFlushErr()
 				return nil
 			}
@@ -1088,6 +1303,7 @@ func (s *sink) writerWorkerAppender() {
 				pending = pending[:0]
 				count = 0
 				needsReplay = false
+				retry.reset()
 				s.clearFlushErr()
 				return nil
 			}
@@ -1097,6 +1313,54 @@ func (s *sink) writerWorkerAppender() {
 
 		ctx, cancel := context.WithTimeout(s.lifecycleCtx, s.writeTimeout)
 		err := s.execBatchOnConn(ctx, conn, pending)
+		if err != nil && isPoisonRowError(err) {
+			var (
+				remaining    [][]any
+				poisonCount  int
+				poisonErr    error
+				nonPoisonErr error
+			)
+			if len(pending) == 1 {
+				poisonCount = 1
+				poisonErr = err
+			} else {
+				remaining, poisonCount, poisonErr, nonPoisonErr = s.isolatePoisonRows(
+					ctx,
+					pending,
+					func(rowCtx context.Context, row []any) error {
+						return s.execBatchOnConn(rowCtx, conn, [][]any{row})
+					},
+				)
+			}
+			cancel()
+			poisonDropErr := s.recordDrop(poisonCount, poisonErr)
+			if nonPoisonErr == nil && len(remaining) == 0 {
+				pending = pending[:0]
+				count = 0
+				needsReplay = false
+				retry.reset()
+				s.setPoisonDropErr(poisonDropErr)
+				if s.lifecycleCtx.Err() == nil {
+					if app, openErr := openAppender(); openErr == nil {
+						appender = app
+					}
+				}
+				return poisonDropErr
+			}
+			var retainDropped int
+			remaining, retainDropped = capRetained(remaining, s.maxRetained)
+			pending = remaining
+			count = len(pending)
+			retainDropErr := s.recordDrop(retainDropped, nonPoisonErr)
+			dropErr := errors.Join(poisonDropErr, retainDropErr)
+			s.setFlushErr(nonPoisonErr, dropErr)
+			if count > 0 {
+				retry.schedule()
+			} else {
+				retry.reset()
+			}
+			return errors.Join(nonPoisonErr, dropErr)
+		}
 		cancel()
 		if err != nil {
 			var dropped int
@@ -1104,11 +1368,17 @@ func (s *sink) writerWorkerAppender() {
 			count = len(pending)
 			dropErr := s.recordDrop(dropped, err)
 			s.setFlushErr(err, dropErr)
+			if count > 0 {
+				retry.schedule()
+			} else {
+				retry.reset()
+			}
 			return errors.Join(err, dropErr)
 		}
 		pending = pending[:0]
 		count = 0
 		needsReplay = false
+		retry.reset()
 		s.clearFlushErr()
 		if s.lifecycleCtx.Err() == nil {
 			if app, openErr := openAppender(); openErr == nil {
@@ -1134,7 +1404,7 @@ func (s *sink) writerWorkerAppender() {
 				case args := <-s.writerCh:
 					_ = appendOne(args)
 					if count >= s.batchSize && !flushFailed {
-						if err := flushBatch(); err != nil {
+						if err := flushBatch(); err != nil && count > 0 {
 							flushFailed = true
 						}
 					}
@@ -1146,8 +1416,12 @@ func (s *sink) writerWorkerAppender() {
 				}
 			}
 		case args := <-s.writerCh:
-			if err := appendOne(args); err == nil && count >= s.batchSize {
-				_ = flushBatch()
+			if err := appendOne(args); err == nil {
+				if count >= s.batchSize {
+					_ = flushBatch()
+				}
+			} else if count > 0 {
+				retry.schedule()
 			}
 		case ack := <-s.flushCh:
 			var flushErr error
@@ -1163,8 +1437,10 @@ func (s *sink) writerWorkerAppender() {
 					if count >= s.batchSize && !flushFailed {
 						if err := flushBatch(); err != nil {
 							flushErr = errors.Join(flushErr, err)
-							flushFailed = true
-							break drainAppenderFlush
+							if count > 0 {
+								flushFailed = true
+								break drainAppenderFlush
+							}
 						}
 					}
 				default:
@@ -1176,8 +1452,13 @@ func (s *sink) writerWorkerAppender() {
 					flushErr = errors.Join(flushErr, err)
 				}
 			}
+			if flushErr == nil {
+				flushErr = s.getLastDropErr()
+			}
 			ack <- flushErr
 		case <-tick:
+			_ = flushBatch()
+		case <-retry.C():
 			_ = flushBatch()
 		}
 	}
@@ -1375,6 +1656,75 @@ func isRetryableError(err error) bool {
 		strings.Contains(msg, "locked") ||
 		strings.Contains(msg, "timeout") ||
 		strings.Contains(msg, "temporar")
+}
+
+// isPoisonRowError reports whether err is a deterministic row-level data or
+// constraint violation (unique, not-null, check, foreign key, or type
+// conversion error) that will fail every batch transaction until the offending
+// row is isolated. Non-poison outages (permanent write failure, disk full,
+// lock/timeout, cancellation, I/O errors) always return false.
+func isPoisonRowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if isRetryableError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "no space") ||
+		strings.Contains(msg, "disk full") ||
+		strings.Contains(msg, "out of memory") ||
+		strings.Contains(msg, "read-only") ||
+		strings.Contains(msg, "readonly") ||
+		strings.Contains(msg, "i/o error") ||
+		strings.Contains(msg, "connection") {
+		return false
+	}
+	return strings.Contains(msg, "constraint error") ||
+		strings.Contains(msg, "constraint failed") ||
+		strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "primary key constraint") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "not null constraint") ||
+		strings.Contains(msg, "check constraint") ||
+		strings.Contains(msg, "foreign key constraint") ||
+		strings.Contains(msg, "conversion error") ||
+		strings.Contains(msg, "could not convert") ||
+		strings.Contains(msg, "cannot convert") ||
+		strings.Contains(msg, "datatype mismatch") ||
+		strings.Contains(msg, "type mismatch") ||
+		strings.Contains(msg, "out of range error") ||
+		strings.Contains(msg, "invalid input error")
+}
+
+func (s *sink) isolatePoisonRows(
+	ctx context.Context,
+	rows [][]any,
+	execOne func(context.Context, []any) error,
+) (remaining [][]any, poisonCount int, poisonErr error, nonPoisonErr error) {
+	for i, row := range rows {
+		if ctx.Err() != nil {
+			remaining = append(remaining, rows[i:]...)
+			return remaining, poisonCount, poisonErr, ctx.Err()
+		}
+		err := execOne(ctx, row)
+		if err == nil {
+			continue
+		}
+		if isPoisonRowError(err) {
+			poisonCount++
+			if poisonErr == nil {
+				poisonErr = err
+			}
+			continue
+		}
+		remaining = append(remaining, rows[i:]...)
+		return remaining, poisonCount, poisonErr, err
+	}
+	return nil, poisonCount, poisonErr, nil
 }
 
 func quoteTableName(table string) (string, error) {
