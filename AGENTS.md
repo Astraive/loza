@@ -14,6 +14,18 @@ Run unit tests from the respective module directory:
   ```bash
   cd cortex && go test ./...
   ```
+- **Cortex Match (Rust FFI)** (`.github/workflows/collector-ci.yml`):
+  ```bash
+  cd cortex/crates/cortex-match && cargo build --all-targets && cargo test
+  ```
+- **Benchmark Harness Tests** (`.github/workflows/collector-ci.yml`):
+  ```bash
+  python -m pytest -q bench/tests bench/lib
+  ```
+- **Stress Tool** (`.github/workflows/scripts-ci.yml`):
+  ```bash
+  cd tools/stress && go build ./... && go test -race ./...
+  ```
 - **CLI** (`.github/workflows/cli-ci.yml`):
   ```bash
   cd cli && go test ./...
@@ -87,6 +99,22 @@ done
 for mod in . src/middleware src/integrations bench tests/integration examples/httpbatch-to-collector; do
   (cd "$mod" && go test ./... -count=1 -race) || exit 1
 done
+```
+
+Run the Go quickstart and verification matrix unit tests (also in `.github/workflows/sdks-go.yml`):
+
+```bash
+cd examples/quickstart/go && go build ./... && go test -race ./...
+python -m pytest -q tests/integration/test_verification_matrix.py tests/integration/test_verification_matrix_ports.py
+```
+
+## JavaScript SDK & Quickstart (`sdks/js`, `examples/quickstart/js`)
+
+Verify the JavaScript quickstart compiles cleanly against the local SDK build (matches `.github/workflows/sdks-js.yml`):
+
+```bash
+cd sdks/js && bun install --frozen-lockfile && bun run build
+cd ../../examples/quickstart/js && bun install --frozen-lockfile && bun build src/main.ts --target=bun --outdir /tmp/quickstart-js-dist
 ```
 
 ## Python Static Analysis & Quality Gates
@@ -171,6 +199,12 @@ cargo test --all-features --all-targets
 - All 50 test files in `sdks/rs/tests/` are discovered automatically.
 - The 10 live collector tests in `sdks/rs/tests/collector_e2e.rs` are marked with `#[ignore]` and skipped by default unless explicitly invoked with `-- --ignored` and the required collector environment variables (`LOZA_TEST_COLLECTOR_URL`, `LOZA_API_KEY`).
 
+Verify the Rust quickstart builds cleanly (matches `.github/workflows/sdks-rs.yml`):
+
+```bash
+cd examples/quickstart/rs && cargo check --all-targets
+```
+
 ## Spec Python Unit Tests (`spec/tests`)
 
 Runs all Python unit tests under `spec/tests/` automatically (matches the `spec-unit-tests` job in `.github/workflows/spec-ci.yml`):
@@ -181,13 +215,13 @@ cd spec
 python -m pytest -q tests
 ```
 
-## Repository Scripts (`scripts`)
+## Repository Scripts, Tooling & Cross-SDK Equivalence (`scripts`, `tools`, `tests/cross-sdk-equivalence`)
 
-Runs all Python tests under `scripts/` automatically, including `scripts/test_ci_wrappers.py` and `scripts/tests/test_bump_version_lockfile.py` (matches `.github/workflows/scripts-ci.yml`):
+Runs all Python tests under `scripts/`, `tools/test_generate_parity_report.py`, and `tests/cross-sdk-equivalence/`, including `scripts/test_ci_wrappers.py` and `scripts/tests/test_bump_version_lockfile.py` (matches `.github/workflows/scripts-ci.yml`):
 
 ```bash
 python -m pip install pytest pyyaml
-python -m pytest -q scripts/
+python -m pytest -q scripts/ tools/test_generate_parity_report.py tests/cross-sdk-equivalence/
 ```
 
 ## Workflow Security Guardrail

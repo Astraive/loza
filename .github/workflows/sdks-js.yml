@@ -6,6 +6,7 @@ on:
     paths:
       - "sdks/js/**"
       - "clients/javascript/**"
+      - "examples/quickstart/js/**"
       - "spec/**"
       - ".github/workflows/sdks-js.yml"
   pull_request:
@@ -13,6 +14,7 @@ on:
     paths:
       - "sdks/js/**"
       - "clients/javascript/**"
+      - "examples/quickstart/js/**"
       - "spec/**"
       - ".github/workflows/sdks-js.yml"
   workflow_dispatch:
@@ -111,3 +113,35 @@ jobs:
 
       - name: Coverage
         run: bun run coverage
+
+  quickstart-js:
+    name: Quickstart (JS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Cache Bun dependencies
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-quickstart-js-${{ hashFiles('sdks/js/bun.lock', 'examples/quickstart/js/bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-quickstart-js-
+
+      - name: Build JS SDK for local quickstart dependency
+        working-directory: sdks/js
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Install quickstart dependencies
+        working-directory: examples/quickstart/js
+        run: bun install --frozen-lockfile
+
+      - name: Compile quickstart entrypoint
+        working-directory: examples/quickstart/js
+        run: bun build src/main.ts --target=bun --outdir /tmp/quickstart-js-dist
