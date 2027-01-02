@@ -27,6 +27,8 @@ fn start_server() -> (String, std::sync::mpsc::Sender<()>) {
                 let path = parts.get(1).copied().unwrap_or("/");
                 let (status, body) = match (method, path) {
                     ("GET", "/health") => ("200 OK", r#"{"status":"ok"}"#),
+                    ("GET", "/ready") => ("200 OK", r#"{"status":"ready"}"#),
+                    ("GET", "/version") => ("200 OK", r#"{"version":"0.4.1"}"#),
                     ("POST", "/validate") => ("200 OK", r#"{"valid":true}"#),
                     ("POST", "/events") => ("200 OK", r#"{"accepted":1,"rejected":0,"invalid":0}"#),
                     ("POST", "/query") => ("200 OK", r#"{"rows":[]}"#),
@@ -35,7 +37,10 @@ fn start_server() -> (String, std::sync::mpsc::Sender<()>) {
                     ("POST", "/replay") => ("202 Accepted", r#"{"replayed":1}"#),
                     ("GET", p) if p.starts_with("/dlq?") => ("200 OK", r#"{"events":[]}"#),
                     ("GET", p) if p.starts_with("/dlq/") => ("200 OK", r#"{"entry":{}}"#),
-                    ("POST", "/dlq/replay") => ("200 OK", r#"{"replayed":1}"#),
+                    ("POST", "/dlq/replay") => ("200 OK", r#"{"replayed":2}"#),
+                    ("POST", p) if p.starts_with("/dlq/") && p.ends_with("/replay") => {
+                        ("200 OK", r#"{"replayed":1}"#)
+                    }
                     ("POST", "/keys") => ("201 Created", r#"{"id":"k_1"}"#),
                     ("DELETE", p) if p.starts_with("/keys/") => ("200 OK", r#"{"revoked":true}"#),
                     ("POST", p) if p.starts_with("/keys/") && p.ends_with("/rotate") => {
@@ -88,6 +93,8 @@ fn collector_and_cortex_client_families_work() {
     assert_eq!(collector.query("select 1").unwrap().status_code, 200);
     assert_eq!(collector.tail(10).unwrap().status_code, 200);
     assert_eq!(collector.delete("evt_1").unwrap().status_code, 200);
+    assert_eq!(collector.delete_by_tenant("t_1").unwrap().status_code, 200);
+    assert_eq!(collector.delete_by_user("u_1").unwrap().status_code, 200);
     assert_eq!(
         collector
             .replay(&["evt_1".to_string()])
@@ -104,6 +111,7 @@ fn collector_and_cortex_client_families_work() {
             .status_code,
         200
     );
+    assert_eq!(collector.dlq_replay_all().unwrap().status_code, 200);
     assert_eq!(collector.keys_create("catalog").unwrap().status_code, 201);
     assert_eq!(collector.keys_revoke("key_1").unwrap().status_code, 200);
     assert_eq!(collector.keys_rotate("key_1").unwrap().status_code, 200);
@@ -138,6 +146,8 @@ fn collector_and_cortex_client_families_work() {
         200
     );
     assert_eq!(collector.health().unwrap().status_code, 200);
+    assert_eq!(collector.ready().unwrap().status_code, 200);
+    assert_eq!(collector.version().unwrap().status_code, 200);
     let _ = stop.send(());
 
     let cortex =

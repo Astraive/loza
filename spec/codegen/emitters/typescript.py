@@ -217,6 +217,7 @@ def render_typescript_contract(contract: dict[str, Any]) -> str:
     enums = contract["enums"]
     limits = contract["limits"]
     transport = contract["transport"]
+    collector_routes = contract["collector_routes"]
     canonical_fields = contract["canonical_fields"]
     top_level_fields = sorted(
         set(contract["allowed_top_level_fields"])
@@ -224,6 +225,10 @@ def render_typescript_contract(contract: dict[str, Any]) -> str:
     )
     collector_statuses = contract["collector_statuses"]
     retryable_statuses = transport["retryable_http_statuses"]
+    route_entries = "\n".join(
+        f"  {key}: {{ method: {json.dumps(spec['method'])}, path: {json.dumps(spec['path'])}, scope: {json.dumps(spec['scope'])} }},"
+        for key, spec in collector_routes["routes"].items()
+    )
 
     return f"""/**
  * LOZA Spec Contract — generated from spec/codegen/generate.py.
@@ -236,10 +241,24 @@ export const LOZA_INGEST_API_VERSION = {json.dumps(contract["api_version"])};
 export const MAX_EVENT_BYTES = {limits["max_event_size_bytes"]};
 export const MAX_BATCH_EVENTS = {limits["max_batch_events"]};
 export const MAX_BATCH_BYTES = {limits["max_batch_size_bytes"]};
+export const MAX_COLLECTOR_RESPONSE_BYTES = {limits["max_collector_response_bytes"]};
 export const MAX_ATTRS_DEPTH = {limits["max_attrs_depth"]};
 export const MAX_ATTR_KEY_LENGTH = {limits["max_attr_key_length"]};
 export const MAX_ATTR_VALUE_LENGTH = {limits["max_attr_value_length"]};
 export const MAX_ERROR_STACK_LENGTH = {limits["max_error_stack_length"]};
+export const COLLECTOR_SCOPE_PREFIX = {json.dumps(collector_routes["scope_prefix"])};
+
+export type CollectorRouteScope = 'dataRoute' | 'globalRoute' | 'public';
+
+export interface CollectorRoute {{
+  readonly method: string;
+  readonly path: string;
+  readonly scope: CollectorRouteScope;
+}}
+
+export const COLLECTOR_ROUTES = {{
+{route_entries}
+}} as const satisfies Record<string, CollectorRoute>;
 
 export const TRANSPORT_DEFAULTS = {{
   defaultContentType: {json.dumps(transport["default_content_type"])},

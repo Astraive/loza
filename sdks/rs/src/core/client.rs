@@ -158,7 +158,21 @@ impl HTTPClient {
                 headers.insert(name, value.to_string());
             }
         }
-        let body = response.into_string().map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        let max_bytes = crate::generated::spec_contract::MAX_COLLECTOR_RESPONSE_BYTES;
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response.into_reader(), (max_bytes as u64) + 1),
+            &mut bytes,
+        )
+        .map_err(io::Error::other)?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("response exceeds {max_bytes} bytes"),
+            ));
+        }
+        let body =
+            String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(HTTPResponse {
             status_code,
             headers,
@@ -379,7 +393,27 @@ impl CollectorHttpClient {
 
     /// Get the tail endpoint URL.
     pub fn tail_endpoint(&self) -> String {
-        format!("{}/tail", self.endpoint.trim_end_matches('/'))
+        let base = self.endpoint.trim_end_matches('/');
+        if let Some(collector) = &self.collector_name {
+            if let Ok(segment) = encode_path_segment(collector) {
+                return format!("{base}/collectors/{segment}/tail");
+            }
+        }
+        format!("{base}/tail")
+    }
+
+    fn route_path(
+        &self,
+        route: crate::generated::spec_contract::CollectorRoute,
+        resolved_path: &str,
+    ) -> Result<String, String> {
+        if route.scope == crate::generated::spec_contract::CollectorRouteScope::DataRoute {
+            if let Some(collector) = &self.collector_name {
+                let segment = encode_path_segment(collector)?;
+                return Ok(format!("/collectors/{segment}{resolved_path}"));
+            }
+        }
+        Ok(resolved_path.to_string())
     }
 
     /// Send an authenticated HTTP request to the collector.
@@ -442,122 +476,242 @@ impl CollectorHttpClient {
         })
     }
 
-    /// Validate events locally against the ingest envelope contract.
-    /// The collector does not expose a dedicated `/validate` endpoint.
+    /// Validate events against the collector's `/validate` endpoint.
     pub fn validate(&self, events: &[String]) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_VALIDATE;
         let envelope = self.try_envelope(events)?;
-        self.validate_envelope(&envelope)?;
-        Ok(CollectorResponse {
-            status_code: 200,
-            body: serde_json::json!({
-                "status": "accepted",
-                "valid": true
-            }),
-        })
+        let path = self.route_path(ROUTE_VALIDATE, ROUTE_VALIDATE.path)?;
+        self.request(ROUTE_VALIDATE.method, &path, Some(envelope))
     }
 
     /// Ingest events into the collector.
     pub fn ingest(&self, events: &[String]) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_INGEST;
         let envelope = self.try_envelope(events)?;
-        self.request("POST", "/events", Some(envelope))
+        let path = self.route_path(ROUTE_INGEST, ROUTE_INGEST.path)?;
+        self.request(ROUTE_INGEST.method, &path, Some(envelope))
     }
 
     /// Query events from the collector.
     pub fn query(&self, query: &str) -> Result<CollectorResponse, String> {
-        self.request("POST", "/query", Some(serde_json::json!({"query": query})))
+        use crate::generated::spec_contract::ROUTE_QUERY;
+        let path = self.route_path(ROUTE_QUERY, ROUTE_QUERY.path)?;
+        self.request(
+            ROUTE_QUERY.method,
+            &path,
+            Some(serde_json::json!({"query": query})),
+        )
     }
 
     /// Tail recent events from the collector.
     pub fn tail(&self, count: u32) -> Result<CollectorResponse, String> {
-        self.request("GET", &format!("/tail?limit={}", count), None)
+        use crate::generated::spec_contract::ROUTE_TAIL;
+        let path = self.route_path(ROUTE_TAIL, &format!("{}?limit={}", ROUTE_TAIL.path, count))?;
+        self.request(ROUTE_TAIL.method, &path, None)
     }
 
     /// Delete events from the collector by event ID.
     pub fn delete(&self, event_id: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_DELETE_EVENT;
         let segment = encode_path_segment(event_id)?;
-        self.request("DELETE", &format!("/events/{segment}"), None)
+        let path = self.route_path(ROUTE_DELETE_EVENT, &format!("/events/{segment}"))?;
+        self.request(ROUTE_DELETE_EVENT.method, &path, None)
     }
 
-    /// Replay events from the dead-letter queue.
+    /// Delete events from the collector by tenant ID.
+    pub fn delete_by_tenant(&self, tenant_id: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_DELETE_BY_TENANT;
+        let segment = encode_path_segment(tenant_id)?;
+        let path = self.route_path(
+            ROUTE_DELETE_BY_TENANT,
+            &format!("/events/by-tenant/{segment}"),
+        )?;
+        self.request(ROUTE_DELETE_BY_TENANT.method, &path, None)
+    }
+
+    /// Delete events from the collector by user ID.
+    pub fn delete_by_user(&self, user_id: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_DELETE_BY_USER;
+        let segment = encode_path_segment(user_id)?;
+        let path = self.route_path(ROUTE_DELETE_BY_USER, &format!("/events/by-user/{segment}"))?;
+        self.request(ROUTE_DELETE_BY_USER.method, &path, None)
+    }
+
+    /// Replay events through the collector.
     pub fn replay(&self, event_ids: &[String]) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_REPLAY;
+        let path = self.route_path(ROUTE_REPLAY, ROUTE_REPLAY.path)?;
         self.request(
-            "POST",
-            "/replay",
+            ROUTE_REPLAY.method,
+            &path,
             Some(serde_json::json!({"event_ids": event_ids})),
         )
     }
 
     /// List dead-letter queue entries.
     pub fn dlq_list(&self, limit: u32) -> Result<CollectorResponse, String> {
-        self.request("GET", &format!("/dlq?limit={}", limit), None)
+        use crate::generated::spec_contract::ROUTE_DLQ_LIST;
+        let path = self.route_path(
+            ROUTE_DLQ_LIST,
+            &format!("{}?limit={}", ROUTE_DLQ_LIST.path, limit),
+        )?;
+        self.request(ROUTE_DLQ_LIST.method, &path, None)
     }
 
     /// Read a dead-letter queue entry.
     pub fn dlq_read(&self, entry_id: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_DLQ_READ;
         let segment = encode_path_segment(entry_id)?;
-        self.request("GET", &format!("/dlq/{segment}"), None)
+        let path = self.route_path(ROUTE_DLQ_READ, &format!("/dlq/{segment}"))?;
+        self.request(ROUTE_DLQ_READ.method, &path, None)
     }
 
-    /// Replay specific dead-letter queue entries.
+    /// Replay specific dead-letter queue entries via `POST /dlq/{id}/replay`.
+    /// Never calls bulk `POST /dlq/replay`; use [`Self::dlq_replay_all`] for bulk replay.
     pub fn dlq_replay(&self, entry_ids: &[String]) -> Result<CollectorResponse, String> {
-        self.request(
-            "POST",
-            "/dlq/replay",
-            Some(serde_json::json!({"entry_ids": entry_ids})),
-        )
+        use crate::generated::spec_contract::ROUTE_DLQ_REPLAY;
+        if entry_ids.is_empty() {
+            return Err(
+                "dlq_replay requires at least one entry_id; use dlq_replay_all for bulk replay"
+                    .to_string(),
+            );
+        }
+        if entry_ids.len() == 1 {
+            let segment = encode_path_segment(&entry_ids[0])?;
+            let path = self.route_path(ROUTE_DLQ_REPLAY, &format!("/dlq/{segment}/replay"))?;
+            return self.request(ROUTE_DLQ_REPLAY.method, &path, None);
+        }
+        let mut results = Vec::with_capacity(entry_ids.len());
+        let mut final_status: u16 = 200;
+        let mut replayed_count: u64 = 0;
+        for entry_id in entry_ids {
+            let segment = encode_path_segment(entry_id)?;
+            let path = self.route_path(ROUTE_DLQ_REPLAY, &format!("/dlq/{segment}/replay"))?;
+            let resp = self.request(ROUTE_DLQ_REPLAY.method, &path, None)?;
+            if resp.status_code >= 300 && final_status < 300 {
+                final_status = resp.status_code;
+            }
+            if let Some(n) = resp.body.get("replayed").and_then(Value::as_u64) {
+                replayed_count += n;
+            }
+            results.push(serde_json::json!({
+                "entry_id": entry_id,
+                "status_code": resp.status_code,
+                "body": resp.body,
+            }));
+        }
+        Ok(CollectorResponse {
+            status_code: final_status,
+            body: serde_json::json!({
+                "replayed": replayed_count,
+                "results": results,
+            }),
+        })
+    }
+
+    /// Replay all dead-letter queue entries via `POST /dlq/replay`.
+    pub fn dlq_replay_all(&self) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_DLQ_REPLAY_ALL;
+        let path = self.route_path(ROUTE_DLQ_REPLAY_ALL, ROUTE_DLQ_REPLAY_ALL.path)?;
+        self.request(ROUTE_DLQ_REPLAY_ALL.method, &path, None)
     }
 
     /// Create an API key.
     pub fn keys_create(&self, name: &str) -> Result<CollectorResponse, String> {
-        self.request("POST", "/keys", Some(serde_json::json!({"name": name})))
+        use crate::generated::spec_contract::ROUTE_KEYS_CREATE;
+        let path = self.route_path(ROUTE_KEYS_CREATE, ROUTE_KEYS_CREATE.path)?;
+        self.request(
+            ROUTE_KEYS_CREATE.method,
+            &path,
+            Some(serde_json::json!({"name": name})),
+        )
     }
 
     /// Revoke an API key.
     pub fn keys_revoke(&self, key_id: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_KEYS_REVOKE;
         let segment = encode_path_segment(key_id)?;
-        self.request("DELETE", &format!("/keys/{segment}"), None)
+        let path = self.route_path(ROUTE_KEYS_REVOKE, &format!("/keys/{segment}"))?;
+        self.request(ROUTE_KEYS_REVOKE.method, &path, None)
     }
 
     /// List configured sinks on the collector.
     pub fn sinks_list(&self) -> Result<CollectorResponse, String> {
-        self.request("GET", "/sinks", None)
+        use crate::generated::spec_contract::ROUTE_SINKS_LIST;
+        let path = self.route_path(ROUTE_SINKS_LIST, ROUTE_SINKS_LIST.path)?;
+        self.request(ROUTE_SINKS_LIST.method, &path, None)
     }
 
     /// Test a configured sink on the collector.
     pub fn sinks_test(&self, name: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_SINKS_TEST;
         let segment = encode_path_segment(name)?;
-        self.request("POST", &format!("/sinks/{segment}/test"), None)
+        let path = self.route_path(ROUTE_SINKS_TEST, &format!("/sinks/{segment}/test"))?;
+        self.request(ROUTE_SINKS_TEST.method, &path, None)
     }
 
     /// Rotate an API key.
     pub fn keys_rotate(&self, key_id: &str) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_KEYS_ROTATE;
         let segment = encode_path_segment(key_id)?;
-        self.request("POST", &format!("/keys/{segment}/rotate"), None)
+        let path = self.route_path(ROUTE_KEYS_ROTATE, &format!("/keys/{segment}/rotate"))?;
+        self.request(ROUTE_KEYS_ROTATE.method, &path, None)
     }
 
     /// Validate an event governance policy.
     pub fn policy_validate(&self, policy: &Value) -> Result<CollectorResponse, String> {
-        self.request("POST", "/policy/validate", Some(policy.clone()))
+        use crate::generated::spec_contract::ROUTE_POLICY_VALIDATE;
+        let path = self.route_path(ROUTE_POLICY_VALIDATE, ROUTE_POLICY_VALIDATE.path)?;
+        self.request(ROUTE_POLICY_VALIDATE.method, &path, Some(policy.clone()))
     }
 
     /// Check an event against the active schema.
     pub fn schema_check(&self, event: &Value) -> Result<CollectorResponse, String> {
-        self.request("POST", "/schema/check", Some(event.clone()))
+        use crate::generated::spec_contract::ROUTE_SCHEMA_CHECK;
+        let path = self.route_path(ROUTE_SCHEMA_CHECK, ROUTE_SCHEMA_CHECK.path)?;
+        self.request(ROUTE_SCHEMA_CHECK.method, &path, Some(event.clone()))
     }
 
     /// Publish schema metadata.
     pub fn schema_publish(&self, schema: &Value) -> Result<CollectorResponse, String> {
-        self.request("POST", "/schema/publish", Some(schema.clone()))
+        use crate::generated::spec_contract::ROUTE_SCHEMA_PUBLISH;
+        let path = self.route_path(ROUTE_SCHEMA_PUBLISH, ROUTE_SCHEMA_PUBLISH.path)?;
+        self.request(ROUTE_SCHEMA_PUBLISH.method, &path, Some(schema.clone()))
     }
 
     /// Apply retention policy immediately.
     pub fn retention_apply(&self, policy: &Value) -> Result<CollectorResponse, String> {
-        self.request("POST", "/retention/apply", Some(policy.clone()))
+        use crate::generated::spec_contract::ROUTE_RETENTION_APPLY;
+        let path = self.route_path(ROUTE_RETENTION_APPLY, ROUTE_RETENTION_APPLY.path)?;
+        self.request(ROUTE_RETENTION_APPLY.method, &path, Some(policy.clone()))
     }
 
     /// Check collector health.
     pub fn health(&self) -> Result<CollectorResponse, String> {
-        self.request("GET", "/health", None)
+        use crate::generated::spec_contract::ROUTE_HEALTH;
+        let path = self.route_path(ROUTE_HEALTH, ROUTE_HEALTH.path)?;
+        self.request(ROUTE_HEALTH.method, &path, None)
+    }
+
+    /// Check collector readiness.
+    pub fn ready(&self) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_READY;
+        let path = self.route_path(ROUTE_READY, ROUTE_READY.path)?;
+        self.request(ROUTE_READY.method, &path, None)
+    }
+
+    /// Fetch collector version metadata.
+    pub fn version(&self) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_VERSION;
+        let path = self.route_path(ROUTE_VERSION, ROUTE_VERSION.path)?;
+        self.request(ROUTE_VERSION.method, &path, None)
+    }
+
+    /// Fetch collector operational status.
+    pub fn status(&self) -> Result<CollectorResponse, String> {
+        use crate::generated::spec_contract::ROUTE_STATUS;
+        let path = self.route_path(ROUTE_STATUS, ROUTE_STATUS.path)?;
+        self.request(ROUTE_STATUS.method, &path, None)
     }
     pub fn query_lql(
         &self,

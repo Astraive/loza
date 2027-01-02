@@ -186,3 +186,144 @@ def test_tail_lines_uses_base_url_for_ingest_endpoints():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_collector_client_scoping_lql_gzip_dlq_replay_all_and_response_cap():
+    import gzip
+    import pytest
+    from loza.generated.spec_contract import MAX_COLLECTOR_RESPONSE_BYTES
+
+    recorded: list[tuple[str, str, str | None, str | None, bytes]] = []
+
+    class _ScopedHandler(BaseHTTPRequestHandler):
+        def _write(self, status: int, body: bytes, content_type: str = "application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _record(self) -> bytes:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            raw = self.rfile.read(length) if length > 0 else b""
+            recorded.append(
+                (
+                    self.command,
+                    self.path,
+                    self.headers.get("Content-Type"),
+                    self.headers.get("Content-Encoding"),
+                    raw,
+                )
+            )
+            return raw
+
+        def do_GET(self):  # noqa: N802
+            self._record()
+            if self.path == "/collectors/prod-east/tail?limit=oversized":
+                self._write(200, b"x" * (MAX_COLLECTOR_RESPONSE_BYTES + 128))
+                return
+            if self.path in {"/health", "/ready", "/version"}:
+                self._write(200, json.dumps({"status": "ok", "version": "1.0.0"}).encode())
+                return
+            if self.path in {
+                "/dlq",
+                "/collectors/prod-east/sinks",
+                "/collectors/prod-east/status",
+                "/collectors/prod-east/tail",
+            }:
+                self._write(200, json.dumps({"status": "ok", "ok": True}).encode())
+                return
+            self._write(404, json.dumps({"error": "not_found"}).encode())
+
+        def do_POST(self):  # noqa: N802
+            raw = self._record()
+            if self.path == "/collectors/prod-east/events":
+                if self.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                payload = json.loads(raw.decode("utf-8"))
+                assert payload["api_version"] == "v1"
+                assert isinstance(payload["events"], list)
+                self._write(200, json.dumps({"accepted": len(payload["events"]), "rejected": 0, "invalid": 0}).encode())
+                return
+            if self.path == "/collectors/prod-east/lql/query":
+                self._write(200, json.dumps({"events": [], "total": 0}).encode())
+                return
+            if self.path in {
+                "/dlq/replay",
+                "/dlq/dlq_1/replay",
+                "/retention/apply",
+                "/replay",
+                "/schema/publish",
+                "/collectors/prod-east/keys",
+            }:
+                self._write(200, json.dumps({"ok": True}).encode())
+                return
+            self._write(404, json.dumps({"error": "not_found"}).encode())
+
+        def do_DELETE(self):  # noqa: N802
+            self._record()
+            if self.path in {
+                "/collectors/prod-east/events/evt_1",
+                "/collectors/prod-east/keys/key_1",
+                "/dlq/dlq_1",
+            }:
+                self._write(200, json.dumps({"ok": True}).encode())
+                return
+            self._write(404, json.dumps({"error": "not_found"}).encode())
+
+        def log_message(self, format, *args):  # noqa: A003
+            return
+
+    server = _serve(_ScopedHandler)
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        cc = loza.CollectorClient(
+            base,
+            collector_name="prod-east",
+            enable_compression=True,
+        )
+
+        # Public & global routes must remain unscoped.
+        assert cc.health() is True
+        assert cc.ready() is True
+        assert cc.version()["version"] == "1.0.0"
+        assert cc.dlq_list()["ok"] is True
+        assert cc.dlq_replay("dlq_1")["ok"] is True
+        assert cc.dlq_replay_all()["ok"] is True
+        assert cc.retention_apply({"days": 7})["ok"] is True
+        assert cc.replay(event_ids=["evt_1"])["ok"] is True
+
+        # Data routes must be scoped under /collectors/prod-east/...
+        assert cc.status()["status"] == "ok"
+        assert cc.sinks_list()["ok"] is True
+        assert cc.keys_create(name="k")["ok"] is True
+        assert cc.keys_revoke("key_1")["ok"] is True
+        assert cc.schema_publish({"schema": "v1"})["ok"] is True
+        valid_event = {
+            "schema_version": "v1",
+            "event_version": "v1",
+            "event_id": "evt_test_scoped_1",
+            "timestamp": "2026-05-24T00:00:00Z",
+            "service": "svc",
+            "event": "verification.event",
+            "kind": "event",
+            "level": "info",
+            "outcome": "success",
+            "event_state": "finished",
+        }
+        res = cc.send_batch([json.dumps(valid_event)])
+        assert res.accepted == 1
+        assert cc.query_lql("service = 'svc'", limit=10)["total"] == 0
+        assert cc.delete(event_id="evt_1")["ok"] is True
+
+        # Verify gzip was sent on send_batch
+        events_reqs = [r for r in recorded if r[1] == "/collectors/prod-east/events"]
+        assert len(events_reqs) == 1
+        assert events_reqs[0][3] == "gzip"
+
+        # Verify 10 MiB response cap rejects oversized bodies.
+        with pytest.raises(ValueError, match="exceeds"):
+            cc.tail(limit="oversized")
+    finally:
+        server.shutdown()
+        server.server_close()

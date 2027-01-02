@@ -13,9 +13,12 @@ import (
 func TestCollectorAndCortexClientFamilies(t *testing.T) {
 	collectorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/health":
+		case "/health", "/ready":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/version":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"version":"0.4.1"}`))
 		case "/validate":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"valid":true}`))
@@ -33,8 +36,20 @@ func TestCollectorAndCortexClientFamilies(t *testing.T) {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 			}
 		case "/events":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"deleted":0}`))
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"accepted":1}`))
+			} else {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_path"}`))
+			}
+		case "/events/evt_1":
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"deleted":1}`))
+			} else {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
 		case "/replay":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"replayed":0}`))
@@ -99,6 +114,12 @@ func TestCollectorAndCortexClientFamilies(t *testing.T) {
 	if err := collectorClient.Health(context.Background()); err != nil {
 		t.Fatalf("collector health: %v", err)
 	}
+	if err := collectorClient.Ready(context.Background()); err != nil {
+		t.Fatalf("collector ready: %v", err)
+	}
+	if _, err := collectorClient.Version(context.Background()); err != nil {
+		t.Fatalf("collector version: %v", err)
+	}
 	if _, err := collectorClient.Validate(context.Background(), json.RawMessage(`{"event":"verification"}`)); err != nil {
 		t.Fatalf("collector validate: %v", err)
 	}
@@ -111,7 +132,7 @@ func TestCollectorAndCortexClientFamilies(t *testing.T) {
 	if _, err := collectorClient.Tail(context.Background(), json.RawMessage(`{"limit":1}`)); err != nil {
 		t.Fatalf("collector tail: %v", err)
 	}
-	if _, err := collectorClient.Delete(context.Background(), json.RawMessage(`{"event":"verification"}`)); err != nil {
+	if _, err := collectorClient.Delete(context.Background(), json.RawMessage(`{"event_id":"evt_1"}`)); err != nil {
 		t.Fatalf("collector delete: %v", err)
 	}
 	if _, err := collectorClient.Replay(context.Background(), json.RawMessage(`{"event_ids":["evt_1"]}`)); err != nil {

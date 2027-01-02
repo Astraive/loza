@@ -350,10 +350,8 @@ fn test_collector_api_stubs() {
         envelope.get("api_version").and_then(|v| v.as_str()),
         Some("v1")
     );
-    // Validate (local, no HTTP call) should work
-    let result = client.validate(&["{\"event\":\"test\"}".to_string()]);
-    assert!(result.is_ok());
-    assert_eq!(result.unwrap().status_code, 200);
+    // Envelope validation (local, no HTTP call) should work
+    assert!(client.validate_envelope(&envelope).is_ok());
 }
 
 #[test]

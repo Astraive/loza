@@ -24,9 +24,49 @@ def _rust_raw_string(text: str) -> str:
     return f'r{delim}"{text}"{delim}'
 
 
+def _render_rust_collector_routes(collector_routes: dict[str, Any]) -> str:
+    routes = collector_routes["routes"]
+    scope_variant = {
+        "dataRoute": "CollectorRouteScope::DataRoute",
+        "globalRoute": "CollectorRouteScope::GlobalRoute",
+        "public": "CollectorRouteScope::Public",
+    }
+    lines = [
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub enum CollectorRouteScope {",
+        "    DataRoute,",
+        "    GlobalRoute,",
+        "    Public,",
+        "}",
+        "",
+        "#[derive(Clone, Copy, Debug, Eq, PartialEq)]",
+        "pub struct CollectorRoute {",
+        "    pub method: &'static str,",
+        "    pub path: &'static str,",
+        "    pub scope: CollectorRouteScope,",
+        "}",
+        "",
+    ]
+    for key, spec in routes.items():
+        const_name = "ROUTE_" + key.upper()
+        lines.extend(
+            [
+                f"pub const {const_name}: CollectorRoute = CollectorRoute {{",
+                f'    method: {json.dumps(spec["method"])},',
+                f'    path: {json.dumps(spec["path"])},',
+                f'    scope: {scope_variant[spec["scope"]]},',
+                "};",
+            ]
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
 def render_rust_contract(contract: dict[str, Any]) -> str:
     transport = contract["transport"]
     limits = contract["limits"]
+    collector_routes = contract.get("collector_routes", {"scope_prefix": "/collectors/{collector}", "routes": {}})
+    routes_block = _render_rust_collector_routes(collector_routes)
     return (
         "use serde::{Deserialize, Serialize};\n"
         "use std::collections::{HashMap, HashSet};\n"
@@ -39,10 +79,12 @@ def render_rust_contract(contract: dict[str, Any]) -> str:
         + f'pub const MAX_EVENT_BYTES: usize = {limits["max_event_size_bytes"]};\n'
         + f'pub const MAX_BATCH_EVENTS: usize = {limits["max_batch_events"]};\n'
         + f'pub const MAX_BATCH_BYTES: usize = {limits["max_batch_size_bytes"]};\n'
+        + f'pub const MAX_COLLECTOR_RESPONSE_BYTES: usize = {limits.get("max_collector_response_bytes", 10485760)};\n'
         + f'pub const MAX_ATTRS_DEPTH: usize = {limits.get("max_attrs_depth", 8)};\n'
         + f'pub const MAX_ATTR_KEY_LENGTH: usize = {limits.get("max_attr_key_length", 128)};\n'
         + f'pub const MAX_ATTR_VALUE_LENGTH: usize = {limits.get("max_attr_value_length", 4096)};\n'
         + f'pub const MAX_ERROR_STACK_LENGTH: usize = {limits.get("max_error_stack_length", 16384)};\n'
+        + f'pub const COLLECTOR_SCOPE_PREFIX: &str = {json.dumps(collector_routes["scope_prefix"])};\n'
         + f'pub const DEFAULT_CONTENT_TYPE: &str = "{transport["default_content_type"]}";\n'
         + f'pub const DEFAULT_ENCODING: &str = "{transport["default_encoding"]}";\n'
         + f'pub const DEFAULT_COMPRESSION: bool = {str(transport["default_compression"]).lower()};\n'
@@ -54,6 +96,7 @@ def render_rust_contract(contract: dict[str, Any]) -> str:
         + f'pub const DEFAULT_BASE_DELAY_MS: u64 = {transport["default_base_delay_ms"]};\n'
         + f'pub const DEFAULT_MAX_DELAY_MS: u64 = {transport["default_max_delay_ms"]};\n'
         + f'pub const DEFAULT_TIMEOUT_MS: u64 = {transport["default_timeout_ms"]};\n'
+        + routes_block
         + "#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]\n"
         + "pub struct ValidationError { pub field: String, pub code: String, pub message: String, #[serde(default)] pub event_id: String, #[serde(default)] pub retryable: bool }\n"
         + "#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]\n"
@@ -269,6 +312,8 @@ def render_rust_sdk_contract(contract: dict[str, Any]) -> str:
     transport = contract["transport"]
     limits = contract["limits"]
     enums = contract["enums"]
+    collector_routes = contract["collector_routes"]
+    routes_block = _render_rust_collector_routes(collector_routes)
     retryable_statuses = ", ".join(str(s) for s in transport["retryable_http_statuses"])
     top_level_fields = sorted(
         set(contract["allowed_top_level_fields"])
@@ -292,10 +337,12 @@ def render_rust_sdk_contract(contract: dict[str, Any]) -> str:
         f'pub const MAX_EVENT_BYTES: usize = {limits["max_event_size_bytes"]};\n'
         f'pub const MAX_BATCH_EVENTS: usize = {limits["max_batch_events"]};\n'
         f'pub const MAX_BATCH_SIZE_BYTES: usize = {limits["max_batch_size_bytes"]};\n'
+        f'pub const MAX_COLLECTOR_RESPONSE_BYTES: usize = {limits["max_collector_response_bytes"]};\n'
         f'pub const MAX_ATTRS_DEPTH: usize = {limits["max_attrs_depth"]};\n'
         f'pub const MAX_ATTR_KEY_LENGTH: usize = {limits["max_attr_key_length"]};\n'
         f'pub const MAX_ATTR_VALUE_LENGTH: usize = {limits["max_attr_value_length"]};\n'
-        f'pub const MAX_ERROR_STACK_LENGTH: usize = {limits["max_error_stack_length"]};\n\n'
+        f'pub const MAX_ERROR_STACK_LENGTH: usize = {limits["max_error_stack_length"]};\n'
+        f'pub const COLLECTOR_SCOPE_PREFIX: &str = {json.dumps(collector_routes["scope_prefix"])};\n\n'
         f'pub const DEFAULT_CONTENT_TYPE: &str = "{transport["default_content_type"]}";\n'
         f'pub const DEFAULT_ENCODING: &str = "{transport["default_encoding"]}";\n'
         f'pub const DEFAULT_COMPRESSION: bool = {str(transport["default_compression"]).lower()};\n'
@@ -308,6 +355,7 @@ def render_rust_sdk_contract(contract: dict[str, Any]) -> str:
         f'pub const DEFAULT_MAX_DELAY_MS: u64 = {transport["default_max_delay_ms"]};\n'
         f'pub const DEFAULT_TIMEOUT_MS: u64 = {transport["default_timeout_ms"]};\n'
         f"pub const RETRYABLE_HTTP_STATUSES: &[u16] = &[{retryable_statuses}];\n\n"
+        f"{routes_block}"
         f'pub const ALLOWED_KINDS: &[&str] = {_rust_str_slice(enums["kinds"])};\n'
         f'pub const ALLOWED_LEVELS: &[&str] = {_rust_str_slice(enums["levels"])};\n'
         f'pub const ALLOWED_OUTCOMES: &[&str] = {_rust_str_slice(enums["outcomes"])};\n'
