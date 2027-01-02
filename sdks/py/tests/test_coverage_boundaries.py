@@ -513,11 +513,17 @@ def test_sinks_and_cortex_adapters(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert output.getvalue().strip() == "stdout"
     NoopSink().write("ignored")
 
-    responses = iter([_Response(b'{"status":"ok"}'), _Response(b'{"ready":true}'), _Response(b"metrics")])
+    responses = iter([_Response(b"OK"), _Response(b'{"status":"ready","checks":{}}'), _Response(b"metrics")])
     monkeypatch.setattr(cortex_client.urllib.request, "urlopen", lambda *_args, **_kwargs: next(responses))
     cortex = cortex_client.CortexClient("https://cortex", api_key="key")
     assert cortex.health() and cortex.ready() and cortex.metrics() == "metrics"
-    assert cortex._headers()["Authorization"] == "Bearer key"
+    assert cortex._headers()["X-API-Key"] == "key"
+    assert (
+        cortex_client.CortexClient("https://cortex", api_key="key", auth_header="Authorization")._headers()[
+            "Authorization"
+        ]
+        == "Bearer key"
+    )
     assert cortex_client._clamp_positive_int("bad", 3, 10) == 3
     assert cortex_client._clamp_positive_int(-1, 3, 10) == 3 and cortex_client._clamp_positive_int(20, 3, 10) == 10
 
@@ -526,8 +532,8 @@ def test_sinks_and_cortex_adapters(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert cortex.reconstruct("i").incident_id == "i"
     assert cortex.reconstruct_incident("i/x").incident_id == "i"
     assert cortex.service_graph("api", 0).nodes == [] and cortex.incident_graph("i", 101).edges == []
-    cortex.record_remediation(loza.Remediation("i", "restart", "op"))
-    cortex.record_feedback(loza.RemediationFeedback("r", "i", "success"))
+    cortex.record_remediation(loza.Remediation(incident_id="i", action="restart", operator="op"))
+    cortex.record_feedback(loza.RemediationFeedback(remediation_id="r", incident_id="i", outcome="success"))
     assert cortex.similar_incidents("i", 0) == []
     cortex.ingest_batch([])
     cortex.ingest_event({})

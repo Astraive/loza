@@ -30,11 +30,26 @@ def _stub_urlopen(monkeypatch: pytest.MonkeyPatch, payload: bytes) -> None:
     )
 
 
-def test_health_and_ready_accept_valid_json(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_urlopen(monkeypatch, b'{"status":"ok","ready":true}')
+def test_health_accepts_plain_text_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_urlopen(monkeypatch, b"OK")
     client = CortexClient("https://cortex")
     assert client.health() is True
+
+    _stub_urlopen(monkeypatch, b"OK\n")
+    assert client.health() is True
+
+
+def test_ready_accepts_status_ready_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_urlopen(monkeypatch, b'{"status":"ready","checks":{}}')
+    client = CortexClient("https://cortex")
     assert client.ready() is True
+
+
+def test_health_and_ready_reject_legacy_payloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_urlopen(monkeypatch, b'{"status":"ok","ready":true}')
+    client = CortexClient("https://cortex")
+    assert client.health() is False
+    assert client.ready() is False
 
 
 @pytest.mark.parametrize("payload", [b"[]", b"null", b"42", b'"ok"'])
@@ -48,8 +63,8 @@ def test_health_and_ready_return_false_for_non_object_json(
     assert client.ready() is False
 
 
-def test_health_returns_false_on_non_json_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_urlopen(monkeypatch, b"not json")
+def test_health_returns_false_on_non_ok_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_urlopen(monkeypatch, b"not ok")
     assert CortexClient("https://cortex").health() is False
 
 
@@ -59,12 +74,12 @@ def test_ready_returns_false_on_non_json_body(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_health_returns_false_on_oversized_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_urlopen(monkeypatch, b'{"status":"ok"}')
-    client = CortexClient("https://cortex", max_response_bytes=8)
+    _stub_urlopen(monkeypatch, b"OK")
+    client = CortexClient("https://cortex", max_response_bytes=1)
     assert client.health() is False
 
 
 def test_ready_returns_false_on_oversized_body(monkeypatch: pytest.MonkeyPatch) -> None:
-    _stub_urlopen(monkeypatch, b'{"ready":true}')
+    _stub_urlopen(monkeypatch, b'{"status":"ready"}')
     client = CortexClient("https://cortex", max_response_bytes=8)
     assert client.ready() is False

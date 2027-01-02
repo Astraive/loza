@@ -1,15 +1,33 @@
 import http from 'node:http';
 import https from 'node:https';
+import {
+  CORTEX_BEARER_AUTH_HEADER,
+  CORTEX_BEARER_AUTH_PREFIX,
+  CORTEX_DEFAULT_AUTH_HEADER,
+  CORTEX_DEFAULT_TIMEOUT_MS,
+  CORTEX_HEALTH_EXPECTED_BODY,
+  CORTEX_HEALTH_PATH,
+  CORTEX_INGEST_BATCH_PATH,
+  CORTEX_LOOPBACK_HOSTS,
+  CORTEX_MAX_RESPONSE_BYTES,
+  CORTEX_METRICS_PATH,
+  CORTEX_READY_EXPECTED_STATUS,
+  CORTEX_READY_PATH,
+  CORTEX_RECONSTRUCT_PATH,
+  CORTEX_RECORD_FEEDBACK_PATH,
+  CORTEX_RECORD_REMEDIATION_PATH,
+} from '../generated/cortex-contract.ts';
 
 /** Loopback hosts are the only plaintext endpoints where sending a credential is safe. */
 function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '');
-  return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return CORTEX_LOOPBACK_HOSTS.has(host);
 }
 
 export interface CortexClientOptions {
   url: string;
   apiKey?: string;
+  authHeader?: string;
   timeout?: number;
   maxResponseBytes?: number;
 }
@@ -155,6 +173,7 @@ export class CortexHttpError extends Error {
 export class CortexClient {
   private url: string;
   private apiKey: string;
+  private authHeader: string;
   private timeout: number;
   private maxResponseBytes: number;
 
@@ -172,22 +191,17 @@ export class CortexClient {
     }
     this.url = endpoint.toString().replace(/\/$/, '');
     this.apiKey = apiKey;
-    this.timeout = opts.timeout || 5000;
-    this.maxResponseBytes = opts.maxResponseBytes || 10 * 1024 * 1024;
-    // Fail fast rather than transmitting the API key in cleartext to a remote host.
-    if (this.apiKey) {
-      const endpoint = new URL(this.url);
-      if (endpoint.protocol === 'http:' && !isLoopbackHost(endpoint.hostname)) {
-        throw new Error('invalid CortexClient options: API keys require HTTPS (HTTP is allowed only for localhost)');
-      }
-    }
+    const configuredHeader = (opts.authHeader || '').trim();
+    this.authHeader = configuredHeader || CORTEX_DEFAULT_AUTH_HEADER;
+    this.timeout = opts.timeout || CORTEX_DEFAULT_TIMEOUT_MS;
+    this.maxResponseBytes = opts.maxResponseBytes || CORTEX_MAX_RESPONSE_BYTES;
   }
 
   /** Check if cortex is healthy. */
   async health(): Promise<boolean> {
     try {
-      const res = await this.get('/healthz');
-      return res.statusCode === 200;
+      const res = await this.get(CORTEX_HEALTH_PATH);
+      return res.statusCode === 200 && res.body.trim() === CORTEX_HEALTH_EXPECTED_BODY;
     } catch {
       return false;
     }
@@ -196,16 +210,24 @@ export class CortexClient {
   /** Check if cortex is ready. */
   async ready(): Promise<boolean> {
     try {
-      const res = await this.get('/readyz');
-      return res.statusCode === 200;
+      const res = await this.get(CORTEX_READY_PATH);
+      if (res.statusCode !== 200) return false;
+      const parsed = JSON.parse(res.body);
+      return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.status === CORTEX_READY_EXPECTED_STATUS;
     } catch {
       return false;
     }
   }
 
+  /** Fetch Prometheus metrics from cortex. */
+  async metrics(): Promise<string> {
+    const res = await this.get(CORTEX_METRICS_PATH);
+    return res.body;
+  }
+
   /** Ingest events into cortex. */
   async ingestBatch(events: Record<string, any>[]): Promise<void> {
-    await this.post('/events/batch', { events });
+    await this.post(CORTEX_INGEST_BATCH_PATH, { events });
   }
 
   /** Ingest events as NDJSON. */
@@ -216,7 +238,17 @@ export class CortexClient {
 
   /** Reconstruct incident context. */
   async reconstruct(incidentId: string, mode: string = 'fast'): Promise<ReconstructionResult> {
-    const res = await this.post('/reconstruct', { incident_id: incidentId, mode });
+    const res = await this.post(CORTEX_RECONSTRUCT_PATH, { incident_id: incidentId, mode });
+    const result = JSON.parse(res.body);
+    normalizeIncidentContext(result);
+    validateIncidentContext(result);
+    return result;
+  }
+
+  /** Reconstruct incident context using the URL-path variant with query-param mode. */
+  async reconstructIncident(incidentId: string, mode: string = 'fast'): Promise<ReconstructionResult> {
+    const query = mode ? `?mode=${encodeURIComponent(mode)}` : '';
+    const res = await this.post(`/incidents/${encodeURIComponent(incidentId)}/reconstruct${query}`, { mode });
     const result = JSON.parse(res.body);
     normalizeIncidentContext(result);
     validateIncidentContext(result);
@@ -225,14 +257,20 @@ export class CortexClient {
 
   /** Find incidents similar to the given one. */
   async similarIncidents(incidentId: string, limit: number = 10): Promise<any[]> {
-    const res = await this.post('/reconstruct', { incident_id: incidentId, mode: 'fast' });
+    const res = await this.post(CORTEX_RECONSTRUCT_PATH, { incident_id: incidentId, mode: 'fast', limit });
     const data = JSON.parse(res.body);
-    return (data.similar_incidents || data.similar_past_incidents || []).slice(0, limit);
+    normalizeIncidentContext(data);
+    validateIncidentContext(data);
+    const items = data.similar_incidents || data.similar_past_incidents || [];
+    return limit > 0 ? items.slice(0, limit) : items;
   }
 
   /** Get service dependency graph. */
-  async serviceGraph(service: string): Promise<GraphResult> {
-    const res = await this.get(`/graph/service/${encodeURIComponent(service)}`);
+  async serviceGraph(service: string, depth?: number): Promise<GraphResult> {
+    const query = typeof depth === 'number' && Number.isFinite(depth) && depth > 0
+      ? `?depth=${Math.trunc(depth)}`
+      : '';
+    const res = await this.get(`/graph/service/${encodeURIComponent(service)}${query}`);
     const result = JSON.parse(res.body);
     normalizeGraphView(result);
     validateGraphView(result);
@@ -240,8 +278,11 @@ export class CortexClient {
   }
 
   /** Get incident graph. */
-  async incidentGraph(incidentId: string): Promise<GraphResult> {
-    const res = await this.get(`/graph/incident/${encodeURIComponent(incidentId)}`);
+  async incidentGraph(incidentId: string, depth?: number): Promise<GraphResult> {
+    const query = typeof depth === 'number' && Number.isFinite(depth) && depth > 0
+      ? `?depth=${Math.trunc(depth)}`
+      : '';
+    const res = await this.get(`/graph/incident/${encodeURIComponent(incidentId)}${query}`);
     const result = JSON.parse(res.body);
     normalizeGraphView(result);
     validateGraphView(result);
@@ -254,13 +295,13 @@ export class CortexClient {
     const normalized: Remediation = { ...data };
     normalizeRemediation(normalized);
     validateRemediation(normalized);
-    await this.post('/feedback/remediation', normalized);
+    await this.post(CORTEX_RECORD_REMEDIATION_PATH, normalized);
   }
 
   /** Record incident feedback. */
   async recordFeedback(data: Feedback): Promise<void> {
     validateFeedback(data);
-    await this.post('/feedback/incident', data);
+    await this.post(CORTEX_RECORD_FEEDBACK_PATH, data);
   }
 
   private get(path: string): Promise<{ statusCode: number; body: string }> {
@@ -279,7 +320,16 @@ export class CortexClient {
 
       const headers: Record<string, string> = {};
       // Never attach the credential to a non-TLS request to a remote host.
-      if (this.apiKey && (isHttps || isLoopbackHost(url.hostname))) headers['x-api-key'] = this.apiKey;
+      if (this.apiKey && (isHttps || isLoopbackHost(url.hostname))) {
+        if (
+          this.authHeader.toLowerCase() === CORTEX_BEARER_AUTH_HEADER.toLowerCase() &&
+          !this.apiKey.toLowerCase().startsWith(CORTEX_BEARER_AUTH_PREFIX.toLowerCase())
+        ) {
+          headers[this.authHeader] = `${CORTEX_BEARER_AUTH_PREFIX}${this.apiKey}`;
+        } else {
+          headers[this.authHeader] = this.apiKey;
+        }
+      }
       if (body) {
         headers['Content-Type'] = contentType || 'application/json';
         headers['Content-Length'] = Buffer.byteLength(body).toString();
@@ -295,15 +345,20 @@ export class CortexClient {
       }, (res) => {
         const chunks: Buffer[] = [];
         let bytes = 0;
+        let overflowed = false;
         res.on('data', (chunk: Buffer) => {
           bytes += chunk.length;
           if (bytes > this.maxResponseBytes) {
-            req.destroy(new Error(`response exceeds ${this.maxResponseBytes} bytes`));
+            overflowed = true;
+            const err = new Error(`response exceeds ${this.maxResponseBytes} bytes`);
+            req.destroy();
+            reject(err);
             return;
           }
           chunks.push(chunk);
         });
         res.on('end', () => {
+          if (overflowed) return;
           const statusCode = res.statusCode || 0;
           const body = Buffer.concat(chunks).toString('utf8');
           if (statusCode >= 300) {

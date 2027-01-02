@@ -23,9 +23,13 @@ STUBS = (
     "render_contract_json",
     "render_cortex_contract_json",
     "render_go_contract",
+    "render_go_cortex_contract",
     "render_python_contract",
+    "render_python_cortex_contract",
     "render_rust_contract",
+    "render_rust_cortex_contract",
     "render_typescript_contract",
+    "render_typescript_cortex_contract",
     "render_typescript_event_contract",
 )
 

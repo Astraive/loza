@@ -86,11 +86,14 @@ func TestHealthAndReadyParseCappedBody(t *testing.T) {
 		call          func(*Client) bool
 		want          bool
 	}{
-		{"health ok", `{"status":"ok"}`, func(c *Client) bool { return c.Health(context.Background()) }, true},
+		{"health ok", `OK`, func(c *Client) bool { return c.Health(context.Background()) }, true},
+		{"health ok newline", "OK\n", func(c *Client) bool { return c.Health(context.Background()) }, true},
+		{"health json rejected", `{"status":"ok"}`, func(c *Client) bool { return c.Health(context.Background()) }, false},
 		{"health degraded", `{"status":"degraded"}`, func(c *Client) bool { return c.Health(context.Background()) }, false},
 		{"health non-json", `not-json`, func(c *Client) bool { return c.Health(context.Background()) }, false},
-		{"ready ok", `{"status":"ok"}`, func(c *Client) bool { return c.Ready(context.Background()) }, true},
-		{"ready true", `{"ready":true}`, func(c *Client) bool { return c.Ready(context.Background()) }, true},
+		{"ready status ready", `{"status":"ready","checks":{}}`, func(c *Client) bool { return c.Ready(context.Background()) }, true},
+		{"ready status ok rejected", `{"status":"ok"}`, func(c *Client) bool { return c.Ready(context.Background()) }, false},
+		{"ready true rejected", `{"ready":true}`, func(c *Client) bool { return c.Ready(context.Background()) }, false},
 		{"ready false", `{"ready":false}`, func(c *Client) bool { return c.Ready(context.Background()) }, false},
 		{"ready empty", ``, func(c *Client) bool { return c.Ready(context.Background()) }, false},
 	}

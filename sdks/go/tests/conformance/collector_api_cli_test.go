@@ -156,9 +156,12 @@ func TestCollectorAndCortexClientFamilies(t *testing.T) {
 
 	cortexServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/healthz", "/readyz":
+		case "/healthz":
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok","ready":true}`))
+			_, _ = w.Write([]byte("OK"))
+		case "/readyz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"ready","checks":{}}`))
 		case "/reconstruct":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"incident_id":"inc_123","timestamp":"2026-05-23T00:00:00Z","confidence":0.9,"related_services":["checkout"],"related_events":[],"causal_chain":[],"similar_past_incidents":[],"suggested_remediations":[],"symptoms":[],"explain":"ok"}`))

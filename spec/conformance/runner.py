@@ -204,6 +204,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "javascript",
+            "cortex_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "cortex_conformance.py"),
+                "--sdk",
+                "javascript",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK Cortex HTTP client behavioral conformance",
+        ),
+        Check(
+            "javascript",
             "wire_parity",
             (
                 sys.executable,
@@ -371,6 +383,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ),
             WORKSPACE_ROOT,
             "shared mock-collector HTTP transport conformance",
+        ),
+        Check(
+            "go",
+            "cortex_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "cortex_conformance.py"),
+                "--sdk",
+                "go",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK Cortex HTTP client behavioral conformance",
         ),
         Check(
             "go",
@@ -562,6 +586,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
         ),
         Check(
             "python",
+            "cortex_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "cortex_conformance.py"),
+                "--sdk",
+                "python",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK Cortex HTTP client behavioral conformance",
+        ),
+        Check(
+            "python",
             "wire_parity",
             (
                 sys.executable,
@@ -738,6 +774,18 @@ SDK_GROUPS: dict[str, list[Check]] = {
             ),
             WORKSPACE_ROOT,
             "shared mock-collector HTTP transport conformance",
+        ),
+        Check(
+            "rust",
+            "cortex_conformance",
+            (
+                sys.executable,
+                str(LOZA_SPEC_ROOT / "conformance" / "cortex_conformance.py"),
+                "--sdk",
+                "rust",
+            ),
+            WORKSPACE_ROOT,
+            "cross-SDK Cortex HTTP client behavioral conformance",
         ),
         Check(
             "rust",

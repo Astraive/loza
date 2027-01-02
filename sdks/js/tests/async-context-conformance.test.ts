@@ -1,7 +1,6 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { Logger } from '../src/core/logger.ts';
 import { test as testConfig } from '../src/config/config.ts';
 import { MemorySink } from '../src/sinks/standard-sinks.ts';
@@ -53,7 +52,7 @@ function simulateFastifyRequest(
 
 describe('async context propagation conformance (JavaScript)', () => {
   it('fastify.ts does not use AsyncLocalStorage.enterWith', () => {
-    const src = readFileSync(join(import.meta.dir, '../src/middleware/fastify.ts'), 'utf8');
+    const src = readFileSync(new URL('../src/middleware/fastify.ts', import.meta.url), 'utf8');
     assert.equal(src.includes('.enterWith('), false);
   });
 
