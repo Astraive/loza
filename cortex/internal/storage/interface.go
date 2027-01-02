@@ -155,11 +155,20 @@ type BatchGraphStore interface {
 	BatchGraphReadStore
 }
 
+// IncidentFilter provides filtering and pagination options for incident queries.
+type IncidentFilter struct {
+	Status   string
+	Severity string
+	Limit    int
+	Offset   int
+}
+
 type IncidentStore interface {
 	Save(ctx context.Context, incident *models.Incident) error
 	Get(ctx context.Context, id string) (*models.Incident, error)
 	GetBySignature(ctx context.Context, signatureID string) (*models.Incident, error)
 	List(ctx context.Context, limit, offset int) ([]*models.Incident, error)
+	ListFiltered(ctx context.Context, filter IncidentFilter) ([]*models.Incident, int, error)
 }
 
 type SignatureStore interface {

@@ -100,6 +100,10 @@ func (f *fakeReconIncidentStore) List(context.Context, int, int) ([]*models.Inci
 	return nil, nil
 }
 
+func (f *fakeReconIncidentStore) ListFiltered(context.Context, storage.IncidentFilter) ([]*models.Incident, int, error) {
+	return nil, 0, nil
+}
+
 type fakeReconSignatureStore struct {
 	sigs    map[string]*models.IncidentSignature
 	similar map[string][]*models.SimilarIncident

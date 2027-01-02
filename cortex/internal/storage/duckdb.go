@@ -132,6 +132,10 @@ func (s *DuckDBStorage) Init(ctx context.Context) error {
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		resolved_at TIMESTAMP
 	);
+	CREATE INDEX IF NOT EXISTS idx_incidents_timestamp_id ON incidents(timestamp DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_incidents_status_timestamp ON incidents(LOWER(status), timestamp DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_incidents_severity_timestamp ON incidents(LOWER(severity), timestamp DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_incidents_status_severity_timestamp ON incidents(LOWER(status), LOWER(severity), timestamp DESC, id DESC);
 
 	CREATE TABLE IF NOT EXISTS incident_signatures (
 		signature_id TEXT PRIMARY KEY,
@@ -1057,7 +1061,145 @@ func (s *DuckDBIncidentStore) sql() sqlIncidentStore {
 	return sqlIncidentStore{db: s.db, dialect: duckdbDialect}
 }
 func (s *DuckDBIncidentStore) Save(ctx context.Context, incident *models.Incident) error {
-	return s.sql().Save(ctx, incident)
+	servicesJSON, _ := json.Marshal(incident.AffectedServices)
+	res, err := s.db.ExecContext(ctx,
+		"INSERT INTO incidents (id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+		incident.ID, incident.Timestamp, incident.SignatureID, incident.Status, incident.Severity, incident.PrimaryService, servicesJSON, time.Now(), incident.ResolvedAt)
+	if err != nil {
+		return err
+	}
+	if affected, err := res.RowsAffected(); err == nil && affected > 0 {
+		return nil
+	}
+	return s.updateExistingIncident(ctx, incident)
+}
+
+// updateExistingIncident updates status and resolved_at for an existing incident
+// row in DuckDB. Because status is referenced by secondary ART indexes, DuckDB
+// rejects ON CONFLICT DO UPDATE and implements UPDATE on status as an in-statement
+// delete+insert that collides with the PK ART index. Updating resolved_at alone
+// works in place; when status changes, we temporarily remove any referencing
+// remediations rows, replace the incident row across auto-committed statements,
+// and restore the remediations rows (restoring on any error).
+func (s *DuckDBIncidentStore) updateExistingIncident(ctx context.Context, incident *models.Incident) error {
+	var (
+		existingTimestamp      time.Time
+		existingSignatureID    sql.NullString
+		existingStatus         string
+		existingSeverity       string
+		existingPrimaryService string
+		existingServices       sql.NullString
+		existingCreatedAt      time.Time
+		existingResolvedAt     sql.NullTime
+	)
+	if err := s.db.QueryRowContext(ctx,
+		"SELECT timestamp, signature_id, status, severity, primary_service, CAST(affected_services AS VARCHAR), created_at, resolved_at FROM incidents WHERE id = ?",
+		incident.ID,
+	).Scan(
+		&existingTimestamp,
+		&existingSignatureID,
+		&existingStatus,
+		&existingSeverity,
+		&existingPrimaryService,
+		&existingServices,
+		&existingCreatedAt,
+		&existingResolvedAt,
+	); err != nil {
+		return err
+	}
+
+	if existingStatus == incident.Status {
+		_, err := s.db.ExecContext(ctx,
+			"UPDATE incidents SET resolved_at = ? WHERE id = ?",
+			incident.ResolvedAt, incident.ID)
+		return err
+	}
+
+	type rawRemediation struct {
+		id          string
+		incidentID  string
+		signatureID sql.NullString
+		action      string
+		timestamp   time.Time
+		operator    sql.NullString
+		attributes  sql.NullString
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		"SELECT remediation_id, incident_id, signature_id, action, timestamp, operator, CAST(attributes AS VARCHAR) FROM remediations WHERE incident_id = ?",
+		incident.ID)
+	if err != nil {
+		return err
+	}
+	var remediations []rawRemediation
+	for rows.Next() {
+		var r rawRemediation
+		if err := rows.Scan(&r.id, &r.incidentID, &r.signatureID, &r.action, &r.timestamp, &r.operator, &r.attributes); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		remediations = append(remediations, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	if len(remediations) > 0 {
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM remediations WHERE incident_id = ?", incident.ID); err != nil {
+			return err
+		}
+	}
+
+	restoreRemediations := func() error {
+		for _, r := range remediations {
+			var sigID, op, attrs any
+			if r.signatureID.Valid {
+				sigID = r.signatureID.String
+			}
+			if r.operator.Valid {
+				op = r.operator.String
+			}
+			if r.attributes.Valid {
+				attrs = r.attributes.String
+			}
+			if _, err := s.db.ExecContext(ctx,
+				"INSERT INTO remediations (remediation_id, incident_id, signature_id, action, timestamp, operator, attributes) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (remediation_id) DO NOTHING",
+				r.id, r.incidentID, sigID, r.action, r.timestamp, op, attrs); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if _, err := s.db.ExecContext(ctx, "DELETE FROM incidents WHERE id = ?", incident.ID); err != nil {
+		_ = restoreRemediations()
+		return err
+	}
+
+	var sigVal, svcVal any
+	if existingSignatureID.Valid {
+		sigVal = existingSignatureID.String
+	}
+	if existingServices.Valid {
+		svcVal = existingServices.String
+	}
+	if _, err := s.db.ExecContext(ctx,
+		"INSERT INTO incidents (id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		incident.ID, existingTimestamp, sigVal, incident.Status, existingSeverity, existingPrimaryService, svcVal, existingCreatedAt, incident.ResolvedAt); err != nil {
+		var oldResolved any
+		if existingResolvedAt.Valid {
+			oldResolved = existingResolvedAt.Time
+		}
+		_, _ = s.db.ExecContext(ctx,
+			"INSERT INTO incidents (id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+			incident.ID, existingTimestamp, sigVal, existingStatus, existingSeverity, existingPrimaryService, svcVal, existingCreatedAt, oldResolved)
+		_ = restoreRemediations()
+		return err
+	}
+
+	return restoreRemediations()
 }
 func (s *DuckDBIncidentStore) Get(ctx context.Context, id string) (*models.Incident, error) {
 	return s.sql().Get(ctx, id)
@@ -1067,6 +1209,9 @@ func (s *DuckDBIncidentStore) GetBySignature(ctx context.Context, signatureID st
 }
 func (s *DuckDBIncidentStore) List(ctx context.Context, limit, offset int) ([]*models.Incident, error) {
 	return s.sql().List(ctx, limit, offset)
+}
+func (s *DuckDBIncidentStore) ListFiltered(ctx context.Context, filter IncidentFilter) ([]*models.Incident, int, error) {
+	return s.sql().ListFiltered(ctx, filter)
 }
 
 type DuckDBSignatureStore struct {

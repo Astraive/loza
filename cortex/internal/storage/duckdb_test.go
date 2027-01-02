@@ -688,3 +688,227 @@ func TestDuckDBGraphStoreNodesExistEnsureNodeAndStubUpgradeWithEdges(t *testing.
 		t.Fatalf("GetEdges(evt-target) = %+v, want [%s]", edges, edge.ID)
 	}
 }
+
+func TestDuckDBIncidentStoreListFilteredAndUpsert(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "incidents-filtered.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+	// Verify Init is idempotent with CREATE INDEX IF NOT EXISTS.
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("second init duckdb: %v", err)
+	}
+
+	base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	incidents := stor.Incidents()
+
+	// Seed incidents including identical timestamps to verify deterministic id DESC tie-breaking.
+	seed := []*models.Incident{
+		{ID: "inc-a", Timestamp: base, Status: "active", Severity: "critical", PrimaryService: "payments", AffectedServices: []string{"payments"}},
+		{ID: "inc-b", Timestamp: base, Status: "active", Severity: "critical", PrimaryService: "checkout", AffectedServices: []string{"checkout"}},
+		{ID: "inc-c", Timestamp: base.Add(-time.Minute), Status: "Active", Severity: "High", PrimaryService: "orders", AffectedServices: []string{"orders"}},
+		{ID: "inc-d", Timestamp: base.Add(-2 * time.Minute), Status: "resolved", Severity: "medium", PrimaryService: "search", AffectedServices: []string{"search"}},
+	}
+	for _, inc := range seed {
+		if err := incidents.Save(ctx, inc); err != nil {
+			t.Fatalf("Save(%s): %v", inc.ID, err)
+		}
+	}
+
+	// Verify Save updates status and resolved_at on existing incident (indexed status column).
+	resolvedAt := base.Add(10 * time.Minute)
+	updated := *seed[0]
+	updated.Status = "resolved"
+	updated.ResolvedAt = &resolvedAt
+	if err := incidents.Save(ctx, &updated); err != nil {
+		t.Fatalf("Save(update %s): %v", updated.ID, err)
+	}
+	gotUpdated, err := incidents.Get(ctx, updated.ID)
+	if err != nil {
+		t.Fatalf("Get(%s): %v", updated.ID, err)
+	}
+	if gotUpdated.Status != "resolved" || gotUpdated.ResolvedAt == nil {
+		t.Fatalf("updated incident = %+v, want status=resolved with resolved_at", gotUpdated)
+	}
+
+	// Restore inc-a to active for deterministic tie-breaking test.
+	restored := *seed[0]
+	if err := incidents.Save(ctx, &restored); err != nil {
+		t.Fatalf("Save(restore %s): %v", restored.ID, err)
+	}
+
+	// Unfiltered listing: inc-b before inc-a (same timestamp, id DESC), then inc-c, inc-d.
+	items, total, err := incidents.ListFiltered(ctx, IncidentFilter{Limit: 10, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListFiltered unfiltered: %v", err)
+	}
+	if total != 4 || len(items) != 4 {
+		t.Fatalf("unfiltered total=%d len=%d, want 4 and 4", total, len(items))
+	}
+	wantOrder := []string{"inc-b", "inc-a", "inc-c", "inc-d"}
+	for i, wantID := range wantOrder {
+		if items[i].ID != wantID {
+			t.Fatalf("order[%d] = %s, want %s", i, items[i].ID, wantID)
+		}
+	}
+
+	// Case-insensitive status + severity filter.
+	items, total, err = incidents.ListFiltered(ctx, IncidentFilter{Status: "ACTIVE", Severity: "CRITICAL", Limit: 1, Offset: 1})
+	if err != nil {
+		t.Fatalf("ListFiltered case-insensitive: %v", err)
+	}
+	if total != 2 || len(items) != 1 || items[0].ID != "inc-a" {
+		t.Fatalf("case-insensitive page = total=%d items=%+v, want total=2 id=inc-a", total, items)
+	}
+
+	// High offset beyond total returns empty non-nil slice and exact total.
+	items, total, err = incidents.ListFiltered(ctx, IncidentFilter{Status: "active", Limit: 10, Offset: 99})
+	if err != nil {
+		t.Fatalf("ListFiltered high offset: %v", err)
+	}
+	if total != 3 || items == nil || len(items) != 0 {
+		t.Fatalf("high offset = total=%d items=%#v, want total=3 empty non-nil slice", total, items)
+	}
+
+	// Verify updating status on an incident referenced by remediations preserves FK integrity.
+	rem := &models.Remediation{
+		RemediationID: "rem-1",
+		IncidentID:    "inc-b",
+		Action:        "restart-pod",
+		Timestamp:     base.Add(5 * time.Minute),
+		Operator:      "oncall",
+		Attributes:    map[string]any{"pod": "checkout-1"},
+	}
+	if err := stor.Remediations().Save(ctx, rem); err != nil {
+		t.Fatalf("Save remediation: %v", err)
+	}
+	resolvedInc := *seed[1]
+	resolvedInc.Status = "resolved"
+	resolvedInc.ResolvedAt = &resolvedAt
+	if err := incidents.Save(ctx, &resolvedInc); err != nil {
+		t.Fatalf("Save(resolve inc-b with FK remediation): %v", err)
+	}
+	gotRem, err := stor.Remediations().ListByIncident(ctx, "inc-b")
+	if err != nil {
+		t.Fatalf("ListByIncident(inc-b): %v", err)
+	}
+	if len(gotRem) != 1 || gotRem[0].RemediationID != "rem-1" {
+		t.Fatalf("remediations after incident status update = %+v, want [rem-1]", gotRem)
+	}
+}
+
+func TestDuckDBIncidentStoreListFilteredOver5000AndExplain(t *testing.T) {
+	ctx := context.Background()
+	stor, err := NewDuckDBStorage(filepath.Join(t.TempDir(), "incidents-5050.duckdb"))
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	t.Cleanup(func() { _ = stor.Close() })
+	if err := stor.Init(ctx); err != nil {
+		t.Fatalf("init duckdb: %v", err)
+	}
+
+	// Bulk-seed 5,050 incidents inside one transaction for fast execution.
+	tx, err := stor.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx: %v", err)
+	}
+	stmt, err := tx.PrepareContext(ctx, "INSERT INTO incidents (id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at) VALUES (?, ?, '', ?, ?, 'checkout', ?, ?)")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	servicesBytes := []byte(`["checkout"]`)
+	const totalRows = 5050
+	for i := 0; i < totalRows; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		status := "resolved"
+		if i%2 == 0 {
+			status = "active"
+		}
+		severity := "medium"
+		if i%5 == 0 {
+			severity = "critical"
+		}
+		if _, err := stmt.ExecContext(ctx, fmt.Sprintf("inc-%05d", i), ts, status, severity, servicesBytes, ts); err != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("stmt.Close: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("tx.Commit: %v", err)
+	}
+
+	incidents := stor.Incidents()
+
+	// Unfiltered total must exceed 5,000 without capping.
+	items, total, err := incidents.ListFiltered(ctx, IncidentFilter{Limit: 50, Offset: 0})
+	if err != nil {
+		t.Fatalf("ListFiltered unfiltered: %v", err)
+	}
+	if total != totalRows {
+		t.Fatalf("unfiltered total = %d, want %d", total, totalRows)
+	}
+	if len(items) != 50 {
+		t.Fatalf("len(items) = %d, want 50", len(items))
+	}
+	if items[0].ID != "inc-05049" {
+		t.Fatalf("newest item = %s, want inc-05049", items[0].ID)
+	}
+
+	// Filtered total (i%2==0 && i%5==0 => i%10==0 => 505 rows).
+	filtered, filteredTotal, err := incidents.ListFiltered(ctx, IncidentFilter{
+		Status:   "ACTIVE",
+		Severity: "CRITICAL",
+		Limit:    25,
+		Offset:   0,
+	})
+	if err != nil {
+		t.Fatalf("ListFiltered filtered: %v", err)
+	}
+	if filteredTotal != 505 || len(filtered) != 25 {
+		t.Fatalf("filtered total=%d len=%d, want 505 and 25", filteredTotal, len(filtered))
+	}
+
+	// Verify all four secondary indexes exist in DuckDB catalog and EXPLAIN succeeds.
+	var indexCount int
+	if err := stor.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM duckdb_indexes() WHERE table_name = 'incidents'").Scan(&indexCount); err != nil {
+		t.Fatalf("query duckdb_indexes: %v", err)
+	}
+	if indexCount < 4 {
+		t.Fatalf("incidents index count = %d, want >= 4", indexCount)
+	}
+
+	for _, q := range []string{
+		"EXPLAIN SELECT " + incidentSelectCols + " FROM incidents ORDER BY timestamp DESC, id DESC LIMIT 50 OFFSET 0",
+		"EXPLAIN SELECT " + incidentSelectCols + " FROM incidents WHERE LOWER(status) = LOWER('active') AND LOWER(severity) = LOWER('critical') ORDER BY timestamp DESC, id DESC LIMIT 50 OFFSET 0",
+	} {
+		rows, err := stor.db.QueryContext(ctx, q)
+		if err != nil {
+			t.Fatalf("EXPLAIN failed for %q: %v", q, err)
+		}
+		var planText strings.Builder
+		for rows.Next() {
+			var key, val string
+			if err := rows.Scan(&key, &val); err != nil {
+				_ = rows.Close()
+				t.Fatalf("scan EXPLAIN row: %v", err)
+			}
+			planText.WriteString(val)
+		}
+		_ = rows.Close()
+		if planText.Len() == 0 {
+			t.Fatalf("empty EXPLAIN plan for %q", q)
+		}
+	}
+}
