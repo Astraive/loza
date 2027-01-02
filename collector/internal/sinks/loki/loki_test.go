@@ -623,3 +623,309 @@ func TestCloseWaitsForInflightFlush(t *testing.T) {
 		t.Fatalf("restored batch was never pushed by Close's final flush (calls=%d)", tr.calls)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func lokiOKResponse(req *http.Request) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusNoContent,
+		Status:     "204 No Content",
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader("")),
+		Request:    req,
+	}
+}
+
+// TestWriteEventAndWriteBatchDoNotBlockOnInFlightPush verifies that concurrent
+// WriteEvent and WriteBatch calls append to the buffer without blocking on an
+// in-flight Loki HTTP push.
+func TestWriteEventAndWriteBatchDoNotBlockOnInFlightPush(t *testing.T) {
+	entered := make(chan struct{})
+	var enteredOnce sync.Once
+	release := make(chan struct{})
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			return lokiOKResponse(req), nil
+		}),
+	}
+
+	rawSink, err := New(Config{
+		URL:           "http://loki.example/loki/api/v1/push",
+		BatchSize:     100,
+		FlushInterval: time.Hour,
+		Client:        client,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	ctx := context.Background()
+	if err := s.WriteEvent(ctx, []byte(`{"id":"rec1"}`), nil); err != nil {
+		t.Fatalf("seed write failed: %v", err)
+	}
+
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- s.Flush(ctx) }()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("flush push did not start")
+	}
+
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- s.WriteEvent(ctx, []byte(`{"id":"rec2"}`), nil) }()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Fatalf("concurrent WriteEvent failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("WriteEvent blocked on an in-flight Loki push")
+	}
+
+	batchDone := make(chan error, 1)
+	go func() {
+		batchDone <- s.WriteBatch(ctx, [][]byte{
+			[]byte(`{"id":"rec3"}`),
+			[]byte(`{"id":"rec4"}`),
+		})
+	}()
+	select {
+	case err := <-batchDone:
+		if err != nil {
+			t.Fatalf("concurrent WriteBatch failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("WriteBatch blocked on an in-flight Loki push")
+	}
+
+	close(release)
+
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("flush failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("flush did not complete")
+	}
+
+	snapshot := s.coord.Snapshot()
+	if len(snapshot) != 3 {
+		t.Fatalf("expected 3 buffered entries after concurrent writes, got %d", len(snapshot))
+	}
+	wantLines := []string{`{"id":"rec2"}`, `{"id":"rec3"}`, `{"id":"rec4"}`}
+	for i, want := range wantLines {
+		if snapshot[i].Line != want {
+			t.Fatalf("buffered entry %d = %q, want %q", i, snapshot[i].Line, want)
+		}
+	}
+}
+
+// TestConcurrentRestoresPreserveEntriesAndFlushOnClose verifies that concurrent
+// failed pushes restore intact entries and that Close flushes all restored
+// entries.
+func TestConcurrentRestoresPreserveEntriesAndFlushOnClose(t *testing.T) {
+	var failRequests atomic.Bool
+	failRequests.Store(true)
+
+	var mu sync.Mutex
+	var uploaded []lokiPushPayload
+
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(req.Body)
+			_ = req.Body.Close()
+			if failRequests.Load() {
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Status:     "500 Internal Server Error",
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("err")),
+					Request:    req,
+				}, nil
+			}
+			var payload lokiPushPayload
+			if err := json.Unmarshal(body, &payload); err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			uploaded = append(uploaded, payload)
+			mu.Unlock()
+			return lokiOKResponse(req), nil
+		}),
+	}
+
+	rawSink, err := New(Config{
+		URL:           "http://loki.example/loki/api/v1/push",
+		BatchSize:     2,
+		FlushInterval: time.Hour,
+		Client:        client,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_ = s.WriteBatch(context.Background(), [][]byte{
+			[]byte(`{"id":"a1"}`),
+			[]byte(`{"id":"a2"}`),
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_ = s.WriteBatch(context.Background(), [][]byte{
+			[]byte(`{"id":"b1"}`),
+			[]byte(`{"id":"b2"}`),
+		})
+	}()
+	wg.Wait()
+
+	failRequests.Store(false)
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploaded) != 1 {
+		t.Fatalf("expected 1 final flush push, got %d", len(uploaded))
+	}
+	if len(uploaded[0].Streams) != 1 {
+		t.Fatalf("expected 1 stream in final push, got %d", len(uploaded[0].Streams))
+	}
+	values := uploaded[0].Streams[0].Values
+	if len(values) != 4 {
+		t.Fatalf("expected 4 restored entries, got %d", len(values))
+	}
+	seen := make(map[string]bool, 4)
+	for _, v := range values {
+		if len(v) != 2 {
+			t.Fatalf("unexpected loki value tuple: %v", v)
+		}
+		seen[v[1]] = true
+	}
+	for _, want := range []string{`{"id":"a1"}`, `{"id":"a2"}`, `{"id":"b1"}`, `{"id":"b2"}`} {
+		if !seen[want] {
+			t.Fatalf("missing restored entry %s in final flush %+v", want, values)
+		}
+	}
+}
+
+func TestWriteBatchValidationAndEmptyNoOp(t *testing.T) {
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return lokiOKResponse(req), nil
+		}),
+	}
+	rawSink, err := New(Config{
+		URL:           "http://loki.example/loki/api/v1/push",
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+		Client:        client,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	if err := s.WriteBatch(context.Background(), nil); err != nil {
+		t.Fatalf("WriteBatch(nil) failed: %v", err)
+	}
+	if s.coord.Len() != 0 {
+		t.Fatalf("expected 0 buffered entries after empty batch, got %d", s.coord.Len())
+	}
+
+	err = s.WriteBatch(context.Background(), [][]byte{
+		[]byte(`{"ok":true}`),
+		[]byte("   \t\n "),
+	})
+	if err == nil || !strings.Contains(err.Error(), "empty encoded event") {
+		t.Fatalf("expected empty encoded event error, got %v", err)
+	}
+	if s.coord.Len() != 0 {
+		t.Fatalf("expected 0 buffered entries after invalid batch, got %d", s.coord.Len())
+	}
+}
+
+func TestConcurrentWriteFlushCloseRace(t *testing.T) {
+	var delivered atomic.Int32
+	client := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body, _ := io.ReadAll(req.Body)
+			_ = req.Body.Close()
+			var payload lokiPushPayload
+			if err := json.Unmarshal(body, &payload); err != nil {
+				return nil, err
+			}
+			for _, stream := range payload.Streams {
+				delivered.Add(int32(len(stream.Values)))
+			}
+			return lokiOKResponse(req), nil
+		}),
+	}
+
+	rawSink, err := New(Config{
+		URL:           "http://loki.example/loki/api/v1/push",
+		BatchSize:     3,
+		FlushInterval: 5 * time.Millisecond,
+		Client:        client,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				if (id+i)%2 == 0 {
+					if err := s.WriteBatch(context.Background(), [][]byte{
+						[]byte(`{"event":"b1"}`),
+						[]byte(`{"event":"b2"}`),
+					}); err == nil {
+						accepted.Add(2)
+					}
+				} else {
+					if err := s.WriteEvent(context.Background(), []byte(`{"event":"e1"}`), nil); err == nil {
+						accepted.Add(1)
+					}
+				}
+				if i%5 == 0 {
+					_ = s.Flush(context.Background())
+				}
+			}
+		}(g)
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+
+	if got, want := delivered.Load(), accepted.Load(); got != want {
+		t.Fatalf("delivered = %d, accepted = %d", got, want)
+	}
+}
