@@ -17,12 +17,30 @@ unique values. loza is designed for this. Never aggregate away these IDs — the
 
 ```json
 {
-  "user.id": "user_7f3k2",
-  "request.id": "req_abc123",
-  "cart.id": "cart_9x7",
-  "tenant.id": "tenant_acme",
-  "trace.id": "trace_4b2f",
-  "deployment.id": "deploy_2026-05-10-v3"
+  "schema_version": "v1",
+  "event_version": "v1",
+  "event_id": "evt_0196a1b2c3d8",
+  "timestamp": "2026-05-10T12:00:00.000Z",
+  "service": "checkout-service",
+  "event": "checkout.completed",
+  "kind": "http",
+  "outcome": "success",
+  "request_id": "req_abc123",
+  "trace_id": "trace_4b2f",
+  "user": {
+    "id": "user_7f3k2"
+  },
+  "tenant": {
+    "id": "tenant_acme"
+  },
+  "deployment": {
+    "id": "deploy_2026-05-10-v3"
+  },
+  "attrs": {
+    "cart": {
+      "id": "cart_9x7"
+    }
+  }
 }
 ```
 
@@ -113,12 +131,23 @@ These fields appear automatically on every event:
 
 ```json
 {
-  "service.name": "checkout-service",
-  "service.version": "2.4.1",
+  "schema_version": "v1",
+  "event_version": "v1",
+  "event_id": "evt_0196a1b2c3d9",
+  "timestamp": "2026-05-10T12:00:00.000Z",
+  "service": "checkout-service",
+  "version": "2.4.1",
   "environment": "production",
-  "region": "ap-south-1",
-  "host.name": "host-22",
-  "deployment.id": "deploy_456"
+  "event": "checkout.completed",
+  "kind": "http",
+  "outcome": "success",
+  "deployment": {
+    "id": "deploy_456"
+  },
+  "resource": {
+    "region": "ap-south-1",
+    "host": "host-22"
+  }
 }
 ```
 

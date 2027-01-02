@@ -14,7 +14,7 @@ Enriching without a started event is a no-op or panics in strict mode.
 loza.Enrich(ctx, loza.UserID(userID))  // Which event? Unknown.
 
 // ✅ Always start an event first
-ctx = loza.StartEvent(ctx, loza.Params{Name: "checkout.completed", Kind: "request"})
+ctx = loza.StartEvent(ctx, loza.Params{Event: "checkout.completed", Kind: "http"})
 defer loza.Emit(ctx)
 loza.Enrich(ctx, loza.UserID(userID))
 
@@ -30,13 +30,13 @@ the worst moment to go dark.
 
 ```go
 // ❌ Emit only on success
-ctx = loza.StartEvent(ctx, loza.Params{Name: "checkout.completed", Kind: "request"})
+ctx = loza.StartEvent(ctx, loza.Params{Event: "checkout.completed", Kind: "http"})
 // ... logic ...
 loza.Finish(ctx, "success")
 loza.Emit(ctx)  // never called if an early return fired above
 
 // ✅ Defer emit — always runs
-ctx = loza.StartEvent(ctx, loza.Params{Name: "checkout.completed", Kind: "request"})
+ctx = loza.StartEvent(ctx, loza.Params{Event: "checkout.completed", Kind: "http"})
 defer loza.Emit(ctx)  // guaranteed regardless of how the function exits
 
 // ... logic ...
@@ -142,17 +142,17 @@ loza.Enrich(ctx,
 
 ### Pitfall 8: Forgetting to call `loza.Finish` or `loza.FinishError`
 
-An event without `event.outcome` is hard to query and triggers schema warnings.
+An event without `outcome` is hard to query and triggers schema warnings.
 
 ```go
 // ❌ No outcome set — outcome field missing from event
-ctx = loza.StartEvent(ctx, loza.Params{Name: "order.refunded", Kind: "workflow"})
+ctx = loza.StartEvent(ctx, loza.Params{Event: "order.refunded", Kind: "event"})
 defer loza.Emit(ctx)
 loza.Enrich(ctx, loza.OrderID(order.ID))
 // function returns — outcome never set
 
 // ✅ Always call Finish or FinishError before returning
-ctx = loza.StartEvent(ctx, loza.Params{Name: "order.refunded", Kind: "workflow"})
+ctx = loza.StartEvent(ctx, loza.Params{Event: "order.refunded", Kind: "event"})
 defer loza.Emit(ctx)
 loza.Enrich(ctx, loza.OrderID(order.ID))
 
@@ -192,7 +192,7 @@ loza.Emit(ctx)                                      // explicit early emit
 loza.Enrich(ctx, loza.String("payment.provider", "stripe"))  // too late
 
 // ✅ All Enrich calls before the function exits (defer handles timing)
-ctx = loza.StartEvent(ctx, loza.Params{Name: "checkout.completed", Kind: "request"})
+ctx = loza.StartEvent(ctx, loza.Params{Event: "checkout.completed", Kind: "http"})
 defer loza.Emit(ctx)
 
 loza.Enrich(ctx, loza.String("payment.provider", "stripe"))

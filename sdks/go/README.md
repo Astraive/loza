@@ -30,8 +30,8 @@ go get github.com/astraive/loza/sdks/go
 Optional modules:
 
 ```bash
-go get github.com/astraive/loza/sdks/go/src/middleware
-go get github.com/astraive/loza/sdks/go/src/integrations
+go get github.com/astraive/loza/sdks/go/src/middleware/...
+go get github.com/astraive/loza/sdks/go/src/integrations/...
 ```
 
 ## Credential transport security
