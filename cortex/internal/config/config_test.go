@@ -1069,11 +1069,15 @@ func TestLoadLocalConfigSucceedsWithStrictYAML(t *testing.T) {
 	if cfg.Authentication.Enabled {
 		t.Fatal("Authentication.Enabled = true, want false for local dev config")
 	}
+	if !cfg.Server.DevAllowLocalhostOrigins {
+		t.Fatal("Server.DevAllowLocalhostOrigins = false, want true for local dev config")
+	}
 }
 
 func TestLoadDevReturnsSelfContainedLocalConfig(t *testing.T) {
 	t.Setenv("CORTEX_ENV", "")
 	t.Setenv("CORTEX_API_KEYS", "")
+	t.Setenv("CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS", "")
 
 	cfg, err := LoadDev()
 	if err != nil {
@@ -1084,6 +1088,9 @@ func TestLoadDevReturnsSelfContainedLocalConfig(t *testing.T) {
 	}
 	if cfg.Server.Port != 9312 {
 		t.Fatalf("Server.Port = %d, want 9312", cfg.Server.Port)
+	}
+	if !cfg.Server.DevAllowLocalhostOrigins {
+		t.Fatal("Server.DevAllowLocalhostOrigins = false, want true in dev mode")
 	}
 	if cfg.Storage.Backend != "duckdb" {
 		t.Fatalf("Storage.Backend = %q, want duckdb", cfg.Storage.Backend)
@@ -1100,6 +1107,7 @@ func TestLoadDevAppliesEnvOverrides(t *testing.T) {
 	t.Setenv("CORTEX_ENV", "development")
 	t.Setenv("CORTEX_SERVER_PORT", "9412")
 	t.Setenv("CORTEX_DUCKDB_PATH", "/tmp/custom-dev.db")
+	t.Setenv("CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS", "false")
 
 	cfg, err := LoadDev()
 	if err != nil {
@@ -1110,6 +1118,9 @@ func TestLoadDevAppliesEnvOverrides(t *testing.T) {
 	}
 	if cfg.Storage.DuckDB.Path != "/tmp/custom-dev.db" {
 		t.Fatalf("Storage.DuckDB.Path = %q, want /tmp/custom-dev.db", cfg.Storage.DuckDB.Path)
+	}
+	if cfg.Server.DevAllowLocalhostOrigins {
+		t.Fatal("Server.DevAllowLocalhostOrigins = true, want false when CORTEX_DEV_ALLOW_LOCALHOST_ORIGINS=false")
 	}
 }
 
