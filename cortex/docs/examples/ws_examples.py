@@ -196,7 +196,8 @@ def main() -> int:
         print("1. healthz ->", json.dumps(resp))
         assert resp["type"] == "result" and resp["data"]["status"] == "OK", resp
 
-        # 2. ingest_event (requires writer role when auth is enabled)
+        # 2. ingest_event (requires writer role when auth is enabled, and
+        # CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false for direct standalone writes)
         resp = call_action(
             ws,
             {
@@ -212,7 +213,15 @@ def main() -> int:
             },
         )
         print("2. ingest_event ->", json.dumps(resp))
-        assert resp["type"] == "result" and resp["data"]["status"] == "accepted", resp
+        if resp["type"] != "result" or resp.get("data", {}).get("status") != "accepted":
+            err_msg = str(resp.get("error", ""))
+            hint = ""
+            if "read-only" in err_msg.lower() or "collector" in err_msg.lower():
+                hint = (
+                    " (Hint: start Cortex with CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false "
+                    "for standalone direct ingestion)"
+                )
+            raise AssertionError(f"ingest_event failed: {resp!r}{hint}")
 
         # 3. reconstruct
         resp = call_action(

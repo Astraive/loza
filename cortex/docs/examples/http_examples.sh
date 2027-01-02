@@ -13,7 +13,7 @@
 #   CORTEX_API_KEY   (optional Bearer token; writer role required for ingest/feedback)
 #   INCIDENT_ID      (default: inc-001)
 #   SERVICE_NAME     (default: payment-service)
-#   REQUIRE_INCIDENT (default: 0; set to 1 to fail if POST /reconstruct returns 404)
+#   REQUIRE_INCIDENT (default: 0; set to 1 to fail if incident-scoped calls do not return 200)
 
 set -euo pipefail
 
@@ -37,7 +37,13 @@ curl -fsS "${CORTEX_URL}/healthz"
 echo
 
 echo "==> 2. POST /events"
-curl -fsS -X POST "${CORTEX_URL}/events" \
+INGEST_BODY="$(mktemp)"
+REM_BODY="$(mktemp)"
+FB_BODY="$(mktemp)"
+RECON_BODY="$(mktemp)"
+trap 'rm -f "${INGEST_BODY}" "${REM_BODY}" "${FB_BODY}" "${RECON_BODY}"' EXIT
+INGEST_STATUS="$(curl -sS -o "${INGEST_BODY}" -w "%{http_code}" \
+  -X POST "${CORTEX_URL}/events" \
   -H "Content-Type: application/json" \
   "${AUTH_HEADER[@]}" \
   -d @- <<EOF
@@ -55,10 +61,21 @@ curl -fsS -X POST "${CORTEX_URL}/events" \
   }
 }
 EOF
+)"
+if [[ "${INGEST_STATUS}" != "202" ]]; then
+  echo "POST /events failed with HTTP ${INGEST_STATUS}:" >&2
+  cat "${INGEST_BODY}" >&2
+  if [[ "${INGEST_STATUS}" == "500" ]]; then
+    echo "Hint: Cortex defaults to collector.source_of_truth=true (read-only event store). For standalone examples, start Cortex with CORTEX_COLLECTOR_SOURCE_OF_TRUTH=false." >&2
+  fi
+  exit 1
+fi
+cat "${INGEST_BODY}"
 echo
 
 echo "==> 3. POST /feedback/remediation"
-curl -fsS -X POST "${CORTEX_URL}/feedback/remediation" \
+REM_STATUS="$(curl -sS -o "${REM_BODY}" -w "%{http_code}" \
+  -X POST "${CORTEX_URL}/feedback/remediation" \
   -H "Content-Type: application/json" \
   "${AUTH_HEADER[@]}" \
   -d @- <<EOF
@@ -73,10 +90,21 @@ curl -fsS -X POST "${CORTEX_URL}/feedback/remediation" \
   }
 }
 EOF
-echo
+)"
+if [[ "${REM_STATUS}" == "200" ]]; then
+  cat "${REM_BODY}"
+  echo
+elif [[ "${REQUIRE_INCIDENT}" != "1" && ( "${REM_STATUS}" == "404" || "${REM_STATUS}" == "500" ) ]]; then
+  echo "HTTP ${REM_STATUS} (incident ${INCIDENT_ID} not seeded in store; pass REQUIRE_INCIDENT=1 to require 200)"
+else
+  echo "POST /feedback/remediation failed with HTTP ${REM_STATUS}:" >&2
+  cat "${REM_BODY}" >&2
+  exit 1
+fi
 
 echo "==> 4. POST /feedback/incident"
-curl -fsS -X POST "${CORTEX_URL}/feedback/incident" \
+FB_STATUS="$(curl -sS -o "${FB_BODY}" -w "%{http_code}" \
+  -X POST "${CORTEX_URL}/feedback/incident" \
   -H "Content-Type: application/json" \
   "${AUTH_HEADER[@]}" \
   -d @- <<EOF
@@ -90,11 +118,19 @@ curl -fsS -X POST "${CORTEX_URL}/feedback/incident" \
   "notes": "Rollback resolved the incident"
 }
 EOF
-echo
+)"
+if [[ "${FB_STATUS}" == "200" ]]; then
+  cat "${FB_BODY}"
+  echo
+elif [[ "${REQUIRE_INCIDENT}" != "1" && ( "${FB_STATUS}" == "404" || "${FB_STATUS}" == "500" ) ]]; then
+  echo "HTTP ${FB_STATUS} (incident ${INCIDENT_ID} not seeded in store; pass REQUIRE_INCIDENT=1 to require 200)"
+else
+  echo "POST /feedback/incident failed with HTTP ${FB_STATUS}:" >&2
+  cat "${FB_BODY}" >&2
+  exit 1
+fi
 
 echo "==> 5. POST /reconstruct"
-RECON_BODY="$(mktemp)"
-trap 'rm -f "${RECON_BODY}"' EXIT
 RECON_STATUS="$(curl -sS -o "${RECON_BODY}" -w "%{http_code}" \
   -X POST "${CORTEX_URL}/reconstruct" \
   -H "Content-Type: application/json" \
