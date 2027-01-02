@@ -1,13 +1,14 @@
 package collectorsync
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -243,34 +244,60 @@ func eventIdentityKey(event *models.Event) string {
 
 func sortAndDedupeEvents(events []*models.Event, cursor collectorbridge.Cursor) []*models.Event {
 	filtered := filterEventsAfterCursor(events, cursor)
-	keys := make(map[*models.Event]string, len(filtered))
-	for _, event := range filtered {
-		keys[event] = eventIdentityKey(event)
+	if len(filtered) <= 1 {
+		return filtered
 	}
-	sort.Slice(filtered, func(i, j int) bool {
-		if !filtered[i].Timestamp.Equal(filtered[j].Timestamp) {
-			return filtered[i].Timestamp.Before(filtered[j].Timestamp)
+	slices.SortFunc(filtered, func(a, b *models.Event) int {
+		if c := a.Timestamp.Compare(b.Timestamp); c != 0 {
+			return c
 		}
-		if filtered[i].ID != filtered[j].ID {
-			return filtered[i].ID < filtered[j].ID
-		}
-		// Distinct events may share both a timestamp and an ID; use the full
-		// identity as a final tiebreaker so ordering (and thus the cursor) is
-		// deterministic instead of dependent on input order.
-		return keys[filtered[i]] < keys[filtered[j]]
+		return cmp.Compare(a.ID, b.ID)
 	})
 
-	unique := make([]*models.Event, 0, len(filtered))
-	seen := make(map[string]struct{}, len(filtered))
-	for _, event := range filtered {
-		key := keys[event]
-		if _, ok := seen[key]; ok {
+	type keyedEvent struct {
+		event *models.Event
+		key   string
+	}
+
+	writeIdx := 0
+	for i := 0; i < len(filtered); {
+		j := i + 1
+		for j < len(filtered) && filtered[j].Timestamp.Equal(filtered[i].Timestamp) && filtered[j].ID == filtered[i].ID {
+			j++
+		}
+		if j == i+1 {
+			filtered[writeIdx] = filtered[i]
+			writeIdx++
+			i = j
 			continue
 		}
-		seen[key] = struct{}{}
-		unique = append(unique, event)
+
+		// Distinct events may share both a timestamp and an ID; hash only the
+		// colliding run so ordering (and thus the cursor) is deterministic and
+		// exact duplicates collapse without hashing unique events.
+		run := make([]keyedEvent, j-i)
+		for k := i; k < j; k++ {
+			run[k-i] = keyedEvent{
+				event: filtered[k],
+				key:   eventIdentityKey(filtered[k]),
+			}
+		}
+		slices.SortFunc(run, func(a, b keyedEvent) int {
+			return cmp.Compare(a.key, b.key)
+		})
+		for k, item := range run {
+			if k > 0 && item.key == run[k-1].key {
+				continue
+			}
+			filtered[writeIdx] = item.event
+			writeIdx++
+		}
+		i = j
 	}
-	return unique
+	for k := writeIdx; k < len(filtered); k++ {
+		filtered[k] = nil
+	}
+	return filtered[:writeIdx]
 }
 
 func cursorForEvents(events []*models.Event) collectorbridge.Cursor {

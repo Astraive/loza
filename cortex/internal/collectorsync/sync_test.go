@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -476,6 +477,180 @@ func TestSortAndDedupeEventsStillCollapsesExactDuplicates(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected exact duplicates to collapse to one event, got %d: %+v", len(got), got)
 	}
+}
+
+func TestSortAndDedupeEventsDeterministicOrderingAcrossScenarios(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	plusOneHour := time.FixedZone("UTC+1", 3600)
+
+	// Helper representing the reference unconditional-hashing semantics.
+	referenceSortAndDedupe := func(events []*models.Event, cursor collectorbridge.Cursor) []*models.Event {
+		filtered := filterEventsAfterCursor(events, cursor)
+		keys := make(map[*models.Event]string, len(filtered))
+		for _, event := range filtered {
+			keys[event] = eventIdentityKey(event)
+		}
+		sort.Slice(filtered, func(i, j int) bool {
+			if !filtered[i].Timestamp.Equal(filtered[j].Timestamp) {
+				return filtered[i].Timestamp.Before(filtered[j].Timestamp)
+			}
+			if filtered[i].ID != filtered[j].ID {
+				return filtered[i].ID < filtered[j].ID
+			}
+			return keys[filtered[i]] < keys[filtered[j]]
+		})
+		unique := make([]*models.Event, 0, len(filtered))
+		seen := make(map[string]struct{}, len(filtered))
+		for _, event := range filtered {
+			key := keys[event]
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			unique = append(unique, event)
+		}
+		return unique
+	}
+
+	assertMatchesReference := func(t *testing.T, events []*models.Event, cursor collectorbridge.Cursor) {
+		t.Helper()
+		want := referenceSortAndDedupe(events, cursor)
+		got := sortAndDedupeEvents(events, cursor)
+		if len(got) != len(want) {
+			t.Fatalf("len(got) = %d, want %d", len(got), len(want))
+		}
+		for i := range want {
+			if eventIdentityKey(got[i]) != eventIdentityKey(want[i]) {
+				t.Fatalf("index %d mismatch: got %+v, want %+v", i, got[i], want[i])
+			}
+		}
+	}
+
+	t.Run("unique batch out of order", func(t *testing.T) {
+		events := []*models.Event{
+			{ID: "evt-3", Timestamp: base.Add(2 * time.Second), Service: "c"},
+			{ID: "evt-1", Timestamp: base, Service: "a"},
+			{ID: "evt-2", Timestamp: base.Add(time.Second), Service: "b"},
+			{ID: "evt-0", Timestamp: base.Add(-time.Second), Service: "filtered"},
+		}
+		assertMatchesReference(t, events, collectorbridge.Cursor{Timestamp: base.Add(-time.Second), EventID: "evt-0"})
+	})
+
+	t.Run("exact duplicates mixed with unique events", func(t *testing.T) {
+		e1 := &models.Event{ID: "evt-1", Timestamp: base, Service: "checkout", Raw: map[string]any{"k": "v1"}}
+		e1Dup := &models.Event{ID: "evt-1", Timestamp: base, Service: "checkout", Raw: map[string]any{"k": "v1"}}
+		e2 := &models.Event{ID: "evt-2", Timestamp: base.Add(time.Second), Service: "billing", Raw: map[string]any{"k": "v2"}}
+		assertMatchesReference(t, []*models.Event{e2, e1Dup, e1, e1}, collectorbridge.Cursor{})
+	})
+
+	t.Run("empty-ID same-timestamp distinct and duplicate events", func(t *testing.T) {
+		a := &models.Event{Timestamp: base, Service: "alpha", Raw: map[string]any{"seq": "1"}}
+		b := &models.Event{Timestamp: base, Service: "beta", Raw: map[string]any{"seq": "2"}}
+		aDup := &models.Event{Timestamp: base, Service: "alpha", Raw: map[string]any{"seq": "1"}}
+		forward := sortAndDedupeEvents([]*models.Event{a, b, aDup}, collectorbridge.Cursor{})
+		reverse := sortAndDedupeEvents([]*models.Event{aDup, b, a}, collectorbridge.Cursor{})
+		assertMatchesReference(t, []*models.Event{a, b, aDup}, collectorbridge.Cursor{})
+		if len(forward) != 2 || len(reverse) != 2 {
+			t.Fatalf("expected 2 distinct empty-ID events, got forward=%d reverse=%d", len(forward), len(reverse))
+		}
+		if forward[0].Service != reverse[0].Service || forward[1].Service != reverse[1].Service {
+			t.Fatalf("non-deterministic order for empty-ID collisions: forward=%v reverse=%v", forward, reverse)
+		}
+	})
+
+	t.Run("distinct shared-ID same-timestamp events across input orders and timezones", func(t *testing.T) {
+		first := &models.Event{
+			ID: "shared", EventID: "shared", Timestamp: base,
+			Service: "checkout", Event: "charge", Raw: map[string]any{"seq": "one"},
+		}
+		second := &models.Event{
+			ID: "shared", EventID: "shared", Timestamp: base.In(plusOneHour),
+			Service: "payments", Event: "refund", Raw: map[string]any{"seq": "two"},
+		}
+		firstDup := &models.Event{
+			ID: "shared", EventID: "shared", Timestamp: base,
+			Service: "checkout", Event: "charge", Raw: map[string]any{"seq": "one"},
+		}
+		before := &models.Event{ID: "aaa", Timestamp: base, Service: "before"}
+		after := &models.Event{ID: "zzz", Timestamp: base, Service: "after"}
+
+		in1 := []*models.Event{after, second, firstDup, before, first}
+		in2 := []*models.Event{first, before, firstDup, second, after}
+		assertMatchesReference(t, in1, collectorbridge.Cursor{})
+		assertMatchesReference(t, in2, collectorbridge.Cursor{})
+
+		got1 := sortAndDedupeEvents(in1, collectorbridge.Cursor{})
+		got2 := sortAndDedupeEvents(in2, collectorbridge.Cursor{})
+		if len(got1) != 4 || len(got2) != 4 {
+			t.Fatalf("expected 4 events, got %d and %d", len(got1), len(got2))
+		}
+		for i := range got1 {
+			if eventIdentityKey(got1[i]) != eventIdentityKey(got2[i]) {
+				t.Fatalf("non-deterministic order at index %d", i)
+			}
+		}
+	})
+}
+
+func makeBenchmarkEvents(n int, collisions bool) []*models.Event {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	events := make([]*models.Event, n)
+	for i := 0; i < n; i++ {
+		ts := base.Add(time.Duration(n-i) * time.Millisecond)
+		id := fmt.Sprintf("evt-%06d", n-i)
+		if collisions && i%4 == 0 && i > 0 {
+			ts = events[i-1].Timestamp
+			id = events[i-1].ID
+		}
+		events[i] = &models.Event{
+			ID:         id,
+			EventID:    id,
+			Timestamp:  ts,
+			Kind:       models.EventKindLog,
+			Service:    "checkout",
+			Event:      "checkout.request",
+			TraceID:    fmt.Sprintf("trace-%06d", i),
+			Provenance: "collector",
+			Raw: map[string]any{
+				"id":         id,
+				"event_id":   id,
+				"service":    "checkout",
+				"event":      "checkout.request",
+				"trace_id":   fmt.Sprintf("trace-%06d", i),
+				"duration":   42.5,
+				"status":     200,
+				"attributes": map[string]any{"region": "us-west-2", "seq": i},
+			},
+		}
+	}
+	return events
+}
+
+func BenchmarkSortAndDedupeEvents(b *testing.B) {
+	for _, size := range []int{256, 1000} {
+		b.Run(fmt.Sprintf("unique_%d", size), func(b *testing.B) {
+			events := makeBenchmarkEvents(size, false)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				got := sortAndDedupeEvents(events, collectorbridge.Cursor{})
+				if len(got) != size {
+					b.Fatalf("got %d events, want %d", len(got), size)
+				}
+			}
+		})
+	}
+	b.Run("collisions_256", func(b *testing.B) {
+		events := makeBenchmarkEvents(256, true)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got := sortAndDedupeEvents(events, collectorbridge.Cursor{})
+			if len(got) == 0 {
+				b.Fatal("expected non-empty result")
+			}
+		}
+	})
 }
 
 type aheadOfGraphEventStore struct {
