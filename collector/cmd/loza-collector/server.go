@@ -21,6 +21,7 @@ import (
 	"github.com/astraive/loza/collector/internal/database"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/eventbus"
+	"github.com/astraive/loza/collector/internal/fanout"
 	processing "github.com/astraive/loza/collector/internal/processing"
 	serverruntime "github.com/astraive/loza/collector/internal/server"
 	"github.com/astraive/loza/collector/internal/sinks/duckdb"
@@ -59,20 +60,35 @@ func runCollector(cfg collectorConfig) error {
 	}
 
 	var (
-		db               *sql.DB
-		err              error
-		sink             collectorevent.Sink
-		hybridQueueSink  collectorevent.Sink
-		secondarySinks   []namedSink
-		fallbackSink     *namedSink
-		fanoutDBs        []*sql.DB
-		schedulersStop   chan struct{}
-		schedWG          sync.WaitGroup
-		errCh            = make(chan error, 4)
-		bus              eventbus.Bus
-		namedConnections map[string]database.Connection
-		namedMetadata    map[string]database.Metadata
+		db                 *sql.DB
+		err                error
+		sink               collectorevent.Sink
+		hybridQueueSink    collectorevent.Sink
+		secondarySinks     []namedSink
+		fallbackSink       *namedSink
+		fanoutDBs          []*sql.DB
+		schedulersStop     chan struct{}
+		schedWG            sync.WaitGroup
+		stopSchedulersOnce sync.Once
+		shutdownCompleted  bool
+		errCh              = make(chan error, 4)
+		bus                eventbus.Bus
+		namedConnections   map[string]database.Connection
+		namedMetadata      map[string]database.Metadata
 	)
+	earlyCleanupTimeout := cfg.shutdownTimeout
+	if earlyCleanupTimeout <= 0 {
+		earlyCleanupTimeout = 5 * time.Second
+	}
+	stopSchedulers := func(ctx context.Context) error {
+		if schedulersStop == nil {
+			return nil
+		}
+		stopSchedulersOnce.Do(func() {
+			close(schedulersStop)
+		})
+		return waitGroupWithContext(&schedWG, ctx)
+	}
 
 	// Validate trusted proxy CIDRs before opening any resources or registering
 	// cleanup defers. An invalid CIDR must return an error rather than call
@@ -116,6 +132,14 @@ func runCollector(cfg collectorConfig) error {
 			if err != nil {
 				return fmt.Errorf("failed to create kafka sink: %w", err)
 			}
+			defer func() {
+				if shutdownCompleted || sink == nil {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+				defer cleanupCancel()
+				_ = sink.Close(cleanupCtx)
+			}()
 			logJSON("info", "kafka_sink_initialized", map[string]any{
 				"brokers":     cfg.kafkaBrokers,
 				"topic":       cfg.kafkaTopic,
@@ -128,6 +152,14 @@ func runCollector(cfg collectorConfig) error {
 			if err != nil {
 				return fmt.Errorf("failed to create eventbus: %w", err)
 			}
+			defer func() {
+				if shutdownCompleted || bus == nil {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+				defer cleanupCancel()
+				_ = bus.Close(cleanupCtx)
+			}()
 			topic := busCfg.Topic
 			if topic == "" {
 				topic = "loza.events.raw"
@@ -162,6 +194,14 @@ func runCollector(cfg collectorConfig) error {
 		if err != nil {
 			return fmt.Errorf("failed to create duckdb sink: %w", err)
 		}
+		defer func() {
+			if shutdownCompleted || sink == nil {
+				return
+			}
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+			defer cleanupCancel()
+			_ = sink.Close(cleanupCtx)
+		}()
 		if cfg.reliabilityMode == "hybrid" {
 			hybridQueueSink, err = kafkasink.New(kafkasink.Config{
 				Brokers:           cfg.kafkaBrokers,
@@ -175,6 +215,14 @@ func runCollector(cfg collectorConfig) error {
 			if err != nil {
 				return fmt.Errorf("failed to create hybrid kafka sink: %w", err)
 			}
+			defer func() {
+				if shutdownCompleted || hybridQueueSink == nil {
+					return
+				}
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+				defer cleanupCancel()
+				_ = hybridQueueSink.Close(cleanupCtx)
+			}()
 		}
 		secondarySinks, fallbackSink, fanoutDBs, err = createFanoutSinks(cfg)
 		if err != nil {
@@ -183,6 +231,16 @@ func runCollector(cfg collectorConfig) error {
 		defer func() {
 			for _, fanoutDB := range fanoutDBs {
 				_ = fanoutDB.Close()
+			}
+		}()
+		defer func() {
+			if shutdownCompleted {
+				return
+			}
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+			defer cleanupCancel()
+			for _, s := range fanout.SinksForShutdown(nil, secondarySinks, fallbackSink) {
+				_ = s.Sink.Close(cleanupCtx)
 			}
 		}()
 
@@ -195,6 +253,14 @@ func runCollector(cfg collectorConfig) error {
 			schedWG.Add(1)
 			go runPeriodicExport(db, cfg, schedulersStop, &schedWG)
 		}
+		defer func() {
+			if shutdownCompleted {
+				return
+			}
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+			defer cleanupCancel()
+			_ = stopSchedulers(cleanupCtx)
+		}()
 	}
 
 	rateLimiter := rate.NewLimiter(rate.Inf, 0)
@@ -205,6 +271,12 @@ func runCollector(cfg collectorConfig) error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize dedupe store: %w", err)
 	}
+	defer func() {
+		if shutdownCompleted || dedupeStore == nil {
+			return
+		}
+		_ = dedupeStore.Close()
+	}()
 
 	var queryConnection database.Connection
 	if cfg.storageConnection != "" {
@@ -240,6 +312,17 @@ func runCollector(cfg collectorConfig) error {
 	if err := initializeAuthState(state); err != nil {
 		return err
 	}
+	defer func() {
+		if shutdownCompleted {
+			return
+		}
+		if state.keyRateLimiter != nil {
+			state.keyRateLimiter.Close()
+		}
+		if state.keyCache != nil {
+			state.keyCache.Close()
+		}
+	}()
 	if cfg.lqlEnabled {
 		compiler, err := newLQLStdioCompiler(context.Background(), cfg)
 		if err != nil {
@@ -254,7 +337,11 @@ func runCollector(cfg collectorConfig) error {
 			}
 		} else {
 			state.lqlCompiler = compiler
-			defer func() { _ = compiler.Close(context.Background()) }()
+			defer func() {
+				if !shutdownCompleted {
+					_ = compiler.Close(context.Background())
+				}
+			}()
 		}
 	}
 	state.ready.Store(true)
@@ -273,12 +360,20 @@ func runCollector(cfg collectorConfig) error {
 		return fmt.Errorf("failed to initialize cortex bridge: %w", err)
 	}
 	defer func() {
-		if state.cortexBridge != nil {
+		if !shutdownCompleted && state.cortexBridge != nil {
 			_ = state.cortexBridge.Close()
 		}
 	}()
 
 	state.initRetention()
+	defer func() {
+		if shutdownCompleted {
+			return
+		}
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+		defer cleanupCancel()
+		_ = state.stopRetention(cleanupCtx)
+	}()
 
 	mux := buildMux(state)
 	muxWithCompression := withResponseCompression(mux)
@@ -353,6 +448,7 @@ func runCollector(cfg collectorConfig) error {
 	for {
 		select {
 		case startErr := <-errCh:
+			shutdownCompleted = true
 			shutdownCollector(server, auxServers, state, db, cfg, schedulersStop, &schedWG)
 			return startErr
 		case sig := <-quit:
@@ -364,6 +460,7 @@ func runCollector(cfg collectorConfig) error {
 				}
 				continue
 			}
+			shutdownCompleted = true
 			shutdownCollector(server, auxServers, state, db, cfg, schedulersStop, &schedWG)
 			return nil
 		}
@@ -435,22 +532,49 @@ func shutdownCollector(server *http.Server, auxServers []serverruntime.Server, s
 			logJSON("error", "collector_lql_compiler_close_failed", map[string]any{"error": err.Error()})
 		}
 	}
+	if schedulersStop != nil {
+		select {
+		case <-schedulersStop:
+		default:
+			close(schedulersStop)
+		}
+		if err := waitGroupWithContext(schedWG, ctx); err != nil {
+			logJSON("error", "collector_schedulers_shutdown_timeout", map[string]any{"error": err.Error()})
+		}
+	}
+	if err := state.stopRetention(ctx); err != nil {
+		logJSON("error", "collector_retention_shutdown_timeout", map[string]any{"error": err.Error()})
+	}
 	if db != nil && cfg.duckDBCheckpointOnStop {
 		if _, err := db.ExecContext(ctx, "CHECKPOINT"); err != nil {
 			logJSON("error", "collector_duckdb_checkpoint_failed", map[string]any{"error": err.Error()})
 		}
 	}
-	if schedulersStop != nil {
-		close(schedulersStop)
-		schedWG.Wait()
-	}
-	if state.retentionStop != nil {
-		close(state.retentionStop)
-	}
 	if state.eventBus != nil {
-		_ = state.eventBus.Close(context.Background())
+		_ = state.eventBus.Close(ctx)
 	}
 	logJSON("info", "collector_shutdown_complete", nil)
+}
+
+func waitGroupWithContext(wg *sync.WaitGroup, ctx context.Context) error {
+	if wg == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // collectorStartupAuthPolicy captures the authentication and authorization
@@ -1090,6 +1214,15 @@ func ensureCortexSchema(db *sql.DB) error {
 
 func runPeriodicCheckpoint(db *sql.DB, interval time.Duration, stop <-chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -1097,7 +1230,7 @@ func runPeriodicCheckpoint(db *sql.DB, interval time.Duration, stop <-chan struc
 		case <-stop:
 			return
 		case <-t.C:
-			if _, err := db.Exec("CHECKPOINT"); err != nil {
+			if _, err := db.ExecContext(ctx, "CHECKPOINT"); err != nil {
 				logJSON("error", "collector_duckdb_periodic_checkpoint_failed", map[string]any{"error": err.Error()})
 			}
 		}
@@ -1106,6 +1239,15 @@ func runPeriodicCheckpoint(db *sql.DB, interval time.Duration, stop <-chan struc
 
 func runPeriodicExport(db *sql.DB, cfg collectorConfig, stop <-chan struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	t := time.NewTicker(cfg.duckDBExportInterval)
 	defer t.Stop()
 	for {
@@ -1113,14 +1255,14 @@ func runPeriodicExport(db *sql.DB, cfg collectorConfig, stop <-chan struct{}, wg
 		case <-stop:
 			return
 		case <-t.C:
-			if err := exportDuckDBParquet(db, cfg); err != nil {
+			if err := exportDuckDBParquetContext(ctx, db, cfg); err != nil {
 				logJSON("error", "collector_duckdb_export_failed", map[string]any{"error": err.Error()})
 			}
 		}
 	}
 }
 
-func exportDuckDBParquet(db *sql.DB, cfg collectorConfig) error {
+func exportDuckDBParquetContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {
 	if err := os.MkdirAll(cfg.duckDBExportPath, 0o755); err != nil {
 		return err
 	}
@@ -1133,7 +1275,7 @@ func exportDuckDBParquet(db *sql.DB, cfg collectorConfig) error {
 		return err
 	}
 	query := fmt.Sprintf("COPY %s TO %s (FORMAT PARQUET)", tableIdent, quoteSQLString(strings.ReplaceAll(target, "\\", "/")))
-	_, execErr := db.Exec(query)
+	_, execErr := db.ExecContext(ctx, query)
 	return execErr
 }
 

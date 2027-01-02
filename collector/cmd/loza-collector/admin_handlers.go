@@ -86,7 +86,7 @@ func (s *collectorState) handleRetentionApply(w http.ResponseWriter, r *http.Req
 	if rejectUnsupportedScopedOperation(w, r) {
 		return
 	}
-	if err := s.executeRetention(); err != nil {
+	if err := s.executeRetentionContext(r.Context()); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"applied": false, "error": err.Error()})
 		return
 	}
