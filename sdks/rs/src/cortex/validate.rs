@@ -41,21 +41,32 @@ pub fn validate_incident_context(ctx: &IncidentContext) -> Result<(), CortexVali
     Ok(())
 }
 
+fn has_non_empty_string_field(value: &serde_json::Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
 /// Validate a graph view response from cortex API.
 pub fn validate_graph_view(graph: &GraphView) -> Result<(), CortexValidationError> {
     for (i, node) in graph.nodes.iter().enumerate() {
-        if node.get("id").is_none() {
+        if !has_non_empty_string_field(node, "id") {
             return Err(CortexValidationError {
                 field: format!("nodes[{i}].id"),
-                message: "each node must have an id".to_string(),
+                message: "each node must have a non-empty id".to_string(),
             });
         }
     }
     for (i, edge) in graph.edges.iter().enumerate() {
-        if edge.get("source").is_none() || edge.get("target").is_none() {
+        let has_source = has_non_empty_string_field(edge, "from_node_id")
+            || has_non_empty_string_field(edge, "source");
+        let has_target = has_non_empty_string_field(edge, "to_node_id")
+            || has_non_empty_string_field(edge, "target");
+        if !has_source || !has_target {
             return Err(CortexValidationError {
                 field: format!("edges[{i}]"),
-                message: "each edge must have source and target".to_string(),
+                message: "each edge must have from_node_id/to_node_id or source/target".to_string(),
             });
         }
     }
@@ -135,5 +146,27 @@ mod tests {
                 .expect_err("out-of-range confidence should be rejected");
             assert_eq!(err.field, "confidence");
         }
+    }
+
+    #[test]
+    fn graph_view_accepts_canonical_and_legacy_edge_fields() {
+        let canonical = GraphView {
+            nodes: vec![serde_json::json!({"id": "svc-a"})],
+            edges: vec![serde_json::json!({"from_node_id": "svc-a", "to_node_id": "svc-b"})],
+        };
+        assert!(validate_graph_view(&canonical).is_ok());
+
+        let legacy = GraphView {
+            nodes: vec![serde_json::json!({"id": "svc-a"})],
+            edges: vec![serde_json::json!({"source": "svc-a", "target": "svc-b"})],
+        };
+        assert!(validate_graph_view(&legacy).is_ok());
+
+        let missing_target = GraphView {
+            nodes: vec![serde_json::json!({"id": "svc-a"})],
+            edges: vec![serde_json::json!({"from_node_id": "svc-a"})],
+        };
+        let err = validate_graph_view(&missing_target).expect_err("missing target should fail");
+        assert_eq!(err.field, "edges[0]");
     }
 }

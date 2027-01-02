@@ -13,8 +13,8 @@ func TestClientHealth(t *testing.T) {
 		if r.URL.Path != "/healthz" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("OK"))
 	}))
 	defer srv.Close()
 
@@ -30,7 +30,7 @@ func TestClientReady(t *testing.T) {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		_, _ = w.Write([]byte(`{"status":"ready","checks":{}}`))
 	}))
 	defer srv.Close()
 
@@ -273,8 +273,8 @@ func TestClientMetrics(t *testing.T) {
 
 func TestWithHTTPClientNilKeepsDefault(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("OK"))
 	}))
 	defer srv.Close()
 
@@ -291,7 +291,7 @@ func TestWithHTTPClientNilKeepsDefault(t *testing.T) {
 	}
 }
 
-func TestClientHealthWithJSONBody(t *testing.T) {
+func TestClientHealthRejectsJSONBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -299,34 +299,23 @@ func TestClientHealthWithJSONBody(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL)
-	if !c.Health(context.Background()) {
-		t.Fatal("expected health=true with status:ok body")
+	if c.Health(context.Background()) {
+		t.Fatal("expected health=false with JSON body")
 	}
 }
 
-func TestClientReadyWithJSONBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ready":true}`))
-	}))
-	defer srv.Close()
-
-	c := NewClient(srv.URL)
-	if !c.Ready(context.Background()) {
-		t.Fatal("expected ready=true with ready:true body")
-	}
-}
-
-func TestClientReadyDegraded(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"degraded"}`))
-	}))
-	defer srv.Close()
-
-	c := NewClient(srv.URL)
-	if c.Ready(context.Background()) {
-		t.Fatal("expected ready=false with status:degraded body")
+func TestClientReadyStrictStatus(t *testing.T) {
+	for _, body := range []string{`{"ready":true}`, `{"status":"ok"}`, `{"status":"degraded"}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+		c := NewClient(srv.URL)
+		if c.Ready(context.Background()) {
+			srv.Close()
+			t.Fatalf("expected ready=false for body %s", body)
+		}
+		srv.Close()
 	}
 }
 
@@ -355,5 +344,117 @@ func TestClientHealthReadyFailClosedOnDecodeError(t *testing.T) {
 				t.Fatal("expected ready=false when response body cannot be decoded")
 			}
 		})
+	}
+}
+
+func TestClientAuthorizationBearerFormatting(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("OK"))
+	}))
+	defer srv.Close()
+
+	c1 := NewClient(srv.URL).WithAuthHeader("Authorization").WithAPIKey("tok-1")
+	if !c1.Health(context.Background()) {
+		t.Fatal("expected health=true")
+	}
+	c2 := NewClient(srv.URL).WithAuthHeader("Authorization").WithAPIKey("Bearer tok-2")
+	if !c2.Health(context.Background()) {
+		t.Fatal("expected health=true")
+	}
+	if len(seen) != 2 || seen[0] != "Bearer tok-1" || seen[1] != "Bearer tok-2" {
+		t.Fatalf("unexpected Authorization headers: %v", seen)
+	}
+}
+
+func TestClientEndpointSecurityValidation(t *testing.T) {
+	if err := NewClient("ftp://cortex.example").Validate(); err == nil {
+		t.Fatal("expected error for non-HTTP(S) scheme")
+	}
+	if err := NewClient("https://user:pass@cortex.example").Validate(); err == nil {
+		t.Fatal("expected error for embedded credentials")
+	}
+	if err := NewClient("http://cortex.example:9308").WithAPIKey("secret").Validate(); err == nil {
+		t.Fatal("expected error for plaintext HTTP with API key on remote host")
+	}
+	// Requests must also fail when endpoint validation fails.
+	if _, err := NewClient("http://cortex.example:9308").WithAPIKey("secret").Metrics(context.Background()); err == nil {
+		t.Fatal("expected Metrics to fail for insecure remote HTTP + API key")
+	}
+	if err := NewClient("http://127.0.0.1:9308").WithAPIKey("secret").Validate(); err != nil {
+		t.Fatalf("expected loopback HTTP + API key to be valid, got: %v", err)
+	}
+	if err := NewClient("https://cortex.example").WithAPIKey("secret").Validate(); err != nil {
+		t.Fatalf("expected HTTPS + API key to be valid, got: %v", err)
+	}
+}
+
+func TestClientReconstructIncidentModeQuery(t *testing.T) {
+	var gotPath, gotMode string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotMode = r.URL.Query().Get("mode")
+		_ = json.NewEncoder(w).Encode(IncidentContext{
+			IncidentID: "inc-42",
+			Timestamp:  "2026-05-20T00:00:00Z",
+			Confidence: 0.9,
+		})
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	ctx, err := c.ReconstructIncident(context.Background(), "inc-42", "deep")
+	if err != nil {
+		t.Fatalf("reconstruct_incident: %v", err)
+	}
+	if gotPath != "/incidents/inc-42/reconstruct" || gotMode != "deep" {
+		t.Fatalf("unexpected path/mode: path=%q mode=%q", gotPath, gotMode)
+	}
+	if ctx.IncidentID != "inc-42" {
+		t.Fatalf("unexpected incident_id: %q", ctx.IncidentID)
+	}
+}
+
+func TestClientSimilarIncidentsLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(IncidentContext{
+			IncidentID: "inc-1",
+			Timestamp:  "2026-05-20T00:00:00Z",
+			SimilarIncidents: []map[string]any{
+				{"incident_id": "a"},
+				{"incident_id": "b"},
+				{"incident_id": "c"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	got, err := c.SimilarIncidents(context.Background(), "inc-1", 2)
+	if err != nil {
+		t.Fatalf("similar_incidents: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 similar incidents, got %d", len(got))
+	}
+}
+
+func TestClientMetricsSendsAuthHeader(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("X-API-Key")
+		_, _ = w.Write([]byte("cortex_up 1\n"))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL).WithAPIKey("metrics-key")
+	body, err := c.Metrics(context.Background())
+	if err != nil {
+		t.Fatalf("metrics: %v", err)
+	}
+	if gotKey != "metrics-key" || body == "" {
+		t.Fatalf("unexpected key=%q body=%q", gotKey, body)
 	}
 }

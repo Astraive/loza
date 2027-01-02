@@ -8,11 +8,34 @@ import {
 
 async function startCortex(): Promise<{ server: http.Server; url: string }> {
   const server = http.createServer((req, res) => {
-    res.statusCode = req.url === '/readyz' ? 503 : 200;
+    const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (parsed.pathname === '/healthz') {
+      res.statusCode = 200;
+      res.setHeader('content-type', 'text/plain; charset=utf-8');
+      res.end('OK');
+      return;
+    }
+    if (parsed.pathname === '/readyz') {
+      res.statusCode = 503;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ status: 'not_ready', checks: {} }));
+      return;
+    }
+    if (parsed.pathname === '/metrics') {
+      res.statusCode = 200;
+      res.setHeader('content-type', 'text/plain; version=0.0.4');
+      res.end('cortex_up 1\n');
+      return;
+    }
+    res.statusCode = 200;
     res.setHeader('content-type', 'application/json');
-    if (req.url === '/reconstruct') res.end(JSON.stringify({ incident_id: ' incident ', timestamp: '', confidence: 2, similar_incidents: [{ id: 1 }] }));
-    else if (req.url?.startsWith('/graph/')) res.end(JSON.stringify({ nodes: [{ id: ' node ' }], edges: [{ source: 'node', target: 'node' }] }));
-    else res.end('{}');
+    if (parsed.pathname === '/reconstruct' || parsed.pathname.endsWith('/reconstruct')) {
+      res.end(JSON.stringify({ incident_id: ' incident ', timestamp: '', confidence: 2, similar_incidents: [{ id: 1 }] }));
+    } else if (parsed.pathname.startsWith('/graph/')) {
+      res.end(JSON.stringify({ nodes: [{ id: ' node ' }], edges: [{ source: 'node', target: 'node' }] }));
+    } else {
+      res.end('{}');
+    }
   });
   const gate = Promise.withResolvers<void>();
   server.once('error', gate.reject);
@@ -85,7 +108,8 @@ describe('Cortex client boundaries', () => {
     const server = http.createServer((req, res) => {
       seenKey = req.headers['x-api-key'] as string | undefined;
       res.statusCode = 200;
-      res.end('{}');
+      res.setHeader('content-type', 'text/plain; charset=utf-8');
+      res.end('OK');
     });
     const gate = Promise.withResolvers<void>();
     server.once('error', gate.reject);
@@ -266,6 +290,69 @@ describe('Cortex client boundaries', () => {
       const result = await client.reconstruct('incident');
       assert.equal(result.incident_id, 'incident 🚀 fire');
       assert.equal(Reflect.get(result, 'note'), 'café ☕');
+    } finally {
+      await stopCortex(server);
+    }
+  });
+
+  it('supports canonical probes, metrics, reconstructIncident, depth, authHeader, and rejects embedded credentials', async () => {
+    assert.throws(
+      () => new CortexClient({ url: 'https://user:pass@cortex.example' }),
+      /credentials/,
+    );
+
+    const seen: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders }> = [];
+    const server = http.createServer((req, res) => {
+      seen.push({ method: req.method ?? '', url: req.url ?? '', headers: req.headers });
+      const parsed = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (parsed.pathname === '/healthz') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/plain');
+        res.end('OK\n');
+      } else if (parsed.pathname === '/readyz') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ status: 'ready', checks: {} }));
+      } else if (parsed.pathname === '/metrics') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'text/plain');
+        res.end('cortex_up 1\n');
+      } else if (parsed.pathname === '/incidents/inc-42/reconstruct') {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ incident_id: 'inc-42', timestamp: '2026-01-01T00:00:00Z', confidence: 0.9 }));
+      } else if (parsed.pathname.startsWith('/graph/')) {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ nodes: [{ id: 'a' }], edges: [{ from_node_id: 'a', to_node_id: 'b' }] }));
+      } else {
+        res.statusCode = 404;
+        res.end('not found');
+      }
+    });
+    const gate = Promise.withResolvers<void>();
+    server.once('error', gate.reject);
+    server.listen(0, '127.0.0.1', () => gate.resolve());
+    await gate.promise;
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('missing address');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      const client = new CortexClient({ url, apiKey: 'tok-1', authHeader: 'Authorization' });
+      assert.equal(await client.health(), true);
+      assert.equal(await client.ready(), true);
+      assert.match(await client.metrics(), /cortex_up 1/);
+      const ctx = await client.reconstructIncident('inc-42', 'deep');
+      assert.equal(ctx.incident_id, 'inc-42');
+      await client.serviceGraph('svc-a', 3);
+      await client.incidentGraph('inc-42', 2);
+
+      assert.equal(seen[0].headers['authorization'], 'Bearer tok-1');
+      assert.equal(seen[2].url, '/metrics');
+      assert.equal(seen[2].headers['authorization'], 'Bearer tok-1');
+      assert.equal(seen[3].url, '/incidents/inc-42/reconstruct?mode=deep');
+      assert.equal(seen[4].url, '/graph/service/svc-a?depth=3');
+      assert.equal(seen[5].url, '/graph/incident/inc-42?depth=2');
     } finally {
       await stopCortex(server);
     }

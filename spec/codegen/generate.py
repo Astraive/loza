@@ -8,7 +8,13 @@ from pathlib import Path
 
 from emitters.conformance import render_conformance_manifest
 from emitters.contract_json import render_contract_json
-from emitters.cortex_contract import render_cortex_contract_json
+from emitters.cortex_contract import (
+    render_cortex_contract_json,
+    render_go_cortex_contract,
+    render_python_cortex_contract,
+    render_rust_cortex_contract,
+    render_typescript_cortex_contract,
+)
 from emitters.go import render_go_contract
 from emitters.python import render_python_contract
 from emitters.rust import render_rust_contract, render_rust_sdk_contract
@@ -48,7 +54,10 @@ def main() -> int:
     )
 
     python_contract = render_python_contract(loza_contract)
+    python_cortex_contract = render_python_cortex_contract(cortex_contract)
     typescript_contract = render_typescript_contract(loza_contract)
+    typescript_cortex_contract = render_typescript_cortex_contract(cortex_contract)
+    rust_cortex_contract = render_rust_cortex_contract(cortex_contract)
     # spec/conformance/manifest.json is the canonical hand-maintained input for
     # fixtures (see model.build_contract). Never emit to it here: doing so makes
     # the generator overwrite its own source of truth, destroys direct edits,
@@ -61,20 +70,36 @@ def main() -> int:
         spec_root / "generated" / "go" / "contract" / "contract.go": format_go_source(
             render_go_contract(loza_contract)
         ),
+        spec_root / "generated" / "go" / "contract" / "cortex_contract.go": format_go_source(
+            render_go_cortex_contract(cortex_contract, package="contract")
+        ),
         spec_root / "generated" / "python" / "loza_contract.py": python_contract,
+        spec_root / "generated" / "python" / "cortex_contract.py": python_cortex_contract,
         spec_root / "generated" / "rust" / "contract.rs": render_rust_contract(loza_contract),
+        spec_root / "generated" / "rust" / "cortex_contract.rs": rust_cortex_contract,
         spec_root / "generated" / "typescript" / "event.ts": render_typescript_event_contract(event_schema),
         spec_root / "generated" / "typescript" / "spec-contract.ts": typescript_contract,
+        spec_root / "generated" / "typescript" / "cortex-contract.ts": typescript_cortex_contract,
     }
     sdk_contract = spec_root.parent / "sdks" / "py" / "src" / "loza_contract.py"
     if sdk_contract.parent.is_dir():
         outputs[sdk_contract] = python_contract
+    py_cortex_contract = spec_root.parent / "sdks" / "py" / "src" / "loza" / "cortex" / "contract.py"
+    if py_cortex_contract.parent.is_dir():
+        outputs[py_cortex_contract] = python_cortex_contract
+    go_cortex_contract = spec_root.parent / "sdks" / "go" / "src" / "cortex" / "cortex_contract_gen.go"
+    if go_cortex_contract.parent.is_dir():
+        outputs[go_cortex_contract] = format_go_source(
+            render_go_cortex_contract(cortex_contract, package="cortex")
+        )
     js_sdk_contract = spec_root.parent / "sdks" / "js" / "src" / "generated" / "spec-contract.ts"
     if js_sdk_contract.parent.is_dir():
         outputs[js_sdk_contract] = typescript_contract
+        outputs[js_sdk_contract.parent / "cortex-contract.ts"] = typescript_cortex_contract
     rs_sdk_contract = spec_root.parent / "sdks" / "rs" / "src" / "generated" / "spec_contract.rs"
     if rs_sdk_contract.parent.is_dir():
         outputs[rs_sdk_contract] = render_rust_sdk_contract(loza_contract)
+        outputs[rs_sdk_contract.parent / "cortex_contract.rs"] = rust_cortex_contract
 
     failed = False
     stale_count = 0

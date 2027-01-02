@@ -2,6 +2,40 @@
   "spec_version": "v1",
   "api_version": "v1",
   "schemas": {},
+  "default_endpoint": "http://localhost:9312",
+  "auth": {
+    "default_header": "X-API-Key",
+    "accepted_headers": [
+      "X-API-Key",
+      "Authorization"
+    ],
+    "bearer_header": "Authorization",
+    "bearer_prefix": "Bearer ",
+    "https_required_for_non_loopback": true,
+    "loopback_hosts": [
+      "localhost",
+      "127.0.0.1",
+      "::1"
+    ]
+  },
+  "transport": {
+    "default_timeout_ms": 10000,
+    "max_response_bytes": 10485760
+  },
+  "probes": {
+    "health": {
+      "path": "/healthz",
+      "expected_status": 200,
+      "content_type": "text/plain",
+      "expected_body": "OK"
+    },
+    "ready": {
+      "path": "/readyz",
+      "expected_status": 200,
+      "content_type": "application/json",
+      "expected_status_field": "ready"
+    }
+  },
   "event_kinds": [
     "event",
     "http",
@@ -70,13 +104,138 @@
     "similar_shape"
   ],
   "routes": {
+    "health": "GET /healthz",
+    "ready": "GET /readyz",
+    "version": "GET /version",
+    "metrics": "GET /metrics",
     "ingest_event": "POST /events",
     "ingest_batch": "POST /events/batch",
     "ingest_jsonl": "POST /events/jsonl",
+    "list_incidents": "GET /incidents",
+    "reconstruct_body": "POST /reconstruct",
     "reconstruct": "POST /incidents/{incident_id}/reconstruct",
+    "reconstruct_incident": "POST /incidents/{incident_id}/reconstruct",
     "service_graph": "GET /graph/service/{service}",
     "incident_graph": "GET /graph/incident/{incident_id}",
+    "record_remediation": "POST /feedback/remediation",
     "record_feedback": "POST /feedback/remediation",
+    "record_incident_feedback": "POST /feedback/incident",
     "stream_events": "GET /ws"
+  },
+  "methods": {
+    "health": {
+      "route": "/healthz",
+      "http_method": "GET",
+      "required_params": [],
+      "optional_params": []
+    },
+    "ready": {
+      "route": "/readyz",
+      "http_method": "GET",
+      "required_params": [],
+      "optional_params": []
+    },
+    "metrics": {
+      "route": "/metrics",
+      "http_method": "GET",
+      "required_params": [],
+      "optional_params": []
+    },
+    "reconstruct": {
+      "route": "/reconstruct",
+      "http_method": "POST",
+      "required_params": [
+        "incident_id"
+      ],
+      "optional_params": [
+        "mode"
+      ]
+    },
+    "reconstruct_incident": {
+      "route": "/incidents/{incident_id}/reconstruct",
+      "http_method": "POST",
+      "required_params": [
+        "incident_id"
+      ],
+      "optional_params": [
+        "mode"
+      ],
+      "query_params": [
+        "mode"
+      ]
+    },
+    "service_graph": {
+      "route": "/graph/service/{service}",
+      "http_method": "GET",
+      "required_params": [
+        "service"
+      ],
+      "optional_params": [
+        "depth"
+      ],
+      "query_params": [
+        "depth"
+      ]
+    },
+    "incident_graph": {
+      "route": "/graph/incident/{incident_id}",
+      "http_method": "GET",
+      "required_params": [
+        "incident_id"
+      ],
+      "optional_params": [
+        "depth"
+      ],
+      "query_params": [
+        "depth"
+      ]
+    },
+    "similar_incidents": {
+      "route": "/reconstruct",
+      "http_method": "POST",
+      "required_params": [
+        "incident_id"
+      ],
+      "optional_params": [
+        "limit"
+      ]
+    },
+    "record_remediation": {
+      "route": "/feedback/remediation",
+      "http_method": "POST",
+      "required_params": [
+        "incident_id",
+        "action"
+      ],
+      "optional_params": [
+        "remediation_id",
+        "operator",
+        "timestamp",
+        "attributes"
+      ]
+    },
+    "record_feedback": {
+      "route": "/feedback/incident",
+      "http_method": "POST",
+      "required_params": [
+        "incident_id",
+        "outcome"
+      ],
+      "optional_params": [
+        "feedback_id",
+        "remediation_id",
+        "time_to_resolve_seconds",
+        "timestamp",
+        "notes"
+      ]
+    },
+    "ingest_batch": {
+      "route": "/events/batch",
+      "http_method": "POST",
+      "required_params": [
+        "events"
+      ],
+      "optional_params": []
+    }
   }
 }
