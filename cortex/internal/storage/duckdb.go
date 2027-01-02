@@ -1261,3 +1261,59 @@ func (s *DuckDBFeedbackStore) GetSuccessRate(ctx context.Context, action string,
 func (s *DuckDBFeedbackStore) GetAverageTimeToResolve(ctx context.Context, action string, signatureID string) (int64, error) {
 	return s.sql().GetAverageTimeToResolve(ctx, action, signatureID)
 }
+
+type DuckDBAlertStore struct {
+	db *sql.DB
+}
+
+func (s *DuckDBAlertStore) sql() sqlAlertStore {
+	return sqlAlertStore{db: s.db, dialect: duckdbDialect}
+}
+func (s *DuckDBAlertStore) SaveMonitor(ctx context.Context, monitor *models.AlertMonitor) error {
+	return s.sql().SaveMonitor(ctx, monitor)
+}
+func (s *DuckDBAlertStore) GetMonitor(ctx context.Context, id string) (*models.AlertMonitor, error) {
+	return s.sql().GetMonitor(ctx, id)
+}
+func (s *DuckDBAlertStore) ListMonitors(ctx context.Context) ([]*models.AlertMonitor, error) {
+	return s.sql().ListMonitors(ctx)
+}
+func (s *DuckDBAlertStore) DeleteMonitor(ctx context.Context, id string) error {
+	return s.sql().DeleteMonitor(ctx, id)
+}
+func (s *DuckDBAlertStore) SaveChannel(ctx context.Context, channel *models.NotificationChannel) error {
+	return s.sql().SaveChannel(ctx, channel)
+}
+func (s *DuckDBAlertStore) GetChannel(ctx context.Context, id string) (*models.NotificationChannel, error) {
+	return s.sql().GetChannel(ctx, id)
+}
+func (s *DuckDBAlertStore) ListChannels(ctx context.Context) ([]*models.NotificationChannel, error) {
+	return s.sql().ListChannels(ctx)
+}
+func (s *DuckDBAlertStore) DeleteChannel(ctx context.Context, id string) error {
+	return s.sql().DeleteChannel(ctx, id)
+}
+func (s *DuckDBAlertStore) SaveSilence(ctx context.Context, silence *models.AlertSilence) error {
+	return s.sql().SaveSilence(ctx, silence)
+}
+func (s *DuckDBAlertStore) GetActiveSilence(ctx context.Context, monitorID string, now time.Time) (*models.AlertSilence, error) {
+	return s.sql().GetActiveSilence(ctx, monitorID, now)
+}
+func (s *DuckDBAlertStore) ListSilences(ctx context.Context, monitorID string) ([]*models.AlertSilence, error) {
+	return s.sql().ListSilences(ctx, monitorID)
+}
+func (s *DuckDBAlertStore) DeleteSilencesForMonitor(ctx context.Context, monitorID string) error {
+	return s.sql().DeleteSilencesForMonitor(ctx, monitorID)
+}
+func (s *DuckDBAlertStore) SaveEvaluation(ctx context.Context, eval *models.AlertEvaluation) error {
+	return s.sql().SaveEvaluation(ctx, eval)
+}
+func (s *DuckDBAlertStore) ListEvaluations(ctx context.Context, monitorID string, onlyTransitions bool, limit, offset int) ([]*models.AlertEvaluation, error) {
+	return s.sql().ListEvaluations(ctx, monitorID, onlyTransitions, limit, offset)
+}
+func (s *DuckDBAlertStore) SaveDelivery(ctx context.Context, delivery *models.NotificationDelivery) error {
+	return s.sql().SaveDelivery(ctx, delivery)
+}
+func (s *DuckDBAlertStore) ListDeliveries(ctx context.Context, monitorID string, limit int) ([]*models.NotificationDelivery, error) {
+	return s.sql().ListDeliveries(ctx, monitorID, limit)
+}
