@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strconv"
 
 	"github.com/astraive/loza/cli/internal/client"
 	"github.com/astraive/loza/cli/internal/config"
@@ -16,8 +17,16 @@ func TailCommand(ctx context.Context, cfg config.Config, args []string) error {
 	kindFilter := fs.String("kind", "", "filter by event kind")
 	serviceFilter := fs.String("service", "", "filter by service name")
 	levelFilter := fs.String("level", "", "filter by level")
+	traceIDFilter := fs.String("trace-id", "", "filter by trace ID")
+	incidentIDFilter := fs.String("incident-id", "", "filter by incident ID")
+	sinceFilter := fs.String("since", "", "include events since RFC3339 timestamp")
+	limitFilter := fs.Int("limit", 0, "maximum number of events to stream")
+	environmentFilter := fs.String("environment", "", "filter by environment")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *limitFilter < 0 {
+		return fmt.Errorf("invalid --limit %d: must be a positive integer", *limitFilter)
 	}
 
 	filters := map[string]string{}
@@ -29,6 +38,21 @@ func TailCommand(ctx context.Context, cfg config.Config, args []string) error {
 	}
 	if *levelFilter != "" {
 		filters["level"] = *levelFilter
+	}
+	if *traceIDFilter != "" {
+		filters["trace_id"] = *traceIDFilter
+	}
+	if *incidentIDFilter != "" {
+		filters["incident_id"] = *incidentIDFilter
+	}
+	if *sinceFilter != "" {
+		filters["since"] = *sinceFilter
+	}
+	if *limitFilter > 0 {
+		filters["limit"] = strconv.Itoa(*limitFilter)
+	}
+	if *environmentFilter != "" {
+		filters["environment"] = *environmentFilter
 	}
 
 	conn, err := client.WatchStream(ctx, cfg.CollectorURL, filters)

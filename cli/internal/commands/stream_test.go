@@ -190,3 +190,59 @@ func TestWatchAndTailCommandsUseSharedFormatter(t *testing.T) {
 		t.Fatalf("tail output = %q, want shared columns plus extra fields", tailOut)
 	}
 }
+
+func TestTailCommandForwardsExtendedFiltersAndPrintsCorrelationColumns(t *testing.T) {
+	withoutColor(t)
+
+	const correlatedLine = `{"level":"error","timestamp":"2026-01-02T03:04:05Z","service":"checkout","event":"payment.failed","trace_id":"tr_9f8a2c41","incident_id":"inc_42","release":"v1.2.3"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/collectors/default/tail" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		q := r.URL.Query()
+		wantParams := map[string]string{
+			"kind":        "http",
+			"service":     "checkout",
+			"level":       "error",
+			"trace_id":    "tr_9f8a2c41",
+			"incident_id": "inc_42",
+			"since":       "2026-01-02T03:00:00Z",
+			"limit":       "250",
+			"environment": "production",
+		}
+		for key, want := range wantParams {
+			if got := q.Get(key); got != want {
+				t.Errorf("query param %s = %q, want %q", key, got, want)
+			}
+		}
+		_, _ = w.Write([]byte(correlatedLine + "\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{CollectorURL: srv.URL}
+	args := []string{
+		"--kind", "http",
+		"--service", "checkout",
+		"--level", "error",
+		"--trace-id", "tr_9f8a2c41",
+		"--incident-id", "inc_42",
+		"--since", "2026-01-02T03:00:00Z",
+		"--limit", "250",
+		"--environment", "production",
+	}
+	tailOut, err := captureStdout(t, func() error {
+		return TailCommand(context.Background(), cfg, args)
+	})
+	if err != nil {
+		t.Fatalf("TailCommand: %v", err)
+	}
+	for _, want := range []string{"trace_id=tr_9f8a2c41", "incident_id=inc_42", "release=v1.2.3"} {
+		if !strings.Contains(tailOut, want) {
+			t.Fatalf("tail output %q missing %q", tailOut, want)
+		}
+	}
+
+	if err := TailCommand(context.Background(), cfg, []string{"--limit", "-5"}); err == nil {
+		t.Fatalf("expected error for negative --limit")
+	}
+}
