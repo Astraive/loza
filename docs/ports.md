@@ -24,7 +24,7 @@
 | Port | Service |
 |------|---------|
 | 3000 | Lozana (dev) |
-| 80 | Lozana (prod/nginx) |
+| 8080 | Lozana (prod/nginx) |
 
 ## External Infrastructure
 
