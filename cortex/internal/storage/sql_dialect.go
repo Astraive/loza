@@ -9,15 +9,16 @@ import (
 // DuckDB and PostgreSQL so shared sub-store implementations can run against
 // both databases from a single canonical query definition.
 type sqlDialect struct {
-	numberedPlaceholders     bool
-	quoteUserColumn          bool
-	graphBatchChunkSize      int
-	updateNodeTypeOnConflict bool
+	numberedPlaceholders          bool
+	quoteUserColumn               bool
+	graphBatchChunkSize           int
+	updateNodeTypeOnConflict      bool
+	supportsIndexedConflictUpdate bool
 }
 
 var (
-	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize, updateNodeTypeOnConflict: false}
-	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize, updateNodeTypeOnConflict: true}
+	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize, updateNodeTypeOnConflict: false, supportsIndexedConflictUpdate: false}
+	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize, updateNodeTypeOnConflict: true, supportsIndexedConflictUpdate: true}
 )
 
 func (d sqlDialect) nodeUpsertClause() string {

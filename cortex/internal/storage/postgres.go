@@ -1049,3 +1049,59 @@ func (s *PostgresFeedbackStore) GetSuccessRate(ctx context.Context, action strin
 func (s *PostgresFeedbackStore) GetAverageTimeToResolve(ctx context.Context, action string, signatureID string) (int64, error) {
 	return s.sql().GetAverageTimeToResolve(ctx, action, signatureID)
 }
+
+type PostgresAlertStore struct {
+	db *sql.DB
+}
+
+func (s *PostgresAlertStore) sql() sqlAlertStore {
+	return sqlAlertStore{db: s.db, dialect: postgresDialect}
+}
+func (s *PostgresAlertStore) SaveMonitor(ctx context.Context, monitor *models.AlertMonitor) error {
+	return s.sql().SaveMonitor(ctx, monitor)
+}
+func (s *PostgresAlertStore) GetMonitor(ctx context.Context, id string) (*models.AlertMonitor, error) {
+	return s.sql().GetMonitor(ctx, id)
+}
+func (s *PostgresAlertStore) ListMonitors(ctx context.Context) ([]*models.AlertMonitor, error) {
+	return s.sql().ListMonitors(ctx)
+}
+func (s *PostgresAlertStore) DeleteMonitor(ctx context.Context, id string) error {
+	return s.sql().DeleteMonitor(ctx, id)
+}
+func (s *PostgresAlertStore) SaveChannel(ctx context.Context, channel *models.NotificationChannel) error {
+	return s.sql().SaveChannel(ctx, channel)
+}
+func (s *PostgresAlertStore) GetChannel(ctx context.Context, id string) (*models.NotificationChannel, error) {
+	return s.sql().GetChannel(ctx, id)
+}
+func (s *PostgresAlertStore) ListChannels(ctx context.Context) ([]*models.NotificationChannel, error) {
+	return s.sql().ListChannels(ctx)
+}
+func (s *PostgresAlertStore) DeleteChannel(ctx context.Context, id string) error {
+	return s.sql().DeleteChannel(ctx, id)
+}
+func (s *PostgresAlertStore) SaveSilence(ctx context.Context, silence *models.AlertSilence) error {
+	return s.sql().SaveSilence(ctx, silence)
+}
+func (s *PostgresAlertStore) GetActiveSilence(ctx context.Context, monitorID string, now time.Time) (*models.AlertSilence, error) {
+	return s.sql().GetActiveSilence(ctx, monitorID, now)
+}
+func (s *PostgresAlertStore) ListSilences(ctx context.Context, monitorID string) ([]*models.AlertSilence, error) {
+	return s.sql().ListSilences(ctx, monitorID)
+}
+func (s *PostgresAlertStore) DeleteSilencesForMonitor(ctx context.Context, monitorID string) error {
+	return s.sql().DeleteSilencesForMonitor(ctx, monitorID)
+}
+func (s *PostgresAlertStore) SaveEvaluation(ctx context.Context, eval *models.AlertEvaluation) error {
+	return s.sql().SaveEvaluation(ctx, eval)
+}
+func (s *PostgresAlertStore) ListEvaluations(ctx context.Context, monitorID string, onlyTransitions bool, limit, offset int) ([]*models.AlertEvaluation, error) {
+	return s.sql().ListEvaluations(ctx, monitorID, onlyTransitions, limit, offset)
+}
+func (s *PostgresAlertStore) SaveDelivery(ctx context.Context, delivery *models.NotificationDelivery) error {
+	return s.sql().SaveDelivery(ctx, delivery)
+}
+func (s *PostgresAlertStore) ListDeliveries(ctx context.Context, monitorID string, limit int) ([]*models.NotificationDelivery, error) {
+	return s.sql().ListDeliveries(ctx, monitorID, limit)
+}
