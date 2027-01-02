@@ -332,10 +332,6 @@ func timestampFromNano(primary uint64, fallback uint64) string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
 
-func bodyToEventName(v *commonv1.AnyValue) string {
-	return bodyValueToEventName(anyValue(v))
-}
-
 func bodyValueToEventName(value any) string {
 	switch typed := value.(type) {
 	case string:
