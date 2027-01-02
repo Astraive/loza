@@ -2156,6 +2156,7 @@ func TestCloseHonorsContextDeadlineAcrossModes(t *testing.T) {
 			writeTimeout:    5 * time.Second,
 			maxRetained:     1024,
 			flushMu:         make(chan struct{}, 1),
+			closingCh:       make(chan struct{}),
 			stopCh:          make(chan struct{}),
 			workerDone:      make(chan struct{}),
 			writerCh:        make(chan []any, 8),
@@ -2293,4 +2294,428 @@ func TestWriterLoopRetentionReportsDropsAndKeepsErrorStickyUntilRecovery(t *test
 	if len(drv.committedRows()) != 5 {
 		t.Fatalf("expected 5 total committed rows, got %d", len(drv.committedRows()))
 	}
+}
+
+func TestIsPoisonRowErrorClassification(t *testing.T) {
+	poisonCases := []error{
+		errors.New(`Constraint Error: Duplicate key "evt-1" violates unique constraint`),
+		errors.New(`Constraint Error: Duplicate key "evt-1" violates primary key constraint`),
+		errors.New(`Constraint Error: NOT NULL constraint failed: events.event_id`),
+		errors.New(`Constraint Error: CHECK constraint failed: events`),
+		errors.New(`Constraint Error: Violates foreign key constraint`),
+		errors.New(`UNIQUE constraint failed: events.event_id`),
+		errors.New(`NOT NULL constraint failed: events.event_id`),
+		errors.New(`CHECK constraint failed: score >= 0`),
+		errors.New(`Conversion Error: Could not convert string 'abc' to INT32`),
+		errors.New(`duckdb: cannot convert value to INTEGER`),
+		errors.New(`datatype mismatch`),
+		errors.New(`Out of Range Error: Overflow in cast`),
+		errors.New(`Invalid Input Error: malformed timestamp`),
+	}
+	for _, err := range poisonCases {
+		if !isPoisonRowError(err) {
+			t.Errorf("expected isPoisonRowError(%q) == true", err)
+		}
+	}
+
+	nonPoisonCases := []error{
+		nil,
+		context.Canceled,
+		context.DeadlineExceeded,
+		errors.New("permanent write failure"),
+		errors.New("database is locked"),
+		errors.New("database table is busy"),
+		errors.New("temporary failure"),
+		errors.New("i/o timeout"),
+		errors.New("disk full"),
+		errors.New("no space left on device"),
+		errors.New("out of memory"),
+		errors.New("I/O error writing database"),
+		errors.New("attempt to write a readonly database"),
+		errors.New("connection refused"),
+		errors.New("no such table: events"),
+	}
+	for _, err := range nonPoisonCases {
+		if isPoisonRowError(err) {
+			t.Errorf("expected isPoisonRowError(%v) == false", err)
+		}
+	}
+}
+
+func TestWriterLoopAutoRecoversWithZeroFlushInterval(t *testing.T) {
+	drv := &faultDriver{}
+	drv.failAllExecs.Store(true)
+	db := openFaultDB(t, drv)
+
+	s, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		BatchSize:       2,
+		FlushInterval:   0,
+		WriterLoop:      true,
+		WriterQueueSize: 8,
+		RetryBackoff:    10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	defer func() { _ = s.Close(context.Background()) }()
+
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := s.WriteEvent(ctx, []byte(fmt.Sprintf(`{"id":%d}`, i)), nil); err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+
+	// Wait for the batch flush to fail and make the error sticky.
+	deadline := time.Now().Add(2 * time.Second)
+	for !s.(*sink).hasErr.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for sticky flush error")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"id":"blocked"}`), nil); err == nil || !strings.Contains(err.Error(), "permanent write failure") {
+		t.Fatalf("expected sticky permanent write failure error, got: %v", err)
+	}
+
+	// Recover DB without calling Flush; the bounded retry timer must commit
+	// retained rows automatically even though FlushInterval == 0.
+	drv.failAllExecs.Store(false)
+
+	deadline = time.Now().Add(2 * time.Second)
+	for len(drv.committedRows()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for automatic retry commit; got %d rows", len(drv.committedRows()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Subsequent writes must succeed now that retained rows committed.
+	if err := s.WriteEvent(ctx, []byte(`{"id":"after-recovery"}`), nil); err != nil {
+		t.Fatalf("WriteEvent after automatic recovery failed: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("Flush after automatic recovery failed: %v", err)
+	}
+	if got := len(drv.committedRows()); got != 3 {
+		t.Fatalf("expected 3 committed rows, got %d (%v)", got, drv.committedRows())
+	}
+	if got := s.(*sink).DroppedEvents(); got != 0 {
+		t.Fatalf("expected 0 dropped events on transient outage recovery, got %d", got)
+	}
+}
+
+func TestWriterLoopPreparedIsolatesPoisonRows(t *testing.T) {
+	db := openSQLiteDB(t)
+	mustExec(t, db, `CREATE TABLE events (event_id TEXT UNIQUE NOT NULL, score INTEGER CHECK(score >= 0), raw TEXT)`)
+
+	var (
+		dropMu    sync.Mutex
+		dropTotal int
+		dropErrs  []error
+	)
+	rawSink, err := New(Config{
+		DB:              db,
+		Table:           "events",
+		StoreRaw:        true,
+		RawColumn:       "raw",
+		BatchSize:       3,
+		FlushInterval:   0,
+		WriterLoop:      true,
+		WriterQueueSize: 16,
+		RetryBackoff:    10 * time.Millisecond,
+		Schema: map[string]string{
+			"event_id": "event_id",
+			"score":    "score",
+		},
+		OnDrop: func(dropped int, err error) {
+			dropMu.Lock()
+			dropTotal += dropped
+			dropErrs = append(dropErrs, err)
+			dropMu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := rawSink.(*sink)
+
+	ctx := context.Background()
+	// Seed a row so a duplicate triggers a UNIQUE constraint violation.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-seed","score":10}`), nil); err != nil {
+		t.Fatalf("write seed: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("flush seed: %v", err)
+	}
+	assertRowCount(t, db, 1)
+
+	// Send a full batch containing two valid rows and one duplicate poison row.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-good-1","score":1}`), nil); err != nil {
+		t.Fatalf("write good-1: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-seed","score":2}`), nil); err != nil {
+		t.Fatalf("write dup: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-good-2","score":3}`), nil); err != nil {
+		t.Fatalf("write good-2: %v", err)
+	}
+
+	// Flush must report the poison drop error while valid rows are already committed.
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("expected Flush to surface poison-row drop error")
+	}
+	assertRowCount(t, db, 3)
+
+	// A second Flush with no new healthy batch must still surface lastDropErr.
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("expected lastDropErr to remain visible to Flush until healthy batch commits")
+	}
+
+	// New WriteEvent calls must NOT be blocked once poison rows are evicted.
+	// Also exercise CHECK constraint poison row alongside a valid row.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-bad-check","score":-5}`), nil); err != nil {
+		t.Fatalf("WriteEvent should not be blocked after poison isolation: %v", err)
+	}
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-good-3","score":4}`), nil); err != nil {
+		t.Fatalf("write good-3: %v", err)
+	}
+	if err := s.Flush(ctx); err == nil {
+		t.Fatal("expected Flush to surface CHECK constraint poison drop error")
+	}
+	assertRowCount(t, db, 4)
+
+	dropMu.Lock()
+	gotDrops := dropTotal
+	gotDropErrCount := len(dropErrs)
+	dropMu.Unlock()
+	if gotDrops != 2 || s.DroppedEvents() != 2 || gotDropErrCount != 2 {
+		t.Fatalf("expected 2 poison drops, got total=%d metric=%d callbacks=%d", gotDrops, s.DroppedEvents(), gotDropErrCount)
+	}
+
+	// A subsequent healthy batch commits and clears lastDropErr so Flush and Close return nil.
+	if err := s.WriteEvent(ctx, []byte(`{"event_id":"evt-healthy","score":9}`), nil); err != nil {
+		t.Fatalf("write healthy: %v", err)
+	}
+	if err := s.Flush(ctx); err != nil {
+		t.Fatalf("Flush after healthy batch should succeed, got: %v", err)
+	}
+	if err := s.Close(ctx); err != nil {
+		t.Fatalf("Close after healthy batch should succeed, got: %v", err)
+	}
+	assertRowCount(t, db, 5)
+}
+
+func TestCloseHonorsDeadlineWithBlockedConcurrentWriters(t *testing.T) {
+	t.Run("writer-loop-full-queue-and-flush", func(t *testing.T) {
+		drv := &faultDriver{
+			blockExec:   make(chan struct{}),
+			execStarted: make(chan struct{}),
+		}
+		defer close(drv.blockExec)
+		db := openFaultDB(t, drv)
+
+		rawSink, err := New(Config{
+			DB:              db,
+			Table:           "events",
+			BatchSize:       1,
+			WriterLoop:      true,
+			WriterQueueSize: 1,
+			WriteTimeout:    5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+		s := rawSink.(*sink)
+
+		// Event 1 enters writerWorker and blocks inside execBatchPrepared.
+		if err := s.WriteEvent(context.Background(), []byte(`{"id":"1"}`), nil); err != nil {
+			t.Fatalf("write 1: %v", err)
+		}
+		select {
+		case <-drv.execStarted:
+		case <-time.After(time.Second):
+			t.Fatal("writerWorker did not start executing")
+		}
+
+		// Event 2 fills the capacity-1 writerCh buffer.
+		if err := s.WriteEvent(context.Background(), []byte(`{"id":"2"}`), nil); err != nil {
+			t.Fatalf("write 2: %v", err)
+		}
+
+		// Event 3 blocks trying to send to the full writerCh, and Flush blocks on flushCh.
+		writeErrCh := make(chan error, 1)
+		go func() {
+			writeErrCh <- s.WriteEvent(context.Background(), []byte(`{"id":"3"}`), nil)
+		}()
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- s.Flush(context.Background())
+		}()
+
+		// Give the goroutines a moment to block on writerCh and flushCh.
+		time.Sleep(20 * time.Millisecond)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+
+		select {
+		case err := <-writeErrCh:
+			if err == nil {
+				t.Fatal("expected blocked WriteEvent to return an error on Close")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked WriteEvent did not unblock on Close")
+		}
+		select {
+		case err := <-flushErrCh:
+			if err == nil {
+				t.Fatal("expected blocked Flush to return an error on Close")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked Flush did not unblock on Close")
+		}
+		select {
+		case <-s.workerDone:
+		case <-time.After(time.Second):
+			t.Fatal("writerWorker did not exit after Close deadline cancellation")
+		}
+	})
+
+	t.Run("sync-batch-blocked-writer-and-flush", func(t *testing.T) {
+		drv := &faultDriver{
+			blockExec:   make(chan struct{}),
+			execStarted: make(chan struct{}),
+		}
+		unblockOnce := sync.Once{}
+		unblock := func() { unblockOnce.Do(func() { close(drv.blockExec) }) }
+		defer unblock()
+		db := openFaultDB(t, drv)
+
+		s, err := New(Config{
+			DB:           db,
+			Table:        "events",
+			BatchSize:    2,
+			WriteTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+
+		if err := s.WriteEvent(context.Background(), []byte(`{"id":"1"}`), nil); err != nil {
+			t.Fatalf("write 1: %v", err)
+		}
+
+		// Second write triggers execBatch and blocks on blockExec while holding flushMu.
+		writeErrCh := make(chan error, 1)
+		go func() {
+			writeErrCh <- s.WriteEvent(context.Background(), []byte(`{"id":"2"}`), nil)
+		}()
+		select {
+		case <-drv.execStarted:
+		case <-time.After(time.Second):
+			t.Fatal("sync-batch WriteEvent did not start executing")
+		}
+
+		// Concurrent Flush blocks waiting for flushMu.
+		flushErrCh := make(chan error, 1)
+		go func() {
+			flushErrCh <- s.Flush(context.Background())
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+
+		// Flush must unblock immediately when closingCh closes.
+		select {
+		case err := <-flushErrCh:
+			if err == nil {
+				t.Fatal("expected blocked Flush to return error on Close")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("blocked Flush did not unblock on Close")
+		}
+
+		// Release the hung DB call and ensure the in-flight WriteEvent finishes cleanly.
+		unblock()
+		select {
+		case <-writeErrCh:
+		case <-time.After(time.Second):
+			t.Fatal("blocked WriteEvent did not exit after DB unblocked")
+		}
+	})
+
+	t.Run("ownsDB-defers-close-until-inFlight-and-workers-exit", func(t *testing.T) {
+		drv := &faultDriver{
+			blockExec:   make(chan struct{}),
+			execStarted: make(chan struct{}),
+		}
+		unblockOnce := sync.Once{}
+		unblock := func() { unblockOnce.Do(func() { close(drv.blockExec) }) }
+		defer unblock()
+
+		drvName := fmt.Sprintf("fault_duckdb_owns_%d", faultDriverSeq.Add(1))
+		sql.Register(drvName, drv)
+
+		s, err := New(Config{
+			Driver:       drvName,
+			DSN:          "ignored",
+			Table:        "events",
+			BatchSize:    1,
+			WriteTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("new sink: %v", err)
+		}
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			writeErrCh <- s.WriteEvent(context.Background(), []byte(`{"id":"1"}`), nil)
+		}()
+		select {
+		case <-drv.execStarted:
+		case <-time.After(time.Second):
+			t.Fatal("direct WriteEvent did not start executing")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		closeErr := s.Close(ctx)
+		elapsed := time.Since(start)
+		if !errors.Is(closeErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", closeErr)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("Close exceeded caller deadline: %v", elapsed)
+		}
+
+		unblock()
+		select {
+		case <-writeErrCh:
+		case <-time.After(time.Second):
+			t.Fatal("in-flight WriteEvent did not exit after DB unblocked")
+		}
+	})
 }
