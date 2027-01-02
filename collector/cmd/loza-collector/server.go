@@ -1262,10 +1262,6 @@ func runPeriodicExport(db *sql.DB, cfg collectorConfig, stop <-chan struct{}, wg
 	}
 }
 
-func exportDuckDBParquet(db *sql.DB, cfg collectorConfig) error {
-	return exportDuckDBParquetContext(context.Background(), db, cfg)
-}
-
 func exportDuckDBParquetContext(ctx context.Context, db *sql.DB, cfg collectorConfig) error {
 	if err := os.MkdirAll(cfg.duckDBExportPath, 0o755); err != nil {
 		return err
