@@ -598,3 +598,176 @@ func TestPostgresGraphStoreNodesExistEnsureNodeAndSaveNodeSQL(t *testing.T) {
 		}
 	})
 }
+
+func TestPostgresIncidentStoreListFiltered(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("unfiltered query uses numbered placeholders and deterministic tie-breaker", func(t *testing.T) {
+		handler := &fakePGHandler{
+			onQuery: func(query string, _ []driver.Value) scriptedPGResponse {
+				if strings.HasPrefix(query, "SELECT COUNT(*)") {
+					return scriptedPGResponse{
+						columns: []string{"count"},
+						rows:    [][]driver.Value{{int64(5123)}},
+					}
+				}
+				return scriptedPGResponse{
+					columns: []string{"id", "timestamp", "signature_id", "status", "severity", "primary_service", "affected_services", "created_at", "resolved_at"},
+					rows: [][]driver.Value{{
+						"inc-5123", now, "", "active", "critical", "payments-db", []byte(`["payments-db"]`), now, nil,
+					}},
+				}
+			},
+		}
+		store := &PostgresIncidentStore{db: newFakePGDB(t, handler)}
+
+		items, total, err := store.ListFiltered(ctx, IncidentFilter{Limit: 50, Offset: 10})
+		if err != nil {
+			t.Fatalf("ListFiltered() error: %v", err)
+		}
+		if total != 5123 {
+			t.Fatalf("total = %d, want 5123 (must not cap at 5000)", total)
+		}
+		if len(items) != 1 || items[0].ID != "inc-5123" {
+			t.Fatalf("items = %+v, want [inc-5123]", items)
+		}
+
+		calls := handler.recordedCalls()
+		if len(calls) != 2 {
+			t.Fatalf("recorded %d SQL calls, want 2", len(calls))
+		}
+		if calls[0].query != "SELECT COUNT(*) FROM incidents" {
+			t.Errorf("count query = %q, want %q", calls[0].query, "SELECT COUNT(*) FROM incidents")
+		}
+		if len(calls[0].args) != 0 {
+			t.Errorf("count args = %v, want empty", calls[0].args)
+		}
+		if !strings.Contains(calls[1].query, "ORDER BY timestamp DESC, id DESC LIMIT $1 OFFSET $2") {
+			t.Errorf("select query missing deterministic ORDER BY / $1,$2 pagination: %s", calls[1].query)
+		}
+		if len(calls[1].args) != 2 || calls[1].args[0] != int64(50) || calls[1].args[1] != int64(10) {
+			t.Errorf("select args = %v, want [50 10]", calls[1].args)
+		}
+	})
+
+	t.Run("filtered status and severity uses case-insensitive LOWER predicates and $1..$4", func(t *testing.T) {
+		handler := &fakePGHandler{
+			onQuery: func(query string, _ []driver.Value) scriptedPGResponse {
+				if strings.HasPrefix(query, "SELECT COUNT(*)") {
+					return scriptedPGResponse{
+						columns: []string{"count"},
+						rows:    [][]driver.Value{{int64(250)}},
+					}
+				}
+				return scriptedPGResponse{
+					columns: []string{"id", "timestamp", "signature_id", "status", "severity", "primary_service", "affected_services", "created_at", "resolved_at"},
+					rows: [][]driver.Value{{
+						"inc-1", now, "", "active", "critical", "checkout-api", []byte(`["checkout-api"]`), now, nil,
+					}},
+				}
+			},
+		}
+		store := &PostgresIncidentStore{db: newFakePGDB(t, handler)}
+
+		items, total, err := store.ListFiltered(ctx, IncidentFilter{
+			Status:   " ACTIVE ",
+			Severity: " Critical ",
+			Limit:    20,
+			Offset:   5,
+		})
+		if err != nil {
+			t.Fatalf("ListFiltered() error: %v", err)
+		}
+		if total != 250 || len(items) != 1 {
+			t.Fatalf("got total=%d len=%d, want 250 and 1", total, len(items))
+		}
+
+		calls := handler.recordedCalls()
+		if len(calls) != 2 {
+			t.Fatalf("recorded %d SQL calls, want 2", len(calls))
+		}
+		wantWhere := "WHERE LOWER(status) = LOWER($1) AND LOWER(severity) = LOWER($2)"
+		if !strings.Contains(calls[0].query, wantWhere) {
+			t.Errorf("count query = %q, want substring %q", calls[0].query, wantWhere)
+		}
+		if len(calls[0].args) != 2 || calls[0].args[0] != "ACTIVE" || calls[0].args[1] != "Critical" {
+			t.Errorf("count args = %v, want [ACTIVE Critical]", calls[0].args)
+		}
+		if !strings.Contains(calls[1].query, wantWhere+" ORDER BY timestamp DESC, id DESC LIMIT $3 OFFSET $4") {
+			t.Errorf("select query = %q, missing expected predicates/pagination", calls[1].query)
+		}
+		if len(calls[1].args) != 4 || calls[1].args[0] != "ACTIVE" || calls[1].args[1] != "Critical" || calls[1].args[2] != int64(20) || calls[1].args[3] != int64(5) {
+			t.Errorf("select args = %v, want [ACTIVE Critical 20 5]", calls[1].args)
+		}
+	})
+
+	t.Run("skips second query when total is 0 or offset >= total", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			total  int64
+			offset int
+		}{
+			{name: "zero total", total: 0, offset: 0},
+			{name: "offset equals total", total: 10, offset: 10},
+			{name: "offset exceeds total", total: 10, offset: 50},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := &fakePGHandler{
+					onQuery: func(query string, _ []driver.Value) scriptedPGResponse {
+						if strings.HasPrefix(query, "SELECT COUNT(*)") {
+							return scriptedPGResponse{
+								columns: []string{"count"},
+								rows:    [][]driver.Value{{tc.total}},
+							}
+						}
+						t.Fatalf("unexpected second query when short-circuit expected: %s", query)
+						return scriptedPGResponse{}
+					},
+				}
+				store := &PostgresIncidentStore{db: newFakePGDB(t, handler)}
+
+				items, total, err := store.ListFiltered(ctx, IncidentFilter{Status: "active", Limit: 20, Offset: tc.offset})
+				if err != nil {
+					t.Fatalf("ListFiltered() error: %v", err)
+				}
+				if total != int(tc.total) {
+					t.Fatalf("total = %d, want %d", total, tc.total)
+				}
+				if items == nil || len(items) != 0 {
+					t.Fatalf("items = %#v, want empty non-nil slice", items)
+				}
+				if calls := handler.recordedCalls(); len(calls) != 1 {
+					t.Fatalf("recorded %d SQL calls, want 1", len(calls))
+				}
+			})
+		}
+	})
+
+	t.Run("schema defines idempotent secondary indexes on incidents", func(t *testing.T) {
+		handler := &fakePGHandler{}
+		stor := &PostgresStorage{db: newFakePGDB(t, handler)}
+		if err := stor.Init(ctx); err != nil {
+			t.Fatalf("PostgresStorage.Init() error: %v", err)
+		}
+		calls := handler.recordedCalls()
+		if len(calls) == 0 {
+			t.Fatalf("expected Init() to execute schema DDL")
+		}
+		var schemaSQL strings.Builder
+		for _, c := range calls {
+			schemaSQL.WriteString(c.query)
+		}
+		allDDL := schemaSQL.String()
+		for _, idx := range []string{
+			"CREATE INDEX IF NOT EXISTS idx_incidents_timestamp_id ON incidents(timestamp DESC, id DESC);",
+			"CREATE INDEX IF NOT EXISTS idx_incidents_status_timestamp ON incidents(LOWER(status), timestamp DESC, id DESC);",
+			"CREATE INDEX IF NOT EXISTS idx_incidents_severity_timestamp ON incidents(LOWER(severity), timestamp DESC, id DESC);",
+			"CREATE INDEX IF NOT EXISTS idx_incidents_status_severity_timestamp ON incidents(LOWER(status), LOWER(severity), timestamp DESC, id DESC);",
+		} {
+			if !strings.Contains(allDDL, idx) {
+				t.Errorf("PostgresStorage.Init DDL missing index: %s", idx)
+			}
+		}
+	})
+}

@@ -466,6 +466,8 @@ type sqlIncidentStore struct {
 	dialect sqlDialect
 }
 
+const incidentSelectCols = "id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at"
+
 func scanIncidentRow(scanner rowScanner) (*models.Incident, error) {
 	var inc models.Incident
 	var servicesJSON []byte
@@ -486,7 +488,7 @@ func (s sqlIncidentStore) Save(ctx context.Context, incident *models.Incident) e
 }
 
 func (s sqlIncidentStore) Get(ctx context.Context, id string) (*models.Incident, error) {
-	query := s.dialect.rebind("SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE id = ?")
+	query := s.dialect.rebind("SELECT " + incidentSelectCols + " FROM incidents WHERE id = ?")
 	inc, err := scanIncidentRow(s.db.QueryRowContext(ctx, query, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: incident %q", ErrNotFound, id)
@@ -495,7 +497,7 @@ func (s sqlIncidentStore) Get(ctx context.Context, id string) (*models.Incident,
 }
 
 func (s sqlIncidentStore) GetBySignature(ctx context.Context, signatureID string) (*models.Incident, error) {
-	query := s.dialect.rebind("SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents WHERE signature_id = ? LIMIT 1")
+	query := s.dialect.rebind("SELECT " + incidentSelectCols + " FROM incidents WHERE signature_id = ? LIMIT 1")
 	inc, err := scanIncidentRow(s.db.QueryRowContext(ctx, query, signatureID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: incident for signature %q", ErrNotFound, signatureID)
@@ -504,8 +506,55 @@ func (s sqlIncidentStore) GetBySignature(ctx context.Context, signatureID string
 }
 
 func (s sqlIncidentStore) List(ctx context.Context, limit, offset int) ([]*models.Incident, error) {
-	query := s.dialect.rebind("SELECT id, timestamp, signature_id, status, severity, primary_service, affected_services, created_at, resolved_at FROM incidents ORDER BY timestamp DESC LIMIT ? OFFSET ?")
+	query := s.dialect.rebind("SELECT " + incidentSelectCols + " FROM incidents ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?")
 	return querySlice(ctx, s.db, query, scanIncidentRow, limit, offset)
+}
+
+func (s sqlIncidentStore) ListFiltered(ctx context.Context, filter IncidentFilter) ([]*models.Incident, int, error) {
+	var conditions []string
+	var args []any
+
+	if status := strings.TrimSpace(filter.Status); status != "" {
+		conditions = append(conditions, "LOWER(status) = LOWER(?)")
+		args = append(args, status)
+	}
+	if severity := strings.TrimSpace(filter.Severity); severity != "" {
+		conditions = append(conditions, "LOWER(severity) = LOWER(?)")
+		args = append(args, severity)
+	}
+
+	whereClause := ""
+	if len(conditions) > 0 {
+		whereClause = " WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	var total int
+	countQuery := s.dialect.rebind("SELECT COUNT(*) FROM incidents" + whereClause)
+	if err := s.db.QueryRowContext(ctx, countQuery, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if total == 0 || offset >= total || filter.Limit <= 0 {
+		return []*models.Incident{}, total, nil
+	}
+
+	selectQuery := s.dialect.rebind("SELECT " + incidentSelectCols + " FROM incidents" + whereClause + " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?")
+	selectArgs := make([]any, 0, len(args)+2)
+	selectArgs = append(selectArgs, args...)
+	selectArgs = append(selectArgs, filter.Limit, offset)
+
+	items, err := querySlice(ctx, s.db, selectQuery, scanIncidentRow, selectArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	if items == nil {
+		items = []*models.Incident{}
+	}
+	return items, total, nil
 }
 
 // sqlSignatureStore implements all dialect-agnostic SignatureStore methods.

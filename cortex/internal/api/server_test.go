@@ -306,6 +306,9 @@ func (*reconstructIncidentStore) GetBySignature(context.Context, string) (*model
 func (*reconstructIncidentStore) List(context.Context, int, int) ([]*models.Incident, error) {
 	return nil, nil
 }
+func (*reconstructIncidentStore) ListFiltered(context.Context, storage.IncidentFilter) ([]*models.Incident, int, error) {
+	return nil, 0, nil
+}
 
 func newReconstructTestServer(getErr error) *Server {
 	recon := reconstructor.NewIncidentReconstructor(nil, nil, nil, &reconstructIncidentStore{getErr: getErr})
@@ -633,6 +636,9 @@ func (*remediationIncidentStore) GetBySignature(context.Context, string) (*model
 func (*remediationIncidentStore) List(context.Context, int, int) ([]*models.Incident, error) {
 	return nil, nil
 }
+func (*remediationIncidentStore) ListFiltered(context.Context, storage.IncidentFilter) ([]*models.Incident, int, error) {
+	return nil, 0, nil
+}
 
 type remediationMatcher struct {
 	queriedSignatures []string
@@ -789,6 +795,9 @@ func (s *similarIncidentIncidentStore) GetBySignature(_ context.Context, signatu
 }
 func (*similarIncidentIncidentStore) List(context.Context, int, int) ([]*models.Incident, error) {
 	return nil, nil
+}
+func (*similarIncidentIncidentStore) ListFiltered(context.Context, storage.IncidentFilter) ([]*models.Incident, int, error) {
+	return nil, 0, nil
 }
 
 type similarIncidentMatcher struct {

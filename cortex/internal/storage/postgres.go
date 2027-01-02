@@ -228,6 +228,10 @@ func (s *PostgresStorage) Init(ctx context.Context) error {
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		resolved_at TIMESTAMP
 	);
+	CREATE INDEX IF NOT EXISTS idx_incidents_timestamp_id ON incidents(timestamp DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_incidents_status_timestamp ON incidents(LOWER(status), timestamp DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_incidents_severity_timestamp ON incidents(LOWER(severity), timestamp DESC, id DESC);
+	CREATE INDEX IF NOT EXISTS idx_incidents_status_severity_timestamp ON incidents(LOWER(status), LOWER(severity), timestamp DESC, id DESC);
 
 	CREATE TABLE IF NOT EXISTS incident_signatures (
 		signature_id TEXT PRIMARY KEY,
@@ -926,6 +930,9 @@ func (s *PostgresIncidentStore) GetBySignature(ctx context.Context, signatureID 
 }
 func (s *PostgresIncidentStore) List(ctx context.Context, limit, offset int) ([]*models.Incident, error) {
 	return s.sql().List(ctx, limit, offset)
+}
+func (s *PostgresIncidentStore) ListFiltered(ctx context.Context, filter IncidentFilter) ([]*models.Incident, int, error) {
+	return s.sql().ListFiltered(ctx, filter)
 }
 
 type PostgresSignatureStore struct {

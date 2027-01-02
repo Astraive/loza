@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -252,4 +253,212 @@ func TestReconstructPopulatesSeverityStatusAndResolvedAt(t *testing.T) {
 	if result.ResolvedAt == nil || !result.ResolvedAt.Equal(resolvedTime) {
 		t.Fatalf("resolved_at = %v, want %v", result.ResolvedAt, resolvedTime)
 	}
+}
+
+func TestListIncidentsCaseInsensitiveTieBreakingAndHighOffset(t *testing.T) {
+	srv, stor := newIncidentsTestServer(t, nil)
+	ctx := context.Background()
+
+	sameTime := time.Date(2026, 6, 1, 15, 0, 0, 0, time.UTC)
+	seed := []*models.Incident{
+		{ID: "inc-001", Timestamp: sameTime, Status: "active", Severity: "critical", PrimaryService: "payments", AffectedServices: []string{"payments"}},
+		{ID: "inc-002", Timestamp: sameTime, Status: "Active", Severity: "CRITICAL", PrimaryService: "checkout", AffectedServices: []string{"checkout"}},
+		{ID: "inc-003", Timestamp: sameTime, Status: "resolved", Severity: "high", PrimaryService: "orders", AffectedServices: []string{"orders"}},
+	}
+	for _, inc := range seed {
+		if err := stor.Incidents().Save(ctx, inc); err != nil {
+			t.Fatalf("Save(%s): %v", inc.ID, err)
+		}
+	}
+
+	router := srv.Router()
+
+	t.Run("case-insensitive status and severity filter with deterministic id DESC tie-breaking", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/incidents?status=ACTIVE&severity=CrItIcAl&limit=10&offset=0", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp ListIncidentsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.Total != 2 || len(resp.Incidents) != 2 {
+			t.Fatalf("got total=%d len=%d, want 2 and 2", resp.Total, len(resp.Incidents))
+		}
+		if resp.Incidents[0].ID != "inc-002" || resp.Incidents[1].ID != "inc-001" {
+			t.Fatalf("unexpected tie-breaking order: %s, %s (want inc-002, inc-001)", resp.Incidents[0].ID, resp.Incidents[1].ID)
+		}
+	})
+
+	t.Run("high offset beyond matching set returns empty JSON array and exact total", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/incidents?status=active&limit=10&offset=999", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !bytes.Contains(rec.Body.Bytes(), []byte(`"incidents":[]`)) {
+			t.Fatalf("expected empty JSON array for incidents, got: %s", rec.Body.String())
+		}
+		var resp ListIncidentsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.Total != 2 {
+			t.Fatalf("total = %d, want 2", resp.Total)
+		}
+	})
+}
+
+type countingListIncidentStore struct {
+	storage.IncidentStore
+	listCalls         int
+	listFilteredCalls int
+	lastFilter        storage.IncidentFilter
+	returnNilSlice    bool
+	returnTotal       int
+}
+
+func (c *countingListIncidentStore) List(ctx context.Context, limit, offset int) ([]*models.Incident, error) {
+	c.listCalls++
+	if c.IncidentStore != nil {
+		return c.IncidentStore.List(ctx, limit, offset)
+	}
+	return nil, nil
+}
+
+func (c *countingListIncidentStore) ListFiltered(ctx context.Context, filter storage.IncidentFilter) ([]*models.Incident, int, error) {
+	c.listFilteredCalls++
+	c.lastFilter = filter
+	if c.returnNilSlice {
+		return nil, c.returnTotal, nil
+	}
+	if c.IncidentStore != nil {
+		return c.IncidentStore.ListFiltered(ctx, filter)
+	}
+	return []*models.Incident{}, c.returnTotal, nil
+}
+
+func TestListIncidentsSingleStoreCallRegression(t *testing.T) {
+	srv, stor := newIncidentsTestServer(t, nil)
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 5; i++ {
+		if err := stor.Incidents().Save(ctx, &models.Incident{
+			ID:               fmt.Sprintf("inc-reg-%d", i),
+			Timestamp:        now.Add(time.Duration(i) * time.Minute),
+			Status:           "active",
+			Severity:         "critical",
+			PrimaryService:   "checkout-api",
+			AffectedServices: []string{"checkout-api"},
+		}); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+	}
+
+	wrapper := &countingListIncidentStore{IncidentStore: stor.Incidents()}
+	srv.incidents = wrapper
+
+	rec := httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/incidents?status=+ACTIVE+&severity=+critical+&limit=2&offset=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if wrapper.listCalls != 0 {
+		t.Fatalf("List() called %d times, want 0 (must not scan via List)", wrapper.listCalls)
+	}
+	if wrapper.listFilteredCalls != 1 {
+		t.Fatalf("ListFiltered() called %d times, want 1", wrapper.listFilteredCalls)
+	}
+	if wrapper.lastFilter.Status != "ACTIVE" || wrapper.lastFilter.Severity != "critical" || wrapper.lastFilter.Limit != 2 || wrapper.lastFilter.Offset != 1 {
+		t.Fatalf("unexpected filter passed to ListFiltered: %+v", wrapper.lastFilter)
+	}
+
+	var resp ListIncidentsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Total != 5 || len(resp.Incidents) != 2 {
+		t.Fatalf("got total=%d len=%d, want 5 and 2", resp.Total, len(resp.Incidents))
+	}
+
+	// Verify nil slice from a store still encodes as JSON [] and supports total > 5000.
+	wrapper.returnNilSlice = true
+	wrapper.returnTotal = 7420
+	rec = httptest.NewRecorder()
+	srv.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/incidents?limit=50&offset=8000", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte(`"incidents":[]`)) {
+		t.Fatalf("expected empty JSON array for nil store slice, got: %s", rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	if resp.Total != 7420 {
+		t.Fatalf("total = %d, want 7420", resp.Total)
+	}
+}
+
+func BenchmarkListIncidents(b *testing.B) {
+	cfg, err := config.Default()
+	if err != nil {
+		b.Fatalf("Default: %v", err)
+	}
+	cfg.Storage.DuckDB.Path = filepath.Join(b.TempDir(), "bench-incidents.duckdb")
+	stor, err := storage.NewStorage(cfg)
+	if err != nil {
+		b.Fatalf("NewStorage: %v", err)
+	}
+	b.Cleanup(func() { _ = stor.Close() })
+	srv := NewServer(cfg, stor)
+	b.Cleanup(srv.Stop)
+
+	ctx := context.Background()
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	statuses := []string{"active", "resolved", "investigating", "mitigated"}
+	severities := []string{"critical", "high", "medium", "low"}
+	const totalSeeded = 10000
+	for i := 0; i < totalSeeded; i++ {
+		ts := baseTime.Add(time.Duration(i) * time.Second)
+		inc := &models.Incident{
+			ID:               fmt.Sprintf("inc-%05d", i),
+			Timestamp:        ts,
+			Status:           statuses[i%len(statuses)],
+			Severity:         severities[i%len(severities)],
+			PrimaryService:   "checkout-api",
+			AffectedServices: []string{"checkout-api", "payments-db"},
+			CreatedAt:        ts,
+		}
+		if err := stor.Incidents().Save(ctx, inc); err != nil {
+			b.Fatalf("Save incident %d: %v", i, err)
+		}
+	}
+
+	b.Run("unfiltered_page_50", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/incidents?limit=50&offset=0", nil)
+			rec := httptest.NewRecorder()
+			srv.ListIncidents(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("expected 200, got %d", rec.Code)
+			}
+		}
+	})
+
+	b.Run("filtered_status_severity_page_50", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/incidents?status=active&severity=critical&limit=50&offset=0", nil)
+			rec := httptest.NewRecorder()
+			srv.ListIncidents(rec, req)
+			if rec.Code != http.StatusOK {
+				b.Fatalf("expected 200, got %d", rec.Code)
+			}
+		}
+	})
 }
