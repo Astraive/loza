@@ -222,3 +222,101 @@ func TestGRPCServer_UnifiedOTLPExportAndRBAC(t *testing.T) {
 	require.Equal(t, "1112131415161718", logEvt["span_id"])
 	require.Equal(t, logEvt["span_id"], spanEvt["span_id"])
 }
+
+func TestGRPCServer_OTLPMaxEventsPerRequest(t *testing.T) {
+	state := &recordingState{ready: true, healthy: true}
+	srv := NewGRPCServer(GRPCConfig{
+		Enabled:              true,
+		Port:                 "127.0.0.1:0",
+		MaxConcurrentStreams: 100,
+		MaxRecvMsgSize:       4 * 1024 * 1024,
+		MaxSendMsgSize:       4 * 1024 * 1024,
+		MaxEventsPerRequest:  2,
+	}, state)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		_ = srv.Start(ctx)
+	}()
+
+	require.Eventually(t, func() bool {
+		return srv.IsReady() && srv.lis != nil
+	}, 3*time.Second, 20*time.Millisecond)
+	defer func() { _ = srv.Stop(context.Background()) }()
+
+	conn, err := grpc.NewClient(srv.lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	logsClient := collectorlogsv1.NewLogsServiceClient(conn)
+	traceClient := collectortracev1.NewTraceServiceClient(conn)
+	metricsClient := collectormetricsv1.NewMetricsServiceClient(conn)
+
+	// Oversized logs (3 > 2) -> ResourceExhausted
+	_, err = logsClient.Export(context.Background(), &collectorlogsv1.ExportLogsServiceRequest{
+		ResourceLogs: []*logsv1.ResourceLogs{{
+			ScopeLogs: []*logsv1.ScopeLogs{{
+				LogRecords: []*logsv1.LogRecord{
+					{TimeUnixNano: 1},
+					{TimeUnixNano: 2},
+					{TimeUnixNano: 3},
+				},
+			}},
+		}},
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	// Oversized traces (3 > 2) -> ResourceExhausted
+	_, err = traceClient.Export(context.Background(), &collectortracev1.ExportTraceServiceRequest{
+		ResourceSpans: []*tracev1.ResourceSpans{{
+			ScopeSpans: []*tracev1.ScopeSpans{{
+				Spans: []*tracev1.Span{
+					{Name: "s1", StartTimeUnixNano: 1},
+					{Name: "s2", StartTimeUnixNano: 2},
+					{Name: "s3", StartTimeUnixNano: 3},
+				},
+			}},
+		}},
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	// Oversized metrics (3 > 2) -> ResourceExhausted
+	_, err = metricsClient.Export(context.Background(), &collectormetricsv1.ExportMetricsServiceRequest{
+		ResourceMetrics: []*metricsv1.ResourceMetrics{{
+			ScopeMetrics: []*metricsv1.ScopeMetrics{{
+				Metrics: []*metricsv1.Metric{{
+					Name: "m",
+					Data: &metricsv1.Metric_Gauge{
+						Gauge: &metricsv1.Gauge{
+							DataPoints: []*metricsv1.NumberDataPoint{
+								{TimeUnixNano: 1, Value: &metricsv1.NumberDataPoint_AsInt{AsInt: 1}},
+								{TimeUnixNano: 2, Value: &metricsv1.NumberDataPoint_AsInt{AsInt: 2}},
+								{TimeUnixNano: 3, Value: &metricsv1.NumberDataPoint_AsInt{AsInt: 3}},
+							},
+						},
+					},
+				}},
+			}},
+		}},
+	})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	// None of the rejected requests should have ingested any events
+	require.Empty(t, state.snapshot())
+
+	// Within limit (2 <= 2) succeeds
+	_, err = logsClient.Export(context.Background(), &collectorlogsv1.ExportLogsServiceRequest{
+		ResourceLogs: []*logsv1.ResourceLogs{{
+			ScopeLogs: []*logsv1.ScopeLogs{{
+				LogRecords: []*logsv1.LogRecord{
+					{TimeUnixNano: 1},
+					{TimeUnixNano: 2},
+				},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, state.snapshot(), 2)
+}

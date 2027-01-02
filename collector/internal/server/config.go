@@ -64,6 +64,7 @@ type GRPCConfig struct {
 	MaxConcurrentStreams  int
 	MaxRecvMsgSize        int
 	MaxSendMsgSize        int
+	MaxEventsPerRequest   int
 	MaxConnectionAge      Duration
 	MaxConnectionAgeGrace Duration
 	KeepaliveTime         Duration

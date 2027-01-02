@@ -1,17 +1,70 @@
 package otlpconv
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	collectormetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	metricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
-	resourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
 )
+
+// CountExportMetricsRequest returns the exact number of events that
+// ConvertExportMetricsRequest will emit for req without allocating event slices.
+func CountExportMetricsRequest(req *collectormetricsv1.ExportMetricsServiceRequest) int {
+	if req == nil {
+		return 0
+	}
+	return countResourceMetrics(req.ResourceMetrics)
+}
+
+func countResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics) int {
+	total := 0
+	for _, rm := range resourceMetrics {
+		for _, sm := range rm.GetScopeMetrics() {
+			for _, metric := range sm.GetMetrics() {
+				if metric == nil {
+					continue
+				}
+				switch data := metric.GetData().(type) {
+				case *metricsv1.Metric_Gauge:
+					for _, dp := range data.Gauge.GetDataPoints() {
+						if dp != nil {
+							total++
+						}
+					}
+				case *metricsv1.Metric_Sum:
+					for _, dp := range data.Sum.GetDataPoints() {
+						if dp != nil {
+							total++
+						}
+					}
+				case *metricsv1.Metric_Histogram:
+					for _, dp := range data.Histogram.GetDataPoints() {
+						if dp != nil {
+							total++
+						}
+					}
+				case *metricsv1.Metric_Summary:
+					for _, dp := range data.Summary.GetDataPoints() {
+						if dp != nil {
+							total++
+						}
+					}
+				case *metricsv1.Metric_ExponentialHistogram:
+					for _, dp := range data.ExponentialHistogram.GetDataPoints() {
+						if dp != nil {
+							total++
+						}
+					}
+				}
+			}
+		}
+	}
+	return total
+}
 
 // ConvertExportMetricsRequest converts an OTLP ExportMetricsServiceRequest
 // into canonical Loza v1 event JSON payloads (one event per metric data point).
@@ -23,16 +76,17 @@ func ConvertExportMetricsRequest(req *collectormetricsv1.ExportMetricsServiceReq
 }
 
 func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Config) ([][]byte, error) {
-	out := make([][]byte, 0)
-	idOccurrences := make(map[string]int)
+	total := countResourceMetrics(resourceMetrics)
+	out := make([][]byte, 0, total)
+	idOccurrences := make(map[string]int, total)
 	schemaVersion := fallbackString(cfg.SchemaVersion, "v1")
 	eventVersion := fallbackString(cfg.EventVersion, "v1")
+	hasher := newCanonicalHasher()
+	fragBuf := newCanonicalBuffer(512)
 
 	appendMetricEvent := func(
-		resource *resourcev1.Resource,
-		resourceSchemaURL string,
 		scope *commonv1.InstrumentationScope,
-		scopeSchemaURL string,
+		scopeSuffix []byte,
 		service, environment, release string,
 		metric *metricsv1.Metric,
 		dpAttrs []*commonv1.KeyValue,
@@ -61,10 +115,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 			attrs[k] = v
 		}
 
-		baseID, err := eventIDFromMetricDataPoint(
-			timeNano, startNano, metric.GetName(), attrs,
-			resource, resourceSchemaURL, scope, scopeSchemaURL,
-		)
+		baseID, err := eventIDFromMetricDataPointStreaming(hasher, timeNano, startNano, metric.GetName(), attrs, scopeSuffix)
 		if err != nil {
 			return fmt.Errorf("encode OTLP metric identity: %w", err)
 		}
@@ -72,7 +123,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 		idOccurrences[baseID] = occurrence + 1
 		eventID := baseID
 		if occurrence > 0 {
-			eventID = fmt.Sprintf("%s_%d", baseID, occurrence)
+			eventID = baseID + "_" + strconv.Itoa(occurrence)
 		}
 
 		event := map[string]any{
@@ -111,11 +162,22 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 	}
 
 	for _, rm := range resourceMetrics {
-		resourceAttrs := kvToMap(nil, rm.GetResource().GetAttributes())
+		resource := rm.GetResource()
+		resourceAttrs := kvToMap(nil, resource.GetAttributes())
 		service, environment, release := extractResourceContext(resourceAttrs)
+		resourcePrefix, err := encodeResourceFingerprintPrefix(fragBuf, resourceAttrs, resource.GetDroppedAttributesCount())
+		if err != nil {
+			return nil, fmt.Errorf("encode OTLP resource identity: %w", err)
+		}
+		resourceSchemaURL := rm.GetSchemaUrl()
 
 		for _, sm := range rm.GetScopeMetrics() {
 			scope := sm.GetScope()
+			scopeAttrs := kvToMap(nil, scope.GetAttributes())
+			scopeSuffix, err := encodeScopeFingerprintSuffix(fragBuf, resourcePrefix, resourceSchemaURL, scope, scopeAttrs, sm.GetSchemaUrl())
+			if err != nil {
+				return nil, fmt.Errorf("encode OTLP scope identity: %w", err)
+			}
 			for _, metric := range sm.GetMetrics() {
 				if metric == nil {
 					continue
@@ -133,7 +195,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 							fields["metric.value"] = val
 						}
 						if err := appendMetricEvent(
-							rm.GetResource(), rm.GetSchemaUrl(), scope, sm.GetSchemaUrl(),
+							scope, scopeSuffix,
 							service, environment, release, metric,
 							dp.GetAttributes(), resourceAttrs,
 							dp.GetTimeUnixNano(), dp.GetStartTimeUnixNano(), fields,
@@ -158,7 +220,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 							fields["metric.value"] = val
 						}
 						if err := appendMetricEvent(
-							rm.GetResource(), rm.GetSchemaUrl(), scope, sm.GetSchemaUrl(),
+							scope, scopeSuffix,
 							service, environment, release, metric,
 							dp.GetAttributes(), resourceAttrs,
 							dp.GetTimeUnixNano(), dp.GetStartTimeUnixNano(), fields,
@@ -198,7 +260,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 							fields["metric.explicit_bounds"] = bounds
 						}
 						if err := appendMetricEvent(
-							rm.GetResource(), rm.GetSchemaUrl(), scope, sm.GetSchemaUrl(),
+							scope, scopeSuffix,
 							service, environment, release, metric,
 							dp.GetAttributes(), resourceAttrs,
 							dp.GetTimeUnixNano(), dp.GetStartTimeUnixNano(), fields,
@@ -231,7 +293,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 							fields["metric.quantiles"] = quantiles
 						}
 						if err := appendMetricEvent(
-							rm.GetResource(), rm.GetSchemaUrl(), scope, sm.GetSchemaUrl(),
+							scope, scopeSuffix,
 							service, environment, release, metric,
 							dp.GetAttributes(), resourceAttrs,
 							dp.GetTimeUnixNano(), dp.GetStartTimeUnixNano(), fields,
@@ -263,7 +325,7 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 							fields["metric.max"] = sanitizeJSONFloat(dp.GetMax())
 						}
 						if err := appendMetricEvent(
-							rm.GetResource(), rm.GetSchemaUrl(), scope, sm.GetSchemaUrl(),
+							scope, scopeSuffix,
 							service, environment, release, metric,
 							dp.GetAttributes(), resourceAttrs,
 							dp.GetTimeUnixNano(), dp.GetStartTimeUnixNano(), fields,
@@ -278,48 +340,26 @@ func convertResourceMetrics(resourceMetrics []*metricsv1.ResourceMetrics, cfg Co
 	return out, nil
 }
 
-func eventIDFromMetricDataPoint(
+func eventIDFromMetricDataPointStreaming(
+	w *canonicalWriter,
 	timeNano, startNano uint64,
 	metricName string,
 	attrs map[string]any,
-	resource *resourcev1.Resource,
-	resourceSchemaURL string,
-	scope *commonv1.InstrumentationScope,
-	schemaURL string,
+	scopeSuffix []byte,
 ) (string, error) {
-	fingerprint := struct {
-		TimeUnixNano                   uint64         `json:"t"`
-		StartTimeUnixNano              uint64         `json:"s"`
-		MetricName                     string         `json:"mn"`
-		Attributes                     map[string]any `json:"a"`
-		ResourceAttributes             map[string]any `json:"ra"`
-		ResourceDroppedAttributesCount uint32         `json:"rd"`
-		ScopeName                      string         `json:"sn"`
-		ScopeVersion                   string         `json:"sv"`
-		ScopeAttributes                map[string]any `json:"sa"`
-		ScopeDroppedAttributesCount    uint32         `json:"sd"`
-		ResourceSchemaURL              string         `json:"ru"`
-		SchemaURL                      string         `json:"su"`
-	}{
-		TimeUnixNano:                   timeNano,
-		StartTimeUnixNano:              startNano,
-		MetricName:                     metricName,
-		Attributes:                     attrs,
-		ResourceAttributes:             kvToMap(nil, resource.GetAttributes()),
-		ResourceDroppedAttributesCount: resource.GetDroppedAttributesCount(),
-		ScopeName:                      scope.GetName(),
-		ScopeVersion:                   scope.GetVersion(),
-		ScopeAttributes:                kvToMap(nil, scope.GetAttributes()),
-		ScopeDroppedAttributesCount:    scope.GetDroppedAttributesCount(),
-		ResourceSchemaURL:              resourceSchemaURL,
-		SchemaURL:                      schemaURL,
+	w.resetHash()
+	w.writeRaw(`{"t":`)
+	w.writeUint64(timeNano)
+	w.writeRaw(`,"s":`)
+	w.writeUint64(startNano)
+	w.writeRaw(`,"mn":`)
+	w.writeString(metricName)
+	w.writeRaw(`,"a":`)
+	if err := w.writeMap(attrs); err != nil {
+		return "", err
 	}
-	raw, err := json.Marshal(fingerprint)
-	if err != nil {
-		return "", fmt.Errorf("marshal OTLP metric identity: %w", err)
-	}
-	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("otlp_metric_%d_%s", timeNano, hex.EncodeToString(sum[:16])), nil
+	w.writeRawBytes(scopeSuffix)
+	return formatEventID("otlp_metric_", timeNano, w.sum256()), nil
 }
 
 func numberDataPointValue(dp *metricsv1.NumberDataPoint) (any, bool) {

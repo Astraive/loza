@@ -1,18 +1,33 @@
 package otlpconv
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	collectortracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
-	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
-	resourcev1 "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
-	"google.golang.org/protobuf/proto"
 )
+
+// CountExportTraceRequest returns the exact number of events that
+// ConvertExportTraceRequest will emit for req without allocating event slices.
+func CountExportTraceRequest(req *collectortracev1.ExportTraceServiceRequest) int {
+	if req == nil {
+		return 0
+	}
+	return countResourceSpans(req.ResourceSpans)
+}
+
+func countResourceSpans(resourceSpans []*tracev1.ResourceSpans) int {
+	total := 0
+	for _, resourceSpan := range resourceSpans {
+		for _, scopeSpans := range resourceSpan.GetScopeSpans() {
+			total += len(scopeSpans.GetSpans())
+		}
+	}
+	return total
+}
 
 // ConvertExportTraceRequest converts an OTLP ExportTraceServiceRequest into
 // canonical Loza v1 event JSON payloads.
@@ -24,17 +39,31 @@ func ConvertExportTraceRequest(req *collectortracev1.ExportTraceServiceRequest, 
 }
 
 func convertResourceSpans(resourceSpans []*tracev1.ResourceSpans, cfg Config) ([][]byte, error) {
-	out := make([][]byte, 0)
-	idOccurrences := make(map[string]int)
+	total := countResourceSpans(resourceSpans)
+	out := make([][]byte, 0, total)
+	idOccurrences := make(map[string]int, total)
 	schemaVersion := fallbackString(cfg.SchemaVersion, "v1")
 	eventVersion := fallbackString(cfg.EventVersion, "v1")
+	hasher := newCanonicalHasher()
+	fragBuf := newCanonicalBuffer(512)
 
 	for _, resourceSpan := range resourceSpans {
-		resourceAttrs := kvToMap(nil, resourceSpan.GetResource().GetAttributes())
+		resource := resourceSpan.GetResource()
+		resourceAttrs := kvToMap(nil, resource.GetAttributes())
 		service, environment, release := extractResourceContext(resourceAttrs)
+		resourcePrefix, err := encodeResourceFingerprintPrefix(fragBuf, resourceAttrs, resource.GetDroppedAttributesCount())
+		if err != nil {
+			return nil, fmt.Errorf("encode OTLP resource identity: %w", err)
+		}
+		resourceSchemaURL := resourceSpan.GetSchemaUrl()
 
 		for _, scopeSpans := range resourceSpan.GetScopeSpans() {
 			scope := scopeSpans.GetScope()
+			scopeAttrs := kvToMap(nil, scope.GetAttributes())
+			scopeSuffix, err := encodeScopeFingerprintSuffix(fragBuf, resourcePrefix, resourceSchemaURL, scope, scopeAttrs, scopeSpans.GetSchemaUrl())
+			if err != nil {
+				return nil, fmt.Errorf("encode OTLP scope identity: %w", err)
+			}
 			for _, span := range scopeSpans.GetSpans() {
 				attrs := kvToMap(resourceAttrs, span.GetAttributes())
 				attrs["otlp.signal"] = "trace"
@@ -65,7 +94,7 @@ func convertResourceSpans(resourceSpans []*tracev1.ResourceSpans, cfg Config) ([
 					attrs["span.links"] = spanLinks
 				}
 
-				baseID, err := eventIDFromSpan(span, attrs, resourceSpan.GetResource(), resourceSpan.GetSchemaUrl(), scope, scopeSpans.GetSchemaUrl())
+				baseID, err := eventIDFromSpanStreaming(hasher, span, attrs, scopeSuffix)
 				if err != nil {
 					return nil, fmt.Errorf("encode OTLP span identity: %w", err)
 				}
@@ -73,7 +102,7 @@ func convertResourceSpans(resourceSpans []*tracev1.ResourceSpans, cfg Config) ([
 				idOccurrences[baseID] = occurrence + 1
 				eventID := baseID
 				if occurrence > 0 {
-					eventID = fmt.Sprintf("%s_%d", baseID, occurrence)
+					eventID = baseID + "_" + strconv.Itoa(occurrence)
 				}
 
 				startNano := span.GetStartTimeUnixNano()
@@ -132,105 +161,37 @@ func convertResourceSpans(resourceSpans []*tracev1.ResourceSpans, cfg Config) ([
 	return out, nil
 }
 
-func eventIDFromSpan(span *tracev1.Span, attrs map[string]any, resource *resourcev1.Resource, resourceSchemaURL string, scope *commonv1.InstrumentationScope, schemaURL string) (string, error) {
+func eventIDFromSpanStreaming(w *canonicalWriter, span *tracev1.Span, attrs map[string]any, scopeSuffix []byte) (string, error) {
 	timestamp := span.GetStartTimeUnixNano()
-	fingerprint := struct {
-		StartTimeUnixNano              uint64         `json:"st"`
-		EndTimeUnixNano                uint64         `json:"et"`
-		TraceID                        []byte         `json:"tr"`
-		SpanID                         []byte         `json:"sp"`
-		ParentSpanID                   []byte         `json:"ps"`
-		Name                           string         `json:"n"`
-		Kind                           int32          `json:"k"`
-		StatusCode                     int32          `json:"sc"`
-		StatusMessage                  string         `json:"sm"`
-		Flags                          uint32         `json:"f"`
-		Attributes                     map[string]any `json:"a"`
-		DroppedAttributesCount         uint32         `json:"dc"`
-		ResourceAttributes             map[string]any `json:"ra"`
-		ResourceDroppedAttributesCount uint32         `json:"rd"`
-		ScopeName                      string         `json:"sn"`
-		ScopeVersion                   string         `json:"sv"`
-		ScopeAttributes                map[string]any `json:"sa"`
-		ScopeDroppedAttributesCount    uint32         `json:"sd"`
-		ResourceSchemaURL              string         `json:"ru"`
-		SchemaURL                      string         `json:"su"`
-	}{
-		StartTimeUnixNano:              timestamp,
-		EndTimeUnixNano:                span.GetEndTimeUnixNano(),
-		TraceID:                        span.GetTraceId(),
-		SpanID:                         span.GetSpanId(),
-		ParentSpanID:                   span.GetParentSpanId(),
-		Name:                           span.GetName(),
-		Kind:                           int32(span.GetKind()),
-		StatusCode:                     int32(span.GetStatus().GetCode()),
-		StatusMessage:                  span.GetStatus().GetMessage(),
-		Flags:                          span.GetFlags(),
-		Attributes:                     attrs,
-		DroppedAttributesCount:         span.GetDroppedAttributesCount(),
-		ResourceAttributes:             kvToMap(nil, resource.GetAttributes()),
-		ResourceDroppedAttributesCount: resource.GetDroppedAttributesCount(),
-		ScopeName:                      scope.GetName(),
-		ScopeVersion:                   scope.GetVersion(),
-		ScopeAttributes:                kvToMap(nil, scope.GetAttributes()),
-		ScopeDroppedAttributesCount:    scope.GetDroppedAttributesCount(),
-		ResourceSchemaURL:              resourceSchemaURL,
-		SchemaURL:                      schemaURL,
+	w.resetHash()
+	w.writeRaw(`{"st":`)
+	w.writeUint64(timestamp)
+	w.writeRaw(`,"et":`)
+	w.writeUint64(span.GetEndTimeUnixNano())
+	w.writeRaw(`,"tr":`)
+	w.writeBytes(span.GetTraceId())
+	w.writeRaw(`,"sp":`)
+	w.writeBytes(span.GetSpanId())
+	w.writeRaw(`,"ps":`)
+	w.writeBytes(span.GetParentSpanId())
+	w.writeRaw(`,"n":`)
+	w.writeString(span.GetName())
+	w.writeRaw(`,"k":`)
+	w.writeInt64(int64(span.GetKind()))
+	w.writeRaw(`,"sc":`)
+	w.writeInt64(int64(span.GetStatus().GetCode()))
+	w.writeRaw(`,"sm":`)
+	w.writeString(span.GetStatus().GetMessage())
+	w.writeRaw(`,"f":`)
+	w.writeUint64(uint64(span.GetFlags()))
+	w.writeRaw(`,"a":`)
+	if err := w.writeMap(attrs); err != nil {
+		return "", err
 	}
-
-	raw, err := json.Marshal(fingerprint)
-	if err != nil {
-		identity := &tracev1.ResourceSpans{
-			Resource:  resource,
-			SchemaUrl: resourceSchemaURL,
-			ScopeSpans: []*tracev1.ScopeSpans{{
-				Scope:     scope,
-				SchemaUrl: schemaURL,
-				Spans:     []*tracev1.Span{span},
-			}},
-		}
-		identity = proto.Clone(identity).(*tracev1.ResourceSpans)
-		canonicalizeSpanIdentityOrder(identity)
-		raw, err = proto.MarshalOptions{Deterministic: true}.Marshal(identity)
-		if err != nil {
-			return "", fmt.Errorf("marshal deterministic OTLP span identity: %w", err)
-		}
-	}
-	sum := sha256.Sum256(raw)
-	return fmt.Sprintf("otlp_trace_%d_%s", timestamp, hex.EncodeToString(sum[:16])), nil
-}
-
-func canonicalizeSpanIdentityOrder(rs *tracev1.ResourceSpans) {
-	if rs == nil {
-		return
-	}
-	if resource := rs.GetResource(); resource != nil {
-		sortIdentityKeyValues(resource.GetAttributes())
-	}
-	for _, ss := range rs.GetScopeSpans() {
-		if ss == nil {
-			continue
-		}
-		if scope := ss.GetScope(); scope != nil {
-			sortIdentityKeyValues(scope.GetAttributes())
-		}
-		for _, span := range ss.GetSpans() {
-			if span == nil {
-				continue
-			}
-			sortIdentityKeyValues(span.GetAttributes())
-			for _, ev := range span.GetEvents() {
-				if ev != nil {
-					sortIdentityKeyValues(ev.GetAttributes())
-				}
-			}
-			for _, link := range span.GetLinks() {
-				if link != nil {
-					sortIdentityKeyValues(link.GetAttributes())
-				}
-			}
-		}
-	}
+	w.writeRaw(`,"dc":`)
+	w.writeUint64(uint64(span.GetDroppedAttributesCount()))
+	w.writeRawBytes(scopeSuffix)
+	return formatEventID("otlp_trace_", timestamp, w.sum256()), nil
 }
 
 func outcomeFromSpan(span *tracev1.Span, attrs map[string]any) string {

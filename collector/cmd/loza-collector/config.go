@@ -1814,6 +1814,7 @@ func runtimeConfigFromFile(fc fileConfig) collectorConfig {
 				MaxConcurrentStreams:  fc.Collector.Server.GRPC.MaxConcurrentStreams,
 				MaxRecvMsgSize:        fc.Collector.Server.GRPC.MaxRecvMsgSize,
 				MaxSendMsgSize:        fc.Collector.Server.GRPC.MaxSendMsgSize,
+				MaxEventsPerRequest:   fc.Collector.MaxEventsPerReq,
 				MaxConnectionAge:      serverconfig.NewDuration(fc.Collector.Server.GRPC.Keepalive.MaxConnectionAge),
 				MaxConnectionAgeGrace: serverconfig.NewDuration(fc.Collector.Server.GRPC.Keepalive.MaxConnectionAgeGrace),
 				KeepaliveTime:         serverconfig.NewDuration(fc.Collector.Server.GRPC.Keepalive.Time),
