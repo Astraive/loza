@@ -10,6 +10,9 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 	if policy == DropDuplicateAttr { //nolint:staticcheck // preserve legacy numeric value 3
 		policy = CanonicalWins
 	}
+	if policy == KeepBoth {
+		return nil
+	}
 
 	ev.MuLock()
 	defer ev.MuUnlock()
@@ -20,36 +23,49 @@ func applyDuplicateFieldPolicy(ev *Event, policy DuplicateFieldPolicy) error {
 		return nil
 	}
 
-	out := make([]Attr, 0, len(ev.Attrs))
-	for _, a := range ev.Attrs {
-		if !isCanonicalKey(a.Key) {
-			out = append(out, a)
-			continue
-		}
-
-		switch policy {
-		case CanonicalWins:
-			continue
-		case UserWins:
-			if ev.applyCanonical(a) {
-				continue
-			}
-			// Keep the canonical key: the encoder already places every extra
-			// attr under a single top-level "attrs" object. Prefixing with
-			// "attrs." here would make the dot-expanding encoder nest a second
-			// "attrs" object (attrs.attrs.<key>).
-			out = append(out, a)
-		case KeepBoth:
-			// Keep the canonical key so the encoder wrapper emits one "attrs"
-			// object (attrs.<key>) rather than a doubly nested one.
-			out = append(out, a)
-		case ErrorOnDuplicate:
-			return &DuplicateFieldError{Key: a.Key}
-		default:
-			return fmt.Errorf("loza: unknown duplicate field policy %d", policy)
+	firstCanonical := -1
+	for i := range ev.Attrs {
+		if isCanonicalKey(ev.Attrs[i].Key) {
+			firstCanonical = i
+			break
 		}
 	}
+	if firstCanonical < 0 {
+		return nil
+	}
 
-	ev.Attrs = out
-	return nil
+	switch policy {
+	case ErrorOnDuplicate:
+		return &DuplicateFieldError{Key: ev.Attrs[firstCanonical].Key}
+	case CanonicalWins:
+		writeIdx := firstCanonical
+		for i := firstCanonical + 1; i < len(ev.Attrs); i++ {
+			if !isCanonicalKey(ev.Attrs[i].Key) {
+				ev.Attrs[writeIdx] = ev.Attrs[i]
+				writeIdx++
+			}
+		}
+		clear(ev.Attrs[writeIdx:])
+		ev.Attrs = ev.Attrs[:writeIdx]
+		return nil
+	case UserWins:
+		writeIdx := firstCanonical
+		for i := firstCanonical; i < len(ev.Attrs); i++ {
+			a := ev.Attrs[i]
+			// Keep the canonical key when applyCanonical does not consume it:
+			// the encoder already places every extra attr under a single
+			// top-level "attrs" object. Prefixing with "attrs." here would
+			// make the dot-expanding encoder nest a second "attrs" object
+			// (attrs.attrs.<key>).
+			if !isCanonicalKey(a.Key) || !ev.applyCanonical(a) {
+				ev.Attrs[writeIdx] = a
+				writeIdx++
+			}
+		}
+		clear(ev.Attrs[writeIdx:])
+		ev.Attrs = ev.Attrs[:writeIdx]
+		return nil
+	default:
+		return fmt.Errorf("loza: unknown duplicate field policy %d", policy)
+	}
 }
