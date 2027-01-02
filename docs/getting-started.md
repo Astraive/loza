@@ -62,14 +62,21 @@ Then build and run the collector:
 ```bash
 cd collector
 go build -o loza-collector ./cmd/loza-collector
-./loza-collector --config configs/loza.local.yaml
+./loza-collector -c configs/loza.local.yaml
 ```
 
 ### Run with Default Config
 
+The default fail-closed configuration (`collector/loza-collector.defaults.yaml`) requires the LQL compiler binary at `/usr/local/bin/lql` (or a custom `lql.binary` path) and the following secret environment variables:
+
 ```bash
+export COLLECTOR_AUTH_SERVER_SECRET="change-me-server-secret"
+export COLLECTOR_INGEST_KEY_SECRET="change-me-ingest-secret"
+export COLLECTOR_ADMIN_KEY_SECRET="change-me-admin-secret"
+export LOZA_STORAGE_ENCRYPTION_KEY="change-me-storage-key"
+
 cd collector
-go run ./cmd/loza-collector --config loza-collector.defaults.yaml
+go run ./cmd/loza-collector -c loza-collector.defaults.yaml
 ```
 
 The collector starts on port 9308 by default. Verify it is running:
@@ -81,9 +88,11 @@ curl http://localhost:9308/healthz
 
 ### Docker Compose Alternative
 
+Set `GF_ADMIN_PASSWORD` for the bundled Grafana service (see `collector/deploy/docker-compose.yml`):
+
 ```bash
 cd collector/deploy
-docker compose up -d
+GF_ADMIN_PASSWORD=admin docker compose up -d
 ```
 
 This starts the collector with a DuckDB sink and local configuration.

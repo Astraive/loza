@@ -343,6 +343,7 @@ func TestCollectorDocsNoStaleRoutesPortsOrKeys(t *testing.T) {
 		"docs/getting-started.md",
 		"examples/collector-docker/README.md",
 		"skills/loza-collector.md",
+		"collector/docs/getting-started.md",
 		"collector/docs/sink-reference.md",
 		"collector/docs/architecture.md",
 	}
@@ -356,6 +357,9 @@ func TestCollectorDocsNoStaleRoutesPortsOrKeys(t *testing.T) {
 		"loza_collector_request_duration_seconds_bucket",
 		"grafana-dashboard.json",
 		"storage.duckdb.retention_days",
+		"storage.primary: kafka",
+		"privacy.mode: allow",
+		`{"status": "accepted", "count": 1}`,
 	}
 
 	for _, relPath := range docPaths {
@@ -368,6 +372,9 @@ func TestCollectorDocsNoStaleRoutesPortsOrKeys(t *testing.T) {
 				if strings.Contains(line, bad) {
 					t.Errorf("%s:%d: contains stale reference %q", relPath, i+1, bad)
 				}
+			}
+			if strings.Contains(line, "--config") && !strings.Contains(line, "cortex --config") {
+				t.Errorf("%s:%d: contains unsupported collector flag %q (use -c)", relPath, i+1, "--config")
 			}
 		}
 	}

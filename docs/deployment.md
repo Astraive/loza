@@ -95,24 +95,22 @@ tls:
 
 ## Reliability Modes
 
-The collector currently supports:
+The collector supports:
 
 - `direct`
 - `spool`
 - `queue`
-
-Do not assume `hybrid` mode is available in the current release.
+- `hybrid` (combines a local primary sink with a Kafka queue sink)
 
 ## Compression
 
-Current ingest support:
+Current HTTP compression support:
 
-- gzip-compressed request bodies
-
-Do not assume zstd or compressed responses are available in the current release.
+- `gzip` and `zstd` request body decompression (`Content-Encoding: gzip` or `Content-Encoding: zstd`)
+- `gzip` and `zstd` response compression negotiated via `Accept-Encoding`
 
 ## Configuration Reload
 
-The current release should be operated with restart-based config changes.
+The collector supports `SIGHUP` hot reload for mutable runtime policy (such as rate limits and processing/privacy/schema settings).
 
-Do not assume SIGHUP hot reload is available.
+Transport and storage topology (listen addresses, storage paths, reliability mode, Kafka brokers/topic) remains unchanged on reload, and authentication/authorization changes are rejected on `SIGHUP` and require a restart.
