@@ -15,8 +15,8 @@ package main
 
 import (
     "os"
-    "github.com/yourorg/loza"
-    "github.com/yourorg/loza/lozahttp"
+    loza "github.com/astraive/loza/sdks/go"
+    lozahttp "github.com/astraive/loza/sdks/go/src/middleware/nethttp"
 )
 
 func main() {
@@ -70,27 +70,38 @@ lozagrpc.UnaryInterceptor()         // gRPC unary
 lozagrpc.StreamInterceptor()        // gRPC streaming
 ```
 
-Fields automatically populated by middleware:
+Fields automatically populated by middleware (with `outcome` set to `success` or `error`):
 
 ```json
 {
-  "event.name": "http.request",
-  "event.kind": "request",
-  "event.outcome": "success | error",
-  "http.method": "POST",
-  "http.route": "/checkout",
-  "http.path": "/checkout?coupon=SAVE20",
-  "http.status_code": 200,
-  "http.user_agent": "Mozilla/5.0 ...",
-  "request.id": "req_abc",
-  "trace.id": "trace_xyz",
-  "span.id": "span_123",
-  "duration_ms": 243,
+  "schema_version": "v1",
+  "event_version": "v1",
+  "event_id": "evt_0196a1b2c3d7",
   "timestamp": "2026-05-10T12:00:00.000Z",
-  "service.name": "checkout-service",
-  "service.version": "2.4.1",
+  "event": "http.request",
+  "kind": "http",
+  "outcome": "success",
+  "method": "POST",
+  "route": "/checkout",
+  "path": "/checkout?coupon=SAVE20",
+  "status_code": 200,
+  "http": {
+    "method": "POST",
+    "route": "/checkout",
+    "path": "/checkout?coupon=SAVE20",
+    "status_code": 200,
+    "user_agent": "Mozilla/5.0 ..."
+  },
+  "request_id": "req_abc",
+  "trace_id": "trace_xyz",
+  "span_id": "span_123",
+  "duration_ms": 243,
+  "service": "checkout-service",
+  "version": "2.4.1",
   "environment": "production",
-  "region": "ap-south-1"
+  "resource": {
+    "region": "ap-south-1"
+  }
 }
 ```
 

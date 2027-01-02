@@ -85,43 +85,6 @@ pub fn capture_request(
     Ok(MiddlewareResult { event_id, encoded })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test;
-
-    #[test]
-    fn finish_request_propagates_finish_errors() {
-        let logger = test("web");
-        let mut ctx = logger.start_event(Params::new("GET /health").with_kind("http"));
-
-        finish_request(&logger, &mut ctx, 200).expect("first finish should succeed");
-
-        let err = finish_request(&logger, &mut ctx, 500)
-            .expect_err("a second finish must surface the error instead of being swallowed");
-        assert!(
-            err.to_string().contains("already finished"),
-            "expected EventAlreadyFinished, got: {err}"
-        );
-    }
-
-    #[test]
-    fn capture_request_finishes_and_emits_the_event() {
-        let logger = test("web");
-        let result =
-            capture_request(&logger, "GET", "/health", 200).expect("capture should succeed");
-        assert!(result.encoded.contains("\"kind\":\"http\""));
-        assert!(result.encoded.contains("\"outcome\":\"success\""));
-    }
-
-    #[test]
-    fn capture_request_marks_server_errors_as_errors() {
-        let logger = test("web");
-        let result =
-            capture_request(&logger, "GET", "/broken", 503).expect("capture should succeed");
-        assert!(result.encoded.contains("\"outcome\":\"error\""));
-    }
-}
 /// Capture an HTTP request event with the middleware configuration applied.
 ///
 /// Unlike [`capture_request`], this applies `config.service` as the emitting
@@ -328,4 +291,42 @@ fn finalize_and_emit_event(
         let _ = logger.finish(ctx, outcome);
         let _ = logger.emit(ctx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test;
+
+    #[test]
+    fn finish_request_propagates_finish_errors() {
+        let logger = test("web");
+        let mut ctx = logger.start_event(Params::new("GET /health").with_kind("http"));
+
+        finish_request(&logger, &mut ctx, 200).expect("first finish should succeed");
+
+        let err = finish_request(&logger, &mut ctx, 500)
+            .expect_err("a second finish must surface the error instead of being swallowed");
+        assert!(
+            err.to_string().contains("already finished"),
+            "expected EventAlreadyFinished, got: {err}"
+        );
+    }
+
+    #[test]
+    fn capture_request_finishes_and_emits_the_event() {
+        let logger = test("web");
+        let result =
+            capture_request(&logger, "GET", "/health", 200).expect("capture should succeed");
+        assert!(result.encoded.contains("\"kind\":\"http\""));
+        assert!(result.encoded.contains("\"outcome\":\"success\""));
+    }
+
+    #[test]
+    fn capture_request_marks_server_errors_as_errors() {
+        let logger = test("web");
+        let result =
+            capture_request(&logger, "GET", "/broken", 503).expect("capture should succeed");
+        assert!(result.encoded.contains("\"outcome\":\"error\""));
+    }
 }

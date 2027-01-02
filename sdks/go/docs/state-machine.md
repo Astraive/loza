@@ -7,7 +7,7 @@ The LOZA Go SDK implements a strict event lifecycle state machine that ensures p
 ## Requirements
 
 This implementation satisfies the following requirements:
-- **1.1**: Support for all event states (created, active, finished, emitting, emitted, validation_failed, delivery_failed)
+- **1.1**: Support for all 12 event states (`created`, `active`, `finished`, `emitting`, `emitted`, `invalid`, `dropped`, `emit_failed`, `spooled`, `dlq_written`, `failed_validation`, `delivery_failed`)
 - **1.2**: Transition to created state on StartEvent
 - **1.3**: Transition to active state on Enrich, Set, or Add
 - **1.4**: Transition to finished state on Finish or FinishError
@@ -39,6 +39,11 @@ const (
     EventStateFinished         EventState = "finished"
     EventStateEmitting         EventState = "emitting"
     EventStateEmitted          EventState = "emitted"
+    EventStateInvalid          EventState = "invalid"
+    EventStateDropped          EventState = "dropped"
+    EventStateEmitFailed       EventState = "emit_failed"
+    EventStateSpooled          EventState = "spooled"
+    EventStateDLQWritten       EventState = "dlq_written"
     EventStateFailedValidation EventState = "failed_validation"
     EventStateDeliveryFailed   EventState = "delivery_failed"
 )
@@ -46,13 +51,18 @@ const (
 
 ### State Descriptions
 
-- **created**: Initial state when an event is created via `StartEvent()`
-- **active**: Event is being enriched with data via `Enrich()`, `Set()`, or `Add()`
-- **finished**: Event has been marked complete via `Finish()` or `FinishError()`
-- **emitting**: Event is being sent to the collector (transient state)
-- **emitted**: Logger marks the event emitted after sync delivery accepts it, when `cfg.Sinks` is empty (even if a fallback is set), after an async enqueue is accepted, or after sampling drops it. Fallback is attempted only after a configured primary sink fails.
-- **validation_failed**: Event failed schema validation
-- **delivery_failed**: At least one primary sink was configured and all configured primary sinks failed; any fallback attempted after a primary failure also failed; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With empty `cfg.Sinks`, the logger marks it `emitted` even if a fallback is set.
+- **`EventStateCreated` (`created`)**: Initial state when an event is created via `StartEvent()`
+- **`EventStateActive` (`active`)**: Event is being enriched with data via `Enrich()`, `Set()`, or `Add()`
+- **`EventStateFinished` (`finished`)**: Event has been marked complete via `Finish()` or `FinishError()`
+- **`EventStateEmitting` (`emitting`)**: Event is being sent to the collector (transient state)
+- **`EventStateEmitted` (`emitted`)**: Logger marks the event emitted after sync delivery accepts it, when `cfg.Sinks` is empty (even if a fallback is set), after an async enqueue is accepted, or after sampling drops it. Fallback is attempted only after a configured primary sink fails.
+- **`EventStateInvalid` (`invalid`)**: Event entered an invalid state or failed a lifecycle transition
+- **`EventStateDropped` (`dropped`)**: Event was dropped by the SDK or collector (for example, by sampling, validation, or capacity limits)
+- **`EventStateEmitFailed` (`emit_failed`)**: Transport emit attempt failed
+- **`EventStateSpooled` (`spooled`)**: Event was durably spooled for later delivery
+- **`EventStateDLQWritten` (`dlq_written`)**: Event was written to a dead-letter queue (DLQ)
+- **`EventStateFailedValidation` (`failed_validation`)**: Event failed schema or contract validation
+- **`EventStateDeliveryFailed` (`delivery_failed`)**: At least one primary sink was configured and all configured primary sinks failed; any fallback attempted after a primary failure also failed; async enqueue failed or was rejected; or size-limit policy dropped an oversized event. With empty `cfg.Sinks`, the logger marks it `emitted` even if a fallback is set.
 
 ## State Transition Diagram
 

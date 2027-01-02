@@ -31,8 +31,8 @@ log.Printf("payment failed: %v", err)
 // ✅ loza model — one canonical event
 ctx = loza.StartEvent(ctx, loza.Params{
     Service: "checkout",
-    Name:    "checkout.completed",
-    Kind:    "request",
+    Event:   "checkout.completed",
+    Kind:    "http",
 })
 defer loza.Emit(ctx)
 
@@ -74,15 +74,20 @@ agent.run_id      model.name       tokens.input
 
 ## Required Fields on Every Event
 
+Valid `outcome` values include `success`, `error`, `partial`, `abandoned`, `retried`, `cancelled`, `timeout`, `skipped`, `rejected`, `quarantined`, and `unknown`.
+
 ```json
 {
-  "event.name": "checkout.completed",
-  "event.kind": "request",
-  "event.outcome": "success | error | timeout | cancelled | rejected | unknown",
+  "schema_version": "v1",
+  "event_version": "v1",
+  "event_id": "evt_0196a1b2c3d4",
   "timestamp": "2026-05-10T12:00:00.000Z",
+  "event": "checkout.completed",
+  "kind": "http",
+  "outcome": "success",
   "duration_ms": 123,
-  "service.name": "checkout-service",
-  "service.version": "1.2.3",
+  "service": "checkout-service",
+  "version": "1.2.3",
   "environment": "production"
 }
 ```
@@ -93,8 +98,8 @@ agent.run_id      model.name       tokens.input
 // Explicit lifecycle — handlers, any async code
 ctx = loza.StartEvent(ctx, loza.Params{
     Service: "checkout-service",
-    Name:    "checkout.completed",
-    Kind:    "request",
+    Event:   "checkout.completed",
+    Kind:    "http",
 })
 defer loza.Emit(ctx)
 
@@ -186,21 +191,37 @@ loza.Configure(loza.Production().
 )
 ```
 
-Every emitted event includes sampling metadata:
+Every emitted event includes sampling metadata under the top-level `sampling` object:
 
 ```json
-{ "sample.kept": true, "sample.rate": 0.05, "sample.reason": "error" }
+{
+  "schema_version": "v1",
+  "event_version": "v1",
+  "event_id": "evt_0196a1b2c3d5",
+  "timestamp": "2026-05-10T12:00:00.000Z",
+  "service": "checkout-service",
+  "event": "checkout.completed",
+  "kind": "http",
+  "outcome": "error",
+  "sampling": {
+    "kept": true,
+    "rate": 0.05,
+    "reason": "error"
+  }
+}
 ```
 
 ## Event Kinds
 
 | Kind | Use for |
 |------|---------|
-| `request` | HTTP / RPC / API call — use `loza.StartHTTPEvent` |
+| `event` | General canonical domain or workflow event — use `loza.StartEvent` |
+| `http` | HTTP / RPC / API call — use `loza.StartHTTPEvent` |
 | `job` | Background job — use `loza.StartJobEvent` |
-| `workflow` | Multi-step business flow |
-| `message` | Queue / message processing — use `loza.StartQueueEvent` |
+| `queue` | Queue / message processing — use `loza.StartQueueEvent` |
+| `cli` | CLI command invocation — use `loza.StartCLIEvent` |
+| `cron` | Scheduled cron execution — use `loza.StartCronEvent` |
+| `log` | One-shot structured log event (`loza.Info` / `loza.Error`) |
+| `checkpoint` | Standalone checkpoint event |
 | `agent` | AI agent / tool execution |
-| `system` | Runtime / infra events |
-| `security` | Auth, access, policy |
-| `audit` | Compliance events |
+| `ai` | AI model / inference invocation |

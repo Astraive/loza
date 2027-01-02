@@ -14,13 +14,13 @@ loza provides three patterns — choose based on context.
 ### Pattern 1: Explicit Lifecycle (handlers, any code)
 
 ```go
-import "github.com/yourorg/loza"
+import loza "github.com/astraive/loza/sdks/go"
 
 func CheckoutHandler(w http.ResponseWriter, r *http.Request) {
     ctx := loza.StartEvent(r.Context(), loza.Params{
         Service: "checkout-service",
-        Name:    "checkout.completed",
-        Kind:    "request",
+        Event:   "checkout.completed",
+        Kind:    "http",
     })
     defer loza.Emit(ctx)
 
@@ -107,24 +107,40 @@ Emitted event includes all standard HTTP fields automatically:
 
 ```json
 {
-  "event.name": "http.request",
-  "event.kind": "request",
-  "event.outcome": "success",
-  "http.method": "POST",
-  "http.route": "/checkout",
-  "http.status_code": 200,
+  "schema_version": "v1",
+  "event_version": "v1",
+  "event_id": "evt_0196a1b2c3d6",
+  "timestamp": "2026-05-10T12:00:00.000Z",
+  "event": "http.request",
+  "kind": "http",
+  "outcome": "success",
+  "method": "POST",
+  "route": "/checkout",
+  "status_code": 200,
   "duration_ms": 243,
-  "request.id": "req_abc",
-  "trace.id": "trace_xyz",
-  "service.name": "checkout-service",
-  "user.id": "user_7",
-  "user.plan": "premium",
-  "cart.total_cents": 15999,
-  "feature.checkout_v2": "on",
-  "payment.provider": "stripe",
-  "payment.latency_ms": 189,
-  "sample.kept": true,
-  "sample.reason": "error"
+  "request_id": "req_abc",
+  "trace_id": "trace_xyz",
+  "service": "checkout-service",
+  "user": {
+    "id": "user_7",
+    "plan": "premium"
+  },
+  "attrs": {
+    "cart": {
+      "total_cents": 15999
+    },
+    "feature": {
+      "checkout_v2": "on"
+    },
+    "payment": {
+      "provider": "stripe",
+      "latency_ms": 189
+    }
+  },
+  "sampling": {
+    "kept": true,
+    "reason": "error"
+  }
 }
 ```
 
@@ -201,8 +217,8 @@ client.Do(req)
 func ReserveHandler(w http.ResponseWriter, r *http.Request) {
     ctx = loza.StartEvent(r.Context(), loza.Params{
         Service:   "inventory-service",
-        Name:      "inventory.reserve",
-        Kind:      "request",
+        Event:     "inventory.reserve",
+        Kind:      "http",
         RequestID: r.Header.Get("x-request-id"),
     })
     defer loza.Emit(ctx)

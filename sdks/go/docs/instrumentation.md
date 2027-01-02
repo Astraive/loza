@@ -41,7 +41,6 @@ package main
 
 import (
     "context"
-    "fmt"
     "time"
 
     loza "github.com/astraive/loza/sdks/go"
@@ -815,17 +814,22 @@ LOZA provides three preset configurations:
 ### Production Configuration
 
 ```go
+batchSink, err := loza.HTTPBatchSink(loza.HTTPBatchSinkConfig{
+    Endpoint:      "https://collector.internal:9308/events",
+    BatchSize:     100,
+    FlushInterval: 5 * time.Second,
+})
+if err != nil {
+    panic(err)
+}
+
 logger, err := loza.New(loza.ApplyConfig(
     loza.Production(),
     loza.WithService("order-service"),
     loza.WithVersion("2.1.0"),
     loza.WithEnvironment("production"),
     loza.WithRegion("us-east-1"),
-    loza.WithSink(loza.HTTPBatchSink(loza.HTTPBatchSinkConfig{
-        Endpoint: "https://collector.internal:9309/ingest",
-        BatchSize: 100,
-        FlushInterval: 5 * time.Second,
-    })),
+    loza.WithSink(batchSink),
     loza.WithAsync(true),
     loza.WithAsyncQueue(16384),
     loza.WithWorkers(8),
@@ -842,6 +846,9 @@ logger, err := loza.New(loza.ApplyConfig(
     loza.WithDuplicatePolicy(loza.CanonicalWins),
     loza.WithPanicRecovery(true),
 ))
+if err != nil {
+    panic(err)
+}
 ```
 
 ### Sink Options
