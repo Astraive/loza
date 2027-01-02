@@ -5,19 +5,36 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 func TestWriteEventAppliesSchemaProjection(t *testing.T) {
-	s := newMockSink(t, &scriptedHTTPClient{}, 10)
-	s.cfg.Schema = map[string]string{
-		"id":     "event_id",
-		"status": "status_code",
+	client := s3.NewFromConfig(aws.Config{
+		Region:      "us-east-1",
+		Credentials: credentials.NewStaticCredentialsProvider("key", "secret", ""),
+		HTTPClient:  &scriptedHTTPClient{},
+	})
+	gotSink, err := New(Config{
+		Client: client,
+		Bucket: "test-bucket",
+		Schema: map[string]string{
+			"id":     "event_id",
+			"status": "status_code",
+		},
+		BatchSize:     10,
+		FlushInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new sink failed: %v", err)
 	}
-	s.columns = []string{"id", "status"}
+	s := gotSink.(*sink)
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	err := s.WriteEvent(context.Background(), []byte(`{"event_id":"e1","status_code":200,"ignored":"x"}`), nil)
+	err = s.WriteEvent(context.Background(), []byte(`{"event_id":"e1","status_code":200,"ignored":"x"}`), nil)
 	if err != nil {
 		t.Fatalf("write event failed: %v", err)
 	}
@@ -56,7 +73,7 @@ func TestNewDefaultObjectKeyUsesArchiveConvention(t *testing.T) {
 	s := gotSink.(*sink)
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	key := s.cfg.ObjectKeyFn()
+	key := s.base.ObjectKey()
 	re := regexp.MustCompile(`^archive/raw/dataset=events/date=\d{4}-\d{2}-\d{2}/hour=\d{2}/part-\d+\.ndjson$`)
 	if !re.MatchString(key) {
 		t.Fatalf("unexpected key format: %s", key)

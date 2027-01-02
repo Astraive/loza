@@ -132,10 +132,44 @@ func TestBackgroundFlushErrorIsLoggedWhenNoHandler(t *testing.T) {
 }
 
 func TestReportFlushErrorIgnoresNil(t *testing.T) {
-	called := false
-	s := &sink{cfg: Config{ErrorHandler: func(error) { called = true }}}
-	s.reportFlushError(nil)
+	var called bool
+	flushed := make(chan struct{}, 1)
+	gotSink, err := New(Config{
+		Client:        &storage.Client{},
+		Bucket:        "bucket",
+		BatchSize:     100,
+		FlushInterval: 10 * time.Millisecond,
+		ErrorHandler: func(error) {
+			called = true
+		},
+	})
+	if err != nil {
+		t.Fatalf("new sink: %v", err)
+	}
+	s := gotSink.(*sink)
+	s.putObjectFn = func(context.Context, []byte) error {
+		select {
+		case flushed <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+
+	if err := s.WriteEvent(context.Background(), []byte(`{"id":"e1"}`), nil); err != nil {
+		t.Fatalf("buffer event: %v", err)
+	}
+
+	select {
+	case <-flushed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background flush did not run")
+	}
+
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatalf("close sink: %v", err)
+	}
 	if called {
-		t.Fatal("handler called for a nil error")
+		t.Fatal("handler called when background flush succeeded with nil error")
 	}
 }
