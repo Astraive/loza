@@ -19,6 +19,7 @@ from .errors import (
     EventValidationError,
     extract_error,
     normalize_error_dict,
+    normalize_error_info,
 )
 from .hashing import secure_hash
 
@@ -187,7 +188,13 @@ class EventContext:
         self.finished_at = datetime.now(timezone.utc)
         self.event_state = EVENT_FINISHED
 
-    def finish_error(self, error: BaseException) -> None:
+    def finish_error(
+        self,
+        error: BaseException,
+        *,
+        include_stack: bool = True,
+        error_extractor: Callable[[BaseException], Any] | None = None,
+    ) -> None:
         if self.finished_at is not None and self.event_state == EVENT_FINISHED:
             raise EventAlreadyFinishedError(f"event {self.event_id} already finished")
         self._ensure_mutable()
@@ -195,7 +202,11 @@ class EventContext:
         self.finished_at = datetime.now(timezone.utc)
         self.event_state = EVENT_FINISHED
         self.params.level = "error"
-        self.error = extract_error(error)
+        if error_extractor is not None:
+            raw_error = error_extractor(error)
+            self.error = normalize_error_info(raw_error, include_stack=include_stack)
+        else:
+            self.error = extract_error(error, include_stack=include_stack)
 
     def mark_partial(self, reason: str) -> None:
         self._ensure_mutable()

@@ -1,4 +1,5 @@
 import type { Logger } from '../core/logger.ts';
+import type { ErrorExtractor } from '../core/errors.ts';
 import type { Sink } from '../sinks/sink.ts';
 import type { OverflowPolicy } from '../sinks/standard-sinks.ts';
 import type { Redactor } from '../redaction/redactor.ts';
@@ -119,6 +120,8 @@ export interface Config {
   enableCompression: boolean;
   includeHost: boolean;
   includeRuntime: boolean;
+  includeErrorStack: boolean;
+  errorExtractor?: ErrorExtractor | null;
   duplicatePolicy: string;
   logger: Logger | null;
   statsHandler?: unknown;
@@ -244,6 +247,8 @@ export function defaultConfig(): Config {
     enableCompression: true,
     includeHost: true,
     includeRuntime: true,
+    includeErrorStack: true,
+    errorExtractor: null,
     duplicatePolicy: 'canonical_wins',
     logger: null,
     statsHandler: undefined,
@@ -310,6 +315,8 @@ export interface ConfigOptions {
   statsHandler?: unknown;
   deploymentId?: string;
   includeHost?: boolean;
+  includeErrorStack?: boolean;
+  errorExtractor?: ErrorExtractor | null;
   panicRecovery?: boolean;
   logger?: Logger;
 }
@@ -344,6 +351,8 @@ export class ConfigBuilder implements Config {
   enableCompression: boolean;
   includeHost: boolean;
   includeRuntime: boolean;
+  includeErrorStack: boolean;
+  errorExtractor?: ErrorExtractor | null;
   duplicatePolicy: string;
   logger: Logger | null;
   statsHandler?: unknown;
@@ -379,6 +388,8 @@ export class ConfigBuilder implements Config {
     this.enableCompression = base.enableCompression;
     this.includeHost = base.includeHost;
     this.includeRuntime = base.includeRuntime;
+    this.includeErrorStack = base.includeErrorStack;
+    this.errorExtractor = base.errorExtractor;
     this.duplicatePolicy = base.duplicatePolicy;
     this.logger = base.logger;
     this.statsHandler = base.statsHandler;
@@ -414,6 +425,8 @@ export class ConfigBuilder implements Config {
   withStatsHandler(statsHandler: unknown): this { this.statsHandler = statsHandler; return this; }
   withDeploymentID(deploymentId: string): this { this.deploymentId = deploymentId; return this; }
   withIncludeHost(includeHost: boolean): this { this.includeHost = includeHost; return this; }
+  withIncludeErrorStack(includeErrorStack: boolean): this { this.includeErrorStack = includeErrorStack; return this; }
+  withErrorExtractor(errorExtractor: ErrorExtractor | null): this { this.errorExtractor = errorExtractor; return this; }
   withPanicRecovery(panicRecovery: boolean): this { this.panicRecovery = panicRecovery; return this; }
   withBatchSize(n: number): this { this.batchSize = n; return this; }
   withFlushInterval(ms: number): this { this.flushIntervalMs = ms; return this; }
@@ -462,6 +475,8 @@ export function withOptions(base: Config, opts: ConfigOptions): Config {
   if (opts.enableCompression !== undefined) cfg.enableCompression = opts.enableCompression;
   if (opts.duplicatePolicy !== undefined) cfg.duplicatePolicy = opts.duplicatePolicy;
   if (opts.includeHost !== undefined) cfg.includeHost = opts.includeHost;
+  if (opts.includeErrorStack !== undefined) cfg.includeErrorStack = opts.includeErrorStack;
+  if (opts.errorExtractor !== undefined) cfg.errorExtractor = opts.errorExtractor;
   if (opts.sink !== undefined) cfg.sink = opts.sink;
   if (opts.logger !== undefined) cfg.logger = opts.logger;
   if (opts.statsHandler !== undefined) cfg.statsHandler = opts.statsHandler;
@@ -491,6 +506,8 @@ export function WithBasicAuth(username: string, password: string): ConfigOption 
 export function WithStatsHandler(statsHandler: unknown): ConfigOption { return cfg => withOptions(cfg, { statsHandler }); }
 export function WithDeploymentID(deploymentId: string): ConfigOption { return cfg => withOptions(cfg, { deploymentId }); }
 export function WithIncludeHost(includeHost: boolean): ConfigOption { return cfg => withOptions(cfg, { includeHost }); }
+export function WithIncludeErrorStack(includeErrorStack: boolean): ConfigOption { return cfg => withOptions(cfg, { includeErrorStack }); }
+export function WithErrorExtractor(errorExtractor: ErrorExtractor | null): ConfigOption { return cfg => withOptions(cfg, { errorExtractor }); }
 export function WithPanicRecovery(panicRecovery: boolean): ConfigOption { return cfg => withOptions(cfg, { panicRecovery }); }
 export function WithApiKey(apiKey: string): ConfigOption { return cfg => { cfg.apiKey = apiKey.trim(); return cfg; }; }
 export function WithRelease(release: string): ConfigOption { return cfg => withOptions(cfg, { release }); }

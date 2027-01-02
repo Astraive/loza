@@ -187,9 +187,10 @@ type Config struct {
 	CollectorEndpoint string // Deprecated: use CollectorURL instead
 
 	// ── Optional metadata ─────────────────────────────────────────────────────
-	IncludeHost    bool // include os.Hostname() in every event
-	IncludeRuntime bool // include Go runtime version
-	IncludeSource  bool // include caller file:line and default error stacks (expensive)
+	IncludeHost       bool // include os.Hostname() in every event
+	IncludeRuntime    bool // include Go runtime version
+	IncludeSource     bool // include caller file:line (also fallback for default error stacks when IncludeErrorStack is unset)
+	IncludeErrorStack bool // include error.stack traces on finished error events
 
 	// ── Subsystem configs ─────────────────────────────────────────────────────
 	Async                AsyncConfig
@@ -218,16 +219,17 @@ type Config struct {
 	// survives config merging and is surfaced by Validate. An empty CollectorURL
 	// is a valid zero value that mergeCodeConfig deliberately ignores, so it
 	// cannot be used as an invalid-state sentinel.
-	dsnErr                 error
-	codeSetCompression     bool
-	codeSetAsync           bool
-	codeSetBackpressure    bool
-	codeSetStrict          bool
-	codeSetValidateEncoded bool
-	codeSetRedactByDefault bool
-	codeSetAllowPII        bool
-	codeSetDropOversized   bool
-	codeSetInsecure        bool
+	dsnErr                   error
+	codeSetCompression       bool
+	codeSetAsync             bool
+	codeSetBackpressure      bool
+	codeSetStrict            bool
+	codeSetValidateEncoded   bool
+	codeSetRedactByDefault   bool
+	codeSetAllowPII          bool
+	codeSetDropOversized     bool
+	codeSetInsecure          bool
+	codeSetIncludeErrorStack bool
 }
 
 // WithService returns a copy of cfg with Service set.
@@ -413,6 +415,19 @@ func (c Config) WithDeploymentID(deploymentID string) Config {
 // WithIncludeHost controls whether the host name is attached to emitted events.
 func (c Config) WithIncludeHost(includeHost bool) Config {
 	c.IncludeHost = includeHost
+	return c
+}
+
+// WithIncludeErrorStack controls whether error.stack traces are attached to error events.
+func (c Config) WithIncludeErrorStack(include bool) Config {
+	c.IncludeErrorStack = include
+	c.codeSetIncludeErrorStack = true
+	return c
+}
+
+// WithErrorExtractor sets a custom error extractor hook on Config.
+func (c Config) WithErrorExtractor(extractor ErrorExtractor) Config {
+	c.ErrorExtractor = extractor
 	return c
 }
 
@@ -1417,6 +1432,15 @@ func mergeCodeConfig(base, code Config) Config {
 	}
 	if code.codeSetValidateEncoded {
 		base.ValidateEncoded = code.ValidateEncoded
+	}
+	if code.codeSetIncludeErrorStack {
+		base.IncludeErrorStack = code.IncludeErrorStack
+		base.codeSetIncludeErrorStack = true
+	} else if code.IncludeErrorStack {
+		base.IncludeErrorStack = true
+	}
+	if code.ErrorExtractor != nil {
+		base.ErrorExtractor = code.ErrorExtractor
 	}
 	if code.DeploymentID != "" {
 		base.DeploymentID = code.DeploymentID

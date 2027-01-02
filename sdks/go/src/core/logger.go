@@ -97,11 +97,28 @@ func applyConfigDefaults(cfg *Config) {
 	if cfg.Sampler == nil {
 		cfg.Sampler = SampleAll()
 	}
+	includeErrorStack := cfg.IncludeErrorStack || (!cfg.codeSetIncludeErrorStack && cfg.IncludeSource)
 	if cfg.ErrorExtractor == nil {
-		if cfg.IncludeSource {
+		if includeErrorStack {
 			cfg.ErrorExtractor = DefaultErrorExtractor
 		} else {
 			cfg.ErrorExtractor = DefaultErrorExtractorNoStack
+		}
+	} else {
+		userExtractor := cfg.ErrorExtractor
+		stripStack := cfg.codeSetIncludeErrorStack && !cfg.IncludeErrorStack
+		cfg.ErrorExtractor = func(err error) *ErrorInfo {
+			info := userExtractor(err)
+			if info == nil {
+				return nil
+			}
+			copied := *info
+			if stripStack {
+				copied.Stack = ""
+			} else if copied.Stack != "" {
+				copied.Stack = truncateErrorStack(copied.Stack)
+			}
+			return &copied
 		}
 	}
 	if cfg.Redactor == nil && cfg.Security.RedactByDefault && !cfg.Security.AllowPII {

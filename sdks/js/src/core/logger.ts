@@ -108,6 +108,7 @@ export class Logger {
     if (!ev.version && this.cfg.version) ev.version = this.cfg.version;
     if (!ev.environment && this.cfg.environment) ev.environment = this.cfg.environment;
     if (this.cfg.alias) ev.set('loza.alias', this.cfg.alias);
+    ev.setErrorExtractionOptions(this.cfg.includeErrorStack, this.cfg.errorExtractor);
 
     // Custom attrs are applied by the Event constructor via applyAttr,
     // which tracks sensitive/hash/drop keys. See event.ts:500-504.
@@ -201,6 +202,7 @@ export class Logger {
 
   /** Finish the event with an error. */
   finishError(ctx: Event, err: unknown, ...attrs: Attr[]): void {
+    ctx.setErrorExtractionOptions(this.cfg.includeErrorStack, this.cfg.errorExtractor);
     ctx.finishError(err, ...attrs);
   }
 

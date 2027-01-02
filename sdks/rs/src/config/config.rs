@@ -54,6 +54,8 @@ pub struct Config {
     pub stats_handler: Option<Arc<dyn StatsHandler>>,
     pub deployment_id: String,
     pub include_host: bool,
+    pub include_error_stack: bool,
+    pub error_extractor: Option<crate::core::error::ErrorExtractor>,
     pub panic_recovery: bool,
     pub security: SecurityConfig,
     pub async_config: AsyncConfig,
@@ -89,6 +91,11 @@ impl std::fmt::Debug for Config {
             )
             .field("deployment_id", &self.deployment_id)
             .field("include_host", &self.include_host)
+            .field("include_error_stack", &self.include_error_stack)
+            .field(
+                "error_extractor",
+                &self.error_extractor.as_ref().map(|_| "Some(ErrorExtractor)"),
+            )
             .field("panic_recovery", &self.panic_recovery)
             .field("security", &self.security)
             .field("async_config", &self.async_config)
@@ -528,6 +535,19 @@ impl Config {
 
     pub fn with_include_host(mut self, include_host: bool) -> Self {
         self.include_host = include_host;
+        self
+    }
+
+    pub fn with_include_error_stack(mut self, include_error_stack: bool) -> Self {
+        self.include_error_stack = include_error_stack;
+        self
+    }
+
+    pub fn with_error_extractor(
+        mut self,
+        extractor: crate::core::error::ErrorExtractor,
+    ) -> Self {
+        self.error_extractor = Some(extractor);
         self
     }
 

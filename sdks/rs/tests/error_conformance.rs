@@ -145,3 +145,151 @@ fn sync_sink_failure_propagates_transport_error_and_notifies_stats() {
     assert_eq!(ctx.lifecycle_state(), "delivery_failed");
     assert_eq!(stats.delivery_failures.lock().unwrap().len(), 1);
 }
+
+#[derive(Debug)]
+struct RootDialError(&'static str);
+
+impl std::fmt::Display for RootDialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for RootDialError {}
+
+#[derive(Debug)]
+struct PaymentGatewayError {
+    message: &'static str,
+    source: RootDialError,
+}
+
+impl std::fmt::Display for PaymentGatewayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for PaymentGatewayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+#[test]
+fn finish_error_preserves_std_error_type_cause_and_respects_stack_toggle() {
+    let err = PaymentGatewayError {
+        message: "payment gateway timeout",
+        source: RootDialError("tcp dial timeout"),
+    };
+
+    // Directly test ErrorInfo::from_std_error concrete type and source preservation.
+    let direct_info = ErrorInfo::from_std_error(&err);
+    assert!(
+        direct_info.error_type.contains("PaymentGatewayError"),
+        "expected concrete type name, got {}",
+        direct_info.error_type
+    );
+    assert_ne!(direct_info.error_type, "error");
+    assert_eq!(direct_info.cause.as_deref(), Some("tcp dial timeout"));
+    assert!(direct_info.stack.is_none());
+
+    // With include_error_stack=true (default), logger.finish_error captures type, cause, and backtrace stack.
+    let store_on = MemorySinkStore::default();
+    let logger_on = New(
+        Config::test("checkout")
+            .with_sink(SinkConfig::Memory(store_on.clone()))
+            .with_include_error_stack(true),
+    );
+    let mut ctx_on = logger_on.start_event(Params::new("payment.charge"));
+    logger_on
+        .finish_error(&mut ctx_on, &err)
+        .expect("finish_error with std::error::Error");
+    let payload_on: Value =
+        serde_json::from_str(&logger_on.emit(&ctx_on).expect("emit")).expect("json");
+    let err_on = payload_on["error"].as_object().expect("error object");
+    assert!(
+        err_on["type"]
+            .as_str()
+            .unwrap()
+            .contains("PaymentGatewayError"),
+        "expected concrete error type, got {:?}",
+        err_on["type"]
+    );
+    assert_eq!(err_on["message"], "payment gateway timeout");
+    assert_eq!(err_on["cause"], "tcp dial timeout");
+    let stack_on = err_on["stack"]
+        .as_str()
+        .expect("expected backtrace stack when include_error_stack=true");
+    assert!(!stack_on.is_empty() && stack_on.len() <= MAX_ERROR_STACK_LENGTH);
+
+    // With include_error_stack=false, error.stack is omitted while type and cause remain intact.
+    let store_off = MemorySinkStore::default();
+    let logger_off = New(
+        Config::test("checkout")
+            .with_sink(SinkConfig::Memory(store_off.clone()))
+            .with_include_error_stack(false),
+    );
+    let mut ctx_off = logger_off.start_event(Params::new("payment.charge"));
+    logger_off
+        .finish_error(&mut ctx_off, &err)
+        .expect("finish_error with stack disabled");
+    let payload_off: Value =
+        serde_json::from_str(&logger_off.emit(&ctx_off).expect("emit")).expect("json");
+    let err_off = payload_off["error"].as_object().expect("error object");
+    assert!(err_off["type"]
+        .as_str()
+        .unwrap()
+        .contains("PaymentGatewayError"));
+    assert_eq!(err_off["cause"], "tcp dial timeout");
+    assert!(
+        !err_off.contains_key("stack"),
+        "expected error.stack to be omitted when include_error_stack=false"
+    );
+
+    // Plain &str and String continue to compile and work.
+    let mut ctx_str = logger_off.start_event(Params::new("plain.str"));
+    logger_off
+        .finish_error(&mut ctx_str, "plain message")
+        .expect("finish_error &str");
+    let mut ctx_string = logger_off.start_event(Params::new("plain.string"));
+    logger_off
+        .finish_error(&mut ctx_string, String::from("owned message"))
+        .expect("finish_error String");
+}
+
+#[test]
+fn multibyte_stack_truncation_and_custom_error_extractor() {
+    let multibyte_stack = "フレーム🚀\n".repeat(4000);
+    let err = PaymentGatewayError {
+        message: "multibyte boom",
+        source: RootDialError("root cause"),
+    };
+
+    let store = MemorySinkStore::default();
+    let stack_for_extractor = multibyte_stack.clone();
+    let logger = New(
+        Config::test("checkout")
+            .with_sink(SinkConfig::Memory(store))
+            .with_include_error_stack(true)
+            .with_error_extractor(Arc::new(move |e| {
+                ErrorInfo::new("CustomExtracted", e.to_string())
+                    .with_code("CUSTOM_CODE")
+                    .with_retriable(true)
+                    .with_cause(e.source().map(|s| s.to_string()).unwrap_or_default())
+                    .with_stack(stack_for_extractor.clone())
+            })),
+    );
+
+    let mut ctx = logger.start_event(Params::new("payment.charge"));
+    logger
+        .finish_error(&mut ctx, &err)
+        .expect("finish_error custom extractor");
+    let payload: Value = serde_json::from_str(&logger.emit(&ctx).expect("emit")).expect("json");
+    let err_obj = payload["error"].as_object().expect("error object");
+    assert_eq!(err_obj["type"], "CustomExtracted");
+    assert_eq!(err_obj["code"], "CUSTOM_CODE");
+    assert_eq!(err_obj["retriable"], true);
+    assert_eq!(err_obj["cause"], "root cause");
+    let stack = err_obj["stack"].as_str().expect("stack");
+    assert!(!stack.is_empty() && stack.len() <= MAX_ERROR_STACK_LENGTH);
+}

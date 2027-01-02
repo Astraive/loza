@@ -77,6 +77,8 @@ impl Config {
             stats_handler: None,
             deployment_id: String::new(),
             include_host: false,
+            include_error_stack: true,
+            error_extractor: None,
             panic_recovery: true,
             security: SecurityConfig::default(),
             async_config: AsyncConfig::default(),

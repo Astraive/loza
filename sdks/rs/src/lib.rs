@@ -284,8 +284,10 @@ pub fn Finish(event: &mut EventContext) {
     let _ = default_logger().finish(event, "success");
 }
 
-pub fn FinishError(event: &mut EventContext, err: impl std::fmt::Display) {
-    let _ = default_logger().finish_error(event, err.to_string());
+pub use core::error::{ErrorExtractor, ErrorInfo, IntoErrorInfo};
+
+pub fn FinishError(event: &mut EventContext, err: impl crate::core::error::IntoErrorInfo) {
+    let _ = default_logger().finish_error(event, err);
 }
 
 pub fn Emit(event: &mut EventContext) -> Result<(), LozaError> {
@@ -2224,7 +2226,7 @@ pub fn finish(event: &mut EventContext) {
     Finish(event)
 }
 
-pub fn finish_error(event: &mut EventContext, err: impl std::fmt::Display) {
+pub fn finish_error(event: &mut EventContext, err: impl crate::core::error::IntoErrorInfo) {
     FinishError(event, err)
 }
 

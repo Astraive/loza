@@ -856,36 +856,71 @@ impl EventContext {
         Ok(())
     }
 
-    pub fn finish_error(&mut self, message: impl Into<String>) -> Result<(), LozaError> {
+    pub fn finish_error(
+        &mut self,
+        err: impl crate::core::error::IntoErrorInfo,
+    ) -> Result<(), LozaError> {
+        self.finish_error_with_options(err, true, None)
+    }
+
+    pub fn finish_error_with_options(
+        &mut self,
+        err: impl crate::core::error::IntoErrorInfo,
+        include_stack: bool,
+        extractor: Option<&crate::core::error::ErrorExtractor>,
+    ) -> Result<(), LozaError> {
         self.finish("error")?;
+        let mut info = err.into_error_info_with_options(include_stack, extractor);
         let mut error = Map::new();
-        let error_type = self
-            .extract_error_attr_str("type")
-            .unwrap_or_else(|| "error".to_string());
+        let error_type = if !info.error_type.is_empty() {
+            info.error_type
+        } else {
+            self.extract_error_attr_str("type")
+                .unwrap_or_else(|| "error".to_string())
+        };
         error.insert("type".to_string(), Value::String(error_type));
-        error.insert("message".to_string(), Value::String(message.into()));
-        if let Some(code) = self.extract_error_attr_str("code") {
+        error.insert("message".to_string(), Value::String(info.message));
+        let code = if !info.code.is_empty() {
+            Some(info.code)
+        } else {
+            self.extract_error_attr_str("code")
+        };
+        if let Some(code) = code {
             if !code.is_empty() {
                 error.insert("code".to_string(), Value::String(code));
             }
         }
-        if let Some(retriable) = self
-            .extract_error_attr_bool("retriable")
-            .or_else(|| self.extract_error_attr_bool("retryable"))
-        {
+        let retriable = if info.retriable {
+            Some(true)
+        } else {
+            self.extract_error_attr_bool("retriable")
+                .or_else(|| self.extract_error_attr_bool("retryable"))
+        };
+        if let Some(retriable) = retriable {
             error.insert("retriable".to_string(), Value::Bool(retriable));
         }
-        if let Some(cause) = self.extract_error_attr_str("cause") {
+        let cause = info
+            .cause
+            .filter(|c| !c.is_empty())
+            .or_else(|| self.extract_error_attr_str("cause"));
+        if let Some(cause) = cause {
             if !cause.is_empty() {
                 error.insert("cause".to_string(), Value::String(cause));
             }
         }
-        if let Some(stack) = self.extract_error_attr_str("stack") {
-            if !stack.is_empty() {
-                error.insert(
-                    "stack".to_string(),
-                    Value::String(crate::core::error::truncate_error_stack(&stack)),
-                );
+        if include_stack {
+            let stack = info
+                .stack
+                .take()
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.extract_error_attr_str("stack"));
+            if let Some(stack) = stack {
+                if !stack.is_empty() {
+                    error.insert(
+                        "stack".to_string(),
+                        Value::String(crate::core::error::truncate_error_stack(&stack)),
+                    );
+                }
             }
         }
         self.error = Some(error);
@@ -903,9 +938,9 @@ impl EventContext {
         Ok(())
     }
 
-    pub fn finish_std_error(
+    pub fn finish_std_error<E: std::error::Error + ?Sized>(
         &mut self,
-        err: &(dyn std::error::Error + 'static),
+        err: &E,
     ) -> Result<(), LozaError> {
         self.finish_error_info(crate::core::error::ErrorInfo::from_std_error(err))
     }

@@ -319,7 +319,8 @@ pub const CONTRACT_JSON: &str = r#"{
     "max_attrs_depth": 8,
     "max_attr_key_length": 128,
     "max_attr_value_length": 4096,
-    "max_error_stack_length": 16384
+    "max_error_stack_length": 16384,
+    "max_error_stack_length_unit": "utf8_bytes"
   },
   "fixtures": {
     "version": "v1",

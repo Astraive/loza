@@ -27,6 +27,7 @@ from .duplicate_policy import apply_duplicate
 from .errors import (
     DeliveryError,
     DuplicateEmitError,
+    EventAlreadyFinishedError,
     EventClosedError,
     EventValidationError,
 )
@@ -348,9 +349,16 @@ class Logger:
             self._metrics.on_event_finished()
 
     def finish_error(self, ctx: EventContext, error: BaseException, *attrs: Attr, **named: Any) -> None:
+        if ctx.finished_at is not None and ctx.event_state == EVENT_FINISHED:
+            raise EventAlreadyFinishedError(f"event {ctx.event_id} already finished")
+        ctx._ensure_mutable()
         if attrs or named:
             self.enrich(ctx, *attrs, **named)
-        ctx.finish_error(error)
+        ctx.finish_error(
+            error,
+            include_stack=self._config.include_error_stack,
+            error_extractor=self._config.error_extractor,
+        )
         if self._metrics is not None:
             self._metrics.on_event_finished()
 

@@ -143,6 +143,16 @@ func WithIncludeHost(includeHost bool) ConfigOption {
 	return func(cfg Config) Config { return cfg.WithIncludeHost(includeHost) }
 }
 
+// WithIncludeErrorStack controls whether error.stack is captured on error events.
+func WithIncludeErrorStack(include bool) ConfigOption {
+	return func(cfg Config) Config { return cfg.WithIncludeErrorStack(include) }
+}
+
+// WithErrorExtractor sets a custom error extractor hook.
+func WithErrorExtractor(extractor ErrorExtractor) ConfigOption {
+	return func(cfg Config) Config { return cfg.WithErrorExtractor(extractor) }
+}
+
 // WithPanicRecovery applies panic recovery behavior.
 func WithPanicRecovery(panicRecovery bool) ConfigOption {
 	return func(cfg Config) Config { return cfg.WithPanicRecovery(panicRecovery) }

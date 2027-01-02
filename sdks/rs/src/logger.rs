@@ -272,9 +272,13 @@ impl Logger {
     pub fn finish_error(
         &self,
         ctx: &mut EventContext,
-        message: impl Into<String>,
+        err: impl crate::core::error::IntoErrorInfo,
     ) -> Result<(), LozaError> {
-        let result = ctx.finish_error(message);
+        let result = ctx.finish_error_with_options(
+            err,
+            self.config.include_error_stack,
+            self.config.error_extractor.as_ref(),
+        );
         if result.is_ok() {
             self.metrics.record_event_finished();
         }
@@ -284,8 +288,11 @@ impl Logger {
     pub fn finish_error_info(
         &self,
         ctx: &mut EventContext,
-        info: crate::core::error::ErrorInfo,
+        mut info: crate::core::error::ErrorInfo,
     ) -> Result<(), LozaError> {
+        if !self.config.include_error_stack {
+            info.stack = None;
+        }
         let result = ctx.finish_error_info(info);
         if result.is_ok() {
             self.metrics.record_event_finished();

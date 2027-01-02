@@ -148,4 +148,66 @@ describe('Error conformance', () => {
     assert.equal(sink.getLength(), 0);
     assert.equal(errors.length, 1);
   });
+
+  it('truncates multi-byte CJK and emoji stacks to <= 16384 UTF-8 bytes without splitting surrogate pairs', async () => {
+    const sink = new MemorySink();
+    const logger = new Logger({ service: 'checkout', sink });
+    const ctx = logger.startEvent({ event: 'payment.charge', kind: 'event' });
+
+    const err = Object.assign(new Error('multibyte failure'), {
+      stack: 'フレーム🚀\n'.repeat(4000),
+    });
+    logger.finishError(ctx, err);
+    await logger.emit(ctx);
+
+    const payload = JSON.parse(sink.getEvents()[0]);
+    const stack: string = payload.error.stack;
+    const byteLen = Buffer.byteLength(stack, 'utf8');
+    assert.ok(byteLen > 0 && byteLen <= MAX_ERROR_STACK_LENGTH, `expected UTF-8 bytes <= 16384, got ${byteLen}`);
+    // Verify no unpaired UTF-16 surrogates remain.
+    for (let i = 0; i < stack.length; i++) {
+      const code = stack.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        assert.ok(i + 1 < stack.length, 'trailing high surrogate');
+        const next = stack.charCodeAt(i + 1);
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, 'unpaired high surrogate');
+        i++;
+      } else {
+        assert.ok(!(code >= 0xdc00 && code <= 0xdfff), 'unpaired low surrogate');
+      }
+    }
+  });
+
+  it('supports includeErrorStack=false opt-out and custom errorExtractor normalization', async () => {
+    const sinkOff = new MemorySink();
+    const loggerOff = new Logger({ service: 'checkout', sink: sinkOff, includeErrorStack: false });
+    const ctxOff = loggerOff.startEvent({ event: 'payment.charge' });
+    loggerOff.finishError(ctxOff, new Error('no stack'));
+    await loggerOff.emit(ctxOff);
+    const payloadOff = JSON.parse(sinkOff.getEvents()[0]);
+    assert.equal('stack' in payloadOff.error, false);
+
+    const sinkCustom = new MemorySink();
+    const loggerCustom = new Logger({
+      service: 'checkout',
+      sink: sinkCustom,
+      errorExtractor: (err: unknown) => ({
+        type: 'CustomExtracted',
+        message: err instanceof Error ? err.message : String(err),
+        code: 'CUSTOM_CODE',
+        retryable: true,
+        stack: 'フレーム🚀\n'.repeat(4000),
+      } as any),
+    });
+    const ctxCustom = loggerCustom.startEvent({ event: 'payment.charge' });
+    loggerCustom.finishError(ctxCustom, new Error('custom boom'));
+    await loggerCustom.emit(ctxCustom);
+    const payloadCustom = JSON.parse(sinkCustom.getEvents()[0]);
+    assert.equal(payloadCustom.error.type, 'CustomExtracted');
+    assert.equal(payloadCustom.error.code, 'CUSTOM_CODE');
+    assert.equal(payloadCustom.error.retriable, true);
+    assert.equal('retryable' in payloadCustom.error, false);
+    const customBytes = Buffer.byteLength(payloadCustom.error.stack, 'utf8');
+    assert.ok(customBytes > 0 && customBytes <= MAX_ERROR_STACK_LENGTH);
+  });
 });

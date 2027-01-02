@@ -488,7 +488,8 @@ def test_behavioral_error_handling_fixtures() -> None:
         if finish_cfg.get("error_cause"):
             err_exc.__cause__ = RuntimeError(finish_cfg["error_cause"])
         if finish_cfg.get("error_stack_repeat"):
-            err_exc.stack = "frame\n" * int(finish_cfg["error_stack_repeat"])  # type: ignore[attr-defined]
+            unit = str(finish_cfg.get("error_stack_unit") or "frame\n")
+            err_exc.stack = unit * int(finish_cfg["error_stack_repeat"])  # type: ignore[attr-defined]
         logger.finish_error(ctx, err_exc)
         raw = logger.emit(ctx)
         payload = json.loads(raw)
@@ -500,9 +501,10 @@ def test_behavioral_error_handling_fixtures() -> None:
         for field_path in fixture["expected"].get("absent", []):
             with pytest.raises((KeyError, AssertionError)):
                 _lookup(payload, field_path)
-        if "max_stack_length" in fixture["expected"]:
+        max_stack_limit = fixture["expected"].get("max_stack_bytes", fixture["expected"].get("max_stack_length"))
+        if max_stack_limit is not None:
             stack = payload["error"]["stack"]
-            assert isinstance(stack, str) and 0 < len(stack) <= int(fixture["expected"]["max_stack_length"])
+            assert isinstance(stack, str) and 0 < len(stack.encode("utf-8")) <= int(max_stack_limit)
         assert fixture["expected"]["error_message_contains"] in raw
 
 

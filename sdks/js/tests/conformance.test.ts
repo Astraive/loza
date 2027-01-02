@@ -582,7 +582,12 @@ describe('Spec Conformance (Manifest-Driven)', () => {
       if (fixture.finish.error_code) err.code = fixture.finish.error_code;
       if (typeof fixture.finish.error_retriable === 'boolean') err.retriable = fixture.finish.error_retriable;
       if (fixture.finish.error_cause) err.cause = new Error(fixture.finish.error_cause);
-      if (fixture.finish.error_stack_repeat) err.stack = 'frame\n'.repeat(fixture.finish.error_stack_repeat);
+      if (fixture.finish.error_stack_repeat) {
+        const unit = typeof fixture.finish.error_stack_unit === 'string' && fixture.finish.error_stack_unit.length > 0
+          ? fixture.finish.error_stack_unit
+          : 'frame\n';
+        err.stack = unit.repeat(fixture.finish.error_stack_repeat);
+      }
       logger.finishError(ctx, err);
       await logger.emit(ctx);
 
@@ -598,9 +603,13 @@ describe('Spec Conformance (Manifest-Driven)', () => {
       for (const fieldPath of fixture.expected.absent ?? []) {
         assert.strictEqual(lookupPath(payload, fieldPath), undefined, `unexpected ${fieldPath}`);
       }
-      if (typeof fixture.expected.max_stack_length === 'number') {
+      const maxStackLimit = typeof fixture.expected.max_stack_bytes === 'number'
+        ? fixture.expected.max_stack_bytes
+        : fixture.expected.max_stack_length;
+      if (typeof maxStackLimit === 'number') {
         assert.equal(typeof payload.error?.stack, 'string');
-        assert.ok(payload.error.stack.length > 0 && payload.error.stack.length <= fixture.expected.max_stack_length);
+        const stackBytes = Buffer.byteLength(payload.error.stack, 'utf8');
+        assert.ok(stackBytes > 0 && stackBytes <= maxStackLimit);
       }
       assert.ok(raw.includes(fixture.expected.error_message_contains));
     }

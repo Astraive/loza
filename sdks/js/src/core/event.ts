@@ -4,6 +4,7 @@ import {
   EventAlreadyFinishedError,
   EventValidationError,
   extractError,
+  normalizeErrorInfo,
 } from './errors.ts';
 
 /** Canonical event outcomes from spec/schema/event.strict.schema.json. */
@@ -20,7 +21,7 @@ export const CANONICAL_OUTCOMES: ReadonlySet<string> = new Set([
   'quarantined',
   'unknown',
 ]);
-import type { ErrorInfo } from './errors.ts';
+import type { ErrorExtractor, ErrorInfo } from './errors.ts';
 import { LevelError, LevelInfo, levelName, parseLevel } from './level.ts';
 import type { Level } from './level.ts';
 import { ProcessHandle, TimerHandle, GroupHandle } from './timing.ts';
@@ -493,6 +494,8 @@ export class Event {
   traceFlags = '';
   tracestate = '';
   traceVersion = '';
+  private _includeErrorStack = true;
+  private _errorExtractor: ErrorExtractor | null = null;
   incidentId = '';
   parentId = '';
 
@@ -772,6 +775,12 @@ export class Event {
     }
   }
 
+  /** Configure error extraction options inherited from the owning Logger. */
+  setErrorExtractionOptions(includeErrorStack: boolean, errorExtractor?: ErrorExtractor | null): void {
+    this._includeErrorStack = includeErrorStack;
+    this._errorExtractor = errorExtractor ?? null;
+  }
+
   /** Finish the event with an error. */
   finishError(err: unknown, ...attrs: Attr[]): void {
     if (this._state === EventStateFinished) {
@@ -779,7 +788,10 @@ export class Event {
     }
     this.ensureMutable();
     this.level = LevelError;
-    this.error = extractError(err);
+    const raw = this._errorExtractor
+      ? this._errorExtractor(err)
+      : extractError(err, this._includeErrorStack);
+    this.error = normalizeErrorInfo(raw, this._includeErrorStack);
     this.finish('error', ...attrs);
   }
 

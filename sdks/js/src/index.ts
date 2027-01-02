@@ -32,7 +32,7 @@ export {
   extractError,
 } from './core/errors.ts';
 
-export type { ErrorInfo } from './core/errors.ts';
+export type { ErrorExtractor, ErrorInfo } from './core/errors.ts';
 
 // --- Event types + Attr constructors ---
 export {

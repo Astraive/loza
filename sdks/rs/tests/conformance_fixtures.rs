@@ -892,11 +892,16 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
                 info = info.with_cause(cause);
             }
             if let Some(repeat) = finish.get("error_stack_repeat").and_then(|v| v.as_u64()) {
-                info = info.with_stack("frame\n".repeat(repeat as usize));
+                let unit = finish
+                    .get("error_stack_unit")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("frame\n");
+                info = info.with_stack(unit.repeat(repeat as usize));
             }
             logger
-                .finish_error_info(&mut ctx, info)
-                .expect("finish_error_info");
+                .finish_error(&mut ctx, info)
+                .expect("finish_error");
         } else {
             logger
                 .finish_error(&mut ctx, err_msg)
@@ -916,10 +921,11 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
                 assert!(lookup_path(&payload, field.as_str().unwrap()).is_none());
             }
         }
-        if let Some(max_stack) = fixture["expected"]
-            .get("max_stack_length")
-            .and_then(|v| v.as_u64())
-        {
+        let max_stack = fixture["expected"]
+            .get("max_stack_bytes")
+            .or_else(|| fixture["expected"].get("max_stack_length"))
+            .and_then(|v| v.as_u64());
+        if let Some(max_stack) = max_stack {
             let stack = payload["error"]["stack"].as_str().expect("error.stack");
             assert!(!stack.is_empty() && stack.len() <= max_stack as usize);
         }
