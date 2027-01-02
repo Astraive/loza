@@ -4,7 +4,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import timedelta
 from threading import Lock
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 
 
 DEFAULT_HISTOGRAM_BUCKETS: tuple[float, ...] = (

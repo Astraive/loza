@@ -106,7 +106,7 @@ def query_lql(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     elif username:
-        token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+        token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
         headers["Authorization"] = f"Basic {token}"
     if env:
         headers["X-Loza-Env"] = env

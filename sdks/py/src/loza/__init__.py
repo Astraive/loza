@@ -3,7 +3,7 @@ from __future__ import annotations
 import builtins
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Any as _Any, Optional
+from typing import Any as _Any
 
 from .core import (  # noqa: F403
     String,
@@ -518,43 +518,43 @@ def checkpoint(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> No
     _default.checkpoint(ctx, name, *attrs, **fields)
 
 
-def process(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "ProcessHandle":
+def process(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> ProcessHandle:
     return with_process(ctx, name, *attrs, **fields)
 
 
-def start_process(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "ProcessHandle":
+def start_process(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> ProcessHandle:
     return with_process(ctx, name, *attrs, **fields)
 
 
-def finish_process(handle: "ProcessHandle", **attrs: _Any) -> None:
+def finish_process(handle: ProcessHandle, **attrs: _Any) -> None:
     handle.finish(**attrs)
 
 
-def finish_process_error(handle: "ProcessHandle", error: BaseException, **attrs: _Any) -> None:
+def finish_process_error(handle: ProcessHandle, error: BaseException, **attrs: _Any) -> None:
     handle.finish_error(error, **attrs)
 
 
-def finish_group(handle: "GroupHandle", **attrs: _Any) -> None:
+def finish_group(handle: GroupHandle, **attrs: _Any) -> None:
     handle.finish(**attrs)
 
 
-def timer(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "TimerHandle":
+def timer(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> TimerHandle:
     return with_timer(ctx, name, *attrs, **fields)
 
 
-def start_timer(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "TimerHandle":
+def start_timer(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> TimerHandle:
     return with_timer(ctx, name, *attrs, **fields)
 
 
-def stop_timer(handle: "TimerHandle", **attrs: _Any) -> None:
+def stop_timer(handle: TimerHandle, **attrs: _Any) -> None:
     handle.stop(**attrs)
 
 
-def start_group(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> "GroupHandle":
+def start_group(ctx: EventContext, name: str, *attrs: Attr, **fields: _Any) -> GroupHandle:
     return with_group(ctx, name, *attrs, **fields)
 
 
-def stopwatch() -> "StopwatchHandle":
+def stopwatch() -> StopwatchHandle:
     from .core.timing import StopwatchHandle
 
     return StopwatchHandle()
@@ -892,7 +892,7 @@ def run(ctx: EventContext, fn: Callable[[EventContext], _Any], *attrs: Attr, **n
         return emitted
 
 
-def from_request(req: _Any, logger: Optional[Logger] = None) -> EventContext:
+def from_request(req: _Any, logger: Logger | None = None) -> EventContext:
     """Create an event from a framework HTTP request object.
 
     Extracts method, path, route, headers, and creates an HTTP event.

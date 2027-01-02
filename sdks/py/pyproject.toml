@@ -39,7 +39,7 @@ target-version = "py310"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "W"]
+select = ["E", "F", "W", "UP", "DTZ"]
 ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]

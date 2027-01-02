@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from ipaddress import ip_address
 from os import getenv
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 from urllib.parse import quote, urlencode, urlparse
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -199,7 +200,7 @@ class CollectorClient:
                 return {self.auth_header: f"Bearer {self.api_key}"}
             return {self.auth_header: self.api_key}
         if self.username or self.password:
-            token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+            token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode("ascii")
             return {self.auth_header: f"Basic {token}"}
         return {}
 

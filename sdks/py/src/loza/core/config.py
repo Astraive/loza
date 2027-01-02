@@ -3,7 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
-from typing import Any, Callable, Protocol, cast, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
+from collections.abc import Callable
 from urllib.parse import quote
 
 from ..sinks.stdout import StdoutSink
@@ -85,10 +86,10 @@ class _Unset:
     def __repr__(self) -> str:
         return repr(self._default)
 
-    def __copy__(self) -> "_Unset":
+    def __copy__(self) -> _Unset:
         return self
 
-    def __deepcopy__(self, memo: dict) -> "_Unset":
+    def __deepcopy__(self, memo: dict) -> _Unset:
         return self
 
 
@@ -181,99 +182,99 @@ class Config:
     logger: Any = None
 
     @classmethod
-    def dev(cls, service: str = "") -> "Config":
+    def dev(cls, service: str = "") -> Config:
         return cls(service=service, environment="development", level="debug", sinks=[StdoutSink()])
 
     @classmethod
-    def production(cls, service: str = "") -> "Config":
+    def production(cls, service: str = "") -> Config:
         return cls(service=service, environment="production", level="info", strict=True, sinks=[StdoutSink()])
 
     @classmethod
-    def test(cls, service: str = "") -> "Config":
+    def test(cls, service: str = "") -> Config:
         return cls(service=service, environment="test", level="debug", strict=True, sinks=[])
 
-    def with_service(self, service: str) -> "Config":
+    def with_service(self, service: str) -> Config:
         return replace(self, service=service)
 
-    def with_alias(self, alias: str) -> "Config":
+    def with_alias(self, alias: str) -> Config:
         return replace(self, alias=alias)
 
-    def with_version(self, version: str) -> "Config":
+    def with_version(self, version: str) -> Config:
         return replace(self, version=version)
 
-    def with_environment(self, environment: str) -> "Config":
+    def with_environment(self, environment: str) -> Config:
         return replace(self, environment=environment)
 
-    def with_region(self, region: str) -> "Config":
+    def with_region(self, region: str) -> Config:
         return replace(self, region=region)
 
-    def with_sink(self, sink: Any) -> "Config":
+    def with_sink(self, sink: Any) -> Config:
         return replace(self, sinks=[*self.sinks, sink])
 
-    def with_sampler(self, sampler: Any) -> "Config":
+    def with_sampler(self, sampler: Any) -> Config:
         return replace(self, sampler=sampler)
 
-    def with_redactor(self, redactor: Any) -> "Config":
+    def with_redactor(self, redactor: Any) -> Config:
         return replace(self, redactor=redactor)
 
-    def with_metrics(self, metrics: Any) -> "Config":
+    def with_metrics(self, metrics: Any) -> Config:
         return replace(self, metrics=metrics)
 
-    def with_schema(self, schema: Any) -> "Config":
+    def with_schema(self, schema: Any) -> Config:
         return replace(self, schema=schema)
 
-    def with_event_schema(self, schema: Any) -> "Config":
+    def with_event_schema(self, schema: Any) -> Config:
         return self.with_schema(schema)
 
-    def with_async(self, enabled: bool) -> "Config":
+    def with_async(self, enabled: bool) -> Config:
         return replace(self, async_config=replace(self.async_config, enabled=enabled))
 
-    def with_collector_endpoint(self, endpoint: str) -> "Config":
+    def with_collector_endpoint(self, endpoint: str) -> Config:
         return replace(self, collector_endpoint=endpoint)
 
-    def with_collector_name(self, collector_name: str) -> "Config":
+    def with_collector_name(self, collector_name: str) -> Config:
         return replace(self, collector_name=collector_name)
 
-    def with_basic_auth(self, username: str, password: str) -> "Config":
+    def with_basic_auth(self, username: str, password: str) -> Config:
         return replace(self, username=username, password=password)
 
-    def with_api_key(self, api_key: str) -> "Config":
+    def with_api_key(self, api_key: str) -> Config:
         return replace(self, api_key=api_key.strip())
 
-    def with_duplicate_policy(self, policy: str) -> "Config":
+    def with_duplicate_policy(self, policy: str) -> Config:
         return replace(self, duplicate_policy=policy)
 
-    def with_exit_on_fatal(self, enabled: bool = True) -> "Config":
+    def with_exit_on_fatal(self, enabled: bool = True) -> Config:
         return replace(self, exit_on_fatal=enabled)
 
-    def with_release(self, value: str) -> "Config":
+    def with_release(self, value: str) -> Config:
         return replace(self, release=value)
 
-    def with_namespace(self, value: str) -> "Config":
+    def with_namespace(self, value: str) -> Config:
         return replace(self, namespace=value)
 
-    def with_otel_bridge(self, value: bool) -> "Config":
+    def with_otel_bridge(self, value: bool) -> Config:
         async_config = self.async_config
         if value:
             async_config = replace(async_config, enabled=True)
         return replace(self, otel_bridge=value, async_config=async_config)
 
-    def with_retry(self, value: bool) -> "Config":
+    def with_retry(self, value: bool) -> Config:
         return replace(self, retry=value)
 
-    def with_timeout(self, value: float) -> "Config":
+    def with_timeout(self, value: float) -> Config:
         return replace(self, timeout=value)
 
-    def with_logger(self, value: Any) -> "Config":
+    def with_logger(self, value: Any) -> Config:
         return replace(self, logger=value)
 
     @classmethod
-    def disabled(cls) -> "Config":
+    def disabled(cls) -> Config:
         cfg = cls(environment="test", level="fatal", strict=False)
         return cfg
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls) -> Config:
         from .config import _apply_env_vars
 
         return _apply_env_vars(cls())

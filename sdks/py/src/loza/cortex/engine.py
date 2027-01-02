@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import urllib.request
-from typing import Iterable
+from collections.abc import Iterable
 from urllib.error import HTTPError, URLError
 
 from .context import CausalEdge, Context, IncidentMatch

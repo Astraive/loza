@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import threading
 import time
-from typing import Callable
+from collections.abc import Callable
 
 _custom_id_generator: Callable[[str], str] | None = None
 _lock = threading.Lock()

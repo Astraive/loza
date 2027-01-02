@@ -82,7 +82,7 @@ def test_sink_write_failure_doesnt_crash() -> None:
 
     class FailingSink:
         def write(self, payload: str) -> None:
-            raise IOError("Sink is broken")
+            raise OSError("Sink is broken")
 
         def flush(self) -> None:
             pass

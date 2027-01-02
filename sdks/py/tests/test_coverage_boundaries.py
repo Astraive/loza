@@ -3,7 +3,8 @@ from __future__ import annotations
 import base64
 import io
 import json
-from datetime import timedelta
+import warnings
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
@@ -1001,7 +1002,14 @@ def test_testkit_lifecycle_helpers_and_non_live_integrations() -> None:
     testkit.AssertEvent(payload, event="test")
     testkit.expect_attr(payload, "event", "test")
     assert testkit.snapshot_event(payload)["event"] == "test"
-    assert testkit.fake_clock()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        now = testkit.fake_clock()
+    assert isinstance(now, datetime)
+    assert now.tzinfo == timezone.utc
+    custom_dt = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    assert testkit.fake_clock(custom_dt) == custom_dt
+    assert testkit.fake_clock() == custom_dt
     testkit.set_id_generator(lambda: "test_id")
     testkit.set_id_generator(None)
     assert testkit.reset_for_test() is None
@@ -1273,7 +1281,7 @@ def test_legacy_config_environment_and_attr_helpers(monkeypatch: pytest.MonkeyPa
         attrs.Uint64("u", 1),
         attrs.Float64("f", 1.0),
         attrs.Bool("b", True),
-        attrs.Time("t", datetime.now()),
+        attrs.Time("t", datetime.now(timezone.utc)),
         attrs.Duration("d", timedelta(seconds=1)),
         attrs.Any("a", object()),
         attrs.Null("n"),

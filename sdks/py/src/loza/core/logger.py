@@ -11,7 +11,8 @@ from contextvars import ContextVar, Token
 from dataclasses import replace
 from datetime import datetime, timezone
 from threading import Condition, Lock, RLock
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from .config import (
     CanonicalWins,
@@ -151,7 +152,7 @@ class Logger:
     def _is_default_terminal_sink(sink: object) -> bool:
         return sink.__class__.__name__ in {"StdoutSink", "StderrSink"}
 
-    def alias(self, name: str) -> "Logger":
+    def alias(self, name: str) -> Logger:
         """Create an immutable child logger that preserves config and emits loza.alias."""
         cfg = replace(self._config, alias=name)
         return Logger(cfg)
@@ -815,7 +816,7 @@ class Logger:
         """Return the event bound to the current context, if any."""
         return _current_event.get()
 
-    def bind_event(self, ctx: EventContext) -> "Logger":
+    def bind_event(self, ctx: EventContext) -> Logger:
         """Bind ``ctx`` as the current event for this context and return self."""
         _current_event.set(ctx)
         return self
