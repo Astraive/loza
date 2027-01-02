@@ -1,4 +1,5 @@
-import { EventClosedError } from "./errors.ts";
+import { EventClosedError, extractError, normalizeErrorInfo } from "./errors.ts";
+import type { ErrorInfo } from "./errors.ts";
 /** Timing primitives: Process, Timer, Group, Stopwatch. */
 
 export interface ProcessEntry {
@@ -7,7 +8,10 @@ export interface ProcessEntry {
   started_at_ms: number;
   ended_at_ms: number;
   duration_ms: number;
+  outcome?: string;
   status_code?: number;
+  error?: ErrorInfo;
+  attrs?: Record<string, any>;
   [key: string]: any;
 }
 
@@ -33,7 +37,10 @@ const RESERVED_PROCESS_KEYS = new Set([
   "started_at_ms",
   "ended_at_ms",
   "duration_ms",
+  "outcome",
   "status_code",
+  "error",
+  "attrs",
 ]);
 
 const RESERVED_GROUP_KEYS = new Set([
@@ -122,6 +129,20 @@ export class ProcessHandle {
   }
 
   finish(...attrs: any[]): void {
+    this._record(undefined, undefined, attrs);
+  }
+
+  finishError(err: unknown, ...attrs: any[]): void {
+    ensureEventMutable(this._event);
+    const info = normalizeErrorInfo(extractError(err));
+    this._record("error", info, attrs);
+  }
+
+  private _record(
+    outcome: string | undefined,
+    error: ErrorInfo | undefined,
+    attrs: any[],
+  ): void {
     ensureEventMutable(this._event);
     const now = Date.now();
     const endedMs = now - (this._event.startedAt || now);
@@ -137,8 +158,14 @@ export class ProcessHandle {
       ended_at_ms: endedMs,
       duration_ms: endedMs - this._startedAtMs,
     };
+    if (outcome) entry.outcome = outcome;
     if (statusCode) entry.status_code = statusCode;
-    flattenExtraAttrs(entry, extra, RESERVED_PROCESS_KEYS);
+    if (error) entry.error = error;
+    const nestedAttrs: Record<string, any> = {};
+    flattenExtraAttrs(nestedAttrs, extra, RESERVED_PROCESS_KEYS);
+    if (Object.keys(nestedAttrs).length > 0) {
+      entry.attrs = nestedAttrs;
+    }
     let processes = this._event.processes;
     ensureEventMutable(this._event);
     if (!processes) {
@@ -147,11 +174,6 @@ export class ProcessHandle {
       ensureEventMutable(this._event);
     }
     processes.push(entry);
-  }
-
-  finishError(err: unknown, ...attrs: any[]): void {
-    ensureEventMutable(this._event);
-    this.finish({ key: "error_message", value: String(err) }, ...attrs);
   }
 
   duration(): number {

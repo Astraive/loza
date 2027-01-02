@@ -11,6 +11,8 @@ type EventProcess struct {
 	Step        int
 	Name        string
 	StatusCode  int
+	Outcome     string
+	Error       *ErrorInfo
 	StartedAtMS int64
 	EndedAtMS   int64
 	DurationMS  int64
@@ -50,18 +52,19 @@ type ProcessHandle struct {
 
 // Finish completes the process with the given attrs.
 func (h *ProcessHandle) Finish(attrs ...Attr) error {
-	return h.finishInternal(0, attrs)
+	return h.finishInternal(0, "", nil, attrs)
 }
 
-// FinishError completes the process with an error status code and error info.
+// FinishError completes the process with an error status code and structured error info.
 func (h *ProcessHandle) FinishError(err error, statusCode int, attrs ...Attr) error {
+	var errInfo *ErrorInfo
 	if err != nil {
-		attrs = append(attrs, Attr{Key: "error_message", Kind: KindString, Value: err.Error()})
+		errInfo = DefaultErrorExtractor(err)
 	}
-	return h.finishInternal(statusCode, attrs)
+	return h.finishInternal(statusCode, "error", errInfo, attrs)
 }
 
-func (h *ProcessHandle) finishInternal(statusCode int, attrs []Attr) error {
+func (h *ProcessHandle) finishInternal(statusCode int, outcome string, errInfo *ErrorInfo, attrs []Attr) error {
 	now := time.Now()
 	startedMS := h.startedAt.Sub(h.event.StartedAt).Milliseconds()
 	endedMS := now.Sub(h.event.StartedAt).Milliseconds()
@@ -77,6 +80,8 @@ func (h *ProcessHandle) finishInternal(statusCode int, attrs []Attr) error {
 		Step:        h.step,
 		Name:        h.name,
 		StatusCode:  statusCode,
+		Outcome:     outcome,
+		Error:       errInfo,
 		StartedAtMS: startedMS,
 		EndedAtMS:   endedMS,
 		DurationMS:  endedMS - startedMS,

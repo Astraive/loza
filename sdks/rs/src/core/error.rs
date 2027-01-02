@@ -36,7 +36,7 @@ pub struct ErrorInfo {
     pub error_type: String,
     pub message: String,
     pub code: String,
-    pub retriable: bool,
+    pub retriable: Option<bool>,
     pub cause: Option<String>,
     pub stack: Option<String>,
 }
@@ -47,7 +47,7 @@ impl ErrorInfo {
             error_type: error_type.into(),
             message: message.into(),
             code: String::new(),
-            retriable: false,
+            retriable: None,
             cause: None,
             stack: None,
         }
@@ -58,7 +58,7 @@ impl ErrorInfo {
             error_type: "error".to_string(),
             message: err.to_string(),
             code: String::new(),
-            retriable: false,
+            retriable: None,
             cause: err.source().map(|s| s.to_string()),
             stack: None,
         }
@@ -70,7 +70,7 @@ impl ErrorInfo {
     }
 
     pub fn with_retriable(mut self, retriable: bool) -> Self {
-        self.retriable = retriable;
+        self.retriable = Some(retriable);
         self
     }
 
@@ -96,7 +96,9 @@ impl ErrorInfo {
         if !self.code.is_empty() {
             out.insert("code".to_string(), Value::String(self.code.clone()));
         }
-        out.insert("retriable".to_string(), Value::Bool(self.retriable));
+        if let Some(retriable) = self.retriable {
+            out.insert("retriable".to_string(), Value::Bool(retriable));
+        }
         if let Some(cause) = &self.cause {
             if !cause.is_empty() {
                 out.insert("cause".to_string(), Value::String(cause.clone()));

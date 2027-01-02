@@ -434,7 +434,8 @@ describe("Timing boundaries", () => {
       assert.equal(group.duration(), 50);
       assert.equal(timer.duration(), 30);
       assert.equal(event.processes[0].status_code, 201);
-      assert.equal(event.processes[0].detail, "value");
+      assert.equal(event.processes[0].attrs?.detail, "value");
+      assert.equal("detail" in event.processes[0], false);
       assert.equal(event.groups[0].status_code, 202);
       assert.equal(event.groups[0].detail, "group");
       assert.equal(event.timers[0].status_code, 203);
@@ -457,14 +458,14 @@ describe("Timing boundaries", () => {
       phase(event, "ph", String("key", "a")).finish();
       span(event, "sp", String("key", "a")).stop();
       step(event, "st", String("key", "a")).finish();
-      assert.equal(event.processes[0].key, "a");
-      assert.equal(event.processes[0].value, 1);
+      assert.equal(event.processes[0].attrs?.key, "a");
+      assert.equal(event.processes[0].attrs?.value, 1);
       assert.equal(event.groups[0].key, "a");
       assert.equal(event.timers[0].key, "a");
       assert.equal(event.groups[1].key, "a");
       assert.equal(event.timers[1].key, "a");
-      assert.equal(event.processes[1].key, "a");
-      assert.equal("attrs" in event.processes[0], false);
+      assert.equal(event.processes[1].attrs?.key, "a");
+      assert.equal("attrs" in event.processes[0], true);
       assert.equal("attrs" in event.groups[0], false);
       assert.equal("attrs" in event.timers[0], false);
     });
@@ -481,9 +482,10 @@ describe("Timing boundaries", () => {
         .startProcess("p", String("created", "yes"), Int("status_code", 201))
         .finish(String("finished", "yes"));
       assert.equal(event.processes[0].status_code, 201);
-      assert.equal(event.processes[0].created, "yes");
-      assert.equal(event.processes[0].finished, "yes");
-      assert.equal("attrs" in event.processes[0], false);
+      assert.equal(event.processes[0].attrs?.created, "yes");
+      assert.equal(event.processes[0].attrs?.finished, "yes");
+      assert.equal("created" in event.processes[0], false);
+      assert.equal("finished" in event.processes[0], false);
     });
   });
 
@@ -614,8 +616,11 @@ describe("Timing boundaries", () => {
         String("status_code", "oops"),
       );
 
+      assert.equal(event.processes[0].status_code, 201);
+      assert.equal(event.processes[0].attrs?.detail, "value");
+      assert.equal("detail" in event.processes[0], false);
+
       for (const [entry, code] of [
-        [event.processes[0], 201],
         [event.groups[0], 202],
         [event.timers[0], 203],
       ] as const) {

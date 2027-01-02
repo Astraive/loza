@@ -295,7 +295,7 @@ describe('Event.clone deep copy', () => {
     // Mutating the original never changes the clone.
     ev.checkpoints[0].shared = 'changed';
     ev.checkpoints[0].nested.deep = 99;
-    ev.processes[0].p = 99;
+    ev.processes[0].attrs!.p = 99;
     ev.groups[0].g = 99;
     ev.timers[0].t = 99;
     ev.processes.push({ step: 9, name: 'later', started_at_ms: 0, ended_at_ms: 0, duration_ms: 0 });
@@ -303,7 +303,7 @@ describe('Event.clone deep copy', () => {
 
     assert.equal(clone.checkpoints[0].shared, 'value');
     assert.equal(clone.checkpoints[0].nested.deep, 1);
-    assert.equal(clone.processes[0].p, 1);
+    assert.equal(clone.processes[0].attrs?.p, 1);
     assert.equal(clone.groups[0].g, 2);
     assert.equal(clone.timers[0].t, 3);
     assert.equal(clone.processes.length, 1);

@@ -83,8 +83,8 @@ func TestNetHTTPMiddlewareW3CTraceExtraction(t *testing.T) {
 				}
 			}
 			if tc.Expected.ParentSpanID != "" {
-				if got, _ := payload["parent_id"].(string); got != tc.Expected.ParentSpanID {
-					t.Errorf("parent_id = %q, want %q", got, tc.Expected.ParentSpanID)
+				if got, _ := payload["parent_span_id"].(string); got != tc.Expected.ParentSpanID {
+					t.Errorf("parent_span_id = %q, want %q", got, tc.Expected.ParentSpanID)
 				}
 				childSpan, _ := payload["span_id"].(string)
 				if len(childSpan) != 16 {

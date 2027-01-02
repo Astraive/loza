@@ -27,6 +27,7 @@ type Params struct {
 	// ── Service metadata ─────────────────────────────────────────────────────
 	Service      string
 	Version      string
+	Release      string
 	Environment  string
 	DeploymentID string
 	Region       string

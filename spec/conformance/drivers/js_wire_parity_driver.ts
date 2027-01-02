@@ -27,11 +27,13 @@ function buildDeepObject(levels: number): Record<string, any> {
 async function main() {
   const def = defaultConfig();
 
-  // 1. Identical HTTP + timing fixture
+  // 1. Identical HTTP + timing + canonical fields fixture
   const httpSink = new MemorySink();
   const httpLogger = new Logger({
     ...defaultConfig(),
     service: 'parity-svc',
+    version: '2.1.0',
+    release: 'rel-2026-04-12',
     sink: httpSink,
   });
   const ev = httpLogger.startHTTPEvent({
@@ -40,16 +42,51 @@ async function main() {
     path: '/v1/orders',
     route: '/v1/orders/:id',
     statusCode: 201,
+    traceId: '0123456789abcdef0123456789abcdef',
+    spanId: 'abcdef0123456789',
+    parentId: '1122334455667788',
   });
   ev.checkpoint('validated', { step_tag: 'ok' });
   const proc = ev.startProcess('db_query');
   proc.finish(IntAttr('status_code', 200), StringAttr('table', 'orders'));
+  const procErr = ev.startProcess('payment_charge');
+  procErr.finishError(new Error('card declined'), StringAttr('provider', 'stripe'));
   const tmr = ev.startTimer('serialize');
   tmr.stop(StringAttr('format', 'json'));
   const grp = ev.startGroup('checkout');
   grp.finish(StringAttr('stage', 'final'));
   ev.finish('success');
   const httpRaw = await httpLogger.emit(ev);
+
+  // 1b. Notice level
+  const noticeSink = new MemorySink();
+  const noticeLogger = new Logger({
+    ...defaultConfig(),
+    service: 'parity-svc',
+    sink: noticeSink,
+  });
+  const noticeEv = noticeLogger.startEvent({ event: 'notice.check', level: 'notice' });
+  noticeEv.finish('success');
+  const noticeRaw = await noticeLogger.emit(noticeEv);
+
+  // 1c. Tri-state error.retriable
+  const retriableSink = new MemorySink();
+  const retriableLogger = new Logger({
+    ...defaultConfig(),
+    service: 'parity-svc',
+    sink: retriableSink,
+  });
+  const errUnsetEv = retriableLogger.startEvent({ event: 'err.unset' });
+  errUnsetEv.finishError(new Error('unset'));
+  const errUnsetRaw = await retriableLogger.emit(errUnsetEv);
+
+  const errTrueEv = retriableLogger.startEvent({ event: 'err.true' });
+  errTrueEv.finishError(Object.assign(new Error('retry'), { retriable: true }));
+  const errTrueRaw = await retriableLogger.emit(errTrueEv);
+
+  const errFalseEv = retriableLogger.startEvent({ event: 'err.false' });
+  errFalseEv.finishError(Object.assign(new Error('noretry'), { retriable: false }));
+  const errFalseRaw = await retriableLogger.emit(errFalseEv);
 
   // 2. Field truncation (> 4096 bytes)
   const truncSink = new MemorySink();
@@ -123,6 +160,12 @@ async function main() {
       drop_oversized_events: def.security.dropOversizedEvents,
     },
     http_timing_raw: httpRaw,
+    notice_raw: noticeRaw,
+    retriable_raw: {
+      unset: errUnsetRaw,
+      true: errTrueRaw,
+      false: errFalseRaw,
+    },
     field_truncation_raw: truncRaw,
     depth_cap_raw: depthRaw,
     oversized_drop: {

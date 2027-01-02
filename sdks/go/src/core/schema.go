@@ -28,6 +28,7 @@ type EventView interface {
 	DurationMS() int64
 	Service() string
 	Version() string
+	Release() string
 	Environment() string
 	DeploymentID() string
 	Region() string
@@ -67,7 +68,7 @@ func (f SchemaFunc) Encode(event EventView) ([]byte, error) {
 	if out == nil {
 		out = map[string]any{}
 	}
-	b, err := json.Marshal(out)
+	b, err := json.Marshal(sanitizeJSONValue(out))
 	if err != nil {
 		return nil, err
 	}
@@ -113,12 +114,15 @@ func OTelLogSchema() Schema {
 			out["service.name"] = svc
 		}
 		if err := ev.Error(); err != nil {
-			out["error"] = map[string]any{
-				"type":      err.Type,
-				"message":   err.Message,
-				"code":      err.Code,
-				"retriable": err.Retriable,
+			errMap := map[string]any{
+				"type":    err.Type,
+				"message": err.Message,
+				"code":    err.Code,
 			}
+			if err.Retriable != nil {
+				errMap["retriable"] = *err.Retriable
+			}
+			out["error"] = errMap
 		}
 		return out
 	})
@@ -334,6 +338,13 @@ func (v *readOnlyEventView) Version() string {
 	return v.ev.Version
 }
 
+func (v *readOnlyEventView) Release() string {
+	if v.ev == nil {
+		return ""
+	}
+	return v.ev.Release
+}
+
 func (v *readOnlyEventView) Environment() string {
 	if v.ev == nil {
 		return ""
@@ -415,8 +426,7 @@ func (v *readOnlyEventView) Error() *ErrorInfo {
 	if v.ev == nil || v.ev.Error == nil {
 		return nil
 	}
-	cp := *v.ev.Error
-	return &cp
+	return cloneErrorInfo(v.ev.Error)
 }
 
 func (v *readOnlyEventView) Attr(key string) any {
@@ -482,7 +492,7 @@ func defaultSchemaMap(ev EventView) map[string]any {
 		out["trace_flags"] = traceFlags
 	}
 	if parentID := ev.ParentID(); parentID != "" {
-		out["parent_id"] = parentID
+		out["parent_span_id"] = parentID
 	}
 	if incidentID := ev.IncidentID(); incidentID != "" {
 		out["incident_id"] = incidentID
@@ -492,6 +502,9 @@ func defaultSchemaMap(ev EventView) map[string]any {
 	}
 	if version := ev.Version(); version != "" {
 		out["version"] = version
+	}
+	if release := ev.Release(); release != "" {
+		out["release"] = release
 	}
 	if environment := ev.Environment(); environment != "" {
 		out["environment"] = environment
@@ -542,14 +555,7 @@ func defaultSchemaMap(ev EventView) map[string]any {
 		out["attrs"] = extraAttrs
 	}
 	if err := ev.Error(); err != nil {
-		out["error"] = map[string]any{
-			"type":      err.Type,
-			"message":   err.Message,
-			"code":      err.Code,
-			"retriable": err.Retriable,
-			"cause":     err.Cause,
-			"stack":     truncateErrorStack(err.Stack),
-		}
+		out["error"] = errorInfoToMap(err)
 	}
 	if cps := ev.Checkpoints(); len(cps) > 0 {
 		items := make([]map[string]any, 0, len(cps))
@@ -576,8 +582,14 @@ func defaultSchemaMap(ev EventView) map[string]any {
 			if p.StatusCode != 0 {
 				item["status_code"] = p.StatusCode
 			}
-			for k, v := range attrsToMap(p.Attrs, true) {
-				item[k] = v
+			if p.Outcome != "" {
+				item["outcome"] = p.Outcome
+			}
+			if p.Error != nil {
+				item["error"] = errorInfoToMap(p.Error)
+			}
+			if procAttrs := attrsToMap(p.Attrs, true); len(procAttrs) > 0 {
+				item["attrs"] = procAttrs
 			}
 			items = append(items, item)
 		}
@@ -618,6 +630,26 @@ func defaultSchemaMap(ev EventView) map[string]any {
 			items = append(items, item)
 		}
 		out["timers"] = items
+	}
+	return out
+}
+
+func errorInfoToMap(err *ErrorInfo) map[string]any {
+	out := map[string]any{
+		"type":    err.Type,
+		"message": err.Message,
+	}
+	if err.Code != "" {
+		out["code"] = err.Code
+	}
+	if err.Retriable != nil {
+		out["retriable"] = *err.Retriable
+	}
+	if err.Cause != "" {
+		out["cause"] = err.Cause
+	}
+	if err.Stack != "" {
+		out["stack"] = truncateErrorStack(err.Stack)
 	}
 	return out
 }

@@ -249,8 +249,10 @@ func WithRegion(region string) ConfigOption {
 	}
 }
 
-// WithRelease applies the release version (alias for WithVersion).
-func WithRelease(release string) ConfigOption { return WithVersion(release) }
+// WithRelease applies the release identifier.
+func WithRelease(release string) ConfigOption {
+	return func(cfg Config) Config { return cfg.WithRelease(release) }
+}
 
 // WithNamespace sets the logical namespace for the SDK client (multi-tenant).
 func WithNamespace(namespace string) ConfigOption {

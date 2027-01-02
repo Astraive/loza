@@ -38,13 +38,10 @@ func ValidateEventBytes(raw []byte, strict bool) error {
 // validateEventShape applies the per-event checks shared by the standalone
 // event validator and each event of an ingest envelope.
 func validateEventShape(payload map[string]any, strict bool) error {
-	if strict {
-		eventName, ok := payload["event"].(string)
-		if !ok || strings.TrimSpace(eventName) == "" {
-			return fmt.Errorf("loza: event must include a non-empty 'event' field")
-		}
+	if !strict {
+		return nil
 	}
-	return nil
+	return speccontract.ValidateEventMap(payload, true)
 }
 
 func validateIngestEnvelopeShape(payload map[string]any, strict bool) error {

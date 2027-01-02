@@ -305,7 +305,14 @@ fn test_with_process_integration() {
         first.get("name").and_then(|v| v.as_str()),
         Some("extraction")
     );
-    assert_eq!(first.get("source").and_then(|v| v.as_str()), Some("db"));
+    assert!(first.get("source").is_none());
+    assert_eq!(
+        first
+            .get("attrs")
+            .and_then(|v| v.get("source"))
+            .and_then(|v| v.as_str()),
+        Some("db")
+    );
 }
 
 #[test]

@@ -64,6 +64,7 @@ func buildEvent(params Params, cfg *Config) *Event {
 	// Service metadata: params override cfg defaults
 	ev.Service = firstNonEmpty(params.Service, cfg.Service)
 	ev.Version = firstNonEmpty(params.Version, cfg.Version)
+	ev.Release = firstNonEmpty(params.Release, cfg.Release)
 	ev.Environment = firstNonEmpty(params.Environment, cfg.Environment)
 	ev.DeploymentID = firstNonEmpty(params.DeploymentID, cfg.DeploymentID)
 	ev.Region = firstNonEmpty(params.Region, cfg.Region)

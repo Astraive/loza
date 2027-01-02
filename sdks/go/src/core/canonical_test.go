@@ -164,8 +164,8 @@ func TestRunEventPanicPreservesErrorIdentity(t *testing.T) {
 	if info.Code != sentinel.code {
 		t.Fatalf("extracted code: got=%q want=%q", info.Code, sentinel.code)
 	}
-	if !info.Retriable {
-		t.Fatalf("extracted retriable: got=false want=true")
+	if info.Retriable == nil || !*info.Retriable {
+		t.Fatalf("extracted retriable: got=%v want=true", info.Retriable)
 	}
 	if info.Cause == "" {
 		t.Fatalf("expected extracted cause to preserve the original error message")

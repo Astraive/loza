@@ -58,6 +58,7 @@ type Event struct {
 	// ── Service metadata ─────────────────────────────────────────────────────
 	Service      string
 	Version      string
+	Release      string
 	Environment  string
 	DeploymentID string
 	Region       string
@@ -878,6 +879,7 @@ func (e *Event) cloneLocked(attrs []Attr) *Event {
 		Outcome:       e.Outcome,
 		Service:       e.Service,
 		Version:       e.Version,
+		Release:       e.Release,
 		Environment:   e.Environment,
 		DeploymentID:  e.DeploymentID,
 		Region:        e.Region,
@@ -900,8 +902,7 @@ func (e *Event) cloneLocked(attrs []Attr) *Event {
 	}
 	cp.setStateLocked(cloneState)
 	if e.Error != nil {
-		errCopy := *e.Error
-		cp.Error = &errCopy
+		cp.Error = cloneErrorInfo(e.Error)
 	}
 	return cp
 }
@@ -950,7 +951,7 @@ func (e *Event) applyCanonical(a Attr) bool {
 			e.IncidentID = v
 			return true
 		}
-	case "parent_id":
+	case "parent_id", "parent_span_id":
 		if v, ok := a.Value.(string); ok {
 			e.ParentID = v
 			return true
@@ -1007,6 +1008,11 @@ func (e *Event) applyCanonical(a Attr) bool {
 	case "version":
 		if v, ok := a.Value.(string); ok {
 			e.Version = v
+			return true
+		}
+	case "release":
+		if v, ok := a.Value.(string); ok {
+			e.Release = v
 			return true
 		}
 	case "environment":
@@ -1243,6 +1249,8 @@ func cloneProcesses(procs []EventProcess) []EventProcess {
 			Step:        p.Step,
 			Name:        p.Name,
 			StatusCode:  p.StatusCode,
+			Outcome:     p.Outcome,
+			Error:       cloneErrorInfo(p.Error),
 			StartedAtMS: p.StartedAtMS,
 			EndedAtMS:   p.EndedAtMS,
 			DurationMS:  p.DurationMS,
@@ -1306,9 +1314,9 @@ func canonicalInt64(v any) (int64, bool) {
 
 var canonicalKeys = map[string]struct{}{
 	"timestamp": {}, "schema_version": {}, "event_version": {}, "event_id": {}, "request_id": {}, "trace_id": {},
-	"span_id": {}, "parent_id": {}, "incident_id": {}, "level": {}, "event": {},
+	"span_id": {}, "parent_id": {}, "parent_span_id": {}, "incident_id": {}, "level": {}, "event": {},
 	"kind": {}, "message": {}, "outcome": {}, "duration_ms": {}, "service": {},
-	"version": {}, "environment": {}, "deployment_id": {}, "region": {},
+	"version": {}, "release": {}, "environment": {}, "deployment_id": {}, "region": {},
 	"host": {}, "runtime": {}, "method": {}, "path": {}, "route": {},
 	"status_code": {}, "error": {}, "checkpoints": {},
 	"event_state": {},

@@ -13,6 +13,7 @@ mod tests {
     #[test]
     fn internal_core_helpers_cover_parsing_and_transitions() {
         assert_eq!(core::level::Level::parse("DEBUG").as_str(), "debug");
+        assert_eq!(core::level::Level::parse("notice").as_str(), "notice");
         assert_eq!(core::level::Level::parse("warn").as_str(), "warn");
         assert_eq!(core::level::Level::parse("error").as_str(), "error");
         assert_eq!(core::level::Level::parse("fatal").as_str(), "fatal");

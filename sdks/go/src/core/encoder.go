@@ -82,7 +82,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 		w.AppendStringField("trace_flags", ev.TraceFlags)
 	}
 	if ev.ParentID != "" {
-		w.AppendStringField("parent_id", ev.ParentID)
+		w.AppendStringField("parent_span_id", ev.ParentID)
 	}
 	if ev.IncidentID != "" {
 		w.AppendStringField("incident_id", ev.IncidentID)
@@ -123,6 +123,9 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 	}
 	if ev.Version != "" {
 		w.AppendStringField("version", ev.Version)
+	}
+	if ev.Release != "" {
+		w.AppendStringField("release", ev.Release)
 	}
 	if ev.Environment != "" {
 		w.AppendStringField("environment", ev.Environment)
@@ -180,23 +183,7 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 
 	// 15. error
 	if ev.Error != nil {
-		w.AppendKey("error")
-		w.BeginObject()
-		w.AppendStringField("type", ev.Error.Type)
-		if ev.Error.Code != "" {
-			w.AppendStringField("code", ev.Error.Code)
-		}
-		w.AppendStringField("message", ev.Error.Message)
-		if ev.Error.Retriable {
-			w.AppendBoolField("retriable", true)
-		}
-		if ev.Error.Cause != "" {
-			w.AppendStringField("cause", ev.Error.Cause)
-		}
-		if ev.Error.Stack != "" {
-			w.AppendStringField("stack", truncateErrorStack(ev.Error.Stack))
-		}
-		w.EndObject()
+		appendErrorInfo(w, ev.Error)
 	}
 
 	// 16. checkpoints
@@ -228,10 +215,18 @@ func (e *JSONEventEncoder) EncodeEvent(dst []byte, ev *Event) ([]byte, error) {
 			if p.StatusCode != 0 {
 				w.AppendInt64Field("status_code", int64(p.StatusCode))
 			}
+			if p.Outcome != "" {
+				w.AppendStringField("outcome", p.Outcome)
+			}
 			w.AppendInt64Field("started_at_ms", p.StartedAtMS)
 			w.AppendInt64Field("ended_at_ms", p.EndedAtMS)
 			w.AppendInt64Field("duration_ms", p.DurationMS)
-			e.appendMapEntries(w, attrsToMap(p.Attrs, e.ExpandDotKeys))
+			if p.Error != nil {
+				appendErrorInfo(w, p.Error)
+			}
+			if procAttrs := attrsToMap(p.Attrs, e.ExpandDotKeys); len(procAttrs) > 0 {
+				e.appendMapField(w, "attrs", procAttrs)
+			}
 			w.EndObject()
 		}
 		w.EndArray()
@@ -313,6 +308,8 @@ func (e *JSONEventEncoder) appendValueField(w *jsonenc.Writer, key string, val a
 		w.AppendInt64Field(key, v)
 	case float64:
 		w.AppendFloat64Field(key, v)
+	case float32:
+		w.AppendFloat64Field(key, float64(v))
 	case bool:
 		w.AppendBoolField(key, v)
 	case map[string]any:
@@ -324,8 +321,8 @@ func (e *JSONEventEncoder) appendValueField(w *jsonenc.Writer, key string, val a
 	case nil:
 		w.AppendNullField(key)
 	default:
-		// Fallback to json.Marshal for complex types
-		raw, err := json.Marshal(v)
+		// Fallback to json.Marshal for complex types, sanitizing non-finite floats to null.
+		raw, err := json.Marshal(sanitizeJSONValue(v))
 		if err != nil {
 			w.AppendStringField(key, fmt.Sprintf("<marshal error: %v>", err))
 			return
@@ -333,6 +330,26 @@ func (e *JSONEventEncoder) appendValueField(w *jsonenc.Writer, key string, val a
 		w.AppendKey(key)
 		w.AppendRaw(raw)
 	}
+}
+
+func appendErrorInfo(w *jsonenc.Writer, info *ErrorInfo) {
+	w.AppendKey("error")
+	w.BeginObject()
+	w.AppendStringField("type", info.Type)
+	if info.Code != "" {
+		w.AppendStringField("code", info.Code)
+	}
+	w.AppendStringField("message", info.Message)
+	if info.Retriable != nil {
+		w.AppendBoolField("retriable", *info.Retriable)
+	}
+	if info.Cause != "" {
+		w.AppendStringField("cause", info.Cause)
+	}
+	if info.Stack != "" {
+		w.AppendStringField("stack", truncateErrorStack(info.Stack))
+	}
+	w.EndObject()
 }
 
 func (e *JSONEventEncoder) appendMapEntries(w *jsonenc.Writer, value map[string]any) {

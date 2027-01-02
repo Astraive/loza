@@ -174,6 +174,9 @@ impl Logger {
         if params.version.is_none() && !self.config.version.is_empty() {
             params.version = Some(self.config.version.clone());
         }
+        if params.release.is_none() && !self.config.release.is_empty() {
+            params.release = Some(self.config.release.clone());
+        }
         if params.environment.is_none() && !self.config.environment.is_empty() {
             params.environment = Some(self.config.environment.clone());
         }

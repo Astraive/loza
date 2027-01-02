@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from .errors import extract_error, normalize_error_dict
+
 if TYPE_CHECKING:
     from .event import Attr
 
@@ -38,6 +40,8 @@ class EventProcess:
     ended_at_ms: int
     duration_ms: int
     status_code: int = 0
+    outcome: str = ""
+    error: dict[str, object] | None = None
     attrs: dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
@@ -50,7 +54,13 @@ class EventProcess:
         }
         if self.status_code:
             d["status_code"] = self.status_code
-        d.update(_non_reserved_attrs(self.attrs))
+        if self.outcome:
+            d["outcome"] = self.outcome
+        if self.error:
+            d["error"] = normalize_error_dict(self.error)
+        clean_attrs = _non_reserved_attrs(self.attrs)
+        if clean_attrs:
+            d["attrs"] = clean_attrs
         return d
 
 
@@ -131,7 +141,13 @@ class ProcessHandle:
         self._started_at_ms = _now_ms(event.started_at)
         self._attrs = attrs
 
-    def finish(self, **attrs: object) -> None:
+    def _finish(
+        self,
+        *,
+        outcome: str = "",
+        error: dict[str, object] | None = None,
+        attrs: dict[str, object],
+    ) -> None:
         self._event._ensure_mutable()
         now = datetime.now(timezone.utc)
         ended_ms = int((now - self._event.started_at).total_seconds() * 1000)
@@ -145,13 +161,17 @@ class ProcessHandle:
             ended_at_ms=ended_ms,
             duration_ms=ended_ms - self._started_at_ms,
             status_code=status_code,
+            outcome=outcome,
+            error=error,
             attrs=clean_attrs,
         )
         self._event.processes.append(entry.to_dict())
 
+    def finish(self, **attrs: object) -> None:
+        self._finish(attrs=attrs)
+
     def finish_error(self, error: BaseException, **attrs: object) -> None:
-        attrs["error_message"] = str(error)
-        self.finish(**attrs)
+        self._finish(outcome="error", error=extract_error(error), attrs=attrs)
 
     def duration(self) -> timedelta:
         return datetime.now(timezone.utc) - self._started_at

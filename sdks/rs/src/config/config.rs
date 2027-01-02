@@ -34,6 +34,7 @@ pub struct Config {
     pub service: String,
     pub alias: String,
     pub version: String,
+    pub release: String,
     pub environment: String,
     pub region: String,
     pub level: String,
@@ -66,6 +67,7 @@ impl std::fmt::Debug for Config {
             .field("service", &self.service)
             .field("alias", &self.alias)
             .field("version", &self.version)
+            .field("release", &self.release)
             .field("environment", &self.environment)
             .field("level", &self.level)
             .field("strict", &self.strict)
@@ -99,6 +101,7 @@ impl std::fmt::Debug for Config {
 pub(crate) struct FileConfig {
     pub(crate) service: Option<String>,
     pub(crate) version: Option<String>,
+    pub(crate) release: Option<String>,
     pub(crate) environment: Option<String>,
     pub(crate) region: Option<String>,
     pub(crate) level: Option<String>,
@@ -547,7 +550,7 @@ impl Config {
     }
 
     pub fn with_release(mut self, release: impl Into<String>) -> Self {
-        self.version = release.into();
+        self.release = release.into();
         self
     }
 
@@ -759,6 +762,9 @@ impl FileConfig {
         if let Some(value) = self.version {
             cfg.version = value;
         }
+        if let Some(value) = self.release {
+            cfg.release = value;
+        }
         if let Some(value) = self.environment {
             cfg.environment = value;
         }
@@ -918,6 +924,9 @@ fn merge_code_config(mut base: Config, code: Config) -> Config {
     if code.version != defaults.version {
         base.version = code.version;
     }
+    if code.release != defaults.release {
+        base.release = code.release;
+    }
     if code.environment != defaults.environment {
         base.environment = code.environment;
     }
@@ -996,6 +1005,9 @@ fn overlay_file_config(mut base: FileConfig, override_cfg: FileConfig) -> FileCo
     }
     if override_cfg.version.is_some() {
         base.version = override_cfg.version;
+    }
+    if override_cfg.release.is_some() {
+        base.release = override_cfg.release;
     }
     if override_cfg.environment.is_some() {
         base.environment = override_cfg.environment;
@@ -1170,6 +1182,7 @@ fn parse_file_config(raw: &str) -> Result<FileConfig, std::io::Error> {
             "version" | "service_version" => {
                 cfg.version = value.as_string(key).map_err(parsed_err)?
             }
+            "release" => cfg.release = value.as_string(key).map_err(parsed_err)?,
             "environment" => cfg.environment = value.as_string(key).map_err(parsed_err)?,
             "region" => cfg.region = value.as_string(key).map_err(parsed_err)?,
             "level" | "log_level" => cfg.level = value.as_string(key).map_err(parsed_err)?,

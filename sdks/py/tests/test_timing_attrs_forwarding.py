@@ -105,9 +105,9 @@ def test_real_context_emits_start_attributes_and_completion_attributes_win():
     logger.emit(ctx)
     payload = json.loads(sink.events[0])
 
-    assert payload["processes"][0]["provider"] == "stripe"
-    assert payload["processes"][0]["attempt"] == 2
-    assert payload["processes"][0]["phase"] == "completed"
+    assert payload["processes"][0]["attrs"]["provider"] == "stripe"
+    assert payload["processes"][0]["attrs"]["attempt"] == 2
+    assert payload["processes"][0]["attrs"]["phase"] == "completed"
     assert payload["groups"][0]["region"] == "us-west-2"
     assert payload["groups"][0]["tier"] == "gold"
     assert payload["timers"][0]["db"] == "postgres"
@@ -157,10 +157,11 @@ def test_timing_attr_policies_apply_to_entries_and_registered_keys():
         ("timers", "timer"),
     ):
         entry = payload[section][0]
-        assert entry[f"{prefix}_secret"] == "[REDACTED]"
-        assert entry[f"{prefix}_hash"] != f"{prefix}-hash"
-        assert f"{prefix}_drop" not in entry
-        assert entry["registered_policy"] == "[REDACTED]"
+        target = entry["attrs"] if section == "processes" else entry
+        assert target[f"{prefix}_secret"] == "[REDACTED]"
+        assert target[f"{prefix}_hash"] != f"{prefix}-hash"
+        assert f"{prefix}_drop" not in target
+        assert target["registered_policy"] == "[REDACTED]"
     assert "registered-secret" not in sink.events[0]
     assert "process-secret" not in sink.events[0]
     assert "group-secret" not in sink.events[0]
@@ -206,12 +207,13 @@ def test_timing_path_policies_preserve_reserved_fields():
     )
     for section, name, status_code, prefix in expected:
         entry = payload[section][0]
+        target = entry["attrs"] if section == "processes" else entry
         assert entry["name"] == name
         assert isinstance(entry["duration_ms"], int)
         assert entry["status_code"] == status_code
-        assert entry["account"]["token"] == "[REDACTED]"
-        assert entry["account"]["hash"] != f"{prefix}-hash"
-        assert "drop" not in entry["account"]
+        assert target["account"]["token"] == "[REDACTED]"
+        assert target["account"]["hash"] != f"{prefix}-hash"
+        assert "drop" not in target["account"]
     assert payload["processes"][0]["step"] == 1
     for secret in (
         "registered-token",
@@ -264,8 +266,8 @@ def test_facade_timing_policies_apply_before_completion_overrides():
     logger.emit(ctx)
     payload = json.loads(sink.events[0])
 
-    assert payload["processes"][0]["process_secret"] == "[REDACTED]"
-    assert payload["processes"][1]["process_hash"] != "process-completion-hash"
+    assert payload["processes"][0]["attrs"]["process_secret"] == "[REDACTED]"
+    assert payload["processes"][1]["attrs"]["process_hash"] != "process-completion-hash"
     assert payload["timers"][0]["timer_secret"] == "[REDACTED]"
     assert "timer_drop" not in payload["timers"][1]
     assert payload["groups"][0]["group_secret"] == "[REDACTED]"
