@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1131,4 +1132,180 @@ func TestLQLCustomSchemaAndPlaintextRawExtraction(t *testing.T) {
 	if evtID != "evt-raw-1" || msg != "boom" {
 		t.Fatalf("got (%q, %q), want (evt-raw-1, boom)", evtID, msg)
 	}
+}
+
+func TestLQLSchemaCacheReusesEntriesAndInvalidatesOnSetConfig(t *testing.T) {
+	defaults := shippedCollectorDefaults(t)
+	cfg := withOwnershipProjections(runtimeConfigFromFile(defaults))
+	cfg.databaseConnections = []databaseConnectionConfig{
+		{
+			name:     "pg-analytics",
+			backend:  "postgres",
+			table:    "loza_events_v1",
+			storeRaw: true,
+			schema: map[string]string{
+				"event_name": "event",
+				"service":    "service",
+			},
+		},
+	}
+
+	state := &collectorState{}
+	state.setConfig(cfg)
+
+	pgConn := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "pg-analytics", Backend: "postgres", Table: "loza_events_v1"},
+	}
+	fallbackConn := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "dynamic-duck", Backend: "duckdb", Table: "events"},
+	}
+
+	before := lqlSchemaBuildCount.Load()
+	first, err := state.lqlCachedSchemaForConnection("pg-analytics", pgConn)
+	if err != nil {
+		t.Fatalf("lqlCachedSchemaForConnection(pg-analytics): %v", err)
+	}
+	if first == nil || first.Document == nil || len(first.RawJSON) == 0 || len(first.SchemaID) != 64 {
+		t.Fatalf("unexpected cached schema entry: %#v", first)
+	}
+	if got := lqlSchemaBuildCount.Load() - before; got != 1 {
+		t.Fatalf("initial build count = %d, want 1", got)
+	}
+
+	// Verify EncryptRaw: true projection-only invariant is preserved even when storeRaw is true.
+	for _, field := range first.Document.Sources["events"].Fields {
+		if field.Physical.Storage != "projection" {
+			t.Fatalf("field %q storage = %q, want projection", field.Name, field.Physical.Storage)
+		}
+	}
+
+	// Concurrent repeated lookups must return the exact same cached entry with zero additional builds.
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			gotDoc, err := state.lqlSchemaForConnection("pg-analytics", pgConn)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if gotDoc != first.Document {
+				errs <- fmt.Errorf("expected pointer-identical cached document")
+				return
+			}
+			gotCached, err := state.lqlCachedSchemaForConnection("pg-analytics", pgConn)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if gotCached != first {
+				errs <- fmt.Errorf("expected pointer-identical CachedLQLSchema")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent cache lookup failed: %v", err)
+	}
+	if got := lqlSchemaBuildCount.Load() - before; got != 1 {
+		t.Fatalf("build count after 64 cached lookups = %d, want 1", got)
+	}
+
+	// Dynamic fallback connection caches under (name, backend, table) as well.
+	fb1, err := state.lqlCachedSchemaForConnection("dynamic-duck", fallbackConn)
+	if err != nil {
+		t.Fatalf("fallback lookup 1: %v", err)
+	}
+	fb2, err := state.lqlCachedSchemaForConnection("dynamic-duck", fallbackConn)
+	if err != nil {
+		t.Fatalf("fallback lookup 2: %v", err)
+	}
+	if fb1 != fb2 {
+		t.Fatal("expected dynamic fallback connection to reuse cached entry")
+	}
+	if got := lqlSchemaBuildCount.Load() - before; got != 2 {
+		t.Fatalf("build count after fallback caching = %d, want 2", got)
+	}
+
+	// Reloading config via setConfig must invalidate the old cache immediately and produce a new schema_id.
+	updatedCfg := cfg
+	updatedCfg.databaseConnections = []databaseConnectionConfig{
+		{
+			name:     "pg-analytics",
+			backend:  "postgres",
+			table:    "loza_events_v2",
+			storeRaw: true,
+			schema: map[string]string{
+				"event_name": "event",
+				"service":    "service",
+				"level":      "level",
+			},
+		},
+	}
+	state.setConfig(updatedCfg)
+
+	reloaded, err := state.lqlCachedSchemaForConnection("pg-analytics", pgConn)
+	if err != nil {
+		t.Fatalf("reloaded lookup: %v", err)
+	}
+	if reloaded == first {
+		t.Fatal("expected new CachedLQLSchema after setConfig")
+	}
+	if reloaded.SchemaID == first.SchemaID {
+		t.Fatalf("expected new schema_id after config change, both were %q", reloaded.SchemaID)
+	}
+	if reloaded.Document.Sources["events"].Physical != "loza_events_v2" {
+		t.Fatalf("reloaded physical table = %q, want loza_events_v2", reloaded.Document.Sources["events"].Physical)
+	}
+	if got := lqlSchemaBuildCount.Load() - before; got != 3 {
+		t.Fatalf("build count after setConfig reload = %d, want 3", got)
+	}
+}
+
+func BenchmarkLQLSchemaLookup(b *testing.B) {
+	defaults := shippedCollectorDefaults(b)
+	cfg := withOwnershipProjections(runtimeConfigFromFile(defaults))
+	conn := &fakeDatabaseConnection{
+		info: database.Metadata{Name: "primary", Backend: "duckdb", Table: cfg.duckDBTable, Primary: true},
+	}
+	state := &collectorState{}
+	state.setConfig(cfg)
+	// Warm the cache for the cached sub-benchmark.
+	if _, err := state.lqlCachedSchemaForConnection("", conn); err != nil {
+		b.Fatalf("warm schema cache: %v", err)
+	}
+
+	b.Run("uncached_build_and_marshal", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+				Backend:     "duckdb",
+				Table:       cfg.duckDBTable,
+				RawColumn:   cfg.duckDBRawColumn,
+				StoreRaw:    cfg.duckDBStoreRaw,
+				EncryptRaw:  true,
+				Schema:      cfg.duckDBSchema,
+				ColumnTypes: cfg.duckDBColumnTypes,
+			})
+			if err != nil {
+				b.Fatalf("buildLQLSchemaDocument: %v", err)
+			}
+			if _, err := json.Marshal(doc); err != nil {
+				b.Fatalf("json.Marshal: %v", err)
+			}
+		}
+	})
+
+	b.Run("cached_snapshot_lookup", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			cached, err := state.lqlCachedSchemaForConnection("", conn)
+			if err != nil || cached == nil {
+				b.Fatalf("lqlCachedSchemaForConnection: %v", err)
+			}
+		}
+	})
 }

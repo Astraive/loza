@@ -1,9 +1,14 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/astraive/loza/collector/internal/database"
 )
@@ -20,6 +25,76 @@ type LQLSchemaDocument struct {
 	SchemaVersion string                     `json:"schema_version"`
 	Sources       map[string]LQLSchemaSource `json:"sources"`
 }
+
+// CachedLQLSchema holds an immutable compiled LQL schema document together
+// with its canonical pre-marshaled JSON payload and SHA-256 digest ID.
+// Callers must treat Document and RawJSON as strictly read-only after creation.
+type CachedLQLSchema struct {
+	Document *LQLSchemaDocument
+	RawJSON  json.RawMessage
+	SchemaID string
+}
+
+// newCachedLQLSchema canonically marshals doc once and computes its SHA-256
+// schema_id digest.
+func newCachedLQLSchema(doc *LQLSchemaDocument) (*CachedLQLSchema, error) {
+	if doc == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return nil, fmt.Errorf("lql schema: marshal document: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	return &CachedLQLSchema{
+		Document: doc,
+		RawJSON:  json.RawMessage(raw),
+		SchemaID: hex.EncodeToString(sum[:]),
+	}, nil
+}
+
+type lqlSchemaCacheKey struct {
+	name    string
+	backend string
+	table   string
+}
+
+type lqlSchemaCache struct {
+	mu      sync.RWMutex
+	entries map[lqlSchemaCacheKey]*CachedLQLSchema
+}
+
+func newLQLSchemaCache() *lqlSchemaCache {
+	return &lqlSchemaCache{
+		entries: make(map[lqlSchemaCacheKey]*CachedLQLSchema),
+	}
+}
+
+func (c *lqlSchemaCache) get(key lqlSchemaCacheKey) (*CachedLQLSchema, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	entry, ok := c.entries[key]
+	c.mu.RUnlock()
+	return entry, ok
+}
+
+func (c *lqlSchemaCache) set(key lqlSchemaCacheKey, entry *CachedLQLSchema) {
+	if c == nil || entry == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[lqlSchemaCacheKey]*CachedLQLSchema)
+	}
+	c.entries[key] = entry
+	c.mu.Unlock()
+}
+
+// lqlSchemaBuildCount tracks invocations of buildLQLSchemaDocument for
+// regression tests verifying zero redundant schema builds on cache hits.
+var lqlSchemaBuildCount atomic.Int64
 
 // LQLSchemaSource declares one logical source (such as "events") and its
 // physical table and projected fields.
@@ -303,6 +378,7 @@ func sqlTypeToLQLFieldType(sqlType string) string {
 }
 
 func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
+	lqlSchemaBuildCount.Add(1)
 	backend := strings.ToLower(strings.TrimSpace(input.Backend))
 	table := strings.TrimSpace(input.Table)
 	if table == "" {
@@ -490,11 +566,37 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 	}, nil
 }
 
-// lqlSchemaForConnection synthesizes the LQL v1 schema document for the
-// resolved database connection so both POST /lql/query and POST /database/query
-// compile against the connection's real physical table and projected columns.
+// lqlSchemaForConnection synthesizes or retrieves the cached LQL v1 schema
+// document for the resolved database connection so both POST /lql/query and
+// POST /database/query compile against the connection's real physical table
+// and projected columns.
 func (s *collectorState) lqlSchemaForConnection(requestedName string, connection database.Connection) (*LQLSchemaDocument, error) {
+	cached, err := s.lqlCachedSchemaForConnection(requestedName, connection)
+	if err != nil {
+		return nil, err
+	}
+	if cached == nil {
+		return nil, nil
+	}
+	return cached.Document, nil
+}
+
+// lqlCachedSchemaForConnection returns the immutable cached schema entry
+// (document, pre-marshaled JSON, and SHA-256 schema_id) for the active config
+// snapshot and resolved database connection.
+func (s *collectorState) lqlCachedSchemaForConnection(requestedName string, connection database.Connection) (*CachedLQLSchema, error) {
 	cfg := s.config()
+	cache := cfg.lqlSchemaCache
+	if cache == nil {
+		s.cfgMu.Lock()
+		if s.cfg.lqlSchemaCache == nil {
+			s.cfg.lqlSchemaCache = newLQLSchemaCache()
+		}
+		cache = s.cfg.lqlSchemaCache
+		cfg = s.cfg
+		s.cfgMu.Unlock()
+	}
+
 	name := strings.TrimSpace(requestedName)
 	if name == "" && cfg.storageConnection != "" {
 		name = cfg.storageConnection
@@ -515,7 +617,11 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 		if table == "" && connection != nil {
 			table = strings.TrimSpace(connection.Metadata().Table)
 		}
-		return buildLQLSchemaDocument(lqlSchemaInput{
+		key := lqlSchemaCacheKey{name: name, backend: backend, table: table}
+		if cached, ok := cache.get(key); ok {
+			return cached, nil
+		}
+		doc, err := buildLQLSchemaDocument(lqlSchemaInput{
 			Backend:     backend,
 			Table:       table,
 			RawColumn:   configured.rawColumn,
@@ -524,6 +630,15 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 			Schema:      configured.schema,
 			ColumnTypes: configured.columnTypes,
 		})
+		if err != nil {
+			return nil, err
+		}
+		cached, err := newCachedLQLSchema(doc)
+		if err != nil {
+			return nil, err
+		}
+		cache.set(key, cached)
+		return cached, nil
 	}
 
 	backend := "duckdb"
@@ -536,7 +651,11 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 			table = strings.TrimSpace(connection.Metadata().Table)
 		}
 	}
-	return buildLQLSchemaDocument(lqlSchemaInput{
+	key := lqlSchemaCacheKey{name: name, backend: backend, table: table}
+	if cached, ok := cache.get(key); ok {
+		return cached, nil
+	}
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
 		Backend:     backend,
 		Table:       table,
 		RawColumn:   cfg.duckDBRawColumn,
@@ -545,4 +664,13 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 		Schema:      cfg.duckDBSchema,
 		ColumnTypes: cfg.duckDBColumnTypes,
 	})
+	if err != nil {
+		return nil, err
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		return nil, err
+	}
+	cache.set(key, cached)
+	return cached, nil
 }

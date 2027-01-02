@@ -184,6 +184,8 @@ type LQLCompileRequest struct {
 	Limit      int                   `json:"limit"`
 	Target     string                `json:"target"`
 	Schema     *LQLSchemaDocument    `json:"schema,omitempty"`
+	SchemaID   string                `json:"schema_id,omitempty"`
+	SchemaJSON json.RawMessage       `json:"-"`
 	Scope      LQLScope              `json:"scope"`
 }
 
@@ -328,7 +330,7 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "lql_compiler_unavailable"})
 		return
 	}
-	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	cachedSchema, err := s.lqlCachedSchemaForConnection(req.Connection, connection)
 	if err != nil {
 		log.Error().Err(err).Str("request_id", requestID).Msg("failed to synthesize lql schema")
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
@@ -340,7 +342,9 @@ func (s *collectorState) HandleLQLQuery(w http.ResponseWriter, r *http.Request) 
 		Parameters: req.Parameters,
 		Limit:      probeLimit,
 		Target:     connection.Backend(),
-		Schema:     schemaDoc,
+		Schema:     cachedSchema.Document,
+		SchemaID:   cachedSchema.SchemaID,
+		SchemaJSON: cachedSchema.RawJSON,
 		Scope:      lqlScope,
 	})
 	if err != nil {

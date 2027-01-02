@@ -180,7 +180,7 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	ctx, cancel := database.BoundedContext(r.Context(), timeout)
 	defer cancel()
 	requestID := fmt.Sprintf("dbq_%d", time.Now().UTC().UnixNano())
-	schemaDoc, err := s.lqlSchemaForConnection(req.Connection, connection)
+	cachedSchema, err := s.lqlCachedSchemaForConnection(req.Connection, connection)
 	if err != nil {
 		log.Error().Err(err).Str("request_id", requestID).Str("connection", effectiveName).Msg("failed to synthesize lql schema")
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "invalid_schema_config"})
@@ -188,7 +188,8 @@ func (s *collectorState) HandleDatabaseQuery(w http.ResponseWriter, r *http.Requ
 	}
 	plan, err := s.lqlCompiler.Compile(ctx, LQLCompileRequest{
 		Source: query, Parameters: req.Parameters, Limit: req.Limit,
-		Target: connection.Backend(), Schema: schemaDoc,
+		Target: connection.Backend(), Schema: cachedSchema.Document,
+		SchemaID: cachedSchema.SchemaID, SchemaJSON: cachedSchema.RawJSON,
 		Scope: LQLScope{Collector: strings.TrimSpace(scope.Name), Environment: strings.TrimSpace(scope.Environment)},
 	})
 	if err != nil {

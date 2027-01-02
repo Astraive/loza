@@ -759,6 +759,8 @@ func TestLQLRequestLockedRejectsMismatchedReply(t *testing.T) {
 const lqlMockServerEnv = "LOZA_LQL_MOCK_STDIO"
 const lqlMockCompilerVersionEnv = "LOZA_LQL_MOCK_COMPILER_VERSION"
 const lqlMockHandshakeCrashEnv = "LOZA_LQL_MOCK_HANDSHAKE_CRASH"
+const lqlMockSchemaCacheEnv = "LOZA_LQL_MOCK_SCHEMA_CACHE"
+const lqlMockSchemaLogEnv = "LOZA_LQL_MOCK_SCHEMA_LOG"
 
 // init turns the test binary into a minimal LQL stdio subprocess when it is
 // re-executed with lqlMockServerEnv set. It speaks just enough of the protocol
@@ -775,8 +777,14 @@ func init() {
 
 func runLQLMockStdioServer() {
 	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	writer := bufio.NewWriter(os.Stdout)
 	var compileCount int
+	schemaCacheMode := strings.TrimSpace(os.Getenv(lqlMockSchemaCacheEnv))
+	schemaCacheEnabled := schemaCacheMode != ""
+	schemaLogPath := strings.TrimSpace(os.Getenv(lqlMockSchemaLogEnv))
+	cachedSchemas := make(map[string]bool)
+	evictedOnce := false
 	for scanner.Scan() {
 		var req struct {
 			ID     int64  `json:"id"`
@@ -785,6 +793,8 @@ func runLQLMockStdioServer() {
 				Query      string                `json:"query"`
 				Target     string                `json:"target"`
 				Parameters map[string]QueryValue `json:"parameters"`
+				Schema     json.RawMessage       `json:"schema"`
+				SchemaID   string                `json:"schema_id"`
 				Policy     map[string]any        `json:"policy"`
 				Scope      LQLScope              `json:"scope"`
 			} `json:"params"`
@@ -803,13 +813,17 @@ func runLQLMockStdioServer() {
 				_, _ = io.WriteString(os.Stderr, "handshake fatal stderr diagnostic\n")
 				os.Exit(2)
 			}
+			handshakeResult := map[string]any{
+				"compiler_version": os.Getenv(lqlMockCompilerVersionEnv),
+				"language_version": "0.1",
+				"protocol_version": 1,
+			}
+			if schemaCacheEnabled {
+				handshakeResult["capabilities"] = map[string]any{"schema_cache": true}
+			}
 			line, _ := json.Marshal(map[string]any{
-				"id": req.ID,
-				"result": map[string]any{
-					"compiler_version": os.Getenv(lqlMockCompilerVersionEnv),
-					"language_version": "0.1",
-					"protocol_version": 1,
-				},
+				"id":     req.ID,
+				"result": handshakeResult,
 			})
 			_, _ = writer.Write(line)
 			_ = writer.WriteByte('\n')
@@ -882,6 +896,59 @@ func runLQLMockStdioServer() {
 				_ = writer.WriteByte('\n')
 				_ = writer.Flush()
 			default:
+				hasInlineSchema := len(req.Params.Schema) > 0 && string(bytes.TrimSpace(req.Params.Schema)) != "null"
+				if schemaLogPath != "" {
+					if f, err := os.OpenFile(schemaLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+						entry, _ := json.Marshal(map[string]any{
+							"query":      req.Params.Query,
+							"schema_id":  req.Params.SchemaID,
+							"has_schema": hasInlineSchema,
+						})
+						_, _ = f.Write(append(entry, '\n'))
+						_ = f.Close()
+					}
+				}
+				if schemaCacheEnabled && req.Params.SchemaID != "" {
+					if hasInlineSchema {
+						cachedSchemas[req.Params.SchemaID] = true
+					} else {
+						if schemaCacheMode == "evict_once" && !evictedOnce && cachedSchemas[req.Params.SchemaID] {
+							delete(cachedSchemas, req.Params.SchemaID)
+							evictedOnce = true
+						}
+						if !cachedSchemas[req.Params.SchemaID] {
+							line, _ := json.Marshal(map[string]any{
+								"id": req.ID,
+								"error": map[string]any{
+									"code":    "unknown_schema_id",
+									"message": "unknown schema_id: " + req.Params.SchemaID,
+								},
+							})
+							_, _ = writer.Write(line)
+							_ = writer.WriteByte('\n')
+							_ = writer.Flush()
+							continue
+						}
+					}
+				}
+				if strings.HasPrefix(req.Params.Query, "from events | summarize") && strings.TrimSpace(req.Params.Scope.Collector) != "" {
+					line, _ := json.Marshal(map[string]any{
+						"id": req.ID,
+						"error": map[string]any{
+							"code":    "compile_failed",
+							"message": "LQL compilation failed",
+							"diagnostics": []map[string]any{{
+								"code":     "LQL102",
+								"severity": "error",
+								"message":  "unknown field 'collector'; fields are resolved only from the current stage",
+							}},
+						},
+					})
+					_, _ = writer.Write(line)
+					_ = writer.WriteByte('\n')
+					_ = writer.Flush()
+					continue
+				}
 				compileCount++
 				if strings.HasPrefix(req.Params.Query, "slow:") {
 					time.Sleep(200 * time.Millisecond)
@@ -2021,4 +2088,475 @@ func BenchmarkLQLStdioCompilerParallel(b *testing.B) {
 			b.StopTimer()
 		})
 	}
+}
+
+type mockSchemaLogEntry struct {
+	Query     string `json:"query"`
+	SchemaID  string `json:"schema_id"`
+	HasSchema bool   `json:"has_schema"`
+}
+
+func readMockSchemaLog(t *testing.T, path string) []mockSchemaLogEntry {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read mock schema log: %v", err)
+	}
+	var entries []mockSchemaLogEntry
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry mockSchemaLogEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("unmarshal mock schema log line %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func TestLQLPlanCacheKeyUsesPrecomputedSchemaIDAndSupportsUncachedFallback(t *testing.T) {
+	pool := &lqlStdioPool{protocol: 1, compiler: "0.5.1", language: "0.1"}
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"event_id": "event_id", "level": "level"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		t.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	keyA, ok := pool.planCacheKey("from events", LQLCompileRequest{
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+	})
+	if !ok {
+		t.Fatal("expected cacheable key with SchemaID")
+	}
+	if !strings.Contains(keyA, `"sid":"`+cached.SchemaID+`"`) {
+		t.Fatalf("expected sid in planCacheKey, got %s", keyA)
+	}
+	if strings.Contains(keyA, `"sc":`) {
+		t.Fatalf("expected planCacheKey with SchemaID to omit inline schema JSON, got %s", keyA)
+	}
+
+	keyB, ok := pool.planCacheKey("from events", LQLCompileRequest{
+		Target:   "duckdb",
+		Limit:    10,
+		SchemaID: "different-digest",
+	})
+	if !ok || keyA == keyB {
+		t.Fatalf("expected distinct cache keys for different schema_id values: %s vs %s", keyA, keyB)
+	}
+
+	// Direct uncached *LQLSchemaDocument fallback still produces a cacheable key with inline schema.
+	fallbackKey, ok := pool.planCacheKey("from events", LQLCompileRequest{
+		Target: "duckdb",
+		Limit:  10,
+		Schema: doc,
+	})
+	if !ok {
+		t.Fatal("expected cacheable fallback key for uncached Schema")
+	}
+	if !strings.Contains(fallbackKey, `"sc":`) {
+		t.Fatalf("expected inline sc in fallback planCacheKey, got %s", fallbackKey)
+	}
+}
+
+func TestLQLStdioWorkerSchemaCacheRegistersOnceAndOmitsOnSubsequentMissesAndScopeRetries(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "schema_log.ndjson")
+	t.Setenv(lqlMockSchemaCacheEnv, "1")
+	t.Setenv(lqlMockSchemaLogEnv, logPath)
+	compiler := newMockLQLStdioCompiler(t)
+
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"event_id": "event_id", "level": "level"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		t.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	// 1. First miss registers schema_id + inline schema.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | where level = \"error\"",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+		Scope:      LQLScope{Collector: "acme"},
+	}); err != nil {
+		t.Fatalf("compile 1: %v", err)
+	}
+
+	// 2. Second miss (different query) sends only schema_id, omitting inline schema.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | where level = \"warn\"",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+		Scope:      LQLScope{Collector: "acme"},
+	}); err != nil {
+		t.Fatalf("compile 2: %v", err)
+	}
+
+	// 3. Scope-rewrite retry (from events | summarize ...) omits inline schema on both attempts.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | summarize count()",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+		Scope:      LQLScope{Collector: "acme"},
+	}); err != nil {
+		t.Fatalf("compile 3 (scope retry): %v", err)
+	}
+
+	entries := readMockSchemaLog(t, logPath)
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 RPCs (1 + 1 + 2 scope retry), got %d: %#v", len(entries), entries)
+	}
+	if entries[0].SchemaID != cached.SchemaID || !entries[0].HasSchema {
+		t.Fatalf("RPC 1 = %#v, want schema_id + has_schema=true", entries[0])
+	}
+	for i := 1; i < len(entries); i++ {
+		if entries[i].SchemaID != cached.SchemaID || entries[i].HasSchema {
+			t.Fatalf("RPC %d = %#v, want schema_id + has_schema=false", i+1, entries[i])
+		}
+	}
+}
+
+func TestLQLStdioWorkerSchemaCacheEvictionRetriesOnceWithInlineSchema(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "schema_log.ndjson")
+	t.Setenv(lqlMockSchemaCacheEnv, "evict_once")
+	t.Setenv(lqlMockSchemaLogEnv, logPath)
+	compiler := newMockLQLStdioCompiler(t)
+
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"event_id": "event_id"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		t.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	// 1. Register schema.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | limit 1",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+	}); err != nil {
+		t.Fatalf("compile 1: %v", err)
+	}
+
+	// 2. Mock evicts schema -> returns unknown_schema_id -> worker transparently retries with inline schema.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | limit 2",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+	}); err != nil {
+		t.Fatalf("compile 2 after eviction should transparently succeed: %v", err)
+	}
+
+	// 3. Subsequent miss reuses the re-registered schema without inline payload.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | limit 3",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+	}); err != nil {
+		t.Fatalf("compile 3: %v", err)
+	}
+
+	entries := readMockSchemaLog(t, logPath)
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 RPCs (reg, evicted miss, retry reg, hit), got %d: %#v", len(entries), entries)
+	}
+	if !entries[0].HasSchema || entries[1].HasSchema || !entries[2].HasSchema || entries[3].HasSchema {
+		t.Fatalf("unexpected has_schema sequence: %#v", entries)
+	}
+}
+
+func TestLQLStdioWorkerRestartClearsRegisteredSchemas(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "schema_log.ndjson")
+	t.Setenv(lqlMockSchemaCacheEnv, "1")
+	t.Setenv(lqlMockSchemaLogEnv, logPath)
+	compiler := newMockLQLStdioCompiler(t)
+
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"event_id": "event_id"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		t.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | limit 1",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+	}); err != nil {
+		t.Fatalf("compile before crash: %v", err)
+	}
+
+	// Simulate worker crash and clear backoff so next call restarts immediately.
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{Source: "__crash__", Target: "duckdb", Limit: 10}); err == nil {
+		t.Fatal("expected error from __crash__")
+	}
+	compiler.workers[0].mu.Lock()
+	compiler.workers[0].restartNotBefore = time.Time{}
+	compiler.workers[0].mu.Unlock()
+
+	if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     "from events | limit 2",
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+	}); err != nil {
+		t.Fatalf("compile after worker restart: %v", err)
+	}
+
+	entries := readMockSchemaLog(t, logPath)
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 logged compiles, got %d: %#v", len(entries), entries)
+	}
+	if !entries[0].HasSchema || !entries[1].HasSchema {
+		t.Fatalf("expected worker restart to clear registeredSchemas and re-send inline schema: %#v", entries)
+	}
+}
+
+func TestLQLStdioWorkerBackwardCompatibleWithoutSchemaCacheCapability(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "schema_log.ndjson")
+	t.Setenv(lqlMockSchemaCacheEnv, "")
+	t.Setenv(lqlMockSchemaLogEnv, logPath)
+	compiler := newMockLQLStdioCompiler(t)
+
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "events",
+		EncryptRaw: true,
+		Schema:     map[string]string{"event_id": "event_id"},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		t.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	for _, q := range []string{"from events | limit 1", "from events | limit 2"} {
+		if _, err := compiler.Compile(context.Background(), LQLCompileRequest{
+			Source:     q,
+			Target:     "duckdb",
+			Limit:      10,
+			Schema:     cached.Document,
+			SchemaID:   cached.SchemaID,
+			SchemaJSON: cached.RawJSON,
+		}); err != nil {
+			t.Fatalf("compile %q without schema_cache capability: %v", q, err)
+		}
+	}
+
+	entries := readMockSchemaLog(t, logPath)
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 logged compiles, got %d: %#v", len(entries), entries)
+	}
+	for i, e := range entries {
+		if e.SchemaID != "" || !e.HasSchema {
+			t.Fatalf("RPC %d = %#v, want empty schema_id and has_schema=true for legacy LQL binary", i+1, e)
+		}
+	}
+}
+
+func TestLQLStdioEndToEndSchemaCacheWithRealLQLBinary(t *testing.T) {
+	binary := testLQLBinary(t)
+	cfg := testLQLConfig(t, binary)
+	cfg.lqlMaxConcurrent = 1
+	compiler, err := newLQLStdioCompiler(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("newLQLStdioCompiler: %v", err)
+	}
+	defer compiler.Close(context.Background())
+
+	if !compiler.workers[0].schemaCache {
+		t.Skip("LQL binary does not advertise schema_cache capability")
+	}
+
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:    "duckdb",
+		Table:      "cached_events",
+		EncryptRaw: true,
+		Schema: map[string]string{
+			"event_id":  "event_id",
+			"level":     "level",
+			"svc_col":   "service",
+			"collector": "collector",
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		t.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	// Register schema on first query.
+	plan1, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     `from events | where level = "error" | project event_id, service`,
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+		Scope:      LQLScope{Collector: "acme"},
+	})
+	if err != nil {
+		t.Fatalf("compile 1: %v", err)
+	}
+	if !strings.Contains(plan1.SQL, `"cached_events"`) || !strings.Contains(plan1.SQL, `"svc_col"`) {
+		t.Fatalf("unexpected plan1 SQL: %s", plan1.SQL)
+	}
+
+	// Second distinct query reuses cached schema by schema_id only.
+	plan2, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source:     `from events | summarize count() by service`,
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+		Scope:      LQLScope{Collector: "acme"},
+	})
+	if err != nil {
+		t.Fatalf("compile 2 (summarize scope retry): %v", err)
+	}
+	if !strings.Contains(plan2.SQL, `"cached_events"`) || !strings.Contains(plan2.SQL, `"svc_col"`) {
+		t.Fatalf("unexpected plan2 SQL: %s", plan2.SQL)
+	}
+
+	// Compare against uncached inline compilation to confirm exact semantic equivalence.
+	inlinePlan, err := compiler.Compile(context.Background(), LQLCompileRequest{
+		Source: `from events | summarize count() by service`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: doc,
+		Scope:  LQLScope{Collector: "acme"},
+	})
+	if err != nil {
+		t.Fatalf("inline compile: %v", err)
+	}
+	if plan2.SQL != inlinePlan.SQL || len(plan2.Args) != len(inlinePlan.Args) {
+		t.Fatalf("semantic mismatch:\ncached: %s (%v)\ninline: %s (%v)", plan2.SQL, plan2.Args, inlinePlan.SQL, inlinePlan.Args)
+	}
+}
+
+func BenchmarkLQLPlanCacheHit(b *testing.B) {
+	defaults := shippedCollectorDefaults(b)
+	cfg := withOwnershipProjections(runtimeConfigFromFile(defaults))
+	doc, err := buildLQLSchemaDocument(lqlSchemaInput{
+		Backend:     "duckdb",
+		Table:       cfg.duckDBTable,
+		RawColumn:   cfg.duckDBRawColumn,
+		StoreRaw:    cfg.duckDBStoreRaw,
+		EncryptRaw:  true,
+		Schema:      cfg.duckDBSchema,
+		ColumnTypes: cfg.duckDBColumnTypes,
+	})
+	if err != nil {
+		b.Fatalf("buildLQLSchemaDocument: %v", err)
+	}
+	cached, err := newCachedLQLSchema(doc)
+	if err != nil {
+		b.Fatalf("newCachedLQLSchema: %v", err)
+	}
+
+	compiler := newMockLQLStdioCompilerWithConcurrency(b, 1)
+	uncachedReq := LQLCompileRequest{
+		Source: `from events | where level = "error" | limit 10`,
+		Target: "duckdb",
+		Limit:  10,
+		Schema: doc,
+		Scope:  LQLScope{Collector: "acme", Environment: "prod"},
+	}
+	cachedReq := LQLCompileRequest{
+		Source:     `from events | where level = "error" | limit 10`,
+		Target:     "duckdb",
+		Limit:      10,
+		Schema:     cached.Document,
+		SchemaID:   cached.SchemaID,
+		SchemaJSON: cached.RawJSON,
+		Scope:      LQLScope{Collector: "acme", Environment: "prod"},
+	}
+
+	// Warm LRU plan cache for both requests.
+	if _, err := compiler.Compile(context.Background(), uncachedReq); err != nil {
+		b.Fatalf("warm uncached: %v", err)
+	}
+	if _, err := compiler.Compile(context.Background(), cachedReq); err != nil {
+		b.Fatalf("warm cached: %v", err)
+	}
+
+	b.Run("uncached_schema_marshal_per_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := compiler.Compile(context.Background(), uncachedReq); err != nil {
+				b.Fatalf("Compile: %v", err)
+			}
+		}
+	})
+
+	b.Run("cached_schema_id_per_hit", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := compiler.Compile(context.Background(), cachedReq); err != nil {
+				b.Fatalf("Compile: %v", err)
+			}
+		}
+	})
 }

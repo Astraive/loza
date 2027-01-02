@@ -159,6 +159,7 @@ type lqlPlanCacheKey struct {
 	Collector       string              `json:"co"`
 	Environment     string              `json:"e"`
 	Source          string              `json:"s"`
+	SchemaID        string              `json:"sid,omitempty"`
 	Schema          json.RawMessage     `json:"sc,omitempty"`
 	Parameters      []lqlCanonicalParam `json:"p,omitempty"`
 }
@@ -181,7 +182,9 @@ type lqlStdioWorker struct {
 	language           string
 	timeout            time.Duration
 	startupTimeout     time.Duration
-	schema             *LQLSchemaDocument
+	defaultSchema      *CachedLQLSchema
+	schemaCache        bool
+	registeredSchemas  map[string]struct{}
 	nextID             int64
 	restartFailures    uint
 	restartNotBefore   time.Time
@@ -263,7 +266,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 	if language == "" {
 		language = "0.1"
 	}
-	schema := buildCollectorLQLSchema(cfg, true)
+	defaultSchema, _ := newCachedLQLSchema(buildCollectorLQLSchema(cfg, true))
 	planCache, err := lru.New[string, ParameterizedPlan](defaultLQLPlanCacheSize)
 	if err != nil {
 		return nil, fmt.Errorf("initialize lql plan cache: %w", err)
@@ -283,7 +286,7 @@ func newLQLStdioCompiler(ctx context.Context, cfg collectorConfig) (*lqlStdioPoo
 			language:       language,
 			timeout:        compileTimeout,
 			startupTimeout: startup,
-			schema:         schema,
+			defaultSchema:  defaultSchema,
 		}
 		workers[i] = worker
 		wg.Add(1)
@@ -400,7 +403,11 @@ func (p *lqlStdioPool) planCacheKey(source string, req LQLCompileRequest) (strin
 		Environment:     req.Scope.Environment,
 		Source:          source,
 	}
-	if req.Schema != nil {
+	if req.SchemaID != "" {
+		key.SchemaID = req.SchemaID
+	} else if len(req.SchemaJSON) > 0 {
+		key.Schema = req.SchemaJSON
+	} else if req.Schema != nil {
 		encodedSchema, err := json.Marshal(req.Schema)
 		if err != nil {
 			return "", false
@@ -476,6 +483,8 @@ func (w *lqlStdioWorker) start(ctx context.Context) error {
 }
 
 func (w *lqlStdioWorker) startLocked(ctx context.Context) error {
+	w.schemaCache = false
+	w.registeredSchemas = nil
 	cmd := exec.Command(w.binary, "serve", "--stdio")
 	stderr := newBoundedBuffer(lqlMaxStderrBytes)
 	cmd.Stderr = stderr
@@ -507,6 +516,9 @@ func (w *lqlStdioWorker) startLocked(ctx context.Context) error {
 		CompilerVersion string `json:"compiler_version"`
 		LanguageVersion string `json:"language_version"`
 		ProtocolVersion int    `json:"protocol_version"`
+		Capabilities    struct {
+			SchemaCache bool `json:"schema_cache"`
+		} `json:"capabilities"`
 	}
 	if err := json.Unmarshal(response.Result, &result); err != nil {
 		_ = w.killLocked()
@@ -516,7 +528,73 @@ func (w *lqlStdioWorker) startLocked(ctx context.Context) error {
 		_ = w.killLocked()
 		return wrapLQLStderr(fmt.Errorf("lql version mismatch: protocol=%d compiler=%s language=%s", result.ProtocolVersion, result.CompilerVersion, result.LanguageVersion), stderr)
 	}
+	w.schemaCache = result.Capabilities.SchemaCache
+	if w.schemaCache {
+		w.registeredSchemas = make(map[string]struct{})
+	}
 	return nil
+}
+
+func (w *lqlStdioWorker) compileRequestLocked(
+	ctx context.Context,
+	query string,
+	target string,
+	parameters map[string]QueryValue,
+	limit int,
+	scope any,
+	schemaID string,
+	inlineSchema any,
+) (lqlRPCResponse, error) {
+	params := map[string]any{
+		"query":      query,
+		"target":     target,
+		"parameters": parameters,
+		"policy": map[string]any{
+			"allowed_sources": []string{"events"},
+			"max_result_rows": limit,
+			"max_complexity":  lqlDefaultMaxComplexity,
+			"max_parameters":  lqlDefaultMaxParameters,
+		},
+		"scope": scope,
+	}
+	sentInline := false
+	if w.schemaCache && schemaID != "" {
+		params["schema_id"] = schemaID
+		if _, registered := w.registeredSchemas[schemaID]; !registered && inlineSchema != nil {
+			params["schema"] = inlineSchema
+			sentInline = true
+		}
+	} else {
+		params["schema"] = inlineSchema
+	}
+
+	response, err := w.requestLocked(ctx, "compile", params)
+	if err != nil {
+		return response, err
+	}
+	if response.Error != nil &&
+		strings.TrimSpace(response.Error.Code) == "unknown_schema_id" &&
+		w.schemaCache &&
+		schemaID != "" &&
+		inlineSchema != nil &&
+		!sentInline {
+		delete(w.registeredSchemas, schemaID)
+		params["schema"] = inlineSchema
+		sentInline = true
+		response, err = w.requestLocked(ctx, "compile", params)
+		if err != nil {
+			return response, err
+		}
+	}
+	if w.schemaCache && schemaID != "" {
+		if response.Error == nil || (sentInline && response.Error.Code == "compile_failed" && isPostStageScopeDiagnostic(response.Error.Diagnostics)) {
+			if w.registeredSchemas == nil {
+				w.registeredSchemas = make(map[string]struct{})
+			}
+			w.registeredSchemas[schemaID] = struct{}{}
+		}
+	}
+	return response, nil
 }
 
 func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLCompileRequest) (ParameterizedPlan, error) {
@@ -531,26 +609,21 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 	if err := w.ensureStartedLocked(compileCtx); err != nil {
 		return ParameterizedPlan{}, NewLQLCompilerUnavailable(err)
 	}
-	var schema any
+	var schemaID string
+	var inlineSchema any
 	target := strings.ToLower(strings.TrimSpace(req.Target))
-	if req.Schema != nil {
-		schema = req.Schema
-	} else if (target == "" || target == "duckdb") && w.schema != nil {
-		schema = w.schema
+	if req.SchemaID != "" || len(req.SchemaJSON) > 0 || req.Schema != nil {
+		schemaID = req.SchemaID
+		if len(req.SchemaJSON) > 0 {
+			inlineSchema = req.SchemaJSON
+		} else if req.Schema != nil {
+			inlineSchema = req.Schema
+		}
+	} else if (target == "" || target == "duckdb") && w.defaultSchema != nil {
+		schemaID = w.defaultSchema.SchemaID
+		inlineSchema = w.defaultSchema.RawJSON
 	}
-	response, err := w.requestLocked(compileCtx, "compile", map[string]any{
-		"query":      source,
-		"target":     req.Target,
-		"parameters": req.Parameters,
-		"schema":     schema,
-		"policy": map[string]any{
-			"allowed_sources": []string{"events"},
-			"max_result_rows": req.Limit,
-			"max_complexity":  lqlDefaultMaxComplexity,
-			"max_parameters":  lqlDefaultMaxParameters,
-		},
-		"scope": req.Scope,
-	})
+	response, err := w.compileRequestLocked(compileCtx, source, req.Target, req.Parameters, req.Limit, req.Scope, schemaID, inlineSchema)
 	if err != nil {
 		if (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
 			!w.isReaderDoneLocked() &&
@@ -567,19 +640,7 @@ func (w *lqlStdioWorker) compile(ctx context.Context, source string, req LQLComp
 		if len(response.Error.Diagnostics) > 0 {
 			if isPostStageScopeDiagnostic(response.Error.Diagnostics) && strings.TrimSpace(req.Scope.Collector) != "" {
 				if scopedSource, scopedParams, ok := injectInitialStageScope(source, req.Parameters, req.Scope); ok {
-					retryResp, retryErr := w.requestLocked(compileCtx, "compile", map[string]any{
-						"query":      scopedSource,
-						"target":     req.Target,
-						"parameters": scopedParams,
-						"schema":     schema,
-						"policy": map[string]any{
-							"allowed_sources": []string{"events"},
-							"max_result_rows": req.Limit,
-							"max_complexity":  lqlDefaultMaxComplexity,
-							"max_parameters":  lqlDefaultMaxParameters,
-						},
-						"scope": nil,
-					})
+					retryResp, retryErr := w.compileRequestLocked(compileCtx, scopedSource, req.Target, scopedParams, req.Limit, nil, schemaID, inlineSchema)
 					if retryErr == nil && retryResp.Error == nil {
 						response = retryResp
 					} else if retryErr == nil && len(retryResp.Error.Diagnostics) > 0 {

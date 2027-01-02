@@ -138,6 +138,7 @@ type collectorConfig struct {
 	lqlStartupTimeout       time.Duration
 	lqlCompileTimeout       time.Duration
 	lqlMaxConcurrent        int
+	lqlSchemaCache          *lqlSchemaCache
 	duckDBRawColumn         string
 	duckDBStoreRaw          bool
 	duckDBCheckpointOnStop  bool
