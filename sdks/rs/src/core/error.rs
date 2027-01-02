@@ -7,7 +7,8 @@ use std::sync::Arc;
 pub const MAX_ERROR_STACK_LENGTH: usize = 16_384;
 
 /// Custom error extractor hook converting a `std::error::Error` into structured `ErrorInfo`.
-pub type ErrorExtractor = Arc<dyn Fn(&(dyn std::error::Error + 'static)) -> ErrorInfo + Send + Sync>;
+pub type ErrorExtractor =
+    Arc<dyn Fn(&(dyn std::error::Error + 'static)) -> ErrorInfo + Send + Sync>;
 
 /// Truncate an error stack string to at most `MAX_ERROR_STACK_LENGTH` UTF-8 bytes on a char boundary.
 pub fn truncate_error_stack(stack: &str) -> String {

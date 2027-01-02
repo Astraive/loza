@@ -899,9 +899,7 @@ fn behavioral_redaction_context_idempotency_error_config_flush_fixtures() {
                     .unwrap_or("frame\n");
                 info = info.with_stack(unit.repeat(repeat as usize));
             }
-            logger
-                .finish_error(&mut ctx, info)
-                .expect("finish_error");
+            logger.finish_error(&mut ctx, info).expect("finish_error");
         } else {
             logger
                 .finish_error(&mut ctx, err_msg)

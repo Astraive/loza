@@ -94,7 +94,10 @@ impl std::fmt::Debug for Config {
             .field("include_error_stack", &self.include_error_stack)
             .field(
                 "error_extractor",
-                &self.error_extractor.as_ref().map(|_| "Some(ErrorExtractor)"),
+                &self
+                    .error_extractor
+                    .as_ref()
+                    .map(|_| "Some(ErrorExtractor)"),
             )
             .field("panic_recovery", &self.panic_recovery)
             .field("security", &self.security)
@@ -543,10 +546,7 @@ impl Config {
         self
     }
 
-    pub fn with_error_extractor(
-        mut self,
-        extractor: crate::core::error::ErrorExtractor,
-    ) -> Self {
+    pub fn with_error_extractor(mut self, extractor: crate::core::error::ErrorExtractor) -> Self {
         self.error_extractor = Some(extractor);
         self
     }

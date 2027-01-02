@@ -195,11 +195,9 @@ fn finish_error_preserves_std_error_type_cause_and_respects_stack_toggle() {
 
     // With include_error_stack=true (default), logger.finish_error captures type, cause, and backtrace stack.
     let store_on = MemorySinkStore::default();
-    let logger_on = New(
-        Config::test("checkout")
-            .with_sink(SinkConfig::Memory(store_on.clone()))
-            .with_include_error_stack(true),
-    );
+    let logger_on = New(Config::test("checkout")
+        .with_sink(SinkConfig::Memory(store_on.clone()))
+        .with_include_error_stack(true));
     let mut ctx_on = logger_on.start_event(Params::new("payment.charge"));
     logger_on
         .finish_error(&mut ctx_on, &err)
@@ -224,11 +222,9 @@ fn finish_error_preserves_std_error_type_cause_and_respects_stack_toggle() {
 
     // With include_error_stack=false, error.stack is omitted while type and cause remain intact.
     let store_off = MemorySinkStore::default();
-    let logger_off = New(
-        Config::test("checkout")
-            .with_sink(SinkConfig::Memory(store_off.clone()))
-            .with_include_error_stack(false),
-    );
+    let logger_off = New(Config::test("checkout")
+        .with_sink(SinkConfig::Memory(store_off.clone()))
+        .with_include_error_stack(false));
     let mut ctx_off = logger_off.start_event(Params::new("payment.charge"));
     logger_off
         .finish_error(&mut ctx_off, &err)
@@ -267,18 +263,16 @@ fn multibyte_stack_truncation_and_custom_error_extractor() {
 
     let store = MemorySinkStore::default();
     let stack_for_extractor = multibyte_stack.clone();
-    let logger = New(
-        Config::test("checkout")
-            .with_sink(SinkConfig::Memory(store))
-            .with_include_error_stack(true)
-            .with_error_extractor(Arc::new(move |e| {
-                ErrorInfo::new("CustomExtracted", e.to_string())
-                    .with_code("CUSTOM_CODE")
-                    .with_retriable(true)
-                    .with_cause(e.source().map(|s| s.to_string()).unwrap_or_default())
-                    .with_stack(stack_for_extractor.clone())
-            })),
-    );
+    let logger = New(Config::test("checkout")
+        .with_sink(SinkConfig::Memory(store))
+        .with_include_error_stack(true)
+        .with_error_extractor(Arc::new(move |e| {
+            ErrorInfo::new("CustomExtracted", e.to_string())
+                .with_code("CUSTOM_CODE")
+                .with_retriable(true)
+                .with_cause(e.source().map(|s| s.to_string()).unwrap_or_default())
+                .with_stack(stack_for_extractor.clone())
+        })));
 
     let mut ctx = logger.start_event(Params::new("payment.charge"));
     logger
