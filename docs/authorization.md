@@ -8,14 +8,18 @@ LOZA uses Role-Based Access Control (RBAC) with Attribute-Based Access Control (
 
 ### Roles Matrix
 
-| Role | events:write | events:read | events:delete | logs:write | logs:read | traces:write | traces:read | metrics:write | metrics:read | heartbeat:write | schema:write | schema:read | pii_audit:read | status:read | project:admin |
-|------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `collector_ingest_public` | x | | | | | | | | | x | | | | | |
-| `collector_ingest_server` | x | | | x | | x | | x | | x | | | | | |
-| `collector_ingest_enterprise` | x | | | x | | x | | x | | x | | | | | |
-| `project_readonly` | | x | | | x | | x | | x | | | x | x | x | |
-| `project_operator` | | x | | x | | x | | x | | x | x | x | x | |
-| `project_admin` | | x | x | | x | | x | | x | | x | x | x | x | x |
+| Role | events:write | events:read | events:delete | logs:write | logs:read | logs:edit | logs:delete | traces:write | traces:read | metrics:write | metrics:read | heartbeat:write | schema:write | schema:read | pii_audit:read | status:read | project:admin |
+|------|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `collector_ingest_public` | x | | | | | | | | | | | x | | | | | |
+| `collector_ingest_server` | x | | | x | | | | x | | x | | x | | | | | |
+| `collector_ingest_enterprise` | x | | | x | | | | x | | x | | x | | | | | |
+| `project_readonly` | | x | | | x | | | | x | | x | | | x | x | x | |
+| `project_operator` | | x | | | x | | | | x | | x | | x | x | x | x | |
+| `project_admin` | | x | x | | x | | | | x | | x | | x | x | x | x | x |
+| `user` | | | | | x | | | | | | | | | | | | |
+| `client` | | | | x | x | | | | | | | | | | | | |
+| `admin` | | | | x | x | x | x | | | | | | | | | | |
+| `superadmin` | | | | x | x | x | x | | | | | | | | | | x |
 
 ### Role Definitions
 
@@ -36,9 +40,9 @@ For backend/server SDKs. Full ingest across all signal types.
 
 #### `collector_ingest_enterprise`
 
-For enterprise customers requiring full ingest with additional capabilities.
+For enterprise ingest deployments. In the Collector RBAC definition (`collector/internal/auth/roles.go`), this role currently grants the same permission bundle as `collector_ingest_server`.
 
-- **Permissions**: Same as `collector_ingest_server` + `profiles:write`, `attachments:write`
+- **Permissions**: `events:write`, `logs:write`, `traces:write`, `metrics:write`, `heartbeat:write`
 - **Key kind**: `sec`
 - **Requires**: mTLS or HMAC authentication
 
@@ -51,9 +55,9 @@ For dashboards, support tools, and read-only access to stored data.
 
 #### `project_operator`
 
-For DevOps and infrastructure automation. Read access plus schema management.
+For DevOps and infrastructure automation. Read access plus schema management, with no ingest write permissions.
 
-- **Permissions**: `project_readonly` + `schema:write`, including `status:read`
+- **Permissions**: `events:read`, `logs:read`, `traces:read`, `metrics:read`, `schema:write`, `schema:read`, `pii_audit:read`, `status:read`
 - **Key kind**: N/A (control plane keys)
 
 #### `project_admin`
@@ -63,6 +67,15 @@ Full administrative access. **Does NOT include ingest permissions** — ingest a
 - **Permissions**: `events:read`, `events:delete`, `logs:read`, `traces:read`, `metrics:read`, `schema:read`, `schema:write`, `pii_audit:read`, `status:read`, `project:admin`
 - **Key kind**: N/A (control plane keys)
 
+#### Log-Focused Roles (`user`, `client`, `admin`, `superadmin`)
+
+LOZA also defines four log-oriented RBAC roles used with `mode: private` and `mode: public` credentials (see [Authentication — RBAC roles and credential modes](authentication.md#rbac-roles-and-credential-modes)):
+
+- **`user`**: Read-only log access (`logs:read`). Allowed in `mode: private`.
+- **`client`**: Read and write log access (`logs:read`, `logs:write`). The only role permitted for `mode: public` credentials (which also require an origin allowlist); also allowed in `mode: private`.
+- **`admin`**: Full log lifecycle access (`logs:read`, `logs:write`, `logs:edit`, `logs:delete`). Allowed in `mode: private` only; never assign to browser-exposed credentials.
+- **`superadmin`**: All `admin` log permissions plus project administration (`logs:read`, `logs:write`, `logs:edit`, `logs:delete`, `project:admin`). Allowed in `mode: private` only; never assign to browser-exposed credentials.
+
 ## Permissions Reference
 
 | Permission | Description | Used By |
@@ -70,8 +83,10 @@ Full administrative access. **Does NOT include ingest permissions** — ingest a
 | `events:write` | Ingest events | Ingest SDKs |
 | `events:read` | Query/read events | CLI, dashboards |
 | `events:delete` | Delete events | Admin |
-| `logs:write` | Ingest logs | Ingest SDKs |
-| `logs:read` | Query/read logs | CLI, dashboards |
+| `logs:write` | Ingest logs | Ingest SDKs, `client`/`admin`/`superadmin` |
+| `logs:read` | Query/read logs | CLI, dashboards, `user`/`client`/`admin`/`superadmin` |
+| `logs:edit` | Edit logs | `admin`, `superadmin` |
+| `logs:delete` | Delete logs | `admin`, `superadmin` |
 | `traces:write` | Ingest traces | Ingest SDKs |
 | `traces:read` | Query/read traces | CLI, dashboards |
 | `metrics:write` | Ingest metrics | Ingest SDKs |
@@ -81,7 +96,7 @@ Full administrative access. **Does NOT include ingest permissions** — ingest a
 | `schema:read` | Read schemas | Dashboards |
 | `pii_audit:read` | Audit PII fields | Compliance tools |
 | `status:read` | Read collector `/status` | Project roles |
-| `project:admin` | Project-level admin | Admin panel |
+| `project:admin` | Project-level admin | Admin panel, `project_admin`, `superadmin` |
 
 ## ABAC Restrictions
 
@@ -130,25 +145,103 @@ Public keys (`lz_pub_*`) have forced restrictions that cannot be overridden:
 - Lower default rate limits
 - Smaller default payload limits
 
+## Collector-Scoped Routes and Global Operations
+
+Every Collector data route is registered under the canonical collector-scoped path `/collectors/{collector}/...`. Legacy root paths (such as `/events` or `/query`) are registered only when `auth.default_collector` is configured for migration compatibility.
+
+### `CollectorGrants`, `routePerm`, and `collectorPerm`
+
+Collector-scoped credentials attach `CollectorGrants` to `AuthContext`. Each `CollectorGrant` binds a principal to one collector slug, its permitted environments (`X-Loza-Env`), and explicit collector-scoped permissions.
+
+`BuildMux` (`collector/server/http/server.go`) evaluates two distinct permission parameters:
+
+- **Canonical routes (`/collectors/{collector}/...`)**: Evaluated by `collectorProtect` using **`collectorPerm`** against the principal's `CollectorGrants` (and, for role-bound credentials, the expanded role permissions). The legacy `routePerm` middleware is not applied on canonical routes.
+- **Legacy root routes (`/<route>`, when `default_collector` is set)**: Evaluated by both `protect` using **`routePerm`** (the historical RBAC permission vocabulary) and `collectorProtect` using **`collectorPerm`** in legacy compatibility mode.
+
+Because canonical collector grants use a narrower permission vocabulary (`events:read`, `events:write`, `events:delete`, `logs:write`, `traces:write`, `metrics:write`, `project:admin`), **`routePerm` and `collectorPerm` differ on 12 routes**:
+
+- Read-only status, validation, and schema inspection endpoints (`GET /status`, `POST /validate`, `GET /schema`, `GET /schema/fields`, `POST /schema/check`, `POST /schema/diff`, `GET /schema/blueprint`) require `status:read` or `schema:read` on legacy routes (`routePerm`) but `events:read` on canonical routes (`collectorPerm`).
+- Policy, triage write, schema publish, and PII audit endpoints (`PUT /error-groups/{fingerprint}/triage`, `POST /policy/validate`, `POST /schema/publish`, `POST /schema/blueprint`, `POST /audit/pii`) require `schema:write`, `schema:read`, or `pii_audit:read` on legacy routes (`routePerm`) but `project:admin` on canonical routes (`collectorPerm`).
+
+### Global-Only Operations (`scoped_operation_unsupported`)
+
+Eleven Collector operations affect process-wide state (sink testing, schema/blueprint publishing, replay, PII audit, retention, and DLQ management) and are registered via `globalRoute` in `collector/server/http/server.go` with matching handler guards in `collector/cmd/loza-collector/`:
+
+- Calling any global-only route on a canonical `/collectors/{collector}/...` path always returns **HTTP `400 Bad Request`** with `{"error":"scoped_operation_unsupported"}` (after `collectorProtect` runs).
+- Calling any global-only route on a legacy root path with a principal whose `AuthContext.CollectorGrants` is non-empty also returns **HTTP `400 Bad Request`** with `{"error":"scoped_operation_unsupported"}`.
+- To call a global-only operation, configure `auth.default_collector` (so legacy root routes are registered) and authenticate with an **unscoped** key (empty `CollectorGrants`) that holds the required legacy `routePerm`.
+
+```http
+HTTP/1.1 400 Bad Request
+Content-Type: application/json
+
+{"error":"scoped_operation_unsupported"}
+```
+
 ## Route-Level Permissions
 
-Each collector endpoint requires a specific permission:
+Each built-in Collector endpoint registered by `BuildMux` (`collector/server/http/server.go`) is listed below with its scope behavior, legacy `routePerm`, and canonical `collectorPerm`:
 
-| Route | Method | Permission | Description |
-|-------|--------|------------|-------------|
-| `/events` | `POST` | `events:write` | Ingest events |
-| `/query` | `POST` | `events:read` | Query events |
-| `/events` | `DELETE` | `events:delete` | Delete events |
-| `/otlp/logs` | `POST` | `logs:write` | Ingest logs |
-| `/tail` | `GET` | `events:read` | Tail live events |
-| `/schema/publish` | `POST` | `schema:write` | Publish schemas |
-| `/audit/pii` | `POST` | `pii_audit:read` | Audit PII fields |
-| `/dlq` | `GET` | `events:read` | List dead-letter queue |
-| `/dlq/replay` | `POST` | `events:write` | Replay from DLQ |
-| `/health` | `GET` | *(public)* | Health check |
-| `/readyz` | `GET` | *(public)* | Readiness check |
-| `/status` | `GET` | `status:read` | Collector status |
-| `/metrics` | `GET` | `events:read` | Prometheus metrics |
+- **`data`**: Available on `/collectors/{collector}<route>` (checked with `collectorPerm`) and on `<route>` when `default_collector` is configured (checked with `routePerm` + legacy `collectorPerm`).
+- **`global`**: Global-only operation. Returns HTTP `400` `{"error":"scoped_operation_unsupported"}` on `/collectors/{collector}<route>` and on `<route>` for principals with `CollectorGrants`. Requires an unscoped key on `<route>` with `routePerm`.
+- **`public`**: Unauthenticated root endpoint (never wrapped by auth middleware).
+- **`metrics`**: Root-only Prometheus metrics endpoint (protected with `routePerm` when enabled; not registered under `/collectors/{collector}/...`).
+
+| Route | Method | Scope | Legacy Permission (`routePerm`) | Canonical Permission (`collectorPerm`) | Description |
+|-------|--------|-------|---------------------------------|----------------------------------------|-------------|
+| `/events` | `POST` | `data` | `events:write` | `events:write` | Ingest events |
+| `/ingest` | `POST` | `data` | `events:write` | `events:write` | Ingest events (alias) |
+| `/events/batch` | `POST` | `data` | `events:write` | `events:write` | Ingest event batch |
+| `/events/ndjson` | `POST` | `data` | `events:write` | `events:write` | Ingest NDJSON events |
+| `/validate` | `POST` | `data` | `schema:read` | `events:read` | Validate event payloads against schema |
+| `/otlp/logs` | `POST` | `data` | `logs:write` | `logs:write` | Ingest OTLP logs (legacy path) |
+| `/v1/logs` | `POST` | `data` | `logs:write` | `logs:write` | Ingest OTLP logs |
+| `/v1/traces` | `POST` | `data` | `traces:write` | `traces:write` | Ingest OTLP traces |
+| `/v1/metrics` | `POST` | `data` | `metrics:write` | `metrics:write` | Ingest OTLP metrics |
+| `/health` | `GET` | `public` | *(public)* | *(public)* | Health check |
+| `/healthz` | `GET` | `public` | *(public)* | *(public)* | Health check alias |
+| `/ready` | `GET` | `public` | *(public)* | *(public)* | Readiness check |
+| `/readyz` | `GET` | `public` | *(public)* | *(public)* | Readiness check alias |
+| `/version` | `GET` | `public` | *(public)* | *(public)* | Collector version info |
+| `/status` | `GET` | `data` | `status:read` | `events:read` | Collector status |
+| `/sinks` | `GET` | `data` | `events:read` | `events:read` | List configured sinks |
+| `/sinks/{name}` | `GET` | `data` | `events:read` | `events:read` | Get sink status |
+| `/sinks/{name}/test` | `POST` | `global` | `events:write` | `events:write` | Test sink writeability (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/schema` | `GET` | `data` | `schema:read` | `events:read` | List registered schemas |
+| `/schema/fields` | `GET` | `data` | `schema:read` | `events:read` | List schema fields |
+| `/schema/check` | `POST` | `data` | `schema:read` | `events:read` | Check schema compatibility |
+| `/schema/diff` | `POST` | `data` | `schema:read` | `events:read` | Diff schema versions |
+| `/query` | `POST` | `data` | `events:read` | `events:read` | Query events |
+| `/lql/query` | `POST` | `data` | `events:read` | `events:read` | Execute LQL query |
+| `/database/connections` | `GET` | `data` | `events:read` | `events:read` | List database connections |
+| `/database/connections/{name}/test` | `POST` | `data` | `events:read` | `events:read` | Test database connection |
+| `/database/query` | `POST` | `data` | `events:read` | `events:read` | Execute database query |
+| `/schema/blueprint` | `GET` | `data` | `schema:read` | `events:read` | List schema blueprints |
+| `/error-groups/triage` | `GET` | `data` | `events:read` | `events:read` | List error-group triage entries |
+| `/error-groups/{fingerprint}/triage` | `PUT` | `data` | `schema:write` | `project:admin` | Upsert error-group triage entry |
+| `/tail` | `GET` | `data` | `events:read` | `events:read` | Tail live events |
+| `/schema/publish` | `POST` | `global` | `schema:write` | `project:admin` | Publish schema (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/schema/blueprint` | `POST` | `global` | `schema:write` | `project:admin` | Publish schema blueprint (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/replay` | `POST` | `global` | `events:write` | `events:write` | Replay events (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/audit/pii` | `POST` | `global` | `pii_audit:read` | `project:admin` | Audit PII fields (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/policy/validate` | `POST` | `data` | `schema:read` | `project:admin` | Validate governance policy |
+| `/retention/apply` | `POST` | `global` | `project:admin` | `project:admin` | Apply retention policy (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/keys` | `POST` | `data` | `project:admin` | `project:admin` | Create API key |
+| `/keys/{id}/revoke` | `POST` | `data` | `project:admin` | `project:admin` | Revoke API key |
+| `/keys/{id}` | `DELETE` | `data` | `project:admin` | `project:admin` | Revoke API key (DELETE alias) |
+| `/keys/{id}/rotate` | `POST` | `data` | `project:admin` | `project:admin` | Rotate API key |
+| `/events` | `DELETE` | `data` | `events:delete` | `events:delete` | Delete events |
+| `/events/by-tenant/{tenant_id}` | `DELETE` | `data` | `events:delete` | `events:delete` | Delete events by tenant |
+| `/events/by-user/{user_id}` | `DELETE` | `data` | `events:delete` | `events:delete` | Delete events by user |
+| `/events/{event_id}` | `DELETE` | `data` | `events:delete` | `events:delete` | Delete single event |
+| `/dlq` | `GET` | `global` | `events:read` | `events:read` | List dead-letter queue (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/dlq/replay` | `POST` | `global` | `events:write` | `events:write` | Replay all DLQ entries (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/dlq/{id}` | `GET` | `global` | `events:read` | `events:read` | Inspect DLQ entry (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/dlq/{id}/replay` | `POST` | `global` | `events:write` | `events:write` | Replay single DLQ entry (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/dlq/{id}` | `DELETE` | `global` | `events:delete` | `events:delete` | Delete DLQ entry (HTTP 400 `scoped_operation_unsupported` if scoped) |
+| `/ws/ticket` | `POST` | `data` | `events:read` | `events:read` | Issue WebSocket tail ticket |
+| `/ws/tail` | `GET` | `data` | `events:read` | `events:read` | WebSocket live tail stream (when WebSocket handler is enabled) |
+| `/metrics` | `GET` | `metrics` | `events:read` | *(root-only)* | Prometheus metrics (when metrics are enabled) |
 
 ## Default-Deny Rules
 

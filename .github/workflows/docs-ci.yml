@@ -15,6 +15,9 @@ on:
       - "collector/internal/config/schema.go"
       - "collector/internal/config/collector_docs_validation_test.go"
       - "collector/internal/config/sink_reference_docs_test.go"
+      - "collector/internal/auth/roles.go"
+      - "collector/server/http/server.go"
+      - "collector/server/http/auth_docs_validation_test.go"
       - "collector/cmd/loza-collector/config.go"
       - "collector/internal/metrics/names.go"
       - "collector/deploy/docker/docker-entrypoint.sh"
@@ -60,6 +63,9 @@ on:
       - "collector/internal/config/schema.go"
       - "collector/internal/config/collector_docs_validation_test.go"
       - "collector/internal/config/sink_reference_docs_test.go"
+      - "collector/internal/auth/roles.go"
+      - "collector/server/http/server.go"
+      - "collector/server/http/auth_docs_validation_test.go"
       - "collector/cmd/loza-collector/config.go"
       - "collector/internal/metrics/names.go"
       - "collector/deploy/docker/docker-entrypoint.sh"
@@ -161,3 +167,6 @@ jobs:
       - name: Validate collector YAML examples, env vars, metrics, and paths
         working-directory: collector
         run: go test -v ./internal/config -run 'TestCollectorDocs|TestSinkReferenceExamplesLoadThroughStrictConfigLoader'
+      - name: Validate authorization docs against RBAC roles and HTTP routes
+        working-directory: collector
+        run: go test -v ./server/http -run 'TestAuthorizationDocs'

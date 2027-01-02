@@ -35,12 +35,18 @@ A credentialed DSN places the Collector `key_id` and secret in URL userinfo and 
 Grant the minimum exact permission needed:
 
 - `events:write` for ingestion;
-- `events:read` for query, status, or tail access;
+- `events:read` for query, status (canonical), or tail access;
 - `events:delete` for destructive deletion workflows;
 - `schema:write` or `project:admin` for schema/admin operations;
-- separate permissions for logs or other event families when supported.
+- separate permissions for logs (`logs:read`, `logs:write`, `logs:edit`, `logs:delete`), traces (`traces:read`, `traces:write`), or metrics (`metrics:read`, `metrics:write`) when supported.
 
 Constrain credentials by collector, environment, service, origin/source IP, payload size, request rate, and event rate where supported. Public credentials require an origin allowlist and must not receive administrative roles. Never use a browser key for a server or query credential.
+
+### Canonical paths, `routePerm` vs `collectorPerm`, and global-only routes
+
+- **Canonical collector-scoped paths**: New clients should call `/collectors/{collector}/...` with `X-Loza-Env` and a credential whose `CollectorGrants` match the target collector, environment, and required canonical permission (`collectorPerm`). Legacy unscoped root paths (`/<route>`) are registered only when `auth.default_collector` is configured.
+- **`routePerm` vs `collectorPerm` differences**: Legacy root routes enforce `routePerm`, whereas canonical `/collectors/{collector}/...` routes enforce `collectorPerm` against `CollectorGrants`. Twelve routes use different permissions between the two modes — for example, `GET /status`, `POST /validate`, `GET /schema`, `GET /schema/fields`, `POST /schema/check`, `POST /schema/diff`, and `GET /schema/blueprint` require `status:read` or `schema:read` (`routePerm`) on legacy routes but `events:read` (`collectorPerm`) on canonical routes, while `PUT /error-groups/{fingerprint}/triage` and `POST /policy/validate` require `schema:write`/`schema:read` (`routePerm`) on legacy routes but `project:admin` (`collectorPerm`) on canonical routes.
+- **Global-only routes (`scoped_operation_unsupported`)**: Eleven process-wide operations (`POST /sinks/{name}/test`, `POST /schema/publish`, `POST /schema/blueprint`, `POST /replay`, `POST /audit/pii`, `POST /retention/apply`, `GET /dlq`, `POST /dlq/replay`, `GET /dlq/{id}`, `POST /dlq/{id}/replay`, `DELETE /dlq/{id}`) return **HTTP `400`** with `{"error":"scoped_operation_unsupported"}` whenever called on `/collectors/{collector}/...` or by any principal carrying `CollectorGrants`. Provision an unscoped key (empty `CollectorGrants`) and call the legacy root route for these operations. See `docs/authorization.md` for the full matrix and route table.
 
 ## Credential precedence
 
