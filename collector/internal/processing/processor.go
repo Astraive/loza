@@ -132,48 +132,12 @@ func (r *compiledPrivacyRuleSet) matchesWithParent(prefix, key string, parentPat
 	return false
 }
 
-func (r *compiledPrivacyRuleSet) matches(fieldPath, key string) bool {
-	if len(r.exactKeys) > 0 {
-		if _, ok := r.exactKeys[strings.ToLower(key)]; ok {
-			return true
-		}
-		// Match last segment of fieldPath if it differs from key (e.g., key
-		// contains '.' or a direct caller passed a distinct key).
-		if idx := strings.LastIndexByte(fieldPath, '.'); idx >= 0 {
-			lastSeg := fieldPath[idx+1:]
-			if lastSeg != key {
-				if _, ok := r.exactKeys[strings.ToLower(lastSeg)]; ok {
-					return true
-				}
-			}
-		}
-	}
-	if len(r.exactPaths) > 0 {
-		if _, ok := r.exactPaths[strings.ToLower(fieldPath)]; ok {
-			return true
-		}
-	}
-	for _, re := range r.wildcards {
-		if re.MatchString(fieldPath) {
-			return true
-		}
-	}
-	return false
-}
-
 type compiledPrivacyRules struct {
 	active        bool
 	allowlistMode bool
 	hasRules      bool
 	allowlist     compiledPrivacyRuleSet
 	blocklist     compiledPrivacyRuleSet
-}
-
-func (r *compiledPrivacyRules) shouldRedact(fieldPath, key string) bool {
-	if r.allowlistMode {
-		return !r.allowlist.matches(fieldPath, key)
-	}
-	return r.blocklist.matches(fieldPath, key)
 }
 
 type compiledRules struct {
@@ -2057,17 +2021,9 @@ func (p *Processor) redactPII(raw []byte) ([]byte, error) {
 	return result, nil
 }
 
-// redactMapInPlace recursively redacts sensitive fields in data without
+// redactMapInPlaceWithRules recursively redacts sensitive fields in data without
 // allocating copies of untouched maps or slices, returning true if any field
 // was modified.
-func (p *Processor) redactMapInPlace(data map[string]any, prefix string) bool {
-	rules := &p.getRules().privacy
-	if !rules.hasRules {
-		return false
-	}
-	return p.redactMapInPlaceWithRules(data, prefix, rules)
-}
-
 func (p *Processor) redactMapInPlaceWithRules(data map[string]any, prefix string, rules *compiledPrivacyRules) bool {
 	allowlistMode := rules.allowlistMode
 	var ruleSet *compiledPrivacyRuleSet
@@ -2137,15 +2093,7 @@ func (p *Processor) redactMapInPlaceWithRules(data map[string]any, prefix string
 	return modified
 }
 
-// redactArrayInPlace recursively redacts sensitive fields in an array in place.
-func (p *Processor) redactArrayInPlace(arr []any, prefix string) bool {
-	rules := &p.getRules().privacy
-	if !rules.hasRules {
-		return false
-	}
-	return p.redactArrayInPlaceWithRules(arr, prefix, rules)
-}
-
+// redactArrayInPlaceWithRules recursively redacts sensitive fields in an array in place.
 func (p *Processor) redactArrayInPlaceWithRules(arr []any, prefix string, rules *compiledPrivacyRules) bool {
 	modified := false
 	for _, item := range arr {
@@ -2160,15 +2108,6 @@ func (p *Processor) redactArrayInPlaceWithRules(arr []any, prefix string, rules 
 		}
 	}
 	return modified
-}
-
-// shouldRedactField determines if a field should be redacted
-func (p *Processor) shouldRedactField(fieldPath, key string) bool {
-	rules := &p.getRules().privacy
-	if !rules.hasRules {
-		return false
-	}
-	return rules.shouldRedact(fieldPath, key)
 }
 
 // matchesPattern checks if a field matches a redaction pattern
