@@ -65,3 +65,25 @@ func TestLoadPersistedSchemaRegistryRejectsPlaintextWhenEncrypted(t *testing.T) 
 		t.Fatal("loadPersistedSchemaRegistry accepted plaintext registry while encryption key configured")
 	}
 }
+
+func TestStoredSpoolLineBytesMatchesEncryptBlob(t *testing.T) {
+	sizes := []int{0, 1, 2, 3, 196574, 196575, 262144}
+	for _, size := range sizes {
+		plain := bytes.Repeat([]byte("a"), size)
+		enc, err := encryptBlob(plain, testBlobEncryptionKey)
+		if err != nil {
+			t.Fatalf("encryptBlob(size=%d): %v", size, err)
+		}
+		wantEncrypted := int64(len(append(enc, '\n')))
+		if got := storedSpoolLineBytes(int64(size), true); got != wantEncrypted {
+			t.Fatalf("storedSpoolLineBytes(%d, true) = %d, want %d", size, got, wantEncrypted)
+		}
+		wantPlain := int64(size + 1)
+		if got := storedSpoolLineBytes(int64(size), false); got != wantPlain {
+			t.Fatalf("storedSpoolLineBytes(%d, false) = %d, want %d", size, got, wantPlain)
+		}
+	}
+	if got := storedSpoolLineBytes(-5, false); got != 1 {
+		t.Fatalf("storedSpoolLineBytes(-5, false) = %d, want 1", got)
+	}
+}
