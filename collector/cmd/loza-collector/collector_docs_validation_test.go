@@ -177,7 +177,7 @@ func validateCollectorDocYAMLBlock(t *testing.T, relPath string, block docCodeBl
 	isFullLocalDev := relPath == "docs/configuration.md" &&
 		block.Section == "## Configuration Examples" &&
 		block.Subsection == "### Development (Local)"
-	isPartialFragment := !(relPath == "docs/configuration.md" && block.Section == "## Configuration Examples")
+	isPartialFragment := relPath != "docs/configuration.md" || block.Section != "## Configuration Examples"
 
 	if !isFullLocalDev {
 		injectReferencedSecrets(t, &fc, isPartialFragment)
