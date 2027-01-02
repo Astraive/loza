@@ -3,6 +3,8 @@ package storage
 import "github.com/astraive/loza/cortex/internal/models"
 
 const (
+	eventBatchChunkSize       = 500
+	duckDBEventBatchChunkSize = 25
 	graphBatchChunkSize       = 1000
 	duckDBGraphBatchChunkSize = 250
 	graphReadBatchChunkSize   = 500
@@ -62,6 +64,28 @@ func deduplicateNodesByID(nodes []*models.Node) []*models.Node {
 			continue
 		}
 		indexByID[node.ID] = len(out)
+		out = append(out, node)
+	}
+	return out
+}
+
+// deduplicateNodesByIDFirst removes nil entries and duplicate node IDs,
+// preserving the first occurrence for each ID so multi-row ON CONFLICT DO
+// NOTHING statements match sequential EnsureNode semantics.
+func deduplicateNodesByIDFirst(nodes []*models.Node) []*models.Node {
+	if len(nodes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(nodes))
+	out := make([]*models.Node, 0, len(nodes))
+	for _, node := range nodes {
+		if node == nil || node.ID == "" {
+			continue
+		}
+		if _, ok := seen[node.ID]; ok {
+			continue
+		}
+		seen[node.ID] = struct{}{}
 		out = append(out, node)
 	}
 	return out

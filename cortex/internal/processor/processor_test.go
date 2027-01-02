@@ -1893,3 +1893,194 @@ func BenchmarkProcessBatch500EventsDuckDB(b *testing.B) {
 		_ = stor.Close()
 	}
 }
+
+type batchEnsureGraphStore struct {
+	fakeGraphStoreForProcessor
+	ensureNodesCalls int
+	ensureNodeCalls  int
+	ensuredBatches   [][]*models.Node
+	ensureNodesErr   error
+}
+
+func (b *batchEnsureGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	b.ensureNodeCalls++
+	return b.fakeGraphStoreForProcessor.EnsureNode(ctx, node)
+}
+
+func (b *batchEnsureGraphStore) EnsureNodes(ctx context.Context, nodes []*models.Node) error {
+	b.ensureNodesCalls++
+	cp := make([]*models.Node, len(nodes))
+	copy(cp, nodes)
+	b.ensuredBatches = append(b.ensuredBatches, cp)
+	if b.ensureNodesErr != nil {
+		return b.ensureNodesErr
+	}
+	for _, n := range nodes {
+		if err := b.fakeGraphStoreForProcessor.EnsureNode(ctx, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type partialFailEnsureGraphStore struct {
+	fakeGraphStoreForProcessor
+	ensureNodeCalls int
+	failTargetID    string
+	failErr         error
+}
+
+func (p *partialFailEnsureGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
+	p.ensureNodeCalls++
+	if node != nil && node.ID == p.failTargetID {
+		return p.failErr
+	}
+	return p.fakeGraphStoreForProcessor.EnsureNode(ctx, node)
+}
+
+func TestCreateGraphNodesBatchUsesBatchEnsureNodes(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	t.Run("batches unique external link targets in single EnsureNodes call", func(t *testing.T) {
+		gs := &batchEnsureGraphStore{}
+		// Pre-populate an existing full node that must not be overwritten.
+		existingFull := &models.Node{
+			ID:         "ext-existing",
+			Type:       models.NodeTypeService,
+			Label:      "existing-real-node",
+			Attributes: map[string]interface{}{"real": true},
+		}
+		gs.nodes = append(gs.nodes, existingFull)
+
+		p := NewEventProcessor(&fakeEventStore{}, &fakeTopologyStoreForProcessor{}, gs)
+		events := []*models.Event{
+			{
+				ID:        "evt-1",
+				Timestamp: now,
+				Kind:      models.EventKindLog,
+				Service:   "checkout",
+				Links: []*models.EventLink{
+					{Type: string(models.EdgeTypeDependsOn), Target: "ext-1"},
+					{Type: string(models.EdgeTypeDependsOn), Target: "ext-existing"},
+					{Type: string(models.EdgeTypeDependsOn), Target: "evt-2"}, // in-batch target
+				},
+			},
+			{
+				ID:        "evt-2",
+				Timestamp: now,
+				Kind:      models.EventKindLog,
+				Service:   "checkout",
+				Links: []*models.EventLink{
+					{Type: string(models.EdgeTypeDependsOn), Target: "ext-1"}, // duplicate external target
+					{Type: string(models.EdgeTypeDependsOn), Target: "ext-2"},
+				},
+			},
+		}
+
+		if err := p.createGraphNodesBatch(ctx, events); err != nil {
+			t.Fatalf("createGraphNodesBatch: %v", err)
+		}
+		if gs.ensureNodesCalls != 1 {
+			t.Fatalf("EnsureNodes calls = %d, want 1", gs.ensureNodesCalls)
+		}
+		if gs.ensureNodeCalls != 0 {
+			t.Fatalf("EnsureNode fallback calls = %d, want 0", gs.ensureNodeCalls)
+		}
+		if len(gs.ensuredBatches[0]) != 3 {
+			t.Fatalf("EnsureNodes batch size = %d, want 3 unique external targets", len(gs.ensuredBatches[0]))
+		}
+		if gs.nodes[0].Label != "existing-real-node" || gs.nodes[0].Type != models.NodeTypeService {
+			t.Errorf("existing full node was overwritten: %#v", gs.nodes[0])
+		}
+	})
+
+	t.Run("filters failed external link edges when EnsureNodes returns an error", func(t *testing.T) {
+		ensureErr := errors.New("batch ensure failed")
+		gs := &batchEnsureGraphStore{ensureNodesErr: ensureErr}
+		p := NewEventProcessor(&fakeEventStore{}, &fakeTopologyStoreForProcessor{}, gs)
+
+		events := []*models.Event{
+			{
+				ID:        "evt-1",
+				Timestamp: now,
+				Kind:      models.EventKindLog,
+				Service:   "checkout",
+				Links: []*models.EventLink{
+					{Type: string(models.EdgeTypeDependsOn), Target: "ext-fail"},
+					{Type: string(models.EdgeTypeDependsOn), Target: "evt-2"},
+				},
+			},
+			{
+				ID:        "evt-2",
+				Timestamp: now,
+				Kind:      models.EventKindLog,
+				Service:   "checkout",
+			},
+		}
+
+		err := p.createGraphNodesBatch(ctx, events)
+		if !errors.Is(err, ensureErr) {
+			t.Fatalf("createGraphNodesBatch error = %v, want %v", err, ensureErr)
+		}
+		hasInBatchLink := false
+		for _, e := range gs.edges {
+			if e.ToNodeID == "ext-fail" {
+				t.Errorf("edge to failed external target %q should have been filtered out", e.ToNodeID)
+			}
+			if e.FromNodeID == "evt-1" && e.ToNodeID == "evt-2" {
+				hasInBatchLink = true
+			}
+		}
+		if !hasInBatchLink {
+			t.Errorf("in-batch link edge evt-1 -> evt-2 was unexpectedly filtered out")
+		}
+	})
+}
+
+func TestCreateGraphNodesBatchFallsBackToEnsureNodeOnPartialFailure(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	failErr := errors.New("ensure single node failed")
+
+	// partialFailEnsureGraphStore does NOT implement storage.BatchGraphEnsureStore.
+	gs := &partialFailEnsureGraphStore{
+		failTargetID: "ext-bad",
+		failErr:      failErr,
+	}
+	p := NewEventProcessor(&fakeEventStore{}, &fakeTopologyStoreForProcessor{}, gs)
+
+	events := []*models.Event{
+		{
+			ID:        "evt-1",
+			Timestamp: now,
+			Kind:      models.EventKindLog,
+			Service:   "checkout",
+			Links: []*models.EventLink{
+				{Type: string(models.EdgeTypeDependsOn), Target: "ext-good"},
+				{Type: string(models.EdgeTypeDependsOn), Target: "ext-bad"},
+			},
+		},
+	}
+
+	err := p.createGraphNodesBatch(ctx, events)
+	if !errors.Is(err, failErr) {
+		t.Fatalf("createGraphNodesBatch error = %v, want %v", err, failErr)
+	}
+	if gs.ensureNodeCalls != 2 {
+		t.Fatalf("EnsureNode fallback calls = %d, want 2", gs.ensureNodeCalls)
+	}
+
+	hasGoodEdge := false
+	for _, e := range gs.edges {
+		if e.ToNodeID == "ext-bad" {
+			t.Errorf("edge to failed target ext-bad should have been filtered out")
+		}
+		if e.ToNodeID == "ext-good" {
+			hasGoodEdge = true
+		}
+	}
+	if !hasGoodEdge {
+		t.Errorf("edge to succeeded target ext-good should have been preserved")
+	}
+}

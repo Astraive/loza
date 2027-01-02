@@ -91,6 +91,43 @@ func (s *VersionedGraphStore) EnsureNode(ctx context.Context, node *models.Node)
 	return nil
 }
 
+func (s *VersionedGraphStore) EnsureNodes(ctx context.Context, nodes []*models.Node) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	if ensureStore, ok := s.store.(storage.BatchGraphEnsureStore); ok {
+		if err := ensureStore.EnsureNodes(ctx, nodes); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		nextRev := s.revision.Load() + 1
+		s.revision.Store(nextRev)
+		s.mu.Unlock()
+		return nil
+	}
+
+	mutated := false
+	for _, node := range nodes {
+		if err := s.store.EnsureNode(ctx, node); err != nil {
+			if mutated {
+				s.mu.Lock()
+				nextRev := s.revision.Load() + 1
+				s.revision.Store(nextRev)
+				s.mu.Unlock()
+			}
+			return err
+		}
+		mutated = true
+	}
+	if mutated {
+		s.mu.Lock()
+		nextRev := s.revision.Load() + 1
+		s.revision.Store(nextRev)
+		s.mu.Unlock()
+	}
+	return nil
+}
+
 func (s *VersionedGraphStore) GetNode(ctx context.Context, id string) (*models.Node, error) {
 	return s.store.GetNode(ctx, id)
 }

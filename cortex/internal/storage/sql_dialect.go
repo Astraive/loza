@@ -11,13 +11,26 @@ import (
 type sqlDialect struct {
 	numberedPlaceholders     bool
 	quoteUserColumn          bool
+	eventBatchChunkSize      int
 	graphBatchChunkSize      int
 	updateNodeTypeOnConflict bool
 }
 
 var (
-	duckdbDialect   = sqlDialect{numberedPlaceholders: false, quoteUserColumn: false, graphBatchChunkSize: duckDBGraphBatchChunkSize, updateNodeTypeOnConflict: false}
-	postgresDialect = sqlDialect{numberedPlaceholders: true, quoteUserColumn: true, graphBatchChunkSize: graphBatchChunkSize, updateNodeTypeOnConflict: true}
+	duckdbDialect = sqlDialect{
+		numberedPlaceholders:     false,
+		quoteUserColumn:          false,
+		eventBatchChunkSize:      duckDBEventBatchChunkSize,
+		graphBatchChunkSize:      duckDBGraphBatchChunkSize,
+		updateNodeTypeOnConflict: false,
+	}
+	postgresDialect = sqlDialect{
+		numberedPlaceholders:     true,
+		quoteUserColumn:          true,
+		eventBatchChunkSize:      eventBatchChunkSize,
+		graphBatchChunkSize:      graphBatchChunkSize,
+		updateNodeTypeOnConflict: true,
+	}
 )
 
 func (d sqlDialect) nodeUpsertClause() string {
@@ -39,6 +52,53 @@ func (d sqlDialect) eventColumns() string {
 		return postgresEventCols
 	}
 	return duckdbEventCols
+}
+
+// appendValuesPlaceholders appends rowCount parenthesized value tuples with
+// colCount placeholders each to b using the dialect's native placeholder syntax
+// ('?' for DuckDB, '$1', '$2', ... for PostgreSQL).
+func (d sqlDialect) appendValuesPlaceholders(b *strings.Builder, rowCount, colCount int) {
+	if rowCount <= 0 || colCount <= 0 {
+		return
+	}
+	if !d.numberedPlaceholders {
+		var tuple strings.Builder
+		tuple.Grow(colCount*3 + 2)
+		tuple.WriteByte('(')
+		for c := 0; c < colCount; c++ {
+			if c > 0 {
+				tuple.WriteString(", ")
+			}
+			tuple.WriteByte('?')
+		}
+		tuple.WriteByte(')')
+		rowTuple := tuple.String()
+		for r := 0; r < rowCount; r++ {
+			if r > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(rowTuple)
+		}
+		return
+	}
+
+	var numBuf [20]byte
+	seq := 1
+	for r := 0; r < rowCount; r++ {
+		if r > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteByte('(')
+		for c := 0; c < colCount; c++ {
+			if c > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteByte('$')
+			b.Write(strconv.AppendInt(numBuf[:0], int64(seq), 10))
+			seq++
+		}
+		b.WriteByte(')')
+	}
 }
 
 // rebind converts canonical '?' placeholders into the active backend's
