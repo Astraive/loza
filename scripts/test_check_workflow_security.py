@@ -395,6 +395,49 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
         self.assertTrue(any("pip install" in f for f in findings), findings)
         self.assertTrue(any("go test" in f for f in findings), findings)
 
+    def test_write_job_with_docker_build_push_action_is_rejected(self) -> None:
+        workflow = (
+            "on:\n"
+            "  workflow_call:\n"
+            "    inputs:\n"
+            "      dry_run:\n"
+            "        type: boolean\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  publish:\n"
+            "    if: inputs.dry_run != true\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      packages: write\n"
+            "    steps:\n"
+            "      - name: Build and push image\n"
+            f"        uses: docker/build-push-action@{SHA}\n"
+        )
+        findings = check_file(workflow, "docker-write.yml")
+        self.assertTrue(
+            any(
+                "write-privileged job 'publish' runs 'docker/build-push-action'" in f
+                for f in findings
+            ),
+            findings,
+        )
+
+    def test_read_only_verify_job_with_docker_build_push_action_is_accepted(self) -> None:
+        workflow = (
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  verify:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "    steps:\n"
+            "      - name: Build image locally\n"
+            f"        uses: docker/build-push-action@{SHA}\n"
+        )
+        self.assertEqual(check_file(workflow, "docker-verify.yml"), [])
+
     def test_job_level_secret_env_is_rejected(self) -> None:
         workflow = (
             "on:\n"
@@ -570,7 +613,23 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
         publish = jobs["publish"]
         publish_write_scopes = {scope for _, scope, _ in publish.write_permissions}
         self.assertNotIn("security-events", publish_write_scopes)
+        self.assertIn("attestations", publish_write_scopes)
         publish_uses = [step.uses or "" for step in publish.steps]
+        self.assertFalse(
+            any(ref.startswith("docker/build-push-action@") for ref in publish_uses),
+            publish_uses,
+        )
+        self.assertTrue(
+            any(ref.startswith("actions/download-artifact@") for ref in publish_uses),
+            publish_uses,
+        )
+        self.assertTrue(
+            any(
+                ref.startswith("actions/attest-build-provenance@")
+                for ref in publish_uses
+            ),
+            publish_uses,
+        )
         self.assertFalse(
             any(ref.startswith("aquasecurity/trivy-action@") for ref in publish_uses),
             publish_uses,
@@ -581,6 +640,23 @@ class CheckWorkflowSecurityTests(unittest.TestCase):
                 for ref in publish_uses
             ),
             publish_uses,
+        )
+
+        # Re-introducing docker/build-push-action into publish must fail Rule 4.
+        mutated_build = docker_wf.replace(
+            "      - name: Download verified image archive\n",
+            f"      - name: Build image\n        uses: docker/build-push-action@{SHA}\n"
+            "      - name: Download verified image archive\n",
+            1,
+        )
+        self.assertNotEqual(mutated_build, docker_wf)
+        build_findings = check_file(mutated_build, "publish-docker.yml")
+        self.assertTrue(
+            any(
+                "write-privileged job 'publish' runs 'docker/build-push-action'" in f
+                for f in build_findings
+            ),
+            build_findings,
         )
 
         upload_sarif = jobs["upload-sarif"]

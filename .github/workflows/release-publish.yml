@@ -140,6 +140,7 @@ jobs:
       id-token: write
       security-events: write
       actions: read
+      attestations: write
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.docker_matrix) }}
