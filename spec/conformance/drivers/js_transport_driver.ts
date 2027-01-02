@@ -153,6 +153,7 @@ async function main(): Promise<void> {
     baseDelay: number;
     maxDelay: number;
     retries: number;
+    maxQueueSize: number;
   };
   (results as Record<string, unknown>).canonical_defaults = {
     ok: true,
@@ -163,6 +164,7 @@ async function main(): Promise<void> {
     base_delay_ms: defaultSink.baseDelay,
     max_delay_ms: defaultSink.maxDelay,
     max_retries: defaultSink.retries,
+    max_queue_size: defaultSink.maxQueueSize,
   };
 
   // 11. Timeout enforcement
@@ -238,6 +240,149 @@ async function main(): Promise<void> {
     });
     await sink.write(sampleEvent('empty.svc'));
     await sink.flush();
+  });
+
+  // 16. Default retries without manual override
+  results.default_retry_no_override = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/default-retry`,
+      service: 'checkout',
+    });
+    await sink.write(sampleEvent('default.retry'));
+    await sink.close();
+  });
+
+  // 17. Explicit zero retries disables retries
+  results.zero_retries_disabled = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/zero-retries`,
+      service: 'checkout',
+      batchSize: 1,
+      retries: 0,
+    });
+    await sink.write(sampleEvent('zero.retries'));
+  });
+
+  // 18. Non-JSON 429 retry
+  results.non_json_429_retry = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/non-json-429`,
+      service: 'checkout',
+      batchSize: 1,
+      retries: 2,
+      baseDelay: 10,
+      maxDelay: 50,
+    });
+    await sink.write(sampleEvent('nonjson.429'));
+    await sink.close();
+  });
+
+  // 19. Non-JSON 503 retry
+  results.non_json_503_retry = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/non-json-503`,
+      service: 'checkout',
+      batchSize: 1,
+      retries: 2,
+      baseDelay: 10,
+      maxDelay: 50,
+    });
+    await sink.write(sampleEvent('nonjson.503'));
+    await sink.close();
+  });
+
+  // 20. Post-close write at batch_size = 1
+  results.post_close_write_batch_one = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/post-close-1`,
+      service: 'checkout',
+      batchSize: 1,
+    });
+    await sink.close();
+    await sink.write(sampleEvent('post.close.1'));
+  });
+
+  // 21. Post-close write at batch_size > 1
+  results.post_close_write_batched = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/post-close-batched`,
+      service: 'checkout',
+      batchSize: 10,
+      flushIntervalMs: 60000,
+    });
+    await sink.close();
+    await sink.write(sampleEvent('post.close.batched'));
+  });
+
+  // 22. DropNewest overflow policy
+  results.overflow_drop_newest = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/drop-newest`,
+      service: 'checkout',
+      batchSize: 10,
+      flushIntervalMs: 60000,
+      maxQueueSize: 2,
+      overflowPolicy: 'drop-newest',
+    });
+    await sink.write(sampleEvent('n1'));
+    await sink.write(sampleEvent('n2'));
+    await sink.write(sampleEvent('n3'));
+    await sink.close();
+  });
+
+  // 23. Error overflow policy
+  results.overflow_error = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/overflow-error`,
+      service: 'checkout',
+      batchSize: 10,
+      flushIntervalMs: 60000,
+      maxQueueSize: 2,
+      overflowPolicy: 'error',
+    });
+    await sink.write(sampleEvent('e1'));
+    await sink.write(sampleEvent('e2'));
+    let errored = false;
+    try {
+      await sink.write(sampleEvent('e3'));
+    } catch {
+      errored = true;
+    }
+    if (!errored) {
+      throw new Error('expected overflowPolicy="error" to reject write when full');
+    }
+    await sink.close();
+  });
+
+  // 24. Block overflow policy
+  results.overflow_block = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/overflow-block`,
+      service: 'checkout',
+      batchSize: 10,
+      flushIntervalMs: 60000,
+      maxQueueSize: 2,
+      overflowPolicy: 'block',
+      blockTimeoutMs: 50,
+    });
+    await sink.write(sampleEvent('bk1'));
+    await sink.write(sampleEvent('bk2'));
+    await sink.write(sampleEvent('bk3'));
+    await sink.close();
+  });
+
+  // 25. Bounded jitter backoff
+  results.bounded_jitter = await runScenario(async () => {
+    const sink = new HTTPBatchSink({
+      endpoint: `${baseUrl}/v1/events/jitter`,
+      service: 'checkout',
+      batchSize: 1,
+      retries: 3,
+      baseDelay: 40,
+      maxDelay: 120,
+    });
+    await sink.write(sampleEvent('jitter.test'));
+    await sink.close();
   });
 
   process.stdout.write(JSON.stringify(results));

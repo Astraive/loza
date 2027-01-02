@@ -31,20 +31,22 @@ from ...core.http_client import (
     _validate_collector_endpoint,
 )
 from ...generated.spec_contract import (
+    CollectorResponse,
     DEFAULT_BASE_DELAY_MS,
     DEFAULT_BATCH_SIZE,
+    DEFAULT_BLOCK_TIMEOUT_MS,
     DEFAULT_COMPRESSION,
     DEFAULT_FLUSH_INTERVAL_MS,
     DEFAULT_MAX_DELAY_MS,
+    DEFAULT_MAX_QUEUE_SIZE,
     DEFAULT_MAX_RETRIES,
     DEFAULT_NDJSON,
     DEFAULT_TIMEOUT_MS,
+    OVERFLOW_POLICIES,
 )
 from ...version import SDK_VERSION
 
-DEFAULT_MAX_QUEUE_SIZE = 8192
-DEFAULT_BLOCK_TIMEOUT_MS = 1000
-VALID_OVERFLOW_POLICIES = {"drop-oldest", "drop-newest", "block"}
+VALID_OVERFLOW_POLICIES = OVERFLOW_POLICIES
 
 
 @dataclass(slots=True)
@@ -156,7 +158,7 @@ class HTTPBatchSink:
                 dropped = 0
             else:
                 dropped = len(combined) - self.max_queue_size
-                if self.overflow_policy == "drop-newest":
+                if self.overflow_policy in {"drop-newest", "error"}:
                     combined = combined[: self.max_queue_size]
                 else:
                     combined = combined[dropped:]
@@ -181,6 +183,9 @@ class HTTPBatchSink:
 
     def write(self, encoded: str) -> None:
         if self.batch_size <= 1:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("httpbatch sink is closed")
             batch = [encoded]
             try:
                 self.write_batch(batch)
@@ -193,6 +198,9 @@ class HTTPBatchSink:
             if self._closed:
                 raise RuntimeError("httpbatch sink is closed")
             if len(self._buffer) >= self.max_queue_size:
+                if self.overflow_policy == "error":
+                    self._record_drop_locked(1, "overflow")
+                    raise RuntimeError("httpbatch buffer is full")
                 if self.overflow_policy == "block":
                     deadline = time.monotonic() + (self.block_timeout_ms / 1000.0)
                     while len(self._buffer) >= self.max_queue_size and not self._closed:
@@ -268,7 +276,15 @@ class HTTPBatchSink:
                 try:
                     payload_dict, parsed = _parse_collector_response_body(raw)
                 except (json.JSONDecodeError, ValueError) as exc:
-                    raise RuntimeError(f"collector response decode failed: {exc}") from exc
+                    if 200 <= status < 300:
+                        raise RuntimeError(f"collector response decode failed: {exc}") from exc
+                    summary = raw.decode("utf-8", errors="replace").strip()[:512]
+                    payload_dict = {}
+                    parsed = CollectorResponse(
+                        status="rejected",
+                        rejected=1,
+                        error=summary or f"HTTP {status}",
+                    )
                 self._last_response = payload_dict or None
                 self._notify_collector_ack(parsed)
                 outcome, reason = _collector_response_outcome(status, parsed)

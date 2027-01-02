@@ -87,6 +87,11 @@ class MockCollectorServer:
             "/v1/events/ndjson",
             "/v1/events/batch",
             "/v1/events/drop-oldest",
+            "/v1/events/drop-newest",
+            "/v1/events/overflow-error",
+            "/v1/events/overflow-block",
+            "/v1/events/post-close-1",
+            "/v1/events/post-close-batched",
             "/v1/events/empty-service",
         ):
             accepted = 1
@@ -256,6 +261,86 @@ class MockCollectorServer:
 
         if path == "/v1/events/malformed-202":
             return 202, {"Content-Type": "application/json"}, b"not-json"
+
+        if path == "/v1/events/default-retry":
+            if attempt == 1:
+                body = json.dumps(
+                    {"request_id": "req-default-retry-1", "status": "rejected", "error": "temporarily_unavailable"}
+                ).encode("utf-8")
+                return 503, {"Content-Type": "application/json"}, body
+            body = json.dumps(
+                {
+                    "request_id": f"req-default-retry-{attempt}",
+                    "status": "accepted",
+                    "accepted": 1,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/zero-retries":
+            body = json.dumps(
+                {"request_id": f"req-zero-retries-{attempt}", "status": "rejected", "error": "temporarily_unavailable"}
+            ).encode("utf-8")
+            return 503, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/non-json-429":
+            if attempt == 1:
+                return (
+                    429,
+                    {"Content-Type": "text/html"},
+                    b"<html><body><h1>429 Too Many Requests</h1></body></html>",
+                )
+            body = json.dumps(
+                {
+                    "request_id": f"req-non-json-429-{attempt}",
+                    "status": "accepted",
+                    "accepted": 1,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/non-json-503":
+            if attempt == 1:
+                return (
+                    503,
+                    {"Content-Type": "text/html"},
+                    b"<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>",
+                )
+            body = json.dumps(
+                {
+                    "request_id": f"req-non-json-503-{attempt}",
+                    "status": "accepted",
+                    "accepted": 1,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
+
+        if path == "/v1/events/jitter":
+            if attempt <= 3:
+                body = json.dumps(
+                    {"request_id": f"req-jitter-{attempt}", "status": "rejected", "error": "temporarily_unavailable"}
+                ).encode("utf-8")
+                return 503, {"Content-Type": "application/json"}, body
+            body = json.dumps(
+                {
+                    "request_id": f"req-jitter-{attempt}",
+                    "status": "accepted",
+                    "accepted": 1,
+                    "rejected": 0,
+                    "invalid": 0,
+                    "acks": [],
+                }
+            ).encode("utf-8")
+            return 200, {"Content-Type": "application/json"}, body
 
         return 404, {"Content-Type": "application/json"}, b'{"error":"not_found"}'
 

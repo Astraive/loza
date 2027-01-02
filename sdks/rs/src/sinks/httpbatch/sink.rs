@@ -1,7 +1,8 @@
 use crate::config::{BackpressurePolicy, SinkConfig};
 use crate::generated::spec_contract::{
-    DEFAULT_BASE_DELAY_MS, DEFAULT_BATCH_SIZE, DEFAULT_COMPRESSION, DEFAULT_FLUSH_INTERVAL_MS,
-    DEFAULT_MAX_DELAY_MS, DEFAULT_MAX_RETRIES, DEFAULT_NDJSON, DEFAULT_TIMEOUT_MS,
+    DEFAULT_BASE_DELAY_MS, DEFAULT_BATCH_SIZE, DEFAULT_BLOCK_TIMEOUT_MS, DEFAULT_COMPRESSION,
+    DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_MAX_DELAY_MS, DEFAULT_MAX_QUEUE_SIZE, DEFAULT_MAX_RETRIES,
+    DEFAULT_NDJSON, DEFAULT_TIMEOUT_MS,
 };
 use crate::sink;
 use crate::sinks::httpbatch::HttpBatchSinkConfig;
@@ -10,9 +11,6 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-const DEFAULT_MAX_QUEUE_SIZE: usize = 8192;
-const DEFAULT_BLOCK_TIMEOUT_MS: u64 = 1000;
 
 struct BatchBuffer {
     events: VecDeque<String>,
@@ -515,6 +513,10 @@ impl HttpBatchSink {
         }
     }
 
+    pub fn max_queue_size(&self) -> usize {
+        self.max_queue_size
+    }
+
     pub fn queue_size(&self) -> usize {
         let (lock, _) = &*self.state;
         lock.lock().unwrap().events.len()
@@ -537,6 +539,12 @@ impl HttpBatchSink {
 
     pub fn write(&self, encoded: &str) -> io::Result<()> {
         if self.batch_size <= 1 {
+            {
+                let (lock, _) = &*self.state;
+                if lock.lock().unwrap().closed {
+                    return Err(io::Error::other("httpbatch sink is closed"));
+                }
+            }
             let batch = vec![encoded.to_string()];
             if let Err(err) = sink::write_batch_sink_with_delays(
                 &self.sink_config,

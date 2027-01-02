@@ -24,6 +24,7 @@ const maxHTTPTransportResponseBytes = 10 << 20
 type HTTPTransport struct {
 	client     *http.Client
 	maxRetries int
+	baseDelay  time.Duration
 	maxBackoff time.Duration
 	metrics    MetricsRecorder
 }
@@ -31,6 +32,8 @@ type HTTPTransport struct {
 // HTTPTransportConfig configures the HTTP transport.
 type HTTPTransportConfig struct {
 	MaxRetries        int
+	DisableRetries    bool
+	BaseDelay         time.Duration
 	MaxBackoff        time.Duration
 	Timeout           time.Duration
 	ConnectionTimeout time.Duration
@@ -41,17 +44,23 @@ type HTTPTransportConfig struct {
 // NewHTTPTransport creates a new HTTP transport with retry logic.
 func NewHTTPTransport(cfg HTTPTransportConfig) *HTTPTransport {
 	// Apply defaults
-	if cfg.MaxRetries == 0 {
-		cfg.MaxRetries = 3
+	maxRetries := cfg.MaxRetries
+	if cfg.DisableRetries || maxRetries < 0 {
+		maxRetries = 0
+	} else if maxRetries == 0 {
+		maxRetries = speccontract.DefaultMaxRetries
 	}
-	if cfg.MaxBackoff == 0 {
-		cfg.MaxBackoff = 30 * time.Second
+	if cfg.BaseDelay <= 0 {
+		cfg.BaseDelay = time.Duration(speccontract.DefaultBaseDelayMS) * time.Millisecond
 	}
-	if cfg.Timeout == 0 {
-		cfg.Timeout = 5 * time.Second
+	if cfg.MaxBackoff <= 0 {
+		cfg.MaxBackoff = time.Duration(speccontract.DefaultMaxDelayMS) * time.Millisecond
 	}
-	if cfg.ConnectionTimeout == 0 {
-		cfg.ConnectionTimeout = 5 * time.Second
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond
+	}
+	if cfg.ConnectionTimeout <= 0 {
+		cfg.ConnectionTimeout = cfg.Timeout
 	}
 
 	client := cfg.Client
@@ -74,7 +83,8 @@ func NewHTTPTransport(cfg HTTPTransportConfig) *HTTPTransport {
 
 	return &HTTPTransport{
 		client:     client,
-		maxRetries: cfg.MaxRetries,
+		maxRetries: maxRetries,
+		baseDelay:  cfg.BaseDelay,
 		maxBackoff: cfg.MaxBackoff,
 		metrics:    cfg.Metrics,
 	}
@@ -340,7 +350,10 @@ func (t *HTTPTransport) calculateBackoff(attempt int, retryAfter time.Duration) 
 	}
 
 	// Exponential backoff: base_delay * 2^attempt
-	baseDelay := time.Duration(speccontract.DefaultBaseDelayMS) * time.Millisecond
+	baseDelay := t.baseDelay
+	if baseDelay <= 0 {
+		baseDelay = time.Duration(speccontract.DefaultBaseDelayMS) * time.Millisecond
+	}
 	exponentialDelay := float64(baseDelay) * math.Pow(2, float64(attempt))
 
 	// Cap the exponential term before adding jitter. At high attempt counts
@@ -354,7 +367,7 @@ func (t *HTTPTransport) calculateBackoff(attempt int, retryAfter time.Duration) 
 	}
 
 	// Add jitter (±25% of the delay)
-	jitter := exponentialDelay * 0.25 * (rand.Float64()*2 - 1)
+	jitter := exponentialDelay * speccontract.BackoffJitterRatio * (rand.Float64()*2 - 1)
 	delayFloat := exponentialDelay + jitter
 
 	// Clamp to [0, maxBackoff] in float space before the duration conversion.
@@ -379,4 +392,27 @@ func (t *HTTPTransport) calculateBackoff(attempt int, retryAfter time.Duration) 
 // Client returns the underlying HTTP client.
 func (t *HTTPTransport) Client() *http.Client {
 	return t.client
+}
+
+// MaxRetries returns the configured retry budget.
+func (t *HTTPTransport) MaxRetries() int {
+	return t.maxRetries
+}
+
+// BaseDelay returns the configured base backoff delay.
+func (t *HTTPTransport) BaseDelay() time.Duration {
+	return t.baseDelay
+}
+
+// MaxBackoff returns the configured maximum backoff delay.
+func (t *HTTPTransport) MaxBackoff() time.Duration {
+	return t.maxBackoff
+}
+
+// Timeout returns the configured HTTP request timeout.
+func (t *HTTPTransport) Timeout() time.Duration {
+	if t.client != nil && t.client.Timeout > 0 {
+		return t.client.Timeout
+	}
+	return time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond
 }

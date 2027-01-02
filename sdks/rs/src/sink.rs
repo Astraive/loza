@@ -581,12 +581,46 @@ fn classify_collector_response(status: u16, raw: &str) -> Result<(), CollectorOu
         }
         return Err(CollectorOutcome::Permanent(format!("status={status}")));
     }
-    let parsed_value: Value = serde_json::from_str(trimmed).map_err(|err| {
-        CollectorOutcome::Permanent(format!("collector response decode failed: {err}"))
-    })?;
-    let ack = parse_collector_response_value(&parsed_value).map_err(|err| {
-        CollectorOutcome::Permanent(format!("collector response decode failed: {err}"))
-    })?;
+    let parsed_value: Value = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(err) => {
+            if (200..300).contains(&status) {
+                return Err(CollectorOutcome::Permanent(format!(
+                    "collector response decode failed: {err}"
+                )));
+            }
+            let snippet: String = trimmed.chars().take(512).collect();
+            if spec_contract::RETRYABLE_HTTP_STATUSES.contains(&status) {
+                return Err(CollectorOutcome::Retryable(
+                    format!("status={status}: {snippet}"),
+                    None,
+                ));
+            }
+            return Err(CollectorOutcome::Permanent(format!(
+                "status={status}: {snippet}"
+            )));
+        }
+    };
+    let ack = match parse_collector_response_value(&parsed_value) {
+        Ok(ack) => ack,
+        Err(err) => {
+            if (200..300).contains(&status) {
+                return Err(CollectorOutcome::Permanent(format!(
+                    "collector response decode failed: {err}"
+                )));
+            }
+            let snippet: String = trimmed.chars().take(512).collect();
+            if spec_contract::RETRYABLE_HTTP_STATUSES.contains(&status) {
+                return Err(CollectorOutcome::Retryable(
+                    format!("status={status}: {snippet}"),
+                    None,
+                ));
+            }
+            return Err(CollectorOutcome::Permanent(format!(
+                "status={status}: {snippet}"
+            )));
+        }
+    };
     let body_retry_after = ack.retry_after_ms.map(Duration::from_millis);
 
     match spec_contract::classify_collector_response(status, &ack) {

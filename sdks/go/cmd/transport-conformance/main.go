@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/astraive/loza/sdks/go/src/core"
-	speccontract "github.com/astraive/loza/spec/generated/go/contract"
 )
 
 type scenarioResult struct {
@@ -21,6 +20,7 @@ type scenarioResult struct {
 	BaseDelayMS     int64  `json:"base_delay_ms,omitempty"`
 	MaxDelayMS      int64  `json:"max_delay_ms,omitempty"`
 	MaxRetries      int    `json:"max_retries,omitempty"`
+	MaxQueueSize    int    `json:"max_queue_size,omitempty"`
 }
 
 func sampleEvent(name string) []byte {
@@ -89,12 +89,11 @@ func main() {
 	// 3. 429 retry with Retry-After and retry_after_ms clamped to maxDelay (4 attempts total)
 	results["retry_429_clamped"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/retry-429",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 3,
-				MaxBackoff: 25 * time.Millisecond,
-			}),
+			Endpoint:   baseURL + "/v1/events/retry-429",
+			Service:    "checkout",
+			MaxRetries: 3,
+			BaseDelay:  5 * time.Millisecond,
+			MaxBackoff: 25 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -106,12 +105,11 @@ func main() {
 	// 4. 207 retryable ack succeeds on retry
 	results["retry_207_ack"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/retry-207",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 3,
-				MaxBackoff: 25 * time.Millisecond,
-			}),
+			Endpoint:   baseURL + "/v1/events/retry-207",
+			Service:    "checkout",
+			MaxRetries: 3,
+			BaseDelay:  5 * time.Millisecond,
+			MaxBackoff: 25 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -125,13 +123,12 @@ func main() {
 	// 5. Connection-refused retry
 	results["conn_refused_retry"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: deadURL,
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 2,
-				MaxBackoff: 30 * time.Millisecond,
-				Timeout:    500 * time.Millisecond,
-			}),
+			Endpoint:   deadURL,
+			Service:    "checkout",
+			MaxRetries: 2,
+			BaseDelay:  15 * time.Millisecond,
+			MaxBackoff: 30 * time.Millisecond,
+			Timeout:    500 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -143,12 +140,11 @@ func main() {
 	// 6. Partial with invalid > 0 fails permanently
 	results["partial_invalid_permanent"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/partial-invalid",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 3,
-				MaxBackoff: 25 * time.Millisecond,
-			}),
+			Endpoint:   baseURL + "/v1/events/partial-invalid",
+			Service:    "checkout",
+			MaxRetries: 3,
+			BaseDelay:  5 * time.Millisecond,
+			MaxBackoff: 25 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -160,12 +156,11 @@ func main() {
 	// 7. Partial with quarantined-only succeeds
 	results["partial_quarantined_success"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/partial-quarantined",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 3,
-				MaxBackoff: 25 * time.Millisecond,
-			}),
+			Endpoint:   baseURL + "/v1/events/partial-quarantined",
+			Service:    "checkout",
+			MaxRetries: 3,
+			BaseDelay:  5 * time.Millisecond,
+			MaxBackoff: 25 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -179,12 +174,11 @@ func main() {
 	// 8. Malformed 202 response fails
 	results["malformed_202_failure"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/malformed-202",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 1,
-				MaxBackoff: 25 * time.Millisecond,
-			}),
+			Endpoint:   baseURL + "/v1/events/malformed-202",
+			Service:    "checkout",
+			MaxRetries: 1,
+			BaseDelay:  5 * time.Millisecond,
+			MaxBackoff: 25 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -214,7 +208,6 @@ func main() {
 	})
 
 	// 10. Canonical defaults
-	defaultCfg := core.Dev()
 	defaultSink, defaultSinkErr := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
 		Endpoint: baseURL + "/v1/events/default",
 		Service:  "checkout",
@@ -226,37 +219,37 @@ func main() {
 			BatchSize() int
 			FlushInterval() time.Duration
 			Timeout() time.Duration
+			MaxBufferSize() int
+			MaxRetries() int
+			BaseDelay() time.Duration
+			MaxBackoff() time.Duration
 		}
-		bs := defaultCfg.BatchSize
-		fi := defaultCfg.FlushInterval.Milliseconds()
-		to := defaultCfg.Timeout.Milliseconds()
-		if d, ok := defaultSink.(batchDefaults); ok {
-			bs = d.BatchSize()
-			fi = d.FlushInterval().Milliseconds()
-			to = d.Timeout().Milliseconds()
-		}
+		d, ok := defaultSink.(batchDefaults)
 		_ = defaultSink.Close(ctx)
-		results["canonical_defaults"] = scenarioResult{
-			OK:              true,
-			BatchSize:       bs,
-			FlushIntervalMS: fi,
-			TimeoutMS:       to,
-			BaseDelayMS:     int64(speccontract.DefaultBaseDelayMS),
-			MaxDelayMS:      defaultCfg.MaxBackoff.Milliseconds(),
-			MaxRetries:      defaultCfg.MaxRetries,
+		if !ok {
+			results["canonical_defaults"] = scenarioResult{OK: false, Error: "sink does not expose default getters"}
+		} else {
+			results["canonical_defaults"] = scenarioResult{
+				OK:              true,
+				BatchSize:       d.BatchSize(),
+				FlushIntervalMS: d.FlushInterval().Milliseconds(),
+				TimeoutMS:       d.Timeout().Milliseconds(),
+				BaseDelayMS:     d.BaseDelay().Milliseconds(),
+				MaxDelayMS:      d.MaxBackoff().Milliseconds(),
+				MaxRetries:      d.MaxRetries(),
+				MaxQueueSize:    d.MaxBufferSize(),
+			}
 		}
 	}
 
-	// 11. Timeout enforcement (100ms timeout with 1 retry and 10ms max backoff aborts well before 500ms)
+	// 11. Timeout enforcement (100ms timeout with 0 retries aborts well before 500ms)
 	results["timeout_enforcement"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/slow",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 1,
-				MaxBackoff: 10 * time.Millisecond,
-				Timeout:    100 * time.Millisecond,
-			}),
+			Endpoint:       baseURL + "/v1/events/slow",
+			Service:        "checkout",
+			BatchSize:      1,
+			DisableRetries: true,
+			Timeout:        100 * time.Millisecond,
 		})
 		if err != nil {
 			return err
@@ -268,11 +261,10 @@ func main() {
 	// 12. Default base backoff timing (~100ms)
 	results["default_base_backoff"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint: baseURL + "/v1/events/retry-backoff",
-			Service:  "checkout",
-			Transport: core.NewHTTPTransport(core.HTTPTransportConfig{
-				MaxRetries: 1,
-			}),
+			Endpoint:   baseURL + "/v1/events/retry-backoff",
+			Service:    "checkout",
+			BatchSize:  1,
+			MaxRetries: 1,
 		})
 		if err != nil {
 			return err
@@ -286,11 +278,12 @@ func main() {
 	// 13. DropOldest eviction (capacity 2 with d1, d2, d3 delivers d2, d3)
 	results["drop_oldest_eviction"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint:      baseURL + "/v1/events/drop-oldest",
-			Service:       "checkout",
-			BatchSize:     10,
-			FlushInterval: time.Hour,
-			MaxBufferSize: 2,
+			Endpoint:       baseURL + "/v1/events/drop-oldest",
+			Service:        "checkout",
+			BatchSize:      10,
+			FlushInterval:  time.Hour,
+			MaxBufferSize:  2,
+			OverflowPolicy: "drop-oldest",
 		})
 		if err != nil {
 			return err
@@ -306,11 +299,12 @@ func main() {
 	// 14. Bounded failed-batch requeuing
 	results["bounded_requeue"] = runScenario(func() error {
 		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
-			Endpoint:      baseURL + "/v1/events/fail-then-ok",
-			Service:       "checkout",
-			BatchSize:     10,
-			FlushInterval: time.Hour,
-			MaxBufferSize: 2,
+			Endpoint:       baseURL + "/v1/events/fail-then-ok",
+			Service:        "checkout",
+			BatchSize:      10,
+			FlushInterval:  time.Hour,
+			MaxBufferSize:  2,
+			DisableRetries: true,
 		})
 		if err != nil {
 			return err
@@ -334,6 +328,194 @@ func main() {
 			return err
 		}
 		if err := sink.WriteEvent(ctx, sampleEvent("empty.svc"), nil); err != nil {
+			return err
+		}
+		return sink.Close(ctx)
+	})
+
+	// 16. Default retries without manual transport override
+	results["default_retry_no_override"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint: baseURL + "/v1/events/default-retry",
+			Service:  "checkout",
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("default.retry"), nil); err != nil {
+			return err
+		}
+		return sink.Close(ctx)
+	})
+
+	// 17. Explicit zero retries disables retries
+	results["zero_retries_disabled"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:       baseURL + "/v1/events/zero-retries",
+			Service:        "checkout",
+			BatchSize:      1,
+			DisableRetries: true,
+		})
+		if err != nil {
+			return err
+		}
+		err = sink.WriteEvent(ctx, sampleEvent("zero.retries"), nil)
+		return err
+	})
+
+	// 18. Non-JSON 429 retry
+	results["non_json_429_retry"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:   baseURL + "/v1/events/non-json-429",
+			Service:    "checkout",
+			BatchSize:  1,
+			MaxRetries: 2,
+			BaseDelay:  10 * time.Millisecond,
+			MaxBackoff: 50 * time.Millisecond,
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("nonjson.429"), nil); err != nil {
+			return err
+		}
+		return sink.Close(ctx)
+	})
+
+	// 19. Non-JSON 503 retry
+	results["non_json_503_retry"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:   baseURL + "/v1/events/non-json-503",
+			Service:    "checkout",
+			BatchSize:  1,
+			MaxRetries: 2,
+			BaseDelay:  10 * time.Millisecond,
+			MaxBackoff: 50 * time.Millisecond,
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("nonjson.503"), nil); err != nil {
+			return err
+		}
+		return sink.Close(ctx)
+	})
+
+	// 20. Post-close write at batch_size = 1
+	results["post_close_write_batch_one"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:  baseURL + "/v1/events/post-close-1",
+			Service:   "checkout",
+			BatchSize: 1,
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.Close(ctx); err != nil {
+			return err
+		}
+		return sink.WriteEvent(ctx, sampleEvent("post.close.1"), nil)
+	})
+
+	// 21. Post-close write at batch_size > 1
+	results["post_close_write_batched"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:      baseURL + "/v1/events/post-close-batched",
+			Service:       "checkout",
+			BatchSize:     10,
+			FlushInterval: time.Hour,
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.Close(ctx); err != nil {
+			return err
+		}
+		return sink.WriteEvent(ctx, sampleEvent("post.close.batched"), nil)
+	})
+
+	// 22. DropNewest overflow policy
+	results["overflow_drop_newest"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:       baseURL + "/v1/events/drop-newest",
+			Service:        "checkout",
+			BatchSize:      10,
+			FlushInterval:  time.Hour,
+			MaxBufferSize:  2,
+			OverflowPolicy: "drop-newest",
+		})
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"n1", "n2", "n3"} {
+			if err := sink.WriteEvent(ctx, sampleEvent(name), nil); err != nil {
+				return err
+			}
+		}
+		return sink.Close(ctx)
+	})
+
+	// 23. Error overflow policy
+	results["overflow_error"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:       baseURL + "/v1/events/overflow-error",
+			Service:        "checkout",
+			BatchSize:      10,
+			FlushInterval:  time.Hour,
+			MaxBufferSize:  2,
+			OverflowPolicy: "error",
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("e1"), nil); err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("e2"), nil); err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("e3"), nil); err == nil {
+			return fmt.Errorf("expected overflow_policy='error' to reject write when full")
+		}
+		return sink.Close(ctx)
+	})
+
+	// 24. Block overflow policy
+	results["overflow_block"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:       baseURL + "/v1/events/overflow-block",
+			Service:        "checkout",
+			BatchSize:      10,
+			FlushInterval:  time.Hour,
+			MaxBufferSize:  2,
+			OverflowPolicy: "block",
+			BlockTimeout:   50 * time.Millisecond,
+		})
+		if err != nil {
+			return err
+		}
+		for _, name := range []string{"bk1", "bk2", "bk3"} {
+			if err := sink.WriteEvent(ctx, sampleEvent(name), nil); err != nil {
+				return err
+			}
+		}
+		return sink.Close(ctx)
+	})
+
+	// 25. Bounded jitter backoff
+	results["bounded_jitter"] = runScenario(func() error {
+		sink, err := core.HTTPBatchSink(core.HTTPBatchSinkConfig{
+			Endpoint:   baseURL + "/v1/events/jitter",
+			Service:    "checkout",
+			BatchSize:  1,
+			MaxRetries: 3,
+			BaseDelay:  40 * time.Millisecond,
+			MaxBackoff: 120 * time.Millisecond,
+		})
+		if err != nil {
+			return err
+		}
+		if err := sink.WriteEvent(ctx, sampleEvent("jitter.test"), nil); err != nil {
 			return err
 		}
 		return sink.Close(ctx)

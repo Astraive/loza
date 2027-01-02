@@ -46,6 +46,9 @@ const (
 \tDefaultBaseDelayMS     = {contract["transport"]["default_base_delay_ms"]}
 \tDefaultMaxDelayMS      = {contract["transport"]["default_max_delay_ms"]}
 \tDefaultTimeoutMS       = {contract["transport"]["default_timeout_ms"]}
+\tDefaultMaxQueueSize    = {contract["transport"]["default_max_queue_size"]}
+\tDefaultBlockTimeoutMS  = {contract["transport"]["default_block_timeout_ms"]}
+\tBackoffJitterRatio     = {contract["transport"]["backoff_jitter_ratio"]}
 )
 
 var rfc3339Pattern = regexp.MustCompile(`^(\\d{{4}}-\\d{{2}}-\\d{{2}}T\\d{{2}}:\\d{{2}}:\\d{{2}}(?:\\.\\d+)?(?:Z|[+-]\\d{{2}}:\\d{{2}}))$`)
@@ -131,6 +134,7 @@ var AllowedEventStates = set({_go_list(enums["event_states"])})
 var AllowedSourceSDKs = set({_go_list(enums["source_sdks"])})
 var AllowedTopLevelFields = set({_go_list(top_level_fields)})
 var AllowedCollectorStatuses = set({_go_list(collector_statuses)})
+var AllowedOverflowPolicies = set({_go_list(contract["transport"]["overflow_policies"])})
 var CanonicalFieldSet = AllowedTopLevelFields
 
 func IsCanonical(key string) bool {{

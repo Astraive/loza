@@ -892,7 +892,8 @@ def test_collector_client_helpers_and_http_paths(monkeypatch: pytest.MonkeyPatch
     assert http_client._parse_collector_response_body(b"")[0] == {}
     response = SimpleNamespace(accepted=1, rejected=0, invalid=0, error="", reason="")
     assert http_client._collector_response_summary(response).startswith("accepted")
-    assert http_client._retry_delay(2, 1, 2) == 2 and http_client._retry_delay(1, 1, 2, -1) == 0
+    delay = http_client._retry_delay(2, 1, 2)
+    assert 1.5 <= delay <= 2.0 and http_client._retry_delay(1, 1, 2, -1) == 0
     assert http_client._parse_retry_after("2") == 2 and http_client._parse_retry_after("") is None
     assert http_client._parse_retry_after("not-a-date") is None
     http_client._validate_ingest_envelope(

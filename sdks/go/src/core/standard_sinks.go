@@ -750,10 +750,14 @@ type HTTPBatchSinkConfig struct {
 	Insecure      bool
 	BatchSize     int
 	FlushInterval time.Duration
-	// MaxBufferSize caps the number of retained events. When the buffer is
-	// full, the oldest events are dropped so a failing collector cannot make
-	// the buffer grow without bound. Default: 10000.
+	// MaxBufferSize caps the number of retained events. Default: 8192.
 	MaxBufferSize int
+	// OverflowPolicy controls behavior when the buffer is full.
+	// Supported values: "drop-oldest" (default), "drop-newest", "block", "error".
+	OverflowPolicy string
+	// BlockTimeout controls how long the "block" overflow policy waits for
+	// buffer capacity before shedding the event. Default: 1000ms.
+	BlockTimeout time.Duration
 	// Gzip enables gzip compression. Compression is enabled by default unless
 	// DisableCompression is true or EnableCompression is explicitly false.
 	Gzip               bool
@@ -761,13 +765,19 @@ type HTTPBatchSinkConfig struct {
 	DisableCompression bool
 	// NDJSON switches wire format from the canonical JSON ingest envelope to
 	// newline-delimited JSON (application/x-ndjson). Default: false.
-	NDJSON     bool
-	SDKName    string
-	SDKVersion string
-	Service    string
-	Client     *http.Client
+	NDJSON         bool
+	SDKName        string
+	SDKVersion     string
+	Service        string
+	MaxRetries     int
+	DisableRetries bool
+	BaseDelay      time.Duration
+	MaxBackoff     time.Duration
+	Timeout        time.Duration
+	Client         *http.Client
 	// Transport, when set, is used for delivery and supplies retry/backoff
 	// behavior in addition to the timeout/connection settings on Client.
+	// When nil, a default HTTPTransport is constructed automatically.
 	Transport *HTTPTransport
 	OnError   func(error)
 	// OnDrop is notified once for every event discarded by the overflow policy.
@@ -777,9 +787,11 @@ type HTTPBatchSinkConfig struct {
 type httpBatchSink struct {
 	cfg          HTTPBatchSinkConfig
 	mu           sync.Mutex
+	spaceCond    *sync.Cond
 	flushMu      sync.Mutex
 	buf          [][]byte
 	droppedCount int64 // guarded by mu
+	closed       bool  // guarded by mu
 	timer        *time.Ticker
 	stop         chan struct{}
 	closeOnce    sync.Once
@@ -818,7 +830,15 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		cfg.FlushInterval = time.Duration(speccontract.DefaultFlushIntervalMS) * time.Millisecond
 	}
 	if cfg.MaxBufferSize <= 0 {
-		cfg.MaxBufferSize = 10000
+		cfg.MaxBufferSize = speccontract.DefaultMaxQueueSize
+	}
+	if strings.TrimSpace(cfg.OverflowPolicy) == "" {
+		cfg.OverflowPolicy = "drop-oldest"
+	} else if _, ok := speccontract.AllowedOverflowPolicies[cfg.OverflowPolicy]; !ok {
+		return nil, fmt.Errorf("loza: invalid httpbatch overflow policy %q", cfg.OverflowPolicy)
+	}
+	if cfg.BlockTimeout <= 0 {
+		cfg.BlockTimeout = time.Duration(speccontract.DefaultBlockTimeoutMS) * time.Millisecond
 	}
 	if cfg.SDKName == "" {
 		cfg.SDKName = "loza-go"
@@ -833,8 +853,26 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 	} else {
 		cfg.Gzip = speccontract.DefaultCompression
 	}
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		if cfg.Client != nil && cfg.Client.Timeout > 0 {
+			timeout = cfg.Client.Timeout
+		} else {
+			timeout = time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond
+		}
+	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{Timeout: time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond}
+		cfg.Client = &http.Client{Timeout: timeout}
+	}
+	if cfg.Transport == nil {
+		cfg.Transport = NewHTTPTransport(HTTPTransportConfig{
+			MaxRetries:     cfg.MaxRetries,
+			DisableRetries: cfg.DisableRetries,
+			BaseDelay:      cfg.BaseDelay,
+			MaxBackoff:     cfg.MaxBackoff,
+			Timeout:        timeout,
+			Client:         cfg.Client,
+		})
 	}
 	s := &httpBatchSink{
 		cfg:   cfg,
@@ -842,6 +880,7 @@ func HTTPBatchSink(cfg HTTPBatchSinkConfig) (Sink, error) {
 		timer: time.NewTicker(cfg.FlushInterval),
 		stop:  make(chan struct{}),
 	}
+	s.spaceCond = sync.NewCond(&s.mu)
 	go s.loop()
 	return s, nil
 }
@@ -854,25 +893,62 @@ func (s *httpBatchSink) BatchSize() int { return s.cfg.BatchSize }
 // FlushInterval returns the resolved flush interval for the sink.
 func (s *httpBatchSink) FlushInterval() time.Duration { return s.cfg.FlushInterval }
 
+// MaxBufferSize returns the resolved maximum buffer capacity for the sink.
+func (s *httpBatchSink) MaxBufferSize() int { return s.cfg.MaxBufferSize }
+
+// MaxRetries returns the resolved retry count for the sink.
+func (s *httpBatchSink) MaxRetries() int {
+	if s.cfg.Transport != nil {
+		return s.cfg.Transport.MaxRetries()
+	}
+	return speccontract.DefaultMaxRetries
+}
+
+// BaseDelay returns the resolved base retry delay for the sink.
+func (s *httpBatchSink) BaseDelay() time.Duration {
+	if s.cfg.Transport != nil {
+		return s.cfg.Transport.BaseDelay()
+	}
+	return time.Duration(speccontract.DefaultBaseDelayMS) * time.Millisecond
+}
+
+// MaxBackoff returns the resolved maximum retry delay for the sink.
+func (s *httpBatchSink) MaxBackoff() time.Duration {
+	if s.cfg.Transport != nil {
+		return s.cfg.Transport.MaxBackoff()
+	}
+	return time.Duration(speccontract.DefaultMaxDelayMS) * time.Millisecond
+}
+
 // Timeout returns the resolved HTTP client timeout for the sink.
 func (s *httpBatchSink) Timeout() time.Duration {
+	if s.cfg.Transport != nil {
+		return s.cfg.Transport.Timeout()
+	}
 	if s.cfg.Client != nil {
 		return s.cfg.Client.Timeout
 	}
 	return time.Duration(speccontract.DefaultTimeoutMS) * time.Millisecond
 }
 
-// enforceBufferLimitLocked drops the oldest buffered events until the buffer
-// fits MaxBufferSize. The caller must hold s.mu. It returns the number dropped.
+// enforceBufferLimitLocked trims buffered events to fit MaxBufferSize according
+// to OverflowPolicy. The caller must hold s.mu. It returns the number dropped.
 func (s *httpBatchSink) enforceBufferLimitLocked() int {
 	dropped := len(s.buf) - s.cfg.MaxBufferSize
 	if dropped <= 0 {
 		return 0
 	}
-	for i := 0; i < dropped; i++ {
-		s.buf[i] = nil // release the retained bytes for GC
+	if s.cfg.OverflowPolicy == "drop-newest" || s.cfg.OverflowPolicy == "error" {
+		for i := s.cfg.MaxBufferSize; i < len(s.buf); i++ {
+			s.buf[i] = nil
+		}
+		s.buf = s.buf[:s.cfg.MaxBufferSize]
+	} else {
+		for i := 0; i < dropped; i++ {
+			s.buf[i] = nil // release the retained bytes for GC
+		}
+		s.buf = s.buf[dropped:]
 	}
-	s.buf = s.buf[dropped:]
 	s.droppedCount += int64(dropped)
 	return dropped
 }
@@ -894,13 +970,70 @@ func (s *httpBatchSink) notifyDropped(dropped int) {
 
 func (s *httpBatchSink) WriteEvent(ctx context.Context, encoded []byte, _ *Event) error {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("httpbatch: sink is closed")
+	}
 	cp := make([]byte, len(encoded))
 	copy(cp, encoded)
-	s.buf = append(s.buf, cp)
-	dropped := s.enforceBufferLimitLocked()
+
+	dropped := 0
+	dropReason := "buffer_overflow_drop_oldest"
+	if len(s.buf) >= s.cfg.MaxBufferSize {
+		switch s.cfg.OverflowPolicy {
+		case "error":
+			s.droppedCount++
+			s.mu.Unlock()
+			s.notifyDrops("buffer_overflow_error", 1)
+			return errors.New("httpbatch: buffer is full")
+		case "drop-newest":
+			s.droppedCount++
+			s.mu.Unlock()
+			s.notifyDrops("buffer_overflow_drop_newest", 1)
+			return nil
+		case "block":
+			timedOut := false
+			timer := time.AfterFunc(s.cfg.BlockTimeout, func() {
+				s.mu.Lock()
+				timedOut = true
+				s.spaceCond.Broadcast()
+				s.mu.Unlock()
+			})
+			stopCtx := context.AfterFunc(ctx, func() {
+				s.mu.Lock()
+				s.spaceCond.Broadcast()
+				s.mu.Unlock()
+			})
+			for len(s.buf) >= s.cfg.MaxBufferSize && !s.closed && !timedOut && ctx.Err() == nil {
+				s.spaceCond.Wait()
+			}
+			timer.Stop()
+			stopCtx()
+			if s.closed {
+				s.mu.Unlock()
+				return errors.New("httpbatch: sink is closed")
+			}
+			if ctx.Err() != nil {
+				s.mu.Unlock()
+				return ctx.Err()
+			}
+			if len(s.buf) >= s.cfg.MaxBufferSize {
+				s.droppedCount++
+				s.mu.Unlock()
+				s.notifyDrops("buffer_overflow_block_timeout", 1)
+				return nil
+			}
+			s.buf = append(s.buf, cp)
+		default:
+			s.buf = append(s.buf, cp)
+			dropped = s.enforceBufferLimitLocked()
+		}
+	} else {
+		s.buf = append(s.buf, cp)
+	}
 	flush := len(s.buf) >= s.cfg.BatchSize
 	s.mu.Unlock()
-	s.notifyDrops("buffer_overflow_drop_oldest", dropped)
+	s.notifyDrops(dropReason, dropped)
 	if flush {
 		// Propagate the caller's context so cancellation aborts the write.
 		return s.Flush(ctx)
@@ -929,6 +1062,10 @@ func (s *httpBatchSink) WriteBatch(ctx context.Context, encoded [][]byte, _ []*E
 	// Keep older buffered events first, but cap retained events by dropping
 	// from the oldest end before copying the incoming batch into the buffer.
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("httpbatch: sink is closed")
+	}
 	dropped := len(s.buf) + len(encoded) - s.cfg.MaxBufferSize
 	if dropped < 0 {
 		dropped = 0
@@ -969,6 +1106,7 @@ func (s *httpBatchSink) Flush(ctx context.Context) error {
 	}
 	batch := s.buf
 	s.buf = make([][]byte, 0, s.cfg.BatchSize)
+	s.spaceCond.Broadcast()
 	s.mu.Unlock()
 
 	payload, contentType, err := s.encodeBatch(batch)
@@ -1062,6 +1200,9 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte, contentType st
 	if s.cfg.Transport != nil {
 		transportResp, err := s.cfg.Transport.Do(ctx, req)
 		if err != nil {
+			if transportResp != nil && transportResp.StatusCode >= 300 {
+				return fmt.Errorf("httpbatch: unexpected status %d: %s", transportResp.StatusCode, truncateErrorBody(string(transportResp.Body)))
+			}
 			return err
 		}
 		if transportResp.StatusCode >= 300 {
@@ -1090,6 +1231,10 @@ func (s *httpBatchSink) send(ctx context.Context, payload []byte, contentType st
 }
 
 func (s *httpBatchSink) Close(ctx context.Context) error {
+	s.mu.Lock()
+	s.closed = true
+	s.spaceCond.Broadcast()
+	s.mu.Unlock()
 	s.closeOnce.Do(func() {
 		close(s.stop)
 		s.timer.Stop()

@@ -26,6 +26,10 @@ export const TRANSPORT_DEFAULTS = {
   defaultBaseDelayMs: 100,
   defaultMaxDelayMs: 30000,
   defaultTimeoutMs: 5000,
+  defaultMaxQueueSize: 8192,
+  defaultBlockTimeoutMs: 1000,
+  overflowPolicies: ["drop-oldest", "drop-newest", "block", "error"],
+  backoffJitterRatio: 0.25,
   retryableHttpStatuses: new Set<number>([429, 503]),
   quarantinedPartialPolicy: "success_when_only_quarantined",
 } as const;

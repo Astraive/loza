@@ -32,6 +32,9 @@ const (
 	DefaultBaseDelayMS     = 100
 	DefaultMaxDelayMS      = 30000
 	DefaultTimeoutMS       = 5000
+	DefaultMaxQueueSize    = 8192
+	DefaultBlockTimeoutMS  = 1000
+	BackoffJitterRatio     = 0.25
 )
 
 var rfc3339Pattern = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))$`)
@@ -117,6 +120,7 @@ var AllowedEventStates = set("created", "active", "finished", "emitting", "emitt
 var AllowedSourceSDKs = set("loza-cli", "loza-go", "loza-js", "loza-py", "loza-rs")
 var AllowedTopLevelFields = set("attrs", "checkpoints", "collector", "delivery_attempts", "deployment", "duration_ms", "environment", "error", "errors", "event", "event_id", "event_state", "event_version", "finished_at", "groups", "http", "incident_id", "kind", "level", "links", "message", "method", "organization", "outcome", "parent_span_id", "partial", "partial_reason", "path", "pii", "processes", "redaction", "release", "request_id", "resource", "route", "sampling", "schema_version", "sdk", "service", "source", "span_id", "started_at", "status_code", "tenant", "timers", "timestamp", "trace_flags", "trace_id", "user", "version", "workspace")
 var AllowedCollectorStatuses = set("accepted", "partial", "rejected", "invalid", "quarantined")
+var AllowedOverflowPolicies = set("drop-oldest", "drop-newest", "block", "error")
 var CanonicalFieldSet = AllowedTopLevelFields
 
 func IsCanonical(key string) bool {

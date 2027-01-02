@@ -54,6 +54,10 @@ def render_rust_contract(contract: dict[str, Any]) -> str:
         + f'pub const DEFAULT_BASE_DELAY_MS: u64 = {transport["default_base_delay_ms"]};\n'
         + f'pub const DEFAULT_MAX_DELAY_MS: u64 = {transport["default_max_delay_ms"]};\n'
         + f'pub const DEFAULT_TIMEOUT_MS: u64 = {transport["default_timeout_ms"]};\n'
+        + f'pub const DEFAULT_MAX_QUEUE_SIZE: usize = {transport["default_max_queue_size"]};\n'
+        + f'pub const DEFAULT_BLOCK_TIMEOUT_MS: u64 = {transport["default_block_timeout_ms"]};\n'
+        + f'pub const OVERFLOW_POLICIES: &[&str] = {_rust_str_slice(transport["overflow_policies"])};\n'
+        + f'pub const BACKOFF_JITTER_RATIO: f64 = {transport["backoff_jitter_ratio"]};\n'
         + "#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]\n"
         + "pub struct ValidationError { pub field: String, pub code: String, pub message: String, #[serde(default)] pub event_id: String, #[serde(default)] pub retryable: bool }\n"
         + "#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]\n"
@@ -307,6 +311,10 @@ def render_rust_sdk_contract(contract: dict[str, Any]) -> str:
         f'pub const DEFAULT_BASE_DELAY_MS: u64 = {transport["default_base_delay_ms"]};\n'
         f'pub const DEFAULT_MAX_DELAY_MS: u64 = {transport["default_max_delay_ms"]};\n'
         f'pub const DEFAULT_TIMEOUT_MS: u64 = {transport["default_timeout_ms"]};\n'
+        f'pub const DEFAULT_MAX_QUEUE_SIZE: usize = {transport["default_max_queue_size"]};\n'
+        f'pub const DEFAULT_BLOCK_TIMEOUT_MS: u64 = {transport["default_block_timeout_ms"]};\n'
+        f'pub const OVERFLOW_POLICIES: &[&str] = {_rust_str_slice(transport["overflow_policies"])};\n'
+        f'pub const BACKOFF_JITTER_RATIO: f64 = {transport["backoff_jitter_ratio"]};\n'
         f"pub const RETRYABLE_HTTP_STATUSES: &[u16] = &[{retryable_statuses}];\n\n"
         f'pub const ALLOWED_KINDS: &[&str] = {_rust_str_slice(enums["kinds"])};\n'
         f'pub const ALLOWED_LEVELS: &[&str] = {_rust_str_slice(enums["levels"])};\n'
