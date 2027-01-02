@@ -369,6 +369,7 @@ func LoadDev() (*Config, error) {
 	}
 
 	cfg.Server.Host = "127.0.0.1"
+	cfg.Server.DevAllowLocalhostOrigins = true
 	cfg.Storage.Backend = "duckdb"
 	cfg.Storage.DuckDB.Path = "./cortex.local.db"
 	cfg.Authentication.Enabled = false

@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	corsAllowedMethods = "GET, POST, OPTIONS"
-	corsAllowedHeaders = "Authorization, Content-Type, X-Request-Id"
+	corsAllowedMethods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+	corsAllowedHeaders = "Authorization, Content-Type, X-Request-Id, X-API-Key"
 )
 
 // IsDevelopmentLoopbackOrigin reports whether origin is a plain http Origin for
@@ -61,7 +61,7 @@ func IsAllowedOrigin(origin string, allowedOrigins []string, allowLocalhost bool
 
 func isAllowedCORSRequestMethod(method string) bool {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
-	case "", http.MethodGet, http.MethodPost, http.MethodOptions:
+	case "", http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
 		return true
 	default:
 		return false

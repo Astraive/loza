@@ -136,3 +136,66 @@ func TestCORSNoOriginPassesThrough(t *testing.T) {
 		t.Fatalf("expected no Access-Control-Allow-Origin header, got %q", got)
 	}
 }
+
+func TestCORSPreflightMutationMethodsAndHeaders(t *testing.T) {
+	handler := CORS([]string{"https://lozana.example.com"}, true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, method := range []string{
+		http.MethodGet,
+		http.MethodPost,
+		http.MethodPut,
+		http.MethodPatch,
+		http.MethodDelete,
+		http.MethodOptions,
+	} {
+		t.Run("allowed origin "+method, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/alerts/monitors/mon-1", nil)
+			req.Header.Set("Origin", "http://localhost:3000")
+			req.Header.Set("Access-Control-Request-Method", method)
+			req.Header.Set("Access-Control-Request-Headers", "Authorization, Content-Type, X-Request-Id, X-API-Key")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("method %s preflight status = %d, want 200", method, rec.Code)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "http://localhost:3000" {
+				t.Fatalf("Access-Control-Allow-Origin = %q, want http://localhost:3000", got)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Methods"); got != "GET, POST, PUT, PATCH, DELETE, OPTIONS" {
+				t.Fatalf("Access-Control-Allow-Methods = %q, want GET, POST, PUT, PATCH, DELETE, OPTIONS", got)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Authorization, Content-Type, X-Request-Id, X-API-Key" {
+				t.Fatalf("Access-Control-Allow-Headers = %q, want Authorization, Content-Type, X-Request-Id, X-API-Key", got)
+			}
+		})
+
+		t.Run("unlisted origin "+method, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/alerts/monitors/mon-1", nil)
+			req.Header.Set("Origin", "https://untrusted.example.com")
+			req.Header.Set("Access-Control-Request-Method", method)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("unlisted origin %s preflight status = %d, want 403", method, rec.Code)
+			}
+		})
+	}
+
+	for _, method := range []string{http.MethodTrace, http.MethodConnect} {
+		t.Run("unsupported method "+method, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodOptions, "/alerts/monitors/mon-1", nil)
+			req.Header.Set("Origin", "https://lozana.example.com")
+			req.Header.Set("Access-Control-Request-Method", method)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("unsupported method %s preflight status = %d, want 405", method, rec.Code)
+			}
+		})
+	}
+}
