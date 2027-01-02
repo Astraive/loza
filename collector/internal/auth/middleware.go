@@ -167,6 +167,32 @@ func isWebSocketUpgrade(r *http.Request) bool {
 		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
 }
 
+// tailWebSocketRoute reports whether r is a GET request targeting either the
+// legacy (/ws/tail) or canonical (/collectors/{collector}/ws/tail) tail
+// WebSocket endpoint. For canonical routes it also returns the collector path
+// segment.
+func tailWebSocketRoute(r *http.Request) (string, bool) {
+	if r == nil || r.Method != http.MethodGet || r.URL == nil {
+		return "", false
+	}
+	p := r.URL.Path
+	if p == "/ws/tail" {
+		return "", true
+	}
+	rest, hasPrefix := strings.CutPrefix(p, "/collectors/")
+	if !hasPrefix {
+		return "", false
+	}
+	collector, hasSuffix := strings.CutSuffix(rest, "/ws/tail")
+	if !hasSuffix || collector == "" || collector == "." || collector == ".." || strings.Contains(collector, "/") {
+		return "", false
+	}
+	if strings.TrimSpace(collector) != collector {
+		return "", false
+	}
+	return collector, true
+}
+
 // Middleware returns an http.Handler middleware that validates API keys
 // and attaches an AuthContext to the request. It does NOT check permissions
 // — that's done per-route via RequirePermission.
@@ -199,7 +225,9 @@ func Middleware(store KeyStore, cache *MemoryKeyCache, serverSecret []byte, opts
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			PrepareWebSocketRequest(r)
+			if _, ok := tailWebSocketRoute(r); ok {
+				PrepareWebSocketRequest(r)
+			}
 			ac, errCode, _ := authenticate(r, store, cache, serverSecret, rateLimiter, mc.allowLocalDevKeys, mc.trustedProxies, mc.wsTicketStore, mc.defaultCollector)
 			if ac == nil {
 				slog.Warn("auth_failure", "code", errCode, "path", r.URL.Path, "remote", r.RemoteAddr)
@@ -263,6 +291,10 @@ func authenticate(r *http.Request, store KeyStore, cache *MemoryKeyCache, server
 		raw := extractBearerToken(r)
 		if raw == "" {
 			if isWebSocketUpgrade(r) {
+				routeCollector, isTailRoute := tailWebSocketRoute(r)
+				if !isTailRoute {
+					return nil, "ws_ticket_route_not_allowed", "websocket ticket authentication is only permitted on GET tail routes"
+				}
 				ticket := WebSocketCredential(r)
 				if ticket == "" {
 					return nil, "missing_token", "missing Authorization header"
@@ -270,7 +302,13 @@ func authenticate(r *http.Request, store KeyStore, cache *MemoryKeyCache, server
 				if wsTicketStore == nil {
 					return nil, "invalid_ws_ticket", "websocket ticket authentication is not configured"
 				}
-				collector := strings.TrimSpace(r.PathValue("collector"))
+				collector := routeCollector
+				if pathCollector := strings.TrimSpace(r.PathValue("collector")); pathCollector != "" {
+					if collector != "" && collector != pathCollector {
+						return nil, "invalid_ws_ticket", "invalid or expired websocket ticket"
+					}
+					collector = pathCollector
+				}
 				if collector == "" {
 					collector = defaultCollector
 				}

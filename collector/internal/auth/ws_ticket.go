@@ -4,11 +4,17 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrWebSocketTicketForbidden is returned when a caller attempts to mint a
+// WebSocket tail ticket without events:read authorization for the target
+// collector and environment.
+var ErrWebSocketTicketForbidden = errors.New("caller lacks events:read permission for target collector and environment")
 
 const (
 	// DefaultWebSocketTicketTTL is the default lifetime for a single-use
@@ -61,7 +67,9 @@ func (s *WebSocketTicketStore) TTL() time.Duration {
 }
 
 // Issue mints a single-use ticket bound to the given principal, collector, and
-// environment.
+// environment. The caller must be authorized for PermEventsRead on the target
+// collector and environment, and the stored AuthContext is narrowed to
+// PermEventsRead only with all roles and non-tail permissions stripped.
 func (s *WebSocketTicketStore) Issue(ac *AuthContext, collector, environment string) (string, time.Time, error) {
 	if s == nil {
 		return "", time.Time{}, fmt.Errorf("websocket ticket store is not configured")
@@ -69,6 +77,12 @@ func (s *WebSocketTicketStore) Issue(ac *AuthContext, collector, environment str
 	if ac == nil {
 		return "", time.Time{}, fmt.Errorf("authenticated context is required")
 	}
+	collector = strings.TrimSpace(collector)
+	environment = strings.TrimSpace(environment)
+	if !canIssueWebSocketTicket(ac, collector, environment) {
+		return "", time.Time{}, ErrWebSocketTicketForbidden
+	}
+
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", time.Time{}, fmt.Errorf("generate websocket ticket: %w", err)
@@ -92,12 +106,41 @@ func (s *WebSocketTicketStore) Issue(ac *AuthContext, collector, environment str
 	}
 
 	s.tickets[digest] = webSocketTicketEntry{
-		authContext: cloneAuthContext(ac),
-		collector:   strings.TrimSpace(collector),
-		environment: strings.TrimSpace(environment),
+		authContext: narrowWebSocketAuthContext(ac, collector, environment),
+		collector:   collector,
+		environment: environment,
 		expiresAt:   expiresAt,
 	}
 	return token, expiresAt, nil
+}
+
+func canIssueWebSocketTicket(ac *AuthContext, collector, environment string) bool {
+	if ac == nil {
+		return false
+	}
+	if len(ac.AllowedEnvs) > 0 && !contains(ac.AllowedEnvs, environment) {
+		return false
+	}
+	if len(ac.CollectorGrants) > 0 {
+		return ac.AuthorizesCollector(collector, environment, PermEventsRead)
+	}
+	return ac.HasPermission(PermEventsRead)
+}
+
+func narrowWebSocketAuthContext(ac *AuthContext, collector, environment string) *AuthContext {
+	narrowed := cloneAuthContext(ac)
+	narrowed.Roles = nil
+	narrowed.Permissions = map[Permission]bool{PermEventsRead: true}
+	if len(ac.CollectorGrants) > 0 {
+		narrowed.CollectorGrants = []CollectorGrant{{
+			Collector:    collector,
+			Environments: []string{environment},
+			Permissions:  map[Permission]bool{PermEventsRead: true},
+		}}
+	} else {
+		narrowed.CollectorGrants = nil
+	}
+	return narrowed
 }
 
 // Redeem consumes a single-use ticket and returns its bound AuthContext if the
