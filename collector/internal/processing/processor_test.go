@@ -651,21 +651,204 @@ func TestProcessBatchFallbackAndDLQOnPrimaryFailure(t *testing.T) {
 		[]byte(`{"event_id":"e2"}`),
 	})
 	for i, res := range results {
-		if res.Accepted || res.Err == nil || !res.Outcome.FallbackAttempted {
+		if !res.Accepted || res.Err != nil || !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr != nil {
 			t.Fatalf("result[%d] unexpected: %+v", i, res)
+		}
+		if res.DLQWritten {
+			t.Fatalf("result[%d] expected DLQWritten=false after fallback recovery", i)
 		}
 	}
 	if fallback.batchCalls != 1 || len(fallback.batches[0]) != 2 {
 		t.Fatalf("expected fallback WriteBatch with 2 events, got calls=%d", fallback.batchCalls)
 	}
 	raw, err := os.ReadFile(dlqPath)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
 		t.Fatalf("read dlq: %v", err)
 	}
-	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 DLQ entries, got %d", len(lines))
+	if strings.TrimSpace(string(raw)) != "" {
+		t.Fatalf("expected empty DLQ on fallback recovery, got %q", string(raw))
 	}
+}
+
+func TestProcessorFallbackRetrySemantics(t *testing.T) {
+	t.Run("single event fallback succeeds stops retries and skips DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+		primary := &fakeSink{errs: []error{errors.New("primary down"), errors.New("still down")}}
+		fallback := &fakeSink{}
+
+		p, err := New(Config{
+			DeliveryPolicy:        "require_primary",
+			RetryEnabled:          true,
+			RetryMaxAttempts:      3,
+			RetryInitialBackoff:   time.Millisecond,
+			RetryMaxBackoff:       time.Millisecond,
+			FallbackEnabled:       true,
+			FallbackOnPrimaryFail: true,
+			DLQEnabled:            true,
+			DLQPath:               dlqPath,
+			DLQOnPrimaryFail:      true,
+			DLQOnPolicyFail:       true,
+			ValidateJSONObjects:   true,
+		}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event_id":"evt-fb-ok"}`))
+		if !res.Accepted || res.Err != nil {
+			t.Fatalf("expected accepted after fallback success, got %+v", res)
+		}
+		if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr != nil {
+			t.Fatalf("expected fallback attempted without error, got %+v", res.Outcome)
+		}
+		if res.DLQWritten {
+			t.Fatalf("expected DLQWritten=false after fallback recovery")
+		}
+		if got := primary.Writes(); got != 1 {
+			t.Fatalf("primary writes = %d, want 1", got)
+		}
+		if got := fallback.Writes(); got != 1 {
+			t.Fatalf("fallback writes = %d, want 1", got)
+		}
+		raw, err := os.ReadFile(dlqPath)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read dlq: %v", err)
+		}
+		if strings.TrimSpace(string(raw)) != "" {
+			t.Fatalf("expected empty DLQ on fallback recovery, got %q", string(raw))
+		}
+	})
+
+	t.Run("concurrent fanout fallback succeeds stops retries and skips DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+		primary := &fakeSink{errs: []error{errors.New("primary down"), errors.New("still down")}}
+		secondary := &fakeSink{}
+		fallback := &fakeSink{}
+
+		p, err := New(Config{
+			DeliveryPolicy:        "require_primary",
+			ConcurrentFanout:      true,
+			RetryEnabled:          true,
+			RetryMaxAttempts:      3,
+			RetryInitialBackoff:   time.Millisecond,
+			RetryMaxBackoff:       time.Millisecond,
+			FallbackEnabled:       true,
+			FallbackOnPrimaryFail: true,
+			DLQEnabled:            true,
+			DLQPath:               dlqPath,
+			DLQOnPrimaryFail:      true,
+			DLQOnPolicyFail:       true,
+			ValidateJSONObjects:   true,
+		}, primary, []NamedSink{{Name: "sec", Sink: secondary}}, &NamedSink{Name: "fallback", Sink: fallback}, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event_id":"evt-fb-concurrent"}`))
+		if !res.Accepted || res.Err != nil {
+			t.Fatalf("expected accepted after fallback success, got %+v", res)
+		}
+		if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr != nil {
+			t.Fatalf("expected fallback attempted without error, got %+v", res.Outcome)
+		}
+		if res.DLQWritten {
+			t.Fatalf("expected DLQWritten=false after fallback recovery")
+		}
+		if got := primary.Writes(); got != 1 {
+			t.Fatalf("primary writes = %d, want 1", got)
+		}
+		if got := secondary.Writes(); got != 1 {
+			t.Fatalf("secondary writes = %d, want 1", got)
+		}
+		if got := fallback.Writes(); got != 1 {
+			t.Fatalf("fallback writes = %d, want 1", got)
+		}
+	})
+
+	t.Run("single event fallback fails retries and writes DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+		primary := &fakeSink{errs: []error{errors.New("primary 1"), errors.New("primary 2")}}
+		fallback := &fakeSink{errs: []error{errors.New("fallback 1"), errors.New("fallback 2")}}
+
+		p, err := New(Config{
+			DeliveryPolicy:        "require_primary",
+			RetryEnabled:          true,
+			RetryMaxAttempts:      2,
+			RetryInitialBackoff:   time.Millisecond,
+			RetryMaxBackoff:       time.Millisecond,
+			FallbackEnabled:       true,
+			FallbackOnPrimaryFail: true,
+			DLQEnabled:            true,
+			DLQPath:               dlqPath,
+			DLQOnFallbackFail:     true,
+			ValidateJSONObjects:   true,
+		}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event_id":"evt-fb-fail"}`))
+		if res.Accepted || res.Err == nil {
+			t.Fatalf("expected failure when both primary and fallback fail, got %+v", res)
+		}
+		if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr == nil {
+			t.Fatalf("expected fallback error recorded, got %+v", res.Outcome)
+		}
+		if !res.DLQWritten {
+			t.Fatalf("expected DLQWritten=true when fallback fails")
+		}
+		if got := primary.Writes(); got != 2 {
+			t.Fatalf("primary writes = %d, want 2", got)
+		}
+		if got := fallback.Writes(); got != 2 {
+			t.Fatalf("fallback writes = %d, want 2", got)
+		}
+	})
+
+	t.Run("primary ok secondary fail failing fallback keeps policy satisfied and writes DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.ndjson")
+		primary := &fakeSink{}
+		secondary := &fakeSink{errs: []error{errors.New("secondary failed")}}
+		fallback := &fakeSink{errs: []error{errors.New("fallback failed")}}
+
+		p, err := New(Config{
+			DeliveryPolicy:          "require_primary",
+			RetryEnabled:            true,
+			RetryMaxAttempts:        2,
+			RetryInitialBackoff:     time.Millisecond,
+			RetryMaxBackoff:         time.Millisecond,
+			FallbackEnabled:         true,
+			FallbackOnSecondaryFail: true,
+			DLQEnabled:              true,
+			DLQPath:                 dlqPath,
+			DLQOnFallbackFail:       true,
+			ValidateJSONObjects:     true,
+		}, primary, []NamedSink{{Name: "sec", Sink: secondary}}, &NamedSink{Name: "fallback", Sink: fallback}, nil)
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		res := p.Process(context.Background(), []byte(`{"event_id":"evt-sec-fb-fail"}`))
+		if !res.Accepted || res.Err != nil {
+			t.Fatalf("expected accepted under require_primary when primary succeeds, got %+v", res)
+		}
+		if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr == nil {
+			t.Fatalf("expected fallback error preserved, got %+v", res.Outcome)
+		}
+		if !res.DLQWritten {
+			t.Fatalf("expected DLQWritten=true for DLQOnFallbackFail")
+		}
+		if got := primary.Writes(); got != 1 {
+			t.Fatalf("primary writes = %d, want 1", got)
+		}
+		if got := fallback.Writes(); got != 1 {
+			t.Fatalf("fallback writes = %d, want 1", got)
+		}
+	})
 }
 
 func TestValidateSchemaModeOffSkipsDecodeAndMarshal(t *testing.T) {

@@ -172,7 +172,6 @@ func TestFanoutFallbackTriggeredOnPolicyFailure(t *testing.T) {
 	cfg.reliabilityMode = "direct"
 	cfg.retryEnabled = false
 	cfg.fallbackEnabled = true
-	cfg.fallbackEnabled = true
 	cfg.fallbackOnPolicyFail = true
 
 	primary := &sequenceSink{errs: []error{errors.New("primary failed")}}
@@ -191,11 +190,14 @@ func TestFanoutFallbackTriggeredOnPolicyFailure(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	state.handleIngest(rec, httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(`{"event":"fanout.fallback"}`)))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503, got %d", rec.Code)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d", rec.Code)
 	}
 	if fallback.Writes() != 1 {
 		t.Fatalf("expected fallback write, got %d", fallback.Writes())
+	}
+	if !state.isReady() {
+		t.Fatalf("expected collector to remain ready after fallback recovery")
 	}
 }
 

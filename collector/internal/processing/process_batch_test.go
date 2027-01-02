@@ -284,79 +284,161 @@ func TestProcessBatchSecondaryFailuresDeterministicOrder(t *testing.T) {
 }
 
 func TestProcessBatchRetryFallbackDLQAndOnDiskFull(t *testing.T) {
-	dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
-	diskFullCalls := 0
+	t.Run("fallback succeeds stops retries and skips DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		diskFullCalls := 0
 
-	primary := &trackingBatchSink{
-		name: "primary",
-		errs: []error{
-			errors.New("no space left on device"),
-			errors.New("still failing"),
-		},
-	}
-	fallback := &trackingBatchSink{
-		name: "fallback",
-	}
-
-	p, err := New(Config{
-		DeliveryPolicy:        "require_primary",
-		RetryEnabled:          true,
-		RetryMaxAttempts:      2,
-		RetryInitialBackoff:   time.Millisecond,
-		RetryMaxBackoff:       2 * time.Millisecond,
-		RetryJitter:           true,
-		FallbackEnabled:       true,
-		FallbackOnPrimaryFail: true,
-		DLQEnabled:            true,
-		DLQPath:               dlqPath,
-		DLQOnPrimaryFail:      true,
-		ValidateJSONObjects:   true,
-		OnDiskFull: func() {
-			diskFullCalls++
-		},
-	}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, rand.New(rand.NewSource(42)))
-	if err != nil {
-		t.Fatalf("new processor: %v", err)
-	}
-	defer func() { _ = p.Close() }()
-
-	raws := [][]byte{
-		[]byte(`{"event_id":"evt-1"}`),
-		[]byte(`{"event_id":"evt-2"}`),
-	}
-	results := p.ProcessBatch(context.Background(), raws)
-	if len(results) != 2 {
-		t.Fatalf("len(results) = %d, want 2", len(results))
-	}
-	for i, res := range results {
-		if res.Accepted || res.Err == nil {
-			t.Fatalf("result[%d] expected failure, got %+v", i, res)
+		primary := &trackingBatchSink{
+			name: "primary",
+			errs: []error{
+				errors.New("no space left on device"),
+				errors.New("still failing"),
+			},
 		}
-		if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr != nil {
-			t.Fatalf("result[%d] expected fallback attempted without error, got %+v", i, res.Outcome)
+		fallback := &trackingBatchSink{
+			name: "fallback",
 		}
-		if !res.DLQWritten {
-			t.Fatalf("result[%d] expected DLQWritten=true", i)
-		}
-	}
-	if _, batchCalls := primary.counts(); batchCalls != 2 {
-		t.Fatalf("primary WriteBatch calls = %d, want 2", batchCalls)
-	}
-	if _, fbCalls := fallback.counts(); fbCalls != 2 {
-		t.Fatalf("fallback WriteBatch calls = %d, want 2", fbCalls)
-	}
-	if diskFullCalls != 1 {
-		t.Fatalf("OnDiskFull calls = %d, want 1", diskFullCalls)
-	}
 
-	dlqBytes, err := os.ReadFile(dlqPath)
-	if err != nil {
-		t.Fatalf("read dlq: %v", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(dlqBytes)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 DLQ lines, got %d", len(lines))
-	}
+		p, err := New(Config{
+			DeliveryPolicy:        "require_primary",
+			RetryEnabled:          true,
+			RetryMaxAttempts:      2,
+			RetryInitialBackoff:   time.Millisecond,
+			RetryMaxBackoff:       2 * time.Millisecond,
+			RetryJitter:           true,
+			FallbackEnabled:       true,
+			FallbackOnPrimaryFail: true,
+			DLQEnabled:            true,
+			DLQPath:               dlqPath,
+			DLQOnPrimaryFail:      true,
+			ValidateJSONObjects:   true,
+			OnDiskFull: func() {
+				diskFullCalls++
+			},
+		}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, rand.New(rand.NewSource(42)))
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raws := [][]byte{
+			[]byte(`{"event_id":"evt-1"}`),
+			[]byte(`{"event_id":"evt-2"}`),
+		}
+		results := p.ProcessBatch(context.Background(), raws)
+		if len(results) != 2 {
+			t.Fatalf("len(results) = %d, want 2", len(results))
+		}
+		for i, res := range results {
+			if !res.Accepted || res.Err != nil {
+				t.Fatalf("result[%d] expected accepted after fallback success, got %+v", i, res)
+			}
+			if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr != nil {
+				t.Fatalf("result[%d] expected fallback attempted without error, got %+v", i, res.Outcome)
+			}
+			if res.DLQWritten {
+				t.Fatalf("result[%d] expected DLQWritten=false after fallback recovery", i)
+			}
+		}
+		if _, batchCalls := primary.counts(); batchCalls != 1 {
+			t.Fatalf("primary WriteBatch calls = %d, want 1", batchCalls)
+		}
+		if _, fbCalls := fallback.counts(); fbCalls != 1 {
+			t.Fatalf("fallback WriteBatch calls = %d, want 1", fbCalls)
+		}
+		if diskFullCalls != 1 {
+			t.Fatalf("OnDiskFull calls = %d, want 1", diskFullCalls)
+		}
+
+		dlqBytes, err := os.ReadFile(dlqPath)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatalf("read dlq: %v", err)
+		}
+		if strings.TrimSpace(string(dlqBytes)) != "" {
+			t.Fatalf("expected empty DLQ on fallback recovery, got %q", string(dlqBytes))
+		}
+	})
+
+	t.Run("fallback fails retries and writes DLQ", func(t *testing.T) {
+		dlqPath := filepath.Join(t.TempDir(), "dlq.jsonl")
+		diskFullCalls := 0
+
+		primary := &trackingBatchSink{
+			name: "primary",
+			errs: []error{
+				errors.New("no space left on device"),
+				errors.New("still failing"),
+			},
+		}
+		fallback := &trackingBatchSink{
+			name: "fallback",
+			errs: []error{
+				errors.New("fallback attempt 1 failed"),
+				errors.New("fallback attempt 2 failed"),
+			},
+		}
+
+		p, err := New(Config{
+			DeliveryPolicy:        "require_primary",
+			RetryEnabled:          true,
+			RetryMaxAttempts:      2,
+			RetryInitialBackoff:   time.Millisecond,
+			RetryMaxBackoff:       2 * time.Millisecond,
+			RetryJitter:           true,
+			FallbackEnabled:       true,
+			FallbackOnPrimaryFail: true,
+			DLQEnabled:            true,
+			DLQPath:               dlqPath,
+			DLQOnPrimaryFail:      true,
+			DLQOnFallbackFail:     true,
+			ValidateJSONObjects:   true,
+			OnDiskFull: func() {
+				diskFullCalls++
+			},
+		}, primary, nil, &NamedSink{Name: "fallback", Sink: fallback}, rand.New(rand.NewSource(42)))
+		if err != nil {
+			t.Fatalf("new processor: %v", err)
+		}
+		defer func() { _ = p.Close() }()
+
+		raws := [][]byte{
+			[]byte(`{"event_id":"evt-1"}`),
+			[]byte(`{"event_id":"evt-2"}`),
+		}
+		results := p.ProcessBatch(context.Background(), raws)
+		if len(results) != 2 {
+			t.Fatalf("len(results) = %d, want 2", len(results))
+		}
+		for i, res := range results {
+			if res.Accepted || res.Err == nil {
+				t.Fatalf("result[%d] expected failure when fallback fails, got %+v", i, res)
+			}
+			if !res.Outcome.FallbackAttempted || res.Outcome.FallbackErr == nil {
+				t.Fatalf("result[%d] expected fallback attempted with error, got %+v", i, res.Outcome)
+			}
+			if !res.DLQWritten {
+				t.Fatalf("result[%d] expected DLQWritten=true when fallback fails", i)
+			}
+		}
+		if _, batchCalls := primary.counts(); batchCalls != 2 {
+			t.Fatalf("primary WriteBatch calls = %d, want 2", batchCalls)
+		}
+		if _, fbCalls := fallback.counts(); fbCalls != 2 {
+			t.Fatalf("fallback WriteBatch calls = %d, want 2", fbCalls)
+		}
+		if diskFullCalls != 1 {
+			t.Fatalf("OnDiskFull calls = %d, want 1", diskFullCalls)
+		}
+
+		dlqBytes, err := os.ReadFile(dlqPath)
+		if err != nil {
+			t.Fatalf("read dlq: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(dlqBytes)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 DLQ lines, got %d", len(lines))
+		}
+	})
 }
 
 func TestProcessBatchBestEffortAndNonBatchSinkFallback(t *testing.T) {
