@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Callable, Any
+from typing import Any
+from collections.abc import Callable
 from .config import Config
 
 ConfigOption = Callable[[Config], Config]

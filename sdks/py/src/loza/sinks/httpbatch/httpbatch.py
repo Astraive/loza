@@ -8,7 +8,8 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any
+from collections.abc import Iterable
 from urllib.error import HTTPError, URLError
 
 # TimeoutError was added in Python 3.11; define fallback for older versions
@@ -113,7 +114,7 @@ class HTTPBatchSink:
                 return {self.auth_header: f"Bearer {self.api_key}"}
             return {self.auth_header: self.api_key}
         if self.username or self.password:
-            token = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+            token = base64.b64encode(f"{self.username}:{self.password}".encode()).decode("ascii")
             return {self.auth_header: f"Basic {token}"}
         return {}
 

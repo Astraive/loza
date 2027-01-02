@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 import loza
 from loza.core.config import Config
@@ -20,10 +20,10 @@ def test_json_safe_rejects_nested_non_json_values() -> None:
 
     # Shallow type checks previously admitted all of these, causing
     # json.dumps(payload, sort_keys=True) to raise TypeError downstream.
-    assert not _json_safe({"ctx": {"ts": datetime.now()}})
-    assert not _json_safe([datetime.now()])
-    assert not _json_safe((datetime.now(),))
-    assert not _json_safe({"outer": {"inner": [datetime.now()]}})
+    assert not _json_safe({"ctx": {"ts": datetime.now(timezone.utc)}})
+    assert not _json_safe([datetime.now(timezone.utc)])
+    assert not _json_safe((datetime.now(timezone.utc),))
+    assert not _json_safe({"outer": {"inner": [datetime.now(timezone.utc)]}})
 
     cycle: list = []
     cycle.append(cycle)
@@ -33,7 +33,7 @@ def test_json_safe_rejects_nested_non_json_values() -> None:
 def test_attrs_drops_unsafe_extras_but_keeps_safe_ones() -> None:
     record = logging.LogRecord("svc", logging.INFO, "mod.py", 1, "hello", None, None)
     record.request_id = "abc-123"
-    record.ctx = {"ts": datetime.now()}
+    record.ctx = {"ts": datetime.now(timezone.utc)}
 
     attrs = LozaHandler()._attrs(record)
 
@@ -49,7 +49,7 @@ def test_emit_with_nested_non_json_extra_does_not_lose_event() -> None:
     try:
         record = logging.LogRecord("svc", logging.INFO, "mod.py", 1, "hello", None, None)
         record.request_id = "abc-123"
-        record.ctx = {"ts": datetime.now()}
+        record.ctx = {"ts": datetime.now(timezone.utc)}
 
         LozaHandler().emit(record)
 

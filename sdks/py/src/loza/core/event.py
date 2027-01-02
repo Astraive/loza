@@ -5,7 +5,8 @@ import math
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable
 
 if TYPE_CHECKING:
     from .timing import ProcessHandle, TimerHandle, GroupHandle
@@ -109,7 +110,7 @@ class EventContext:
     delivery_attempts: int = 0
     emitted: bool = False
     emitted_payload: str = ""
-    _checkpoint_writer: Callable[["EventContext", dict[str, object]], None] | None = field(default=None, repr=False)
+    _checkpoint_writer: Callable[[EventContext, dict[str, object]], None] | None = field(default=None, repr=False)
     _max_checkpoints: int = field(default=32, repr=False)
     _sensitive_keys: set[str] = field(default_factory=set, repr=False)
     _hash_keys: set[str] = field(default_factory=set, repr=False)
@@ -153,7 +154,7 @@ class EventContext:
         if callable(self._checkpoint_writer):
             self._checkpoint_writer(self, dict(checkpoint))
 
-    def start_process(self, name: str, **attrs: object) -> "ProcessHandle":
+    def start_process(self, name: str, **attrs: object) -> ProcessHandle:
         from .timing import ProcessHandle
 
         self._ensure_mutable()
@@ -161,14 +162,14 @@ class EventContext:
         self._process_step += 1
         return ProcessHandle(self, name, self._process_step, datetime.now(timezone.utc), attrs)
 
-    def start_timer(self, name: str, **attrs: object) -> "TimerHandle":
+    def start_timer(self, name: str, **attrs: object) -> TimerHandle:
         from .timing import TimerHandle
 
         self._ensure_mutable()
         self._mark_active()
         return TimerHandle(self, name, datetime.now(timezone.utc), attrs)
 
-    def start_group(self, name: str, **attrs: object) -> "GroupHandle":
+    def start_group(self, name: str, **attrs: object) -> GroupHandle:
         from .timing import GroupHandle
 
         self._ensure_mutable()

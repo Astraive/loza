@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import pytest
 

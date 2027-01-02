@@ -49,7 +49,7 @@ def test_encode_line_rejects_non_finite_floats(value: float) -> None:
 @pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
 def test_decode_lines_rejects_nonstandard_constants(token: str) -> None:
     with pytest.raises(ValueError):
-        decode_lines('{"x": %s}' % token)
+        decode_lines(f'{{"x": {token}}}')
 
 
 def test_decode_lines_accepts_standard_json() -> None:

@@ -62,7 +62,7 @@ def test_httpbatch_sink_negative_retries_still_sends_batch(monkeypatch: pytest.M
         status = 202
         headers = None
 
-        def __enter__(self) -> "_FakeResponse":
+        def __enter__(self) -> _FakeResponse:
             return self
 
         def __exit__(self, *_args: object) -> None:

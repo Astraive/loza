@@ -63,7 +63,7 @@ class _FlakySink:
 
     def write(self, payload: str) -> None:
         if self.fail:
-            raise IOError("sink unavailable")
+            raise OSError("sink unavailable")
         self.events.append(payload)
 
     def flush(self) -> None:

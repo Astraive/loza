@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from collections.abc import Callable
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from ..core.config import Config
 from ..core.logger import Logger
@@ -153,7 +153,7 @@ def fake_clock(value: datetime | None = None) -> datetime:
         _fake_now = value
     if _fake_now is not None:
         return _fake_now
-    return datetime.utcnow()
+    return datetime.now(timezone.utc)
 
 
 def set_id_generator(fn: Callable[[], str] | None = None) -> None:

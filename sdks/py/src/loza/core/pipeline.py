@@ -9,7 +9,8 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Condition, Event, Lock, RLock, Thread
-from typing import Callable, Iterable, Protocol, cast
+from typing import Protocol, cast
+from collections.abc import Callable, Iterable
 
 from ..version import SDK_VERSION
 from .sink import (
