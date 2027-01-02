@@ -833,6 +833,10 @@ func (p *Processor) normalizedDeliveryPolicy() string {
 }
 
 func (p *Processor) evaluatePolicy(outcome *DeliveryOutcome) {
+	if outcome.FallbackAttempted && outcome.FallbackErr == nil {
+		outcome.PolicyErr = nil
+		return
+	}
 	primaryOK := outcome.PrimaryErr == nil
 	switch p.normalizedDeliveryPolicy() {
 	case "best_effort":
@@ -879,6 +883,9 @@ func (p *Processor) shouldAttemptFallback(outcome DeliveryOutcome) bool {
 
 func (p *Processor) shouldWriteDLQ(outcome DeliveryOutcome) bool {
 	if !p.cfg.DLQEnabled {
+		return false
+	}
+	if outcome.FallbackAttempted && outcome.FallbackErr == nil {
 		return false
 	}
 	if outcome.PrimaryErr != nil && p.cfg.DLQOnPrimaryFail {
@@ -988,6 +995,7 @@ func (p *Processor) runDeliveryAttempt(ctx context.Context, events [][]byte, sta
 				p.cfg.OnDiskFull()
 			}
 		}
+		p.evaluatePolicy(&outcome)
 	}
 
 	return outcome
@@ -1023,6 +1031,7 @@ func (p *Processor) runSingleDeliveryOnce(ctx context.Context, raw []byte) Deliv
 				p.cfg.OnDiskFull()
 			}
 		}
+		p.evaluatePolicy(&outcome)
 	}
 
 	return outcome
@@ -1070,6 +1079,7 @@ func (p *Processor) runSingleDeliveryAttempt(ctx context.Context, raw []byte, pr
 				p.cfg.OnDiskFull()
 			}
 		}
+		p.evaluatePolicy(&outcome)
 	}
 
 	return outcome
@@ -1441,6 +1451,7 @@ func (p *Processor) runBatchDeliveryAttempt(
 					diskFullNotified = true
 				}
 			}
+			p.evaluatePolicy(&outcomes[origIdx])
 		}
 	}
 
