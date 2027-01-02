@@ -271,6 +271,12 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		dedupeCache:    NewMemoryDedupeCache(maxDedupeEntries),
 		dedupePrefix:   cfg.DedupeRedisPrefix,
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = p.Close()
+		}
+	}()
 	dedupeBackend := strings.ToLower(strings.TrimSpace(cfg.DedupeBackend))
 	switch dedupeBackend {
 	case "", "memory":
@@ -289,7 +295,6 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		pingCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if err := p.redisClient.Ping(pingCtx).Err(); err != nil {
-			_ = p.redisClient.Close()
 			return nil, fmt.Errorf("connect redis dedupe store: %w", err)
 		}
 	default:
@@ -321,6 +326,7 @@ func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallbac
 		}
 		p.quarantineFile = q
 	}
+	ok = true
 	return p, nil
 }
 
@@ -335,15 +341,19 @@ func (p *Processor) Close() error {
 	}
 	p.dlqErr = nil
 	p.dlqMu.Unlock()
+	p.quarantineMu.Lock()
 	if p.quarantineFile != nil {
 		if err := p.quarantineFile.Close(); err != nil {
 			errs = append(errs, err.Error())
 		}
+		p.quarantineFile = nil
 	}
+	p.quarantineMu.Unlock()
 	if p.redisClient != nil {
 		if err := p.redisClient.Close(); err != nil {
 			errs = append(errs, err.Error())
 		}
+		p.redisClient = nil
 	}
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "; "))
@@ -796,9 +806,12 @@ func (p *Processor) validateSchemaParsed(ev *ParsedEvent) error {
 }
 
 func (p *Processor) writeQuarantine(raw []byte, err error) {
+	p.quarantineMu.Lock()
 	if p.quarantineFile == nil {
+		p.quarantineMu.Unlock()
 		return
 	}
+	p.quarantineMu.Unlock()
 	errMsg := "schema_validation_failed"
 	if err != nil {
 		errMsg = err.Error()
@@ -819,8 +832,15 @@ func (p *Processor) writeQuarantine(raw []byte, err error) {
 	copy(data, b)
 	data[len(b)] = '\n'
 
-	if err := appendAll(p.quarantineFile, &p.quarantineMu, data); err != nil {
-		fmt.Fprintf(os.Stderr, "[FATAL] quarantine write failed after 3 attempts: %v, event: %s\n", err, string(raw))
+	p.quarantineMu.Lock()
+	if p.quarantineFile == nil {
+		p.quarantineMu.Unlock()
+		return
+	}
+	writeErr := appendAllLockedWithWait(p.quarantineFile, data, time.Sleep)
+	p.quarantineMu.Unlock()
+	if writeErr != nil {
+		fmt.Fprintf(os.Stderr, "[FATAL] quarantine write failed after 3 attempts: %v, event: %s\n", writeErr, string(raw))
 	}
 }
 

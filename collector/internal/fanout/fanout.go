@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -224,15 +225,29 @@ func OutputsFromFile(outputs []collectorconfig.FanoutOutputConfig) []Output {
 	return mapped
 }
 
-// ValidateRoles rejects configurations with more than one enabled fallback
-// output. Without this check, CreateSinks would create a sink for every
-// fallback and then silently keep only the last one, leaving the overwritten
-// sinks (and their background flush loops) running but unreachable and never
-// closed.
+// ValidateRoles rejects configurations with invalid enabled output names
+// (empty, duplicate, or reserved "primary") or more than one enabled fallback
+// output. Without these checks, CreateSinks would create unreachable or
+// colliding sinks that cannot be reliably identified or closed on shutdown.
 func ValidateRoles(outputs []Output) error {
 	fallbacks := 0
+	seenNames := make(map[string]struct{}, len(outputs))
 	for _, output := range outputs {
-		if output.Enabled && output.Role == RoleFallback {
+		if !output.Enabled {
+			continue
+		}
+		name := strings.TrimSpace(output.Name)
+		if name == "" {
+			return fmt.Errorf("fanout enabled output name must not be empty")
+		}
+		if strings.EqualFold(name, "primary") {
+			return fmt.Errorf("fanout output name %q is reserved", name)
+		}
+		if _, exists := seenNames[name]; exists {
+			return fmt.Errorf("duplicate enabled fanout output name %q", name)
+		}
+		seenNames[name] = struct{}{}
+		if output.Role == RoleFallback {
 			fallbacks++
 		}
 	}
@@ -497,6 +512,13 @@ func NewS3Sink(cfg RuntimeConfig, output Output) (collectorevent.Sink, error) {
 	})
 }
 
+var (
+	newGCSClient   = storage.NewClient
+	closeGCSClient = func(c *storage.Client) error {
+		return c.Close()
+	}
+)
+
 // NewGCSSink constructs a GCS fanout sink.
 func NewGCSSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, error) {
 	if output.GCSBucket == "" {
@@ -514,12 +536,12 @@ func NewGCSSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, error) {
 		opts = append(opts, option.WithCredentialsJSON(credsJSON))
 	}
 
-	gcsClient, err := storage.NewClient(ctx, opts...)
+	gcsClient, err := newGCSClient(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("fanout output %q: create gcs client: %w", output.Name, err)
 	}
 
-	return gcs.New(gcs.Config{
+	sink, err := gcs.New(gcs.Config{
 		Client:        gcsClient,
 		Bucket:        output.GCSBucket,
 		Prefix:        output.GCSPrefix,
@@ -528,27 +550,35 @@ func NewGCSSink(cfg RuntimeConfig, output Output) (collectorevent.Sink, error) {
 		FlushInterval: output.GCSFlushInterval,
 		EncryptKey:    cfg.StorageEncryptionKey,
 	})
+	if err != nil {
+		_ = closeGCSClient(gcsClient)
+		return nil, err
+	}
+	return sink, nil
 }
 
 // SinksForShutdown returns the deduplicated list of non-nil sinks to flush and
 // close during shutdown: primary first, followed by secondary sinks and the
-// optional fallback sink.
+// optional fallback sink. Sinks are deduplicated by sink instance identity so
+// distinct sinks with colliding names are never dropped.
 func SinksForShutdown(primary collectorevent.Sink, secondary []processing.NamedSink, fallback *processing.NamedSink) []processing.NamedSink {
 	sinks := []processing.NamedSink{{Name: "primary", Sink: primary}}
 	sinks = append(sinks, secondary...)
 	if fallback != nil {
 		sinks = append(sinks, *fallback)
 	}
-	seen := make(map[string]struct{}, len(sinks))
+	seen := make(map[collectorevent.Sink]struct{}, len(sinks))
 	out := make([]processing.NamedSink, 0, len(sinks))
 	for _, sink := range sinks {
 		if sink.Sink == nil {
 			continue
 		}
-		if _, ok := seen[sink.Name]; ok {
-			continue
+		if reflect.TypeOf(sink.Sink).Comparable() {
+			if _, ok := seen[sink.Sink]; ok {
+				continue
+			}
+			seen[sink.Sink] = struct{}{}
 		}
-		seen[sink.Name] = struct{}{}
 		out = append(out, sink)
 	}
 	return out

@@ -15,32 +15,55 @@ func (s *collectorState) initRetention() {
 	if s.config().retentionDays <= 0 && s.config().retentionMaxSize <= 0 {
 		return
 	}
-	s.retentionStop = make(chan struct{})
-	go s.retentionWorker()
+	s.retentionCtx, s.retentionCancel = context.WithCancel(context.Background())
+	s.retentionWG.Add(1)
+	go s.retentionWorker(s.retentionCtx)
 }
 
-func (s *collectorState) retentionWorker() {
-	ticker := time.NewTicker(24 * time.Hour)
+func (s *collectorState) stopRetention(ctx context.Context) error {
+	if s.retentionCancel == nil {
+		return nil
+	}
+	s.retentionStopOnce.Do(func() {
+		s.retentionCancel()
+	})
+	return waitGroupWithContext(&s.retentionWG, ctx)
+}
+
+func (s *collectorState) retentionWorker(ctx context.Context) {
+	defer s.retentionWG.Done()
+	interval := s.retentionInterval
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			if err := s.executeRetention(); err != nil {
+			if err := s.executeRetentionContext(ctx); err != nil {
 				logJSON("error", "retention_execution_failed", map[string]any{"error": err.Error()})
 			}
-		case <-s.retentionStop:
+		case <-ctx.Done():
 			return
 		}
 	}
 }
 
 func (s *collectorState) executeRetention() error {
+	return s.executeRetentionContext(context.Background())
+}
+
+func (s *collectorState) executeRetentionContext(parentCtx context.Context) error {
 	if s.queryDB == nil {
 		return fmt.Errorf("query db not available for retention")
 	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 5*time.Minute)
 	defer cancel()
 
 	var retentionErrs []error

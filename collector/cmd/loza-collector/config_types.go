@@ -400,7 +400,11 @@ type collectorState struct {
 	ingestCancel             context.CancelFunc
 	deliveryCtx              context.Context
 	deliveryCancel           context.CancelFunc
-	retentionStop            chan struct{}
+	retentionCtx             context.Context
+	retentionCancel          context.CancelFunc
+	retentionWG              sync.WaitGroup
+	retentionStopOnce        sync.Once
+	retentionInterval        time.Duration
 	closeOnce                sync.Once
 	eventBus                 eventbus.Bus
 	keyStore                 adminKeyStore

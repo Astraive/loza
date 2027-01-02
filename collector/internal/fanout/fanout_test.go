@@ -5,14 +5,17 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/storage"
 	collectorconfig "github.com/astraive/loza/collector/internal/config"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	processing "github.com/astraive/loza/collector/internal/processing"
+	"google.golang.org/api/option"
 )
 
 type stubSink struct {
@@ -156,24 +159,79 @@ func TestValidateRoles(t *testing.T) {
 	if err := ValidateRoles([]Output{
 		{Name: "fb-1", Role: RoleFallback, Enabled: true},
 		{Name: "fb-disabled", Role: RoleFallback, Enabled: false},
+		{Name: "", Role: RoleSecondary, Enabled: false},
+		{Name: "primary", Role: RoleSecondary, Enabled: false},
 		{Name: "sec", Role: RoleSecondary, Enabled: true},
 	}); err != nil {
 		t.Fatalf("ValidateRoles rejected valid config: %v", err)
 	}
 
-	err := ValidateRoles([]Output{
-		{Name: "fb-1", Role: RoleFallback, Enabled: true},
-		{Name: "fb-2", Role: RoleFallback, Enabled: true},
-	})
-	if err == nil || !strings.Contains(err.Error(), "at most one enabled fallback output, found 2") {
-		t.Fatalf("unexpected error: %v", err)
+	tests := []struct {
+		name    string
+		outputs []Output
+		wantErr string
+	}{
+		{
+			name: "multiple enabled fallbacks",
+			outputs: []Output{
+				{Name: "fb-1", Role: RoleFallback, Enabled: true},
+				{Name: "fb-2", Role: RoleFallback, Enabled: true},
+			},
+			wantErr: "at most one enabled fallback output, found 2",
+		},
+		{
+			name: "empty enabled output name",
+			outputs: []Output{
+				{Name: "", Role: RoleSecondary, Enabled: true},
+			},
+			wantErr: "must not be empty",
+		},
+		{
+			name: "whitespace enabled output name",
+			outputs: []Output{
+				{Name: "   ", Role: RoleSecondary, Enabled: true},
+			},
+			wantErr: "must not be empty",
+		},
+		{
+			name: "reserved primary name",
+			outputs: []Output{
+				{Name: "primary", Role: RoleSecondary, Enabled: true},
+			},
+			wantErr: "reserved",
+		},
+		{
+			name: "reserved PRIMARY name case-insensitive",
+			outputs: []Output{
+				{Name: " PRIMARY ", Role: RoleFallback, Enabled: true},
+			},
+			wantErr: "reserved",
+		},
+		{
+			name: "duplicate enabled output names",
+			outputs: []Output{
+				{Name: "archive", Role: RoleSecondary, Enabled: true},
+				{Name: "archive", Role: RoleFallback, Enabled: true},
+			},
+			wantErr: "duplicate enabled fanout output name",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRoles(tt.outputs)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("ValidateRoles(%s) = %v, want substring %q", tt.name, err, tt.wantErr)
+			}
+		})
 	}
 }
 
-func TestSinksForShutdownDeduplicatesAndSkipsNil(t *testing.T) {
+func TestSinksForShutdownDeduplicatesByInstanceAndSkipsNil(t *testing.T) {
 	primary := &stubSink{name: "primary"}
 	sec1 := &stubSink{name: "sec1"}
-	secDup := &stubSink{name: "sec1"}
+	secSameNameDifferentInstance := &stubSink{name: "sec1"}
+	secPrimaryNameDifferentInstance := &stubSink{name: "primary"}
 	fb := &stubSink{name: "fb"}
 
 	got := SinksForShutdown(
@@ -181,15 +239,73 @@ func TestSinksForShutdownDeduplicatesAndSkipsNil(t *testing.T) {
 		[]processing.NamedSink{
 			{Name: "sec1", Sink: sec1},
 			{Name: "nil-sink", Sink: nil},
-			{Name: "sec1", Sink: secDup},
+			{Name: "sec1-alias", Sink: sec1},
+			{Name: "sec1", Sink: secSameNameDifferentInstance},
+			{Name: "primary", Sink: secPrimaryNameDifferentInstance},
+			{Name: "primary-dup", Sink: primary},
 		},
 		&processing.NamedSink{Name: "fb", Sink: fb},
 	)
-	if len(got) != 3 {
-		t.Fatalf("len(SinksForShutdown) = %d, want 3", len(got))
+	if len(got) != 5 {
+		t.Fatalf("len(SinksForShutdown) = %d, want 5: %+v", len(got), got)
 	}
-	if got[0].Name != "primary" || got[1].Name != "sec1" || got[1].Sink != sec1 || got[2].Name != "fb" {
-		t.Fatalf("unexpected shutdown order/dedup: %+v", got)
+	wantSinks := []collectorevent.Sink{
+		primary,
+		sec1,
+		secSameNameDifferentInstance,
+		secPrimaryNameDifferentInstance,
+		fb,
+	}
+	for i, want := range wantSinks {
+		if got[i].Sink != want {
+			t.Fatalf("got[%d].Sink = %p, want %p", i, got[i].Sink, want)
+		}
+	}
+}
+
+func TestNewGCSSinkClosesClientOnSinkInitError(t *testing.T) {
+	origNew := newGCSClient
+	origClose := closeGCSClient
+	t.Cleanup(func() {
+		newGCSClient = origNew
+		closeGCSClient = origClose
+	})
+
+	var (
+		createdClient *storage.Client
+		closedClient  *storage.Client
+		closeCalls    int
+	)
+	newGCSClient = func(ctx context.Context, _ ...option.ClientOption) (*storage.Client, error) {
+		c, err := storage.NewClient(ctx, option.WithoutAuthentication(), option.WithHTTPClient(http.DefaultClient))
+		if err != nil {
+			return nil, err
+		}
+		createdClient = c
+		return c, nil
+	}
+	closeGCSClient = func(c *storage.Client) error {
+		closeCalls++
+		closedClient = c
+		return c.Close()
+	}
+
+	sink, err := NewGCSSink(RuntimeConfig{}, Output{
+		Name:      "gcs-bad-schema",
+		GCSBucket: "test-bucket",
+		GCSSchema: map[string]string{"": "event_id"},
+	})
+	if err == nil {
+		t.Fatal("expected NewGCSSink to fail on invalid gcs schema")
+	}
+	if sink != nil {
+		t.Fatalf("expected nil sink on error, got %v", sink)
+	}
+	if closeCalls != 1 {
+		t.Fatalf("expected gcsClient.Close to be called once, got %d", closeCalls)
+	}
+	if closedClient == nil || closedClient != createdClient {
+		t.Fatalf("expected created gcsClient to be closed, got %p vs %p", closedClient, createdClient)
 	}
 }
 
