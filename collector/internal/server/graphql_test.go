@@ -248,7 +248,9 @@ func TestGraphQLServerStartEnforcesConfiguredLimits(t *testing.T) {
 	defer func() {
 		cancel()
 		_ = srv.Stop(context.Background())
-		<-errCh
+		if err := <-errCh; err != nil {
+			assert.ErrorIs(t, err, http.ErrServerClosed)
+		}
 	}()
 
 	require.Eventually(t, srv.IsReady, 2*time.Second, 10*time.Millisecond)
