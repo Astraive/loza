@@ -43,7 +43,7 @@ curl -X POST http://localhost:9308/ingest \
 The collector responds with an acknowledgment:
 
 ```json
-{"status": "accepted", "count": 1}
+{"status": "accepted", "accepted": 1, "rejected": 0, "invalid": 0, "quarantined": 0}
 ```
 
 ## Sequence Diagram

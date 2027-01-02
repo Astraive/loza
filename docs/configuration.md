@@ -174,11 +174,11 @@ rate_limit:
 
 ### `storage`
 
-DuckDB is the supported primary storage backend. Raw event persistence is encrypted by Collector construction, so this environment reference must resolve to a non-empty key before startup.
+Supported primary storage backends are `duckdb` (default), `postgres`, and `clickhouse`. Raw event persistence is encrypted by Collector construction, so this environment reference must resolve to a non-empty key before startup (for local development only, set `allow_ephemeral_key: true` or `allow_unencrypted: true`).
 
 ```yaml
 storage:
-  primary: duckdb
+  primary: duckdb                      # duckdb | postgres | clickhouse
   encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
 ```
 
@@ -243,7 +243,7 @@ Policies run daily. Both can be configured:
 
 ### `kafka`
 
-Kafka configuration (when `storage.primary: kafka`).
+Kafka event bus configuration (used when `reliability.mode` is `queue` or `hybrid`; `storage.primary` must remain `duckdb`, `postgres`, or `clickhouse`).
 
 ```yaml
 kafka:
@@ -351,7 +351,7 @@ Privacy and redaction settings.
 
 ```yaml
 privacy:
-  mode: warn                           # enforce | warn | allow
+  mode: warn                           # off | warn | enforce
   collector_redaction: true            # Apply redaction on ingest
   emergency_redaction: false           # Redact entire event on error
   
@@ -631,6 +631,13 @@ collector:
 
 auth:
   enabled: false
+  server_secret: ""
+  keys: []
+
+storage:
+  primary: duckdb
+  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
+  allow_ephemeral_key: true
 
 duckdb:
   path: ./loza.db
@@ -687,7 +694,8 @@ metrics:
 
 ```yaml
 storage:
-  primary: kafka
+  primary: duckdb
+  encryption_key_env: LOZA_STORAGE_ENCRYPTION_KEY
 
 kafka:
   brokers:

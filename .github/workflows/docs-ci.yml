@@ -16,7 +16,11 @@ on:
       - "collector/internal/config/collector_docs_validation_test.go"
       - "collector/internal/config/sink_reference_docs_test.go"
       - "collector/cmd/loza-collector/config.go"
+      - "collector/cmd/loza-collector/collector_docs_validation_test.go"
+      - "collector/loza-collector.defaults.yaml"
+      - "collector/internal/ingest/response.go"
       - "collector/internal/metrics/names.go"
+      - "collector/deploy/docker-compose.yml"
       - "collector/deploy/docker/docker-entrypoint.sh"
       - "README.md"
       - "CHANGELOG.md"
@@ -61,7 +65,11 @@ on:
       - "collector/internal/config/collector_docs_validation_test.go"
       - "collector/internal/config/sink_reference_docs_test.go"
       - "collector/cmd/loza-collector/config.go"
+      - "collector/cmd/loza-collector/collector_docs_validation_test.go"
+      - "collector/loza-collector.defaults.yaml"
+      - "collector/internal/ingest/response.go"
       - "collector/internal/metrics/names.go"
+      - "collector/deploy/docker-compose.yml"
       - "collector/deploy/docker/docker-entrypoint.sh"
       - "README.md"
       - "CHANGELOG.md"
@@ -160,4 +168,6 @@ jobs:
           go-version: "1.26.11"
       - name: Validate collector YAML examples, env vars, metrics, and paths
         working-directory: collector
-        run: go test -v ./internal/config -run 'TestCollectorDocs|TestSinkReferenceExamplesLoadThroughStrictConfigLoader'
+        run: |
+          go test -v ./internal/config -run 'TestCollectorDocs|TestSinkReferenceExamplesLoadThroughStrictConfigLoader'
+          go test -v ./cmd/loza-collector -run TestCollectorDocs
