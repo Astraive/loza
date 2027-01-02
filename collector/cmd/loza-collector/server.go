@@ -219,6 +219,7 @@ func runCollector(cfg collectorConfig) error {
 			Capabilities: []string{"query", "health", "write"},
 		}}
 	}
+	cfg.lqlSchemaCache = newLQLSchemaCache()
 	state := &collectorState{
 		cfg:                 cfg,
 		startedAt:           time.Now(),

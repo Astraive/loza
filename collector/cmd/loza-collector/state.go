@@ -24,6 +24,7 @@ func (s *collectorState) setConfig(cfg collectorConfig) {
 	if cfg.privacyBlocklistSet == nil && len(cfg.privacyBlocklist) > 0 {
 		cfg.privacyBlocklistSet = buildPrivacyBlocklistSet(cfg.privacyBlocklist)
 	}
+	cfg.lqlSchemaCache = newLQLSchemaCache()
 	s.cfgMu.Lock()
 	s.cfg = cfg
 	s.cfgMu.Unlock()
