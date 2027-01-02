@@ -191,13 +191,16 @@ func TestSaveBatchPersistsPerEventLifecycleData(t *testing.T) {
 	}
 
 	rows := captured.snapshot()
-	if len(rows) != 2 {
-		t.Fatalf("expected 2 writes, got %d", len(rows))
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 multi-row write, got %d", len(rows))
+	}
+	if len(rows[0]) != 2*eventColumnCount {
+		t.Fatalf("expected %d bound args for 2 events, got %d", 2*eventColumnCount, len(rows[0]))
 	}
 	if got := checkpointNames(t, rows[0][colCheckpoints]); !equalStrings(got, []string{"first"}) {
 		t.Fatalf("first row checkpoints = %v, want [first]", got)
 	}
-	if got := checkpointNames(t, rows[1][colCheckpoints]); !equalStrings(got, []string{"second"}) {
+	if got := checkpointNames(t, rows[0][eventColumnCount+colCheckpoints]); !equalStrings(got, []string{"second"}) {
 		t.Fatalf("second row checkpoints = %v, want [second]", got)
 	}
 }

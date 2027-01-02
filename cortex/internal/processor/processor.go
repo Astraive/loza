@@ -859,8 +859,11 @@ func collectNodeIDs(nodes []*models.Node) map[string]struct{} {
 // ensureLinkTargetsForEdges materializes placeholder stub nodes for external
 // link targets not already present in the current batch's node set, so
 // graph_edges foreign keys are satisfied without overwriting existing full
-// nodes. If EnsureNode fails for a target, its link edges are omitted from the
-// returned slice and the error is returned to the caller.
+// nodes. When the graph store implements BatchGraphEnsureStore, stubs are
+// inserted in batched SQL statements; otherwise it falls back to per-target
+// EnsureNode calls. If ensuring targets fails, edges pointing to failed
+// targets are omitted from the returned slice and the error is returned to the
+// caller.
 func (p *EventProcessor) ensureLinkTargetsForEdges(
 	ctx context.Context,
 	events []*models.Event,
@@ -869,8 +872,7 @@ func (p *EventProcessor) ensureLinkTargetsForEdges(
 	edges []*models.Edge,
 ) ([]*models.Edge, error) {
 	seenTargets := make(map[string]struct{})
-	failedTargets := make(map[string]struct{})
-	var errs []error
+	var stubNodes []*models.Node
 
 	for _, event := range events {
 		if event == nil {
@@ -888,7 +890,7 @@ func (p *EventProcessor) ensureLinkTargetsForEdges(
 			}
 			seenTargets[link.Target] = struct{}{}
 
-			stubNode := &models.Node{
+			stubNodes = append(stubNodes, &models.Node{
 				ID:    link.Target,
 				Type:  models.NodeTypeLog,
 				Label: link.Target,
@@ -897,11 +899,31 @@ func (p *EventProcessor) ensureLinkTargetsForEdges(
 					"link_type":   link.Type,
 				},
 				CreatedAt: now,
+			})
+		}
+	}
+
+	if len(stubNodes) == 0 {
+		return edges, nil
+	}
+
+	failedTargets := make(map[string]struct{})
+	var errs []error
+
+	if ensureStore, ok := p.graph.(storage.BatchGraphEnsureStore); ok {
+		if err := ensureStore.EnsureNodes(ctx, stubNodes); err != nil {
+			log.Warn().Err(err).Int("count", len(stubNodes)).Msg("failed to ensure link target nodes in batch")
+			errs = append(errs, fmt.Errorf("failed to ensure %d link target nodes: %w", len(stubNodes), err))
+			for _, stubNode := range stubNodes {
+				failedTargets[stubNode.ID] = struct{}{}
 			}
+		}
+	} else {
+		for _, stubNode := range stubNodes {
 			if err := p.graph.EnsureNode(ctx, stubNode); err != nil {
 				log.Warn().Err(err).Str("node_id", stubNode.ID).Msg("failed to ensure link target node")
 				errs = append(errs, fmt.Errorf("failed to ensure link target node %s: %w", stubNode.ID, err))
-				failedTargets[link.Target] = struct{}{}
+				failedTargets[stubNode.ID] = struct{}{}
 			}
 		}
 	}

@@ -248,3 +248,81 @@ func TestRedactMapPreservesNilMap(t *testing.T) {
 		t.Errorf("RedactMap(nil) = %#v, want nil", got)
 	}
 }
+
+func TestAllowlistTakesPrecedenceOverBlocklistAndSensitiveKeys(t *testing.T) {
+	r := NewWithConfig(Config{
+		Mode:      ModeEnforce,
+		Allowlist: []string{"User_Email", "Custom_Token"},
+		Blocklist: []string{"custom_token"},
+	})
+
+	if got := r.RedactString("user_email", "alice@example.com"); got != "alice@example.com" {
+		t.Errorf("allowlisted sensitive key was redacted: got %q", got)
+	}
+	if got := r.RedactString("custom_token", "tok_12345"); got != "tok_12345" {
+		t.Errorf("allowlisted blocklist key was redacted: got %q", got)
+	}
+	if got := r.RedactString("other_token", "tok_12345"); got != "[REDACTED]" {
+		t.Errorf("non-allowlisted sensitive key was not redacted: got %q", got)
+	}
+}
+
+func TestRedactStringPatternBoundaries(t *testing.T) {
+	r := NewStrict(ModeEnforce)
+
+	tests := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"clean lowercase", "checkout-service", "checkout-service"},
+		{"empty value", "", ""},
+		{"minimal IPv4", "host 1.1.1.1 ok", "host [REDACTED] ok"},
+		{"email without digits", "a@b.co", "[REDACTED]"},
+		{"ssn", "123-45-6789", "[REDACTED]"},
+		{"compact 10-digit phone", "5551234567", "[REDACTED]"},
+		{"compact 16-digit card", "4111222233334444", "[REDACTED]"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := r.RedactString("message", tc.value); got != tc.want {
+				t.Errorf("RedactString(%q) = %q, want %q", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRedactStringZeroAllocationsForCleanInput(t *testing.T) {
+	r := NewWithConfig(Config{
+		Mode:      ModeEnforce,
+		Blocklist: []string{"custom_secret", "session_id"},
+	})
+	allocs := testing.AllocsPerRun(1000, func() {
+		_ = r.redactString("service", "checkout-api")
+	})
+	if allocs != 0 {
+		t.Fatalf("redactString allocated %.2f times/call for clean input, want 0", allocs)
+	}
+}
+
+func BenchmarkRedactStringClean(b *testing.B) {
+	r := NewWithConfig(Config{
+		Mode:      ModeEnforce,
+		Blocklist: []string{"custom_secret", "session_id"},
+	})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = r.redactString("service", "checkout-api")
+	}
+}
+
+func BenchmarkRedactStringWithPII(b *testing.B) {
+	r := NewWithConfig(Config{Mode: ModeEnforce})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = r.redactString("message", "contact alice@example.com from 10.0.0.1")
+	}
+}

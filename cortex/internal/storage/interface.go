@@ -141,6 +141,13 @@ type BatchGraphWriteStore interface {
 	SaveBatch(ctx context.Context, nodes []*models.Node, edges []*models.Edge) error
 }
 
+// BatchGraphEnsureStore is an optional GraphStore extension that inserts
+// placeholder nodes in bulk using ON CONFLICT DO NOTHING semantics so existing
+// nodes are never overwritten.
+type BatchGraphEnsureStore interface {
+	EnsureNodes(ctx context.Context, nodes []*models.Node) error
+}
+
 // BatchGraphReadStore is an optional GraphStore extension that loads batches of
 // nodes and edges in bulk to avoid per-node SQL round-trips during traversal.
 type BatchGraphReadStore interface {

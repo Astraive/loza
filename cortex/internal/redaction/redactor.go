@@ -13,6 +13,10 @@ var (
 	ccRegex    = regexp.MustCompile(`\b\d{4}[\- ]?\d{4}[\- ]?\d{4}[\- ]?\d{4}\b`)
 	ssnRegex   = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
 	phoneRegex = regexp.MustCompile(`\b\+?1?[\- ]?\(?\d{3}\)?[\- ]?\d{3}[\- ]?\d{4}\b`)
+
+	defaultSensitiveKeys = []string{
+		"password", "secret", "token", "api_key", "apikey", "authorization", "credit_card", "ssn", "email",
+	}
 )
 
 // Config defines PII redaction settings.
@@ -46,10 +50,10 @@ func normalizeMode(mode Mode) Mode {
 
 // Redactor detects and optionally redacts PII from event data.
 type Redactor struct {
-	mode      Mode
-	patterns  []*regexp.Regexp
-	blocklist []string
-	allowlist map[string]bool
+	mode          Mode
+	patterns      []*regexp.Regexp
+	sensitiveKeys []string
+	allowlist     map[string]bool
 }
 
 // enforcing reports whether detected PII must be rewritten. ModeLog is
@@ -68,6 +72,7 @@ func New(mode Mode) *Redactor {
 			ccRegex,
 			ssnRegex,
 		},
+		sensitiveKeys: defaultSensitiveKeys,
 	}
 }
 
@@ -82,6 +87,7 @@ func NewStrict(mode Mode) *Redactor {
 			ssnRegex,
 			phoneRegex,
 		},
+		sensitiveKeys: defaultSensitiveKeys,
 	}
 }
 
@@ -93,21 +99,26 @@ func NewWithConfig(cfg Config) *Redactor {
 	}
 	mode := normalizeMode(cfg.Mode)
 
-	// Normalize blocklist entries once so they match the lowercased key in
-	// redactString. Build a new slice to avoid mutating the caller's config.
-	blocklist := make([]string, len(cfg.Blocklist))
-	for i, k := range cfg.Blocklist {
-		blocklist[i] = strings.ToLower(k)
+	// Precompute the merged sensitiveKeys slice once so redactString never
+	// allocates per call. Build a new slice when blocklist entries are present
+	// to avoid mutating the caller's config or defaultSensitiveKeys.
+	sensitiveKeys := defaultSensitiveKeys
+	if len(cfg.Blocklist) > 0 {
+		sensitiveKeys = make([]string, len(defaultSensitiveKeys), len(defaultSensitiveKeys)+len(cfg.Blocklist))
+		copy(sensitiveKeys, defaultSensitiveKeys)
+		for _, k := range cfg.Blocklist {
+			sensitiveKeys = append(sensitiveKeys, strings.ToLower(k))
+		}
 	}
 	patterns := []*regexp.Regexp{emailRegex, ccRegex, ssnRegex}
 	if mode == ModeEnforce {
 		patterns = append(patterns, ipRegex, phoneRegex)
 	}
 	return &Redactor{
-		mode:      mode,
-		patterns:  patterns,
-		blocklist: blocklist,
-		allowlist: allowlist,
+		mode:          mode,
+		patterns:      patterns,
+		sensitiveKeys: sensitiveKeys,
+		allowlist:     allowlist,
 	}
 }
 
@@ -174,9 +185,10 @@ func (r *Redactor) redactString(key, value string) string {
 		return value
 	}
 
-	// Merge well-known sensitive keys with configurable blocklist
-	sensitiveKeys := []string{"password", "secret", "token", "api_key", "apikey", "authorization", "credit_card", "ssn", "email"}
-	sensitiveKeys = append(sensitiveKeys, r.blocklist...)
+	sensitiveKeys := r.sensitiveKeys
+	if len(sensitiveKeys) == 0 {
+		sensitiveKeys = defaultSensitiveKeys
+	}
 
 	for _, sk := range sensitiveKeys {
 		if strings.Contains(lowerKey, sk) {
@@ -188,8 +200,52 @@ func (r *Redactor) redactString(key, value string) string {
 		}
 	}
 
+	if value == "" || len(r.patterns) == 0 {
+		return value
+	}
+
+	// Single linear pass to gather character prerequisites so we skip regex
+	// execution on values that cannot possibly match built-in PII patterns.
+	var digits int
+	var hasAt, hasDot, hasDash bool
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case c == '@':
+			hasAt = true
+		case c == '.':
+			hasDot = true
+		case c == '-':
+			hasDash = true
+		}
+	}
+
 	// Check patterns
 	for _, pattern := range r.patterns {
+		switch pattern {
+		case emailRegex:
+			if !hasAt || !hasDot {
+				continue
+			}
+		case ipRegex:
+			if digits < 4 || !hasDot {
+				continue
+			}
+		case ccRegex:
+			if digits < 16 {
+				continue
+			}
+		case ssnRegex:
+			if digits < 9 || !hasDash {
+				continue
+			}
+		case phoneRegex:
+			if digits < 10 {
+				continue
+			}
+		}
 		if pattern.MatchString(value) {
 			if r.enforcing() {
 				value = pattern.ReplaceAllString(value, "[REDACTED]")

@@ -725,6 +725,10 @@ func (s *DuckDBGraphStore) EnsureNode(ctx context.Context, node *models.Node) er
 	return s.sql().EnsureNode(ctx, node)
 }
 
+func (s *DuckDBGraphStore) EnsureNodes(ctx context.Context, nodes []*models.Node) error {
+	return s.sql().EnsureNodes(ctx, nodes)
+}
+
 func (s *DuckDBGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
 	existing := make(map[string]bool)
 	uniqueIDs := uniqueNonEmptyIDs(ids)

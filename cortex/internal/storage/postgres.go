@@ -684,6 +684,10 @@ func (s *PostgresGraphStore) EnsureNode(ctx context.Context, node *models.Node) 
 	return s.sql().EnsureNode(ctx, node)
 }
 
+func (s *PostgresGraphStore) EnsureNodes(ctx context.Context, nodes []*models.Node) error {
+	return s.sql().EnsureNodes(ctx, nodes)
+}
+
 func (s *PostgresGraphStore) NodesExist(ctx context.Context, ids []string) (map[string]bool, error) {
 	existing := make(map[string]bool)
 	uniqueIDs := uniqueNonEmptyIDs(ids)

@@ -70,31 +70,76 @@ func scanStringRow(r rowScanner) (string, error) {
 	return s, r.Scan(&s)
 }
 
-// eventInsertArgs resolves lifecycle arrays, marshals all JSON event columns,
-// and returns the 34 ordered INSERT arguments shared by DuckDB and Postgres.
-func eventInsertArgs(event *models.Event, lifecycle *LifecycleData) []any {
-	rawJSON, _ := json.Marshal(event.Raw)
-	attrsJSON, _ := json.Marshal(event.Attrs)
-	checkpoints, processes, groups, timers, links := resolveLifecycleArrays(event, lifecycle)
-	checkpointsJSON, _ := json.Marshal(checkpoints)
-	processesJSON, _ := json.Marshal(processes)
-	groupsJSON, _ := json.Marshal(groups)
-	timersJSON, _ := json.Marshal(timers)
-	linksJSON, _ := json.Marshal(links)
-	httpJSON, _ := json.Marshal(event.HTTP)
-	userJSON, _ := json.Marshal(event.User)
-	tenantJSON, _ := json.Marshal(event.Tenant)
-	errorJSON, _ := json.Marshal(event.Error)
+const eventColumnCount = 34
 
-	return []any{
+var (
+	jsonNullBytes        = []byte("null")
+	jsonEmptyObjectBytes = []byte("{}")
+	jsonEmptyArrayBytes  = []byte("[]")
+)
+
+func marshalMapOrEmpty(m map[string]interface{}) []byte {
+	if m == nil {
+		return jsonNullBytes
+	}
+	if len(m) == 0 {
+		return jsonEmptyObjectBytes
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
+func marshalSliceOrEmpty[T any](s []T) []byte {
+	if s == nil {
+		return jsonNullBytes
+	}
+	if len(s) == 0 {
+		return jsonEmptyArrayBytes
+	}
+	b, _ := json.Marshal(s)
+	return b
+}
+
+func marshalPtrOrNull[T any](p *T) []byte {
+	if p == nil {
+		return jsonNullBytes
+	}
+	b, _ := json.Marshal(p)
+	return b
+}
+
+// appendEventInsertArgs resolves lifecycle arrays, marshals populated JSON
+// event columns (skipping json.Marshal for nil/empty values), and appends the
+// 34 ordered INSERT arguments shared by DuckDB and Postgres to dst.
+func appendEventInsertArgs(dst []any, event *models.Event, lifecycle *LifecycleData, now time.Time) []any {
+	rawJSON := marshalMapOrEmpty(event.Raw)
+	attrsJSON := marshalMapOrEmpty(event.Attrs)
+	checkpoints, processes, groups, timers, links := resolveLifecycleArrays(event, lifecycle)
+	checkpointsJSON := marshalSliceOrEmpty(checkpoints)
+	processesJSON := marshalSliceOrEmpty(processes)
+	groupsJSON := marshalSliceOrEmpty(groups)
+	timersJSON := marshalSliceOrEmpty(timers)
+	linksJSON := marshalSliceOrEmpty(links)
+	httpJSON := marshalPtrOrNull(event.HTTP)
+	userJSON := marshalMapOrEmpty(event.User)
+	tenantJSON := marshalMapOrEmpty(event.Tenant)
+	errorJSON := marshalPtrOrNull(event.Error)
+
+	return append(dst,
 		event.ID, event.EventID, event.Timestamp, event.Service, event.Environment, event.Release,
 		event.SchemaVersion, event.EventVersion, event.Event, event.Kind, event.Level, event.Outcome, event.DurationMs,
 		event.TraceID, event.SpanID, event.TraceFlags, event.RequestID,
 		httpJSON, userJSON, tenantJSON, attrsJSON, errorJSON,
 		checkpointsJSON, processesJSON, groupsJSON, timersJSON, linksJSON,
 		event.SDKName, event.SDKVersion, event.SDKLanguage,
-		rawJSON, event.Provenance, event.IncidentID, time.Now(),
-	}
+		rawJSON, event.Provenance, event.IncidentID, now,
+	)
+}
+
+// eventInsertArgs resolves lifecycle arrays, marshals all JSON event columns,
+// and returns the 34 ordered INSERT arguments shared by DuckDB and Postgres.
+func eventInsertArgs(event *models.Event, lifecycle *LifecycleData, now time.Time) []any {
+	return appendEventInsertArgs(make([]any, 0, eventColumnCount), event, lifecycle, now)
 }
 
 func scanRowEvent(scanner rowScanner) (*models.Event, error) {
@@ -150,29 +195,93 @@ func queryAllEvents(ctx context.Context, db *sql.DB, query string, args ...any) 
 }
 
 func (s sqlEventStore) Save(ctx context.Context, event *models.Event, lifecycle *LifecycleData) error {
-	_, err := s.db.ExecContext(ctx, s.insertSQL(), eventInsertArgs(event, lifecycle)...)
+	_, err := s.db.ExecContext(ctx, s.insertSQL(), eventInsertArgs(event, lifecycle, time.Now())...)
 	return err
 }
 
 func (s sqlEventStore) SaveBatch(ctx context.Context, events []*models.Event, lifecycles []*LifecycleData) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	// Deduplicate intra-batch duplicate event IDs preserving the first
+	// occurrence so multi-row ON CONFLICT (id) DO NOTHING matches sequential
+	// insert semantics across both DuckDB and PostgreSQL.
+	dedupEvents := events
+	dedupLifecycles := lifecycles
+	if len(events) > 1 {
+		seen := make(map[string]struct{}, len(events))
+		hasDup := false
+		for _, e := range events {
+			if e == nil || e.ID == "" {
+				continue
+			}
+			if _, ok := seen[e.ID]; ok {
+				hasDup = true
+				break
+			}
+			seen[e.ID] = struct{}{}
+		}
+		if hasDup {
+			clear(seen)
+			dedupEvents = make([]*models.Event, 0, len(events))
+			if len(lifecycles) > 0 {
+				dedupLifecycles = make([]*LifecycleData, 0, len(events))
+			}
+			for i, e := range events {
+				if e != nil && e.ID != "" {
+					if _, ok := seen[e.ID]; ok {
+						continue
+					}
+					seen[e.ID] = struct{}{}
+				}
+				dedupEvents = append(dedupEvents, e)
+				if len(lifecycles) > 0 {
+					var lc *LifecycleData
+					if i < len(lifecycles) {
+						lc = lifecycles[i]
+					}
+					dedupLifecycles = append(dedupLifecycles, lc)
+				}
+			}
+		}
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, s.insertSQL())
-	if err != nil {
-		return err
+	chunkSize := s.dialect.eventBatchChunkSize
+	if chunkSize <= 0 {
+		chunkSize = eventBatchChunkSize
 	}
-	defer stmt.Close()
+	eventCols := s.dialect.eventColumns()
+	now := time.Now()
 
-	for i, e := range events {
-		var lifecycle *LifecycleData
-		if i < len(lifecycles) {
-			lifecycle = lifecycles[i]
+	for start := 0; start < len(dedupEvents); start += chunkSize {
+		end := min(start+chunkSize, len(dedupEvents))
+		chunk := dedupEvents[start:end]
+
+		var b strings.Builder
+		b.Grow(len(eventCols) + 64 + len(chunk)*(eventColumnCount*5+4))
+		b.WriteString("INSERT INTO events (")
+		b.WriteString(eventCols)
+		b.WriteString(") VALUES ")
+		s.dialect.appendValuesPlaceholders(&b, len(chunk), eventColumnCount)
+		b.WriteString(" ON CONFLICT (id) DO NOTHING")
+
+		args := make([]any, 0, len(chunk)*eventColumnCount)
+		for i, e := range chunk {
+			var lifecycle *LifecycleData
+			if idx := start + i; idx < len(dedupLifecycles) {
+				lifecycle = dedupLifecycles[idx]
+			}
+			args = appendEventInsertArgs(args, e, lifecycle, now)
 		}
-		if _, err := stmt.ExecContext(ctx, eventInsertArgs(e, lifecycle)...); err != nil {
+
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 			return err
 		}
 	}
@@ -328,7 +437,7 @@ func (s sqlGraphStore) SaveNode(ctx context.Context, node *models.Node) error {
 }
 
 func (s sqlGraphStore) EnsureNode(ctx context.Context, node *models.Node) error {
-	attrsJSON, _ := json.Marshal(node.Attributes)
+	attrsJSON := marshalMapOrEmpty(node.Attributes)
 	now := time.Now()
 	createdAt := node.CreatedAt
 	if createdAt.IsZero() {
@@ -339,6 +448,49 @@ func (s sqlGraphStore) EnsureNode(ctx context.Context, node *models.Node) error 
 	)
 	_, err := s.db.ExecContext(ctx, query, node.ID, node.Type, node.Label, attrsJSON, createdAt, now)
 	return err
+}
+
+func (s sqlGraphStore) EnsureNodes(ctx context.Context, nodes []*models.Node) error {
+	uniqueNodes := deduplicateNodesByIDFirst(nodes)
+	if len(uniqueNodes) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	chunkSize := s.dialect.graphBatchChunkSize
+	if chunkSize <= 0 {
+		chunkSize = graphBatchChunkSize
+	}
+	now := time.Now()
+
+	for start := 0; start < len(uniqueNodes); start += chunkSize {
+		chunk := uniqueNodes[start:min(start+chunkSize, len(uniqueNodes))]
+
+		var b strings.Builder
+		b.Grow(128 + len(chunk)*32)
+		b.WriteString("INSERT INTO graph_nodes (id, type, label, attributes, created_at, updated_at) VALUES ")
+		s.dialect.appendValuesPlaceholders(&b, len(chunk), 6)
+		b.WriteString(" ON CONFLICT (id) DO NOTHING")
+
+		args := make([]any, 0, len(chunk)*6)
+		for _, node := range chunk {
+			createdAt := node.CreatedAt
+			if createdAt.IsZero() {
+				createdAt = now
+			}
+			args = append(args, node.ID, node.Type, node.Label, marshalMapOrEmpty(node.Attributes), createdAt, now)
+		}
+
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func uniqueNonEmptyIDs(ids []string) []string {
