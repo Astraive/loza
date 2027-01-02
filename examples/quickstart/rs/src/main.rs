@@ -21,9 +21,13 @@ fn main() {
 
     // Custom instance
     let logger = loza::create_loza(loza::Config::dev("checkout-api").with_collector_endpoint("http://localhost:9308"));
-    logger.info("custom instance ready");
+    if let Err(e) = logger.info("custom instance ready") {
+        eprintln!("info error: {e}");
+    }
 
     // Alias — same config, different service name
     let audit = loza::alias("audit-service");
-    audit.info("audit trail started");
+    if let Err(e) = audit.info("audit trail started") {
+        eprintln!("audit info error: {e}");
+    }
 }

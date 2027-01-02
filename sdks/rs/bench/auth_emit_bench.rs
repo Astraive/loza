@@ -3,19 +3,20 @@ use std::time::Instant;
 
 /// Run N emit iterations with auth configured. Returns (iterations, elapsed_ns, bytes_emitted).
 pub fn run_auth_emit_iterations(iterations: usize) -> (usize, u128, usize) {
-    let sink = loza::MemorySink::new();
-    let _logger = Config::test("bench")
-        .with_sink(sink)
-        .with_api_key("lz_sec_live_kBenchKey_bench_secret_value")
-        .build()
-        .expect("config");
+    let sink = loza::MemorySink();
+    let logger = loza::try_new_logger(
+        Config::test("bench")
+            .with_sink(sink)
+            .with_api_key("lz_sec_live_kBenchKey_bench_secret_value"),
+    )
+    .expect("config");
 
     let mut bytes = 0;
     let start = Instant::now();
     for _ in 0..iterations {
-        let ctx = loza::start_event(Params::new("bench.auth.emit"));
-        loza::finish(&ctx, "success");
-        if let Ok(encoded) = loza::emit(&ctx) {
+        let mut ctx = logger.start_event(Params::new("bench.auth.emit"));
+        let _ = logger.finish(&mut ctx, "success");
+        if let Ok(encoded) = logger.emit(&ctx) {
             bytes += encoded.len();
         }
     }
@@ -25,24 +26,25 @@ pub fn run_auth_emit_iterations(iterations: usize) -> (usize, u128, usize) {
 
 /// Run N emit iterations with auth + enriched attributes. Returns (iterations, elapsed_ns, bytes_emitted).
 pub fn run_auth_emit_enriched_iterations(iterations: usize) -> (usize, u128, usize) {
-    let sink = loza::MemorySink::new();
-    let _logger = Config::test("bench")
-        .with_sink(sink)
-        .with_api_key("lz_sec_live_kBenchKey_bench_secret_value")
-        .build()
-        .expect("config");
+    let sink = loza::MemorySink();
+    let logger = loza::try_new_logger(
+        Config::test("bench")
+            .with_sink(sink)
+            .with_api_key("lz_sec_live_kBenchKey_bench_secret_value"),
+    )
+    .expect("config");
 
     let mut bytes = 0;
     let start = Instant::now();
     for _ in 0..iterations {
-        let ctx = loza::start_event(Params::new("bench.auth.attrs"));
-        loza::set_string(&ctx, "http.method", "POST");
-        loza::set_string(&ctx, "http.path", "/api/payments");
-        loza::set_int(&ctx, "http.status", 200);
-        loza::set_float64(&ctx, "payment.amount", 99.99);
-        loza::set_bool(&ctx, "payment.success", true);
-        loza::finish(&ctx, "success");
-        if let Ok(encoded) = loza::emit(&ctx) {
+        let mut ctx = logger.start_event(Params::new("bench.auth.attrs"));
+        logger.append(&mut ctx, loza::String("http.method", "POST"));
+        logger.append(&mut ctx, loza::String("http.path", "/api/payments"));
+        logger.append(&mut ctx, loza::Int("http.status", 200));
+        logger.append(&mut ctx, loza::Float64("payment.amount", 99.99));
+        logger.append(&mut ctx, loza::Bool("payment.success", true));
+        let _ = logger.finish(&mut ctx, "success");
+        if let Ok(encoded) = logger.emit(&ctx) {
             bytes += encoded.len();
         }
     }
@@ -52,18 +54,15 @@ pub fn run_auth_emit_enriched_iterations(iterations: usize) -> (usize, u128, usi
 
 /// Run N emit iterations without auth (baseline). Returns (iterations, elapsed_ns, bytes_emitted).
 pub fn run_no_auth_emit_iterations(iterations: usize) -> (usize, u128, usize) {
-    let sink = loza::MemorySink::new();
-    let _logger = Config::test("bench")
-        .with_sink(sink)
-        .build()
-        .expect("config");
+    let sink = loza::MemorySink();
+    let logger = loza::try_new_logger(Config::test("bench").with_sink(sink)).expect("config");
 
     let mut bytes = 0;
     let start = Instant::now();
     for _ in 0..iterations {
-        let ctx = loza::start_event(Params::new("bench.baseline"));
-        loza::finish(&ctx, "success");
-        if let Ok(encoded) = loza::emit(&ctx) {
+        let mut ctx = logger.start_event(Params::new("bench.baseline"));
+        let _ = logger.finish(&mut ctx, "success");
+        if let Ok(encoded) = logger.emit(&ctx) {
             bytes += encoded.len();
         }
     }

@@ -8,7 +8,7 @@ Use module-level `loza::<method>()` calls for quick starts and single-client app
 
 ## Custom Client / Alias
 
-Use `create_loza(config)` for an independent client, `Loza::new(config)`/`Logger::new(config)` for idiomatic construction, and `loza::alias("name")` for a same-config child that emits `loza.alias`.
+Use `loza::create_loza(config)` or `loza::New(config)` for an independent client, and `loza::alias("name")` for a same-config child that emits `loza.alias`.
 
 ## Cross-Language Parity
 
@@ -20,14 +20,12 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-loza = "1.0"
+loza = "0.4.1"
 ```
 
 ## Full Working Example
 
-```rust
-use loza;
-
+```rust,no_run
 fn main() -> Result<(), loza::LozaError> {
     // 1. Configure the global default logger.
     loza::configure(
@@ -78,9 +76,7 @@ fn main() -> Result<(), loza::LozaError> {
 
 Use `loza::create_loza(config)` to create an isolated logger with its own config. This is useful when you need separate sinks, samplers, or service names for different subsystems.
 
-```rust
-use loza;
-
+```rust,no_run
 fn main() -> Result<(), loza::LozaError> {
     // Create a dedicated logger for the billing subsystem.
     let billing = loza::create_loza(
@@ -92,7 +88,7 @@ fn main() -> Result<(), loza::LozaError> {
     let mut ctx = billing.start_event(
         loza::Params::new("invoice.generated").with_kind("job"),
     );
-    billing.enrich(&mut ctx, loza::OrderID("ORD-9876"));
+    billing.append(&mut ctx, loza::OrderID("ORD-9876"));
     billing.finish(&mut ctx, "success")?;
     billing.emit(&ctx)?;
     billing.shutdown()?;
@@ -106,9 +102,7 @@ Custom instances do not affect the global default logger. Call `loza::configure(
 
 Use `loza::alias("name")` to create a logger that shares the global config and emits `loza.alias` metadata. This is useful for emitting events from a logical subsystem without duplicating configuration.
 
-```rust
-use loza;
-
+```rust,no_run
 fn main() -> Result<(), loza::LozaError> {
     loza::configure(
         loza::Config::production("checkout-service")
@@ -121,7 +115,7 @@ fn main() -> Result<(), loza::LozaError> {
     let mut ctx = audit.start_event(
         loza::Params::new("permission.changed").with_kind("http"),
     );
-    audit.enrich(&mut ctx, loza::UserID("u-abc123"));
+    audit.append(&mut ctx, loza::UserID("u-abc123"));
     audit.finish(&mut ctx, "success")?;
     audit.emit(&ctx)?;
 
@@ -135,13 +129,16 @@ fn main() -> Result<(), loza::LozaError> {
 
 In production, send events to the LOZA collector with authentication:
 
-```rust
+```rust,no_run
+# fn main() -> Result<(), loza::LozaError> {
 loza::configure(
     loza::Config::production("checkout-service")
         .with_collector_endpoint("https://collector.loza.dev")
         .with_api_key(std::env::var("LOZA_API_KEY").unwrap_or_default())
         .with_sampler(loza::SampleErrors()),
 )?;
+# Ok(())
+# }
 ```
 
 The SDK automatically sets `Authorization: Bearer <key>` headers.
@@ -154,12 +151,12 @@ The SDK automatically sets `Authorization: Bearer <key>` headers.
 
 ```rust
 // Production
-loza::Config::production("my-service")
-    .with_api_key("lz_sec_live_k_xxx_yyyy")
+let _prod = loza::Config::production("my-service")
+    .with_api_key("lz_sec_live_k_xxx_yyyy");
 
 // Local dev
-loza::Config::dev("my-service")
-    .with_api_key("lz_local_dev_mytoken")
+let _dev = loza::Config::dev("my-service")
+    .with_api_key("lz_local_dev_mytoken");
 ```
 
 See [Security](../../../docs/security.md) for key types and RBAC roles.
@@ -182,7 +179,7 @@ The same event lifecycle is available in every LOZA SDK:
 
 ## Event Lifecycle
 
-```
+```text
 start_event -> enrich -> finish -> emit
      |           |        |       |
   creates     adds      marks   serializes
