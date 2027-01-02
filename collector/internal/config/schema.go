@@ -245,6 +245,7 @@ type DatabaseConnectionConfig struct {
 	Table             string            `yaml:"table"`
 	RawColumn         string            `yaml:"raw_column"`
 	StoreRaw          bool              `yaml:"store_raw"`
+	LegacyRawOnly     bool              `yaml:"legacy_raw_only"`
 	Schema            map[string]string `yaml:"schema"`
 	ColumnTypes       map[string]string `yaml:"column_types"`
 	ConnectionTimeout time.Duration     `yaml:"connection_timeout"`
@@ -444,22 +445,24 @@ type FanoutOTLPConfig struct {
 }
 
 type FanoutClickHouseConfig struct {
-	Addrs     []string          `yaml:"addrs"`
-	Database  string            `yaml:"database"`
-	Username  string            `yaml:"username"`
-	Password  string            `yaml:"password"`
-	Table     string            `yaml:"table"`
-	Schema    map[string]string `yaml:"schema"`
-	StoreRaw  bool              `yaml:"store_raw"`
-	RawColumn string            `yaml:"raw_column"`
+	Addrs         []string          `yaml:"addrs"`
+	Database      string            `yaml:"database"`
+	Username      string            `yaml:"username"`
+	Password      string            `yaml:"password"`
+	Table         string            `yaml:"table"`
+	Schema        map[string]string `yaml:"schema"`
+	StoreRaw      bool              `yaml:"store_raw"`
+	LegacyRawOnly bool              `yaml:"legacy_raw_only"`
+	RawColumn     string            `yaml:"raw_column"`
 }
 
 type FanoutPostgresConfig struct {
-	DSN       string            `yaml:"dsn"`
-	Table     string            `yaml:"table"`
-	Schema    map[string]string `yaml:"schema"`
-	StoreRaw  bool              `yaml:"store_raw"`
-	RawColumn string            `yaml:"raw_column"`
+	DSN           string            `yaml:"dsn"`
+	Table         string            `yaml:"table"`
+	Schema        map[string]string `yaml:"schema"`
+	StoreRaw      bool              `yaml:"store_raw"`
+	LegacyRawOnly bool              `yaml:"legacy_raw_only"`
+	RawColumn     string            `yaml:"raw_column"`
 }
 
 type FanoutS3Config struct {

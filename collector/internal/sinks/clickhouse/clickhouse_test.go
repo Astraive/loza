@@ -7,9 +7,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	collectorevent "github.com/astraive/loza/collector/internal/event"
+	"github.com/astraive/loza/collector/internal/sinks/internal/projection"
 )
 
 func TestNewSatisfiesBatchSink(t *testing.T) {
@@ -276,4 +278,82 @@ func TestWriteBatchSchemaModeWithStoreRawEnabledAndDisabled(t *testing.T) {
 			t.Fatalf("expected aborted=1 sent=0, got aborted=%d sent=%d", batch.aborted, batch.sent)
 		}
 	})
+}
+
+func TestDefaultCoreProjectionSchemaAndEncryptRawSafety(t *testing.T) {
+	schema := DefaultCoreProjectionSchema()
+	wantSchema := map[string]string{
+		"collector":   "collector",
+		"environment": "environment",
+		"ts":          "timestamp",
+		"service":     "service",
+		"level":       "level",
+		"trace_id":    "trace_id",
+		"event_id":    "event_id",
+	}
+	if !reflect.DeepEqual(schema, wantSchema) {
+		t.Fatalf("DefaultCoreProjectionSchema() = %#v, want %#v", schema, wantSchema)
+	}
+	schema["extra"] = "extra"
+	if _, exists := DefaultCoreProjectionSchema()["extra"]; exists {
+		t.Fatal("DefaultCoreProjectionSchema() returned shared map reference")
+	}
+
+	proj, err := projection.NewProjector(DefaultCoreProjectionSchema())
+	if err != nil {
+		t.Fatalf("NewProjector: %v", err)
+	}
+	cols := proj.Columns()
+	batch := &fakeClickHouseBatch{}
+	conn := &fakeClickHouseConn{batch: batch}
+	s := &sink{
+		conn:       conn,
+		table:      "`loza_events`",
+		rawColumn:  "`raw`",
+		schema:     DefaultCoreProjectionSchema(),
+		columns:    cols,
+		projector:  proj,
+		storeRaw:   true,
+		encryptRaw: true,
+		encryptKey: "test-storage-encryption-key",
+	}
+
+	events := [][]byte{
+		[]byte(`{"collector":"acme","environment":"prod","timestamp":"2026-05-01T12:34:56.789Z","service":"api","level":"error","trace_id":"tr-1","event_id":"evt-1"}`),
+		[]byte(`{"collector":"acme","environment":"prod","service":"worker","event_id":"evt-2"}`),
+	}
+	if err := s.WriteBatch(context.Background(), events); err != nil {
+		t.Fatalf("WriteBatch: %v", err)
+	}
+	wantSQL := "INSERT INTO `loza_events` (`collector`, `environment`, `event_id`, `level`, `service`, `trace_id`, `ts`, `raw`) VALUES"
+	if len(conn.queries) != 1 || conn.queries[0] != wantSQL {
+		t.Fatalf("PrepareBatch SQL = %v, want [%q]", conn.queries, wantSQL)
+	}
+	if len(batch.rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(batch.rows))
+	}
+
+	r0 := batch.rows[0]
+	if r0[0] != "acme" || r0[1] != "prod" || r0[2] != "evt-1" ||
+		r0[3] != "error" || r0[4] != "api" || r0[5] != "tr-1" {
+		t.Fatalf("row[0] projected core fields = %#v", r0[:6])
+	}
+	ts0, ok := r0[6].(time.Time)
+	if !ok || ts0.UTC().Format(time.RFC3339Nano) != "2026-05-01T12:34:56.789Z" {
+		t.Fatalf("row[0] ts = %#v, want parsed UTC time.Time", r0[6])
+	}
+	raw0, ok := r0[7].(string)
+	if !ok || !strings.HasPrefix(raw0, "enc:") {
+		t.Fatalf("row[0] raw = %#v, want encrypted payload", r0[7])
+	}
+
+	// Missing optional core string fields must normalize to "" and missing ts to non-zero time.Time.
+	r1 := batch.rows[1]
+	if r1[3] != "" || r1[5] != "" {
+		t.Fatalf("row[1] missing level/trace_id = (%#v, %#v), want empty strings", r1[3], r1[5])
+	}
+	ts1, ok := r1[6].(time.Time)
+	if !ok || ts1.IsZero() {
+		t.Fatalf("row[1] missing ts = %#v, want non-zero time.Time", r1[6])
+	}
 }

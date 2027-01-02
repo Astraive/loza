@@ -120,11 +120,14 @@ func TestWorkerEnsureSchemaSortedColumnsAndBaselineIndexes(t *testing.T) {
 		duckDBRawColumn: "raw",
 		duckDBStoreRaw:  true,
 		duckDBSchema: map[string]string{
-			"timestamp":  "timestamp",
-			"service":    "service",
-			"event_id":   "event_id",
-			"zeta_field": "zeta",
-			"alpha":      "alpha",
+			"collector":   "collector",
+			"environment": "environment",
+			"timestamp":   "timestamp",
+			"service":     "service",
+			"event_id":    "event_id",
+			"trace_id":    "trace_id",
+			"zeta_field":  "zeta",
+			"alpha":       "alpha",
 		},
 		duckDBColumnTypes: map[string]string{
 			"timestamp": "TIMESTAMP",
@@ -133,6 +136,10 @@ func TestWorkerEnsureSchemaSortedColumnsAndBaselineIndexes(t *testing.T) {
 
 	if err := ensureSchema(db, cfg); err != nil {
 		t.Fatalf("ensureSchema: %v", err)
+	}
+	// Verify idempotency on repeated invocation.
+	if err := ensureSchema(db, cfg); err != nil {
+		t.Fatalf("ensureSchema second call: %v", err)
 	}
 
 	rows, err := db.Query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position ASC`)
@@ -169,9 +176,73 @@ func TestWorkerEnsureSchemaSortedColumnsAndBaselineIndexes(t *testing.T) {
 		}
 		indexes[name] = true
 	}
-	for _, wantIdx := range []string{"idx_events_timestamp", "idx_events_service", "idx_events_event_id"} {
+	for _, wantIdx := range []string{
+		"idx_events_collector_environment_timestamp",
+		"idx_events_timestamp",
+		"idx_events_service",
+		"idx_events_event_id",
+		"idx_events_trace_id",
+	} {
 		if !indexes[wantIdx] {
 			t.Fatalf("expected index %q to exist, got indexes: %v", wantIdx, indexes)
+		}
+	}
+}
+
+func TestWorkerEnsureSchemaSkipsIndexesForMissingColumns(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "worker_partial.duckdb")
+	db, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	// Pre-create a legacy table missing collector/environment/trace_id.
+	if _, err := db.Exec(`CREATE TABLE events (service TEXT, raw TEXT)`); err != nil {
+		t.Fatalf("create legacy table: %v", err)
+	}
+
+	cfg := workerConfig{
+		duckDBTable:     "events",
+		duckDBRawColumn: "raw",
+		duckDBStoreRaw:  true,
+		duckDBSchema: map[string]string{
+			"collector":   "collector",
+			"environment": "environment",
+			"timestamp":   "timestamp",
+			"service":     "service",
+			"trace_id":    "trace_id",
+		},
+	}
+
+	if err := ensureSchema(db, cfg); err != nil {
+		t.Fatalf("ensureSchema on legacy table: %v", err)
+	}
+
+	idxRows, err := db.Query(`SELECT index_name FROM duckdb_indexes() WHERE table_name = 'events'`)
+	if err != nil {
+		t.Fatalf("query duckdb_indexes: %v", err)
+	}
+	defer idxRows.Close()
+
+	indexes := map[string]bool{}
+	for idxRows.Next() {
+		var name string
+		if err := idxRows.Scan(&name); err != nil {
+			t.Fatalf("scan index: %v", err)
+		}
+		indexes[name] = true
+	}
+	if !indexes["idx_events_service"] {
+		t.Fatalf("expected idx_events_service to exist, got %v", indexes)
+	}
+	for _, absent := range []string{
+		"idx_events_collector_environment_timestamp",
+		"idx_events_timestamp",
+		"idx_events_trace_id",
+	} {
+		if indexes[absent] {
+			t.Fatalf("unexpected index %q on legacy table missing columns: %v", absent, indexes)
 		}
 	}
 }

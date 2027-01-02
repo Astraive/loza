@@ -363,3 +363,57 @@ func TestCreateSinksConstructorValidationErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestNewPostgresAndClickHouseSinksDefaultCoreProjections(t *testing.T) {
+	t.Run("postgres defaults to core projection with StoreRaw", func(t *testing.T) {
+		s, err := NewPostgresSink(RuntimeConfig{}, Output{
+			Name:        "pg",
+			PostgresDSN: "postgres://user:pass@127.0.0.1:5432/loza?sslmode=disable",
+		})
+		if err != nil {
+			t.Fatalf("NewPostgresSink: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close(context.Background()) })
+		if s.Name() != "postgres" {
+			t.Fatalf("Name() = %q, want postgres", s.Name())
+		}
+	})
+
+	t.Run("postgres legacy_raw_only keeps raw-only mode", func(t *testing.T) {
+		s, err := NewPostgresSink(RuntimeConfig{}, Output{
+			Name:                  "pg-legacy",
+			PostgresDSN:           "postgres://user:pass@127.0.0.1:5432/loza?sslmode=disable",
+			PostgresLegacyRawOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("NewPostgresSink legacy: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close(context.Background()) })
+	})
+
+	t.Run("clickhouse defaults to core projection with StoreRaw", func(t *testing.T) {
+		s, err := NewClickHouseSink(RuntimeConfig{}, Output{
+			Name:            "ch",
+			ClickHouseAddrs: []string{"127.0.0.1:9000"},
+		})
+		if err != nil {
+			t.Fatalf("NewClickHouseSink: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close(context.Background()) })
+		if s.Name() != "clickhouse" {
+			t.Fatalf("Name() = %q, want clickhouse", s.Name())
+		}
+	})
+
+	t.Run("clickhouse legacy_raw_only keeps raw-only mode", func(t *testing.T) {
+		s, err := NewClickHouseSink(RuntimeConfig{}, Output{
+			Name:                    "ch-legacy",
+			ClickHouseAddrs:         []string{"127.0.0.1:9000"},
+			ClickHouseLegacyRawOnly: true,
+		})
+		if err != nil {
+			t.Fatalf("NewClickHouseSink legacy: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Close(context.Background()) })
+	})
+}

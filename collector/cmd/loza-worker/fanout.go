@@ -47,7 +47,18 @@ func createFanoutSinksWithFactories(cfg workerConfig, factories fanout.Factories
 	return fanout.CreateSinks(workerFanoutRuntimeConfig(cfg), factories)
 }
 
-var workerBaselineEventIndexColumns = []string{"timestamp", "service", "event_id"}
+type workerDuckDBIndexSpec struct {
+	suffix  string
+	columns []string
+}
+
+var workerBaselineEventIndexSpecs = []workerDuckDBIndexSpec{
+	{suffix: "collector_environment_timestamp", columns: []string{"collector", "environment", "timestamp"}},
+	{suffix: "timestamp", columns: []string{"timestamp"}},
+	{suffix: "service", columns: []string{"service"}},
+	{suffix: "event_id", columns: []string{"event_id"}},
+	{suffix: "trace_id", columns: []string{"trace_id"}},
+}
 
 func buildWorkerDuckDBSinkConfig(db *sql.DB, cfg workerConfig, table, rawColumn string, storeRaw bool) duckdb.Config {
 	return duckdb.Config{
@@ -105,25 +116,94 @@ func ensureSchema(db *sql.DB, cfg workerConfig) error {
 		return err
 	}
 
+	var candidateSpecs []workerDuckDBIndexSpec
+	for _, spec := range workerBaselineEventIndexSpecs {
+		allInSchema := true
+		for _, col := range spec.columns {
+			if _, ok := cfg.duckDBSchema[col]; !ok {
+				allInSchema = false
+				break
+			}
+		}
+		if allInSchema {
+			candidateSpecs = append(candidateSpecs, spec)
+		}
+	}
+	if len(candidateSpecs) == 0 {
+		return nil
+	}
+
+	existingCols, err := queryWorkerTableColumns(db, cfg.duckDBTable)
+	if err != nil {
+		return err
+	}
+
 	tablePrefix := strings.ReplaceAll(strings.TrimSpace(cfg.duckDBTable), ".", "_")
-	for _, col := range workerBaselineEventIndexColumns {
-		if _, ok := cfg.duckDBSchema[col]; !ok {
+	for _, spec := range candidateSpecs {
+		allExist := true
+		quotedCols := make([]string, 0, len(spec.columns))
+		for _, col := range spec.columns {
+			if len(existingCols) > 0 && !existingCols[col] {
+				allExist = false
+				break
+			}
+			colIdent, err := quoteWorkerSQLIdent(col)
+			if err != nil {
+				return err
+			}
+			quotedCols = append(quotedCols, colIdent)
+		}
+		if !allExist {
 			continue
 		}
-		idxIdent, err := quoteWorkerSQLIdent("idx_" + tablePrefix + "_" + col)
+		idxIdent, err := quoteWorkerSQLIdent("idx_" + tablePrefix + "_" + spec.suffix)
 		if err != nil {
 			return err
 		}
-		colIdent, err := quoteWorkerSQLIdent(col)
-		if err != nil {
-			return err
-		}
-		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, colIdent)
+		idxQuery := fmt.Sprintf("CREATE INDEX IF NOT EXISTS %s ON %s (%s)", idxIdent, tableIdent, strings.Join(quotedCols, ", "))
 		if _, err := db.Exec(idxQuery); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func queryWorkerTableColumns(db *sql.DB, table string) (map[string]bool, error) {
+	trimmed := strings.TrimSpace(table)
+	parts := strings.Split(trimmed, ".")
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if len(parts) == 2 {
+		rows, err = db.Query(
+			"SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ?",
+			strings.TrimSpace(parts[0]),
+			strings.TrimSpace(parts[1]),
+		)
+	} else {
+		rows, err = db.Query(
+			"SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+			parts[len(parts)-1],
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return nil, err
+		}
+		existing[col] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return existing, nil
 }
 
 func quoteWorkerSQLIdent(ident string) (string, error) {

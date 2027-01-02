@@ -47,13 +47,27 @@ type LQLSchemaPhysical struct {
 }
 
 type lqlSchemaInput struct {
-	Backend     string
-	Table       string
-	RawColumn   string
-	StoreRaw    bool
-	EncryptRaw  bool
-	Schema      map[string]string
-	ColumnTypes map[string]string
+	Backend       string
+	Table         string
+	RawColumn     string
+	StoreRaw      bool
+	EncryptRaw    bool
+	LegacyRawOnly bool
+	Schema        map[string]string
+	ColumnTypes   map[string]string
+}
+
+var defaultRawBackendCoreProjections = map[string]struct {
+	column    string
+	fieldType string
+}{
+	"collector":   {column: "collector", fieldType: "string"},
+	"environment": {column: "environment", fieldType: "string"},
+	"timestamp":   {column: "ts", fieldType: "timestamp"},
+	"service":     {column: "service", fieldType: "string"},
+	"level":       {column: "level", fieldType: "string"},
+	"trace_id":    {column: "trace_id", fieldType: "string"},
+	"event_id":    {column: "event_id", fieldType: "string"},
 }
 
 var defaultIdentityDuckDBSchema = map[string]string{
@@ -355,12 +369,27 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 			seen[field.name] = true
 			physCol := rawColumn
 			storage := "raw"
+			fieldType := field.fieldType
+			structured := field.structured
 
 			if explicitCol, ok := logicalToPhysical[field.name]; ok {
 				physCol = explicitCol
 				storage = "projection"
+				if field.name == collectorOwnershipColumn {
+					fieldType = "string"
+					structured = false
+				}
 			} else if isRawBackend {
-				if field.name == "timestamp" {
+				if !input.LegacyRawOnly && len(logicalToPhysical) == 0 {
+					if core, ok := defaultRawBackendCoreProjections[field.name]; ok {
+						physCol = core.column
+						storage = "projection"
+						if field.name == collectorOwnershipColumn {
+							fieldType = core.fieldType
+							structured = false
+						}
+					}
+				} else if field.name == "timestamp" {
 					physCol = "ts"
 					storage = "projection"
 				}
@@ -371,10 +400,10 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 
 			fields = append(fields, LQLSchemaField{
 				Name:        field.name,
-				FieldType:   field.fieldType,
+				FieldType:   fieldType,
 				Nullable:    field.nullable,
 				Sensitivity: "public",
-				Structured:  field.structured,
+				Structured:  structured,
 				Physical: LQLSchemaPhysical{
 					Source:  table,
 					Column:  physCol,
@@ -430,7 +459,23 @@ func buildLQLSchemaDocument(input lqlSchemaInput) (*LQLSchemaDocument, error) {
 	// Whenever raw encryption is enabled or raw storage is disabled, never emit
 	// storage: "raw" field mappings. Queries referencing unprojected fields will
 	// then fail cleanly at LQL compile time with diagnostics.
-	fieldsByName := make(map[string]LQLSchemaField, len(logicalToPhysical)+2)
+	isRawBackend := backend == "clickhouse" || backend == "postgres" || backend == "postgresql"
+	fieldsByName := make(map[string]LQLSchemaField, len(logicalToPhysical)+len(defaultRawBackendCoreProjections))
+	if isRawBackend && len(logicalToPhysical) == 0 && !input.LegacyRawOnly {
+		for logical, core := range defaultRawBackendCoreProjections {
+			fieldsByName[logical] = LQLSchemaField{
+				Name:      logical,
+				FieldType: core.fieldType,
+				Nullable:  true,
+				Physical: LQLSchemaPhysical{
+					Source:  table,
+					Column:  core.column,
+					Storage: "projection",
+				},
+				Sensitivity: "public",
+			}
+		}
+	}
 	for path, col := range logicalToPhysical {
 		sqlType := input.ColumnTypes[path]
 		if sqlType == "" {
@@ -516,13 +561,14 @@ func (s *collectorState) lqlSchemaForConnection(requestedName string, connection
 			table = strings.TrimSpace(connection.Metadata().Table)
 		}
 		return buildLQLSchemaDocument(lqlSchemaInput{
-			Backend:     backend,
-			Table:       table,
-			RawColumn:   configured.rawColumn,
-			StoreRaw:    configured.storeRaw,
-			EncryptRaw:  true,
-			Schema:      configured.schema,
-			ColumnTypes: configured.columnTypes,
+			Backend:       backend,
+			Table:         table,
+			RawColumn:     configured.rawColumn,
+			StoreRaw:      configured.storeRaw,
+			EncryptRaw:    true,
+			LegacyRawOnly: configured.legacyRawOnly,
+			Schema:        configured.schema,
+			ColumnTypes:   configured.columnTypes,
 		})
 	}
 

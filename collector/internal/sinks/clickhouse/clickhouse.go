@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
@@ -50,6 +51,20 @@ type sink struct {
 var _ collectorevent.BatchSink = (*sink)(nil)
 
 var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// DefaultCoreProjectionSchema returns a copy of the standardized core column
+// projection map for ClickHouse loza_events tables.
+func DefaultCoreProjectionSchema() map[string]string {
+	return map[string]string{
+		"collector":   "collector",
+		"environment": "environment",
+		"ts":          "timestamp",
+		"service":     "service",
+		"level":       "level",
+		"trace_id":    "trace_id",
+		"event_id":    "event_id",
+	}
+}
 
 // New creates a ClickHouse sink.
 func New(cfg Config) (collectorevent.Sink, error) {
@@ -167,6 +182,7 @@ func (s *sink) WriteEvent(ctx context.Context, encoded []byte, _ *collectorevent
 	if err != nil {
 		return err
 	}
+	normalizeProjectedValues(s.columns, s.schema, values)
 	args := make([]any, 0, len(values)+1)
 	args = append(args, values...)
 	if s.storeRaw {
@@ -248,6 +264,7 @@ func (s *sink) WriteBatch(ctx context.Context, events [][]byte) error {
 			_ = batch.Abort()
 			return err
 		}
+		normalizeProjectedValues(s.columns, s.schema, values)
 		args := make([]any, 0, len(values)+1)
 		args = append(args, values...)
 		if s.storeRaw {
@@ -312,4 +329,54 @@ func buildSchemaInsertQuery(table string, columns []string, storeRaw bool, rawCo
 		strings.Join(quotedCols, ", "),
 		strings.Join(placeholders, ", "),
 	)
+}
+
+func normalizeProjectedValues(columns []string, schema map[string]string, values []any) {
+	for i, col := range columns {
+		if i >= len(values) {
+			break
+		}
+		if col == "ts" && schema[col] == "timestamp" {
+			values[i] = normalizeTimestampValue(values[i])
+			continue
+		}
+		if isCoreStringColumn(col, schema[col]) && values[i] == nil {
+			values[i] = ""
+		}
+	}
+}
+
+func isCoreStringColumn(col, path string) bool {
+	switch col {
+	case "collector", "environment", "service", "level", "trace_id", "event_id":
+		return path == col
+	default:
+		return false
+	}
+}
+
+func normalizeTimestampValue(v any) any {
+	switch vv := v.(type) {
+	case nil:
+		return time.Now().UTC()
+	case time.Time:
+		if vv.IsZero() {
+			return time.Now().UTC()
+		}
+		return vv.UTC()
+	case string:
+		trimmed := strings.TrimSpace(vv)
+		if trimmed == "" {
+			return time.Now().UTC()
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+			return parsed.UTC()
+		}
+		if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+			return parsed.UTC()
+		}
+		return trimmed
+	default:
+		return v
+	}
 }

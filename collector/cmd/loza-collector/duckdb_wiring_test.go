@@ -143,6 +143,7 @@ func TestEnsureSchemaContextSortedColumnsAndBaselineIndexes(t *testing.T) {
 			"timestamp":  "timestamp",
 			"service":    "service",
 			"event_id":   "event_id",
+			"trace_id":   "trace_id",
 			"zeta_field": "zeta",
 			"alpha":      "alpha",
 		},
@@ -153,6 +154,10 @@ func TestEnsureSchemaContextSortedColumnsAndBaselineIndexes(t *testing.T) {
 
 	if err := ensureSchemaContext(context.Background(), db, cfg); err != nil {
 		t.Fatalf("ensureSchemaContext: %v", err)
+	}
+	// Verify idempotency on repeated invocation.
+	if err := ensureSchemaContext(context.Background(), db, cfg); err != nil {
+		t.Fatalf("ensureSchemaContext second call: %v", err)
 	}
 
 	rows, err := db.Query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'events' ORDER BY ordinal_position ASC`)
@@ -190,9 +195,68 @@ func TestEnsureSchemaContextSortedColumnsAndBaselineIndexes(t *testing.T) {
 		}
 		indexes[name] = true
 	}
-	for _, wantIdx := range []string{"idx_events_timestamp", "idx_events_service", "idx_events_event_id"} {
+	for _, wantIdx := range []string{
+		"idx_events_collector_environment_timestamp",
+		"idx_events_timestamp",
+		"idx_events_service",
+		"idx_events_event_id",
+		"idx_events_trace_id",
+	} {
 		if !indexes[wantIdx] {
 			t.Fatalf("expected index %q to exist, got indexes: %v", wantIdx, indexes)
+		}
+	}
+	if indexes["idx_events_user_id"] {
+		t.Fatalf("unexpected index idx_events_user_id when user_id column is absent: %v", indexes)
+	}
+}
+
+func TestEnsureSchemaContextSkipsIndexesWhenTargetColumnsMissing(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "minimal.duckdb")
+	db, err := sql.Open("duckdb", dbPath)
+	if err != nil {
+		t.Fatalf("open duckdb: %v", err)
+	}
+	defer db.Close()
+
+	cfg := collectorConfig{
+		duckDBTable:     "events",
+		duckDBRawColumn: "raw",
+		duckDBStoreRaw:  true,
+		duckDBSchema: map[string]string{
+			"service": "service",
+		},
+	}
+
+	if err := ensureSchemaContext(context.Background(), db, cfg); err != nil {
+		t.Fatalf("ensureSchemaContext: %v", err)
+	}
+
+	idxRows, err := db.Query(`SELECT index_name FROM duckdb_indexes() WHERE table_name = 'events'`)
+	if err != nil {
+		t.Fatalf("query duckdb_indexes: %v", err)
+	}
+	defer idxRows.Close()
+
+	indexes := map[string]bool{}
+	for idxRows.Next() {
+		var name string
+		if err := idxRows.Scan(&name); err != nil {
+			t.Fatalf("scan index: %v", err)
+		}
+		indexes[name] = true
+	}
+	if !indexes["idx_events_service"] {
+		t.Fatalf("expected idx_events_service to exist, got %v", indexes)
+	}
+	for _, absent := range []string{
+		"idx_events_collector_environment_timestamp",
+		"idx_events_timestamp",
+		"idx_events_event_id",
+		"idx_events_trace_id",
+	} {
+		if indexes[absent] {
+			t.Fatalf("unexpected index %q when target columns are absent: %v", absent, indexes)
 		}
 	}
 }

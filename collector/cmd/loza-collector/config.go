@@ -1744,6 +1744,7 @@ func databaseConnectionsFromFile(connections []collectorconfig.DatabaseConnectio
 			table:             table,
 			rawColumn:         rawColumn,
 			storeRaw:          conn.StoreRaw,
+			legacyRawOnly:     conn.LegacyRawOnly,
 			schema:            cloneStringMap(conn.Schema),
 			columnTypes:       cloneStringMap(conn.ColumnTypes),
 			connectionTimeout: connectionTimeout,

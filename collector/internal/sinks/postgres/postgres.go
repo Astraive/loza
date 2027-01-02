@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	collectorevent "github.com/astraive/loza/collector/internal/event"
 	"github.com/astraive/loza/collector/internal/sinks/internal/atrest"
@@ -52,6 +53,20 @@ type sink struct {
 var _ collectorevent.BatchSink = (*sink)(nil)
 
 var tableIdentPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// DefaultCoreProjectionSchema returns a copy of the standardized core column
+// projection map for PostgreSQL loza_events tables.
+func DefaultCoreProjectionSchema() map[string]string {
+	return map[string]string{
+		"collector":   "collector",
+		"environment": "environment",
+		"ts":          "timestamp",
+		"service":     "service",
+		"level":       "level",
+		"trace_id":    "trace_id",
+		"event_id":    "event_id",
+	}
+}
 
 // New creates a Postgres sink.
 func New(ctx context.Context, cfg Config) (collectorevent.Sink, error) {
@@ -165,6 +180,7 @@ func (s *sink) prepareInsert(encoded []byte) (string, []any, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	normalizeProjectedValues(s.columns, s.schema, values)
 	if s.storeRaw {
 		if s.encryptRaw {
 			enc, err := atrest.EncryptString(encoded, s.encryptKey)
@@ -260,4 +276,41 @@ func buildSchemaInsertQuery(table string, columns []string, storeRaw bool, rawCo
 		strings.Join(quotedCols, ", "),
 		strings.Join(placeholders, ", "),
 	)
+}
+
+func normalizeProjectedValues(columns []string, schema map[string]string, values []any) {
+	for i, col := range columns {
+		if i >= len(values) {
+			break
+		}
+		if col == "ts" && schema[col] == "timestamp" {
+			values[i] = normalizeTimestampValue(values[i])
+		}
+	}
+}
+
+func normalizeTimestampValue(v any) any {
+	switch vv := v.(type) {
+	case nil:
+		return time.Now().UTC()
+	case time.Time:
+		if vv.IsZero() {
+			return time.Now().UTC()
+		}
+		return vv.UTC()
+	case string:
+		trimmed := strings.TrimSpace(vv)
+		if trimmed == "" {
+			return time.Now().UTC()
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+			return parsed.UTC()
+		}
+		if parsed, err := time.Parse(time.RFC3339, trimmed); err == nil {
+			return parsed.UTC()
+		}
+		return trimmed
+	default:
+		return v
+	}
 }
