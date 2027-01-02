@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -502,7 +502,7 @@ func TestStressQueryPressure(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		evt := fmt.Sprintf(`{"event_id":"stress-query-%d","event":"stress.query","service":"stress-service","kind":"event","level":"info","timestamp":"%s","duration_ms":%d}`,
-			i, time.Now().UTC().Format(time.RFC3339), rand.Intn(1000))
+			i, time.Now().UTC().Format(time.RFC3339), rand.IntN(1000))
 		body := fmt.Sprintf(`[%s]`, evt)
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/ingest", strings.NewReader(body))
@@ -580,7 +580,6 @@ func TestStressSpoolCapacityExhaustion(t *testing.T) {
 		cfg:         cfg,
 		ingestSink:  sink,
 		rateLimiter: rate.NewLimiter(rate.Inf, 0),
-		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

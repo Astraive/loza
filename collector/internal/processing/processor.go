@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -257,9 +257,6 @@ func appendAllLockedWithWait(f appendWriter, data []byte, wait func(time.Duratio
 func New(cfg Config, primary collectorevent.Sink, secondary []NamedSink, fallback *NamedSink, rng *rand.Rand) (*Processor, error) {
 	if primary == nil {
 		return nil, errors.New("primary sink is required")
-	}
-	if rng == nil {
-		rng = rand.New(rand.NewSource(time.Now().UnixNano()))
 	}
 
 	p := &Processor{
@@ -1078,12 +1075,17 @@ func (p *Processor) runSingleDeliveryAttempt(ctx context.Context, raw []byte, pr
 func (p *Processor) sleepRetryBackoff(ctx context.Context, backoff time.Duration) error {
 	sleep := backoff
 	if sleep > 0 && p.cfg.RetryJitter {
-		// math/rand.Rand is not safe for concurrent use. Process() may be
-		// called by multiple request handlers under a shared read lock, so
-		// guard the RNG access with a mutex.
-		p.rngMu.Lock()
-		jitter := p.rng.Float64()
-		p.rngMu.Unlock()
+		var jitter float64
+		if p.rng == nil {
+			jitter = rand.Float64()
+		} else {
+			// math/rand/v2.Rand is not safe for concurrent use. Process() may be
+			// called by multiple request handlers under a shared read lock, so
+			// guard injected RNG access with a mutex.
+			p.rngMu.Lock()
+			jitter = p.rng.Float64()
+			p.rngMu.Unlock()
+		}
 		sleep = time.Duration(float64(sleep) * (0.8 + 0.4*jitter))
 	}
 	if sleep > 0 {

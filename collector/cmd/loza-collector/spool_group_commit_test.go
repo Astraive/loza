@@ -56,7 +56,6 @@ func newTestSpoolState(t testing.TB, cfg collectorConfig, sink collectorevent.Si
 		cfg:         cfg,
 		ingestSink:  sink,
 		rateLimiter: rate.NewLimiter(rate.Inf, 100000),
-		rng:         randSourceForTests(),
 	}
 	state.ready.Store(true)
 	state.sinkHealthy.Store(true)

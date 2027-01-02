@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/signal"
@@ -258,7 +258,7 @@ func formatThroughput(accepted int64, d time.Duration) string {
 }
 
 func runWorker(ctx context.Context, client *http.Client, cfg Config, workerID, count int, limiter *rate.Limiter, stats *Stats) {
-	rng := rand.New(rand.NewSource(int64(workerID)))
+	rng := rand.New(rand.NewPCG(uint64(workerID), 0))
 	batchSize := cfg.BatchSize
 	if batchSize <= 0 {
 		batchSize = 1
@@ -302,15 +302,15 @@ func runWorker(ctx context.Context, client *http.Client, cfg Config, workerID, c
 
 func generateEvent(rng *rand.Rand, bodySize int) []byte {
 	event := map[string]any{
-		"event_id":    fmt.Sprintf("evt-%d-%d", rng.Int63(), time.Now().UnixNano()),
+		"event_id":    fmt.Sprintf("evt-%d-%d", rng.Int64(), time.Now().UnixNano()),
 		"event":       "loadtest.event",
 		"service":     "loadtest",
 		"timestamp":   time.Now().UTC().Format(time.RFC3339Nano),
 		"method":      "GET",
-		"path":        fmt.Sprintf("/api/test/%d", rng.Intn(1000)),
+		"path":        fmt.Sprintf("/api/test/%d", rng.IntN(1000)),
 		"status_code": 200,
-		"duration_ms": rng.Intn(500),
-		"user_id":     fmt.Sprintf("user-%d", rng.Intn(10000)),
+		"duration_ms": rng.IntN(500),
+		"user_id":     fmt.Sprintf("user-%d", rng.IntN(10000)),
 		"payload":     randomString(rng, bodySize),
 	}
 	data, _ := json.Marshal(event)
@@ -321,7 +321,7 @@ func randomString(rng *rand.Rand, n int) string {
 	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	b := make([]byte, n)
 	for i := range b {
-		b[i] = letters[rng.Intn(len(letters))]
+		b[i] = letters[rng.IntN(len(letters))]
 	}
 	return string(b)
 }

@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"math/rand"
 	"strings"
-	"time"
 
 	processing "github.com/astraive/loza/collector/internal/processing"
 )
@@ -117,10 +115,7 @@ func (s *collectorState) buildProcessorConfig() processing.Config {
 }
 
 func (s *collectorState) newProcessorLocked() (*processing.Processor, error) {
-	if s.rng == nil {
-		s.rng = rand.New(rand.NewSource(time.Now().UnixNano()))
-	}
-	return processing.New(s.buildProcessorConfig(), s.ingestSink, s.secondarySinks, s.fallbackSink, s.rng)
+	return processing.New(s.buildProcessorConfig(), s.ingestSink, s.secondarySinks, s.fallbackSink, nil)
 }
 
 func (s *collectorState) ensureProcessor() error {

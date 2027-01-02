@@ -3,7 +3,7 @@ package processing
 import (
 	"context"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,7 +37,7 @@ func BenchmarkProcessorValidation(b *testing.B) {
 				},
 			},
 		},
-	}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewSource(1)))
+	}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewPCG(1, 0)))
 	if err != nil {
 		b.Fatalf("new processor: %v", err)
 	}
@@ -80,7 +80,7 @@ func BenchmarkProcessorPrivacyRedaction(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			p, err := New(Config{
 				Privacy: tc.privacy,
-			}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewSource(1)))
+			}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewPCG(1, 0)))
 			if err != nil {
 				b.Fatalf("new processor: %v", err)
 			}
@@ -106,7 +106,7 @@ func BenchmarkProcessorDeduplication(b *testing.B) {
 			DedupeEnabled: true,
 			DedupeKey:     "event_id",
 			DedupeWindow:  time.Minute,
-		}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewSource(1)))
+		}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewPCG(1, 0)))
 		if err != nil {
 			b.Fatalf("new processor: %v", err)
 		}
@@ -134,7 +134,7 @@ func BenchmarkProcessorDeduplication(b *testing.B) {
 			DedupeEnabled: true,
 			DedupeKey:     "event_id",
 			DedupeWindow:  time.Minute,
-		}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewSource(1)))
+		}, &noopBenchSink{name: "primary"}, nil, nil, rand.New(rand.NewPCG(1, 0)))
 		if err != nil {
 			b.Fatalf("new processor: %v", err)
 		}
@@ -174,7 +174,7 @@ func BenchmarkProcessorSinkRouting(b *testing.B) {
 
 	p, err := New(Config{
 		DeliveryPolicy: "require_all",
-	}, &noopBenchSink{name: "primary"}, secondary, fallback, rand.New(rand.NewSource(1)))
+	}, &noopBenchSink{name: "primary"}, secondary, fallback, rand.New(rand.NewPCG(1, 0)))
 	if err != nil {
 		b.Fatalf("new processor: %v", err)
 	}
@@ -218,7 +218,7 @@ func BenchmarkProcessorFullPipeline(b *testing.B) {
 			Mode:      "enforce",
 			Blocklist: []string{"email", "ssn", "http.authorization"},
 		},
-	}, &noopBenchSink{name: "primary"}, secondary, nil, rand.New(rand.NewSource(1)))
+	}, &noopBenchSink{name: "primary"}, secondary, nil, rand.New(rand.NewPCG(1, 0)))
 	if err != nil {
 		b.Fatalf("new processor: %v", err)
 	}
@@ -295,7 +295,7 @@ func BenchmarkProcessBatchVsProcess(b *testing.B) {
 		}, primary, []NamedSink{
 			{Name: "secondary-1", Sink: sec1},
 			{Name: "secondary-2", Sink: sec2},
-		}, nil, rand.New(rand.NewSource(1)))
+		}, nil, rand.New(rand.NewPCG(1, 0)))
 		if err != nil {
 			b.Fatalf("new processor: %v", err)
 		}
@@ -327,7 +327,7 @@ func BenchmarkProcessBatchVsProcess(b *testing.B) {
 		}, primary, []NamedSink{
 			{Name: "secondary-1", Sink: sec1},
 			{Name: "secondary-2", Sink: sec2},
-		}, nil, rand.New(rand.NewSource(1)))
+		}, nil, rand.New(rand.NewPCG(1, 0)))
 		if err != nil {
 			b.Fatalf("new processor: %v", err)
 		}
