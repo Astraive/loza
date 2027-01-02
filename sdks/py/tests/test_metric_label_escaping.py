@@ -24,3 +24,12 @@ def test_dropped_reason_preserves_literal_carriage_return_in_exposition(module) 
     rendered = collector.render_prometheus()
 
     assert 'checkout_events_dropped_total{reason="bad\rreason"} 1' in rendered
+
+
+def test_legacy_metrics_shim_reexports_core_metric_symbols() -> None:
+    assert legacy_metrics.__all__ == metric.__all__
+    for name in metric.__all__:
+        assert getattr(legacy_metrics, name) is getattr(metric, name)
+    assert legacy_metrics._Histogram is metric._Histogram
+    assert legacy_metrics._escape_label_value is metric._escape_label_value
+    assert legacy_metrics._format_labels is metric._format_labels
